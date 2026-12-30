@@ -500,7 +500,7 @@ impl Writer<'_> {
     /// mesh twice, in its drawn look too, so the swatch names of both have to fit in the reader's budget.
     pub(super) fn styled_mesh(&mut self, id: NodeId, m: &GradientMesh) -> Option<StyledMesh> {
         let Some(record) = self.mesh_art(id, m)?.record else {
-            self.warn(super::OBJECT_LIMIT);
+            self.warn_of_limit();
             return None;
         };
         let spare = self.mesh_link_spare.max(record.link_spare);

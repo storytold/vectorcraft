@@ -179,6 +179,17 @@ pub fn note_preview_colors(key: &str, bytes: &Arc<Vec<u8>>, cms: &vectorcraft_co
     }
 }
 
+/// Remember of the saved preview `bytes`, stored for file `copy` too, the color settings known of it for
+/// file `key`, unless some are known for `copy` already.
+pub fn copy_preview_colors(key: &str, copy: &str, bytes: &Arc<Vec<u8>>) {
+    let (id, copy) = (file_preview(key, bytes), file_preview(copy, bytes));
+    let mut kept = lock(&PREVIEW_COLORS);
+    if kept.previews.contains_key(&id) && !kept.previews.contains_key(&copy) {
+        let colors = kept.of(id).clone();
+        *kept.of(copy) = colors;
+    }
+}
+
 /// Whether the saved preview `bytes` shows file `key` as the color settings `cms` do. `None` when
 /// nothing is known of it ([`note_preview_colors`]).
 pub fn preview_shows(key: &str, bytes: &Arc<Vec<u8>>, cms: &vectorcraft_color::cms::Cms) -> Option<bool> {

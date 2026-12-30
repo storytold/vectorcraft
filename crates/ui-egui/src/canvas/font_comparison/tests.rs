@@ -220,6 +220,24 @@ fn enter_keeps_the_focused_font() {
     assert_eq!(style(&window.app(), id).0, "Inter");
 }
 
+/// Keeping a composite font with one part missing and one part's style missing shows two warnings in the status bar.
+#[test]
+fn a_kept_fonts_warnings_stay_apart_in_the_status_bar() {
+    const FONT: &str = "CF Compare Warnings";
+    let (mut app, id) = app("A1");
+    let parts = json!({
+        "kanji": {"font": "Source Sans 3"},
+        "roman": {"font": "No Such Part Font"},
+        "numerals": {"font": "Source Sans 3", "style": "Black Wide"},
+    });
+    app.run("type.compositeFonts.set", json!({"fonts": [{"name": FONT, "parts": parts}]})).unwrap();
+    let mut window = Window::comparing(app, json!([{"font": FONT}, {"font": "Inter"}]));
+    window.key(Key::Enter);
+    assert_eq!(style(&window.app(), id).0, FONT);
+    let shown = window.app().status_parts();
+    assert!(matches!(&shown[..], [family, style] if family.contains("No Such Part Font") && style.contains("Black Wide")), "{shown:?}");
+}
+
 #[test]
 fn zoom_and_input_changes_restore_focus_to_the_second_card() {
     let (app, id) = app("Compare");

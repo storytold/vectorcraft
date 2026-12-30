@@ -46,21 +46,33 @@ pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> 
 /// measurement: they share the brushes read, the placement budget and the cached source bounds.
 /// Everything `f` measures leaves out the room for points ([`crate::brush_fx::without_points`]).
 pub(crate) fn brush_art_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
-    with_brush_art_bounds(symbols, |measure, _| f(measure))
+    with_brush_art_bounds(symbols, |measure, _, _| f(measure))
 }
 
 /// [`brush_art_bounds_each`] with a second function, which takes a path or compound path without effects
 /// whose contours are measured next, each once and in order: their brush art gets the random values it
-/// has in the whole path. `None` ends that.
-pub(crate) fn with_brush_art_bounds<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>, &dyn Fn(Option<&Node>)) -> R) -> R {
+/// has in the whole path. `None` ends that. The third argument is what the measures share.
+pub(crate) fn with_brush_art_bounds<R>(
+    symbols: &SymbolBoxes,
+    f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>, &dyn Fn(Option<&Node>), BrushWork) -> R,
+) -> R {
     let measure = |m: &Measure<'_, '_>| {
         let contours = |of: Option<&Node>| {
             let values = |n: &Node| n.appearance.items.iter().map(|_| Default::default()).collect();
             m.contours.replace(of.and_then(|n| Some((node_bezpath(n)?, values(n)))));
         };
-        f(&|n| m.object(n), &contours)
+        f(&|n| m.object(n), &contours, BrushWork { left: m.left, brushes: m.brushes })
     };
     crate::brush_fx::without_points(|| measured(symbols, measure))
+}
+
+/// What the measures of [`with_brush_art_bounds`] share.
+#[derive(Clone, Copy)]
+pub(crate) struct BrushWork<'a> {
+    /// What is left of the placement budget.
+    pub(crate) left: &'a Cell<usize>,
+    /// The brushes of the document measured.
+    pub(crate) brushes: &'a vectorcraft_brush::BrushLookup,
 }
 
 /// Brush bounds of one object with its own placement budget, reusing the document brush lookup.
@@ -617,7 +629,7 @@ impl BrushedStrokes<'_> {
     /// The own strokes of group or layer `n`, on the shapes of its members.
     fn container(&mut self, n: &Node, place: Place, paints: bool) {
         let Some(art) = effects::evaluate_container(Some(self.doc), n) else { return };
-        effects::each_own_paint_art(n, &art, &mut |row, art| {
+        effects::each_own_paint_art_in(Some(self.doc), n, &art, &mut |row, art| {
             self.part = row;
             each_brushed_piece(art, paints, &mut |piece, paints| self.node(piece, place, true, None, paints));
         });
@@ -763,11 +775,22 @@ fn transparent(pieces: Vec<Node>) -> Node {
 
 /// [`brush_art_bounds`] of `n`, with its placements and live objects and the objects made for them taken
 /// from `left`. `None` when some of its brush art is estimated instead of made: past `left`, or where a
-/// live object is not evaluated.
-pub(crate) fn made_brush_art_bounds(symbols: &SymbolBoxes, n: &Node, left: &Cell<usize>) -> Option<Option<Rect>> {
+/// live object is not evaluated. `brushes` looks up the brushes of the document of `symbols`.
+pub(super) fn made_brush_art_bounds_with(
+    symbols: &SymbolBoxes,
+    brushes: &vectorcraft_brush::BrushLookup,
+    n: &Node,
+    left: &Cell<usize>,
+) -> Option<Option<Rect>> {
     let estimated = Cell::new(false);
-    let b = measured_with(symbols, left, Some(&estimated), |m| m.object(n));
+    let b = measured_with_lookup(symbols, brushes, left, Some(&estimated), |m| m.object(n));
     (!estimated.get()).then_some(b)
+}
+
+/// [`made_brush_art_bounds_with`] a new brush lookup.
+#[cfg(test)]
+pub(crate) fn made_brush_art_bounds(symbols: &SymbolBoxes, n: &Node, left: &Cell<usize>) -> Option<Option<Rect>> {
+    made_brush_art_bounds_with(symbols, &Default::default(), n, left)
 }
 
 /// The outline, to fill non-zero, of what the first stroke of path or compound path `n` paints along
@@ -908,7 +931,7 @@ struct Measure<'a, 'd> {
     brush_effects: RefCell<HashMap<*const Brush, f64>>,
     /// The remaining budget for evaluating placements and live art.
     left: &'a Cell<usize>,
-    /// In a measure of made brush art only ([`made_brush_art_bounds`]): set when an estimate stands in
+    /// In a measure of made brush art only ([`made_brush_art_bounds_with`]): set when an estimate stands in
     /// for some of it.
     estimated: Option<&'a Cell<bool>>,
     /// The farthest the brushes measured can draw past the paths they follow.
@@ -1006,9 +1029,7 @@ impl Measure<'_, '_> {
         if let Some(group) = effects::placed_image_group(n) {
             return self.art(&group);
         }
-        if stages_art(n)
-            && let Some((stage, maps)) = rasterize_stage(doc, n)
-        {
+        if let Some((stage, maps)) = rasterize_stage(doc, n) {
             return self.staged(&stage, &maps);
         }
         if has_object_fx(n)
@@ -1019,9 +1040,6 @@ impl Measure<'_, '_> {
         }
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-                if let Some((stage, maps)) = rasterize_stage(doc, n) {
-                    return self.staged(&stage, &maps);
-                }
                 let ran = ran(doc, n);
                 let b = self.strokes(n, &ran, &effected_path(doc, n, &node_bezpath(n)?))?;
                 Some(spread(self.symbols, &effects::raster_effects_of(&ran.appearance.effects, n.id.0), b))

@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Slice"],
             None,
-            "{} release the selected slices: an object slice leaves its object as it was, a user slice becomes an unpainted rectangle; the objects end up selected, for an object in a group with its crop marks that group, for a layer its visible, unlocked art (a visible, unlocked layer released alone is targeted); hidden and locked objects are not selected; in isolation mode a layer that is not inside the isolated layer is not targeted, and neither art outside the isolated object nor an isolated group itself is selected → {ids}",
+            "{} release the selected slices: an object slice leaves its object as it was, a user slice becomes an unpainted rectangle; the objects end up selected, for an object in a group with its crop marks that group (in isolation mode the outermost such group inside the isolated object, or else the object), for a layer its visible, unlocked art (a visible, unlocked layer released alone is targeted); hidden and locked objects are not selected; in isolation mode a layer that is not inside the isolated layer is not targeted, and neither art outside the isolated object nor an isolated group itself is selected → {ids}",
             slices_targeted,
             release
         ),
@@ -379,11 +379,10 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
                     d.insert(Some(parent), usize::MAX, Node::path(rid, shapes::rectangle(r), Appearance::basic(Paint::None, Paint::None, 1.0)))?;
                     out.push(rid);
                 }
-                // The group of an object and its crop marks is selected whole.
                 None => {
-                    let group = d.slice_group(*id);
+                    let object = released_object(d, isolation, *id);
                     remove_slice(d, *id);
-                    out.push(group.unwrap_or(*id));
+                    out.push(object);
                 }
             }
         }
@@ -391,6 +390,15 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
         Ok(out)
     })?;
     Ok(json!({ "ids": ids_json(&ids) }))
+}
+
+/// The object that Release gives for object slice `id`: the outermost group of the object and its crop
+/// marks that stands for the slice ([`Node::sliced`]) and is inside the isolated object, or else the
+/// object itself.
+fn released_object(d: &Document, isolation: Option<NodeId>, id: NodeId) -> NodeId {
+    let stands = |a: &NodeId| d.node(*a).and_then(Node::sliced).is_some_and(|n| n.id == id);
+    let around = d.ancestry(id).unwrap_or_default();
+    around.into_iter().find(|a| stands(a) && super::layer::in_isolation(d, isolation, *a)).unwrap_or(id)
 }
 
 /// Select the released objects `ids`: a layer released alone is targeted, and one released with
@@ -822,16 +830,17 @@ fn move_slices(s: &mut Session, p: &Value) -> Result<Value> {
     // Clipped art that is off the canvas already does not stop a move, so it can come back.
     let outside = d.objects_beyond_canvas(&moved);
     s.edit("Move Slice", |d, _| {
+        let mut masks = vectorcraft_doc::TransformedMasks::default();
         for id in &moved {
             match d.slice_mut(*id) {
                 Some(sl) if slice_rect_ok(sl.rect + v) => sl.rect = sl.rect + v,
                 Some(_) => return Err(bad(C, "the slice would leave the canvas")),
                 None => {
                     if let Some(n) = d.node_mut(*id) {
-                        n.transform(craft_geom::Affine::translate(v), vectorcraft_doc::Scaling::default());
-                        super::object::keep_pixel_aligned(n, vectorcraft_doc::Scaling::default());
+                        n.transform_with(craft_geom::Affine::translate(v), vectorcraft_doc::Scaling::default(), &mut masks);
+                        super::object::keep_pixel_aligned_with(n, vectorcraft_doc::Scaling::default(), &mut masks);
                     }
-                    super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default());
+                    super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default(), &mut masks);
                 }
             }
         }

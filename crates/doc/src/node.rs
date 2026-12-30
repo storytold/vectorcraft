@@ -24,6 +24,7 @@ mod kind;
 mod live_shape;
 mod opacity;
 mod ops;
+mod shown_image;
 mod wire;
 
 pub(crate) use ops::presized_bezpath;
@@ -34,15 +35,16 @@ pub use attributes::{
 #[cfg(test)]
 pub(crate) use changed::COUNTERPART_LOOKUPS;
 pub use changed::changed_nodes;
-pub use clip::{ClipHooks, ClipPaint, Intersector, Uniter};
-pub use extras::{BentType, ClipPaintBounds, Extras, ExtrasMut, ImageMarks, NodeExtras, ShapeSource, WovenPart};
+pub use clip::{ClipArea, ClipHooks, ClipPaint, ClipShapes, Intersector, Uniter};
+pub use extras::{BentType, ClipPaintBounds, Extras, ExtrasMut, HiddenTextPaint, ImageMarks, NodeExtras, ShapeSource, WovenPart};
 pub use ids::{LAYER_COLORS, LayerColor, NodeId};
 pub use kind::{ImageObject, MAX_BUFFERED_VALUES, NodeKind, with_buffered_value_budget};
 pub(crate) use kind::{TaggedKind, deserialize_tagged_kind};
 pub use live_shape::{LiveShape, RepeaterExtent, Scaling, ellipse_arc_with_anchors};
-pub use opacity::{Knockout, MaskId, OpacityMask, whiten};
-pub use ops::{Clipped, clipping_path_in, flattens, keeps_gradient_fit, split_clipping_path};
-pub(crate) use ops::{held_guides, map_held, strip_held};
+pub use opacity::{ChangedMasks, Knockout, MaskId, OpacityMask, whiten};
+pub use ops::{Clipped, SnappedArt, TransformedMasks, clipping_path_in, flattens, keeps_gradient_fit, split_clipping_path};
+pub(crate) use ops::{MaskChange, held_guides, map_held, shared_box, strip_held, three_d};
+pub(crate) use shown_image::Looked;
 use wire::NodeWire;
 pub(crate) use wire::counted_list;
 pub(crate) use wire::with_separate_node_budget;

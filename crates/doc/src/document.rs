@@ -461,6 +461,10 @@ impl Document {
     /// a new link ([`Self::link_given`]).
     pub fn set_fresh_id(&mut self, n: &mut Node) {
         n.id = self.alloc_id();
+        // Only art with the id 0 uses the flags.
+        if let Some(extras) = n.extras_if_any() {
+            (extras.clip_apart, extras.solid_art) = (false, false);
+        }
         let linked = match &n.kind {
             NodeKind::Image(im) => im.link.is_some(),
             NodeKind::PlacedDocument(_) => true,

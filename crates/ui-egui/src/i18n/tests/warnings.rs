@@ -24,6 +24,7 @@ const LIST_MARKERS: &[&str] = &[
 const FIELD_MARKERS: &[&str] = &[
     "warnings: ",
     "warning: ",
+    "note: ",
     "[\"warning\"] = ",
     "[\"warnings\"] = ",
     "\"warning\":",
@@ -35,9 +36,27 @@ const FIELD_MARKERS: &[&str] = &[
 /// What stands before a warning given to a helper.
 const CALL_MARKERS: &[&str] = &["warn(", "note(", "Note::loss(", "Note::setting("];
 
-/// Calls whose arguments are no warnings: tests of a text, separators, errors, checks, and the interface strings that
-/// [`tl_literals`] lists.
+/// What stands before an error's text, where it can be a call of a function that makes the text.
+const ERROR_MARKERS: &[&str] = &["Err(", ".ok_or(", ".ok_or_else(|| ", ".map_err(|_| ", ".map_err(|e| "];
+
+/// The folders in `apps` whose messages [`app_messages`] lists.
+const APPS: &[&str] = &["vectorcraft", "vectorcraft-web"];
+
+/// What stands before a message that an app shows in the status bar, or gives to the interface to show there.
+const STATUS_MARKERS: &[&str] = &[".status(", ".status_first(", ".status = ", "let message = ", "report_open_error(", "notice("];
+
+/// The files of [`APPS`] whose errors the interface shows, by the start of their path in `src`. The errors of the other
+/// files go to the log or the terminal.
+const SHOWN_ERRORS: &[&str] = &["clipboard", "host_services", "printing", "windows_clipboard"];
+
+/// Calls whose arguments are no warnings: tests of a text, separators, errors, checks, the log, and the interface strings
+/// that [`tl_literals`] lists.
 const UNSHOWN_ARGUMENTS: &[&str] = &[
+    "log::debug!(",
+    "log::error!(",
+    "log::info!(",
+    "log::warn!(",
+    "eprintln!(",
     "tl!(",
     "tl_later!(",
     "tr(",
@@ -76,8 +95,10 @@ fn warning_literals_in(names: &[&str]) -> BTreeSet<String> {
 }
 
 /// The warnings in `sources`, each one the number of its crate and its text without comments and test modules: the
-/// sentences in warning lists, fields, helper calls, and functions that return warnings ([`makes_warnings`]).
-/// A constant or a table stands for its text, a local for the values it can hold, and a call for the text its function returns.
+/// sentences in warning lists, fields, helper calls, functions that return warnings ([`makes_warnings`]), and the
+/// arguments given to a `warning`, `note` or `notice` parameter. The text of an error that a function makes is read too
+/// ([`Scan::read_error`]). A constant or a table stands for its text, a local for the values it can hold, and a call for
+/// the text that its function or closure returns.
 fn warnings_of(sources: &[(usize, String)]) -> BTreeSet<String> {
     let scan = Scan::new(sources);
     let mut found = Found::default();
@@ -88,8 +109,81 @@ fn warnings_of(sources: &[(usize, String)]) -> BTreeSet<String> {
         for f in scan.fns.iter().filter(|f| f.file == file && makes_warnings(f)) {
             scan.read(file, f.body, false, &mut found);
         }
+        for made in after_markers(text, ERROR_MARKERS) {
+            scan.read_error(file, made, &mut found);
+        }
+    }
+    for (f, at) in scan.fns.iter().filter_map(|f| Some((f, f.warning?))) {
+        let krate = sources[f.file].0;
+        // A name that many functions share does not tell which one is called.
+        if scan.fns.iter().filter(|g| g.name == f.name && sources[g.file].0 == krate).count() >= 3 {
+            continue;
+        }
+        for (file, (_, text)) in sources.iter().enumerate().filter(|(_, (of, _))| *of == krate) {
+            for warning in arguments_at(text, f, at) {
+                scan.read(file, warning, true, &mut found);
+            }
+        }
     }
     found.messages
+}
+
+/// The messages that the desktop and the browser app show: the statuses they set ([`statuses_of`]), and the errors in the
+/// files of [`SHOWN_ERRORS`].
+pub(super) fn app_messages() -> BTreeSet<String> {
+    let apps = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps");
+    let mut sources = Vec::new();
+    let mut messages = BTreeSet::new();
+    for (krate, app) in APPS.iter().enumerate() {
+        let src = apps.join(app).join("src");
+        for (path, code) in rust_sources(vec![src.clone()]) {
+            let code = without_test_fns(&without_comments(&code));
+            let in_src = path.strip_prefix(&src).ok().and_then(|path| path.to_str()).unwrap_or("");
+            if SHOWN_ERRORS.iter().any(|start| in_src.starts_with(start)) {
+                let mut consts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (name, value) in str_consts(&code) {
+                    consts.entry(name).or_default().push(value);
+                }
+                messages.extend(marked_source_messages(&code, &["Err(", "ok_or(", "ok_or_else(|| ", "Error::other("], &[], &consts));
+            }
+            sources.push((krate, code));
+        }
+    }
+    messages.extend(statuses_of(&sources));
+    messages
+}
+
+/// The messages after [`STATUS_MARKERS`] in `sources`, which are as [`warnings_of`] takes them.
+fn statuses_of(sources: &[(usize, String)]) -> BTreeSet<String> {
+    let scan = Scan::new(sources);
+    let mut found = Found::default();
+    for (file, (_, text)) in sources.iter().enumerate() {
+        for shown in after_markers(text, STATUS_MARKERS) {
+            scan.read(file, shown, true, &mut found);
+        }
+    }
+    found.messages
+}
+
+/// `code`, which holds no comments, without the bodies of the test functions outside its test module.
+fn without_test_fns(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some((before, after)) = rest.split_once("#[test]") {
+        out.push_str(before);
+        let Some(open) = after.find('{') else { break };
+        rest = &after[open + block_len(&after[open..])..];
+    }
+    out + rest
+}
+
+/// The statement or the arguments after each of `markers` in `text`, outside its literals. A marker that starts with a
+/// name is not read where it ends a longer name or declares a function.
+fn after_markers<'a>(text: &'a str, markers: &[&str]) -> Vec<&'a str> {
+    let spans = literal_spans(text);
+    let whole = |at: usize, marker: &str| !marker.starts_with(is_ident) || !text[..at].ends_with(is_ident) && !text[..at].ends_with("fn ");
+    let found = markers.iter().flat_map(|m| text.match_indices(m)).filter(|&(at, m)| whole(at, m) && !within(&spans, at));
+    found.map(|(at, m)| statement(&text[at + m.len()..])).collect()
 }
 
 /// The expressions at each marker in `text`. A quoted field marker can start at the opening quote of a literal.
@@ -226,24 +320,48 @@ impl<'a> Scan<'a> {
         out + rest
     }
 
-    /// Reads what the word `name` at `at` of `expr` stands for: the function it calls, or the values of a local.
+    /// Reads what the word `name` at `at` of `expr` stands for: the function or the local closure it calls, or the values
+    /// of a local.
     fn follow(&self, file: usize, expr: &'a str, at: usize, name: &str, found: &mut Found) {
         let after = &expr[at + name.len()..];
-        if after.starts_with('(') {
-            let named = self.named.get(&(self.sources[file].0, name)).map_or(&[][..], Vec::as_slice);
-            // A name that many functions share, such as `name`, does not tell which one is called.
-            if named.len() < 3 {
-                let any_here = named.iter().any(|&i| self.fns[i].file == file);
-                for f in named.iter().map(|&i| &self.fns[i]).filter(|f| !any_here || f.file == file) {
-                    self.read(f.file, f.body, false, found);
-                }
+        let is_call = after.starts_with('(');
+        if is_call && self.named.contains_key(&(self.sources[file].0, name)) {
+            for f in self.called(file, name) {
+                self.read(f.file, f.body, false, found);
             }
         } else if !after.starts_with(['!', ':']) && !expr[..at].ends_with('.') {
             let text = self.sources[file].1.as_str();
             let at = expr.as_ptr() as usize - text.as_ptr() as usize + at;
             for value in self.local_values(file, text, at, name) {
-                self.read(file, value, true, found);
+                let is_closure = value.trim_start().trim_start_matches("move ").starts_with('|');
+                if !is_call || is_closure {
+                    self.read(file, value, true, found);
+                }
             }
+        }
+    }
+
+    /// The functions returning text that a call of `name` in file `file` can mean: those of the file, else those of its
+    /// crate. A name that many functions share, such as `name`, does not tell which one is called.
+    fn called(&self, file: usize, name: &str) -> Vec<&SourceFn<'a>> {
+        let named = self.named.get(&(self.sources[file].0, name)).map_or(&[][..], Vec::as_slice);
+        if named.len() >= 3 {
+            return Vec::new();
+        }
+        let any_here = named.iter().any(|&i| self.fns[i].file == file);
+        named.iter().map(|&i| &self.fns[i]).filter(|f| !any_here || f.file == file).collect()
+    }
+
+    /// Reads the text of an error, `made`, when it starts with a call of a function that returns the text itself
+    /// (`Err(too_large(n))`). A function that returns a `Result` or an `Option` has its own errors.
+    fn read_error(&self, file: usize, made: &'a str, found: &mut Found) {
+        let path = &made[..made.find(|c| !is_ident(c) && c != ':').unwrap_or(made.len())];
+        if !made[path.len()..].starts_with('(') {
+            return;
+        }
+        let returns_the_text = |f: &&SourceFn| !["Result", "Option"].iter().any(|t| holds_ascii_word(f.returns, t));
+        for f in self.called(file, path.rsplit("::").next().unwrap_or("")).into_iter().filter(returns_the_text) {
+            self.read(f.file, f.body, true, found);
         }
     }
 
@@ -562,6 +680,123 @@ fn choice_note(kind: &str) -> Option<&'static str> {
     assert_eq!(both.difference(&read).collect::<Vec<_>>(), ["lens fills are written flat"]);
 }
 
+/// The scan reads the text given to a parameter for a warning, the text a local closure or a `note` field gives, and the
+/// text of an error that a function makes. It skips a parameter of a function that only asks about a text, a function
+/// that many share a name with, an error a function passes on, and text for the log.
+#[test]
+fn the_warning_scan_follows_warnings_through_functions() {
+    let reader = r##"
+const LEFT_OUT: &str = "foreign art was left out";
+impl Reader {
+    fn left_out(&mut self, hidden: bool, warning: &str) { self.list.add(warning) }
+    fn warned(&self, warning: &str) -> bool { self.list.has(warning) }
+    fn read(&mut self) -> Result<(), String> {
+        self.left_out(false, LEFT_OUT);
+        self.left_out(self.asks("a question is no warning"), &format!("{LEFT_OUT} ({e})"));
+        let unseen = |n: usize| (n > 0).then(|| format!("{n} hidden objects were left out"));
+        self.notes.extend(unseen(self.hidden));
+        if self.warned("this text is only looked for") {
+            log::warn!("this line is only logged");
+        }
+        self.sizes().map_err(|_| no_memory())?;
+        let kind = Kind { note: many.then_some("the profile was not kept"), name: "a name of its own" };
+        if self.deep { return Err(too_deep()); }
+        self.first().ok_or_else(|| Self::empty())?;
+        Err(self::parsed(2)?)
+    }
+    fn empty() -> String { "the file is empty inside".into() }
+}
+fn no_memory() -> String { log::warn!("the memory is used up"); "there is no memory for it".into() }
+fn too_deep() -> String { nested_past(MAX) }
+fn nested_past(max: usize) -> String { format!("groups nest deeper than {max} levels") }
+fn parsed(n: usize) -> Result<String, String> { Ok("this text is no error".into()) }
+"##;
+    let expected = [
+        "foreign art was left out",
+        "foreign art was left out ({e})",
+        "groups nest deeper than {max} levels",
+        "the file is empty inside",
+        "the profile was not kept",
+        "there is no memory for it",
+        "{n} hidden objects were left out",
+    ];
+    let read = warnings_of(&[(0, reader.to_string())]);
+    assert_eq!(read.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+
+    // The parameter's function is private to its crate, and a third function of its name makes the calls uncertain.
+    let caller = "fn write(r: &mut Reader) { r.left_out(true, \"the other crate wrote this\"); }".to_string();
+    let elsewhere = warnings_of(&[(0, reader.to_string()), (1, caller)]);
+    assert_eq!(elsewhere, read);
+    let shared = "fn left_out() {}\nmod a { fn left_out() {} }".to_string();
+    let uncertain = warnings_of(&[(0, reader.to_string()), (0, shared)]);
+    assert_eq!(read.difference(&uncertain).collect::<Vec<_>>(), ["foreign art was left out", "foreign art was left out ({e})"]);
+}
+
+/// The scan of the apps reads the statuses they set, by value, by a local, or by the function that makes them, and the
+/// message given to the interface for a file that didn't open. It skips the log, test functions and other calls.
+#[test]
+fn the_app_scan_reads_each_way_a_status_is_set() {
+    let app = r##"
+const NOT_READ: &str = "The settings could not be read";
+const BAD_PATH: &str = "a path that can't be opened";
+fn start(app: &mut App) {
+    app.status_first(format!("The renderer {summary} was used"));
+    let notice = if software { format!("The slow renderer {summary} was used") } else { return };
+    app.status_first(notice);
+    if let Some(reset) = reset_notice(report) { app.status(reset); }
+    app.ui.status = "The session did not finish".into();
+    let message = report.reason.map(|why| because(why));
+    report_open_error(app, &names.join(", "), BAD_PATH);
+    notice(&["The browser could not start the renderer"]);
+    log::warn!("this line is only logged");
+    app.log("this line is not shown");
+}
+fn reset_notice(report: &Report) -> Option<String> {
+    Some(format!("{NOT_READ}. The old file is kept as {}", name(report)))
+}
+fn because(why: &str) -> String { format!("The settings are not saved: {why}") }
+#[test]
+fn a_status_of_a_test() { app.status("this status is in a test"); }
+fn stop(app: &mut App) { app.status("The window was closed first"); }
+"##;
+    let expected = [
+        "The browser could not start the renderer",
+        "The renderer {summary} was used",
+        "The session did not finish",
+        "The settings are not saved: {why}",
+        "The settings could not be read. The old file is kept as {_1}",
+        "The slow renderer {summary} was used",
+        "The window was closed first",
+        "a path that can't be opened",
+    ];
+    let shown = statuses_of(&[(0, without_test_fns(app))]);
+    assert_eq!(shown.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+}
+
+/// The untranslated report lists the messages of the desktop and the browser app, and the templates that the browser
+/// app translates before a file's name goes in.
+#[test]
+fn untranslated_report_checks_the_apps() {
+    let reported = reported_messages();
+    for message in [
+        "Couldn't cut to the clipboard: {error}",
+        "Could not list clipboard publication formats",
+        "Changes to the preferences are not being saved: {why}",
+        "The preferences file was damaged, so it is kept as {names}",
+        "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}",
+        "The printer {name} is not installed",
+        "can't show {path}: {e}",
+        "the spooler accepted no bytes",
+        "Missing Windows clipboard owner",
+        "The graphics were lost and have been restarted",
+        "A browser with WebGPU or WebGL2 is required.",
+    ] {
+        assert!(reported.contains(message), "the report skips {message:?}");
+    }
+    let template = "Couldn't read {name}: the browser didn't report its size";
+    assert!(tl_literals().contains(template), "the report skips {template:?}");
+}
+
 /// The untranslated report lists the warnings of the readers, the writers and the commands.
 #[test]
 fn untranslated_report_checks_import_and_export_warnings() {
@@ -572,7 +807,18 @@ fn untranslated_report_checks_import_and_export_warnings() {
         ("engine", vectorcraft_engine::cmd::bristle_strokes::WARNING),
         ("engine", "the CMYK profile the image embeds can't be used ({why}), so its colors were not converted"),
         ("engine", "the RGB profile the image embeds can't be used ({why}), so its colors were not converted"),
+        ("eps-read", "an image VectorCraft can't read was left out"),
+        ("eps-read", "art in a part of the file that VectorCraft doesn't know (`{ty}`) was left out"),
+        ("eps-read", "it decompresses to more than {_1} MB"),
+        ("eps-read", "it has {_1}, which VectorCraft doesn't read from it yet"),
+        ("eps-read", "non-native art (a placed PDF's content) that VectorCraft can't read is left out ({e})"),
         ("eps-read", "small kana take the spacing of hiragana"),
+        (
+            "eps-read",
+            "some type used as a mask in linked areas, wraparound text or a compound path, or outside the groups of a symbol or a pattern, doesn't clip",
+        ),
+        ("eps-read", "{n} text objects that the file keeps but its page doesn't draw (what is left of type turned to outlines) are left out"),
+        ("eps-read", "the RGB images don't carry the document's color profile, which is too large for their number: they were converted to sRGB"),
         ("eps-read", "the file's layers weren't read ({why}): they hold the art of its page"),
         ("eps-read", "the file's layers weren't read ({why}): they hold the art of its page, and the layers its page doesn't draw come in empty"),
         ("eps-read", "the file's layers weren't read from its editing data ({why}): they come from its PDF part"),

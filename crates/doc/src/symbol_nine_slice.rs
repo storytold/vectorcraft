@@ -38,7 +38,7 @@ use crate::pattern::MaskScope;
 use crate::{Appearance, Document, MAX_SYMBOL_NODES, Node, NodeId, NodeKind, SymbolBoxes};
 
 mod instances;
-pub use instances::InstancePieces;
+pub use instances::{CornerPieces, InstancePieces, SliceCell};
 
 /// The boxes that 9-slice guides cut in a copy of a document, by symbol name
 /// ([`Document::keep_slice_boxes_of`]).
@@ -1155,7 +1155,23 @@ impl Document {
     /// The names of the symbols with 9-slice guides, and of those whose art shows one of them at any
     /// depth.
     pub fn symbols_with_slices(&self) -> HashSet<&str> {
-        let mut left: Vec<&str> = self.symbols.iter().map(|s| s.name.as_str()).filter(|name| self.symbol_nine_slice(name).is_some()).collect();
+        self.symbols_drawing(|s| self.symbol_nine_slice(&s.name).is_some())
+    }
+
+    /// The names of the symbols that draw live shapes with cut corners, in the art of the symbols they
+    /// show too.
+    pub fn symbols_with_cut_corners(&self) -> HashSet<&str> {
+        self.symbols_drawing(|s| {
+            let mut cuts = false;
+            crate::swatches::walk_with_masks(&s.art, &mut |n| cuts |= n.live_shape().is_some_and(crate::LiveShape::cuts_corners));
+            cuts
+        })
+    }
+
+    /// The names of the symbols that `own` holds for, and of those whose art shows one of them at any
+    /// depth.
+    fn symbols_drawing(&self, own: impl Fn(&crate::Symbol) -> bool) -> HashSet<&str> {
+        let mut left: Vec<&str> = self.symbols.iter().filter(|s| own(s)).map(|s| s.name.as_str()).collect();
         let mut found: HashSet<&str> = left.iter().copied().collect();
         if left.is_empty() {
             return found;
@@ -1217,7 +1233,7 @@ impl Document {
 
     /// [`Self::place_symbol_art_reserving`] with the art box the guides cut and the instances in
     /// `art` measured by `boxes`, quick boxes of this document.
-    pub(crate) fn place_symbol_art_with(
+    pub fn place_symbol_art_with(
         &self,
         boxes: &SymbolBoxes,
         name: &str,
@@ -2092,6 +2108,55 @@ mod tests {
         assert!((xf.as_coeffs()[0] - 2.4).abs() < 1e-9 && (xf.as_coeffs()[3] - 0.2).abs() < 1e-9, "{xf:?}");
         let NodeKind::SymbolInstance { xf, .. } = m.place(&corner, &d).kind else { panic!() };
         assert_eq!(xf, Affine::new([0.05, 0.0, 0.0, 0.05, 192.0, 142.0]));
+    }
+
+    thread_local! {
+        /// How many times [`counted_check`] ran.
+        static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Counts the call. An object named "Mapped" draws a mapped symbol.
+    fn counted_check(_: &Document, n: &Node) -> bool {
+        CHECKS.with(|c| c.set(c.get() + 1));
+        n.name.as_deref() == Some("Mapped")
+    }
+
+    /// Counting the pieces of an object with a mapped symbol and placing it checks its 3D effect once. A
+    /// copy that differs is checked by itself, and so is the object after that copy.
+    #[test]
+    fn the_effect_of_an_object_with_a_mapped_symbol_is_checked_once_for_a_placement() {
+        set_draws_mapped_symbols(counted_check);
+        let mut d = markers(Some(SymbolNineSlice::default()));
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let across = shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0));
+        let mut mapped = Node::path(d.alloc_id(), across, Appearance::basic(gradient, Paint::None, 0.0));
+        mapped.name = Some("Mapped".into());
+        let params = json!({"mapArt": [{"surface": 1, "symbol": "S"}]});
+        mapped.appearance.effects.push(crate::Effect { id: "threeD.classicExtrude".into(), params, visible: true });
+        // The copy shares the id and the appearance.
+        let mut other = mapped.clone();
+        other.name = None;
+        let boxes = d.symbol_boxes().quick();
+        let m = boxes.slice_map("S", Affine::scale_non_uniform(2.0, 1.5)).unwrap();
+        CHECKS.set(0);
+        for (n, in_cells, checks) in [(&mapped, false, 1), (&other, true, 2), (&mapped, false, 3)] {
+            let most = m.most_placed_with(n, &boxes);
+            assert_eq!(most > 1, in_cells, "{:?}: {most}", n.name);
+            assert_eq!(m.place_with(n, &boxes).children().is_some(), in_cells, "{:?}", n.name);
+            assert_eq!(CHECKS.get(), checks, "{:?}", n.name);
+        }
+        // Once a work limit has refused art, the check can miss a symbol, so its answer is not kept.
+        let boxes = d.symbol_boxes().quick();
+        CHECKS.set(0);
+        let refused = crate::live::with_placement_work(&mut 0, || {
+            assert!(!crate::live::reserve_placement_work(|| 1));
+            assert_eq!([boxes.draws_symbol_art(&mapped), boxes.draws_symbol_art(&mapped)], [true, true]);
+            assert_eq!(CHECKS.get(), 2, "each question makes a check");
+            ((), 0)
+        });
+        assert!(refused.is_none());
+        assert_eq!([boxes.draws_symbol_art(&mapped), boxes.draws_symbol_art(&mapped)], [true, true]);
+        assert_eq!(CHECKS.get(), 3, "the first answer after the limit is kept");
     }
 
     /// Type with an inline graphic, a placed document, a brushed stroke and a pattern whose tile

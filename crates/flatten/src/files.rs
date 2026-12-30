@@ -363,8 +363,12 @@ impl Files {
         let left = self.left.checked_sub(made).ok_or_else(too_many)?;
         // The art left out draws no more once the file is opened.
         let placed = self.pages.is_some().then(|| n.clone());
+        let planned = (n.count_with_masks() as u64).saturating_sub(1) + made;
         let mut notes = vec![];
         if expand_read(d, id, &read, boxed, &mut notes, C)? {
+            // Paths whose effects can't follow the placement are the art of the effects now.
+            let more = d.node(id).map_or(0, |n| (n.count_with_masks() as u64).saturating_sub(planned));
+            let left = left.checked_sub(more).ok_or_else(too_many)?;
             self.note_nested(d, id, placed, notes)?;
             self.left = left;
             let mut within = file.and_then(|f| self.opened.get(&f)).cloned().unwrap_or_default();
