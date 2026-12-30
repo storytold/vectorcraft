@@ -148,10 +148,9 @@ pub(crate) fn has_marked_bounds(doc: &Document, n: &Node) -> bool {
 /// own box, such as its area frame, as they do when it has no copies, and where only Transform
 /// effects change them, around that box as they place it ([`type_box_bounds`]). A painted type path whose own
 /// effects change its shape is in `piece` as they draw it ([`draw_type_paths`]), and the marks leave out the
-/// characters without paint beside it. The marks have the id of `source` and its
-/// [`vectorcraft_doc::NodeExtras::untold_marks`], and `piece` is left without Crop Marks effects. They go
-/// around `measured` in place of `piece` when it is given ([`measured_art`]). `None` when there are no
-/// such marks or nothing to go around.
+/// characters without paint beside it. The marks have the id of `source`, and `piece` is left without Crop
+/// Marks effects. They go around `measured` in place of `piece` when it is given ([`measured_art`]). `None`
+/// when there are no such marks or nothing to go around.
 pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut Node, measured: Option<&Node>) -> Option<Node> {
     let (at, _) = outer_marks(source)?;
     piece.appearance.effects.retain(|e| e.id != CROP_MARKS);
@@ -172,11 +171,7 @@ pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut N
         }
         symbol_art_bounds(doc, &with_measured_paint(&with_inline_boxes(doc, &piece)))
     };
-    let mut marks = marks_around(source, at, bounds?);
-    if source.extras().untold_marks {
-        marks.extras_mut().untold_marks = true;
-    }
-    Some(marks)
+    Some(marks_around(source, at, bounds?))
 }
 
 /// What `art` makes of `n` with the hidden fills and strokes that Crop Marks go around shown
@@ -369,33 +364,6 @@ pub(crate) fn carrying(piece: Node, mut boxes: Vec<Arc<Node>>) -> Node {
 /// also once print gives them ids ([`copy_in_marks`]). An object and its 3D art in a group that the
 /// art measures ([`vectorcraft_doc::NodeExtras::measured_by_last`]) share one as well, and are no copy.
 fn marked_copy(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
-    copy_and_marks(n).filter(|(_, marks)| !marks.extras().untold_marks)
-}
-
-/// The copy and its marks when `n` is a group that [`with_marks`] made, also of an object whose marks are
-/// not told apart from its shapes: under the id that print gave it
-/// ([`vectorcraft_doc::NodeExtras::untold_marks`]), or under the id 0 with [`flagged_marks`]. Marks that
-/// [`carrying`] gave are told under the id 0 too.
-pub(crate) fn copy_in_marks(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
-    let flagged = || {
-        let [piece, marks] = n.children()?.as_slice() else { return None };
-        (marks.extras().clip_apart && marks.name.as_deref() == Some(TrimMarks::GROUP_NAME)).then_some((piece, marks))
-    };
-    if n.id == NodeId(0) && !n.extras().carries_marks { flagged() } else { copy_and_marks(n) }
-}
-
-/// `marks`, those that each copy of an object carries ([`carried_marks`]), flagged when they have
-/// the id 0, for [`copy_in_marks`] to find them.
-pub(crate) fn flagged_marks(mut marks: Node) -> Node {
-    if marks.id == NodeId(0) {
-        marks.extras_mut().clip_apart = true;
-    }
-    marks
-}
-
-/// The two members of `n`, a group that [`with_marks`] made of a copy with an id and its marks, or that
-/// [`carrying`] made.
-fn copy_and_marks(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
     if n.extras().measured_by_last {
         return None;
     }
@@ -408,6 +376,25 @@ fn copy_and_marks(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
     let told = n.extras().told_pieces && !(piece.clips() && piece.extras().told_pieces);
     let ids_tell = n.id != NodeId(0) || n.extras().carries_marks;
     (ids_tell && named && (told || shared())).then_some((piece, marks))
+}
+
+/// The copy and its marks when `n` is a group that [`with_marks`] made, also under the id 0 in a group that
+/// is not marked as carrying them, where [`flagged_marks`] tell them.
+pub(crate) fn copy_in_marks(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
+    let flagged = || {
+        let [piece, marks] = n.children()?.as_slice() else { return None };
+        (marks.extras().clip_apart && marks.name.as_deref() == Some(TrimMarks::GROUP_NAME)).then_some((piece, marks))
+    };
+    if n.id == NodeId(0) && !n.extras().carries_marks { flagged() } else { marked_copy(n) }
+}
+
+/// `marks`, those that each copy of an object carries ([`carried_marks`]), flagged when they have
+/// the id 0, for [`copy_in_marks`] to find them.
+pub(crate) fn flagged_marks(mut marks: Node) -> Node {
+    if marks.id == NodeId(0) {
+        marks.extras_mut().clip_apart = true;
+    }
+    marks
 }
 
 /// Is `n`, in evaluated art, a copy with the crop marks it carries: a group of the copy, and of its
@@ -1357,33 +1344,32 @@ mod tests {
         assert_eq!([art.locked, object.locked, marks.locked], [true, false, false]);
     }
 
-    /// The copies of an object that a live object made without an id carry marks that are not told apart,
-    /// also under the id that print gives the object.
+    /// The copies of an object that a live object made without an id carry marks that are told apart, as
+    /// under the id that print gives the object.
     #[test]
-    fn copies_of_an_object_with_untold_marks_are_no_marked_copies() {
+    fn copies_of_an_object_without_an_id_are_marked_copies() {
         let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
         let square = Node::path(NodeId(8), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
-        for (id, untold, told) in [(7, false, 2), (0, false, 0), (7, true, 0)] {
+        for id in [7, 0] {
             let mut n = Node::group(NodeId(id), vec![Arc::new(square.clone())]);
             n.appearance.effects = vec![effect(CROP_MARKS, json!({})), effect("distort.transform", json!({"moveH": 200, "copies": 1}))];
-            n.extras_mut().untold_marks = untold;
             let art = crate::evaluate_container(None, &n).unwrap();
             let (mut marks, mut copies) = (0, 0);
             art.walk(&mut |c| {
                 marks += usize::from(c.name.as_deref() == Some(TrimMarks::GROUP_NAME));
                 copies += usize::from(is_marked_copy(c));
             });
-            assert_eq!((marks, copies), (2, told), "id {id}, untold: {untold}");
+            assert_eq!((marks, copies), (2, 2), "id {id}");
         }
     }
 
     /// The shadows in the copies that a first Transform effect makes turn with the copy that a second one
-    /// makes of them, also when print gives a group without an id an id of its own.
+    /// makes of them, also in a group without an id.
     #[test]
-    fn shadows_in_copies_with_untold_marks_turn_with_a_second_transform() {
+    fn shadows_in_copies_with_marks_turn_with_a_second_transform() {
         let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
         let square = Node::path(NodeId(8), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
-        for (id, untold) in [(7, false), (0, false), (7, true)] {
+        for id in [7, 0] {
             let mut n = Node::group(NodeId(id), vec![Arc::new(square.clone())]);
             n.appearance.effects = vec![
                 effect("stylize.dropShadow", json!({"x": 7, "y": 3})),
@@ -1391,7 +1377,6 @@ mod tests {
                 effect("distort.transform", json!({"moveH": 200, "copies": 1})),
                 effect("distort.transform", json!({"rotate": 90, "copies": 1})),
             ];
-            n.extras_mut().untold_marks = untold;
             let art = crate::evaluate_container(None, &n).unwrap();
             let mut offsets = vec![];
             art.walk(&mut |c| {
@@ -1400,7 +1385,7 @@ mod tests {
                 }
             });
             offsets.sort_unstable();
-            assert_eq!(offsets, [[3, -7], [3, -7], [7, 3], [7, 3]], "id {id}, untold: {untold}");
+            assert_eq!(offsets, [[3, -7], [3, -7], [7, 3], [7, 3]], "id {id}");
         }
     }
 

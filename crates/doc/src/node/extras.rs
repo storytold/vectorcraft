@@ -191,11 +191,6 @@ pub struct NodeExtras {
     /// strokes ([`Node::with_whole_pieces`]): that group with all of them, whose bounds the effects of
     /// this one use in place of its own. Copies keep it. Documents do not save it.
     pub measured_as: Option<std::sync::Arc<Node>>,
-    /// While print outlines characters: a live object made this object with the id 0, and print gave it
-    /// an id of its own. As without an id, the crop marks that its copies carry are not told apart from
-    /// its shapes, but for those of a type frame or clipping type ([`Self::carries_marks`]). Copies keep
-    /// it. Documents do not save it.
-    pub untold_marks: bool,
     /// While print outlines characters: the pieces that this group holds are told by the ids they shared
     /// before print gave them ids of their own. They are a copy and the crop marks it carries, or a clip
     /// group and what its clipping type paints beside it. That clip group has the flag too. Copies keep
@@ -561,7 +556,6 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     carries_marks: false,
     marks_around: None,
     measured_as: None,
-    untold_marks: false,
     told_pieces: false,
     clip_apart: false,
     solid_art: false,

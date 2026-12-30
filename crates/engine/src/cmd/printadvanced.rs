@@ -590,21 +590,6 @@ fn collect_ids(node: &Node, ids: &mut HashSet<NodeId>) {
     }
 }
 
-/// Mark the type and the objects with Crop Marks in `node` and its opacity masks that live objects made
-/// with the id 0, before they get ids of their own: the marks that their copies carry stay marks that are
-/// not told apart, as on the canvas ([`vectorcraft_doc::NodeExtras::untold_marks`]).
-fn keep_marks_untold(node: &mut Node) {
-    if node.id == NodeId(0) && (matches!(node.kind, NodeKind::Text(_)) || effects::has_crop_marks(node)) {
-        node.extras_mut().untold_marks = true;
-    }
-    if let Some(mask) = node.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-        keep_marks_untold(Arc::make_mut(&mut mask.art));
-    }
-    for child in node.children_mut().into_iter().flatten() {
-        keep_marks_untold(Arc::make_mut(child));
-    }
-}
-
 /// The objects that get new ids: those with one of these ids, or all of them for `None`.
 type Renewed<'a> = Option<&'a HashSet<NodeId>>;
 
@@ -780,7 +765,6 @@ impl<'a> CharacterOutlines<'a> {
         }
         if matches!(node.kind, NodeKind::Blend { .. }) {
             let Some(mut art) = self.expand_character_blend(node, depth, 0)? else { return Ok(()) };
-            keep_marks_untold(&mut art);
             super::live::fix_ids(placed, &mut art);
             *node = Arc::new(art);
         }
@@ -834,7 +818,6 @@ impl<'a> CharacterOutlines<'a> {
             } else {
                 let mut settled = self.settled(node, None, true, around.clear)?.unwrap_or_else(|| Node::clone(node));
                 effects::keep_pieces_told(&mut settled);
-                keep_marks_untold(&mut settled);
                 *node = Arc::new(placed.reid(&settled));
             }
         } else if node.children().is_some() {
@@ -910,7 +893,6 @@ impl<'a> CharacterOutlines<'a> {
             *outlined = Arc::new(settled);
         }
         effects::keep_pieces_told(Arc::make_mut(outlined));
-        keep_marks_untold(Arc::make_mut(outlined));
         effects::fresh_ids_with(placed, Arc::make_mut(outlined), &mut made.clone(), Some(&made), &mut |_, _| {});
         Ok(())
     }
@@ -1075,9 +1057,6 @@ impl<'a> CharacterOutlines<'a> {
             let mut art = super::flatten::carry(self.doc, node, art, false);
             art.knockout = Knockout::Off;
             art.visible = node.visible;
-            if node.extras().untold_marks {
-                art.extras_mut().untold_marks = true;
-            }
             if let Some(projection) = projection.filter(|_| flat) {
                 art.extras_mut().flat_of = Some(Box::new(projection));
             }

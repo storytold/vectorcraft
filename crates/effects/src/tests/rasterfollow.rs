@@ -3733,26 +3733,22 @@ fn the_copies_of_a_shaper_group_with_its_own_fill_are_made_about_its_faces() {
     let art = crate::evaluate_container(None, &own_fill(vec![shadow(10.0, 0.0, 4.0), halved()])).unwrap();
     let want = [Rect::new(22.25, 0.0, 109.75, 50.0), Rect::new(0.0, 0.0, 175.0, 50.0)];
     assert!(rects_close(&copy_bounds(&art), &want), "{:?}", copy_bounds(&art));
-    // Copies of copies: the faces reach 0..175 together, 0..189 with the shadow, and the fill 0..275. Copies
-    // without crop marks are measured alike in a group whose marks would not be told apart.
-    let mut twice = own_fill(vec![shadow(10.0, 0.0, 4.0), transform(json!({"moveH": 100, "copies": 1})), halved()]);
-    for untold in [false, true] {
-        twice.extras_mut().untold_marks = untold;
-        let art = crate::evaluate_container(None, &twice).unwrap();
-        let want = [Rect::new(47.25, 0.0, 184.75, 50.0), Rect::new(0.0, 0.0, 275.0, 50.0)];
-        assert!(rects_close(&copy_bounds(&art), &want), "untold: {untold}, {:?}", copy_bounds(&art));
-    }
+    // Copies of copies: the faces reach 0..175 together, 0..189 with the shadow, and the fill 0..275.
+    let twice = own_fill(vec![shadow(10.0, 0.0, 4.0), transform(json!({"moveH": 100, "copies": 1})), halved()]);
+    let art = crate::evaluate_container(None, &twice).unwrap();
+    let want = [Rect::new(47.25, 0.0, 184.75, 50.0), Rect::new(0.0, 0.0, 275.0, 50.0)];
+    assert!(rects_close(&copy_bounds(&art), &want), "{:?}", copy_bounds(&art));
     let turned = own_fill(vec![shadow(10.0, 0.0, 4.0), halved(), transform(json!({"rotate": 90}))]);
     assert_eq!(crate::outer_effects(&turned).len(), 3);
     let art = crate::evaluate_container(None, &turned).unwrap();
     assert_eq!(shadows_in(&art).len(), 1, "{:?}", shadows_in(&art));
 }
 
-/// A second Transform effect copies the copies of a filled Shaper group that carry crop marks, also where
-/// those marks are not told apart from the shapes.
+/// A second Transform effect copies the copies of a filled Shaper group that carry crop marks, also without
+/// an id.
 #[test]
-fn a_second_transform_copies_a_filled_shaper_group_with_untold_marks() {
-    for untold in [false, true] {
+fn a_second_transform_copies_a_filled_shaper_group_with_marks() {
+    for id in [310, 0] {
         let effects = vec![
             shadow(10.0, 0.0, 4.0),
             fx(crate::CROP_MARKS, json!({})),
@@ -3761,10 +3757,10 @@ fn a_second_transform_copies_a_filled_shaper_group_with_untold_marks() {
         ];
         let mut g = shaper(310, effects);
         g.appearance.items = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).items;
-        g.extras_mut().untold_marks = untold;
+        g.id = NodeId(id);
         let art = crate::evaluate_container(None, &g).unwrap();
-        assert_eq!(art.children().map(Vec::len), Some(2), "untold: {untold}");
-        assert_eq!(shadows_in(&art).len(), 4, "untold: {untold}");
+        assert_eq!(art.children().map(Vec::len), Some(2), "id {id}");
+        assert_eq!(shadows_in(&art).len(), 4, "id {id}");
     }
 }
 

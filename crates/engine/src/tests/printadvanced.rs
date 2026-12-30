@@ -3208,10 +3208,10 @@ fn simulated_character_outlines_do_not_expand_transparent_blends_with_random_key
 }
 
 /// Print makes a group of the keys and steps of a blend that has a Transform effect with Random on in a
-/// key. The marks of the type of the keys stay apart from its shapes, those of the steps do not, and the
-/// fill of a group around the blend does not paint the frames.
+/// key. The marks of the type of the keys and the steps stay apart from its shapes, and the fill of a group
+/// around the blend does not paint the frames.
 #[test]
-fn simulated_character_outlines_keep_the_marks_of_steps_of_converted_blends_untold() {
+fn simulated_character_outlines_keep_the_marks_of_steps_of_converted_blends_apart() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec};
 
     let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
@@ -3231,15 +3231,13 @@ fn simulated_character_outlines_keep_the_marks_of_steps_of_converted_blends_unto
     insert(&mut doc, placed);
 
     let (_, fills) = printed_marks_and_fills(&mut doc, &blue);
-    let (mut blends, mut told_apart) = (0, vec![]);
+    let (mut blends, mut type_kept) = (0, 0);
     doc.layers[0].walk(&mut |n| {
         blends += usize::from(matches!(n.kind, NodeKind::Blend { .. }));
         // The type of the blend prints no simulated ink, so it is not outlined.
-        if matches!(n.kind, NodeKind::Text(_)) {
-            told_apart.push(!n.extras().untold_marks);
-        }
+        type_kept += usize::from(matches!(n.kind, NodeKind::Text(_)));
     });
-    assert_eq!((blends, told_apart), (0, vec![true, false, false, false, true]), "the blend is a group, and its steps are marked");
+    assert_eq!((blends, type_kept), (0, 5), "the blend is a group of its keys and steps");
     assert!(!fills.is_empty(), "the fill paints the letters");
     for fill in fills {
         assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "the fill does not paint the frame: {fill:?}");
