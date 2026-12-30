@@ -3,7 +3,7 @@
 //! available (the bundled and installed ones) and rescanning the installed fonts.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -624,6 +624,8 @@ pub(super) struct PrintedArt {
 #[derive(Default)]
 pub(super) struct PrintedObjects {
     pub ids: HashSet<NodeId>,
+    /// The objects of placed files, and of the symbols and patterns that they draw, by the file's key.
+    pub in_files: HashMap<String, HashSet<NodeId>>,
     /// The art of each placed file that shows, as the document shows it, by the file's key. `None` for
     /// a file that could not be read.
     pub files: BTreeMap<String, Option<Arc<Node>>>,
@@ -776,15 +778,16 @@ pub fn checking_type_edges<T>(on: bool, f: impl FnOnce() -> T) -> T {
 }
 
 /// Text warnings for an output area, including text rasterized before its writer lays it out.
-pub(super) fn export_text_warnings(d: &Document, layers: &[Arc<Node>], areas: &[Rect]) -> Vec<String> {
-    export_text_warnings_in(d, layers, Some(areas))
+/// `hidden`: the hidden objects the output holds.
+pub(super) fn export_text_warnings(d: &Document, layers: &[Arc<Node>], areas: &[Rect], hidden: HiddenArtwork) -> Vec<String> {
+    export_text_warnings_in(d, layers, Some(areas), hidden)
 }
 
 /// The output-area text warning walk, with `None` meaning the entire document and `Some([])`
 /// meaning a selected output with no regions: [`export_type_warnings`], with the Ruby readings
 /// left out to keep the layout bounded. The type in the symbols, patterns and scatter brushes
 /// that the art of placed documents draws counts for the omitted Ruby readings.
-pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
+pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, hidden: HiddenArtwork) -> Vec<String> {
     let _reads = d.nest_placed_reads();
     // Strokes in placed art draw with the brushes of their own file, and the documents placed in
     // the art of stored brushes are mounted too.
@@ -794,7 +797,7 @@ pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas:
         scoped
     });
     let mounted = scoped.as_ref().unwrap_or(d).with_placed_art();
-    type_warnings(Printed { check_ruby: true, ..Printed::new(&mounted) }, layers, areas)
+    type_warnings(Printed { check_ruby: true, hidden, ..Printed::new(&mounted) }, layers, areas)
 }
 
 /// The objects behind production findings. Resource art points to its first visible owner on
@@ -935,8 +938,10 @@ struct Printed<'a> {
     omit_masks: bool,
     /// What applies around the object being walked, without its own effects.
     around: Around<'a>,
-    /// [`PrintedObjects::ids`], while the images are collected.
+    /// The objects that print of the document or placed file being walked, while the images are collected.
     objects: HashSet<NodeId>,
+    /// [`PrintedObjects::in_files`].
+    objects_in_files: HashMap<String, HashSet<NodeId>>,
     /// [`PrintedObjects::files`]: the placed files whose art was walked.
     files: BTreeMap<String, Option<Arc<Node>>>,
     /// Which images in the art being walked draw their pixels, for [`Printed::images`].
@@ -1188,6 +1193,7 @@ impl<'a> Printed<'a> {
             omit_masks: false,
             around: Around::default(),
             objects: HashSet::new(),
+            objects_in_files: HashMap::new(),
             files: BTreeMap::new(),
             pixels: ImagePixels::All,
             painting: true,
@@ -1222,7 +1228,7 @@ impl<'a> Printed<'a> {
             images: self.images.unwrap_or_default().into_values().collect(),
             missing_image: self.missing_image,
             missing_in_effect: self.missing_in_effect,
-            objects: PrintedObjects { ids: self.objects, files: self.files, unshown_files },
+            objects: PrintedObjects { ids: self.objects, in_files: self.objects_in_files, files: self.files, unshown_files },
         }
     }
 
@@ -1495,8 +1501,14 @@ impl<'a> Printed<'a> {
                 let d = self.d;
                 self.files.entry(p.key.clone()).or_insert_with(|| p.art_read(Some(d)).0.map(|read| read.shown_art().clone()));
                 let own = std::mem::replace(&mut self.own, false);
+                // The file's objects have ids of its own, which objects around it can have too.
+                let around = std::mem::take(&mut self.objects);
                 for art in p.art_in(n, Some(self.d)) {
                     self.node(&art, areas);
+                }
+                let in_file = std::mem::replace(&mut self.objects, around);
+                if !in_file.is_empty() {
+                    self.objects_in_files.entry(p.key.clone()).or_default().extend(in_file);
                 }
                 self.own = own;
             }
@@ -1826,7 +1838,9 @@ impl<'a> Printed<'a> {
     fn writes_when_hidden(&self, n: &Node) -> bool {
         match self.hidden {
             HiddenArtwork::Omitted => false,
-            HiddenArtwork::PdfLayers => matches!(n.kind, NodeKind::Layer { .. }),
+            // The layers of symbols, patterns and placed files are not layers of a PDF.
+            HiddenArtwork::PdfLayers => self.own && matches!(n.kind, NodeKind::Layer { .. }),
+            HiddenArtwork::Layers => matches!(n.kind, NodeKind::Layer { .. }),
             HiddenArtwork::Included => true,
         }
     }

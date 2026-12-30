@@ -1479,6 +1479,70 @@ fn a_placed_document_is_vectors_in_every_output() {
     assert!(info.to_string().contains("\"placedDocuments\""), "{info}");
 }
 
+/// A DXF writes a hidden layer in a symbol, switched off, so its warnings count a linked image there of
+/// which only the preview is left.
+#[test]
+fn a_dxf_counts_the_preview_on_a_hidden_layer_in_a_symbol() {
+    let dir = Folder::new("symbol-dxf-hidden-layer");
+    let photo = dir.file("photo.png");
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut s = session();
+    let image = crate::tests_links::place(&mut s, &photo);
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    s.edit("Move the image to a layer in a symbol", |d, _| {
+        let mut layer = Node::layer(d.alloc_id(), "Photo", vectorcraft_doc::LayerColor::Preset(1));
+        *layer.children_mut().unwrap() = vec![d.remove(image)?];
+        let art = Node::group(d.alloc_id(), vec![std::sync::Arc::new(layer)]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: std::sync::Arc::new(art) });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY });
+        d.insert(d.default_layer(), usize::MAX, instance)?;
+        Ok(())
+    })
+    .unwrap();
+    for visible in [true, false] {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let card = doc.symbols.iter_mut().find(|symbol| symbol.name == "Card").unwrap();
+        let layers = std::sync::Arc::make_mut(&mut card.art).children_mut().unwrap();
+        std::sync::Arc::make_mut(&mut layers[0]).visible = visible;
+        let out = s.execute("document.serialize", &json!({"format": "dxf"})).unwrap();
+        assert_eq!(out["linked"].as_array().map(Vec::len), Some(1), "visible layer: {visible}");
+        let warnings = out["warnings"].to_string();
+        assert!(warnings.contains("1 linked image output as its preview"), "visible layer: {visible}: {warnings}");
+    }
+}
+
+/// A placed file shows its art without its hidden layers, so a DXF neither writes a linked image there
+/// nor counts its preview.
+#[test]
+fn a_dxf_leaves_out_the_hidden_layers_of_a_placed_file() {
+    let dir = Folder::new("placed-dxf-hidden-layer");
+    let photo = dir.file("photo.png");
+    for visible in [true, false] {
+        write(&photo, &crate::tests_links::png(600, 300, RED));
+        let card = dir.file(&format!("card-{visible}.vectorcraft"));
+        let mut child = session();
+        crate::tests_links::place(&mut child, &photo);
+        let doc = std::sync::Arc::make_mut(&mut child.doc_mut().unwrap().doc);
+        std::sync::Arc::make_mut(&mut doc.layers[0]).visible = visible;
+        let mut shown = Node::layer(doc.alloc_id(), "Shown", vectorcraft_doc::LayerColor::Preset(1));
+        let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look(BLUE));
+        *shown.children_mut().unwrap() = vec![std::sync::Arc::new(square)];
+        doc.layers.push(std::sync::Arc::new(shown));
+        save(&mut child, &card);
+        std::fs::remove_file(&photo).unwrap();
+
+        let mut s = session();
+        place(&mut s, &card);
+        let out = s.execute("document.serialize", &json!({"format": "dxf"})).unwrap();
+        assert_eq!(out["linked"].as_array().map(Vec::len), visible.then_some(1), "visible layer: {visible}");
+        let warnings = out["warnings"].to_string();
+        assert_eq!(warnings.contains("linked image output as its preview"), visible, "visible layer: {visible}: {warnings}");
+    }
+}
+
 #[test]
 fn a_placed_documents_spot_color_stays_a_spot_color_in_a_cmx_file() {
     let dir = Folder::new("placed-cmx-spot");

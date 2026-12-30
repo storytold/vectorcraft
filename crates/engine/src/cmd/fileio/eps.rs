@@ -613,7 +613,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         }
         enc.add_setting_notes(out.setting_notes);
     }
-    for warning in crate::cmd::fonts::export_text_warnings(doc, &doc.layers, &regions) {
+    for warning in crate::cmd::fonts::export_text_warnings(doc, &doc.layers, &regions, super::export::HiddenArtwork::Omitted) {
         if !enc.warnings.contains(&warning) {
             enc.warnings.push(warning);
         }

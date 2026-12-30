@@ -340,8 +340,12 @@ pub(super) fn raster_art_over_any<'a>(doc: &'a Document, regions: &[craft_geom::
 pub(crate) enum HiddenArtwork {
     /// Hidden objects are left out.
     Omitted,
-    /// PDF writes hidden layers and leaves out other hidden objects.
+    /// PDF writes the hidden layers of the document and leaves out other hidden objects, among them the
+    /// hidden layers in symbols, patterns and placed files.
     PdfLayers,
+    /// DXF and DWG write the hidden layers of the document and those in symbols, and leave out other
+    /// hidden objects.
+    Layers,
     /// Every hidden object is written.
     Included,
 }
@@ -350,7 +354,7 @@ pub(crate) enum HiddenArtwork {
 /// references. Other containers keep their construction inputs, including a clip or trace source.
 fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
     let layer = matches!(node.kind, NodeKind::Layer { .. });
-    if !node.visible && hidden != HiddenArtwork::Included && !(layer && hidden == HiddenArtwork::PdfLayers) {
+    if !node.visible && hidden != HiddenArtwork::Included && !(layer && matches!(hidden, HiddenArtwork::PdfLayers | HiddenArtwork::Layers)) {
         return None;
     }
     if hidden == HiddenArtwork::Included || !(layer || matches!(node.kind, NodeKind::Group { .. })) {
@@ -817,7 +821,7 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
     ) -> bool {
         let written = match hidden {
             HiddenArtwork::Omitted => false,
-            HiddenArtwork::PdfLayers => matches!(n.kind, NodeKind::Layer { .. }),
+            HiddenArtwork::PdfLayers | HiddenArtwork::Layers => matches!(n.kind, NodeKind::Layer { .. }),
             HiddenArtwork::Included => true,
         };
         if !(n.visible || shown || written) {

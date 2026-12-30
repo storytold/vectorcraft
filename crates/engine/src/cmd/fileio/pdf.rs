@@ -859,7 +859,8 @@ pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
 fn text_warnings(cmd: &str, doc: &Document, p: &Value) -> Result<Vec<String>> {
     let opts = options(cmd, doc, p)?;
     let areas = vectorcraft_pdf::page_art_areas(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
-    Ok(crate::cmd::fonts::export_text_warnings(doc, &pdf_art(doc, &opts.settings).layers, &areas))
+    let hidden = hidden_artwork(cmd, doc, &opts)?;
+    Ok(crate::cmd::fonts::export_text_warnings(doc, &pdf_art(doc, &opts.settings).layers, &areas, hidden))
 }
 
 /// Those of the warnings `all` about previews of linked files
@@ -888,8 +889,7 @@ fn page_regions(doc: &Document, opts: &PdfOptions) -> Vec<craft_geom::Rect> {
 
 /// The hidden objects that a PDF of `doc` with `opts` writes.
 fn hidden_artwork(cmd: &str, doc: &Document, opts: &PdfOptions) -> Result<super::export::HiddenArtwork> {
-    let layers = vectorcraft_pdf::writes_hidden_layers(doc, opts).map_err(|e| pdf_error(cmd, e))?;
-    Ok(if layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted })
+    super::super::rasterfx::pdf_hidden_artwork(doc, opts).map_err(|e| pdf_error(cmd, e))
 }
 
 /// [`encode`] the pages of `doc`, carrying `native()` as the editing data (a `.ai` file: the
@@ -1003,6 +1003,7 @@ fn encode_carrying_at(
     let regions = page_regions(doc, &opts);
     let art = pdf_art(doc, &set);
     let hidden = hidden_artwork(cmd, doc, &opts)?;
+    let _written = super::super::rasterfx::WrittenHidden::enter(hidden);
     // Count the type the pages draw, leaving out hidden type the file doesn't write.
     let substituted = crate::cmd::fonts::substitution_warning(&art, &art.layers, Some(&regions), hidden);
     // The flattener and the pages prepare the raster effects of more art than the pages show (the

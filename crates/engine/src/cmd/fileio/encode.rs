@@ -2159,8 +2159,9 @@ fn drawn_previews(enc: &Encoded, doc: &Document, format: &str, all: Vec<String>)
         // These files hold no images.
         "txt" | "hpgl" | "cmx" => return vec![],
         "dxf" | "dwg" if enc.linked.is_empty() => return vec![],
-        // Hidden layers are written, switched off.
-        "dxf" | "dwg" => HiddenArtwork::PdfLayers,
+        // Hidden layers are written, switched off, also those in symbols. The art of a placed file is
+        // read without its hidden layers.
+        "dxf" | "dwg" => HiddenArtwork::Layers,
         _ => HiddenArtwork::Omitted,
     };
     crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), hidden)

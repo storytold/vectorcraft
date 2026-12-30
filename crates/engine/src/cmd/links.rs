@@ -3818,13 +3818,13 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
         let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
         let designs = d.graph_designs.iter_mut().map(|g| &mut g.art);
         for n in symbols.chain(designs).chain(d.patterns.iter_mut().flat_map(|p| &mut p.art)) {
-            drop_masks_outside_images(&whole, Arc::make_mut(n), images);
+            drop_masks_outside_images(&whole, hidden, Arc::make_mut(n), images);
         }
     };
     resources(&mut bare, &mut vec![]);
     let (mut nodes, mut images) = (masked.nodes, vec![]);
     for n in &mut nodes {
-        drop_masks_outside_images(&whole, n, &mut images);
+        drop_masks_outside_images(&whole, hidden, n, &mut images);
     }
     // Only the images in the resources that the remaining art uses are written.
     let used = gather(&bare, nodes, true);
@@ -3842,20 +3842,24 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
 
 /// Take the opacity masks out of `n` (an object of `d`) and its members, except those inside an
 /// object that SVG Tiny 1.2 preparation draws into an image or a halftone. Those objects are added
-/// to `images`.
-fn drop_masks_outside_images(d: &Document, n: &mut Node, images: &mut Vec<Node>) {
+/// to `images`. `hidden`: the file keeps hidden layers and objects.
+fn drop_masks_outside_images(d: &Document, hidden: bool, n: &mut Node, images: &mut Vec<Node>) {
     use vectorcraft_render::effects::addons::halftone::has_halftone;
 
-    fn drop_in(d: &Document, n: &mut Node, shown: bool, baked: bool, images: &mut Vec<Node>) {
+    fn drop_in(d: &Document, hidden: bool, n: &mut Node, (shown, baked): (bool, bool), images: &mut Vec<Node>) {
         use super::rasterfx::{bakes_whole, tiny_svg_image, tiny_svg_paint_image};
 
         if n.extras().mask.is_some() {
             n.extras_mut().mask = None;
         }
-        // Hidden objects become no images. Their halftones are made.
-        let shown = shown && n.visible;
+        // Hidden objects that the file leaves out become no images. Their halftones are made.
+        let shown = shown && (n.visible || hidden);
         let baked = baked || bakes_whole(n);
-        if has_halftone(n) || shown && tiny_svg_image(d, n, baked) {
+        // Preparation looks at hidden objects as shown ones.
+        let visible = std::mem::replace(&mut n.visible, true);
+        let image = shown && tiny_svg_image(d, n, baked);
+        n.visible = visible;
+        if has_halftone(n) || image {
             images.push(n.clone());
             return;
         }
@@ -3866,10 +3870,10 @@ fn drop_masks_outside_images(d: &Document, n: &mut Node, images: &mut Vec<Node>)
         // such a member is an image source as a whole ([`tiny_svg_image`]).
         let shown = shown && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
         for c in n.children_mut().into_iter().flatten() {
-            drop_in(d, Arc::make_mut(c), shown, baked, images);
+            drop_in(d, hidden, Arc::make_mut(c), (shown, baked), images);
         }
     }
-    drop_in(d, n, true, false, images);
+    drop_in(d, hidden, n, (true, false), images);
 }
 
 /// `n` (an object of `d`) as the SVG writer writes it, or `None` when it writes none of it: a

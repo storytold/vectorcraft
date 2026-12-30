@@ -322,14 +322,15 @@ fn encode_flattening(
     let regions: Option<Vec<craft_geom::Rect>> =
         chosen.then(|| boards.iter().flatten().filter_map(|b| doc.artboards.get(*b)).map(|a| a.rect).collect());
     let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
+    let _written = crate::cmd::rasterfx::WrittenHidden::enter(hidden);
     // Linked images written as links are checked where they are written.
     if !links && !warnings.is_empty() {
         let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
         warnings = crate::cmd::fonts::drawn_preview_warnings(&warnings, over.as_ref().unwrap_or(doc), &[], None, hidden);
     }
-    // Inspect original visible text before effects are flattened. Some SVG export paths turn
-    // type into pixels, bypassing the lower-level text writer's omission warning.
-    let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref());
+    // Inspect the original text that the file holds before effects are flattened. Some SVG export
+    // paths turn type into pixels, bypassing the lower-level text writer's omission warning.
+    let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref(), hidden);
     use crate::cmd::rasterfx::{BLENDS_LOST, contour_counts, contour_warnings, rasterize_band_warning};
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
     use vectorcraft_render::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};

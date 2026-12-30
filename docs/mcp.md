@@ -3480,7 +3480,8 @@ own art: one stained by its fill; one scaled while the symbol has strokes (their
 scaled while it has effects, brushes or live objects; and every instance of a symbol with pattern paints or unlinked
 opacity masks (those stay on the page). `hiddenLayers: true` keeps hidden layers and objects, not displayed
 (`display="none"`); `document.save` and the CLI's `convert` keep them unless told otherwise, other exports leave
-them out, and they reopen hidden. An object's own data (`object.setProps {data: {pivot: "100,180"}}`) is written as
+them out, and they reopen hidden. Their raster effects that SVG has no filter for become images, as those of shown
+art do. An object's own data (`object.setProps {data: {pivot: "100,180"}}`) is written as
 `data-*` attributes (`data-pivot="100,180"`), and an SVG's `data-*` attributes come in as it. Attributes in other applications' XML namespaces
 (`plotter:pen="2"`) come in on their objects too and are written back, each namespace declared once on the root. A `preserveEditing` SVG carries the native document (CDATA in `<metadata>`) and a hash of the
 markup around it: if edits outside metadata invalidate that hash, `document.open` reads it as plain SVG and says so in
@@ -3972,8 +3973,8 @@ document's raster effects resolution, clipped the same way (a CMYK image when ev
 document, every point is Gray; the Output settings convert it as they convert any CMYK image).
 `createLayers` writes each layer and sublayer (template layers are left out) as a PDF layer, an optional content group
 named as the layer and listed under its parent layer's: hidden layers are off (their art is written, for the reader to
-show), non-printing ones have `/PrintState /OFF` and locked ones are locked. It needs PDF 1.5 or later (at 1.4 it
-warns), and the file reopens with those layers and sublayers. The `/BBox` of a layer's form is the box of the art that the
+show, with its raster effects as images), non-printing ones have `/PrintState /OFF` and locked ones are locked. It needs
+PDF 1.5 or later (at 1.4 it warns), and the file reopens with those layers and sublayers. The `/BBox` of a layer's form is the box of the art that the
 layer shows on the page, in whole units of the page. It is all of the page or bleed area, within the clips around the layer,
 when the layer shows no art or the bounds of its art aren't certain. A `.ai` file writes them unless `createLayers` is false,
 so apps that read its PDF part find the layers, hidden ones included; hidden objects aren't in the PDF part.

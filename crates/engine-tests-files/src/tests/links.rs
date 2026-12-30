@@ -3574,6 +3574,12 @@ fn confined_svg_output_checks_the_images_drawn_for_pixel_effects() {
             assert!(!text.contains(&photo), "{p}: {text}");
         }
     }
+    // So does the file that keeps the image hidden.
+    s.execute("object.hide", &json!({"ids": [a.0]})).unwrap();
+    let kept = json!({"format": "svg", "images": "link", "hiddenLayers": true});
+    let text = svg_text(&confine(roots.as_ref(), || s.execute("document.serialize", &kept)).unwrap());
+    assert!(text.contains("display=\"none\"") && !text.contains(&photo), "{text}");
+    s.execute("object.showAll", &json!({})).unwrap();
     // Without the effect, the image names its file.
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
     s.execute("effect.remove", &json!({"index": 0})).unwrap();
