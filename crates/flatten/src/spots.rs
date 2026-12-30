@@ -2,7 +2,9 @@
 //! painted with spot inks, each ink in an image of its own colorized with its swatch
 //! ([`vectorcraft_doc::NodeExtras::colorize`]), multiplied over an image of the process colors.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_image_codecs::{ChannelLayout, SampleType};
@@ -23,6 +25,7 @@ use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 use definitions::{Definitions, Question};
 use repainted::{copy_symbols, leaves_mixes};
 
+use crate::apply::{MAX_STEP_NODES, any_drawn_member};
 use crate::inks::{InkPixels, divided};
 use crate::options::FlattenOptions;
 
@@ -79,7 +82,8 @@ impl FlattenedSpots {
         let conflicting_plates = *conflict;
         let registration = conflicting_plates || !separated.is_empty();
         let on_process_plates = registration.then(|| REGISTRATION.to_owned()).into_iter().collect();
-        let mut found = Found { converted: Some(converted), on_process_plates, ..Default::default() };
+        let step_objects_left = Rc::new(Cell::new(MAX_STEP_NODES));
+        let mut found = Found { converted: Some(converted), on_process_plates, step_objects_left, ..Default::default() };
         if !found.visit(d, art, true) {
             // The visit stopped before it saw all of the art.
             let mixed = paints_spots(d, art, Some(converted), !separated.is_empty());
@@ -349,7 +353,9 @@ impl Spots {
         }
         let on_process_plates: BTreeSet<String> = separate.into_iter().flatten().filter(|name| spot_color(d, name).is_none()).cloned().collect();
         let definitions = (!on_process_plates.is_empty()).then(|| Definitions::new(d));
-        let mut found = Found { separate, any_mode: separate.is_some_and(|s| !s.is_empty()), on_process_plates, definitions, ..Default::default() };
+        let any_mode = separate.is_some_and(|s| !s.is_empty());
+        let step_objects_left = Rc::new(Cell::new(MAX_STEP_NODES));
+        let mut found = Found { separate, any_mode, on_process_plates, definitions, step_objects_left, ..Default::default() };
         found.visit(d, art, true).then_some(())?;
         let mut other_spots: Vec<String> = vec![];
         if found.registration {
@@ -765,6 +771,8 @@ struct Found<'a> {
     needs_plates: bool,
     /// Whether a fill, stroke, character or image color overprints.
     overprints: bool,
+    /// How many more objects [`Self::members`] looks at in the steps of blends.
+    step_objects_left: Rc<Cell<usize>>,
 }
 
 impl Found<'_> {
@@ -864,7 +872,18 @@ impl Found<'_> {
                 NodeKind::Image(_) => self.image(d, n),
                 _ => true,
             };
-        shown && n.children().is_none_or(|ch| ch.iter().all(|c| self.visit(d, c, false)))
+        shown && self.members(d, n)
+    }
+
+    /// [`Self::visit`] for the members of `n`. The steps of a blend also draw the hidden objects and the
+    /// guides in its keys ([`any_drawn_member`]). `false` too past [`Self::step_objects_left`].
+    fn members(&mut self, d: &Document, n: &Node) -> bool {
+        if !matches!(n.kind, NodeKind::Blend { .. }) {
+            return n.children().is_none_or(|ch| ch.iter().all(|c| self.visit(d, c, false)));
+        }
+        let left = Rc::clone(&self.step_objects_left);
+        let found = RefCell::new(self);
+        !any_drawn_member(n, |c| !found.borrow_mut().visit(d, c, false), &left)
     }
 
     fn item(&mut self, d: &Document, item: &AppearanceItem) -> bool {

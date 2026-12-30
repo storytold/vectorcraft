@@ -617,16 +617,20 @@ fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<R
         n.appearance.items.iter_mut().for_each(|row| row.effects_mut().retain(|e| effects::is_raster(&e.id)));
         n.children_mut().into_iter().flatten().for_each(|c| keep_raster_effects(Arc::make_mut(c)));
     }
-    // An object with an opacity mask shows transparency whatever its mask holds.
-    fn symbols_in(n: &Node) -> HashSet<&str> {
-        if !n.visible {
-            return HashSet::new();
-        }
-        match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } => HashSet::from([symbol.as_str()]),
-            NodeKind::Text(t) => t.runs.iter().filter_map(|run| run.inline.as_ref()).map(|inline| inline.symbol.as_str()).collect(),
-            _ => n.children().into_iter().flatten().flat_map(|c| symbols_in(c)).collect(),
-        }
+    // The symbols that `n` draws, also those in the steps of blends, which show hidden keys. An object with an
+    // opacity mask shows transparency whatever its mask holds.
+    fn symbols_in(n: &Node) -> HashSet<String> {
+        let names = std::cell::RefCell::new(HashSet::new());
+        let note = |n: &Node| {
+            match &n.kind {
+                NodeKind::SymbolInstance { symbol, .. } => names.borrow_mut().extend([symbol.clone()]),
+                NodeKind::Text(t) => names.borrow_mut().extend(t.runs.iter().filter_map(|run| Some(run.inline.as_ref()?.symbol.clone()))),
+                _ => {}
+            }
+            false
+        };
+        any_shown(n, &note, &Cell::new(MAX_STEP_NODES));
+        names.into_inner()
     }
     let shows_transparency = |n: &Node| {
         let mut n = n.clone();
@@ -644,7 +648,7 @@ fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<R
     loop {
         let before = clear.len();
         for (name, inner) in &holds {
-            if !inner.is_disjoint(&clear) {
+            if inner.iter().any(|symbol| clear.contains(symbol.as_str())) {
                 clear.insert(*name);
             }
         }
@@ -652,7 +656,8 @@ fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<R
             break;
         }
     }
-    let see_through = |(n, reach): (&Arc<Node>, &Option<Rect>)| reach.is_some() && (shows_transparency(n) || !symbols_in(n).is_disjoint(&clear));
+    let shows_clear = |n: &Node| symbols_in(n).iter().any(|symbol| clear.contains(symbol.as_str()));
+    let see_through = |(n, reach): (&Arc<Node>, &Option<Rect>)| reach.is_some() && (shows_transparency(n) || shows_clear(n));
     let see_through: Vec<bool> = roots.iter().zip(reaches).map(see_through).collect();
     let mut flattened = see_through.clone();
     // A cancelled sweep leaves the order as it is: the plan stops before it is used.
@@ -5594,8 +5599,8 @@ pub(super) fn hidden_keys_draw(n: &Node, counts: &dyn Fn(&Node) -> bool) -> bool
     draws(n, counts, &mut left)
 }
 
-/// Most objects that [`hidden_keys_draw`], [`reads_backdrop`], [`setting_changes_art`] and
-/// [`shows_overprint`] look at in the steps of blends.
+/// Most objects that [`hidden_keys_draw`], [`reads_backdrop`], [`setting_changes_art`],
+/// [`shows_overprint`] and [`crate::spots`] look at in the steps of blends.
 pub(super) const MAX_STEP_NODES: usize = 1_000_000;
 
 /// Whether `counts` holds for `n` or an object it draws. The walk skips compound path members and
@@ -7557,6 +7562,51 @@ mod tests {
             let note = || note_past_shared_limit(&d, &roots, &reaches, &[false; 2], &mut incomplete, &FlattenOptions::default());
             effects::with_repeater_allowance(cost, note);
             assert_eq!(incomplete, expected, "opacity: {opacity}, nested: {nested}");
+        }
+    }
+
+    /// An object whose only transparency is in the symbol of a hidden blend key takes the room for one
+    /// distorted Repeater before an opaque object under it when the step of the blend copies that key. It does
+    /// not when the step copies the other key, nor when the hidden instance is in a group.
+    #[test]
+    fn see_through_symbols_of_hidden_blend_keys_take_the_shared_limit_first() {
+        // The symbol and the visibility of each key. The one step copies the second.
+        let (hidden_clear, solid) = (("Clear", false), ("Solid", true));
+        for (what, blended, keys, expected) in [
+            ("opaque hidden keys", true, [("Solid", false); 2], [false, true]),
+            ("see-through hidden keys", true, [hidden_clear; 2], [true, false]),
+            ("a step of the hidden key", true, [solid, hidden_clear], [true, false]),
+            ("a step of the opaque key", true, [hidden_clear, solid], [false, true]),
+            ("a group", false, [solid, hidden_clear], [false, true]),
+        ] {
+            let mut d = Document::new(100.0, 100.0);
+            let ([first, second], cost) = distorted_repeaters(&mut d);
+            for (name, opacity) in [("Clear", 0.5), ("Solid", 1.0)] {
+                let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 60.0, 80.0, 80.0)), Appearance::default_art());
+                art.opacity = opacity;
+                d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+            }
+            let children = keys.map(|(symbol, visible)| {
+                let kind = NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY };
+                let mut key = Node::new(d.alloc_id(), kind);
+                key.visible = visible;
+                Arc::new(key)
+            });
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+            let kind = if blended {
+                NodeKind::Blend { children: children.to_vec(), spec: Box::new(spec) }
+            } else {
+                NodeKind::Group { children: children.to_vec(), clip: false }
+            };
+            let holder = Node::new(d.alloc_id(), kind);
+            let group = Node::group(d.alloc_id(), vec![Arc::new(second), Arc::new(holder)]);
+            let roots = [first, group].map(Arc::new);
+
+            let mut incomplete = [false; 2];
+            let reaches = roots.each_ref().map(|n| reach(n));
+            let note = || note_past_shared_limit(&d, &roots, &reaches, &[false; 2], &mut incomplete, &FlattenOptions::default());
+            effects::with_repeater_allowance(cost, note);
+            assert_eq!(incomplete, expected, "{what}");
         }
     }
 
