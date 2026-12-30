@@ -1,4 +1,4 @@
-use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, rule, uncut, unique_name, without_ids};
+use super::convert::{CLIP_NOT_CUT, aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, rule, uncut, unique_name, without_ids};
 use super::filter_budget::{Count, Outcomes, Past};
 use super::layers::{Background, filter_names};
 use super::prepass::{Label, UNCLIPPED, link};
@@ -1135,7 +1135,10 @@ impl Importer {
         if let Some(n) = self.clip_type(cp, ts) {
             return Some(n);
         }
-        let mut shapes = clip_shapes(cp, ts, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp));
+        let (mut shapes, cut) = clip_shapes(cp, ts, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp));
+        if !cut {
+            self.warn(CLIP_NOT_CUT.into());
+        }
         let id = cp.id().to_string();
         if shapes.len() == 1 {
             let (bp, r) = shapes.pop()?;

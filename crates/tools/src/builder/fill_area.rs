@@ -332,11 +332,19 @@ pub(super) fn shows_through(mask: &Area, p: Point, dir: craft_geom::Vec2) -> boo
 /// on its edge ([`shows_through`]), so a hidden part of an outline does not close an area. A
 /// subpath with more segments or crossings than [`po::addons::pathtools::crossings_on`] takes is
 /// left out of the shape and goes whole to `unresolved`, since the part of it that shows is not
-/// known. None when nothing of the rest is inside.
+/// known. So do the closed subpaths when they cross the mask too often to be cut. None when nothing of
+/// the rest is inside.
 pub(super) fn clip_to(shape: po::Shape, filled: bool, mask: &Area, unresolved: &mut Vec<PathData>) -> Option<po::Shape> {
-    clip_to_with(shape, filled, mask, unresolved, |path, own, around| Ok(po::boolean(path, own, around, mask.rule, po::BoolOp::Intersect)))
-        .ok()
-        .flatten()
+    let mut refused = None;
+    let cut = clip_to_with(shape, filled, mask, unresolved, |path, own, around| {
+        let shown = po::try_boolean(path, own, around, mask.rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION);
+        Ok(shown.unwrap_or_else(|_| {
+            refused = Some(path.clone());
+            PathData::default()
+        }))
+    });
+    unresolved.extend(refused);
+    cut.ok().flatten()
 }
 
 /// Cut to the mask using the caller's closed-contour intersection of a path, filled with its rule,

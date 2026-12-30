@@ -1,7 +1,7 @@
 //! What an import warning says about the file: that it holds something the document doesn't, or
 //! only how the document holds it.
 
-use super::{colors, files, variables};
+use super::{colors, convert, files, variables};
 
 /// A part of the text of each warning that says the file has something the document left out or
 /// changed. Writing the document over the file loses that.
@@ -15,6 +15,7 @@ const LOSSES: &[&str] = &[
     " in a clip path ignored",
     "nested mask on ",
     "clip paths nested more than ",
+    convert::CLIP_NOT_CUT,
     "isn't supported; drawn without it",
     " counts by its luminance",
     ": focal radius ignored",

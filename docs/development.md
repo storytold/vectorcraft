@@ -770,9 +770,20 @@ None of these rules reads code that only test builds have, and none follows a se
 
 ### Shapes a boolean operation refuses
 
-`craft_pathops::boolean` gives an empty path for shapes that cross too often to combine, and `area` gives 0 for a path it cannot resolve. A check such as `po::area(&po::boolean(&art, rule, &region, rule, BoolOp::Intersect), rule) > 1e-6` then takes art that covers the region for art away from it.
+`craft_pathops::boolean` gives an empty path for shapes that cross too often to combine, and `area` gives 0 for a path it cannot resolve. A check such as `po::area(&po::boolean(&art, rule, &region, rule, BoolOp::Intersect), rule) > 1e-6` then takes art that covers the region for art away from it. `po::boolean(&art, rule, &region, rule, BoolOp::Difference).is_empty()` takes it for art that the region covers.
 
-- `refused-boolean` reports `area` of a `boolean` or `boolean_n` in the code that ships, written as its argument or through one local. Use `try_boolean` or `try_boolean_n` with `try_area`, and decide what the error means: a command that changes art stops with it and leaves the document as it was, and a check that must not lose art takes the shapes to overlap. The rule does not follow a second local, a parameter or a helper, and it does not report a result tested with `is_empty`, so check for those in review. Where the shapes cannot be refused, write `// test-lint: allow refused-boolean <reason>` on the line above.
+- `refused-boolean` reports the result of a `boolean` or `boolean_n` in the code that ships, directly or through one local, as an argument of `area` or `nonempty`, and before `.is_empty()`, `.subpaths.is_empty()`, `.bounds().is_some()` and `.bounds().is_none()`. Use `try_boolean` or `try_boolean_n` with `try_area`, and decide what the error means: a command that changes art stops with it and leaves the document as it was, and a check that must not lose art takes the shapes to overlap. The rule does not follow a second local, a parameter, a helper or a value that a branch gives, so check for those in review. Where the shapes cannot be refused, write `// test-lint: allow refused-boolean <reason>` on the line above.
+
+### Looks and members that another object takes
+
+A Transform effect with Random on takes its shares from the id of its object, and an object in an Intertwine group, a live object or a compound path has raised areas, text wrap options or a look from that container.
+
+- `unsettled-look` reads the code that ships in `crates/doc`, `crates/effects`, `crates/eps`, `crates/flatten`, `crates/pdf`, `crates/render` and `crates/svg`. It reports `a.appearance = b.appearance.clone()` and `a.appearance = std::mem::take(&mut b.appearance)` in a function that also calls `alloc_id` or `reid`. A call to `settle_appearance`, `settle_own` or `settle_deep` before the assignment in the same function exempts it. Settle the appearance using the source object's ID so the new object draws the same. The rule does not check which object gets the new id. It does not find an appearance taken through a local or in the fields of a new object, or an id from another function. The commands of the engine are not read, because an object that a command makes takes shares of its own.
+- `unsettled-members` reads the commands of `crates/engine`. It reports a `remove_many` whose objects the code uses, in a function that does not call
+  `intertwine::settle_members`. The statements `d.remove_many(&ids)?;`, `let _ = d.remove_many(&ids)?;` and `_ = d.remove_many(&ids)?;` discard the
+  removed objects and are exempt. The rule does not check the order of the calls, and it does not find objects taken with `remove`.
+
+Where the object has no such effect or cannot come from such a container, write `// test-lint: allow <rule> <reason>` on the line above.
 
 ### Files copied in memory
 
@@ -863,6 +874,7 @@ When nothing the user can see is lost, or another command warned already, write 
 | `io::file_url` in `ui-egui` and `ui-dialogs`, for a file to open in the browser | `io::save::view_written` in `ui-egui`, which opens a written file only for a person; a dialog leaves the opening to `ui-egui` |
 | `panels::color_key()` and `vectorcraft_render::color_settings_key(cms)` in `ui-egui` and `ui-dialogs`, for the key of a picture of art | `panels::picture_key()`, or `panels::picture_key_of(cms)` for a picture in the colors of its own document, which also change when a plug-in is installed or removed. Add `panels::definitions(doc)` where the art can draw symbols, patterns, brushes or images by name, and `panels::node_version(node)` for the object. `COLOR_KEYS` in the same file lists the keys that stay as they are: those of colors, paints and outlines, and those with the plug-ins beside the color settings |
 | `RandomState::new`, `RandomState::default` of the standard library | `getrandom::fill` or `getrandom::u64`. In the web app `RandomState` has the same keys at each load, and it reports no error when the system has no random numbers |
+| `LinkBase::default()`, and the encoders of `fileio` without a base: `encode`, `encode_all`, `encode_with_notes`, `encode_with_warnings` and `pdf::encode` | `encode_all_with_base` and the others that take a base, with `LinkBase::of(st)`, or with `LinkBase::file(path)` for a file that is not open. Without a base, a linked file is not looked for beside the document, and the output gets its preview |
 
 The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
 

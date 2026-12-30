@@ -3721,12 +3721,15 @@ fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
                     }
                 }
             } else {
-                let inside = po::boolean(&tp, tr, &cpath, crule, BoolOp::Intersect);
-                let outside = po::boolean(&tp, tr, &cpath, crule, BoolOp::Difference);
-                if inside.is_empty() || outside.is_empty() {
-                    continue;
+                let part = |op: BoolOp| po::try_boolean(&tp, tr, &cpath, crule, op, po::DEFAULT_PRECISION);
+                match part(BoolOp::Intersect).and_then(|inside| Ok((inside, part(BoolOp::Difference)?))) {
+                    Ok((inside, outside)) if inside.is_empty() || outside.is_empty() => continue,
+                    Ok((inside, outside)) => vec![outside, inside],
+                    Err(e) => {
+                        failed.get_or_insert(e.to_string());
+                        continue;
+                    }
                 }
-                vec![outside, inside]
             };
             let mut role = n.clone();
             super::object::mark_replacement(d, &[t], &mut role);

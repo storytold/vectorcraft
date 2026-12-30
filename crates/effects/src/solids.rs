@@ -1601,8 +1601,9 @@ fn cut(s: &Facet, c: &[Point], wall: &Facet, outline: &[Point], turn: f64) -> Op
 
 /// Curved outline `outline` of a face with polygon `c`, cut along the line where `values` (one per
 /// point of `c`, varying linearly along each edge) is 0, keeping the side where `sign` times them is
-/// at least 0. `None` when the line does not cross `c` at two points, nothing is left, or the cut
-/// takes more steps than are left for 3D geometry ([`spend_boolean_work`]).
+/// at least 0. `None` when the line does not cross `c` at two points, nothing is left, the outline is
+/// too complex to cut, or the cut takes more steps than are left for 3D geometry
+/// ([`spend_boolean_work`]).
 fn clip_to_side(outline: &PathData, c: &[Point], values: &[f64], sign: f64) -> Option<PathData> {
     let mut crossings = vec![];
     for (j, (&a, &va)) in c.iter().zip(values).enumerate() {
@@ -1636,7 +1637,8 @@ fn clip_to_side(outline: &PathData, c: &[Point], values: &[f64], sign: f64) -> O
     if !spend_boolean_work([outline, &side]) {
         return None;
     }
-    let kept = craft_pathops::boolean(outline, FillRule::NonZero, &side, FillRule::NonZero, BoolOp::Intersect);
+    let precision = craft_pathops::DEFAULT_PRECISION;
+    let kept = craft_pathops::try_boolean(outline, FillRule::NonZero, &side, FillRule::NonZero, BoolOp::Intersect, precision).ok()?;
     kept.bounds().is_some().then_some(kept)
 }
 
