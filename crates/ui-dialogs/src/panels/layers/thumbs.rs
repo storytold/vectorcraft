@@ -56,13 +56,34 @@ pub fn retain_open(ctx: &egui::Context, uids: &[u64]) {
     link_thumbnails(ctx).retain(ctx, |key| uids.contains(&key.uid));
 }
 
-/// The version of `node`'s picture in `doc`: the node's identity, since an unchanged node keeps its
-/// `Arc` allocation and an edited one gets another, the paper it is drawn on, and whether `doc` is a
-/// CMYK document, whose nodes are drawn through ink planes, plus the active color settings,
-/// profiles and stroke trimming, and Document Setup › Don't Fill Open Paths.
-fn node_revision(doc: &Document, node: &Arc<Node>, request: &ThumbRequest, paper: Option<[u8; 4]>, trim: u64) -> Revision {
+/// The version of `node`'s picture in `doc`: the node's version
+/// ([`crate::panels::node_version`]), the paper it is drawn on, and whether `doc` is a
+/// CMYK document, whose nodes are drawn through ink planes, plus what the node draws by name
+/// ([`Drawing`]), the active color settings, profiles, plug-ins and stroke trimming, and
+/// Document Setup › Don't Fill Open Paths.
+fn node_revision(doc: &Document, node: &Arc<Node>, request: &ThumbRequest, paper: Option<[u8; 4]>, drawing: &Drawing) -> Revision {
     let drawn = (doc.color_mode == ColorMode::Cmyk, doc.setup.dont_fill_open_paths);
-    Revision::of(&(Arc::as_ptr(node) as usize, request.side, paper, drawn, crate::panels::color_key(), trim))
+    let by_name = (drawing.definitions, crate::panels::picture_key());
+    Revision::of(&(crate::panels::node_version(node), request.side, paper, drawn, by_name, drawing.trim))
+}
+
+/// What the thumbnails of one document's rows are drawn with, found once for a source.
+struct Drawing {
+    /// The version of the document's symbols, patterns, brushes, images and swatches, which rows draw by name.
+    definitions: u64,
+    /// The stroke trimming cache key, whose low bit is the render setting.
+    trim: u64,
+}
+
+impl Drawing {
+    fn of(doc: &Arc<Document>) -> Self {
+        Self { definitions: crate::panels::definitions(doc), trim: trim_key() }
+    }
+
+    /// Whether strokes are trimmed at inner joins.
+    fn trims(&self) -> bool {
+        self.trim & 1 != 0
+    }
 }
 
 /// White paper, which the Layers panel's thumbnails show art on, as the Symbols panel's do.
@@ -70,8 +91,8 @@ const PAPER: [u8; 4] = [255, 255, 255, 255];
 
 /// What document `st`'s Layers panel thumbnails show art on: white paper, or nothing (`None`, so the
 /// panel's checkerboard shows through) while the canvas shows the transparency grid.
-pub fn layer_paper(st: &vectorcraft_engine::DocState) -> Option<[u8; 4]> {
-    (!crate::canvas::shows_transparency_grid(st)).then_some(PAPER)
+pub fn layer_paper(st: &vectorcraft_engine::DocState, default: bool) -> Option<[u8; 4]> {
+    (!crate::canvas::shows_transparency_grid(st, default)).then_some(PAPER)
 }
 
 /// Where the Layers panel's thumbnails come from: the rows of document `doc`.
@@ -81,8 +102,7 @@ pub struct LayerThumbs<'a> {
     budget_id: egui::Id,
     doc: &'a Arc<Document>,
     paper: Option<[u8; 4]>,
-    /// The stroke trimming cache key, whose low bit is the render setting.
-    trim: u64,
+    drawing: Drawing,
 }
 
 /// Limit work started here, even when egui runs more than one pass in a frame. A render already
@@ -103,7 +123,7 @@ impl<'a> LayerThumbs<'a> {
     pub fn new(ctx: &egui::Context, doc: &'a Arc<Document>, paper: Option<[u8; 4]>) -> Self {
         let frame = ctx.cumulative_frame_nr();
         let budget_id = egui::Id::unique(("vc-layer-thumb-budget", ctx.viewport_id()));
-        Self { ctx: ctx.clone(), frame, budget_id, doc, paper, trim: trim_key() }
+        Self { ctx: ctx.clone(), frame, budget_id, doc, paper, drawing: Drawing::of(doc) }
     }
 
     /// The node of the row `key` names, when it has a picture of its own to show.
@@ -132,12 +152,12 @@ impl<'a> LayerThumbs<'a> {
         // The web host runs its queue inline, so use its existing per-pass limit there.
         if cfg!(target_arch = "wasm32") {
             let light = light_row(&node, None, self.doc);
-            return render(node, self.doc.clone(), request, light, self.paper, self.trim & 1 != 0);
+            return render(node, self.doc.clone(), request, light, self.paper, self.drawing.trims());
         }
         let in_budget = self.with_budget(|budget| budget.spent_ms < SYNC_THUMB_MS && budget.rendered < SYNC_THUMB_COUNT);
         let light = in_budget && light_row(&node, None, self.doc);
         let start = light.then(&now_ms);
-        let thumbnail = render(node, self.doc.clone(), request, light, self.paper, self.trim & 1 != 0);
+        let thumbnail = render(node, self.doc.clone(), request, light, self.paper, self.drawing.trims());
         if let Some(start) = start {
             let duration = (now_ms() - start).max(0.0);
             self.with_budget(|budget| {
@@ -151,7 +171,7 @@ impl<'a> LayerThumbs<'a> {
 
 impl ThumbSource<LayerThumb<RowId>> for LayerThumbs<'_> {
     fn revision(&self, key: &LayerThumb<RowId>, request: &ThumbRequest) -> Revision {
-        self.node(key).map_or_else(Revision::default, |n| node_revision(self.doc, &n, request, self.paper, self.trim))
+        self.node(key).map_or_else(Revision::default, |n| node_revision(self.doc, &n, request, self.paper, &self.drawing))
     }
 
     fn render(&self, key: &LayerThumb<RowId>, request: &ThumbRequest) -> ThumbRender {
@@ -164,27 +184,26 @@ impl ThumbSource<LayerThumb<RowId>> for LayerThumbs<'_> {
 pub struct NodeThumbs<'a, F: Fn(NodeId) -> Option<Arc<Node>>> {
     doc: &'a Arc<Document>,
     lookup: F,
-    /// The stroke trimming cache key, whose low bit is the render setting.
-    trim: u64,
+    drawing: Drawing,
 }
 
 impl<'a, F: Fn(NodeId) -> Option<Arc<Node>>> NodeThumbs<'a, F> {
     /// The source of the rows of `doc`.
     pub fn new(doc: &'a Arc<Document>, lookup: F) -> Self {
-        Self { doc, lookup, trim: trim_key() }
+        Self { doc, lookup, drawing: Drawing::of(doc) }
     }
 }
 
 impl<F: Fn(NodeId) -> Option<Arc<Node>>> ThumbSource<NodeThumb> for NodeThumbs<'_, F> {
     fn revision(&self, key: &NodeThumb, request: &ThumbRequest) -> Revision {
-        (self.lookup)(key.node).map_or_else(Revision::default, |n| node_revision(self.doc, &n, request, None, self.trim))
+        (self.lookup)(key.node).map_or_else(Revision::default, |n| node_revision(self.doc, &n, request, None, &self.drawing))
     }
 
     fn render(&self, key: &NodeThumb, request: &ThumbRequest) -> ThumbRender {
         match (self.lookup)(key.node) {
             Some(n) => {
                 let light = light_row(&n, None, self.doc);
-                render(n, self.doc.clone(), request, light, None, self.trim & 1 != 0)
+                render(n, self.doc.clone(), request, light, None, self.drawing.trims())
             }
             None => ThumbRender::Blank,
         }
@@ -199,7 +218,7 @@ pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest
     let side = request.side;
     if light {
         thread_local! {
-            static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+            static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
         }
         return match with_trim_inner_lobes(trim, || RENDERER.with(|r| render_thumb(&mut r.borrow_mut(), &doc, &node, side, paper))) {
             Some(img) => ThumbRender::Ready(crate::canvas::color_image_owned(img)),

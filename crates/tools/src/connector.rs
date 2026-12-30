@@ -1,9 +1,12 @@
+use std::collections::HashMap;
+
 use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::connector::{Binding, Route};
-use vectorcraft_doc::hit::{AncestorClips, HitOptions, shaper_hides, shaper_hides_object};
+use vectorcraft_doc::hit::{HitOptions, shaper_hides, shaper_hides_object};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
+use crate::builder::{masks_around, masks_key};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 pub const ID: &str = "smartConnector";
@@ -27,7 +30,7 @@ impl End {
         }
         let (at, direction) = binding.resolve(cx.doc, &cx.doc.symbol_boxes())?;
         let hit = HitOptions { scope: cx.isolation, outline: cx.outline, skip_guides: true, ..HitOptions::default() };
-        AncestorClips::new(cx.doc, binding.object, hit).contains_inclusive(at).then_some(Self { at, direction, ..self })
+        masks_around(cx.doc, binding.object, hit).contains_inclusive(at).then_some(Self { at, direction, ..self })
     }
 
     fn params(self) -> Value {
@@ -106,18 +109,19 @@ impl ConnectorTool {
         }
         let limit = cx.tol(11.0).powi(2);
         let hit = HitOptions { scope: cx.isolation, outline: cx.outline, skip_guides: true, ..HitOptions::default() };
-        self.targets
-            .iter()
-            .flat_map(|targets| targets.ports.iter().copied())
-            .filter_map(|port| {
-                let offset = port.at - at;
-                let distance = offset.x * offset.x + offset.y * offset.y;
-                (distance <= limit && port.binding.is_some_and(|binding| AncestorClips::new(cx.doc, binding.object, hit).contains_inclusive(port.at)))
-                    .then_some((distance, port))
+        let ports = self.targets.iter().flat_map(|targets| targets.ports.iter().copied());
+        let mut near: Vec<(f64, End)> = ports.map(|port| ((port.at - at).hypot2(), port)).filter(|(distance, _)| *distance <= limit).collect();
+        // A stable sort keeps the front port first among those equally near.
+        near.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        // The shapes in one container share its masks, prepared once.
+        let mut masks = HashMap::new();
+        let nearest = near.into_iter().map(|(_, port)| port).find(|port| {
+            port.binding.is_some_and(|binding| {
+                let key = masks_key(cx.doc, binding.object, hit);
+                masks.entry(key).or_insert_with(|| masks_around(cx.doc, binding.object, hit)).contains_inclusive(port.at)
             })
-            .min_by(|(a, _), (b, _)| a.total_cmp(b))
-            .map(|(_, port)| port)
-            .unwrap_or(End { at, direction: Vec2::ZERO, binding: None })
+        });
+        nearest.unwrap_or(End { at, direction: Vec2::ZERO, binding: None })
     }
 }
 
@@ -226,7 +230,7 @@ impl Tool for ConnectorTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{cx, doc_with_live_rect, doc_with_masked_square, paint};
+    use crate::testutil::{cx, doc_masked_by_a_letter, doc_with_live_rect, doc_with_masked_square, paint};
     use craft_geom::{Rect, shapes};
     use vectorcraft_doc::Selection;
     use vectorcraft_doc::connector::Port;
@@ -375,6 +379,40 @@ mod tests {
         assert!(tool.overlays(&ctx).is_empty());
         assert!(tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 550.0, 550.0)).is_empty());
     }
+
+    /// A port in the hole of a letter that clips its shape takes no end of a connector, neither a new one
+    /// nor one attached before. A port on the letter does, and so does each in Outline view.
+    #[test]
+    fn a_connector_reaches_the_ports_that_a_mask_of_type_shows() {
+        let selection = Selection::default();
+        let paint = paint();
+        for on_letter in [false, true] {
+            let square = |hole: Point, ink: Point| shapes::rectangle(Rect::from_center_size(if on_letter { ink } else { hole }, (60.0, 60.0)));
+            let (doc, _, art, [hole, ink]) = doc_masked_by_a_letter(square);
+            let at = if on_letter { ink } else { hole };
+            let center = Some(Binding { object: art, port: Port::Center });
+            let ctx = cx(&doc, &selection, &paint);
+            let shown = if on_letter { center } else { None };
+            assert_eq!(ConnectorTool::default().snap(&ctx, at).binding, shown, "on the letter: {on_letter}");
+            let attached = End { at, direction: Vec2::ZERO, binding: center };
+            assert_eq!(attached.current(&ctx).and_then(|end| end.binding), shown, "on the letter: {on_letter}");
+            let outline = ToolContext { outline: true, ..ctx };
+            assert_eq!(ConnectorTool::default().snap(&outline, at).binding, center, "Outline view has no mask");
+        }
+    }
+
+    /// A connector end takes the nearest port that shows when a nearer port of the shape is hidden.
+    #[test]
+    fn a_connector_reaches_past_a_hidden_port_to_one_that_shows() {
+        let from_ink = |hole: Point, ink: Point| shapes::rectangle(Rect::from_center_size(hole, (2.0 * (hole.x - ink.x), 20.0)));
+        let (doc, _, art, [hole, _]) = doc_masked_by_a_letter(from_ink);
+        let (selection, paint) = (Selection::default(), paint());
+        // Zoomed out, all the ports are in reach. The center, the top and the bottom are in the hole.
+        let ctx = ToolContext { zoom: 0.05, ..cx(&doc, &selection, &paint) };
+        let near_center = hole - Vec2::new(5.0, 0.0);
+        assert_eq!(ConnectorTool::default().snap(&ctx, near_center).binding, Some(Binding { object: art, port: Port::Left }));
+    }
+
     #[test]
     fn review_clipping_boundary_ports_snap_but_outside_ports_do_not() {
         let (mut doc, _, _, art) = doc_with_masked_square();

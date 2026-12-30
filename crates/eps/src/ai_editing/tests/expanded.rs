@@ -313,13 +313,26 @@ fn outlined_type_of_nested_and_hidden_symbol_art_gives_the_warning() {
     }
 }
 
-/// A Warp and a color adjustment of an instance leave an instance without effects of its own in its
-/// symbol's art as it is, on the canvas and in the file: its type stays type, without the warning.
+/// A Warp of an instance bends the type of an instance without effects of its own in its symbol's art, and
+/// the file has the outlines of that type, with the warning. A color adjustment leaves such an instance as
+/// it is, on the canvas and in the file: its type stays type, without the warning.
 #[test]
-fn type_of_a_nested_symbol_that_the_effects_around_it_do_not_reach_stays_type() {
+fn type_of_a_nested_symbol_is_outlined_only_by_an_effect_that_reaches_it() {
+    let plain = type_in_a_nested_symbol_with(vec![]);
+    let warped = type_in_a_nested_symbol_with(vec![old_warp()]);
+    let bent = drawn_apart(&warped, &plain);
+    assert_ne!(bent, 0, "the canvas bends the type");
+    let out = export_ai_editing(&warped, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "a Warp: {:?}", out.warnings);
+    let back = read_back(&warped);
+    let mut shown = vec![];
+    paths(&back.layers, &mut shown);
+    assert!(!shown.is_empty() && shown.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })), "a Warp: {shown:?}");
+    let off = drawn_apart(&back, &warped);
+    assert!(off * 10 < bent, "the file has the bent type: {off} pixels off, where the Warp changes {bent}");
+
     // Black in this adjustment is white.
     let white = fx("adjust.hueSaturation", serde_json::json!({"lightness": 100.0}));
-    let plain = type_in_a_nested_symbol_with(vec![]);
     let fill = |doc: &Document| {
         let inner = doc.symbols.iter().find(|s| s.name == "Inner").unwrap();
         let mut all = vec![];
@@ -328,18 +341,16 @@ fn type_of_a_nested_symbol_that_the_effects_around_it_do_not_reach_stays_type() 
         t.runs[0].style.fill.clone()
     };
     let black = fill(&read_back(&plain));
-    for (what, effect) in [("a Warp", old_warp()), ("a color adjustment", white)] {
-        let doc = type_in_a_nested_symbol_with(vec![effect]);
-        assert_eq!(drawn_apart(&doc, &plain), 0, "{what}: the canvas draws the type without the effect");
-        let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
-        let back = read_back(&doc);
-        let mut shown = vec![];
-        paths(&back.layers, &mut shown);
-        let [one] = shown.as_slice() else { panic!("{what}: one object: {shown:?}") };
-        assert!(matches!(&one.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Inner"), "{what}: {one:?}");
-        assert_eq!(fill(&back), black, "{what}");
-    }
+    let doc = type_in_a_nested_symbol_with(vec![white]);
+    assert_eq!(drawn_apart(&doc, &plain), 0, "the canvas draws the type without the adjustment");
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "a color adjustment: {:?}", out.warnings);
+    let back = read_back(&doc);
+    let mut shown = vec![];
+    paths(&back.layers, &mut shown);
+    let [one] = shown.as_slice() else { panic!("one object: {shown:?}") };
+    assert!(matches!(&one.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Inner"), "{one:?}");
+    assert_eq!(fill(&back), black);
 }
 
 /// A color adjustment makes outlines of the type of an instance in a symbol's art or a pattern's tile,
@@ -703,6 +714,67 @@ fn effects_that_keep_their_size_in_the_symbol_warn() {
         export_ai_editing(&doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::SYMBOL_SIZE_EFFECTS)
     };
     assert!(holder(Affine::rotate(0.5)) && !holder(Affine::IDENTITY));
+}
+
+/// `doc`, whose layer holds an instance, saved and read back: whether that is an instance still. The shapes
+/// it draws on the canvas are checked when it isn't.
+fn stays_an_instance(doc: &Document, what: &str) -> bool {
+    let back = read_back(doc);
+    let live = matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. });
+    if !live {
+        assert_same_shapes(&path_shapes(&back), &drawn_on_canvas(doc), what);
+    }
+    live
+}
+
+/// Baking makes art of an instance with a Warp, or in a group with a Pathfinder effect, with the lengths of
+/// its symbol's effects in it. An evenly scaled instance of the symbol that shows it draws them at their size.
+#[test]
+fn lengths_in_a_symbol_keep_their_size_under_the_effects_of_another() {
+    let placed = |outer_effect: &str, xf: Affine| {
+        let mut doc = shaped_badge(fx("path.offsetPath", serde_json::json!({"offset": 3})), Affine::IDENTITY);
+        let mut inner = Arc::unwrap_or_clone(Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().remove(0));
+        let art = if outer_effect == "warp.arc" {
+            inner.appearance.effects = vec![fx(outer_effect, serde_json::json!({"bend": 50}))];
+            inner
+        } else {
+            let beside = square(&mut doc, Rect::new(5.0, 5.0, 30.0, 30.0), LEAF);
+            let mut joined = group(&mut doc, vec![inner, beside], false);
+            joined.appearance.effects = vec![fx(outer_effect, serde_json::json!({}))];
+            joined
+        };
+        doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
+        let outer = instance(&mut doc, "Outer", Affine::translate((150.0, 120.0)) * xf);
+        put(&mut doc, outer);
+        doc
+    };
+    for effect in ["warp.arc", "pathfinder.add"] {
+        assert!(!stays_an_instance(&placed(effect, Affine::scale(4.0)), effect), "{effect}: scaled");
+        assert!(stays_an_instance(&placed(effect, Affine::IDENTITY), effect), "{effect}: moved");
+    }
+}
+
+/// The strips that Trap adds have its thickness in each instance. The other Pathfinder effects give the same
+/// shapes at any size, so an instance of their art stays an instance.
+#[test]
+fn the_strips_of_a_trap_have_their_thickness_in_each_instance() {
+    let placed = |effect: vectorcraft_doc::Effect, xf: Affine| {
+        let mut doc = shaped_badge(fx("path.offsetPath", serde_json::json!({"offset": 0})), Affine::translate((150.0, 120.0)) * xf);
+        let beside = square(&mut doc, Rect::new(10.0, -10.0, 30.0, 10.0), GOLD);
+        let art = Arc::make_mut(&mut doc.symbols[0].art);
+        let members = art.children_mut().unwrap();
+        Arc::make_mut(&mut members[0]).appearance.effects.clear();
+        members.push(Arc::new(beside));
+        art.appearance.effects = vec![effect];
+        doc
+    };
+    let trap = || fx("pathfinder.trap", serde_json::json!({"thickness": 2.0}));
+    let scaled = placed(trap(), Affine::scale(4.0));
+    assert_eq!(drawn_on_canvas(&scaled).len(), 3, "the two squares and a strip");
+    assert!(!stays_an_instance(&scaled, "scaled"));
+    assert!(!stays_an_instance(&placed(trap(), Affine::rotate(0.5)), "turned"));
+    assert!(stays_an_instance(&placed(trap(), Affine::IDENTITY), "moved"));
+    assert!(stays_an_instance(&placed(fx("pathfinder.divide", serde_json::json!({})), Affine::scale(4.0)), "Divide"));
 }
 
 /// The same in a symbol inside another, on an instance with an effect of its own, in an

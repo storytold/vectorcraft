@@ -168,8 +168,9 @@ fn a_filter_region_holds_what_its_object_paints() {
     }
 }
 
-/// The region of a filter doesn't grow by brush art that a clip hides, and a symbol in a group
-/// doesn't give the brushed paths next to it more room than their art takes.
+/// The region of a filter doesn't grow by brush art that a clip hides, wherever the clipping path is
+/// among the members, and a symbol in a group doesn't give the brushed paths next to it more room than
+/// their art takes.
 #[test]
 fn a_filter_region_leaves_out_brush_art_that_is_not_drawn_there() {
     let shape = |r: Rect| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
@@ -180,7 +181,7 @@ fn a_filter_region_leaves_out_brush_art_that_is_not_drawn_there() {
         n
     };
     // The width of the only filter's region around `members` in a blurred group that clips or not.
-    let width = |members: Vec<Node>, clip: bool| {
+    let width_as = |members: Vec<Node>, clip: bool, options: &ExportOptions| {
         let mut d = Document::new(400.0, 200.0);
         let nib = vectorcraft_brush::Calligraphic { size: 2.0, ..Default::default() };
         let nib = vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) };
@@ -191,18 +192,60 @@ fn a_filter_region_leaves_out_brush_art_that_is_not_drawn_there() {
         let mut g = Node::new(d.alloc_id(), NodeKind::Group { children, clip });
         g.appearance.effects.push(Effect { params: json!({"radius": 1}), ..fx("blur.gaussian") });
         d.insert(Some(d.layers[0].id), 0, g).unwrap();
-        let svg = export(&d, &ExportOptions::default());
+        let svg = export(&d, options);
         let xml = roxmltree::Document::parse(&svg).unwrap();
         let filters: Vec<_> = xml.descendants().filter(|n| n.has_tag_name(("http://www.w3.org/2000/svg", "filter"))).collect();
         assert_eq!(filters.len(), 1, "{svg}");
         filters[0].attribute("width").unwrap().parse::<f64>().unwrap()
     };
+    let width = |members: Vec<Node>, clip: bool| width_as(members, clip, &ExportOptions::default());
     let mut frame = shape(Rect::new(20.0, 80.0, 60.0, 120.0));
     if let NodeKind::Path { clipping, .. } = &mut frame.kind {
         *clipping = true;
     }
-    let clipped = width(vec![frame, brushed(30.0, 380.0)], true);
+    let clipped = width(vec![frame.clone(), brushed(30.0, 380.0)], true);
     assert!(clipped < 80.0, "the clip is 40 pt wide, the region {clipped}");
+    let on_top = width(vec![brushed(30.0, 380.0), frame.clone()], true);
+    assert!((on_top - clipped).abs() < 1e-6, "the region with the clipping path on top: {on_top} {clipped}");
+    // A clipping path with a stroke paints past the clip, and its brush paints past the stroke.
+    frame.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0).into();
+    let stroked = width(vec![frame.clone(), brushed(30.0, 380.0)], true);
+    frame.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+    let first = width(vec![frame.clone(), brushed(30.0, 380.0)], true);
+    let on_top = width(vec![brushed(30.0, 380.0), frame.clone()], true);
+    assert!(first > stroked + 5.0, "the brush of the clipping path is twice as wide as its stroke: {first} {stroked}");
+    assert!((on_top - first).abs() < 1e-6, "the region with the brushed clipping path on top: {on_top} {first}");
+    let hidden = || vec![brushed(30.0, 380.0), Node { visible: false, ..frame.clone() }];
+    let left_out = width(hidden(), true);
+    assert!(left_out < first - 5.0, "the brush of a hidden clipping path is not drawn: {left_out} {first}");
+    let kept = width_as(hidden(), true, &ExportOptions { hidden_layers: true, ..Default::default() });
+    assert!((kept - first).abs() < 1e-6, "the file keeps the brush of the hidden clipping path: {kept} {first}");
+    // The frame of area type paints outside the letters that clip.
+    let area = |brush: Option<&str>| {
+        let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 80.0, 60.0, 120.0)) };
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 60.0);
+        let stroke = look.stroke_mut().unwrap();
+        stroke.join = vectorcraft_doc::LineJoin::Round;
+        stroke.brush = brush.map(Into::into);
+        t.type_path_paint = Some(Box::new(look));
+        let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+        n.set_clipping_path(true);
+        vec![brushed(30.0, 50.0), n]
+    };
+    let (plain, with_brush) = (width(area(None), true), width(area(Some("Nib")), true));
+    assert!(with_brush > plain + 5.0, "the brush of the frame is twice as wide as its stroke: {with_brush} {plain}");
+    // A group clips by its members and paints none of them.
+    frame.set_clipping_path(false);
+    let mut mask = Node::group(NodeId(0), vec![std::sync::Arc::new(frame)]);
+    mask.set_clipping_path(true);
+    let grouped = width(vec![brushed(30.0, 380.0), mask], true);
+    assert!(grouped < stroked, "the brush of a group that clips is not drawn: {grouped} {stroked}");
+    // The brush reaches past the ends of a line whose stroke stops there.
+    let beside_hidden = || vec![shape(Rect::new(150.0, 80.0, 250.0, 120.0)), Node { visible: false, ..brushed(150.0, 250.0) }];
+    let left_out = width(beside_hidden(), false);
+    let kept = width_as(beside_hidden(), false, &ExportOptions { hidden_layers: true, ..Default::default() });
+    assert!(kept > left_out + 5.0, "the brush of a hidden member counts where the file keeps it: {kept} {left_out}");
     let dot = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((200.0, 95.0)) });
     let (alone, beside) = (width(vec![brushed(150.0, 250.0)], false), width(vec![brushed(150.0, 250.0), dot], false));
     assert!((alone - beside).abs() < 1e-6, "a symbol inside the brush's box adds nothing: {alone} {beside}");

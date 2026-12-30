@@ -6,8 +6,9 @@ use craft::ui::primitives::ContentPainterCx;
 use craft::ui::primitives::textures::{Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::style::DataColor;
 use egui::{Color32, Rect};
+use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use vectorcraft_doc::{Document, Node, NodeKind};
@@ -62,11 +63,19 @@ pub enum SymbolThumb {
 pub struct SymbolPictures<'a> {
     /// The document whose symbol is drawn.
     pub doc: &'a Document,
+    /// The keys of the document's symbols.
+    pub keys: &'a Thumbs,
     /// The symbol's name.
     pub name: &'a str,
 }
 
 impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
+    /// Keeps the addresses that the symbol's key counts from being reused while the picture is stored.
+    fn revision_guard(&self, _: &SymbolThumb, _: &ThumbRequest) -> Option<Arc<dyn Any + Send + Sync>> {
+        let (_, counted) = self.keys.keys.get(self.name)?;
+        Some(counted.clone())
+    }
+
     /// The key names the symbol's content. Stroke trimming can change how it is drawn.
     fn revision(&self, key: &SymbolThumb, _: &ThumbRequest) -> Revision {
         Revision::of(&(key, vectorcraft_render::effects::stroke::trim_generation()))
@@ -90,13 +99,59 @@ impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
     }
 }
 
-/// Paints the picture `key` of symbol `name` of `doc` into `rect`, on white paper, from the one
-/// store of symbol thumbnails (the panel, library panels and dialogs share it).
-fn paint_picture(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, name: &str, key: &SymbolThumb) {
+/// The one store of symbol thumbnails: the panel, library panels and dialogs share it.
+fn symbol_thumbs(ctx: &egui::Context) -> Thumbnails<SymbolThumb> {
+    Thumbnails::in_context(ctx, "symbols", ThumbnailOptions::new().max_side(MAX_THUMB_PX as u32))
+}
+
+thread_local! {
+    /// The symbol's art for each [`Thumbs`] key painted, for [`forget_dropped_symbols`].
+    static PAINTED_ART: RefCell<HashMap<u64, Weak<Node>>> = RefCell::new(HashMap::new());
+}
+
+impl SymbolThumb {
+    /// The symbol's key (`Thumbs::key`).
+    fn symbol(&self) -> u64 {
+        let (Self::Symbol { key } | Self::Art { key, .. }) = self;
+        *key
+    }
+}
+
+/// Notes the art of symbol `name` of `doc` while its picture `thumb` is painted.
+fn note_art(doc: &Document, name: &str, thumb: &SymbolThumb) {
+    PAINTED_ART.with_borrow_mut(|painted| {
+        if painted.contains_key(&thumb.symbol()) {
+            return;
+        }
+        if let Some(symbol) = doc.symbols.iter().find(|s| s.name == name) {
+            painted.insert(thumb.symbol(), Arc::downgrade(&symbol.art));
+        }
+    });
+}
+
+/// Drops thumbnails whose art is gone and keeps notes only for symbols with pictures in the store.
+pub fn forget_dropped_symbols(ctx: &egui::Context) {
+    PAINTED_ART.with_borrow_mut(|painted| {
+        let mut kept = HashSet::new();
+        symbol_thumbs(ctx).retain(ctx, |thumb| {
+            let key = thumb.symbol();
+            if painted.get(&key).is_some_and(|art| art.strong_count() == 0) {
+                return false;
+            }
+            kept.insert(key);
+            true
+        });
+        painted.retain(|key, _| kept.contains(key));
+    });
+}
+
+/// Paints the picture `key` of symbol `name` of `doc`, whose keys are `keys`, into `rect`, on white paper.
+fn paint_picture(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str, key: &SymbolThumb) {
     let ctx = cx.painter.ctx();
-    let thumbs = Thumbnails::<SymbolThumb>::in_context(ctx, "symbols", ThumbnailOptions::new().max_side(MAX_THUMB_PX as u32));
+    let thumbs = symbol_thumbs(ctx);
+    note_art(doc, name, key);
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), cx.pixels_per_point());
-    let pictures = SymbolPictures { doc, name };
+    let pictures = SymbolPictures { doc, keys, name };
     let state = thumbs.state(ctx, &crate::ink_retry::InkRetry::new(ctx, "symbols", &pictures), key, &request, Priority::VISIBLE);
     thumbs.paint(cx, rect, &state, &ThumbPaint::default().paper(DataColor::new(Color32::WHITE)));
 }
@@ -107,19 +162,19 @@ fn paint_picture(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, name: &s
 // PLAN: ap.AS10 gives `doc: &Arc<Document>`, but a symbol library's document is a plain
 // `Document` (`SymbolLibrary::doc`); `&Document` takes both, as an `&Arc<Document>` coerces.
 pub fn paint_symbol(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str) {
-    let Some(&key) = keys.keys.get(name) else { return };
-    paint_picture(cx, rect, doc, name, &SymbolThumb::Symbol { key });
+    let Some(&(key, _)) = keys.keys.get(name) else { return };
+    paint_picture(cx, rect, doc, keys, name, &SymbolThumb::Symbol { key });
 }
 
 /// Symbol `name`'s art on white in `rect`, its bounds `art` (at its own size, as a mapped graphic
 /// measures them) stretched to fill `rect`, as a box the art is scaled into shows it. The art is
 /// rendered at most [`MAX_THUMB_PX`] pixels on a side, keyed by its key in `keys`.
 pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str, art: craft_geom::Rect) {
-    let Some(&key) = keys.keys.get(name) else { return };
+    let Some(&(key, _)) = keys.keys.get(name) else { return };
     let ppp = cx.pixels_per_point();
     let (w, h) = (thumb_px(rect.width(), ppp), thumb_px(rect.height(), ppp));
     let art = [art.x0, art.y0, art.x1, art.y1].map(f64::to_bits);
-    paint_picture(cx, rect, doc, name, &SymbolThumb::Art { key, w, h, art });
+    paint_picture(cx, rect, doc, keys, name, &SymbolThumb::Art { key, w, h, art });
 }
 
 /// The thumbnail keys of a document version's or a library's symbols, worked out once for it
@@ -129,44 +184,45 @@ pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Docu
 /// through ink planes), plus the active color settings and profiles, so a thumbnail renders again when one of those changes and stays cached when
 /// anything else does.
 pub struct Thumbs {
-    keys: HashMap<String, u64>,
-    /// Keeps the addresses the keys count from being reused.
-    _kept: Vec<(Weak<Node>, ArtResources)>,
+    /// Each symbol's key and what it counts by address.
+    keys: HashMap<String, (u64, Counted)>,
 }
+
+/// The art and the resources that a symbol's key counts by address. They are held weakly, so that no other value gets
+/// one of those addresses.
+type Counted = Arc<(Weak<Node>, ArtResources)>;
 
 impl Thumbs {
     /// The keys of the symbols of `doc`.
     pub fn of(doc: &Document) -> Self {
         use std::hash::{Hash, Hasher};
         let mut keys = HashMap::new();
-        let mut kept = vec![];
         // The variants too, which a 3D object's mapped graphic can draw.
         for s in &doc.symbols {
             #[cfg(any(test, feature = "testing"))]
             counters::KEYED.with(|c| c.set(c.get() + 1));
             let deps = art_resources(doc, [&*s.art]);
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, super::color_key()).hash(&mut h);
+            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, super::picture_key()).hash(&mut h);
             (doc.color_mode == vectorcraft_doc::ColorMode::Cmyk, doc.setup.dont_fill_open_paths).hash(&mut h);
-            keys.entry(s.name.clone()).or_insert(h.finish());
-            kept.push((Arc::downgrade(&s.art), deps));
+            keys.entry(s.name.clone()).or_insert_with(|| (h.finish(), Arc::new((Arc::downgrade(&s.art), deps))));
         }
-        Self { keys, _kept: kept }
+        Self { keys }
     }
 
     /// The thumbnail key of symbol `name` (none when there is no such symbol).
     #[cfg(any(test, feature = "testing"))]
     pub fn key(&self, name: &str) -> Option<u64> {
-        self.keys.get(name).copied()
+        self.keys.get(name).map(|(key, _)| *key)
     }
 }
 
-/// [`Thumbs`] of document `doc` at `revision` and the current color context.
+/// [`Thumbs`] of document `doc` at `revision`, with the current color context and plug-ins.
 pub fn document_symbols(doc: &Arc<Document>, revision: u64) -> Rc<Thumbs> {
     thread_local! {
         static MEMO: RefCell<Memo<Document, Thumbs>> = RefCell::new(Memo::default());
     }
-    MEMO.with(|m| m.borrow_mut().get(doc, revision.wrapping_add(super::color_key()), || Thumbs::of(doc)))
+    MEMO.with(|m| m.borrow_mut().get(doc, revision.wrapping_add(super::picture_key()), || Thumbs::of(doc)))
 }
 
 /// Symbol `name` of `doc` rendered `px` pixels wide: an instance at its natural size, alone on a

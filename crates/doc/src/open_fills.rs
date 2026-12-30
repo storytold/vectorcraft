@@ -312,8 +312,12 @@ pub(crate) fn set_instance_fill(n: &mut Node, p: &Paint, source: &Paint) {
         return;
     }
     ap.set_fill(p.clone());
-    if let Some(kept) = ap.fill_mut().and_then(|f| f.plate_source.as_deref_mut()) {
-        kept.clone_from(source);
+    if let Some(f) = ap.fill_mut() {
+        if let Some(kept) = f.plate_source.as_deref_mut() {
+            kept.clone_from(source);
+        }
+        // The fill of the instance takes the place of every ink of a mesh piece.
+        f.mesh_inks = None;
     }
     if !ap.fill().is_some_and(|f| f.open == OpenFill::Members) {
         return;

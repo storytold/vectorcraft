@@ -503,6 +503,153 @@ fn a_join_scrub_does_not_trim_a_clipping_path() {
     }
 }
 
+/// Join and Average & Join of a path with a clipping path, or a path in a compound path or group that is one,
+/// add the path to it, also when the path comes first, and join the ends that `ends` names. One undo step
+/// brings the path back.
+#[test]
+fn a_join_adds_the_other_path_to_a_clipping_path() {
+    let nearest = [(400.0, 200.0), (400.0, 100.0), (300.0, 100.0), (200.0, 100.0), (100.0, 100.0)];
+    let averaged = [(400.0, 200.0), (400.0, 100.0), (250.0, 100.0), (100.0, 100.0)];
+    let named = [(300.0, 100.0), (400.0, 100.0), (400.0, 200.0), (100.0, 100.0), (200.0, 100.0)];
+    for holder in HOLDERS {
+        let mut s = session();
+        let id = open_path(&mut s, "M100 100 L200 100");
+        let (members, mask) = clipping(&mut s, &["M300 100 L400 100 L400 200"], holder);
+        let clip = members[0];
+        let ids = json!([id.0, clip.0]);
+        let before = s.doc().unwrap().doc.clone();
+        for (cmd, p, want) in [
+            ("path.join", json!({ "ids": ids }), &nearest[..]),
+            ("path.join", json!({"ids": ids, "subpaths": [0, 0]}), &nearest[..]),
+            ("path.join", json!({"ids": ids, "ends": ["first", "last"]}), &named[..]),
+            ("path.join", json!({"ids": ids, "subpaths": [0, 0], "ends": ["first", "last"]}), &named[..]),
+            ("path.averageJoin", json!({"ids": ids, "to": "corner"}), &averaged[..]),
+        ] {
+            let undo = undo_len(&s);
+            s.execute(cmd, &p).unwrap();
+            let want: Vec<Point> = want.iter().map(|&at| at.into()).collect();
+            assert_eq!(anchors(&s, clip), (want, false), "{holder:?}: {cmd} {p}");
+            assert!(clips(&s, mask), "{holder:?}: {cmd} {p}");
+            assert!(s.doc().unwrap().doc.node(id).is_none(), "{holder:?}: {cmd} {p}");
+            assert_eq!(undo_len(&s), undo + 1, "{holder:?}: {cmd} {p}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc.layers, before.layers, "{holder:?}: {cmd} {p}");
+        }
+    }
+}
+
+/// Selects the anchor `one` of the first subpath of a path and the anchor `other` of another's.
+fn select_two_anchors(s: &mut Session, one: (NodeId, usize), other: (NodeId, usize)) {
+    for ((id, at), mode) in [(one, "set"), (other, "add")] {
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, at]], "mode": mode})).unwrap();
+    }
+}
+
+/// A join that keeps the clipping path, named second, takes the subpath and the end named for each path and
+/// leaves their other subpaths as they are.
+#[test]
+fn a_join_to_a_clipping_path_takes_the_named_subpaths_and_ends() {
+    let mut s = session();
+    let id = open_path(&mut s, "M0 0 L10 0 M100 100 L200 100");
+    let (_, mask) = clipping(&mut s, &["M300 100 L400 100 L400 200 M300 300 L350 300"], None);
+    let (rest, other) = (path(&s, id).subpaths[0].clone(), path(&s, mask).subpaths[1].clone());
+    s.execute("path.join", &json!({"ids": [id.0, mask.0], "subpaths": [1, 0], "ends": ["last", "last"]})).unwrap();
+    let joined = [(300.0, 100.0), (400.0, 100.0), (400.0, 200.0), (200.0, 100.0), (100.0, 100.0)].map(Point::from);
+    assert_eq!(anchors(&s, mask), (joined.to_vec(), false));
+    assert_eq!(path(&s, id).subpaths, [rest]);
+    assert_eq!(path(&s, mask).subpaths.get(1..), Some(&[other][..]));
+    assert!(clips(&s, mask));
+}
+
+/// A path joined to the clipping path of a layer is added to it, and the layer goes on clipping.
+#[test]
+fn a_join_keeps_the_clipping_path_of_a_layer() {
+    let mut s = session();
+    let id = open_path(&mut s, "M100 100 L200 100");
+    let clip = open_path(&mut s, "M300 100 L400 100 L400 200");
+    let layer = s.doc().unwrap().doc.parent_of(clip).unwrap();
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+    assert!(clips(&s, clip));
+    s.execute("path.join", &json!({"ids": [id.0, clip.0]})).unwrap();
+    assert!(clips(&s, clip));
+    assert_eq!((anchors(&s, clip).0.len(), s.doc().unwrap().doc.node(id).is_none()), (5, true));
+}
+
+/// Join and Average & Join with the selected ends of a path and a clipping path, and Join of more than two
+/// paths with a clipping path among them, add the others to the clipping path.
+#[test]
+fn a_join_of_the_selection_keeps_the_clipping_path() {
+    let mut s = session();
+    let far = open_path(&mut s, "M10 100 L90 100");
+    let id = open_path(&mut s, "M100 100 L200 100");
+    let (members, mask) = clipping(&mut s, &["M300 100 L400 100 L400 200"], None);
+
+    let joined = [(300.0, 100.0), (400.0, 100.0), (400.0, 200.0), (100.0, 100.0), (200.0, 100.0)].map(Point::from);
+    let averaged = [(300.0, 100.0), (400.0, 100.0), (250.0, 150.0), (200.0, 100.0)].map(Point::from);
+    for (cmd, p, want) in [("path.join", json!({}), &joined[..]), ("path.averageJoin", json!({"to": "corner"}), &averaged[..])] {
+        select_two_anchors(&mut s, (id, 0), (mask, 2));
+        s.execute(cmd, &p).unwrap();
+        assert_eq!(anchors(&s, mask), (want.to_vec(), false), "{cmd}");
+        assert!(clips(&s, mask), "{cmd}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+
+    s.execute("path.join", &json!({"ids": [far.0, id.0, members[0].0]})).unwrap();
+    assert_eq!(anchors(&s, mask).0.len(), 7, "every anchor of the three paths");
+    assert!(clips(&s, mask));
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!((doc.node(far).is_none(), doc.node(id).is_none()), (true, true));
+}
+
+/// Join and Average & Join refuse paths of two different clipping paths and change nothing.
+#[test]
+fn a_join_of_two_clipping_paths_is_refused() {
+    for holder in HOLDERS {
+        let mut s = session();
+        let (one, _) = clipping(&mut s, &["M100 100 L200 100"], holder);
+        let (other, _) = clipping(&mut s, &["M300 100 L400 100"], holder);
+        let ids = json!([one[0].0, other[0].0]);
+        select_two_anchors(&mut s, (one[0], 1), (other[0], 0));
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        for (cmd, p) in [
+            ("path.join", json!({ "ids": ids })),
+            ("path.join", json!({"ids": ids, "subpaths": [0, 0]})),
+            ("path.join", json!({})),
+            ("path.averageJoin", json!({"ids": ids, "to": "corner"})),
+            ("path.averageJoin", json!({"to": "corner"})),
+        ] {
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(e.contains("different clipping paths"), "{holder:?}: {cmd} {p}: {e}");
+            assert_eq!(s.doc().unwrap().doc, before, "{holder:?}: {cmd} {p}");
+            assert_eq!(undo_len(&s), undo, "{holder:?}: {cmd} {p}");
+        }
+    }
+}
+
+/// The Join tool removes a compound path whose only member it joined to another path, where it joins two ends
+/// and where it trims two paths that cross.
+#[test]
+fn a_join_scrub_leaves_no_empty_compound_path() {
+    for (paths, scrub) in [
+        (["M100 100 L200 100", "M205 100 L300 150 L300 250"], json!([[198, 92], [212, 92]])),
+        (["M100 300 L400 300", "M250 100 L300 100 L300 380"], json!([[380, 285], [285, 365]])),
+    ] {
+        let mut s = session();
+        let compounds = paths.map(|d| {
+            let id = open_path(&mut s, d);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap())
+        });
+        s.execute("select.none", &json!({})).unwrap();
+        let count = object_count(&s);
+        s.execute("path.joinScrub", &json!({ "points": scrub })).unwrap();
+        assert_eq!(object_count(&s), count - 2, "{paths:?}: the joined path and its compound path are gone");
+        let doc = &s.doc().unwrap().doc;
+        let left: Vec<usize> = compounds.iter().filter_map(|id| doc.node(*id)?.children().map(|c| c.len())).collect();
+        assert_eq!(left, [1], "{paths:?}");
+    }
+}
+
 /// Each tool's drag from an end of a path that is not selected to an end of another makes one path of the two,
 /// in one undo step, and with the option off draws a new path.
 #[test]
@@ -637,6 +784,101 @@ fn one_point_brush_continuations_update_compound_path_selection() {
         assert_eq!(st.doc.node(compound).unwrap().appearance.stroke().unwrap().brush.as_deref(), Some("Charcoal"));
         assert_eq!(path(&s, member), before);
     }
+}
+
+/// Average & Join refuses `ids` that list an open path with a closed one, with a compound path that has no
+/// open member, with a group, or with itself, and a closed path or an empty compound path alone while an
+/// open path is selected. Nothing changes. It closes the open path when that is listed alone or selected
+/// with the closed one.
+#[test]
+fn average_join_refuses_ids_with_a_closed_or_repeated_path() {
+    let mut s = session();
+    let a = open_path(&mut s, "M300 300 L340 300 L340 340 Z");
+    let b = open_path(&mut s, "M400 300 L440 300 L440 340 Z");
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let closed_compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let empty_compound = id_of(&s.execute("object.newGroup", &json!({"compound": true})).unwrap());
+    let group = id_of(&s.execute("object.newGroup", &json!({})).unwrap());
+    let closed = open_path(&mut s, "M200 200 L240 200 L240 240 Z");
+    let open = open_path(&mut s, "M0 0 L50 100 L100 10");
+    let average_join = |s: &mut Session, ids: &[NodeId]| {
+        let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        s.execute("path.averageJoin", &json!({"to": "corner", "ids": ids}))
+    };
+    s.execute("select.set", &json!({"ids": [open.0]})).unwrap();
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    let refused: [&[NodeId]; _] = [
+        &[closed, open],
+        &[open, closed],
+        &[closed_compound, open],
+        &[empty_compound, open],
+        &[group, open],
+        &[open, open],
+        &[closed],
+        &[empty_compound],
+    ];
+    for ids in refused {
+        assert!(average_join(&mut s, ids).is_err(), "{ids:?}");
+        assert_eq!(s.doc().unwrap().doc, before, "{ids:?}: nothing changed");
+        assert_eq!(undo_len(&s), undo, "{ids:?}: no undo step");
+    }
+
+    let joined = (vec![Point::new(50.0, 5.0), Point::new(50.0, 100.0)], true);
+    average_join(&mut s, &[open]).unwrap();
+    assert_eq!(anchors(&s, open), joined);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [closed.0, open.0]})).unwrap();
+    s.execute("path.averageJoin", &json!({"to": "corner"})).unwrap();
+    assert_eq!(anchors(&s, open), joined);
+}
+
+/// Average & Join takes the open member of a compound path, not its closed member or one without anchors.
+/// The compound path listed together with that member is refused, and both selected count as the one path.
+#[test]
+fn average_join_takes_the_open_member_of_a_compound_path_once() {
+    let mut s = session();
+    let closed = open_path(&mut s, "M300 300 L340 300 L340 340 Z");
+    let bare = open_path(&mut s, "M400 300 L440 300");
+    let member = open_path(&mut s, "M0 0 L50 100 L100 10");
+    s.execute("select.set", &json!({"ids": [closed.0, bare.0, member.0]})).unwrap();
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    s.execute("path.setAnchors", &json!({"id": bare.0, "subpaths": [{"anchors": [], "closed": false}]})).unwrap();
+    let other = open_path(&mut s, "M110 30 L200 30");
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+
+    assert!(s.execute("path.averageJoin", &json!({"to": "corner", "ids": [compound.0, member.0]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&s), undo);
+
+    s.execute("path.averageJoin", &json!({"to": "corner", "ids": [compound.0, other.0]})).unwrap();
+    let joined = vec![Point::new(0.0, 0.0), Point::new(50.0, 100.0), Point::new(105.0, 20.0), Point::new(200.0, 30.0)];
+    assert_eq!(anchors(&s, member), (joined, false));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.select(|_, sel| sel.set([compound, member])).unwrap();
+    s.execute("path.averageJoin", &json!({"to": "corner"})).unwrap();
+    assert_eq!(anchors(&s, member), (vec![Point::new(50.0, 5.0), Point::new(50.0, 100.0)], true));
+}
+
+/// Join takes the open member of a compound path as Average & Join does: not the member without anchors,
+/// and once when the member is selected with its compound path.
+#[test]
+fn join_takes_the_open_member_of_a_compound_path_once() {
+    let mut s = session();
+    let bare = open_path(&mut s, "M400 300 L440 300");
+    let member = open_path(&mut s, "M0 0 L50 100 L100 10");
+    s.execute("select.set", &json!({"ids": [bare.0, member.0]})).unwrap();
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    s.execute("path.setAnchors", &json!({"id": bare.0, "subpaths": [{"anchors": [], "closed": false}]})).unwrap();
+    let other = open_path(&mut s, "M110 30 L200 30");
+
+    s.execute("path.join", &json!({"ids": [compound.0, other.0]})).unwrap();
+    assert_eq!((anchors(&s, member).0.len(), anchors(&s, member).1), (5, false));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.select(|_, sel| sel.set([compound, member])).unwrap();
+    s.execute("path.join", &json!({})).unwrap();
+    assert_eq!((anchors(&s, member).0.len(), anchors(&s, member).1), (3, true));
 }
 
 /// `extend` and `connect` of `path.freehand` take the open subpath that `subpath` names; an index that names

@@ -271,8 +271,14 @@ fn export_tool_lists_engine_formats_and_options() {
     let tools = tool_definitions();
     let export = tools.iter().find(|t| t["name"] == "export").unwrap();
     let props = &export["inputSchema"]["properties"];
+    let mut listed = props["format"]["enum"].as_array().unwrap().clone();
+    if !vectorcraft_engine::dwg::DECODES {
+        // Web builds and FreeBSD on aarch64 don't offer DWG. The list below is the other builds'.
+        assert!(!listed.contains(&json!("dwg")));
+        listed.push(json!("dwg"));
+    }
     assert_eq!(
-        props["format"]["enum"],
+        json!(listed),
         json!([
             "vectorcraft",
             "svg",

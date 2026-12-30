@@ -500,7 +500,8 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let seg = usize_req(p, "segment", C)?;
-    let t = number_or(p, "t", 0.5, C)?.clamp(0.05, 0.95);
+    // A point too near an end of the segment can't bend it, so the bend is at 0.05 to 0.95.
+    let t = crate::cmd::number_in(p, "t", 0.5, (0.0, 1.0), C)?.clamp(0.05, 0.95);
     let dv = Vec2::new(number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
     if !(dv.x.is_finite() && dv.y.is_finite() && dv.hypot() < MAX_INPUT) {
         return Err(bad(C, "invalid delta"));

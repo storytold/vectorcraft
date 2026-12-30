@@ -22,6 +22,7 @@ use craft::ui::style::{SurfaceKind, TypeRole};
 use craft::ui::text::SelectableText;
 use egui::Ui;
 use serde_json::{Value, json};
+use vectorcraft_engine::EngineError;
 use vectorcraft_svg::{CssOptions, CssUnits};
 
 use crate::{VectorcraftApp, io};
@@ -198,16 +199,39 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The warning of a copy whose rules refer to the pictures of rasterized art.
+pub(crate) const PICTURES_NOT_COPIED: &str = "the copied CSS refers to pictures of rasterized art, which only an export of the CSS writes";
+
 /// `css.copy {scope?, …css.selection options}`: copy the CSS of the selection (or with scope
-/// `all` the document's) → `{css, rules}`.
+/// `all` the document's) → `{css, rules, skipped, warnings}`, the warnings of the CSS and
+/// [`PICTURES_NOT_COPIED`] when a rule refers to a picture.
 pub(crate) fn copy(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    let id = if p.get("scope").and_then(Value::as_str) == Some("all") { "css.generate" } else { "css.selection" };
+    let id = match p.get("scope").map(Value::as_str) {
+        None | Some(Some("selection")) => "css.selection",
+        Some(Some("all")) => "css.generate",
+        scope => {
+            let msg = match scope.flatten() {
+                Some(other) => format!("scope must be selection or all (got {other})"),
+                None => "`scope` must be a string".into(),
+            };
+            return Err(EngineError::BadParams { cmd: "css.copy".into(), msg }.to_string());
+        }
+    };
     let r = app.session.with_layout_now(|s| s.execute(id, p)).map_err(|e| e.to_string())?;
     let css = r["css"].as_str().filter(|c| !c.is_empty()).ok_or("no CSS to copy: select objects with CSS of their own")?.to_string();
     let rules = r["rules"].as_array().map_or(0, Vec::len);
     app.clipboard_out = Some(css.clone());
-    app.status(crate::i18n::msg_n(rules as u64, "Copied the CSS of {n} object", "Copied the CSS of {n} objects", &[]));
-    Ok(json!({ "css": css, "rules": rules }))
+    // The status bar shows the warnings as a Copy on the canvas shows its notes.
+    let mut warnings = io::notes_of(&r);
+    if r["rules"].as_array().into_iter().flatten().any(|rule| rule["image"].is_string()) {
+        warnings.push(PICTURES_NOT_COPIED.to_owned());
+    }
+    let status = match warnings.first() {
+        Some(first) => crate::sysclip::copied_with_notes(false, warnings.len(), first),
+        None => crate::i18n::msg_n(rules as u64, "Copied the CSS of {n} object", "Copied the CSS of {n} objects", &[]),
+    };
+    io::show_with_notes(app, status, warnings.clone());
+    Ok(json!({ "css": css, "rules": rules, "skipped": r["skipped"], "warnings": warnings }))
 }
 
 /// `css.exportFile {path?, scope?, …css.selection options}`: `css.export` written to `path`, else
@@ -215,7 +239,13 @@ pub(crate) fn copy(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
 /// warnings}`.
 pub(crate) fn export_file(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let mut q = p.clone();
-    let path = q.as_object_mut().and_then(|o| o.remove("path")).and_then(|v| v.as_str().map(str::to_string));
+    let path = p.get("path").and_then(Value::as_str).map(str::to_owned);
+    // Leave invalid paths for css.export to check.
+    if path.is_some()
+        && let Some(o) = q.as_object_mut()
+    {
+        o.remove("path");
+    }
     let r = app.session.execute("css.export", &q).map_err(|e| e.to_string())?;
     let picked = path.is_none();
     io::target_path(app, path, "css", move |app, path| {

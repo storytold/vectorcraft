@@ -335,10 +335,20 @@ enum Grab {
 
 /// The kind and `library.add` params of what `drag` holds, to add to library `library`: a color
 /// (not one of that library's own; a spot colour with its swatch's name), or a gradient or pattern
-/// swatch, by its name.
-fn swatch_add(drag: &PanelDrag, library: &str) -> Option<(ItemKind, Value)> {
-    let PanelDrag::Paint { paint, params, library: from, .. } = drag else { return None };
+/// swatch, by its name in the document the drag came from.
+fn swatch_add(drag: &PanelDrag, library: &str, active_document: Option<(u64, u64)>) -> Option<(ItemKind, Value)> {
+    let PanelDrag::Paint { paint, params, library: from, rows, .. } = drag else { return None };
     let swatch = || params.get("swatch").and_then(Value::as_str);
+    let add_swatch = |kind| {
+        let mut add = json!({"kind": kind_param(kind), "swatch": swatch()?});
+        if let Some(rows) = rows
+            && active_document.is_none_or(|(document, _)| document != rows.document)
+        {
+            add["sourceDocument"] = json!(rows.document);
+            add["sourceReverts"] = json!(rows.reverts);
+        }
+        Some((kind, add))
+    };
     match paint {
         Paint::Solid { color, .. } if from.as_ref().is_none_or(|own| own.0 != library) => {
             // A spot swatch's name (and tint) come along, so the library keeps the ink.
@@ -351,8 +361,8 @@ fn swatch_add(drag: &PanelDrag, library: &str) -> Option<(ItemKind, Value)> {
             }
             Some((ItemKind::Color, add))
         }
-        Paint::Gradient(_) => swatch().map(|s| (ItemKind::Gradient, json!({ "kind": "fillGradient", "swatch": s }))),
-        Paint::Pattern { .. } => swatch().map(|s| (ItemKind::Pattern, json!({ "kind": "fillPattern", "swatch": s }))),
+        Paint::Gradient(_) => add_swatch(ItemKind::Gradient),
+        Paint::Pattern { .. } => add_swatch(ItemKind::Pattern),
         _ => None,
     }
 }
@@ -411,7 +421,7 @@ impl Membership {
                 let ids: Vec<u64> = art.iter().map(|id| id.0).collect();
                 Some(Grab::New(kind, json!({ "kind": kind_param(kind), "ids": ids })))
             }
-            PanelDrag::Paint { .. } => swatch_add(drag, library).map(|(kind, add)| Grab::New(kind, add)),
+            PanelDrag::Paint { .. } => swatch_add(drag, library, self.active_document).map(|(kind, add)| Grab::New(kind, add)),
             _ => None,
         }
     }
@@ -575,6 +585,8 @@ struct Allows {
     apply: bool,
     /// Whether the Type tool is editing type for text to be placed in.
     inline: bool,
+    /// Whether a graphic can be placed linked.
+    linked: bool,
     /// The type object a drag of it alone adds as text.
     text_object: Option<NodeId>,
 }
@@ -1097,7 +1109,8 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The context menu of `item` alone, hanging from its collection: Edit and Place for a graphic; Edit,
+    /// The context menu of `item` alone, hanging from its collection: Edit, Place and Place Linked (with a
+    /// document open and a library folder to keep the linked file in) for a graphic; Edit,
     /// Place Copy, Place Without Styles and Place Inline (while the Type tool edits type) for a text
     /// item; Apply Character Style (with type selected) and Add to Character Styles (the document's,
     /// not applied) for a character style; Add to Swatches for a color theme; Copy To and Move To;
@@ -1114,6 +1127,9 @@ impl<'a> View<'a> {
                 }
                 if MenuItem::new(tl!("Place")).show(ui).ran {
                     act = Some(Act::Run("library.use", this.clone()));
+                }
+                if MenuItem::new(tl!("Place Linked")).enabled(self.allows.linked).show(ui).ran {
+                    act = Some(Act::Run("library.use", json!({ "kind": "graphic", "item": key, "place": "linked" })));
                 }
             }
             if kind == ItemKind::Text {
@@ -1245,7 +1261,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         // Whether a character style's Apply Character Style is enabled (looked up only when the library has one).
         let apply =
             has_doc && !lib.char_styles.is_empty() && vectorcraft_engine::cmd::textstyles::target_style_attrs(session, &json!({}), false).is_some();
-        let allows = Allows { document: active_document, apply, inline, text_object };
+        let allows = Allows { document: active_document, apply, inline, linked: has_doc && session.libraries.can_link(), text_object };
         let (picked_in, selection) = std::mem::take(&mut state.library_picks);
         let selection = if picked_in == lib_id { selection } else { Selection::default() };
         let mut view = View::new(&lib_id, lib, &state.library_search, state.libraries_list_view, session.fill_active, allows)

@@ -119,9 +119,15 @@ pub(crate) const TYPE_STROKES_SHOW_FILLS: &str = "the file draws more objects th
 /// Warning: where glyphs in text with replacement text overlap, their strokes at another opacity than the
 /// fills are over the fills of all of them, and strokes show through each other between type objects only
 /// ([`super::builder`]).
-pub(super) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has strokes at another opacity than its fills: \
+pub(crate) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has strokes at another opacity than its fills: \
      where its letters overlap, the strokes are over the fills of all of them, \
      and they show through each other only where they are on different type objects";
+
+/// Warning: a span with replacement text has more glyphs, or keeps more for them, than wait for its end to
+/// divide the text over its lines ([`super::actual_text`]). Lines in a font kept with the document come in as
+/// outlines and aren't left out.
+pub(crate) const SPAN_TEXT_ON_FIRST_LINES: &str = "some text with replacement text is too long to divide over its lines: \
+     its first lines have all of the text, and lines after them were left out";
 
 /// Warning: the objects of a see-through group over other art of its knockout group became elements of
 /// that group.
@@ -1420,8 +1426,13 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
         }
         // What the page's lines of type were is told where their glyphs are (the outlines
         // stroked on them are looked for there), so that moves with them.
-        for ink in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id).flat_map(|(_, facts)| &mut facts.ink) {
-            *ink = *ink + kurbo::Vec2::new(dx, 0.0);
+        for (_, facts) in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id) {
+            for ink in &mut facts.ink {
+                *ink = *ink + kurbo::Vec2::new(dx, 0.0);
+            }
+            for ink in &mut facts.ink_turned {
+                ink.rect = ink.rect + ink.to_local(kurbo::Point::new(dx, 0.0)).to_vec2();
+            }
         }
         for (_, ink) in b.pages.round_strokes.iter_mut().filter(|(id, _)| id.0 >= first_id) {
             *ink = *ink + kurbo::Vec2::new(dx, 0.0);

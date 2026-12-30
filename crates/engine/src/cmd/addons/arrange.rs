@@ -34,9 +34,9 @@ use super::super::edit::selected_roots;
 use super::super::graph::{capture_series_object_opacity, series_groups_among};
 use super::super::menucmds::whole_or;
 use super::super::object::{
-    aligned_symbol_transforms, aligned_symbols, bounds_work_limit, choice, ensure_stayed_on_drawing_area, keep_aligned_in_with,
-    keep_symbol_instances_aligned, object_bounds_transform, object_bounds_transform_keeping, on_drawing_area, refit_drawn, scaling, snaps_after_edit,
-    transform_node, transform_patterns,
+    aligned_symbol_transforms, aligned_symbols, bounds_work_limit, check_replacement_copies, choice, ensure_stayed_on_drawing_area,
+    keep_aligned_in_with, keep_symbol_instances_aligned, object_bounds_transform, object_bounds_transform_keeping, on_drawing_area, refit_drawn,
+    scaling, snaps_after_edit, transform_node, transform_patterns,
 };
 use super::super::objects_on_path;
 use super::super::typecmd::refresh_bounds_of;
@@ -90,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace with Top Object",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{fit?: \"keep\" (the copy keeps its size) | \"bounds\" (scaled to the replaced object's width and height) | \"proportional\" (scaled to fit inside them, in proportion) (\"keep\"), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference, keep?: false (true: the replaced objects stay, under their copies)} put a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order, as one undo step; sizes and centres are measured as object.setBounds measures them, and the copies are selected. With \"bounds\" or \"proportional\" it is refused when the exact bounds of a selected object exceed the measuring work limit → {ids}",
+            "{fit?: \"keep\" (the copy keeps its size) | \"bounds\" (scaled to the replaced object's width and height) | \"proportional\" (scaled to fit inside them, in proportion) (\"keep\"), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference, keep?: false (true: the replaced objects stay, under their copies)} put a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order, as one undo step; sizes and centres are measured as object.setBounds measures them, and the copies are selected. With \"bounds\" or \"proportional\" it is refused when the exact bounds of a selected object exceed the measuring work limit. An error when the copies after the first, and the copies of opacity masks that objects in the first share, would hold more than 250,000 objects in all, the art of their opacity masks included → {ids}",
             has_multi,
             replace
         ),
@@ -206,8 +206,12 @@ fn transform_each(s: &mut Session, label: &str, p: &Value, strokes: bool, corner
     sc.patterns = transform_patterns(s, &p, &ids)?;
     s.edit_with_mesh_transforms(label, |d, _, record| {
         let on_area_before = on_drawing_area(d, &ids);
+        let placements = d.corner_placements(ids.iter().copied());
         for (id, xf) in xfs {
             if let Some(n) = d.node_mut(*id) {
+                if let Some(placement) = placements.get(id) {
+                    n.start_corner_axes(*placement, Some((*xf, sc.repeater_extent)));
+                }
                 transform_node(n, *xf, sc, true);
                 record(*id, *xf, sc);
             }
@@ -421,6 +425,12 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+/// An error when `count` copies of object `top` would hold too many objects ([`check_replacement_copies`]).
+fn check_replacements(d: &Document, top: NodeId, count: usize) -> Result<()> {
+    let Some(n) = d.node(top) else { return Ok(()) };
+    check_replacement_copies(n, count)
+}
+
 fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.replace";
     check_switches(p, &["symbolArtStrokes", "patterns"], C)?;
@@ -450,6 +460,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         };
         xfs.push((id, object_bounds_transform(s, &with_art_strokes(p, place(b.center(), size, strokes, corners)), top)?));
     }
+    check_replacements(&s.doc()?.doc, top, xfs.len())?;
     let p = scaling_params(p, strokes, corners);
     let mut sc = scaling(s, &p);
     sc.patterns = transform_patterns(s, &p, &[top])?;
@@ -676,9 +687,13 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
         for id in unchanged {
             record(id, Affine::IDENTITY, sc);
         }
+        let placements = d.corner_placements(ids.iter().copied());
         for &(id, xf) in &xfs {
             let mut applied = xf;
             if let Some(n) = d.node_mut(id) {
+                if let Some(placement) = placements.get(&id) {
+                    n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
+                }
                 transform_node(n, xf, sc, true);
             }
             // A live effect that moves the art in page space (a Transform effect's offset) does
@@ -777,8 +792,10 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
     let how = s.bounds_measure();
     let d = &s.doc()?.doc;
     let Some(n) = d.node(id) else { return Ok(None) };
+    let placement = d.corner_placement(id);
     let moved = |xf: Affine| {
         let mut n = n.clone();
+        n.start_corner_axes(placement, Some((xf, sc.repeater_extent)));
         n.transform(xf, sc.for_edit());
         n
     };

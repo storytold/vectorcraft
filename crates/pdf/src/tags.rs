@@ -282,6 +282,9 @@ impl PageLinks {
     }
 }
 
+/// Warns when a page or form exceeds the PDF 1.4 limit for tagged type.
+const TOO_MUCH_TAGGED_TYPE: &str = "a page, or a group of art stored as its own form, has more than the 8,191 tagged type objects that PDF 1.4 allows: the rest of its type is written as artifacts";
+
 /// Refuse tags in a file whose PDF version has none.
 pub fn check_tagged(set: &PdfSettings) -> Result<(), PdfError> {
     if set.pdf13() {
@@ -463,10 +466,11 @@ fn parts(content: &[u8], forms: &HashMap<&[u8], u32>) -> Option<Vec<Part>> {
 
 /// `content` without its marks. With `tag`, each type object that paints is a `/P` marked-content
 /// sequence and all other painting is an artifact, except the uses of the forms `tag` names, which
-/// hold tagged content themselves. Also the type objects by marked-content identifier.
-fn rewrite(content: &[u8], parts: &[Part], tag: Option<&HashSet<u32>>) -> Option<(Vec<u8>, Vec<u32>)> {
+/// hold tagged content themselves. The type past the first `most` type objects is an artifact. Also the
+/// type objects by marked-content identifier, and whether there are more.
+fn rewrite(content: &[u8], parts: &[Part], tag: Option<&HashSet<u32>>, most: usize) -> Option<(Vec<u8>, Vec<u32>, bool)> {
     let mut out = Vec::with_capacity(content.len() + parts.len() * 32);
-    let mut ids = vec![];
+    let (mut ids, mut more) = (vec![], false);
     let (mut from, mut painted) = (0, false);
     // A sequence starts on a line of its own, whatever the operator before it ends with.
     let start_line = |out: &mut Vec<u8>| {
@@ -498,7 +502,10 @@ fn rewrite(content: &[u8], parts: &[Part], tag: Option<&HashSet<u32>>) -> Option
         match p.kind {
             Kind::Text { index, body: (start, end), painted } => {
                 let body = content.get(start..end)?;
-                if painted && tag.is_some() {
+                if painted && tag.is_some() && ids.len() == most {
+                    more = true;
+                    other(&mut out, body, true);
+                } else if painted && tag.is_some() {
                     start_line(&mut out);
                     out.extend_from_slice(format!("/P <</MCID {}>> BDC\n", ids.len()).as_bytes());
                     out.extend_from_slice(body);
@@ -513,7 +520,7 @@ fn rewrite(content: &[u8], parts: &[Part], tag: Option<&HashSet<u32>>) -> Option
         from = p.end;
     }
     other(&mut out, content.get(from..)?, painted);
-    Some((out, ids))
+    Some((out, ids, more))
 }
 
 // ---------- the written file ----------
@@ -677,17 +684,30 @@ fn referred<'o, 'p>(objects: &'o HashMap<u32, Object<'p>>, o: &Obj<'_>) -> Optio
     }
 }
 
-/// Where the items of the array at `key` of the dictionary `dict` start and end.
-fn array_items(pdf: &[u8], dict: &Obj<'_>, key: &[u8]) -> Option<(usize, usize)> {
+/// A lexer that reads on after `key` in the dictionary `dict`.
+fn after_key<'p>(pdf: &'p [u8], dict: &Obj<'_>, key: &[u8]) -> Option<Lexer<'p>> {
     let Obj::Dict { start, .. } = dict else { return None };
     let mut lx = Lexer::at(pdf, start + 2);
     loop {
         let (Tok::Name(k), ..) = lx.next()? else { return None };
         if k == key {
-            break;
+            return Some(lx);
         }
         lx.object(0)?;
     }
+}
+
+/// Where the value at `key` of the dictionary `dict` starts, right after the key, and ends.
+fn value_at(pdf: &[u8], dict: &Obj<'_>, key: &[u8]) -> Option<(usize, usize)> {
+    let mut lx = after_key(pdf, dict, key)?;
+    let start = lx.pos();
+    lx.object(0)?;
+    Some((start, lx.pos()))
+}
+
+/// Where the items of the array at `key` of the dictionary `dict` start and end.
+fn array_items(pdf: &[u8], dict: &Obj<'_>, key: &[u8]) -> Option<(usize, usize)> {
+    let mut lx = after_key(pdf, dict, key)?;
     let (Tok::ArrayOpen, _, start) = lx.next()? else { return None };
     let mut depth = 0usize;
     loop {
@@ -717,6 +737,8 @@ struct LinkTree {
 
 struct LinkElement {
     paragraph: u32,
+    /// Where the paragraph names its parent.
+    parent: (usize, usize),
     link: u32,
     /// Where the entries of the `/Link` element and its kids start.
     entries: usize,
@@ -735,9 +757,10 @@ impl LinkTree {
         let (document, element) = (*kids(root)?.first()?)?;
         let link = |paragraph: Option<(u32, &Obj<'_>)>| {
             let (paragraph, element) = paragraph?;
+            let parent = value_at(pdf, element, b"P")?;
             let (link, element) = (*kids(element)?.first()?)?;
             let Obj::Dict { start, .. } = element else { return None };
-            Some(LinkElement { paragraph, link, entries: start + 2, kids: array_items(pdf, element, b"K")?.0 })
+            Some(LinkElement { paragraph, parent, link, entries: start + 2, kids: array_items(pdf, element, b"K")?.0 })
         };
         let parent_tree = root.get(b"ParentTree")?;
         let Obj::Dict { start: tree_start, end: tree_end, .. } = parent_tree else { return None };
@@ -781,94 +804,161 @@ fn text_element(content: &Content, index: u32, (role, parent): (&str, u32)) -> R
     Ok(format!("<</Type/StructElem/S/{role}/P {parent} 0 R/Pg {page} 0 R/K[{}]{actual}>>", kids.join("")).into_bytes())
 }
 
+/// The most items in an array of a PDF 1.4 file (PDF Reference 1.4, Appendix C). A structure element with
+/// more kids holds them in groups, in a file of any version.
+const MAX_KIDS: usize = 8_191;
+
+/// The elements that hold the kids of another one in its place when it has too many: how many there are,
+/// 0 when it holds its kids itself, and the object number of the first.
+#[derive(Clone, Copy, Default)]
+struct Groups {
+    count: u32,
+    first: u32,
+}
+
+impl Groups {
+    /// The groups of `kids` kids, numbered from `next` on, for an element that has room for `most`.
+    /// Moves `next` past them.
+    fn of(kids: usize, most: usize, next: &mut u32) -> Self {
+        let count = if kids <= most { 0 } else { u32::try_from(kids.div_ceil(MAX_KIDS)).unwrap_or(u32::MAX) };
+        let first = *next;
+        *next = next.saturating_add(count);
+        Self { count, first }
+    }
+
+    /// The parent of the kid at `at` of element `whole`.
+    fn parent(self, whole: u32, at: usize) -> u32 {
+        if self.count == 0 { whole } else { self.first.saturating_add(u32::try_from(at / MAX_KIDS).unwrap_or(u32::MAX)) }
+    }
+
+    /// What the element lists as its kids, for the kids `numbers`: the groups when there are some.
+    fn list(self, numbers: &[u32]) -> String {
+        if self.count == 0 { refer(numbers) } else { refer(&(self.first..self.first.saturating_add(self.count)).collect::<Vec<_>>()) }
+    }
+
+    /// Adds the groups that hold the kids `numbers` of element `whole` to `patch`, as elements of `role`.
+    fn write(self, patch: &mut Patch, numbers: &[u32], (role, whole): (&str, u32)) {
+        if self.count == 0 {
+            return;
+        }
+        for kids in numbers.chunks(MAX_KIDS) {
+            patch.add_object(format!("<</Type/StructElem/S/{role}/P {whole} 0 R/K[{}]>>", refer(kids)).into_bytes());
+        }
+    }
+}
+
+/// References to the objects `numbers`.
+fn refer(numbers: &[u32]) -> String {
+    numbers.iter().map(|n| format!("{n} 0 R")).collect::<Vec<_>>().join(" ")
+}
+
 /// Write the structure tree of `content` to `patch`, or add the type objects to `tree`, the one the
 /// file has for its links. New objects are numbered from `first` on. Returns the number of the tree
 /// root when it is new.
 fn write_tree(patch: &mut Patch, first: u32, doc: &Document, content: &Content, tree: Option<&LinkTree>) -> Result<Option<u32>, PdfError> {
     let order = reading_order(doc, content.tags, painted(&content.places, content.links));
     let (order, held) = put_in_links(order, content.links);
-    // A new root and a new document element, then one element per type object, are numbered in this
-    // order.
-    let (document, first_text) = tree.map_or((first + 1, first + 2), |t| (t.document, first));
+    // A new root and a new document element, the groups of the document element's kids and of each
+    // link's, one element per type object and the nodes of the parent tree are numbered in this order.
+    let (document, mut next) = tree.map_or((first + 1, first + 2), |t| (t.document, first));
+    let divisions = Groups::of(order.len(), MAX_KIDS, &mut next);
+    // A link also holds the reference to its annotation.
+    let spans: Vec<Groups> = held.iter().map(|texts| Groups::of(texts.len(), MAX_KIDS - 1, &mut next)).collect();
     // Each type object, and the role and the parent of its element.
     let mut texts: Vec<(u32, (&str, u32))> = vec![];
-    for item in &order {
+    for (at, item) in order.iter().enumerate() {
+        let parent = divisions.parent(document, at);
         match item {
-            Item::Text(index) => texts.push((*index, ("P", document))),
+            Item::Text(index) => texts.push((*index, ("P", parent))),
             Item::Link(link) => {
                 let element = tree.and_then(|t| t.links.get(*link)).ok_or_else(|| bad("a link has no element"))?;
-                texts.extend(held.get(*link).into_iter().flatten().map(|index| (*index, ("Span", element.link))));
+                if parent != document {
+                    patch.replace(element.parent.0, element.parent.1, format!(" {parent} 0 R").into_bytes());
+                }
+                let groups = spans.get(*link).copied().unwrap_or_default();
+                let inside = held.get(*link).into_iter().flatten().enumerate();
+                texts.extend(inside.map(|(at, index)| (*index, ("Span", groups.parent(element.link, at)))));
             }
         }
     }
-    let elements: HashMap<u32, u32> = texts.iter().zip(first_text..).map(|((index, _), number)| (*index, number)).collect();
+    let elements: HashMap<u32, u32> = texts.iter().zip(next..).map(|((index, _), number)| (*index, number)).collect();
     let number = |index: &u32| elements.get(index).copied().ok_or_else(|| bad("a type object has no element"));
-    let refer = |numbers: &[u32]| numbers.iter().map(|n| format!("{n} 0 R")).collect::<Vec<_>>().join(" ");
-    let list = |indices: &[u32]| Ok::<_, PdfError>(refer(&indices.iter().map(number).collect::<Result<Vec<_>, _>>()?));
-    let kids = |item: &Item| match item {
+    let numbers = |indices: &[u32]| indices.iter().map(number).collect::<Result<Vec<_>, _>>();
+    let kid = |item: &Item| match item {
         Item::Text(index) => number(index),
         Item::Link(link) => tree.and_then(|t| t.links.get(*link)).map(|l| l.paragraph).ok_or_else(|| bad("a link has no element")),
     };
-    let kids = refer(&order.iter().map(kids).collect::<Result<Vec<_>, _>>()?);
+    let kids = order.iter().map(kid).collect::<Result<Vec<_>, _>>()?;
     let first_key = tree.map_or(0, |t| t.next_key);
     let next_key = first_key + content.parents.len();
     let mut nums: Vec<String> = Vec::with_capacity(content.parents.len());
     for (key, indices) in (first_key..).zip(&content.parents) {
-        nums.push(format!("{key}[{}]", list(indices)?));
+        nums.push(format!("{key}[{}]", refer(&numbers(indices)?)));
     }
+    let links = tree.map(|t| (String::from_utf8_lossy(&t.nums), t.next_key));
+    let first_node = next.saturating_add(u32::try_from(texts.len()).unwrap_or(u32::MAX));
+    let (parents, nodes) = parent_tree(first_node, links.as_ref().map(|(links, keys)| (&**links, *keys)), &nums);
     if let Some(t) = tree {
+        patch.replace(t.parent_tree.0, t.parent_tree.1, format!("<<{parents}>>").into_bytes());
         patch.replace(t.next_key_at.0, t.next_key_at.1, next_key.to_string().into_bytes());
-        patch.replace(t.kids.0, t.kids.1, kids.into_bytes());
-        for ((link, texts), tag) in t.links.iter().zip(&held).zip(content.links) {
+        patch.replace(t.kids.0, t.kids.1, divisions.list(&kids).into_bytes());
+        divisions.write(patch, &kids, ("Div", document));
+        for (((link, texts), groups), tag) in t.links.iter().zip(&held).zip(spans).zip(content.links) {
             if texts.is_empty() {
                 patch.replace(link.entries, link.entries, format!("/Alt{}", text_string(&tag.alternate)).into_bytes());
             } else {
-                patch.replace(link.kids, link.kids, format!("{} ", list(texts)?).into_bytes());
+                let kids = numbers(texts)?;
+                patch.replace(link.kids, link.kids, format!("{} ", groups.list(&kids)).into_bytes());
+                groups.write(patch, &kids, ("Span", link.link));
             }
         }
     } else {
-        let nums = nums.concat();
-        patch.add_object(format!("<</Type/StructTreeRoot/K {document} 0 R/ParentTree<</Nums[{nums}]>>/ParentTreeNextKey {next_key}>>").into_bytes());
-        patch.add_object(format!("<</Type/StructElem/S/Document/P {first} 0 R/K[{kids}]>>").into_bytes());
+        patch.add_object(format!("<</Type/StructTreeRoot/K {document} 0 R/ParentTree<<{parents}>>/ParentTreeNextKey {next_key}>>").into_bytes());
+        patch.add_object(format!("<</Type/StructElem/S/Document/P {first} 0 R/K[{}]>>", divisions.list(&kids)).into_bytes());
+        divisions.write(patch, &kids, ("Div", document));
     }
     for (index, place) in texts {
         patch.add_object(text_element(content, index, place)?);
     }
-    if let Some(t) = tree {
-        add_parents(patch, t, &nums);
+    for node in nodes {
+        patch.add_object(node.into_bytes());
     }
     Ok(tree.is_none().then_some(first))
 }
 
-/// The most keys in one node of a parent tree that is added to: each is two items of an array, and
-/// an array of a PDF 1.4 file has 8,191 (PDF Reference 1.4, Appendix C).
+/// The most keys in one node of a parent tree: each is two items of an array ([`MAX_KIDS`]).
 const MAX_NODE_KEYS: usize = 4_095;
 
-/// Add `nums`, the entries of the keys from [`LinkTree::next_key`] on, to the parent tree of `tree`:
-/// in its own array when there is room, otherwise as nodes of a number tree (ISO 32000-1, 7.9.7).
-fn add_parents(patch: &mut Patch, tree: &LinkTree, nums: &[String]) {
-    let links = String::from_utf8_lossy(&tree.nums);
-    let parents = if tree.next_key + nums.len() <= MAX_NODE_KEYS {
-        format!("/Nums[{links} {}]", nums.concat())
-    } else {
-        let mut node = |first: usize, keys: usize, nums: &str| {
-            let last = (first + keys).saturating_sub(1);
-            let node = patch.add_object(format!("<</Limits[{first} {last}]/Nums[{nums}]>>").into_bytes());
-            format!("{node} 0 R ")
-        };
-        let mut nodes = node(0, tree.next_key, &links);
-        for (nums, first) in nums.chunks(MAX_NODE_KEYS).zip((tree.next_key..).step_by(MAX_NODE_KEYS)) {
-            nodes.push_str(&node(first, nums.len(), &nums.concat()));
-        }
-        format!("/Kids[{nodes}]")
-    };
-    patch.replace(tree.parent_tree.0, tree.parent_tree.1, format!("<<{parents}>>").into_bytes());
+/// The entries of a parent tree's dictionary, for the entries `nums` of its last keys. `links` is what
+/// its array has for the links, and how many keys that is. With too many keys for one array, the tree has
+/// nodes (ISO 32000-1, 7.9.7): these are given too, as objects to number from `first` on.
+fn parent_tree(first: u32, links: Option<(&str, usize)>, nums: &[String]) -> (String, Vec<String>) {
+    let (links, next_key) = links.unwrap_or_default();
+    if next_key + nums.len() <= MAX_NODE_KEYS {
+        let space = if links.is_empty() { "" } else { " " };
+        return (format!("/Nums[{links}{space}{}]", nums.concat()), vec![]);
+    }
+    let node = |first: usize, keys: usize, nums: &str| format!("<</Limits[{first} {}]/Nums[{nums}]>>", (first + keys).saturating_sub(1));
+    let own = (next_key > 0).then(|| node(0, next_key, links));
+    let added = nums.chunks(MAX_NODE_KEYS).zip((next_key..).step_by(MAX_NODE_KEYS)).map(|(nums, first)| node(first, nums.len(), &nums.concat()));
+    let nodes: Vec<String> = own.into_iter().chain(added).collect();
+    let numbers: Vec<u32> = nodes.iter().zip(first..).map(|(_, number)| number).collect();
+    (format!("/Kids[{}]", refer(&numbers)), nodes)
 }
 
 /// Tag `pdf` (as [`crate::export`] writes `doc` with `set`, its type objects between the marks of
 /// `tags`, with the structure tree of `links` when there are some): a structure tree of one element
-/// per type object that paints, a `/P` or a `/Span` in its link, and everything else an artifact.
-pub(crate) fn finish(pdf: Vec<u8>, doc: &Document, set: &PdfSettings, tags: &[Tag], links: &[LinkTag]) -> Result<Vec<u8>, PdfError> {
+/// per type object that paints, a `/P` or a `/Span` in its link, and everything else an artifact. A page
+/// or form of a PDF 1.4 file has at most [`MAX_KIDS`] of them, with a warning in `warnings` for the rest:
+/// the parent tree has one array for each page and form.
+pub(crate) fn finish(
+    pdf: Vec<u8>,
+    doc: &Document,
+    set: &PdfSettings,
+    (tags, links): (&[Tag], &[LinkTag]),
+    warnings: &mut Vec<String>,
+) -> Result<Vec<u8>, PdfError> {
+    let most = if set.compatibility == crate::Compatibility::Pdf14 { MAX_KIDS } else { usize::MAX };
     let xref = Xref::read(&pdf).ok_or_else(|| bad("the written PDF has no cross-reference table"))?;
     let objects = objects(&pdf, &xref);
     let catalog = xref.trailer_ref(&pdf, b"/Root").and_then(|n| objects.get(&n)).ok_or_else(|| bad("the written PDF has no catalog"))?;
@@ -894,7 +984,10 @@ pub(crate) fn finish(pdf: Vec<u8>, doc: &Document, set: &PdfSettings, tags: &[Ta
         let content = o.data(&pdf, u64::MAX).ok_or_else(|| bad("a content stream can't be read"))?;
         // A form without tagged content is an artifact, or a type object's, where it is drawn.
         let tag = (is_page || holding.contains(number)).then_some(&holding);
-        let (new, ids) = rewrite(&content, &stream.parts, tag).ok_or_else(|| bad("a content stream can't be read"))?;
+        let (new, ids, more) = rewrite(&content, &stream.parts, tag, most).ok_or_else(|| bad("a content stream can't be read"))?;
+        if more && !warnings.iter().any(|w| w == TOO_MUCH_TAGGED_TYPE) {
+            warnings.push(TOO_MUCH_TAGGED_TYPE.into());
+        }
         o.rewrite(&mut patch, &new)?;
         if ids.is_empty() {
             continue;
@@ -914,7 +1007,7 @@ pub(crate) fn finish(pdf: Vec<u8>, doc: &Document, set: &PdfSettings, tags: &[Ta
         let content = o.data(&pdf, u64::MAX).ok_or_else(|| bad(&format!("the content of object {number} can't be read")))?;
         let parts = parts(&content, &HashMap::new()).ok_or_else(|| bad(&format!("the content of object {number} can't be read")))?;
         if parts.iter().any(|p| matches!(p.kind, Kind::Text { .. })) {
-            let (new, _) = rewrite(&content, &parts, None).ok_or_else(|| bad("a content stream can't be read"))?;
+            let (new, ..) = rewrite(&content, &parts, None, most).ok_or_else(|| bad("a content stream can't be read"))?;
             o.rewrite(&mut patch, &new)?;
         }
     }
@@ -946,7 +1039,7 @@ mod tests {
     fn tagged(content: &str, forms: &[(&[u8], u32)], holding: &[u32]) -> Option<(String, Vec<u32>)> {
         let forms = forms.iter().copied().collect();
         let parts = parts(content.as_bytes(), &forms)?;
-        let (new, ids) = rewrite(content.as_bytes(), &parts, Some(&holding.iter().copied().collect()))?;
+        let (new, ids, _) = rewrite(content.as_bytes(), &parts, Some(&holding.iter().copied().collect()), usize::MAX)?;
         Some((String::from_utf8(new).unwrap(), ids))
     }
 
@@ -974,6 +1067,23 @@ mod tests {
             words.join(" "),
             "/Artifact BMC q 1 0 0 1 5 5 cm 0 0 9 9 re f EMC /P <</MCID 0>> BDC BT (a) Tj ET EMC /Artifact BMC 0 0 m 9 9 l S Q EMC"
         );
+    }
+
+    /// Type past what the array of a page holds is an artifact.
+    #[test]
+    fn type_past_the_most_on_a_page_is_an_artifact() {
+        let content: String =
+            [7, 8, 9].map(|i| format!("{}BT (a) Tj ET\n{}", written(false, i, "0 0", "1 1"), written(true, i, "0 0", "1 1"))).concat();
+        let parts = parts(content.as_bytes(), &HashMap::new()).unwrap();
+        let cut = |most: usize| {
+            let (new, ids, more) = rewrite(content.as_bytes(), &parts, Some(&HashSet::new()), most).unwrap();
+            let words = String::from_utf8(new).unwrap().split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            (words, ids, more)
+        };
+        let paragraph = |id: usize| format!("/P <</MCID {id}>> BDC BT (a) Tj ET EMC");
+        let two = format!("{} {}", paragraph(0), paragraph(1));
+        assert_eq!(cut(3), (format!("{two} {}", paragraph(2)), vec![7, 8, 9], false));
+        assert_eq!(cut(2), (format!("{two} /Artifact BMC BT (a) Tj ET EMC"), vec![7, 8], true));
     }
 
     #[test]
@@ -1130,5 +1240,164 @@ mod tests {
         let items = |key: &[u8]| array_items(pdf, &dict, key).map(|(start, end)| &pdf[start..end]);
         assert_eq!(items(b"K"), Some(&b"<</K[3]>> [4] 5 0 R"[..]));
         assert_eq!((items(b"Z"), items(b"X")), (None, None));
+    }
+
+    /// A file of `objects`, numbered from 1; the first is its catalog.
+    fn file(objects: &[&str]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut entries = String::from("0000000000 65535 f\r\n");
+        for (i, object) in objects.iter().enumerate() {
+            entries.push_str(&format!("{:010} 00000 n\r\n", pdf.len()));
+            pdf.extend(format!("{} 0 obj\n{object}\nendobj\n", i + 1).bytes());
+        }
+        let (at, size) = (pdf.len(), objects.len() + 1);
+        pdf.extend(format!("xref\n0 {size}\n{entries}trailer\n<</Size {size}/Root 1 0 R>>\nstartxref\n{at}\n%%EOF").bytes());
+        pdf
+    }
+
+    /// Two pages with 8,192 type objects each. PDF 1.4 has room for one less on a page, and one warning tells of
+    /// both pages.
+    #[test]
+    fn only_a_pdf_14_file_limits_the_tagged_type_on_a_page() {
+        let mut doc = Document::new(100.0, 100.0);
+        let node = doc.alloc_id();
+        let on_page = 8_192;
+        let tags: Vec<Tag> = (0..2 * on_page).map(|_| Tag { node, actual: None }).collect();
+        let content = |first: u32| {
+            let marked = |i: u32| format!("{}BT (a) Tj ET\n{}", written(false, i, "0 0", "1 1"), written(true, i, "0 0", "1 1"));
+            let content: String = (first..first + on_page).map(marked).collect();
+            format!("<</Length {}>>\nstream\n{content}\nendstream", content.len())
+        };
+        let pdf = file(&[
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>",
+            "<</Type/Page/Parent 2 0 R/Contents 5 0 R>>",
+            "<</Type/Page/Parent 2 0 R/Contents 6 0 R>>",
+            &content(0),
+            &content(on_page),
+        ]);
+        let cases = [(crate::Compatibility::Pdf14, 8_191, vec![TOO_MUCH_TAGGED_TYPE.to_string()]), (crate::Compatibility::Pdf17, 8_192, vec![])];
+        for (compatibility, paragraphs, expected) in cases {
+            let set = PdfSettings { compatibility, ..Default::default() };
+            let mut warnings = vec![];
+            let tagged = finish(pdf.clone(), &doc, &set, (&tags, &[]), &mut warnings).unwrap();
+            let objects = objects(&tagged, &Xref::read(&tagged).unwrap());
+            let found = [5, 6].map(|page| {
+                let content = String::from_utf8(objects[&page].data(&tagged, u64::MAX).unwrap()).unwrap();
+                (content.matches("/P <</MCID").count(), content.matches("/Artifact BMC").count())
+            });
+            assert_eq!(found, [(paragraphs, 8_192 - paragraphs); 2], "{compatibility:?}");
+            assert_eq!(warnings, expected, "{compatibility:?}");
+        }
+    }
+
+    /// The roles of the elements in element `number`, down to the type, with how many times each repeats in
+    /// a row. Every element names its parent, and no array of the element is too long for PDF 1.4.
+    fn roles(objects: &HashMap<u32, Object<'_>>, number: u32) -> Vec<(String, usize)> {
+        let element = &objects[&number].dict;
+        let Some(Obj::Array(kids)) = element.get(b"K") else { panic!("no kids") };
+        assert!(kids.len() <= 8_191, "{} kids", kids.len());
+        let mut found: Vec<(String, usize)> = vec![];
+        for kid in kids {
+            let Obj::Ref(kid, _) = kid else { continue };
+            let dict = &objects[kid].dict;
+            assert!(matches!(dict.get(b"P"), Some(Obj::Ref(parent, _)) if *parent == number), "element {kid}");
+            let role = String::from_utf8_lossy(dict.name(b"S").unwrap()).into_owned();
+            let inside = roles(objects, *kid);
+            let shown = if inside.is_empty() { role } else { format!("{role}{inside:?}") };
+            match found.last_mut() {
+                Some((last, count)) if *last == shown => *count += 1,
+                _ => found.push((shown, 1)),
+            }
+        }
+        found
+    }
+
+    /// The keys of a parent tree in order, from its array or its nodes.
+    fn keys(objects: &HashMap<u32, Object<'_>>, tree: &Obj<'_>) -> Vec<i64> {
+        let of = |node: &Obj<'_>| {
+            let Some(Obj::Array(nums)) = node.get(b"Nums") else { panic!("no entries") };
+            assert!(nums.len() <= 8_191, "{} items", nums.len());
+            nums.iter().step_by(2).map(|key| if let Obj::Int { value, .. } = key { *value } else { panic!("{key:?}") }).collect::<Vec<_>>()
+        };
+        match tree.get(b"Kids") {
+            Some(Obj::Array(nodes)) => nodes.iter().flat_map(|node| of(referred(objects, node).unwrap().1)).collect(),
+            _ => of(tree),
+        }
+    }
+
+    /// `count` type objects, two on each page, and the pages.
+    fn many(count: u32) -> (BTreeMap<u32, Vec<Place>>, Vec<Vec<u32>>) {
+        let places = (0..count).map(|i| (i, vec![Place { page: 9, form: None, id: usize::from(i % 2 == 1) }])).collect();
+        (places, (0..count).step_by(2).map(|i| (i..count.min(i + 2)).collect()).collect())
+    }
+
+    #[test]
+    fn a_long_document_has_no_array_too_long_for_pdf_14() {
+        let mut doc = Document::new(100.0, 100.0);
+        let node = doc.alloc_id();
+        let paragraphs = |count: usize| (String::from("P"), count);
+        let cases = [
+            (3, vec![paragraphs(3)]),
+            (8_191, vec![paragraphs(8_191)]),
+            (8_193, vec![(format!("Div{:?}", [paragraphs(8_191)]), 1), (format!("Div{:?}", [paragraphs(2)]), 1)]),
+        ];
+        for (count, expected) in cases {
+            let pdf = file(&["<</Type/Catalog>>"]);
+            let xref = Xref::read(&pdf).unwrap();
+            let mut patch = Patch::new(&xref);
+            let tags: Vec<Tag> = (0..count).map(|_| Tag { node, actual: None }).collect();
+            let (places, parents) = many(count);
+            let pages = i64::try_from(parents.len()).unwrap();
+            let content = Content { tags: &tags, links: &[], places, parents };
+            let root = write_tree(&mut patch, 2, &doc, &content, None).unwrap().unwrap();
+            let pdf = patch.apply(&pdf, &xref).unwrap();
+            let objects = objects(&pdf, &Xref::read(&pdf).unwrap());
+            let root = &objects[&root].dict;
+            let (document, _) = referred(&objects, root.get(b"K").unwrap()).unwrap();
+            assert_eq!(roles(&objects, document), expected, "{count} type objects");
+            assert_eq!(keys(&objects, root.get(b"ParentTree").unwrap()), (0..pages).collect::<Vec<_>>(), "{count} type objects");
+        }
+    }
+
+    /// The type of a link stands in groups in it, and the link's paragraph in the group it is moved to.
+    #[test]
+    fn links_in_a_long_document_have_no_array_too_long_for_pdf_14() {
+        let mut doc = Document::new(100.0, 100.0);
+        let node = doc.alloc_id();
+        let (spans, paragraphs) = ((String::from("Span"), 8_191), (String::from("P"), 8_190));
+        let long = format!("Span{:?}", [spans]);
+        let short = format!("Span{:?}", [(String::from("Span"), 1)]);
+        let link = |inside: &[(String, usize)]| format!("P{:?}", [(format!("Link{inside:?}"), 1)]);
+        // 8,192 type objects in the first link, 8,190 beside it, and a link over no type after them.
+        let expected = [
+            (format!("Div{:?}", [(link(&[(long, 1), (short, 1)]), 1), paragraphs]), 1),
+            (format!("Div{:?}", [(format!("P{:?}", [(String::from("Link"), 1)]), 1)]), 1),
+        ];
+        let pdf = file(&[
+            "<</Type/Catalog/StructTreeRoot 2 0 R>>",
+            "<</Type/StructTreeRoot/K[3 0 R]/ParentTree<</Nums[0 5 0 R 1 7 0 R]>>/ParentTreeNextKey 2>>",
+            "<</Type/StructElem/S/Document/P 2 0 R/K[4 0 R 6 0 R]>>",
+            "<</Type/StructElem/S/P/P 3 0 R/K[5 0 R]>>",
+            "<</Type/StructElem/S/Link/P 4 0 R/K[<</Type/OBJR/Obj 8 0 R>>]>>",
+            "<</Type/StructElem/S/P/P 3 0 R/K[7 0 R]>>",
+            "<</Type/StructElem/S/Link/P 6 0 R/K[<</Type/OBJR/Obj 8 0 R>>]>>",
+            "<</Type/Annot>>",
+        ]);
+        let xref = Xref::read(&pdf).unwrap();
+        let read = objects(&pdf, &xref);
+        let count = 8_192 + 8_190;
+        let links = [LinkTag { texts: (0..8_192).collect(), ..LinkTag::default() }, LinkTag { at: 100_000, ..LinkTag::default() }];
+        let tree = LinkTree::read(&pdf, &read, &read[&1].dict, &links).unwrap();
+        let mut patch = Patch::new(&xref);
+        let tags: Vec<Tag> = (0..count).map(|_| Tag { node, actual: None }).collect();
+        let (places, parents) = many(count);
+        let pages = i64::try_from(parents.len()).unwrap();
+        let content = Content { tags: &tags, links: &links, places, parents };
+        assert_eq!(write_tree(&mut patch, 9, &doc, &content, Some(&tree)).unwrap(), None);
+        let pdf = patch.apply(&pdf, &xref).unwrap();
+        let written = objects(&pdf, &Xref::read(&pdf).unwrap());
+        assert_eq!(roles(&written, 3), expected);
+        assert_eq!(keys(&written, written[&2].dict.get(b"ParentTree").unwrap()), (0..pages + 2).collect::<Vec<_>>());
     }
 }

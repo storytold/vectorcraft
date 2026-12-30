@@ -115,6 +115,43 @@ fn options(app: &VectorcraftApp, id: NodeId) -> (&'static str, &'static str, f64
     }
 }
 
+#[test]
+fn type_on_a_path_options_preserve_unchanged_spacing_outside_the_range() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+    let spacings = [1500.0, -1400.0];
+    let ids = [100, 200].map(|y| {
+        let path = app.run("path.create", json!({"d": format!("M100 {y} L500 {y}")})).unwrap()["id"].as_u64().unwrap();
+        let r = app.run("text.createInPath", json!({"path": path, "mode": "onPath", "text": "Along"})).unwrap();
+        NodeId(r["id"].as_u64().unwrap())
+    });
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    for (id, spacing) in ids.into_iter().zip(spacings) {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.path_spacing = spacing;
+    }
+    let ctx = shown(&mut app);
+    for (count, effect, preview) in [(1, "skew", false), (2, "stairStep", true)] {
+        let targets: Vec<_> = ids[..count].iter().map(|id| id.0).collect();
+        app.run("select.set", json!({"ids": targets})).unwrap();
+        open_options(&mut app, &ctx);
+        set_field(&app, &ctx, "effect", json!(effect));
+        let check = |app: &VectorcraftApp| {
+            for (&id, spacing) in ids[..count].iter().zip(spacings) {
+                assert_eq!(options(app, id), (effect, "baseline", spacing));
+            }
+        };
+        if preview {
+            set_field(&app, &ctx, "preview", json!(true));
+            frame(&mut app, &ctx);
+            check(&app);
+        }
+        confirm(&mut app, &ctx);
+        assert!(!any_open(&app));
+        check(&app);
+    }
+}
+
 /// #5360: Type on a Path Options has a Preview checkbox, off when it opens. With it on, the type
 /// on the canvas follows Effect, Flip, Align to Path and Spacing while the dialog is open (a
 /// checked Flip turns it over once, however many frames show it); Cancel puts it back without a

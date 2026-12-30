@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 
-use crate::swatches::walk_with_masks;
+use crate::swatches::{map_node_paints_in, walk_with_masks};
 use crate::{
     Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, Node, NodeKind, PatternDef,
     StrokeAlign, StrokeLayer, WidthProfile,
@@ -46,14 +46,16 @@ impl StyleLibrary {
     }
 
     /// The document's styles `names` (empty: all of them, in panel order) as a library named
-    /// `name`, standing alone ([`GraphicStyle::standalone`]) with the patterns they paint with. Its
-    /// `brushes` are left empty for the caller, which can read brush definitions, to fill in.
+    /// `name`, standing alone ([`GraphicStyle::standalone_with_inks`]) with the patterns they paint with,
+    /// whose art keeps the document's links until [`Self::unlink_tiles`]. Its `brushes` are left empty for
+    /// the caller, which can read brush definitions, to fill in. Call it with the document's color
+    /// settings active, which a gradient of two spot inks in a CMYK document separates with.
     pub fn from_document(d: &Document, names: &[String], name: String) -> Result<Self, String> {
         if let Some(n) = names.iter().find(|n| d.graphic_style(n).is_none()) {
             return Err(format!("no graphic style `{n}`"));
         }
-        let styles: Vec<GraphicStyle> =
-            d.graphic_styles.iter().filter(|g| names.is_empty() || names.contains(&g.name)).map(GraphicStyle::standalone).collect();
+        let picked = d.graphic_styles.iter().filter(|g| names.is_empty() || names.contains(&g.name));
+        let styles: Vec<GraphicStyle> = picked.map(|g| g.standalone_with_inks(Some(d))).collect();
         let mut patterns: Vec<PatternDef> = vec![];
         for p in styles.iter().flat_map(GraphicStyle::patterns) {
             if !patterns.iter().any(|x| x.name == p)
@@ -63,6 +65,12 @@ impl StyleLibrary {
             }
         }
         Ok(Self { name, styles, patterns, brushes: vec![] })
+    }
+
+    /// Unlink the art of the library's pattern tiles ([`unlink_art`]), as its styles are unlinked
+    /// ([`GraphicStyle::standalone`]).
+    pub fn unlink_tiles(&mut self) {
+        self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).for_each(|art| unlink_art(Arc::make_mut(art)));
     }
 }
 
@@ -75,9 +83,15 @@ impl GraphicStyle {
 
     /// The style as a library holds it: no id, and its paints unlinked from swatches.
     pub fn standalone(&self) -> GraphicStyle {
+        self.standalone_with_inks(None)
+    }
+
+    /// [`Self::standalone`] for a style of `doc`: a gradient that shows two of its spot inks printed over each other
+    /// takes the in-between stops of that mix.
+    pub fn standalone_with_inks(&self, doc: Option<&Document>) -> GraphicStyle {
         let mut g = GraphicStyle { id: 0, ..self.clone() };
         for it in &mut g.appearance.items {
-            unlink_paint(it.paint_mut());
+            unlink_shown_paint(it.paint_mut(), doc, false);
         }
         g
     }
@@ -152,6 +166,72 @@ pub fn unlink_paint(paint: &mut Paint) {
     }
 }
 
+/// Unlink `n` and its subtree, opacity masks and Shaper looks included, from the swatches and graphic styles of its
+/// document, as a library holds art: the colors and gradients it shows stay.
+pub fn unlink_art(n: &mut Node) {
+    unlink_art_with_inks(n, None);
+}
+
+/// [`unlink_art`] for art of `doc`: a gradient that shows two of its spot inks printed over each other takes the
+/// in-between stops of that mix.
+pub fn unlink_art_with_inks(n: &mut Node, doc: Option<&Document>) {
+    map_node_paints_in(n, &mut |p, in_mask| {
+        let mut plain = p.clone();
+        unlink_shown_paint(&mut plain, doc, in_mask);
+        (plain != *p).then_some(plain)
+    });
+    unlink_recipe_paints(n, doc, false);
+    drop_style_links(n);
+}
+
+/// Unlink `paint` ([`unlink_paint`]) as `doc` shows it, in an opacity mask when `in_mask` ([`spot_mix`]).
+fn unlink_shown_paint(paint: &mut Paint, doc: Option<&Document>, in_mask: bool) {
+    if let Some(shown) = spot_mix(paint, doc, in_mask) {
+        *paint = shown;
+    }
+    unlink_paint(paint);
+}
+
+/// `paint` as `doc` shows it when it is a gradient that mixes inks ([`crate::inks::shown_gradient_in`]); `None` when it
+/// shows as it is.
+fn spot_mix(paint: &Paint, doc: Option<&Document>, in_mask: bool) -> Option<Paint> {
+    let Paint::Gradient(g) = paint else { return None };
+    let gradient = crate::inks::shown_gradient_in(doc?, &g.gradient, in_mask)?;
+    Some(Paint::Gradient(Box::new(GradientPaint { gradient, ..g.as_ref().clone() })))
+}
+
+/// Unlink the Shaper recipe looks of `n` and its subtree, opacity masks included, from swatches.
+fn unlink_recipe_paints(n: &mut Node, doc: Option<&Document>, in_mask: bool) {
+    if let Some(e) = n.extras_if_any() {
+        if let Some(mask) = e.mask.as_deref_mut() {
+            unlink_recipe_paints(Arc::make_mut(&mut mask.art), doc, true);
+        }
+        if let Some(spec) = e.shaper.as_deref_mut() {
+            for paint in spec.looks_mut().flat_map(|look| look.items.iter_mut()).map(AppearanceItem::paint_mut) {
+                unlink_shown_paint(paint, doc, in_mask);
+            }
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        unlink_recipe_paints(Arc::make_mut(c), doc, in_mask);
+    }
+}
+
+/// Unlink `n` and its subtree, opacity masks included, from the graphic styles of its document.
+fn drop_style_links(n: &mut Node) {
+    if let Some(e) = n.extras_if_any() {
+        if let Some(mask) = e.mask.as_deref_mut() {
+            drop_style_links(Arc::make_mut(&mut mask.art));
+        }
+        if e.graphic_style.is_some() {
+            n.extras_mut().graphic_style = None;
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        drop_style_links(Arc::make_mut(c));
+    }
+}
+
 // ---------- .vcstyles files ----------
 
 /// The extension (and `format` header) of graphic style library files.
@@ -217,7 +297,8 @@ fn rarity_tiers() -> Vec<GraphicStyle> {
 /// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
 /// an app that turned Twist counterclockwise: its Twist angles are negated. A file before version 3
 /// has its Pucker & Bloat amounts halved, and one before version 4 its Scribble angles negated. The
-/// values of the pattern tiles' art are kept within their ranges ([`Node::keep_values_in_range`]).
+/// values of the pattern tiles' art are kept within their ranges ([`Node::keep_values_in_range`]), and the art is
+/// unlinked from the swatches and graphic styles a file can name ([`unlink_art`]).
 pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     let f: NativeFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("not a graphic style library: {e}"))?;
     if f.format != STYLES_EXT {
@@ -241,6 +322,7 @@ pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     for art in lib.patterns.iter_mut().flat_map(|p| &mut p.art) {
         Arc::make_mut(art).keep_values_in_range();
     }
+    lib.unlink_tiles();
     if lib.name.trim().is_empty() {
         lib.name = name.into();
     }
@@ -1036,6 +1118,42 @@ mod tests {
         let g = GraphicStyle::new("G", Appearance::basic(Paint::Gradient(Box::new(gp)), Paint::None, 1.0)).standalone();
         let Paint::Gradient(gp) = g.appearance.fill_paint() else { panic!("a gradient") };
         assert!(gp.swatch.is_none() && gp.gradient.stops.iter().all(|s| s.swatch.is_none() && s.tint == 1.0));
+    }
+
+    /// A pattern tile's art, unlinked in a library taken from a document or read from a file that has the links, names no
+    /// swatch or graphic style and keeps the colors it shows.
+    #[test]
+    fn a_library_unlinks_the_art_of_its_pattern_tiles() {
+        use crate::{Node, NodeId};
+        use craft_geom::{Rect, shapes};
+
+        let mut gp = GradientPaint::new(gradient(GradientKind::Linear, &[(0.0, "#ff0000", 1.0), (1.0, "#0000ff", 1.0)]));
+        gp.swatch = Some("Sunset".into());
+        gp.gradient.stops[0].set_color(hex("#ff0000"), Some(("Red".into(), 1.0)));
+        gp.gradient.stops[1].set_color(hex("#0000ff"), Some(("Blue".into(), 1.0)));
+        let ink = Paint::Solid { color: hex("#ff8080"), swatch: Some("Red".into()), tint: 0.5 };
+        let look = Appearance::basic(Paint::Gradient(Box::new(gp.clone())), ink, 1.0);
+        let mut tile = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        tile.extras_mut().graphic_style = Some(7);
+        let art = Arc::new(Node::group(NodeId(2), vec![Arc::new(tile)]));
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef::new("Weave", vec![art]));
+        let paint = Paint::Pattern { pattern: "Weave".into(), xf: Default::default() };
+        d.graphic_styles.push(GraphicStyle::new("Woven", Appearance::basic(paint, Paint::None, 0.0)));
+
+        let before = d.clone();
+        let linked = StyleLibrary::from_document(&d, &["Woven".into()], "Mine".into()).unwrap();
+        let mut taken = linked.clone();
+        taken.unlink_tiles();
+        assert_eq!(d, before, "the document keeps its links");
+        gp.swatch = None;
+        gp.gradient.stops.iter_mut().for_each(|s| s.set_color(s.color, None));
+        for (case, lib) in [("taken from the document", taken), ("read from a file", read(&write(&linked), "Mine").unwrap())] {
+            let shown = &lib.patterns[0].art[0].children().unwrap()[0];
+            assert_eq!(shown.appearance.fill_paint(), Paint::Gradient(Box::new(gp.clone())), "{case}");
+            assert_eq!(shown.appearance.stroke_paint(), Paint::solid(hex("#ff8080")), "{case}");
+            assert_eq!(shown.extras().graphic_style, None, "{case}");
+        }
     }
 
     #[test]

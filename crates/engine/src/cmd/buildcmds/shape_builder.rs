@@ -7,9 +7,9 @@ use super::super::gradient::{new_art_paint_on, new_stroke_bounds};
 use super::super::pathops::Style;
 use super::{
     Arc, Beside, BuilderMap, Document, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Session, Touched, Value,
-    as_one_key, b, bad, builder_root_ids, check_numbers, f64_or, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param,
-    named_ids, number_or, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, replaced_unit, sb_gaps_too_many,
-    shape_node, switch_or, without_protected_members,
+    as_one_key, b, bad, builder_root_ids, check_numbers, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids,
+    number_or, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, replaced_unit, sb_gaps_too_many, shape_node,
+    switch_or, without_protected_members,
 };
 
 /// Give `n` the fill (`fill`) or stroke `paint`, fitted to the box it paints when it is a current
@@ -244,13 +244,13 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "points must be a non-empty list of finite [x,y]"));
     }
     let erase = switch_or(p, "erase", false, C)?;
-    check_numbers(p, &["tolerance", "gap"], C)?;
+    check_numbers(p, &["gap"], C)?;
+    let tolerance = crate::cmd::number_in(p, "tolerance", 2.0, (0.0, 1000.0), C)?;
     // Line pieces and edges are only deleted (erase mode), never merged.
-    let piece_tol = erase.then(|| f64_or(p, "tolerance", 2.0).clamp(0.0, 1000.0));
+    let piece_tol = erase.then_some(tolerance);
     // In Merge Mode, Clicking Stroke Splits the Path: a click (one point) on a stroke splits it; a
     // marquee does not.
-    let split_tol = (switch_or(p, "splitStroke", false, C)? && !erase && pts.len() == 1 && marquee.is_none())
-        .then(|| f64_or(p, "tolerance", 2.0).clamp(0.0, 1000.0));
+    let split_tol = (switch_or(p, "splitStroke", false, C)? && !erase && pts.len() == 1 && marquee.is_none()).then_some(tolerance);
     let open_filled_as_closed = switch_or(p, "openFilledAsClosed", true, C)?;
     let swatches = match p.get("pickColorFrom") {
         None | Some(Value::Null) => false,

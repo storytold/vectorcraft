@@ -83,6 +83,28 @@ fn mounted_brush_gradients_follow_the_output_origin_once() {
 }
 
 #[test]
+fn enlarged_straight_brushes_have_finer_caps() {
+    let doc = Document::new(100.0, 100.0);
+    let path = line(0.0, 20.0, 90.0, 20.0);
+    let brushes = [calli(0.0, 100.0, 12.0), Brush { name: "b".into(), kind: BrushKind::Bristle(Bristle::default()) }];
+    for brush in &brushes {
+        let draw = |scale| with_placement_scale(scale, || stroke_pieces(&doc, brush, &path, &stroke(1.0)));
+        let stored = draw(1.0);
+        let refined = draw(16.0);
+        assert!(!stored.is_empty());
+        assert_eq!(stored.len(), refined.len());
+        for (base, fine) in stored.iter().zip(&refined) {
+            let base = base.path_data().unwrap();
+            let fine = fine.path_data().unwrap();
+            assert_eq!(base.subpaths.len(), fine.subpaths.len());
+            assert!(fine.subpaths[0].anchors.len() > base.subpaths[0].anchors.len());
+        }
+        assert!(near(bounds(&stored).width(), bounds(&refined).width(), 0.01));
+        assert!(near(bounds(&stored).height(), bounds(&refined).height(), 0.01));
+    }
+}
+
+#[test]
 fn calligraphic_vertical_nib_is_full_width_across_horizontal_stroke() {
     let out = stroke_pieces(&Document::new(1.0, 1.0), &calli(90.0, 20.0, 10.0), &line(0.0, 0.0, 100.0, 0.0), &stroke(1.0));
     assert_eq!(out.len(), 1);
@@ -7241,5 +7263,14 @@ fn the_tiles_along_a_path_are_those_that_its_stroke_draws() {
         assert_eq!(shades(&lookup.tiles_along(&doc, &path, &stroke).unwrap()), want, "{what}: the tiles");
         let drawn = lookup.pieces_along(&doc, &path, &stroke, &mut 10_000).unwrap();
         assert_eq!(shades(&drawn), want, "{what}: the art that is drawn");
+        // The opacity and the blend of the stroke are on the tiles as on the pieces.
+        (stroke.opacity, stroke.blend) = (0.5, BlendMode::Multiply);
+        let tiles = lookup.tiles_along(&doc, &path, &stroke).unwrap();
+        let drawn = lookup.pieces_along(&doc, &path, &stroke, &mut 10_000).unwrap();
+        for (art, name) in [(&tiles, "the tiles"), (&drawn, "the drawn art")] {
+            let looks: Vec<_> = art.iter().map(|n| (n.opacity, n.blend, n.isolate)).collect();
+            assert_eq!(looks, [(0.5, BlendMode::Multiply, true)], "{what}: {name}");
+            assert_eq!(shades(art), want, "{what}: the paints of {name}");
+        }
     }
 }

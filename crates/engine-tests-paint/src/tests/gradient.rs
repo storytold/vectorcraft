@@ -2214,6 +2214,25 @@ fn swatches_and_new_art_fit_a_placed_gradient_to_themselves() {
     assert!(doc.start.distance(tb.center()) < 1e-9 && (doc.aspect - 0.5).abs() < 1e-9, "{doc:?} on {tb:?}");
 }
 
+#[test]
+fn an_explicit_fit_gradient_keeps_its_aspect_for_new_art() {
+    let mut s = session();
+    let mut p = json!({"fitGradient": true, "gradient": {"kind": "radial", "aspect": 65, "angle": 90}});
+    s.execute("paint.setFill", &p).unwrap();
+    let a = rect(&mut s, 40.0, 60.0, 40.0, 60.0);
+    let b = rect(&mut s, 140.0, 60.0, 40.0, 60.0);
+    let geom = fill_geom(&s, a);
+    assert_eq!(geom.start, Point::new(60.0, 90.0));
+    assert!((geom.aspect - 0.65).abs() < 1e-9 && (geom.angle_deg() - 90.0).abs() < 1e-9, "{geom:?}");
+
+    p["span"] = json!("selection");
+    p["ids"] = json!([a.0, b.0]);
+    let error = s.execute("paint.setFill", &p).unwrap_err().to_string();
+    assert!(error.contains("`fitGradient` requires span"), "{error}");
+    assert_eq!(fill_geom(&s, a), geom);
+    assert_eq!(fill_geom(&s, b).start, Point::new(160.0, 90.0));
+}
+
 /// Dither (Illustrator 30's Gradient panel checkbox): set and cleared through the gradient
 /// commands, refused on strokes (it applies to fills), kept by swatches, the params and a native
 /// save and load.

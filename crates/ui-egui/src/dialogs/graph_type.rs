@@ -1653,13 +1653,17 @@ mod tests {
     fn the_fields_keep_to_the_command_s_limits() {
         let mut app = app_with_graph("column");
         let long = "x".repeat(AFFIX_CHARS + 6);
-        app.run(COMMAND, json!({"tickMarks": 99, "columnWidth": 5000, "clusterWidth": 0, "prefix": long, "axisMin": 0, "axisMax": 1, "ticks": 500}))
-            .unwrap();
-        let q = query(&mut app);
-        assert_eq!(q["tickMarks"].as_f64(), Some(*TICK_MARKS.end()));
-        assert_eq!((q["columnWidth"].as_f64(), q["clusterWidth"].as_f64()), (Some(*WIDTHS.end()), Some(*WIDTHS.start())));
-        assert_eq!(q["prefix"].as_str().map(str::len), Some(AFFIX_CHARS));
-        assert_eq!(q["ticks"].as_f64(), Some(*DIVISIONS.end()));
+        app.run(COMMAND, json!({"axisMin": 0, "axisMax": 1, "prefix": long})).unwrap();
+        assert_eq!(query(&mut app)["prefix"].as_str().map(str::len), Some(AFFIX_CHARS));
+        // The command also takes 0 divisions, for the calculated count.
+        let limits = [("tickMarks", &TICK_MARKS, 0.0), ("columnWidth", &WIDTHS, 0.0), ("clusterWidth", &WIDTHS, 0.0), ("ticks", &DIVISIONS, -1.0)];
+        for (key, range, below) in limits {
+            for (end, past) in [(*range.start(), below), (*range.end(), range.end() + 1.0)] {
+                app.run(COMMAND, json!({ key: end })).unwrap();
+                assert_eq!(query(&mut app)[key].as_f64(), Some(end), "{key}");
+                assert!(app.run(COMMAND, json!({ key: past })).is_err(), "{key} {past}");
+            }
+        }
     }
 
     /// With Override Calculated Values turned off, the dimmed fields show the calculated tick

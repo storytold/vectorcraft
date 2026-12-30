@@ -1463,6 +1463,27 @@ fn a_hidden_fills_raster_effect_gives_no_warning() {
     }
 }
 
+/// An image with an EXIF orientation is written with its pixels as stored, as the canvas draws it.
+#[test]
+fn an_image_with_an_orientation_is_written_as_stored() {
+    use image::ImageEncoder as _;
+    // A little-endian EXIF block with one entry: Orientation 6, a quarter turn.
+    let exif = [b"II".as_slice(), &[0x2a, 0, 8, 0, 0, 0, 1, 0], &[0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &[0; 4]].concat();
+    let pixels: Vec<u8> = (0..4 * 2).flat_map(|i| [i * 30, 0, 255, 255]).collect();
+    let mut file = Vec::new();
+    let mut enc = image::codecs::png::PngEncoder::new(&mut file);
+    enc.set_exif_metadata(exif).unwrap();
+    enc.write_image(&pixels, 4, 2, image::ExtendedColorType::Rgba8).unwrap();
+    let mut d = image_and_fill_doc(Paint::None);
+    d.images.insert("raster-1".into(), ImageBlob::png(file));
+    let out = export(&d, &opts(&d)).unwrap();
+    let [image] = out.images.as_slice() else { panic!("{} images", out.images.len()) };
+    let written = craft_image_codecs::decode(&image.bytes).unwrap();
+    assert_eq!((written.width(), written.height(), written.to_rgba8()), (4, 2, pixels));
+    let e = entities(&out).into_iter().find(|e| kind(e) == "IMAGE").expect("an IMAGE");
+    assert_eq!([13, 23].map(|c| get(&e, c).unwrap().trim().parse::<f64>().unwrap()), [4.0, 2.0]);
+}
+
 /// DXF does not clip, so an image changed by Perspective Distort is written as one image at the
 /// placement nearest its corners, with a warning; an undistorted image gets no warning.
 #[test]
@@ -3737,6 +3758,83 @@ fn editable_dxf_reports_lobes_on_a_turn_covered_by_an_arrowhead() {
     let o = DxfOptions { version: DxfVersion::R12, preserve: Preserve::Editability, alter_paths: false, ..opts(&d) };
     let out = with_trim_inner_lobes(true, || export(&d, &o)).unwrap();
     assert!(out.warnings.iter().any(|w| w.contains("paint the inner lobes")), "{:?}", out.warnings);
+}
+
+/// An envelope around a stretched instance of a symbol whose gradient crosses its 9-slice guides is
+/// written with as many hatches as one around the gradient's shape itself: DXF has no clipped cells.
+#[test]
+fn an_envelope_writes_9_sliced_art_once() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::EnvelopeKind;
+    let gradient = || {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb8(0, 0, 255))];
+        Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+    };
+    let hatches = |sliced: bool| {
+        let mut d = doc_with(|d| {
+            // The red rectangle gives the envelope its size.
+            let all = shapes::rectangle(Rect::new(20.0, 40.0, 140.0, 80.0));
+            let sized = path(d, all.clone(), Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0);
+            let art = if sliced {
+                let xf = Affine::new([3.0, 0.0, 0.0, 1.0, 20.0, 40.0]);
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf })
+            } else {
+                path(d, all, gradient(), Paint::None, 0.0)
+            };
+            let kind = Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 });
+            let content = vec![Arc::new(sized), Arc::new(art)];
+            let frame = Box::new(Affine::IDENTITY);
+            let envelope = NodeKind::Envelope { content, kind, frame, options: Default::default(), fidelity: 50.0, editing: false };
+            vec![Node::new(d.alloc_id(), envelope)]
+        });
+        let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), gradient(), Paint::None, 0.0);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("Panel", Some(Default::default()));
+        kinds(&export(&d, &opts(&d)).unwrap()).iter().filter(|k| *k == "HATCH").count()
+    };
+    assert_eq!([hatches(false), hatches(true)], [2, 2]);
+}
+
+/// A file placed at half its size that holds a stretched instance of a symbol whose gradient crosses
+/// its 9-slice guides is written with one hatch, as a file with the gradient's shape itself is.
+#[test]
+fn a_scaled_placed_file_writes_9_sliced_art_once() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let gradient = || {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb8(0, 0, 255))];
+        Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+    };
+    let hatches = |key: &str, sliced: bool| {
+        let mut file = Document::new(200.0, 100.0);
+        let square = path(&mut file, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), gradient(), Paint::None, 0.0);
+        file.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(square) });
+        file.set_symbol_nine_slice("Panel", Some(Default::default()));
+        let art = if sliced {
+            let xf = Affine::new([3.0, 0.0, 0.0, 1.0, 20.0, 40.0]);
+            Node::new(file.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf })
+        } else {
+            path(&mut file, shapes::rectangle(Rect::new(20.0, 40.0, 140.0, 80.0)), gradient(), Paint::None, 0.0)
+        };
+        let art = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(art)]);
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("panel.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 200.0,
+            height: 100.0,
+            xf: Affine::scale(0.5),
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![48]);
+        vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 200.0, 100.0)));
+        let d = doc_with(|d| {
+            d.images.insert(placed.key.clone(), blob);
+            vec![Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))]
+        });
+        kinds(&export(&d.with_placed_art(), &opts(&d)).unwrap()).iter().filter(|k| *k == "HATCH").count()
+    };
+    assert_eq!([hatches("dxf-placed-whole", false), hatches("dxf-placed-sliced", true)], [1, 1]);
 }
 
 /// The file of a CMYK image has the colors a fill of its inks has. An object that shows through

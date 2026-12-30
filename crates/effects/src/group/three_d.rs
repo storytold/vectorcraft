@@ -250,7 +250,9 @@ pub(crate) fn ends_paths_only(n: &Node) -> bool {
 
 /// Do the objects in `n` keep their 3D effects past the geometry effects of the groups and layers around
 /// `n`? They do in a group or layer whose members' 3D art does not follow ([`reshapes_three_d_members`])
-/// and in a symbol instance that those effects leave live ([`crate::reshape::has_own_effects_art`]).
+/// and in a symbol instance without geometry effects of its own ([`crate::reshape::has_own_effects_art`]):
+/// those effects leave it live when its symbol shows an object with a 3D effect
+/// ([`super::symbol_holds_three_d`]).
 pub fn keeps_members_three_d(n: &Node) -> bool {
     let live = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !crate::reshape::has_own_effects_art(n);
     live || is_container(n) && !reshapes_three_d_members(n)

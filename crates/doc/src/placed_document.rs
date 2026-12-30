@@ -72,7 +72,7 @@ pub struct PlacedDocument {
 
 /// The box of a PDF page a placed PDF or `.ai` file shows (File › Place's `crop`, other than
 /// `bounding`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PageBox {
     /// The visible page area.
@@ -556,6 +556,14 @@ fn unnumbered_nested(key: &str) -> Option<String> {
     (plain != key).then_some(plain)
 }
 
+/// Returns `key` for a directly placed file or the outermost resource key for a nested file.
+fn outermost_key(key: &str) -> &str {
+    if !key.starts_with(RESOURCE_PREFIX) {
+        return key;
+    }
+    key.trim_start_matches(RESOURCE_PREFIX).split('/').next().unwrap_or(key)
+}
+
 /// What the names of the resources of the art that `read` gives placed documents of `key` start with
 /// in `doc`, the document showing it, or in the document that mounted it.
 fn read_prefix(doc: Option<&Document>, key: &str, read: &ReadDocument) -> String {
@@ -951,6 +959,34 @@ pub(crate) fn caller_scope() -> Option<Arc<dyn ReadScope>> {
     READ_SCOPE.get().map(|capture| capture())
 }
 
+/// The most callers that [`caller_number`] knows apart at a time.
+const MAX_CALLERS: usize = 64;
+
+/// A number for what the calling thread may read: the same one for callers that may read the same
+/// files ([`ReadScope::same_here`]), and another one once the caller was not seen for long. 0 when
+/// nothing is registered ([`set_read_scope`]).
+pub fn caller_number() -> u64 {
+    /// The scopes seen, the one seen last at the end, and the last number given.
+    type Callers = (Vec<(u64, Arc<dyn ReadScope>)>, u64);
+    static CALLERS: Mutex<Callers> = Mutex::new((Vec::new(), 0));
+
+    let Some(scope) = caller_scope() else { return 0 };
+    let mut callers = CALLERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (seen, last) = &mut *callers;
+    let caller = if let Some(at) = seen.iter().rposition(|(_, scope)| scope.same_here()) {
+        seen.remove(at)
+    } else {
+        if seen.len() >= MAX_CALLERS {
+            seen.remove(0);
+        }
+        *last += 1;
+        (*last, scope)
+    };
+    let number = caller.0;
+    seen.push(caller);
+    number
+}
+
 thread_local! {
     /// The number of the access in force on this thread ([`ReadAccess`]); 0 outside any.
     static READ_ACCESS: Cell<u64> = const { Cell::new(0) };
@@ -1060,47 +1096,216 @@ pub fn bytes_read_again(key: &str) -> Option<Arc<Vec<u8>>> {
 }
 
 /// The file's bytes: stored, read again already, or read again now ([`set_file_reader`]). `None`
-/// when only the preview can be had.
+/// when only the preview can be had. A file that could not be read is tried once for each output
+/// ([`OutputReads`]).
 pub fn full_bytes(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> {
     if let Some(b) = full_bytes_cached(p, blob) {
         return Some(b);
+    }
+    if failed_for_output(p) {
+        return None;
     }
     let Some(b) = FILE_READER.get()?(p).map(Arc::new) else {
         // A path that this caller may not read tells nothing of the file.
         if may_read(&p.link.path) && !crate::cancel::is_cancelled() {
             note_unreadable(&p.key, &p.link.path);
+            note_failed_for_output(p);
         }
         return None;
     };
     forget_unreadable(&p.key, &p.link.path);
     let mut c = full();
     c.push((p.key.clone(), p.link.path.clone(), b.clone()));
-    let mut total: usize = c.iter().map(|(_, _, b)| b.len()).sum();
-    while total > FULL_BYTES && c.len() > 1 {
-        let (key, _, bytes) = c.remove(0);
-        total = total.saturating_sub(bytes.len());
-        // Placements that link the file by a path where it could not be read showed these bytes.
-        if unreadable().contains_key(file_key(&key)) {
-            UNREADABLE_NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+    if trim_full(&mut c, FULL_BYTES) {
+        UNREADABLE_NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     // A document that stores only the preview shows the file's art while its bytes are kept.
     READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(b)
 }
 
-/// The files that the last try to read them again failed for ([`full_bytes`]), by [`file_key`], each
-/// with the paths tried.
-static UNREADABLE: Mutex<BTreeMap<String, BTreeSet<String>>> = Mutex::new(BTreeMap::new());
+/// Remove the files read longest ago from `files` until they take at most `most` bytes, but not the last
+/// one. Whether one of them is in [`UNREADABLE`]: placements that link it by a path where it could not be
+/// read showed these bytes.
+fn trim_full(files: &mut FullFiles, most: usize) -> bool {
+    let mut total: usize = files.iter().map(|(_, _, b)| b.len()).sum();
+    let mut unread = false;
+    while total > most && files.len() > 1 {
+        let (key, _, bytes) = files.remove(0);
+        total = total.saturating_sub(bytes.len());
+        unread |= unreadable().may_hold_file(file_key(&key));
+    }
+    unread
+}
 
-/// The most files [`UNREADABLE`] tells of.
+/// A placed file and the way it is linked: its key, its path and the fingerprint its bytes must have.
+type FileTry = (String, String, Option<String>);
+
+fn file_try(p: &PlacedDocument) -> FileTry {
+    (p.key.clone(), p.link.path.clone(), p.link.hash.clone())
+}
+
+/// The output being made on this thread ([`OutputReads`]).
+struct OutputTries {
+    /// [`output_reads`].
+    number: u64,
+    /// The files that could not be read again for it, up to [`MAX_UNREADABLE`].
+    failed: HashSet<FileTry>,
+    /// [`path_failed_for_output`], up to [`MAX_UNREADABLE`].
+    paths: HashMap<String, u64>,
+}
+
+thread_local! {
+    static OUTPUT: RefCell<Option<OutputTries>> = const { RefCell::new(None) };
+}
+
+/// While alive, what this thread draws and writes is one output: a placed file that could not be read
+/// again for it is not tried again ([`full_bytes`]). One made while another is alive belongs to the
+/// output of that one.
+#[must_use]
+pub struct OutputReads {
+    outermost: bool,
+    _here: PhantomData<std::rc::Rc<()>>,
+}
+
+impl OutputReads {
+    pub fn begin() -> Self {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let outermost = OUTPUT.with_borrow_mut(|output| {
+            let outermost = output.is_none();
+            output.get_or_insert_with(|| OutputTries {
+                number: LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                failed: HashSet::new(),
+                paths: HashMap::new(),
+            });
+            outermost
+        });
+        Self { outermost, _here: PhantomData }
+    }
+}
+
+impl Drop for OutputReads {
+    fn drop(&mut self) {
+        if self.outermost {
+            OUTPUT.set(None);
+        }
+    }
+}
+
+/// The number of the output being made on this thread, another one for each output. `None` outside
+/// [`OutputReads`].
+pub fn output_reads() -> Option<u64> {
+    OUTPUT.with_borrow(|output| output.as_ref().map(|output| output.number))
+}
+
+/// Whether `p`'s file could not be read again for the output being made on this thread.
+fn failed_for_output(p: &PlacedDocument) -> bool {
+    OUTPUT.with_borrow(|output| output.as_ref().is_some_and(|output| !output.failed.is_empty() && output.failed.contains(&file_try(p))))
+}
+
+/// Note that `p`'s file could not be read again for the output being made on this thread.
+fn note_failed_for_output(p: &PlacedDocument) {
+    OUTPUT.with_borrow_mut(|output| {
+        if let Some(output) = output
+            && output.failed.len() < MAX_UNREADABLE
+        {
+            output.failed.insert(file_try(p));
+        }
+    });
+}
+
+/// The size limit that [`note_path_failed_for_output`] was given for `path`, when nothing could be read
+/// there for the output being made on this thread ([`OutputReads`]).
+pub fn path_failed_for_output(path: &str) -> Option<u64> {
+    OUTPUT.with_borrow(|output| output.as_ref()?.paths.get(path).copied())
+}
+
+/// Note that no file of up to `most` bytes could be read at `path` for the output being made on this
+/// thread.
+pub fn note_path_failed_for_output(path: &str, most: u64) {
+    OUTPUT.with_borrow_mut(|output| {
+        if let Some(output) = output
+            && output.paths.len() < MAX_UNREADABLE
+        {
+            output.paths.insert(path.to_owned(), most);
+        }
+    });
+}
+
+/// The files that the last try to read them again failed for ([`full_bytes`]).
+static UNREADABLE: Mutex<UnreadableFiles> = Mutex::new(UnreadableFiles { paths: BTreeMap::new(), more: BTreeSet::new(), past: false });
+
+/// The most files [`UnreadableFiles`] tells of by name.
 const MAX_UNREADABLE: usize = 4096;
+
+/// The most files and paths [`UnreadableFiles::more`] tells of.
+const MORE_UNREADABLE: usize = 1 << 16;
+
+/// Files that could not be read, by [`file_key`], each with the paths tried.
+#[derive(Default)]
+struct UnreadableFiles {
+    /// Up to [`MAX_UNREADABLE`] files with up to [`MAX_LINK_PATHS`] paths each.
+    paths: BTreeMap<String, BTreeSet<String>>,
+    /// The files and paths past those limits, up to [`MORE_UNREADABLE`], each by [`Self::print`].
+    more: BTreeSet<u64>,
+    /// Whether there was one past that limit too. Every file then counts as one that could not be read,
+    /// until those told of have been read.
+    past: bool,
+}
+
+impl UnreadableFiles {
+    /// The fingerprint of file `key` at `path` in [`Self::more`].
+    fn print(key: &str, path: &str) -> u64 {
+        let mut hash = std::hash::DefaultHasher::new();
+        (key, path).hash(&mut hash);
+        hash.finish()
+    }
+
+    /// Whether file `key` could not be read at `path`.
+    fn holds(&self, key: &str, path: &str) -> bool {
+        self.past || self.paths.get(key).is_some_and(|paths| paths.contains(path)) || self.more.contains(&Self::print(key, path))
+    }
+
+    /// Whether file `key` could not be read at some path, or files past the limits, which can be it,
+    /// could not.
+    fn may_hold_file(&self, key: &str) -> bool {
+        self.past || self.paths.contains_key(key) || !self.more.is_empty()
+    }
+
+    /// Note that file `key` could not be read at `path`: whether that is new.
+    fn note(&mut self, key: &str, path: &str) -> bool {
+        if self.holds(key, path) {
+            return false;
+        }
+        let room = self.paths.get(key).map_or(self.paths.len() < MAX_UNREADABLE, |paths| paths.len() < MAX_LINK_PATHS);
+        if room {
+            self.paths.entry(key.to_owned()).or_default().insert(path.to_owned());
+        } else if self.more.len() < MORE_UNREADABLE {
+            self.more.insert(Self::print(key, path));
+        } else {
+            self.past = true;
+        }
+        true
+    }
+
+    /// Note that file `key` was read at `path`.
+    fn forget(&mut self, key: &str, path: &str) {
+        self.more.remove(&Self::print(key, path));
+        if let Some(paths) = self.paths.get_mut(key) {
+            paths.remove(path);
+            if paths.is_empty() {
+                self.paths.remove(key);
+            }
+        }
+        self.past &= !(self.more.is_empty() && self.paths.is_empty());
+    }
+}
 
 /// Counts the additions to [`UNREADABLE`], and the files in it whose bytes, read by another path, were
 /// let go.
 static UNREADABLE_NOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn unreadable() -> MutexGuard<'static, BTreeMap<String, BTreeSet<String>>> {
+fn unreadable() -> MutexGuard<'static, UnreadableFiles> {
     // Entries are only inserted and removed: a panic while held leaves it whole.
     UNREADABLE.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1118,42 +1323,43 @@ fn file_key(key: &str) -> &str {
     if key.starts_with(RESOURCE_PREFIX) { key.rsplit_once('/').map_or(key, |(_, name)| name) } else { key }
 }
 
+/// Whether the last try to read `p`'s file again at its path failed. `false` for a caller whose work is
+/// canceled or that may not read that path: it did not try the file.
+pub fn could_not_be_read(p: &PlacedDocument) -> bool {
+    !crate::cancel::is_cancelled() && may_read(&p.link.path) && unreadable().holds(file_key(&p.key), &p.link.path)
+}
+
 /// Note that the file of `key` could not be read at `path`.
 fn note_unreadable(key: &str, path: &str) {
-    let key = file_key(key);
-    let mut files = unreadable();
-    if files.get(key).is_some_and(|paths| paths.contains(path) || paths.len() >= MAX_LINK_PATHS) {
-        return;
+    if unreadable().note(file_key(key), path) {
+        UNREADABLE_NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    if files.len() >= MAX_UNREADABLE && !files.contains_key(key) {
-        files.pop_first();
-    }
-    files.entry(key.to_owned()).or_default().insert(path.to_owned());
-    UNREADABLE_NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Note that the file of `key` was read at `path`.
 fn forget_unreadable(key: &str, path: &str) {
-    let key = file_key(key);
-    let mut files = unreadable();
-    if let Some(paths) = files.get_mut(key) {
-        paths.remove(path);
-        if paths.is_empty() {
-            files.remove(key);
-        }
-    }
+    unreadable().forget(file_key(key), path);
 }
 
-/// The files being read by [`read_in_turn`], each with the bytes that its reader could not read.
-static READING: Mutex<BTreeMap<String, Arc<UnreadBytes>>> = Mutex::new(BTreeMap::new());
+/// The files being read by [`read_in_turn`], each with what its reader could not read.
+static READING: Mutex<BTreeMap<String, Arc<OnceLock<Unread>>>> = Mutex::new(BTreeMap::new());
 
-/// The bytes of a file that its reader could not read, once it has tried.
-type UnreadBytes = OnceLock<Arc<Vec<u8>>>;
+/// What the reader of a file could not read, once it has tried.
+#[derive(PartialEq)]
+enum Unread {
+    /// The file, at the path it is linked by.
+    File(FileTry),
+    /// The bytes of the file.
+    Bytes(Arc<Vec<u8>>),
+}
 
 /// Signaled, under [`READING`]'s lock, when a file is no longer being read.
 static READ_ENDED: Condvar = Condvar::new();
 
-fn reading() -> MutexGuard<'static, BTreeMap<String, Arc<UnreadBytes>>> {
+/// How often a caller that waits for a read looks whether the work around it was canceled.
+const CANCEL_CHECK: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn reading() -> MutexGuard<'static, BTreeMap<String, Arc<OnceLock<Unread>>>> {
     // Entries are only inserted and removed: a panic while held leaves it whole.
     READING.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1162,26 +1368,37 @@ fn reading() -> MutexGuard<'static, BTreeMap<String, Arc<UnreadBytes>>> {
 struct ReadTurn {
     key: String,
     /// What this reader tells those that wait for it.
-    unread: Arc<UnreadBytes>,
-    /// What the reader this one waited for could not read.
-    told: Option<Arc<Vec<u8>>>,
+    unread: Arc<OnceLock<Unread>>,
+    /// What each reader this one waited for could not read.
+    told: Vec<Arc<OnceLock<Unread>>>,
 }
 
 impl ReadTurn {
     /// The turn to read file `key`, once no other reader has it. `waits` is called when one has.
-    fn wait(key: &str, waits: impl FnOnce()) -> Self {
+    /// `None` when the work around the caller ([`crate::cancel`]) is canceled before that.
+    fn wait(key: &str, waits: impl FnOnce()) -> Option<Self> {
         let mut files = reading();
         if files.contains_key(key) {
             waits();
         }
-        let mut told = None;
-        while let Some(other) = files.get(key).cloned() {
-            files = READ_ENDED.wait(files).unwrap_or_else(PoisonError::into_inner);
-            told = other.get().cloned().or(told);
+        let mut told: Vec<Arc<OnceLock<Unread>>> = Vec::new();
+        while let Some(other) = files.get(key) {
+            if crate::cancel::is_cancelled() {
+                return None;
+            }
+            if told.last().is_none_or(|last| !Arc::ptr_eq(last, other)) {
+                told.push(Arc::clone(other));
+            }
+            (files, _) = READ_ENDED.wait_timeout(files, CANCEL_CHECK).unwrap_or_else(PoisonError::into_inner);
         }
-        let unread = Arc::new(UnreadBytes::new());
-        files.insert(key.to_string(), unread.clone());
-        Self { key: key.to_string(), unread, told }
+        let unread = Arc::new(OnceLock::new());
+        files.insert(key.to_string(), Arc::clone(&unread));
+        Some(Self { key: key.to_string(), unread, told })
+    }
+
+    /// Whether a reader that this one waited for could not read `what`.
+    fn was_told(&self, what: &Unread) -> bool {
+        self.told.iter().any(|told| told.get() == Some(what))
     }
 }
 
@@ -1193,18 +1410,31 @@ impl Drop for ReadTurn {
 }
 
 /// `p`'s file (`blob`) read, again when only its preview is stored, by one caller of this at a time for
-/// each file: the later one takes the read of the one it waited for, or does not try the bytes again
-/// when that one could not read them. `waits` is called before it waits, and must not read a placed
-/// file. A caller holds one turn at a time, and none while it draws.
+/// each file: the later one takes the read of the one it waited for, or does not try the path or the
+/// bytes again when that one could not read them. `waits` is called before it waits, and must not read
+/// a placed file. `None` when the work around the caller is canceled while it waits. A caller holds one
+/// turn at a time, and none while it draws.
 pub fn read_in_turn(p: &PlacedDocument, blob: &ImageBlob, waits: impl FnOnce()) -> Option<Arc<ReadDocument>> {
-    let turn = ReadTurn::wait(&p.key, waits);
+    let turn = ReadTurn::wait(&p.key, waits)?;
     // The work around the caller can have been canceled while it waited.
     crate::cancel::check().ok()?;
-    let bytes = full_bytes(p, blob)?;
-    let read = if turn.told.as_ref() == Some(&bytes) { None } else { read(p, &bytes) };
+    let missing = Unread::File(file_try(p));
+    let bytes = if turn.was_told(&missing) { full_bytes_cached(p, blob) } else { full_bytes(p, blob) };
+    let Some(bytes) = bytes else {
+        // A path that this caller may not read tells nothing of the file.
+        if may_read(&p.link.path) && !crate::cancel::is_cancelled() {
+            // Set once: each caller has a turn of its own.
+            let _ = turn.unread.set(missing);
+        }
+        return None;
+    };
+    let bytes = Unread::Bytes(bytes);
+    let read = match &bytes {
+        Unread::Bytes(bytes_read) if !turn.was_told(&bytes) => read(p, bytes_read),
+        _ => None,
+    };
     // A caller that was canceled, or that takes previews alone, tells nothing of the file.
     if read.is_none() && !crate::cancel::is_cancelled() && !PREVIEWS_ONLY.with(std::cell::Cell::get) {
-        // Set once: each caller has a turn of its own.
         let _ = turn.unread.set(bytes);
     }
     read
@@ -1443,9 +1673,24 @@ impl ReadDocument {
         })
     }
 
+    /// The documents that hold the resources of the file, as it is drawn and as it is edited.
+    fn documents(&self) -> impl Iterator<Item = &Document> {
+        std::iter::once(&*self.doc).chain(self.doc.editable_read.iter().map(|(doc, _)| &**doc))
+    }
+
+    /// Returns the image files and their proxy buffers.
+    fn image_files(&self) -> impl Iterator<Item = Arc<Vec<u8>>> {
+        self.documents().flat_map(|d| d.images.values().flat_map(|b| std::iter::once(&b.bytes).chain(&b.proxy))).cloned()
+    }
+
     /// Whether this is the saved preview, one image, and not the file.
     pub fn is_preview(&self) -> bool {
         self.preview
+    }
+
+    /// Whether this read shows earlier art in place of a read that misses a linked file.
+    pub fn is_stand_in(&self) -> bool {
+        self.inks.stand_in
     }
 
     /// The art to put in the document that shows the file, in place of the placed document.
@@ -2062,29 +2307,42 @@ impl Entry {
         self.scope.as_ref().is_none_or(|scope| scope.same_here())
     }
 
-    /// Whether the calling thread's own read of the same bytes finds the same linked files.
-    fn is_here(&self) -> bool {
-        self.shared || self.same_caller()
+    /// Whether a read for `p` finds the same linked files: relative links start in the folder that the
+    /// file is in. Without `p`, any folder will do.
+    fn same_links(&self, p: Option<&PlacedDocument>) -> bool {
+        self.shared || p.is_none_or(|p| self.placed.as_ref().is_none_or(|own| in_one_folder(own, p)))
     }
 
-    /// Whether it is what the calling thread's own read of the file in the color settings `now` shows.
-    fn shows(&self, now: &LazyCell<Arc<Cms>>) -> bool {
-        self.is_here() && (self.e.inks.through.is_none() || !self.e.inks.changed(now))
+    /// Whether the calling thread's own read of the same bytes for `p` finds the same linked files.
+    fn is_here(&self, p: Option<&PlacedDocument>) -> bool {
+        self.shared || (self.same_caller() && self.same_links(p))
     }
 
-    /// It as [`Cache::last`] gives it.
-    fn kept(&self) -> KeptRead {
-        KeptRead { read: self.e.clone(), placed: self.placed.clone(), here: self.same_caller(), by_path: self.by_path, cached: true }
+    /// Whether it is what the calling thread's own read of `p`'s file in the color settings `now` shows.
+    fn shows(&self, p: Option<&PlacedDocument>, now: &LazyCell<Arc<Cms>>) -> bool {
+        self.is_here(p) && (self.e.inks.through.is_none() || !self.e.inks.changed(now))
     }
 
-    /// The most recent read for this caller when none of its reads show the current inks.
-    /// When allowed, use another caller's read if this caller has none.
-    fn outdated<'a>(kept: &'a [Self], now: &Cms, allow_other_caller: bool) -> Option<&'a Self> {
-        let here = kept.iter().filter(|x| x.is_here());
+    /// It as [`Cache::last`] gives it for `p`.
+    fn kept(&self, p: Option<&PlacedDocument>) -> KeptRead {
+        KeptRead {
+            read: self.e.clone(),
+            placed: self.placed.clone(),
+            here: self.same_caller() && self.same_links(p),
+            by_path: self.by_path,
+            links: !self.shared,
+            cached: true,
+        }
+    }
+
+    /// The most recent read for this caller and `p` when none of these reads show the current inks.
+    /// When allowed, use the read of another caller or folder if there is none.
+    fn outdated<'a>(kept: &'a [Self], p: Option<&PlacedDocument>, now: &Cms, allow_other: bool) -> Option<&'a Self> {
+        let here = kept.iter().filter(|x| x.is_here(p));
         if here.clone().any(|x| !x.e.inks.changed(now)) {
             return None;
         }
-        here.max_by_key(|x| x.used).or_else(|| if allow_other_caller { kept.iter().max_by_key(|x| x.used) } else { None })
+        here.max_by_key(|x| x.used).or_else(|| if allow_other { kept.iter().max_by_key(|x| (x.same_caller(), x.used)) } else { None })
     }
 }
 
@@ -2114,15 +2372,30 @@ fn placed_path(p: Option<&PlacedDocument>) -> Option<&str> {
     p.map(|p| p.link.path.as_str())
 }
 
+/// The folder of the file at `path`, up to its last separator, which its relative links start in.
+/// Empty for a path that is only a name.
+pub fn link_folder(path: &str) -> &str {
+    path.rfind(['/', '\\']).map_or("", |at| &path[..=at])
+}
+
+/// Whether the files of `a` and `b` are in one folder.
+fn in_one_folder(a: &PlacedDocument, b: &PlacedDocument) -> bool {
+    link_folder(&a.link.path) == link_folder(&b.link.path)
+}
+
 /// A kept read, as [`kept_read`] finds it.
 struct KeptRead {
     read: Arc<ReadDocument>,
     /// What it was read for ([`Entry::placed`]).
     placed: Option<PlacedDocument>,
-    /// Whether it was made for a caller that may read the same files as this one.
+    /// Whether it was made for a caller that may read the same files as this one, and for a file in
+    /// the folder of the placement asked for ([`kept_read_for`]).
     here: bool,
     /// Whether the right to read the path of `placed` gave its caller the bytes ([`Entry::by_path`]).
     by_path: bool,
+    /// Whether it holds images, which can be linked ones: an equal file in another folder can show
+    /// others.
+    links: bool,
     /// Whether it is from the cache, not from the reads prepared for output.
     cached: bool,
 }
@@ -2237,25 +2510,29 @@ impl Cache {
     }
 
     /// The read of `key` (its preview's when `preview`) made from `bytes` that shows its inks in the
-    /// active color settings and finds the linked files that the calling thread would
+    /// active color settings and finds the linked files that the calling thread would for `p`
     /// ([`Entry::is_here`]), marked used.
-    fn get(&mut self, key: &str, preview: bool, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
+    fn get(&mut self, key: &str, preview: bool, bytes: &Arc<Vec<u8>>, p: Option<&PlacedDocument>) -> Option<Arc<ReadDocument>> {
         self.clock += 1;
         let kept = self.entries.get_mut(&(key.to_string(), preview))?;
         let now: LazyCell<Arc<Cms>> = LazyCell::new(cms::active);
-        let x = kept.iter_mut().find(|x| Arc::ptr_eq(&x.e.bytes, bytes) && x.shows(&now))?;
+        let x = kept.iter_mut().find(|x| Arc::ptr_eq(&x.e.bytes, bytes) && x.shows(p, &now))?;
         x.used = self.clock;
         Some(x.e.clone())
     }
 
-    /// [`Self::get`] from any bytes, else the read used last, preferring reads for the calling thread.
-    fn last(&mut self, key: &str, preview: bool) -> Option<KeptRead> {
+    /// [`Self::get`] from any bytes, else the read used last, preferring reads for the calling thread,
+    /// and of those the ones for the folder of `p`.
+    fn last(&mut self, key: &str, preview: bool, p: Option<&PlacedDocument>) -> Option<KeptRead> {
         self.clock += 1;
         let kept = self.entries.get_mut(&(key.to_string(), preview))?;
         let now: LazyCell<Arc<Cms>> = LazyCell::new(cms::active);
-        let x = kept.iter_mut().max_by_key(|x| (x.shows(&now), x.same_caller(), x.used))?;
+        let x = kept.iter_mut().max_by_key(|x| {
+            let same_caller = x.same_caller();
+            (x.shows(p, &now), same_caller && x.same_links(p), same_caller, x.used)
+        })?;
         x.used = self.clock;
-        Some(x.kept())
+        Some(x.kept(p))
     }
 
     /// Keep `e`, made on this thread for `p` (`None`: a preview). A preview replaces a read of the
@@ -2272,7 +2549,7 @@ impl Cache {
         let unread = missing.len();
         let last = kept
             .iter()
-            .filter(|x| unread > 0 && Arc::ptr_eq(&x.e.bytes, &e.bytes) && x.is_here() && unread_links(&x.e.doc) < unread)
+            .filter(|x| unread > 0 && Arc::ptr_eq(&x.e.bytes, &e.bytes) && x.is_here(p) && unread_links(&x.e.doc) < unread)
             .max_by_key(|x| x.used);
         let earlier = last.map(|last| {
             let read = match &last.e.inks.through {
@@ -2294,7 +2571,7 @@ impl Cache {
             unread_links(&x.e.doc) > unread && placed_path(x.placed.as_ref()) == placed_path(p) && missing.is_subset(&missing_links(&x.e.doc))
         };
         let outdated = |x: &Entry| found && (x.e.inks.stand_in || (!e.preview && finds_more(x)));
-        if redraw || kept.iter().any(|x| x.is_here() && outdated(x)) {
+        if redraw || kept.iter().any(|x| x.is_here(p) && outdated(x)) {
             STAND_INS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let now = e.inks.through.is_some().then(cms::active);
@@ -2304,9 +2581,9 @@ impl Cache {
             if e.preview {
                 return !Arc::ptr_eq(&x.e.bytes, &e.bytes);
             }
-            !x.is_here() || (!outdated(x) && now.as_ref().is_some_and(|now| x.e.inks.changed(now)))
+            !x.is_here(p) || (!outdated(x) && now.as_ref().is_some_and(|now| x.e.inks.changed(now)))
         });
-        drop_oldest(kept, COLOR_READS, Entry::is_here);
+        drop_oldest(kept, COLOR_READS, |x| x.is_here(p));
         drop_oldest(kept, FILE_READS, |_| true);
         // Files that the placed file links to become images of it.
         let shared = e.preview || e.doc.images.is_empty();
@@ -2380,12 +2657,14 @@ impl Cache {
         }
     }
 
-    /// The full read to refresh for `key` if the calling thread has none in the color settings
-    /// `now`, and the last read of each nested file whose reads for this thread all show outdated
-    /// inks. Nested reads are ordered by nesting depth and then by key, with fewer than
-    /// [`MAX_DEPTH`] levels and at most [`MAX_PLACED_READS`] files.
-    fn outdated(&self, key: &str, now: &Cms) -> (Option<KeptRead>, Vec<(PlacedDocument, Arc<ReadDocument>)>) {
-        let file = self.entries.get(&(key.to_string(), false)).and_then(|kept| Entry::outdated(kept, now, true)).map(Entry::kept);
+    /// The full read to refresh for `p` if the calling thread has none in the color settings
+    /// `now`, and the last read of each nested file, in each folder it was read from, whose reads for
+    /// this thread all show outdated inks. Nested reads are ordered by nesting depth and then by key,
+    /// with fewer than [`MAX_DEPTH`] levels and at most [`MAX_PLACED_READS`] files.
+    fn outdated(&self, p: &PlacedDocument, now: &Cms) -> (Option<KeptRead>, Vec<(PlacedDocument, Arc<ReadDocument>)>) {
+        let key = p.key.as_str();
+        let kept = self.entries.get(&(key.to_string(), false));
+        let file = kept.and_then(|kept| Entry::outdated(kept, Some(p), now, true)).map(|x| x.kept(Some(p)));
         let mut start = format!("{RESOURCE_PREFIX}{key}");
         // The names of the file's resources can have a number ([`unnumbered`]).
         let is_nested = |rest: &str| rest.strip_prefix('~').map_or(rest, |n| n.trim_start_matches(|c: char| c.is_ascii_digit())).starts_with('/');
@@ -2394,13 +2673,16 @@ impl Cache {
             let nested =
                 self.entries.range((start.clone(), false)..).map_while(|((k, preview), kept)| Some((k.strip_prefix(&start)?, preview, kept)));
             for (_, preview, kept) in nested.filter(|(rest, ..)| is_nested(rest)) {
-                if !*preview
-                    && let Some(x) = Entry::outdated(kept, now, false)
-                    && let Some(p) = &x.placed
-                {
-                    children.push((p.clone(), x.e.clone()));
-                    if children.len() == MAX_PLACED_READS {
-                        return (file, children);
+                if *preview {
+                    continue;
+                }
+                for x in kept {
+                    let last = |p: &PlacedDocument| Entry::outdated(kept, Some(p), now, false).is_some_and(|last| std::ptr::eq(last, x));
+                    if let Some(p) = x.placed.as_ref().filter(|p| last(p)) {
+                        children.push((p.clone(), x.e.clone()));
+                        if children.len() == MAX_PLACED_READS {
+                            return (file, children);
+                        }
                     }
                 }
             }
@@ -2430,7 +2712,7 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
     if PREVIEWS_ONLY.with(std::cell::Cell::get) {
         return None;
     }
-    if let Some(e) = prepared_read(&p.key, Some(bytes)).or_else(|| cache().get(&p.key, false, bytes)) {
+    if let Some(e) = prepared_read(&p.key, Some(bytes)).or_else(|| cache().get(&p.key, false, bytes, Some(p))) {
         e.inks.note();
         return Some(e);
     }
@@ -2469,7 +2751,7 @@ pub fn read_in_active_colors(p: &PlacedDocument, blob: Option<&ImageBlob>) {
         return;
     }
     let now = cms::active();
-    let (file, nested) = cache().outdated(&p.key, &now);
+    let (file, nested) = cache().outdated(p, &now);
     if let Some(old) = file {
         if old.here {
             let _ = read(p, &old.read.bytes);
@@ -2494,14 +2776,14 @@ fn preview_blob(bytes: &Arc<Vec<u8>>) -> ImageBlob {
 }
 
 /// The bytes of the preview saved in `blob`, stored directly or beside the full file.
-fn saved_preview(blob: &ImageBlob) -> Option<&Arc<Vec<u8>>> {
+pub fn saved_preview(blob: &ImageBlob) -> Option<&Arc<Vec<u8>>> {
     if blob.is_proxy() { Some(&blob.bytes) } else { blob.proxy.as_ref() }
 }
 
 /// The preview (`bytes`) of the placed file of `key` read as art: one image filling a box the size
 /// of `frame`.
 fn read_preview(key: &str, frame: Rect, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
-    if let Some(e) = cache().get(key, true, bytes) {
+    if let Some(e) = cache().get(key, true, bytes, None) {
         return Some(e);
     }
     // Compared without the lock.
@@ -2687,11 +2969,12 @@ pub(crate) fn held_objects(n: &Node, doc: Option<&Document>, clipping: bool, fil
 /// callers are kept, read it again from the kept bytes if this caller may read both the path those
 /// bytes came from and `p`'s own path. Find linked files relative to `p`.
 /// When the inks of every read kept for this caller show other colors in the active color settings,
-/// use this caller's last read ([`read_in_active_colors`]).
+/// use this caller's last read ([`read_in_active_colors`]). A read of an equal file in another folder is
+/// used only when it holds no images, which could be linked ones; else the file is read again as above.
 /// The cache is shared by every document, and the read is not checked against any: what a document
 /// shows is [`PlacedDocument::art_read`] with that document.
 pub fn read_cached(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
-    read_for_caller(kept_read(&p.key)?, None, Some(p))
+    read_for_caller(kept_read_for(&p.key, Some(p))?, None, Some(p))
 }
 
 /// The file of `key` as read already for the calling thread (else its preview's). A read kept only for
@@ -2700,16 +2983,58 @@ pub fn read_cached_key(key: &str) -> Option<Arc<ReadDocument>> {
     read_for_caller(kept_read(key)?, None, None)
 }
 
-/// Whether `check` holds for the art that [`read_cached`] gives for `p` without reading a file: never
-/// when only reads for callers that may read other files are kept. For estimates such as how long the
-/// art takes to draw.
-pub fn check_kept(p: &PlacedDocument, check: impl FnOnce(&Node, &Document) -> bool) -> bool {
-    kept_read(&p.key).is_some_and(|kept| kept.here && check(&kept.read.art, &kept.read.doc))
+/// The image files in the reads kept of placed files, whichever caller they are for ([`images_of_reads`]).
+#[derive(Default)]
+pub struct ReadImages {
+    /// Those of the files that are shown.
+    pub shown: Vec<Arc<Vec<u8>>>,
+    /// Those of the other files.
+    pub unshown: Vec<Arc<Vec<u8>>>,
 }
 
-/// Find a kept read without reading any files, using the prepared selection when present.
+/// The image files in the reads kept of placed files. `shown` are the keys of the images
+/// ([`Document::images`]) of the documents that show placed files. A file placed in a shown file is shown too, and so is
+/// each of the previews kept of a shown file, which are small ([`crate::links::PROXY_SIZE`]).
+pub fn images_of_reads(shown: &HashSet<&str>) -> ReadImages {
+    let mut left: Vec<Arc<ReadDocument>> = cache().entries.values().flatten().map(|x| x.e.clone()).collect();
+    let mut out = ReadImages::default();
+    let mut keys: HashSet<String> = HashSet::new();
+    loop {
+        let (now, others): (Vec<_>, Vec<_>) = left.into_iter().partition(|e| {
+            let outer = outermost_key(&e.key);
+            shown.contains(outer)
+                || (e.key.starts_with(RESOURCE_PREFIX) && unnumbered(outer).is_some_and(|key| shown.contains(key)))
+                || keys.contains(&e.key)
+        });
+        left = others;
+        if now.is_empty() {
+            break;
+        }
+        for e in &now {
+            keys.extend(e.documents().flat_map(|d| d.images.keys().cloned()));
+            out.shown.extend(e.image_files());
+        }
+    }
+    out.unshown.extend(left.iter().flat_map(|e| e.image_files()));
+    out
+}
+
+/// Whether `check` holds for the art that [`read_cached`] gives for `p` without reading a file: never
+/// when only reads for callers that may read other files, or for a file in another folder whose links
+/// can differ, are kept. For estimates such as how long the art takes to draw.
+pub fn check_kept(p: &PlacedDocument, check: impl FnOnce(&Node, &Document) -> bool) -> bool {
+    kept_read_for(&p.key, Some(p)).is_some_and(|kept| kept.here && check(&kept.read.art, &kept.read.doc))
+}
+
+/// [`kept_read_for`] a file in any folder.
 fn kept_read(key: &str) -> Option<KeptRead> {
-    let prepared = |read| KeptRead { read, placed: None, here: true, by_path: false, cached: false };
+    kept_read_for(key, None)
+}
+
+/// Find a kept read without reading any files, using the prepared selection when present. Of the
+/// reads of equal files, prefer the one whose links start in the folder of `p`'s file.
+fn kept_read_for(key: &str, p: Option<&PlacedDocument>) -> Option<KeptRead> {
+    let prepared = |read| KeptRead { read, placed: None, here: true, by_path: false, links: false, cached: false };
     // Vector output can only expand art whose resources its collection pass mounted.
     if let Some(read) = PREPARED.with_borrow(|reads| {
         let collected = reads.as_ref()?.collected.as_ref()?;
@@ -2721,7 +3046,7 @@ fn kept_read(key: &str) -> Option<KeptRead> {
         let plain = unnumbered_nested(key);
         let mut cache = cache();
         // A read of the file under either name comes before a preview.
-        let mut last = |preview: bool| [Some(key), plain.as_deref()].into_iter().flatten().find_map(|key| cache.last(key, preview));
+        let mut last = |preview: bool| [Some(key), plain.as_deref()].into_iter().flatten().find_map(|key| cache.last(key, preview, p));
         last(false).or_else(|| last(true))
     })
 }
@@ -2736,18 +3061,42 @@ impl Document {
             return (read.clone(), scoped_brushes);
         }
         let named = self.placed_reads.named.get(key).cloned();
-        (named.or_else(|| self.kept_placed_read(key, kept_read(key)?, placement)), false)
+        let kept = || {
+            if placement.is_some() {
+                return self.kept_placed_read(key, kept_read_for(key, placement)?, placement);
+            }
+            let (kept, own) = self.kept_read_here(key)?;
+            self.kept_placed_read(key, kept, own.as_ref())
+        };
+        (named.or_else(kept), false)
     }
 
-    /// `kept`, what [`kept_read`] gives for `key`, for this document: as it is in the output being made
-    /// on this thread, else as [`read_for_caller`] gives it for the bytes this document has for the
-    /// file ([`Self::placed_blob`]). `None` when it has none.
+    /// What [`kept_read`] gives for `key`. When that read is of an equal file in a folder that this
+    /// document does not place the file from, and its links can differ there, what is kept for a
+    /// placement of this document instead, with that placement.
+    fn kept_read_here(&self, key: &str) -> Option<(KeptRead, Option<PlacedDocument>)> {
+        let kept = kept_read(key)?;
+        if !(kept.here && kept.links) {
+            return Some((kept, None));
+        }
+        let placements = self.read_placements();
+        let own = placements.get(key, kept.placed.as_ref()).filter(|own| kept.placed.as_ref().is_some_and(|p| !in_one_folder(p, own)));
+        match own {
+            Some(own) => Some((kept_read_for(key, Some(own))?, Some(own.clone()))),
+            None => Some((kept, None)),
+        }
+    }
+
+    /// `kept`, what [`kept_read_for`] gives for `key`, for this document: as it is in the output being
+    /// made on this thread, else as [`read_for_caller`] gives it for the bytes this document has for the
+    /// file ([`Self::placed_blob`]), in the active color settings ([`in_active_colors`]). `None` when it
+    /// has none.
     fn kept_placed_read(&self, key: &str, kept: KeptRead, placement: Option<&PlacedDocument>) -> Option<Arc<ReadDocument>> {
         if !kept.cached {
             return Some(kept.read);
         }
         let blob = self.placed_blob(key)?;
-        read_for_caller(kept, Some(&blob), placement)
+        read_for_caller(kept, Some(&blob), placement).map(in_active_colors)
     }
 
     /// The bytes stored for the image or placed document of `key`: this document's own, or for one in
@@ -2767,15 +3116,25 @@ impl Document {
     }
 }
 
+/// `kept`, a read this caller may show, or its file read again from the same bytes when the inks that
+/// became RGB in it show other colors in the active color settings. `kept` when it can't be read.
+fn in_active_colors(kept: Arc<ReadDocument>) -> Arc<ReadDocument> {
+    let again = match &kept.inks.through {
+        Some(through) if !crossed() && through.1.changed(&cms::active()) => read(&through.0, &kept.bytes),
+        _ => None,
+    };
+    again.unwrap_or(kept)
+}
+
 /// Use a kept read for this caller, or read again using `blob` and the bytes allowed for this caller.
-/// `placement` gives the new read's link base. Another caller's bytes are used only when a placement
-/// is supplied and both paths are readable. Without a placement, only this caller's read, a full
-/// blob held by the document, or the preview saved in `blob` is given.
+/// `placement` gives the new read's link base. Bytes read by another caller, or from another folder,
+/// are used only when a placement is supplied and both paths are readable. Without a placement, only
+/// this caller's read, a full blob held by the document, or the preview saved in `blob` is given.
 /// With a `blob`, this caller's read is given only when it was made from the bytes `blob` stands for
 /// ([`is_read_of`]).
 /// A preview kept for another caller is never given: only the one saved in `blob`.
 fn read_for_caller(
-    KeptRead { read: kept, placed, here, by_path, cached }: KeptRead,
+    KeptRead { read: kept, placed, here, by_path, cached, .. }: KeptRead,
     blob: Option<&ImageBlob>,
     placement: Option<&PlacedDocument>,
 ) -> Option<Arc<ReadDocument>> {
@@ -2821,7 +3180,7 @@ fn is_read_of(kept: &ReadDocument, by_path: Option<&PlacedDocument>, blob: &Imag
 /// A preview has different bytes and is deliberately excluded. Callers must sample the preview
 /// stored in their own document when this lookup misses, rather than reuse an unchecked preview.
 pub fn read_cached_file(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
-    prepared_read(&p.key, Some(bytes)).or_else(|| cache().get(&p.key, false, bytes))
+    prepared_read(&p.key, Some(bytes)).or_else(|| cache().get(&p.key, false, bytes, Some(p)))
 }
 
 /// Keep `read` (what [`Loader`] gives), just read from `bytes` for `p` (when it was placed), so
@@ -3205,10 +3564,26 @@ pub struct PlacedSwatches {
     /// placed in it. Another file, or one linked by other paths, has another number. Empty when the art
     /// was not looked through.
     pub unread: Vec<u64>,
+    /// How the scan of each file of [`Self::unread`] ended, in the same order.
+    pub unread_scans: Vec<PlacedScan>,
     /// A number for each file whose swatches count here, those placed in other files included. It stays
     /// the same from scan to scan.
     pub read: Vec<u64>,
     pub sources: PlacedSources,
+}
+
+/// How the scan of a file that a document places ended, with the files placed in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlacedScan {
+    /// Whether all of them were read.
+    pub complete: bool,
+    /// How many of them were read.
+    pub found: usize,
+    /// How many files placed in others the scan of the document had looked in before. The more there
+    /// are, the fewer of [`MAX_PLACED_READS`] are left for this file.
+    pub after: usize,
+    /// Whether a scan of [`PlacedFiles::Every`] left files out because of that limit.
+    pub limited: bool,
 }
 
 /// The preview-only files placed in the scanned document itself, which the canvas draws in full only
@@ -3341,8 +3716,14 @@ impl FileInks {
         if self.paths.is_empty() {
             return false;
         }
-        let tried = unreadable().get(file_key(&self.key)).cloned();
-        tried.is_some_and(|tried| self.paths.iter().all(|path| tried.contains(path) || !may_read(path))) && bytes_read_again(&self.key).is_none()
+        let key = file_key(&self.key);
+        let failed: Vec<bool> = {
+            let files = unreadable();
+            self.paths.iter().map(|path| files.holds(key, path)).collect()
+        };
+        failed.contains(&true)
+            && self.paths.iter().zip(failed).all(|(path, failed)| failed || !may_read(path))
+            && bytes_read_again(&self.key).is_none()
     }
 }
 
@@ -3350,6 +3731,17 @@ impl FileScan {
     /// How many files placed in others were looked in.
     fn nested(&self) -> usize {
         self.files.len().saturating_sub(1)
+    }
+
+    /// How this scan ended, as the scan of a document that had looked in `after` files placed in others
+    /// before. `shows` is whether the document draws the file from its full bytes.
+    fn ended(&self, after: usize, shows: bool) -> PlacedScan {
+        PlacedScan {
+            complete: self.complete && shows,
+            found: if shows { self.files.iter().filter(|file| file.swatches.is_some()).count() } else { 0 },
+            after,
+            limited: self.limited,
+        }
     }
 
     /// Fills unreadable files and their descendants from an earlier scan of the same file. Keeps at
@@ -3409,7 +3801,7 @@ impl FileScan {
     fn compact_swatches(&mut self, limit: usize) {
         if !self.complete {
             self.flatten_swatch_lists();
-            if !self.exceeds_swatch_limit(limit) {
+            if self.swatch_count() <= limit {
                 return;
             }
         }
@@ -3450,24 +3842,20 @@ impl FileScan {
         }
     }
 
-    /// Counts each flat list once per allocation.
-    fn exceeds_swatch_limit(&self, limit: usize) -> bool {
+    /// The number of swatches in the flat lists, each list counted once per allocation.
+    fn swatch_count(&self) -> usize {
         let mut seen = HashSet::new();
-        let mut count = 0;
-        for (swatches, _) in self.files.iter().filter_map(|file| file.swatches.as_ref()) {
-            if seen.insert(std::ptr::from_ref(&**swatches)) {
-                count += swatches.len();
-            }
-            if count > limit {
-                return true;
-            }
-        }
-        false
+        let lists = self.files.iter().filter_map(|file| file.swatches.as_ref());
+        lists.map(|(swatches, _)| swatches).filter(|swatches| seen.insert(std::ptr::from_ref(&***swatches))).map(|swatches| swatches.len()).sum()
     }
 }
 
 /// The most files whose [`FileScan`] is kept.
 const MAX_SCANS: usize = 1024;
+
+/// The most swatches that the kept scans hold together before [`Scans::trim`] lets go of those of other
+/// documents. The files of one document can hold more.
+const MAX_KEPT_SWATCHES: usize = 16 * MAX_SCAN_SWATCHES;
 
 /// The most swatches a cached partial scan can keep before dropping later definitions.
 const MAX_SCAN_SWATCHES: usize = 65_536;
@@ -3488,9 +3876,43 @@ struct KeptScan {
     scan: Arc<(Weak<Vec<u8>>, FileScan)>,
     /// The [`Scans::clock`] of its last use.
     used: u64,
+    /// Its [`FileScan::swatch_count`].
+    swatches: usize,
 }
 
 impl Scans {
+    /// Whether the kept scans hold more than `most` swatches together, once those that no file can use
+    /// any more, as their bytes are gone, are let go of.
+    fn holds_more_than(&mut self, most: usize) -> bool {
+        if self.swatches() <= most {
+            return false;
+        }
+        self.kept.retain(|_, kept| kept.scan.0.strong_count() > 0);
+        self.swatches() > most
+    }
+
+    fn swatches(&self) -> usize {
+        self.kept.values().map(|kept| kept.swatches).sum()
+    }
+
+    /// Lets go of the scans used longest ago until the others hold at most `most` swatches. The scans of
+    /// the files whose key `keeps` accepts stay, also when they alone hold more, so that a document
+    /// never loses the inks of its own files to the limit.
+    fn trim(&mut self, most: usize, keeps: &dyn Fn(&str) -> bool) {
+        if !self.holds_more_than(most) {
+            return;
+        }
+        let mut left = self.swatches();
+        let mut others: Vec<_> = self.kept.iter().filter(|(key, _)| !keeps(&key.0)).map(|(key, kept)| (kept.used, key.clone())).collect();
+        others.sort_unstable();
+        for (_, key) in others {
+            if left <= most {
+                break;
+            }
+            left -= self.kept.remove(&key).map_or(0, |kept| kept.swatches);
+        }
+    }
+
     /// The scan kept for `key`, marked used.
     fn get(&mut self, key: &(String, bool)) -> Option<Arc<(Weak<Vec<u8>>, FileScan)>> {
         let kept = self.kept.get_mut(key)?;
@@ -3500,8 +3922,12 @@ impl Scans {
     }
 
     /// Keep `scan` for `key`, marked used. With [`MAX_SCANS`] others kept, those whose bytes are no
-    /// longer held go first, then, when `evicts`, the one used longest ago. Whether it is kept.
+    /// longer held go first, then, when `evicts`, the one used longest ago. Without `evicts`, no scan is
+    /// added to more than [`MAX_KEPT_SWATCHES`]. Whether it is kept.
     fn insert(&mut self, key: (String, bool), scan: Arc<(Weak<Vec<u8>>, FileScan)>, evicts: bool) -> bool {
+        if !evicts && !self.kept.contains_key(&key) && self.holds_more_than(MAX_KEPT_SWATCHES) {
+            return false;
+        }
         if self.kept.len() >= MAX_SCANS && !self.kept.contains_key(&key) {
             self.kept.retain(|_, kept| kept.scan.0.strong_count() > 0);
             if self.kept.len() >= MAX_SCANS {
@@ -3511,7 +3937,8 @@ impl Scans {
             }
         }
         self.clock += 1;
-        self.kept.insert(key, KeptScan { scan, used: self.clock });
+        let swatches = scan.1.swatch_count();
+        self.kept.insert(key, KeptScan { scan, used: self.clock, swatches });
         true
     }
 }
@@ -3725,6 +4152,7 @@ fn drop_layers(nodes: &mut Vec<Arc<Node>>, drops: &dyn Fn(&Node) -> bool, enters
 struct ReadPlacements {
     roots: Vec<Weak<Node>>,
     named: Weak<BTreeMap<String, Arc<ReadDocument>>>,
+    mounted: Weak<PlacementFiles>,
     placements: BTreeMap<String, BTreeMap<String, PlacedDocument>>,
 }
 
@@ -3799,7 +4227,7 @@ impl Document {
         }
         // What each file placed in this document brings, and its place in `found.sources` when it is
         // tracked there.
-        let mut brought: Vec<(u64, Option<usize>, FileScan)> = Vec::new();
+        let mut brought: Vec<(u64, Option<usize>, usize, FileScan)> = Vec::new();
         let mut nested = 0;
         let dependencies = self.placed_reads.brush_dependencies;
         let unreadable = unreadable_revision();
@@ -3811,23 +4239,26 @@ impl Document {
                 found.sources.files.push(PlacedSource { links: file.links.clone(), blob: file.blob.clone(), cached: false });
             }
             let id = file.id();
-            let scan = file.scan(files, dependencies, nested);
+            let after = nested;
+            let scan = file.scan(files, dependencies, after);
             nested += scan.nested();
             if scan.files.iter().any(|file| !file.paths.is_empty()) {
                 found.sources.nested = Some(unreadable);
             }
-            brought.push((id, at, scan));
+            brought.push((id, at, after, scan));
         }
         for source in &mut found.sources.files {
             source.cached = source.full_bytes_available();
         }
         let mut names: HashSet<String> = self.swatches_iter().map(|w| w.name.clone()).chain([REGISTRATION.to_string()]).collect();
-        for (id, at, scan) in brought {
+        for (id, at, after, scan) in brought {
             // Drawing and cached reads require full bytes even for a file read earlier in the scan.
             let shows = files == PlacedFiles::Every || at.and_then(|at| found.sources.files.get(at)).is_none_or(|source| source.cached);
-            if !(shows && scan.complete) {
+            let ended = scan.ended(after, shows);
+            if !ended.complete {
                 found.complete = false;
                 found.unread.push(id);
+                found.unread_scans.push(ended);
             }
             if shows {
                 found.read.extend(scan.files.iter().filter(|file| file.swatches.is_some()).map(|file| file.at));
@@ -3839,8 +4270,8 @@ impl Document {
 
     /// Read the placed `files` ([`PlacedSwatches::unread`]) as a scan of [`PlacedFiles::Every`] does,
     /// and count nested files in earlier unrequested files using [`PlacedFiles::Held`].
-    /// Call `each` after scanning each requested file with its number and whether it was read in full.
-    pub fn read_placed_files(&self, files: &[u64], each: &mut dyn FnMut(u64, bool)) {
+    /// Call `each` after scanning each requested file with its number and how its scan ended.
+    pub fn read_placed_files(&self, files: &[u64], each: &mut dyn FnMut(u64, PlacedScan)) {
         let mut files: HashSet<u64> = files.iter().copied().collect();
         if files.is_empty() {
             return;
@@ -3858,9 +4289,10 @@ impl Document {
                     blob: file.blob.clone(),
                     cached: false,
                 });
-                let scan = file.scan(PlacedFiles::Every, dependencies, nested);
+                let after = nested;
+                let scan = file.scan(PlacedFiles::Every, dependencies, after);
                 nested += scan.nested();
-                each(id, scan.complete && source.is_none_or(|source| source.full_bytes_available()));
+                each(id, scan.ended(after, source.is_none_or(|source| source.full_bytes_available())));
                 if files.is_empty() {
                     break;
                 }
@@ -3868,6 +4300,15 @@ impl Document {
                 nested += file.scan(PlacedFiles::Held, dependencies, nested).nested();
             }
         }
+    }
+
+    /// Lets go of the inks found in placed files of other documents, those used longest ago first, while
+    /// the inks kept for all files are more than [`PlacedFiles::Held`] adds to. The files that this
+    /// document has the images of keep theirs, also those of deleted or hidden placements, which Undo or
+    /// showing a layer brings back. [`reads_revision`] stays the same, as nothing that a scan of this
+    /// document finds changes.
+    pub fn trim_placed_scans(&self) {
+        scans().trim(MAX_KEPT_SWATCHES, &|key| self.images.contains_key(key));
     }
 
     /// The files that this document places, in the order [`Self::placed_swatches`] looks in them.
@@ -4011,12 +4452,14 @@ impl Document {
                 if d.prepared_placement(&key) || d.placed_reads.named.contains_key(&key) {
                     continue;
                 }
-                let Some(kept) = kept_read(&key) else { continue };
+                let Some((kept, own)) = d.kept_read_here(&key) else { continue };
                 let depth = nesting(&key);
                 if !kept.read.preview && (depth >= MAX_DEPTH || (depth > 0 && nested >= MAX_PLACED_READS)) {
                     found.push((key, kept.read, true));
                 } else {
-                    let placement = if kept.here
+                    let placement = if own.is_some() {
+                        own.as_ref()
+                    } else if kept.here
                         || (d.images.get(&key).is_none_or(ImageBlob::is_proxy) && kept.placed.as_ref().is_none_or(|p| !may_read(&p.link.path)))
                     {
                         None
@@ -4114,7 +4557,7 @@ impl Document {
         {
             let mut cache = cache();
             for e in d.placed_reads.files.values().flatten() {
-                cache.get(&e.key, e.preview, &e.bytes);
+                cache.get(&e.key, e.preview, &e.bytes, None);
             }
         }
         // Drawing never uses the editable art.
@@ -4717,6 +5160,7 @@ impl Document {
                 && index.roots.len() == roots(self).count()
                 && index.roots.iter().zip(roots(self)).all(|(a, b)| Weak::ptr_eq(a, &Arc::downgrade(b)))
                 && Weak::ptr_eq(&index.named, &Arc::downgrade(&self.placed_reads.named))
+                && Weak::ptr_eq(&index.mounted, &Arc::downgrade(&self.placed_reads.files))
             {
                 return index.clone();
             }
@@ -4725,9 +5169,15 @@ impl Document {
             for (key, read) in self.placed_reads.named.iter() {
                 read.collect_read_placements(key, &mut placements);
             }
+            for (key, read) in self.placed_reads.files.iter().filter(|(key, _)| !self.placed_reads.named.contains_key(*key)) {
+                if let Some(read) = read {
+                    read.collect_read_placements(key, &mut placements);
+                }
+            }
             let index = Arc::new(ReadPlacements {
                 roots: roots(self).map(Arc::downgrade).collect(),
                 named: Arc::downgrade(&self.placed_reads.named),
+                mounted: Arc::downgrade(&self.placed_reads.files),
                 placements: ReadPlacements::distinct_paths(placements),
             });
             *cached = Some(index.clone());
@@ -4743,12 +5193,15 @@ impl Document {
         let read = match self.placed_reads.files.get(key) {
             Some(read) => read.clone(),
             None => self.placed_reads.named.get(key).cloned().or_else(|| {
-                let kept = kept_read(key)?;
+                let (kept, own) = self.kept_read_here(key)?;
+                if own.is_some() {
+                    return read_for_caller(kept, self.images.get(key), own.as_ref()).map(in_active_colors);
+                }
                 let placements = (!kept.here
                     && (self.images.get(key).is_some_and(|blob| !blob.is_proxy()) || kept.placed.as_ref().is_some_and(|p| may_read(&p.link.path))))
                 .then(|| self.read_placements());
                 let placement = placements.as_ref().and_then(|placements| placements.get(key, kept.placed.as_ref()));
-                read_for_caller(kept, self.images.get(key), placement)
+                read_for_caller(kept, self.images.get(key), placement).map(in_active_colors)
             }),
         };
         Some(read?.doc.clone())
@@ -5286,6 +5739,7 @@ pub(crate) mod tests {
     /// Reads the files of the tests below again by their key, and no other. Reading `scan-inner` drops
     /// the full bytes of `scan-outer`, as the size limit of the files kept read does.
     fn read_scan_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+        SCAN_TRIES.lock().unwrap_or_else(PoisonError::into_inner).push(p.key.clone());
         match p.key.as_str() {
             "scan-inner" => full().retain(|(key, _, _)| key != "scan-outer"),
             "scan-unread" | "scan-budget-extra" | "scan-shown-inner" => {}
@@ -5297,6 +5751,156 @@ pub(crate) mod tests {
 
     /// Whether `scan-returns` can be read ([`read_scan_files_again`]).
     static SCAN_RETURNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// The keys of the files that [`read_scan_files_again`] was asked for.
+    static SCAN_TRIES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// How many times file `key` was tried.
+    fn scan_tries(key: &str) -> usize {
+        SCAN_TRIES.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|tried| *tried == key).count()
+    }
+
+    /// Files and paths past the limits on those kept by name count as unreadable until they are read.
+    #[test]
+    fn unreadable_files_past_the_limits_are_told_of_until_they_are_read() {
+        let mut files = UnreadableFiles::default();
+        let file = |i: usize| format!("file-{i}");
+        let path = |i: usize| format!("/art/{i}.vectorcraft");
+        let new_paths = (0..=MAX_LINK_PATHS).filter(|i| files.note("file-0", &path(*i))).count();
+        let new_files = (1..=MAX_UNREADABLE).filter(|i| files.note(&file(*i), "/art/one.vectorcraft")).count();
+        assert_eq!((new_paths, new_files), (MAX_LINK_PATHS + 1, MAX_UNREADABLE));
+        assert_eq!((files.paths.len(), files.paths["file-0"].len()), (MAX_UNREADABLE, MAX_LINK_PATHS));
+
+        let held = |files: &UnreadableFiles| {
+            let paths = (0..=MAX_LINK_PATHS).filter(|i| files.holds("file-0", &path(*i))).count();
+            (paths, (1..=MAX_UNREADABLE).filter(|i| files.holds(&file(*i), "/art/one.vectorcraft")).count())
+        };
+        assert_eq!(held(&files), (MAX_LINK_PATHS + 1, MAX_UNREADABLE));
+        assert!(!files.note("file-0", &path(MAX_LINK_PATHS)), "a path past the limit is noted once");
+        files.forget("file-0", &path(MAX_LINK_PATHS));
+        assert_eq!(held(&files), (MAX_LINK_PATHS, MAX_UNREADABLE), "the path was read");
+        files.forget(&file(MAX_UNREADABLE), "/art/one.vectorcraft");
+        assert_eq!(held(&files), (MAX_LINK_PATHS, MAX_UNREADABLE - 1), "the file was read");
+        assert!(!files.holds("read", "/art/one.vectorcraft"), "a file that nothing failed to read");
+    }
+
+    /// Once there are too many unreadable files to tell them apart, every file counts as unreadable.
+    /// That ends when those told of have been read.
+    #[test]
+    fn too_many_unreadable_files_count_every_file_as_unreadable() {
+        let mut files = UnreadableFiles { more: (0..MORE_UNREADABLE as u64).collect(), ..Default::default() };
+        let path = |i: usize| format!("/art/{i}.vectorcraft");
+        for i in 0..MAX_LINK_PATHS {
+            files.note("full", &path(i));
+        }
+        assert!(!files.holds("other", "/art/other.vectorcraft"));
+        assert!(files.note("full", &path(MAX_LINK_PATHS)), "one more");
+        assert!(files.holds("other", "/art/other.vectorcraft") && files.may_hold_file("other"));
+        files.more.clear();
+        for i in 0..MAX_LINK_PATHS {
+            assert!(files.holds("other", "/art/other.vectorcraft"), "{i} read");
+            files.forget("full", &path(i));
+        }
+        assert!(!files.holds("other", "/art/other.vectorcraft") && !files.may_hold_file("other"));
+    }
+
+    /// The bytes let go of tell whether they are of a file that could not be read at another path.
+    #[test]
+    fn letting_go_of_the_bytes_of_an_unreadable_file_is_told() {
+        note_unreadable("trim-unread", "/art/moved.vectorcraft");
+        let entry = |key: &str| (key.to_owned(), "/art/logo.vectorcraft".to_owned(), Arc::new(vec![0; 4]));
+        let mut files = vec![entry("trim-read"), entry("trim-unread"), entry("trim-last")];
+        assert!(!trim_full(&mut files, 8), "a file that nothing failed to read");
+        assert_eq!(files.len(), 2);
+        assert!(trim_full(&mut files, 4), "the file that could not be read at another path");
+        assert!(!trim_full(&mut files, 0), "the last file stays");
+        assert_eq!(files, [entry("trim-last")]);
+    }
+
+    /// A file that can't be read is tried once for an output, and again for the next one.
+    #[test]
+    fn a_missing_file_is_tried_once_for_each_output() {
+        set_file_reader(read_scan_files_again);
+        let key = "scan-gone-output";
+        let missing = placed(key);
+        let read = || full_bytes(&missing, &preview_only());
+        let numbers: Vec<Option<u64>> = (1..=2)
+            .map(|output| {
+                let _output = OutputReads::begin();
+                let number = output_reads();
+                assert_eq!(read(), None);
+                {
+                    let _inner = OutputReads::begin();
+                    assert_eq!(output_reads(), number, "an output in another is part of it");
+                    assert_eq!(read(), None);
+                }
+                assert_eq!(read(), None);
+                assert_eq!(scan_tries(key), output);
+                number
+            })
+            .collect();
+        assert!(numbers[0].is_some() && numbers[0] != numbers[1], "each output has a number of its own");
+        assert_eq!(output_reads(), None);
+        assert_eq!([read(), read()], [None, None]);
+        assert_eq!(scan_tries(key), 4, "each try outside an output reads the file");
+    }
+
+    /// Run `work` on another thread while this one holds the turn to read file `key`, until `work` waits
+    /// for it. Then `act` is given the turn. What `work` made, and whether it ended by itself.
+    fn while_waiting<T: Send>(key: &str, work: impl FnOnce() -> T + Send, act: impl FnOnce(ReadTurn) -> Option<ReadTurn>) -> (T, bool) {
+        let turn = ReadTurn::wait(key, || panic!("no other caller reads the file")).expect("the turn");
+        std::thread::scope(|threads| {
+            let work = threads.spawn(work);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let ends_before = |done: &dyn Fn() -> bool| {
+                while !done() && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                done()
+            };
+            // The turn and the list of files being read hold one each, and a caller that waits holds one.
+            let waits = ends_before(&|| Arc::strong_count(&turn.unread) >= 3);
+            let kept = act(turn);
+            let ended = waits && ends_before(&|| work.is_finished());
+            // A caller that still waits gets the turn, so that the test ends.
+            drop(kept);
+            (work.join().unwrap(), ended)
+        })
+    }
+
+    /// A caller that waited for one that could not find the file does not look for it at the same path.
+    #[test]
+    fn a_caller_that_waited_does_not_try_a_missing_file_again() {
+        set_file_reader(read_scan_files_again);
+        let key = "scan-gone-turn";
+        let missing = placed(key);
+        let read = |p: &PlacedDocument| read_in_turn(p, &preview_only(), || {}).is_some();
+        let tell = |turn: ReadTurn| {
+            let _ = turn.unread.set(Unread::File(file_try(&placed(key))));
+            None
+        };
+        assert_eq!(while_waiting(key, || read(&missing), tell), (false, true));
+        assert_eq!(scan_tries(key), 0, "the reader it waited for tried the path");
+        let mut moved = missing.clone();
+        moved.link.path = "/art/moved.vectorcraft".into();
+        assert_eq!(while_waiting(key, || read(&moved), tell), (false, true));
+        assert_eq!(scan_tries(key), 1, "another path is tried");
+        assert!(!read(&missing));
+        assert_eq!(scan_tries(key), 2, "a caller that waited for none tries it");
+    }
+
+    /// A caller that waits for a read stops waiting when the work around it is canceled.
+    #[test]
+    fn a_canceled_caller_does_not_wait_for_the_read_of_another() {
+        let key = "scan-canceled-turn";
+        let token = crate::cancel::CancelToken::new();
+        let read = || crate::cancel::scope(&token, None, || read_in_turn(&placed(key), &preview_only(), || {}).is_some());
+        let cancel = |turn: ReadTurn| {
+            token.cancel();
+            Some(turn)
+        };
+        assert_eq!(while_waiting(key, read, cancel), (false, true));
+    }
 
     /// The scan kept of a file stays complete when the cache lets go of the art and the bytes of a file
     /// placed in it. It is not complete once that file could not be read again, and keeps its inks. It is
@@ -5370,7 +5974,7 @@ pub(crate) mod tests {
         let layer = host.layers[0].id;
         host.insert(Some(layer), 0, Node::new(NodeId(80), NodeKind::PlacedDocument(Box::new(placed(key))))).unwrap();
 
-        let turn = ReadTurn::wait(key, || panic!("no other caller reads the file"));
+        let turn = ReadTurn::wait(key, || panic!("no other caller reads the file")).expect("the turn");
         let found = std::thread::scope(|threads| {
             let scan = threads.spawn(|| host.placed_swatches(PlacedFiles::Every));
             // The turn and the list of files being read hold one each, and a caller that waits holds one.
@@ -5416,6 +6020,58 @@ pub(crate) mod tests {
         assert!(scans.insert(key(MAX_SCANS + 1), scan(&more), false));
         assert!(scans.get(&key(MAX_SCANS - 1)).is_none(), "its bytes are gone");
         assert!(scans.get(&key(2)).is_some());
+    }
+
+    /// Past the most swatches, the scans that no file can use go first, then those used longest ago, but
+    /// none of a file to keep. The newest stay.
+    #[test]
+    fn scans_of_other_files_go_until_the_swatches_kept_are_few_enough() {
+        let mut scans = Scans::default();
+        let key = |name: &str| (name.to_owned(), false);
+        let ink = |i: usize| Swatch { name: format!("Ink {i}"), paint: Paint::solid(Color::BLACK), global: true, spot: true };
+        let scan = |bytes: &Arc<Vec<u8>>| {
+            let list: Shared<Vec<Swatch>> = (0..10).map(ink).collect::<Vec<_>>().into();
+            let file = |at| FileInks { at, key: format!("file-{at}"), depth: 0, paths: vec![], swatches: Some((list.clone(), Default::default())) };
+            Arc::new((Arc::downgrade(bytes), FileScan { files: vec![file(1), file(2)], ..FileScan::default() }))
+        };
+        let held = Arc::new(vec![0]);
+        let gone = Arc::new(vec![1]);
+        for name in ["placed", "older", "newer"] {
+            assert!(scans.insert(key(name), scan(&held), true));
+        }
+        assert!(scans.insert(key("gone"), scan(&gone), true));
+        assert_eq!(scans.swatches(), 40, "a list that two files share counts once");
+        drop(gone);
+        let keeps = |key: &str| key == "placed";
+        let kept = |scans: &Scans| {
+            let mut names: Vec<_> = scans.kept.keys().map(|(name, _)| name.clone()).collect();
+            names.sort();
+            names
+        };
+        scans.trim(40, &keeps);
+        assert_eq!(kept(&scans), ["gone", "newer", "older", "placed"]);
+        scans.trim(39, &keeps);
+        assert_eq!(kept(&scans), ["newer", "older", "placed"]);
+        scans.trim(20, &keeps);
+        assert_eq!(kept(&scans), ["newer", "placed"]);
+        scans.trim(0, &keeps);
+        assert_eq!(kept(&scans), ["placed"], "the document's own file stays");
+    }
+
+    /// Past the most swatches, a scan of the files held is kept only for a file that has one already.
+    #[test]
+    fn a_scan_of_the_files_held_is_not_added_to_too_many_swatches() {
+        let mut scans = Scans::default();
+        let key = |name: &str| (name.to_owned(), false);
+        let bytes = Arc::new(vec![0]);
+        let scan = || Arc::new((Arc::downgrade(&bytes), FileScan::default()));
+        assert!(scans.insert(key("many"), scan(), false));
+        scans.kept.get_mut(&key("many")).unwrap().swatches = MAX_KEPT_SWATCHES + 1;
+        assert!(!scans.insert(key("other"), scan(), false));
+        assert!(scans.insert(key("other"), scan(), true), "a scan of every file");
+        assert!(scans.insert(key("many"), scan(), false), "its own scan is replaced");
+        assert_eq!(scans.swatches(), 0);
+        assert!(scans.insert(key("third"), scan(), false));
     }
 
     /// The image of a file of which only the preview is stored.
@@ -5658,9 +6314,17 @@ pub(crate) mod tests {
         let unread = host.placed_swatches(PlacedFiles::Held).unread;
         assert_eq!(unread.len(), 1);
         let mut scanned = Vec::new();
-        host.read_placed_files(&unread, &mut |id, complete| scanned.push((id, complete)));
-        assert_eq!(scanned, [(unread[0], false)]);
+        host.read_placed_files(&unread, &mut |id, scan| scanned.push((id, scan)));
+        let cut = PlacedScan { complete: false, found: 1, after: MAX_PLACED_READS, limited: true };
+        assert_eq!(scanned, [(unread[0], cut)]);
         assert!(full_bytes_cached(&extra, &preview).is_none());
+
+        // Without the first file, no other nested file comes before those of the second.
+        host.remove(NodeId(82)).unwrap();
+        let freed = host.placed_swatches(PlacedFiles::Held);
+        assert_eq!(freed.unread, unread);
+        let after: Vec<_> = freed.unread_scans.iter().map(|scan| (scan.after, scan.found)).collect();
+        assert_eq!(after, [(0, 1)]);
     }
 
     #[test]
@@ -7933,6 +8597,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn earlier_art_used_for_a_read_with_a_missing_link_is_a_stand_in() {
+        let p = placed("missing-link-stand-in");
+        let bytes = Arc::new(b"missing link stand-in".to_vec());
+        let ((), inks) = watch_inks(|| drop(crate::source_icc::cmyk_source(None)));
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let art = Node::group(NodeId(0), vec![]);
+        let available = Document::new(40.0, 20.0);
+        let mut missing = available.clone();
+        let mut blob = ImageBlob::new("image/png", vec![1]);
+        blob.proxy = Some(blob.bytes.clone());
+        missing.images.insert("gone".into(), blob);
+
+        let full = prime_with_inks(&p, bytes.clone(), inks, (available, art.clone(), frame));
+        let stand_in = prime_with_inks(&p, bytes, None, (missing, art, frame));
+        assert!(!full.is_stand_in());
+        assert!(Arc::ptr_eq(&stand_in.art, &full.art));
+        assert!(stand_in.is_stand_in());
+    }
+
+    #[test]
     fn a_full_read_invalidates_a_stand_in_after_eviction() {
         set_read_scope(|| Arc::new(Caller(CALLER.get())));
         let p = placed("evicted-ink-stand-in");
@@ -8209,6 +8893,20 @@ pub(crate) mod tests {
         assert!(!may_read("/art/resources-denied.vectorcraft"));
     }
 
+    /// Only a caller that may read the path of a missing file is told that it could not be read.
+    #[test]
+    fn a_caller_without_access_to_a_missing_file_is_not_told_of_it() {
+        set_read_check(test_read_check);
+        let p = PlacedDocument { link: LinkInfo::new("/art/missing-access.vectorcraft"), ..placed("missing-access") };
+        assert!(!could_not_be_read(&p), "nothing has tried it");
+        note_unreadable(&p.key, &p.link.path);
+        assert!(could_not_be_read(&p));
+        TEST_READ_ALLOWED.set(false);
+        assert!(!could_not_be_read(&p), "without access");
+        TEST_READ_ALLOWED.set(true);
+        assert!(could_not_be_read(&p), "with access again");
+    }
+
     #[test]
     fn placement_index_does_not_keep_document_roots_or_mounted_reads_alive() {
         let host = Document::new(100.0, 100.0);
@@ -8235,6 +8933,7 @@ pub(crate) mod tests {
             let mut index = ReadPlacements {
                 roots: vec![],
                 named: Weak::new(),
+                mounted: Weak::new(),
                 placements: ReadPlacements::distinct_paths(BTreeMap::from([(source.key.clone(), candidates)])),
             };
             assert_eq!(index.get(&source.key, Some(&source)).unwrap().link.path, source.link.path);
@@ -8303,6 +9002,7 @@ pub(crate) mod tests {
         let index = ReadPlacements {
             roots: vec![],
             named: Weak::new(),
+            mounted: Weak::new(),
             placements: ReadPlacements::distinct_paths(BTreeMap::from([(source.key.clone(), copies)])),
         };
         let paths: Vec<_> = index.placements[&source.key].values().map(|p| p.link.path.as_str()).collect();
@@ -8325,6 +9025,7 @@ pub(crate) mod tests {
         let index = ReadPlacements {
             roots: vec![],
             named: Weak::new(),
+            mounted: Weak::new(),
             placements: ReadPlacements::distinct_paths(BTreeMap::from([(source.key.clone(), candidates)])),
         };
         for allowed in [true, false, true] {
@@ -8625,6 +9326,106 @@ pub(crate) mod tests {
         CALLER.set(0);
     }
 
+    /// Equal files in two folders are each read for their own folder, where their relative links start.
+    /// Files in one folder share a read, and so do files without images.
+    #[test]
+    fn equal_files_in_two_folders_have_reads_of_their_own() {
+        set_loader(stub_loader);
+        let here = placed("equal-files");
+        let at = |path: &str| PlacedDocument { link: LinkInfo::new(path), ..here.clone() };
+        let (beside, there) = (at("/art/copy.vectorcraft"), at("/other/logo.vectorcraft"));
+        let bytes = Arc::new(b"leaf: equal files".to_vec());
+        let first = read(&here, &bytes).unwrap();
+        assert!(Arc::ptr_eq(&read(&beside, &bytes).unwrap(), &first), "one folder");
+        let second = read(&there, &bytes).unwrap();
+        assert!(!Arc::ptr_eq(&second, &first), "another folder");
+        for (p, own) in [(&here, &first), (&there, &second), (&beside, &first)] {
+            assert!(Arc::ptr_eq(&read(p, &bytes).unwrap(), own), "{}: kept", p.link.path);
+            assert!(Arc::ptr_eq(&read_cached(p).unwrap(), own), "{}: found", p.link.path);
+        }
+
+        // The resources mounted in a document are those of the file it places, not those read last.
+        for (p, own) in [(&there, &second), (&here, &first)] {
+            let mut host = Document::new(100.0, 100.0);
+            host.images.insert(
+                p.key.clone(),
+                ImageBlob { mime: "application/json".into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() },
+            );
+            let layer = host.layers[0].id;
+            host.insert(Some(layer), 0, Node::new(NodeId(100), NodeKind::PlacedDocument(Box::new(p.clone())))).unwrap();
+            assert!(Arc::ptr_eq(&host.placed_brush_owner(&p.key).unwrap(), &own.doc), "{}: the brushes", p.link.path);
+            let copy = host.with_read_resources().unwrap();
+            assert!(Arc::ptr_eq(&copy.placed_reads.named[&p.key].doc, &own.doc), "{}: the resources", p.link.path);
+        }
+
+        let plain = |path: &str| PlacedDocument { link: LinkInfo::new(path), ..placed("equal-files-plain") };
+        let bytes = Arc::new(b"plain".to_vec());
+        let made = (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![]), Rect::new(0.0, 0.0, 40.0, 20.0));
+        let only = prime_with_inks(&plain("/art/plain.vectorcraft"), bytes.clone(), None, made);
+        assert!(Arc::ptr_eq(&read(&plain("/other/plain.vectorcraft"), &bytes).unwrap(), &only), "no images");
+    }
+
+    /// What live art shows of a kept file is read again when the color settings give its inks other
+    /// colors, also where nothing drew the file in them.
+    #[test]
+    fn live_art_shows_a_kept_file_in_the_active_color_settings() {
+        set_loader(stub_loader);
+        let [before, now] = [cms::GENERIC_CMYK, cms::DEVICE_CMYK]
+            .map(|cmyk| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap()));
+        let p = placed("live-art-colors");
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert(p.key.clone(), ImageBlob::new("application/json", b"leaf: live colors".to_vec()));
+        let layer = host.layers[0].id;
+        host.insert(Some(layer), 0, Node::new(NodeId(100), NodeKind::PlacedDocument(Box::new(p.clone())))).unwrap();
+        let bytes = host.images[&p.key].bytes.clone();
+        let kept = cms::with_active(before.clone(), || {
+            let ((), inks) = watch_inks(|| drop(crate::source_icc::cmyk_source(None)));
+            prime_with_inks(&p, bytes, inks, (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![]), Rect::new(0.0, 0.0, 40.0, 20.0)))
+        });
+        let shown = |cms: &Arc<Cms>| cms::with_active(cms.clone(), || p.art_read(Some(&host)).0.unwrap());
+        assert!(Arc::ptr_eq(&shown(&before), &kept), "the settings it was read in");
+        let again = shown(&now);
+        assert!(!Arc::ptr_eq(&again, &kept), "read again in the others");
+        assert!(again.doc.symbols.iter().any(|s| s.name == "Star"), "from its bytes");
+        assert!(Arc::ptr_eq(&shown(&now), &again), "once");
+    }
+
+    /// A file placed in a file mounted for output is found where that file places it, so a caller with
+    /// no read of its own reads it from there.
+    #[test]
+    fn a_file_in_a_mounted_file_is_read_for_another_caller() {
+        set_loader(stub_loader);
+        set_read_scope(|| Arc::new(Caller(CALLER.get())));
+        set_read_check(test_read_check);
+        CALLER.set(0);
+        let outer = placed("mounted-for-caller");
+        let mounted = read(&outer, &Arc::new(b"nest: mounted".to_vec())).unwrap();
+        let inner = placed(&format!("{}inner", prefix(&outer.key)));
+        let first = read(&inner, &Arc::new(b"leaf: mounted".to_vec())).unwrap();
+        let mut host = Document::new(100.0, 100.0);
+        CALLER.set(1);
+        assert!(host.placed_brush_owner(&inner.key).is_none(), "the document places no such file");
+        Arc::make_mut(&mut host.placed_reads.files).insert(outer.key.clone(), Some(mounted));
+        let own = host.placed_brush_owner(&inner.key).unwrap();
+        assert!(!Arc::ptr_eq(&own, &first.doc), "a read of its own");
+        assert!(own.symbols.iter().any(|s| s.name == "Star"));
+        CALLER.set(0);
+    }
+
+    /// Callers that may read the same files have one number, and the others numbers of their own.
+    #[test]
+    fn callers_are_told_apart_by_what_they_may_read() {
+        set_read_scope(|| Arc::new(Caller(CALLER.get())));
+        let number = |caller: u8| {
+            CALLER.set(caller);
+            caller_number()
+        };
+        let [first, second, again] = [200, 201, 200].map(number);
+        assert_ne!(first, second);
+        assert_eq!(first, again);
+        CALLER.set(0);
+    }
+
     /// Two callers each keep the reads of a file for the color settings they show it in, up to the
     /// limits for one caller and for the file.
     #[test]
@@ -8690,6 +9491,53 @@ pub(crate) mod tests {
             caches: Default::default(),
             inks: ReadInks::default(),
         })
+    }
+
+    /// Image files and proxies follow their placements, including nested reads and images kept for editing.
+    #[test]
+    fn images_of_reads_follow_the_files_shown() {
+        let keep_read = |key: &str, doc: Document| {
+            let read = page_read(key, &Arc::new(vec![1]), Node::group(NodeId(0), vec![]), doc);
+            cache().insert(None, read, 0);
+        };
+        let keep = |key: &str, holds: &str| {
+            let mut doc = Document::new(40.0, 20.0);
+            let image = ImageBlob::new("image/png", key.as_bytes().to_vec());
+            let file = image.bytes.clone();
+            doc.images.insert(holds.into(), image);
+            keep_read(key, doc);
+            file
+        };
+        let outer = keep("reads-outer", "reads-inner");
+        let mounted = keep(&format!("{RESOURCE_PREFIX}reads-outer~2/reads-other"), "picture");
+        let inner = keep("reads-inner", "picture");
+        let other = keep("reads-unshown", "picture");
+        let literal = "reads-literal~2";
+        let literal_child = keep(&format!("{RESOURCE_PREFIX}{literal}/reads-child"), "picture");
+        let mut doc = Document::new(40.0, 20.0);
+        let mut image = ImageBlob::new("image/png", b"literal".to_vec());
+        let literal_file = image.bytes.clone();
+        let proxy = Arc::new(b"proxy".to_vec());
+        image.proxy = Some(proxy.clone());
+        doc.images.insert("picture".into(), image);
+        let mut editable = Document::new(40.0, 20.0);
+        let image = ImageBlob::new("image/png", b"editable".to_vec());
+        let editable_file = image.bytes.clone();
+        editable.images.insert("editable-picture".into(), image);
+        doc.keep_editable_read(editable, Arc::new(Node::group(NodeId(0), vec![])));
+        keep_read(literal, doc);
+        let holds = |files: &[Arc<Vec<u8>>], file: &Arc<Vec<u8>>| files.iter().any(|f| Arc::ptr_eq(f, file));
+
+        let shown_files = [&outer, &mounted, &inner, &literal_file, &literal_child, &proxy, &editable_file];
+        let reads = images_of_reads(&HashSet::from(["reads-outer", literal]));
+        for file in shown_files {
+            assert!(holds(&reads.shown, file) && !holds(&reads.unshown, file));
+        }
+        assert!(holds(&reads.unshown, &other) && !holds(&reads.shown, &other));
+        let reads = images_of_reads(&HashSet::new());
+        for file in shown_files.into_iter().chain([&other]) {
+            assert!(holds(&reads.unshown, file) && !holds(&reads.shown, file));
+        }
     }
 
     fn cached_keys(cache: &Cache) -> Vec<String> {

@@ -759,6 +759,79 @@ fn a_midpoint_location_outside_its_range_goes_to_the_nearer_end() {
     assert_eq!(offsets, [0.0, 5.0, 100.0], "the stop moves to 5 %");
 }
 
+#[test]
+fn a_midpoint_edit_preserves_the_ramps_of_two_selected_objects() {
+    for drag in [false, true] {
+        let mut app = app(json!({"gradient": {"stops": [
+            {"offset": 0, "color": "#a02020"}, {"offset": 1, "color": "#2020a0"}
+        ]}}));
+        let first = app.session.active().unwrap().selection.objects[0].0;
+        let second = app.run("shape.rectangle", json!({"x": 220, "y": 100, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        app.run(
+            "paint.setFill",
+            json!({"ids": [second], "gradient": {"stops": [
+                {"offset": 0, "color": "#206020"}, {"offset": 0.6, "color": "#803080"}, {"offset": 1, "color": "#a0a020"}
+            ]}}),
+        )
+        .unwrap();
+        let ramps = |app: &VectorcraftApp| {
+            [first, second].map(|id| {
+                let state = app.session.doc().unwrap();
+                let paint = state.doc.node(NodeId(id)).unwrap().proxy_paint_only(false, None).unwrap();
+                let Paint::Gradient(paint) = paint else { panic!("the object keeps its gradient") };
+                paint.gradient.stops.clone()
+            })
+        };
+        app.run("select.set", json!({"ids": [first, second]})).unwrap();
+        let mut expected = ramps(&app);
+        for stops in &mut expected {
+            stops[0].midpoint = 0.7;
+        }
+        let mut rig = Rig::new(app);
+        if drag {
+            let from = rig.at("Midpoint 1");
+            let first = rig.fixture.by_label("Color stop 1 of 2").or_else(|| rig.fixture.by_label("Color stop 1 of 3")).unwrap().center();
+            // The initial midpoint is centered in the first interval of whichever ramp is displayed.
+            rig.drag(from, from + vec2((from.x - first.x) * 0.4, 0.0));
+        } else {
+            rig.click("Midpoint 1");
+            rig.type_into("Location", "70");
+        }
+        let mut actual = ramps(&rig.app());
+        for (actual, expected) in actual.iter_mut().zip(expected) {
+            assert!((actual[0].midpoint - expected[0].midpoint).abs() < 0.025);
+            actual[0].midpoint = expected[0].midpoint;
+            assert_eq!(*actual, expected, "the midpoint edit keeps the target's own stops");
+        }
+    }
+}
+
+/// Midpoint Location joins a ramp preview without losing the earlier edits to that ramp.
+#[test]
+fn a_midpoint_location_keeps_a_joined_stop_preview() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
+    app.begin_interaction("Ramp edit").unwrap();
+    app.session
+        .preview(
+            "paint.editGradient",
+            &json!({"stops": [
+                {"offset": 0, "color": "#ff0000"},
+                {"offset": 0.4, "color": "#00ff00"},
+                {"offset": 1, "color": "#000000"},
+            ]}),
+        )
+        .unwrap();
+
+    let mut expected = fill(&app).gradient.stops;
+    expected[0].midpoint = 0.8;
+    let events = location_gesture(50.0, &[60.0, 80.0]);
+    apply_location(&mut app, &events, true);
+    assert!(app.session.in_interaction(), "the ramp still owns its preview");
+    app.session.commit_interaction().unwrap();
+    assert_eq!(fill(&app).gradient.stops, expected, "the midpoint and previous edits are committed together");
+}
+
 /// A diamond dragged on the ramp past the midpoint range stops at 13 %, where the ramp draws it, and dragged back
 /// inside it in the same gesture lands where the pointer is, as one undo step.
 #[test]

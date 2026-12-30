@@ -168,7 +168,11 @@ impl crate::Renderer {
 }
 
 fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Renderer>, opts: &crate::RenderOptions, px: f64) -> Changed {
-    if new.pattern_edit.is_some() || !old.same_outside_layers(new) || crate::proof::placed_inks_changed(old, new, opts) {
+    if new.pattern_edit.is_some()
+        || !old.same_outside_layers(new)
+        || crate::proof::placed_inks_changed(old, new, opts)
+        || crate::proof::drawn_symbols_changed(old, new, opts)
+    {
         return Changed::Everything;
     }
     let (reach, sources) = (SymbolReach::widened(Some(px)), (None, None));
@@ -1045,13 +1049,15 @@ impl Diff<'_, '_> {
     /// A group or layer that only its members changed in, without a clipping mask or effects of
     /// its own that draw from all of them, changed where they did. A path or compound path that
     /// only had anchors moved, and not many that span most of it, changed around those
-    /// ([`moved_anchors`]). Any other object that changed counts whole, before and after.
+    /// ([`moved_anchors`]). Any other object that changed counts whole, before and after, and so does a group whose
+    /// members make the previews of overprints draw it apart or not ([`Self::drawn_apart_otherwise`]).
     fn node_in(&mut self, old: &Arc<Node>, new: &Arc<Node>) {
         if Arc::ptr_eq(old, new) || self.unseen(Side::Old, old) && self.unseen(Side::New, new) {
             return;
         }
         if let (Some(a), Some(b)) = (members(old), members(new))
             && same_but_members(old, new)
+            && !self.drawn_apart_otherwise(old, new)
         {
             // An Image Trace object draws its hidden source image, its first member, in some views.
             // Each version's own: an edit can put another member first (undoing Send to Back).
@@ -1081,6 +1087,12 @@ impl Diff<'_, '_> {
             self.add_old(Some(old));
             self.add_new(Some(new));
         }
+    }
+
+    /// Do Overprint Preview and Separations Preview draw one of the versions of a group on its own first, and the
+    /// other over what is below it ([`crate::proof::overprints_alone`])? All its members then blend otherwise.
+    fn drawn_apart_otherwise(&self, old: &Node, new: &Node) -> bool {
+        crate::proof::overprints(self.opts) && crate::proof::overprints_alone(old) != crate::proof::overprints_alone(new)
     }
 
     /// Does `n` of the `side` version draw nothing, as the renderer leaves it out
@@ -1337,13 +1349,11 @@ fn moved_anchors(old: &Node, new: &Node, px: f64) -> Option<MovedAnchors> {
 /// Does the path that the strokes of path or compound path `n` follow ([`Node::stroke_path`]) end
 /// closed?
 fn ends_closed(n: &Node) -> bool {
-    let last = |p: &craft_geom::PathData| p.subpaths.iter().rev().find(|s| !s.anchors.is_empty()).map(|s| s.closed);
     match &n.kind {
-        NodeKind::Path { path, .. } => last(path),
-        NodeKind::Compound { children, .. } => children.iter().rev().filter_map(|c| c.path_data()).find_map(last),
-        _ => None,
+        NodeKind::Path { path, .. } => crate::effects::stroke::ends_closed(std::iter::once(path)),
+        NodeKind::Compound { children, .. } => crate::effects::stroke::ends_closed(children.iter().filter_map(|c| c.path_data())),
+        _ => false,
     }
-    .unwrap_or(false)
 }
 
 /// Are `a` and `b` the same but for where the anchors of their paths are: two paths, or two

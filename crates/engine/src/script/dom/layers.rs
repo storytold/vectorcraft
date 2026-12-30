@@ -770,7 +770,8 @@ fn layers_add(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `layers.removeAll()`: deletes every layer of the collection in one command. A document keeps a
-/// layer, so on the top-level layers it throws before anything is deleted.
+/// layer, so on the top-level layers it throws before anything is deleted. `layer.delete` refuses
+/// layers with art on a locked artboard.
 fn layers_remove_all(h: &Host, a: &[Data]) -> Answer {
     let (doc, parent) = layers_scope(h, arg(a, 0))?;
     if parent.is_none() {

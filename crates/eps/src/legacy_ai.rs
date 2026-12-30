@@ -161,6 +161,7 @@ const IMAGE_INK: &str = "colorized images other than black-and-white masks are w
 /// The warning for symbols and live objects written as their art. A caller that puts the art of a
 /// symbol in the document before writing it gives the warning itself.
 pub const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed documents, intertwines and distorted images are written as their art";
+const RASTER_FX: &str = "raster effects (shadows, glows, blurs, feathering) that are not written as images, such as those on art in blends, envelopes and repeats, are left out";
 const TEMPLATE_BETWEEN: &str = "the effects, fills and strokes of a layer, group or symbol instance are left out where the art of a template layer in it can't be kept apart from its other art";
 const DEEP_DISTORTED: &str =
     "images changed by Perspective Distort or Free Distort nested 8 deep in symbols and live objects are written as the nearest parallelogram";

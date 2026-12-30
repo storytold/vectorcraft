@@ -737,7 +737,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.plaster",
             "Plaster…",
             SKETCH,
-            "{imageBalance: 1..50 (20; the tone below which areas are raised, the higher, the more is raised), smoothness: 1..15 (2; higher values simplify the shapes), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"top\")} molds the object in gray plaster lit from that direction: dark areas are raised as black shapes with a bright slope facing the light and a dark one behind, and the light areas run from white near the light to black far from it. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{imageBalance: 1..50 (20; the tone below which areas are raised, the higher, the more is raised), smoothness: 1..15 (2; higher values simplify the shapes), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"top\")} molds the object in gray plaster lit from that direction: dark areas are raised as black shapes with a bright slope facing the light and a dark one behind, and the light areas run from white near the light to black far from it. Coverage is kept. In CMYK documents, Plaster reads the art from all of its inks and separates the finished relief once. Original visual approximation; chosen VectorCraft defaults.",
             json!({"imageBalance": 20.0, "smoothness": 2.0, "lightDirection": "top"}),
         ),
         r(

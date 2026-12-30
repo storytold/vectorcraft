@@ -95,6 +95,14 @@ impl GapOptions {
     pub fn max_gap(&self) -> Option<f64> {
         self.detect.then(|| self.size.points())
     }
+
+    /// The Gap Options of Live Paint groups merged into one, given bottom-most first: the bottom-most
+    /// group's when its Gap Detection is on; else Gap Detection on with Small Gaps when another
+    /// group's is on; else the bottom-most group's. Without groups, the defaults.
+    pub fn merged(groups: &[Self]) -> Self {
+        let Some(&bottom) = groups.first() else { return Self::default() };
+        if !bottom.detect && groups.iter().any(|g| g.detect) { Self { detect: true, size: GapSize::Small, ..bottom } } else { bottom }
+    }
 }
 
 impl Node {
@@ -108,6 +116,17 @@ impl Node {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The bottom-most group's options count, except that Gap Detection stays on when another has it.
+    #[test]
+    fn merged_groups_keep_gap_detection() {
+        let off = GapOptions { detect: false, size: GapSize::Medium, ..Default::default() };
+        let on = GapOptions { detect: true, size: GapSize::Large, ..Default::default() };
+        assert_eq!(GapOptions::merged(&[]), GapOptions::default());
+        assert_eq!(GapOptions::merged(&[off, off]), off);
+        assert_eq!(GapOptions::merged(&[on, off]), on);
+        assert_eq!(GapOptions::merged(&[off, on]), GapOptions { detect: true, size: GapSize::Small, ..off });
+    }
 
     #[test]
     fn sizes_parse_from_ids_and_points() {

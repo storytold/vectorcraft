@@ -178,6 +178,146 @@ fn switching_types_remembers_each_selected_objects_settings() {
     assert_eq!(params_of(&app, b)["depth"], json!(90.0), "the second object's depth comes back");
 }
 
+/// The blue square and a second one made into a compound by the command `make`, with both of its members selected
+/// inside it: the compound's id and its members' ids.
+fn compound_members(app: &mut VectorcraftApp, make: &str) -> (u64, Vec<u64>) {
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    let b = app.run("shape.rectangle", json!({"x": 220, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run(make, json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    let compound = st.selection.objects[0];
+    let members: Vec<u64> = st.doc.node(compound).unwrap().children().unwrap().iter().map(|n| n.id.0).collect();
+    assert_eq!(members.len(), 2, "{make}");
+    app.run("select.set", json!({ "ids": members })).unwrap();
+    let selected: Vec<u64> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
+    assert_eq!(selected, members, "{make}");
+    (compound.0, members)
+}
+
+/// The ids of the effects on object `id` itself.
+fn effects_of(app: &VectorcraftApp, id: u64) -> Vec<String> {
+    let n = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+    n.appearance.effects.iter().map(|e| e.id.clone()).collect()
+}
+
+/// The members of a compound path or compound shape stand for the compound that draws them: an object type gives the
+/// compound one 3D effect and its members none, and the panel shows and changes that effect, each time as one undo step.
+#[test]
+fn selected_members_of_a_compound_edit_the_compounds_3d_effect() {
+    for make in ["object.compoundPath.make", "object.compoundShape.make"] {
+        let mut app = app();
+        let (compound, members) = compound_members(&mut app, make);
+        let history = undo_len(&app);
+        set_type(&mut app, "extrude").unwrap();
+        assert_eq!(effects_of(&app, compound), ["threeD.extrude"], "{make}");
+        assert_eq!([effects_of(&app, members[0]), effects_of(&app, members[1])], [Vec::<String>::new(), vec![]], "{make}");
+        assert_eq!(undo_len(&app), history + 1, "{make}");
+        assert_eq!(effect(&app).0, "threeD.extrude", "{make}");
+        assert_eq!(super::shared_type(&app), Some("extrude"), "{make}");
+        // The type it already has changes nothing.
+        set_type(&mut app, "extrude").unwrap();
+        assert_eq!((effects_of(&app, compound).len(), undo_len(&app)), (1, history + 1), "{make}");
+        // A setting, a render mode and a switched type reach the compound once.
+        send(&mut app, Map::from_iter([("depth".to_string(), json!(72.0))]), Live::Released);
+        assert_eq!((effect(&app).1["depth"].as_f64(), undo_len(&app)), (Some(72.0), history + 2), "{make}");
+        super::set_wireframe(&mut app, true);
+        assert!(super::wireframe_on(&target(&app).unwrap()), "{make}");
+        assert_eq!((super::selected_renders(&app).len(), undo_len(&app)), (1, history + 3), "{make}");
+        set_type(&mut app, "inflate").unwrap();
+        assert_eq!((effects_of(&app, compound), undo_len(&app)), (vec!["threeD.inflate".to_string()], history + 4), "{make}");
+    }
+}
+
+/// The panel's buttons act on the compound path or compound shape that draws the selected members.
+#[test]
+fn selected_members_of_a_compound_export_and_expand_the_compound() {
+    for make in ["object.compoundPath.make", "object.compoundShape.make"] {
+        let mut app = app();
+        let (compound, _) = compound_members(&mut app, make);
+        assert!(!super::can_export_3d(&app), "{make}");
+        set_type(&mut app, "extrude").unwrap();
+        assert!(super::can_export_3d(&app), "{make}");
+        super::export_3d_object(&mut app).unwrap();
+        let nodes: Vec<Value> = assets(&mut app).iter().map(|a| a["nodes"].clone()).collect();
+        assert_eq!(nodes, [json!([compound])], "{make}");
+        super::expand_as_wireframes(&mut app).unwrap();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.selection.objects, [vectorcraft_doc::NodeId(compound)], "{make}");
+        assert_eq!(effects_of(&app, compound), Vec::<String>::new(), "{make}");
+    }
+}
+
+/// The artboard shows the handles of the graphics mapped onto the compound path that draws the selected member.
+#[test]
+fn a_selected_member_of_a_compound_shows_the_compounds_graphics_handles() {
+    let (mut app, _) = materials_app();
+    app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+    let (compound, members) = compound_members(&mut app, "object.compoundPath.make");
+    set_type(&mut app, "extrude").unwrap();
+    app.run("threeD.mapGraphic", json!({"ids": [compound], "symbol": "Graphic"})).unwrap();
+    app.run("select.set", json!({"ids": [members[1]]})).unwrap();
+    show_panel(&mut app);
+    let (_, graphics, _) = handles::graphic_handles(&mut app).expect("the compound path's graphics");
+    assert_eq!(graphics.iter().map(|g| g.symbol.as_str()).collect::<Vec<_>>(), ["Graphic"]);
+    // A drag belongs to the compound path, and ends when the Layers panel targets the member.
+    assert_eq!(handles::drag_owner(&app).1, [compound]);
+    app.run("layer.target", json!({"id": members[1]})).unwrap();
+    assert_eq!(handles::drag_owner(&app).1, [members[1]]);
+}
+
+/// The render settings and the Clear Material state the panel shows are worked out once for a revision, and again after
+/// a change of the selection or the document.
+#[test]
+fn render_settings_and_clear_material_are_worked_out_once_per_revision() {
+    let mut app = app();
+    let plain = super::selected_renders_shown(&mut app);
+    assert_eq!((plain.len(), super::can_clear_material_shown(&mut app)), (0, false));
+    assert!(std::sync::Arc::ptr_eq(&plain, &super::selected_renders_shown(&mut app)), "the same revision");
+    set_type(&mut app, "extrude").unwrap();
+    assert_eq!((super::selected_renders_shown(&mut app).len(), super::can_clear_material_shown(&mut app)), (1, true), "after an edit");
+    // A wrong answer planted for this revision is what the panel reads: nothing works it out again.
+    app.canvas.three_d_clearable = app.session.active().map(|st| ((st.uid, st.revision), false));
+    assert!(!super::can_clear_material_shown(&mut app));
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!((super::selected_renders_shown(&mut app).len(), super::can_clear_material_shown(&mut app)), (0, false), "nothing selected");
+}
+
+/// Clear Material uses the selected Appearance stacks and requires every 3D effect found to support materials.
+#[test]
+fn clear_material_is_available_for_the_objects_it_changes() {
+    let mut app = app();
+    let (compound, members) = compound_members(&mut app, "object.compoundPath.make");
+    set_type(&mut app, "extrude").unwrap();
+    assert!(super::can_clear_material_shown(&mut app));
+    app.run("select.set", json!({"ids": [compound]})).unwrap();
+    let group = app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [group, members[0]]})).unwrap();
+    assert!(!super::can_clear_material_shown(&mut app));
+
+    let classic = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null})).unwrap();
+    assert!(!super::can_clear_material_shown(&mut app));
+    app.run("select.set", json!({"ids": [compound, classic]})).unwrap();
+    assert!(!super::can_clear_material_shown(&mut app));
+    app.run("select.set", json!({"ids": [compound]})).unwrap();
+    assert!(super::can_clear_material_shown(&mut app));
+}
+
+#[test]
+fn clear_material_ignores_a_selected_layer_with_a_classic_effect() {
+    let mut app = app();
+    let solid = app.session.active().unwrap().selection.objects[0].0;
+    set_type(&mut app, "extrude").unwrap();
+    let layer = app.run("layer.new", json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap();
+    app.run("effect.apply", json!({"ids": [layer], "effect": "threeD.classicExtrude", "item": null})).unwrap();
+    app.run("select.set", json!({"ids": [layer, solid]})).unwrap();
+    let selected = &app.session.active().unwrap().selection.objects;
+    assert!(selected.contains(&vectorcraft_doc::NodeId(layer)) && selected.contains(&vectorcraft_doc::NodeId(solid)));
+    assert!(super::can_clear_material_shown(&mut app));
+}
+
 /// #14013: deleting a mapped symbol does not block switching back to the type that used it.
 /// Graphics stay with the conversion, so they are not seeded from the remembered settings: the
 /// side graphic Plane drops is not seeded back onto Extrude once its symbol is gone.
@@ -672,6 +812,31 @@ fn a_drag_keeps_its_objects_and_a_new_selection_starts_a_new_step() {
     let depth = |app: &VectorcraftApp, id| app.session.active().unwrap().doc.node(id).unwrap().appearance.effects[0].params["depth"].clone();
     assert_eq!(depth(&app, a), 90.0);
     assert_eq!(depth(&app, b), 70.0);
+    assert_eq!(undo_len(&app), history + 2);
+}
+
+#[test]
+fn targeting_a_compound_member_during_a_drag_starts_a_new_step() {
+    let mut app = app();
+    let (compound, members) = compound_members(&mut app, "object.compoundShape.make");
+    let member = members[0];
+    app.run("effect.apply", json!({"ids": [compound], "effect": "threeD.extrude", "item": null, "params": {"depth": 50.0}})).unwrap();
+    app.run("effect.apply", json!({"ids": [member], "effect": "threeD.extrude", "item": null, "params": {"depth": 60.0}})).unwrap();
+    app.run("select.set", json!({"ids": [member]})).unwrap();
+    let depth = |app: &VectorcraftApp, id| {
+        app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params["depth"].as_f64()
+    };
+    let history = undo_len(&app);
+    let before = begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(90.0))]);
+    assert_eq!((depth(&app, compound), depth(&app, member)), (Some(90.0), Some(60.0)));
+    // The circle targets the member during the drag: the selected objects stay the same, and the panel edits the member.
+    app.session.active_mut().unwrap().selection.target = Some(vectorcraft_doc::NodeId(member));
+    update(&mut app, GESTURE, &[("depth", json!(70.0))]);
+    assert_eq!((depth(&app, compound), depth(&app, member)), (Some(90.0), Some(70.0)));
+    assert_eq!(undo_len(&app), history + 1);
+    commit(&mut app, GESTURE, before);
+    assert_eq!((depth(&app, compound), depth(&app, member)), (Some(90.0), Some(70.0)));
     assert_eq!(undo_len(&app), history + 2);
 }
 
@@ -1205,6 +1370,37 @@ fn expand_as_wireframes_replaces_the_object_with_its_edges() {
     let history = undo_len(&app);
     assert!(super::expand_as_wireframes(&mut app).is_err());
     assert_eq!(undo_len(&app), history);
+}
+
+/// Expand as Wireframes skips a hidden effect and expands a visible 3D (Classic) effect.
+#[test]
+fn expand_as_wireframes_tracks_effect_visibility_and_supports_classic() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    let id = app.session.active().unwrap().selection.objects[0];
+    app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null})).unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "visible": false})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let button = "Expand as Wireframes";
+    assert!(!panel.enabled(button));
+    panel.app().run("effect.setParams", json!({"index": 0, "item": null, "visible": true})).unwrap();
+    panel.frame();
+    assert!(panel.enabled(button));
+
+    let flat = panel.app().run("shape.rectangle", json!({"x": 250, "y": 250, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    panel.app().run("select.set", json!({"ids": [flat, id.0]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled(button));
+    let history = undo_len(&panel.app());
+    panel.click(button);
+    let app = panel.app();
+    let st = app.session.active().unwrap();
+    let group = st.doc.node(id).unwrap();
+    assert!(matches!(group.kind, vectorcraft_doc::NodeKind::Group { .. }));
+    assert!(!group.children().unwrap().is_empty());
+    assert_eq!(st.selection.objects, [id]);
+    assert_eq!(undo_len(&app), history + 1);
 }
 
 /// With Trace Strokes as Single Lines on, the panel's button gives a stroked plane as one path.
@@ -2282,4 +2478,38 @@ fn raster_settings_keeps_the_warning_of_another_selected_object() {
     assert_eq!(render_of(&panel.app(), q)["resolution"].as_f64(), Some(1.0));
     assert_eq!(render_of(&panel.app(), p)["resolution"].as_f64(), Some(2400.0));
     assert_eq!(panel.app().ui.status, vectorcraft_effects::rendered::TOO_LARGE, "the other selected object still falls back");
+}
+
+/// Raster Settings changes the compound path that draws the selected member in one undo step.
+#[test]
+fn raster_settings_updates_the_selected_members_compound_path() {
+    use craft::ui::dialog::{HeldOk, dialog_id};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    let (compound, members) = compound_members(&mut app, "object.compoundPath.make");
+    app.run("effect.apply", json!({"ids": [compound], "effect": "threeD.extrude", "item": null, "params": {"render": {"resolution": 72}}})).unwrap();
+    let member = members[0];
+    app.run("select.set", json!({"ids": [member]})).unwrap();
+    assert_eq!(render_of(&app, compound)["resolution"].as_f64(), Some(72.0));
+    assert!(effects_of(&app, member).is_empty());
+    let history = undo_len(&app);
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    let (dialog, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    let dialogs = panel.app().dialogs().unwrap();
+    dialogs.with(|host| host.set_json_field(&ctx, dialog, "resolution", json!(144))).unwrap();
+    assert!(!dialogs.with(|host| host.confirm_by_id(&ctx, dialog)), "OK waits for the app to accept the answer");
+    assert_eq!(dialogs.with(|host| host.held_state(dialog)), Some(HeldOk::Waiting));
+    panel.frame();
+    panel.frame();
+    assert_eq!(dialogs.with(|host| host.open_dialogs().len()), 0, "the accepted OK closes the dialog");
+    let app = panel.app();
+    assert_eq!(render_of(&app, compound)["resolution"].as_f64(), Some(144.0));
+    assert!(effects_of(&app, member).is_empty());
+    assert_eq!(undo_len(&app), history + 1);
 }

@@ -3341,6 +3341,8 @@ fn repeat_commands_refuse_a_param_of_the_wrong_type() {
             ("object.repeat.grid", json!({"vSpacing": [1]}), number("vSpacing", json!([1]))),
             ("object.repeat.grid", json!({"rows": "3"}), number("rows", json!("3"))),
             ("object.repeat.grid", json!({"cols": false}), number("cols", json!(false))),
+            ("object.repeat.grid", json!({"rows": 2.5, "cols": 4}), "`rows` must be a whole number from 1 to 500, not 2.5".into()),
+            ("object.repeat.grid", json!({"rows": -1}), "`rows` must be from 1 to 500, not -1".into()),
             ("object.repeat.mirror", json!({"angle": "45"}), number("angle", json!("45"))),
             ("object.repeat.mirror", json!({"offset": {}}), number("offset", json!({}))),
         ],
@@ -3358,8 +3360,8 @@ fn repeat_commands_refuse_a_param_of_the_wrong_type() {
         assert!(t.execute(cmd, &null).is_err(), "{cmd} {null}");
         assert_eq!(*doc(&t), before, "{cmd} {null}");
     }
-    // A grid's rows and cols take any number, as Repeat Options does: 2.5 rows are 2.
-    let id = id_of(&s.execute("object.repeat.grid", &json!({"rows": 2.5, "cols": 4})).unwrap());
+    // A grid's rows and cols are whole numbers.
+    let id = id_of(&s.execute("object.repeat.grid", &json!({"rows": 2, "cols": 4})).unwrap());
     assert!(matches!(node(&s, id).kind, NodeKind::Repeat(ref r) if matches!(r.kind, RepeatKind::Grid { rows: 2, cols: 4, .. })));
     // `brickOffset` alone sets the offset of a brick grid, and leaves a plain grid as it is.
     let grid_type = |s: &Session| match node(s, id).kind {

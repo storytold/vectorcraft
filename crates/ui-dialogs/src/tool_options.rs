@@ -24,6 +24,18 @@ pub fn title(tool: &str) -> String {
     crate::i18n::fmt(tl!("{tool} Options"), &[("tool", tl!(label))])
 }
 
+/// The title of `tool`'s settings dialog, which holds preferences: "{tool} Settings".
+pub fn settings_title(tool: &str) -> String {
+    let label = vectorcraft_tools::tool_info(tool).map_or("", |t| t.label);
+    crate::i18n::fmt(tl!("{tool} Settings"), &[("tool", tl!(label))])
+}
+
+/// The menu row that opens `tool`'s settings: "{tool} Settings…".
+pub fn settings_entry(tool: &str) -> String {
+    let label = vectorcraft_tools::tool_info(tool).map_or("", |t| t.label);
+    crate::i18n::fmt(tl!("{tool} Settings…"), &[("tool", tl!(label))])
+}
+
 /// Sets `tool`'s options to `values` (`tool.setOption`), the options its next drag and click use.
 pub fn set_options(app: &mut VectorcraftApp, tool: &str, values: Map<String, Value>) -> Result<(), String> {
     app.run("tool.setOption", json!({"tool": tool, "values": values})).map(|_| ())

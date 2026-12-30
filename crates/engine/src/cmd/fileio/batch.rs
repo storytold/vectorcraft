@@ -207,8 +207,11 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     }
     let mut cmds = p.get("commands").and_then(Value::as_array).ok_or_else(|| bad("command.batch", "missing commands"))?.clone();
     let label = crate::cmd::recorded_text(p, "label", "command.batch")?.unwrap_or("Batch").to_string();
-    // The active artboard the app passes, for the steps that act on it.
-    let artboard = p.get("artboard").and_then(Value::as_u64);
+    // The active artboard the app passes, for the steps that act on it. A null counts as left out, as with `discard`.
+    let artboard = match p.get("artboard") {
+        None | Some(Value::Null) => None,
+        Some(_) => crate::cmd::recorded_index(p, "artboard", "command.batch")?.map(|n| n as u64),
+    };
     // `fileAccess: false` runs the steps with no file access, as a panel plug-in's answer runs. The
     // journal entry keeps it, so a replay skips the same files.
     let (no_files, require_save_path) = execution_options(p)?;

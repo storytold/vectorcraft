@@ -39,7 +39,7 @@ use crate::{EpsOptions, Level, Overprint};
 
 mod tile_cuts;
 
-use tile_cuts::{CutTiles, TILES_KNOCK_OUT, TileCuts};
+use tile_cuts::{CutTiles, KnownCuts, TILES_KNOCK_OUT, TileCuts};
 
 /// How deep symbols and brush art may nest in one another (deeper art is left out).
 const MAX_NEST: u32 = 8;
@@ -684,6 +684,8 @@ pub(crate) struct Scene<'a> {
     pending: usize,
     /// What the tiles of the page's pattern fills may still hold.
     tile_work: TileWork,
+    /// The cuts of the overprinting pattern fills in pattern tiles ([`Self::tile_cuts`]).
+    known_cuts: KnownCuts,
     /// The most the page body may grow to ([`MAX_BODY`]).
     max_body: usize,
     /// How many times something was left out at that limit.
@@ -777,6 +779,7 @@ impl<'a> Scene<'a> {
             placements: vec![],
             pending: 0,
             tile_work: TileWork::default(),
+            known_cuts: KnownCuts::default(),
             max_body: MAX_BODY,
             left_out: 0,
             cut_short: false,
@@ -884,6 +887,17 @@ impl<'a> Scene<'a> {
         }
         let encodes = self.encodes;
         (self.page(), encodes)
+    }
+
+    /// [`Self::run`], with how many times the scene searched the art of a pattern for cuts.
+    #[cfg(test)]
+    pub fn run_counting_cut_searches(mut self) -> (Page, usize) {
+        let doc = self.doc;
+        for l in &doc.layers {
+            self.node(l, false);
+        }
+        let searches = self.known_cuts.searches;
+        (self.page(), searches)
     }
 
     pub fn run(mut self) -> Page {
@@ -1594,12 +1608,13 @@ impl<'a> Scene<'a> {
                     if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
                         self.one_paint_pattern(def, bounds, area, [PATTERN_TILES, PATTERN_OFF_PLATE]);
                     } else if self.tiles_fit(def, *xf, offsets.len()) {
-                        self.tiles(def, *xf, &offsets);
+                        self.tiles(def, *xf, &offsets, area);
                     } else {
                         // The tiles that reach the page can fit where all of them don't.
-                        let on_page = def.offsets_placed(*xf, area.intersect(self.region));
+                        let shown = area.intersect(self.region);
+                        let on_page = def.offsets_placed(*xf, shown);
                         if on_page.len() < offsets.len() && self.tiles_fit(def, *xf, on_page.len()) {
-                            self.tiles(def, *xf, &on_page);
+                            self.tiles(def, *xf, &on_page, shown);
                         } else {
                             self.one_paint_pattern(def, bounds, area, [TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE]);
                         }
@@ -1657,18 +1672,18 @@ impl<'a> Scene<'a> {
     }
 
     /// Draw the tiles of `def`, placed by `paint_xf`, at `offsets`
-    /// ([`PatternDef::offsets_covering`]), inside the current clip. Each is drawn in the space its
+    /// ([`PatternDef::offsets_covering`]), inside the current clip and `area`. Each is drawn in the space its
     /// art is stored in, under the tile's placement, as the canvas draws it: its strokes, dashes,
     /// brush art and symbols take the pattern's scale with it.
     /// The tiles of an overprinting fill overprint what is below it, and their objects cover each other
     /// ([`Self::tile_cuts`]). When part of tiles cut that way is left out at the page limit, [`Self::node`]
     /// leaves out the object they fill.
-    fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2]) {
-        match self.tile_cuts(def, paint_xf, offsets) {
+    fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2], area: Rect) {
+        match self.tile_cuts(def, paint_xf, offsets, area) {
             TileCuts::Apart => self.draw_tiles(def, paint_xf, offsets, None),
             TileCuts::Cut(cuts) => {
                 let left_out = self.left_out;
-                self.draw_tiles(def, paint_xf, offsets, Some(&cuts));
+                self.draw_tiles(def, paint_xf, offsets, Some(cuts.as_ref()));
                 // What is left out at the page limit may have covered an object that was cut for it.
                 self.cut_short |= self.left_out > left_out;
             }
@@ -2593,6 +2608,9 @@ impl<'a> Scene<'a> {
     /// both levels; a diamond: four linear gradients, [`Self::diamond_quadrants`]). Overprinting
     /// on a plate, it is clipped to the levels where it puts ink down ([`Self::inked_spans`]).
     fn gradient(&mut self, g: &GradientPaint, bounds: Rect, area: Rect) {
+        // Smooth PostScript shadings need a nonzero interval for the color that they pad.
+        let padded = if self.smooth_gradients() { g.with_hard_padding(bounds, 1e-5) } else { None };
+        let g = padded.as_ref().unwrap_or(g);
         let geom = g.resolve(bounds);
         // One mixed around the hue wheel that reflects is repeated from its curve's stops, which
         // keep no swatch links: the warning [`Self::ink_stops`] gives the others.

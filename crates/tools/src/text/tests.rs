@@ -1513,11 +1513,11 @@ fn the_type_tool_leaves_hidden_or_locked_guides_alone() {
     }
     let (sel, p) = (Selection::default(), paint());
     let mut c = cx(&d, &sel, &p);
-    c.guides = false;
+    c.guides_pickable = false;
     assert_eq!(TypeTool::new("type").cursor(&c, Point::new(100.0, 150.0), Mods::default()), Cursor::Text);
     let acts = gesture(&mut TypeTool::new("type"), &c, (100.0, 150.0), None, Mods::default(), Mods::default());
     assert_eq!(made(&acts).map(|(cmd, _)| cmd), Some("text.create"), "{acts:?}");
-    c.guides = true;
+    c.guides_pickable = true;
     let acts = gesture(&mut TypeTool::new("type"), &c, (100.0, 150.0), None, Mods::default(), Mods::default());
     assert_eq!(made(&acts).map(|(cmd, _)| cmd), Some("text.createInPath"), "{acts:?}");
 }

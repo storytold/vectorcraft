@@ -5,8 +5,8 @@ use vectorcraft_flatten::{Targets, flattenable, flattens_whole, report_targets, 
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use super::{
-    Document, FlattenOptions, FlattenReport, Highlight, Node, NodeId, Overprints, Result, Session, Value, bad, named_ids, outermost, roots_of,
-    switch_or, targets,
+    Document, FlattenOptions, FlattenReport, Highlight, Node, NodeId, Overprints, Result, Session, Value, bad, named_ids, outermost,
+    roots_in_paint_order, switch_or, targets,
 };
 use crate::cmd::recorded_text;
 
@@ -51,10 +51,7 @@ pub(super) fn target_roots(s: &Session, p: &Value) -> Result<Targets> {
             objects(d, n, &mut layers, &mut whole, &mut ids);
         }
     }
-    let mut keyed: Vec<(Vec<usize>, NodeId)> = ids.into_iter().filter_map(|id| d.index_path(id).map(|p| (p, id))).collect();
-    keyed.sort();
-    keyed.dedup();
-    let mut roots = roots_of(d, keyed.into_iter().map(|(_, id)| id).collect());
+    let mut roots = roots_in_paint_order(d, &ids);
     if !whole.is_empty() {
         roots.append(&mut whole);
         roots = outermost(d, roots);
@@ -79,6 +76,7 @@ impl Session {
         // Objects given by id flatten as Object › Flatten Transparency flattens them. The whole
         // document flattens as an export flattens it, without its template layers.
         o.in_layers = named_ids(p)?.is_some();
+        o.prints_overprints = o.preserve_overprints && !o.in_layers;
         let r = with_trim_inner_lobes(trim, || -> Result<FlattenReport> {
             let (targets, groups, art) = match o.in_layers {
                 true => (target_roots(self, p)?, HashMap::new(), Cow::Borrowed(doc)),

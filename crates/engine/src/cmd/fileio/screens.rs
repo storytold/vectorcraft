@@ -206,9 +206,9 @@ pub(crate) const ROW_KEYS: [&str; 7] = ["format", "scale", "ppi", "width", "heig
 /// The writable formats a format row can't name.
 const UNWRITTEN_FORMATS: [&str; 2] = ["template", "txt"];
 
-/// Can a format row name `f`? DWG only in a build that has the DWG converter.
+/// Can a format row name `f`? Only a format this build writes ([`super::writes`]).
 pub(crate) fn writes(f: &Format) -> bool {
-    f.write && !UNWRITTEN_FORMATS.contains(&f.id) && (f.id != "dwg" || vectorcraft_cad::dwg::DECODES)
+    super::writes(f) && !UNWRITTEN_FORMATS.contains(&f.id)
 }
 
 /// Does key `key` belong to a row of `formats` alone, so that the settings of format `format` can't set
@@ -1710,6 +1710,7 @@ fn board_document(item: &Item, grown: bool) -> Document {
 /// preset or the remembered settings were laid under it) that the files the rows write don't read
 /// ([`unused_option_notes`]).
 pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     switch_or(asked, "acknowledgeLoss", false, C)?;
     if asked.get("openLocation").is_some_and(|v| !v.is_boolean() && !v.is_null()) {
         return Err(bad(C, "`openLocation` is true or false"));
@@ -2165,6 +2166,7 @@ fn zip_name(naming: &Naming) -> String {
 
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let ScreenExport { o, mut rows, naming, items, unused, crop_lobe_fallback, ungrown, link_paths, document_fonts: _document_fonts, .. } = export;
     let base = crate::cmd::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
     let many_colors = share_pens(&mut rows, &items, base)?;
@@ -2417,7 +2419,7 @@ fn items(
         (None, Some(ids)) => Some(ids.iter().flat_map(|id| layer_art(*id)).collect()),
         (None, None) => selection.map(|_| selected.to_vec()),
     };
-    let crops = cut_out.map(|ids| OutputCrops::of(doc, &ids));
+    let crops = art.zip(cut_out).map(|(base, ids)| OutputCrops::of(doc, &ids, base));
     // The art of `ids` alone, as an item named `name`, cut once for each crop the rows need in
     // which it shows something.
     let kinds = crop_kinds(rows);
@@ -2447,7 +2449,7 @@ fn items(
         let measured = |kind: CropKind, base| match kind {
             CropKind::Plot => full_art_bounds(doc, "hpgl", base),
             CropKind::Drawing => full_art_bounds(doc, "dxf", base),
-            CropKind::Art | CropKind::Whole => crate::cmd::place::document::measured_full(doc, vectorcraft_render::encode::read_output_bounds),
+            CropKind::Art | CropKind::Whole => crate::cmd::place::document::measured_full(doc, base, vectorcraft_render::encode::read_output_bounds),
         };
         let mut cuts = vec![];
         for kind in crop_kinds(rows) {

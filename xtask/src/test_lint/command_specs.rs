@@ -59,12 +59,13 @@ struct Macro {
 }
 
 /// A command as its declaration writes it.
-struct Declared {
-    id: String,
+pub(super) struct Declared {
+    pub(super) id: String,
     /// `None` when the text cannot be read.
-    text: Option<String>,
+    pub(super) text: Option<String>,
     run: Span,
-    at: usize,
+    /// Where its id is in the code.
+    pub(super) at: usize,
     query: bool,
     shortcut: bool,
 }
@@ -90,7 +91,7 @@ pub(super) fn ids(files: &[(String, String)]) -> HashSet<String> {
 }
 
 /// The code that declares commands, and each command with the index of its code.
-fn declared_in(files: &[(String, String)]) -> (Vec<Code>, Vec<(usize, Declared)>) {
+pub(super) fn declared_in(files: &[(String, String)]) -> (Vec<Code>, Vec<(usize, Declared)>) {
     let (mut codes, mut found) = (vec![], vec![]);
     for (path, src) in files {
         if !declares(path) || !(src.contains("cmd!") || src.contains("-> CommandSpec")) {

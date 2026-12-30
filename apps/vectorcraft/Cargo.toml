@@ -37,7 +37,6 @@ craft = { workspace = true, features = ["ui", "ui-app", "settings", "automation"
 craft-nightly = { workspace = true }
 eframe = { workspace = true, features = ["clipboard", "default_fonts", "wayland", "x11"] }
 egui = { workspace = true }
-egui_extras = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 
@@ -50,7 +49,7 @@ getrandom = "0.4"
 image = { workspace = true }
 # The window's monitors, size and position (the same winit eframe runs on).
 winit = { version = "0.30", default-features = false }
-# Opens the files View PDF after Saving and Show in Browser wrote in the default web browser
+# Opens the files Show in Browser wrote in the default web browser
 # (src/host_services.rs). MIT OR Apache-2.0.
 webbrowser = "1.2"
 
@@ -146,10 +145,15 @@ craft = { workspace = true, features = ["wayland", "tablet-egui", "tablet-waylan
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
+# `mallopt`, which limits glibc's memory arenas (src/linux_malloc.rs). MIT OR Apache-2.0, already in
+# the build through std's own dependencies and winit.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 # The display's color profile over D-Bus (src/display_profile.rs). MIT, already in the build through
 # accesskit. Pinned exactly: review the diff before bumping.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
-zbus = "=5.19.1"
+zbus = "=5.19.2"
 # Closes the app's X11 windows before quitting (src/quit_windows.rs), on the BSDs as on Linux.
 x11rb = { version = "0.13", default-features = false }
 
@@ -207,6 +211,13 @@ vectorcraft-ui-egui = { workspace = true, features = ["testing"] }
 # The compositor in the Caps Lock tests' process (src/caps_lock.rs). MIT, already in the build through xcap.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 wayland-server = "0.31"
+
+# On Windows, the features that the command line, the thumbnail handler and other crates' tests turn
+# on, for the reason given above. Each package is already in the build through the engine or eframe.
+[target.'cfg(windows)'.dev-dependencies]
+uuid = "1"
+windows = { version = "0.62", features = ["Win32_System_IO", "Win32_System_JobObjects", "Win32_UI_Shell_PropertiesSystem"] }
+winsafe = { version = "0.0.29", default-features = false, features = ["psapi"] }
 
 # The file of another crate that this crate compiles, for CI's test selection.
 [package.metadata.craft]

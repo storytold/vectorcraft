@@ -194,7 +194,8 @@ pub fn profile_points(profile: &str, steps: usize) -> Vec<(f64, f64)> {
 /// paths (or `None` when `n` has no visible `stylize.vectorBevel` effect). The visible Pathfinder
 /// effects of type combine its letters before the bevel, wherever the list has them
 /// ([`Node::combines_letters`]). The facets of an object that is no group or layer do not carry its
-/// Pathfinder effects, except with a 3D effect.
+/// Pathfinder effects, except with a 3D effect. The clipping path, the hidden members and the guides
+/// of a group or layer get no facets.
 pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     let at = n.appearance.effects.iter().rposition(|e| e.visible && e.id == VECTOR_BEVEL)?;
     let fx = &n.appearance.effects[at];
@@ -219,7 +220,7 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
         if let NodeKind::Group { children: kids, clip } | NodeKind::Layer { children: kids, clip, .. } = &base_node.kind {
             is_clip = *clip;
             for (idx, kid) in kids.iter().enumerate() {
-                if Some(idx) == clipping || !kid.visible {
+                if Some(idx) == clipping || !kid.visible || kid.is_guide() {
                     children.push(Arc::clone(kid));
                     continue;
                 }
@@ -1309,6 +1310,22 @@ mod tests {
         let art = vector_bevel_art(&doc, &n).expect("cmyk bevel");
         let cap = art.children().unwrap().last().expect("cap");
         assert_eq!(cap.appearance.fill_paint(), Paint::solid(cmyk), "flat cap must preserve original CMYK fill");
+    }
+
+    #[test]
+    fn a_guide_in_a_beveled_group_stays_a_guide() {
+        let doc = Document::new(200.0, 200.0);
+        let mut square = rect_node(Color::BLACK, json!({"size": 10.0}));
+        let effects = std::mem::take(&mut square.appearance.effects);
+        let mut guide = Node::path(NodeId(2), shapes::rectangle(Rect::new(120.0, 0.0, 180.0, 60.0)), Appearance::default());
+        let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("a path") };
+        *is_guide = true;
+        let mut group = Node::group(NodeId(3), vec![Arc::new(square), Arc::new(guide)]);
+        group.appearance.effects = effects;
+        let art = vector_bevel_art(&doc, &group).expect("beveled group");
+        let members = art.children().unwrap();
+        assert_eq!(members.iter().map(|c| c.children().is_some()).collect::<Vec<_>>(), [true, false], "only the square has facets");
+        assert!(members[1].is_guide());
     }
 
     #[test]

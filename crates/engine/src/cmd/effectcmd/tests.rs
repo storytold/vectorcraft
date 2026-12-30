@@ -1226,6 +1226,36 @@ fn type_path_review_expansion_budget_preserves_seeded_frame() {
     assert_eq!((raster.images, raster.pixels), (0, u64::MAX));
 }
 
+/// Expand Appearance of area type turns its Rasterize image with the Transform effect after it when the
+/// blurred frame has only a hidden fill, as it does without a frame.
+#[test]
+fn a_blurred_frame_that_draws_nothing_leaves_the_expanded_image_of_its_text_in_place() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let result = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 20, "area": {"width": 100, "height": 80}})).unwrap();
+    let id = NodeId(result["id"].as_u64().unwrap());
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let n = d.node_mut(id).unwrap();
+    n.appearance.effects =
+        vec![effect("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), effect("distort.transform", json!({"rotate": 30}))];
+    let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+    let mut frame = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    frame.fill_mut().unwrap().visible = false;
+    frame.effects.push(effect("blur.gaussian", json!({"radius": 2})));
+    t.type_path_paint = Some(Box::new(frame));
+    super::expand_node(&mut d, id, &[], &mut vec![], &mut super::RasterBudget::new());
+    let (mut texts, mut turned) = (0, 0);
+    d.walk(|n| match &n.kind {
+        NodeKind::Text(_) => texts += 1,
+        NodeKind::Image(im) => turned += usize::from(im.xf.as_coeffs()[1].abs() > 1e-3),
+        _ => {}
+    });
+    assert_eq!((texts, turned), (0, 1));
+}
+
 /// Expand Appearance of area type with a 3D effect, a Pathfinder effect and a frame that has an
 /// effect of its own makes the faces the canvas draws: those of the frame and the characters
 /// together, combined.

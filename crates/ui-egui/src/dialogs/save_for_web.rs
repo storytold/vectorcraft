@@ -39,6 +39,7 @@ use crate::{VectorcraftApp, io};
 
 pub(super) use vectorcraft_ui_dialogs::save_for_web::color_table;
 pub(crate) mod output_settings;
+mod slice_sizes;
 
 pub const KIND: &str = "saveForWeb";
 /// The warning of a browser preview, whose page is in a temporary folder.
@@ -67,7 +68,7 @@ pub(crate) struct WebExport {
     page_view: PageView,
     /// The dialog's options the Original pane's picture was last made for.
     options: Option<SaveForWebOptions>,
-    /// The last pane requests, used to refresh the pictures when those preferences change.
+    /// The last pane requests, used to refresh the pictures when those preferences or the document change.
     variants: Vec<WantedVariant>,
     /// The Original pane's picture, `None` while the dialog has not been given the current rendering's.
     original: Option<SizedTexture>,
@@ -75,6 +76,10 @@ pub(crate) struct WebExport {
     optimized: Option<Value>,
     /// The engine's `colorTable` value: the edits the colour table's buttons made.
     table: Value,
+    /// The art ([`art_key`]) at the last pass.
+    art: Option<String>,
+    /// The sizes of the slice files for the panes.
+    slice_sizes: slice_sizes::SliceSizes,
 }
 
 /// What an image's pixels depend on besides the document and the export settings.
@@ -525,14 +530,16 @@ pub(super) fn optimized_result<'a>(optimized: &'a Option<Value>, art: &str) -> O
     optimized.as_ref().filter(|r| r["art"] == json!(art))
 }
 
-/// The active document, its revision, selected objects, slices, [`Look`] and the fonts now, while it
-/// can't be laid out in them, for an Optimize to File Size result. The selection decides the slices
-/// Save writes with `slices: selected` and the slice Current Slice measures, and a selection made on
-/// the canvas or with the Slice Selection tool leaves the revision as it is.
+/// The active document, its revision, selected objects, slices, targeted layer slice, [`Look`] and the
+/// fonts now, while it can't be laid out in them, for an Optimize to File Size result and the panes'
+/// refresh. The selection decides the slices Save writes with `slices: selected` and the slice Current
+/// Slice measures, and a selection made on the canvas, with the Slice Selection tool or in the Layers
+/// panel leaves the revision as it is.
 pub(super) fn art_key(app: &VectorcraftApp) -> String {
     let fonts = app.session.fonts_not_laid_out_in();
+    let layer = app.session.targeted_layer_slice();
     app.session.active().map_or_else(String::new, |st| {
-        format!("{}:{}:{:?}:{:?}:{:?}:{fonts:?}", st.uid, st.revision, Look::of(app), st.selection.objects, st.selection.slices)
+        format!("{}:{}:{:?}:{:?}:{:?}:{layer:?}:{fonts:?}", st.uid, st.revision, Look::of(app), st.selection.objects, st.selection.slices)
     })
 }
 
@@ -622,6 +629,16 @@ fn on_dialog<R>(host: &craft::ui::shell::WindowDialogs, f: impl FnOnce(&mut Host
     host.with(|h| h.get_mut::<HostedSaveForWeb>().map(f))
 }
 
+/// The number of encoded panes shown in the dialog's current view.
+fn visible_panes(host: &craft::ui::shell::WindowDialogs) -> usize {
+    on_dialog(host, |d| match d.json_fields().as_ref().and_then(|fields| fields["view"].as_str()) {
+        Some("fourUp") => 3,
+        Some("optimized" | "twoUp") => 1,
+        _ => 0,
+    })
+    .unwrap_or_default()
+}
+
 fn document_problem(app: &VectorcraftApp) -> Option<&'static str> {
     match (app.web_export.document, app.session.active()) {
         (Some((uid, reverts)), Some(active)) if uid == active.uid => {
@@ -707,21 +724,19 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let wanted = on_dialog(&host, HostedSaveForWeb::wanted_variants).unwrap_or_default();
     let look = Look::of(app);
-    let look_changed = std::mem::replace(&mut app.web_export.look, look) != look || page_changed;
+    let art_changed = art_changed(app, art);
+    let look_changed = std::mem::replace(&mut app.web_export.look, look) != look || page_changed || art_changed;
     let has_requests = !wanted.is_empty();
     if has_requests {
         answer_variants(app, ctx, &host, &wanted);
         app.web_export.variants = wanted;
     } else if look_changed {
-        let visible = on_dialog(&host, |d| match d.json_fields().as_ref().and_then(|fields| fields["view"].as_str()) {
-            Some("fourUp") => 3,
-            Some("optimized" | "twoUp") => 1,
-            _ => 0,
-        })
-        .unwrap_or_default();
+        let visible = visible_panes(&host);
         let variants: Vec<_> = app.web_export.variants.iter().filter(|w| w.index < visible).cloned().collect();
         answer_variants(app, ctx, &host, &variants);
     }
+    // After the new encodes, which drop the measurements for the ones before.
+    slice_sizes::answer(app, ctx, &host);
     // The Original view asks for no encodes, so its picture follows the options themselves.
     let options_changed = app.web_export.options.as_ref() != Some(&asked.options);
     if look_changed || options_changed {
@@ -738,19 +753,36 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 
 /// The encodes the dialog wants, as pictures.
 fn answer_variants(app: &mut VectorcraftApp, ctx: &egui::Context, host: &craft::ui::shell::WindowDialogs, wanted: &[WantedVariant]) {
+    slice_sizes::drop_all(app);
     let table = app.web_export.table.clone();
-    let mut answers = Vec::with_capacity(wanted.len());
-    for w in wanted {
-        let (index, revision) = (w.index, w.request.revision);
-        let settings = app.session.web_settings(&export_of(app, &w.request.options, &table));
-        let rendered = settings.and_then(|s| render_for(app, &s).map(|(key, r)| (s, key, r)));
-        answers.push(match (rendered, app.session.active()) {
-            (Ok((s, key, r)), Some(st)) => optimise(ctx, &st.doc, &r, &key, &s, w),
-            (Err(e), _) => WebVariant::failed(index, revision, e),
-            (Ok(_), None) => WebVariant::failed(index, revision, "no document"),
-        });
-    }
+    let answers: Vec<WebVariant> = wanted.iter().filter_map(|w| answer_variant(app, ctx, w, &table)).collect();
     on_dialog(host, |d| answers.into_iter().for_each(|v| d.set_variant(v)));
+}
+
+/// The encode `w` as a picture. `None` while a pane that has shown no size waits for that of its slice files
+/// ([`slice_sizes`]).
+fn answer_variant(app: &mut VectorcraftApp, ctx: &egui::Context, w: &WantedVariant, table: &Value) -> Option<WebVariant> {
+    let (index, revision) = (w.index, w.request.revision);
+    let settings = app.session.web_settings(&export_of(app, &w.request.options, table));
+    let rendered = settings.and_then(|s| render_for(app, &s).map(|(key, r)| (s, key, r)));
+    let (s, key, r) = match rendered {
+        Ok(rendered) => rendered,
+        Err(e) => return Some(WebVariant::failed(index, revision, e)),
+    };
+    let Some(st) = app.session.active() else { return Some(WebVariant::failed(index, revision, "no document")) };
+    let variant = optimise(ctx, &st.doc, &r, &key, &s, w);
+    if variant.picture.is_err() {
+        return Some(variant);
+    }
+    slice_sizes::with_size(app, variant, &key, &r, s)
+}
+
+/// Whether the document or its selection, which `art` ([`art_key`]) stands for, changed since the last pass. A change
+/// made while the dialog is open changes the files Save writes.
+fn art_changed(app: &mut VectorcraftApp, art: String) -> bool {
+    let changed = app.web_export.art.as_ref().is_some_and(|before| *before != art);
+    app.web_export.art = Some(art);
+    changed
 }
 
 /// Send the Original pane's picture when its rendering is new.
