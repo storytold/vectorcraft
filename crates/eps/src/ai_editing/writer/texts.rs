@@ -1448,8 +1448,8 @@ pub(in crate::ai_editing) fn with_own_strokes(doc: &Document) -> Option<(Documen
 /// style doesn't hold (one that overprints) or that is compared with the drawn look first (dashes aligned
 /// to corners), and for type that the text document doesn't hold ([`holds_type`]), that has Dynamic Text
 /// or inline graphics, defines the knockout shape by its opacity, is drawn unevenly scaled or in
-/// perspective, or has a visible Pathfinder or other stroke-reading effect on the object or one of
-/// its fills or strokes.
+/// perspective, has a visible Pathfinder or other stroke-reading effect on the object or one of
+/// its fills or strokes, or has a scaled stroke outside the reader's ranges.
 fn with_own_stroke(n: &Node, t: &TextObject) -> Option<Node> {
     let mut styles = t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
     let one = styles.next().filter(|s| s.has_stroke() && s.stroke_align != StrokeAlign::Center)?;
@@ -1468,6 +1468,11 @@ fn with_own_stroke(n: &Node, t: &TextObject) -> Option<Node> {
         return None;
     }
     scale_stroke(&mut stroke, even_scale(t.xf)?);
+    let mut held = stroke.clone();
+    held.keep_in_range();
+    if held != stroke {
+        return None;
+    }
     let mut out = n.clone();
     let NodeKind::Text(t) = &mut out.kind else { return None };
     for r in &mut t.runs {

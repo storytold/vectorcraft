@@ -19875,7 +19875,7 @@ fn a_single_stroke_whose_art_style_does_not_fit_is_its_outline() {
     assert_eq!(filled, 1, "{:#?}", back.layers[0]);
 }
 
-/// Point type `text` at (20, 60) with `style`'s characters, in a layer of its own document.
+/// Point type at (20, 60) with `style`'s characters, in a layer of its own document.
 fn typed_with(style: vectorcraft_doc::CharStyle, change: impl FnOnce(&mut Document, &mut Node)) -> Document {
     let mut doc = one_swatch_document(200.0, 100.0);
     let mut n = label(&mut doc, 20.0, 60.0, "Sides");
@@ -20001,6 +20001,62 @@ fn character_strokes_stay_on_characters_when_effects_read_strokes() {
     }
 }
 
+/// Only eligible type on the layers moves a character stroke to the object's appearance.
+#[test]
+fn character_strokes_stay_on_excluded_type() {
+    use vectorcraft_doc::{StrokeAlign, TextObject, objects_on_path::ObjectsOnPath};
+
+    /// The point type made by [`typed_with`].
+    fn text(n: &mut Node) -> &mut TextObject {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t
+    }
+
+    type Change = fn(&mut Document, &mut Node);
+    let cases: [(&str, Change); _] = [
+        ("a graph", |doc, n| {
+            *n = group(doc, vec![n.clone()], false);
+            n.extras_mut().graph = Some(Box::default());
+        }),
+        ("an Objects on Path group", |doc, n| {
+            let path = square(doc, Rect::new(10.0, 20.0, 120.0, 70.0), LEAF);
+            let record = ObjectsOnPath::new(path.id, &[n], vectorcraft_doc::objects_on_path::CENTER, 0.0);
+            *n = group(doc, vec![path, n.clone()], false);
+            n.extras_mut().objects_on_path = Some(Box::new(record));
+        }),
+        ("a clipping path", |doc, n| {
+            n.set_clipping_path(true);
+            let clipped = square(doc, Rect::new(10.0, 20.0, 120.0, 70.0), LEAF);
+            *n = group(doc, vec![clipped, n.clone()], true);
+        }),
+        ("a gradient stroke", |_, n| text(n).runs[0].style.stroke = gradient_paint(sunset(), None, None)),
+        ("a pattern stroke", |_, n| text(n).runs[0].style.stroke = patterned("Dots", Affine::IDENTITY)),
+        ("corner-aligned dashes", |_, n| text(n).runs[0].style.stroke_dash = corner_dashes(1.5, &[4.0, 2.0]).dash),
+        ("Dynamic Text", |_, n| text(n).dynamic_text = true),
+        ("knockout shape", |_, n| n.knockout_shape = true),
+        ("an uneven scale", |_, n| text(n).xf *= Affine::scale_non_uniform(2.0, 1.0)),
+    ];
+    for (what, change) in cases {
+        let doc = typed_with(sided_characters(StrokeAlign::Inside), change);
+        assert!(writer::with_own_strokes(&doc).is_none(), "{what}");
+    }
+}
+
+/// A dash the reader can hold on characters may exceed the limit when moved to their scaled object.
+#[test]
+fn a_dash_that_exceeds_the_readers_range_after_scaling_stays_on_characters() {
+    use vectorcraft_doc::{MAX_COORD, StrokeAlign};
+    let mut characters = sided_characters(StrokeAlign::Inside);
+    characters.stroke_dash = Some(Dash { pattern: vec![MAX_COORD * 0.75, 2.0], offset: 0.0, align_corners: false });
+    let unscaled = typed_with(characters.clone(), |_, _| {});
+    assert!(writer::with_own_strokes(&unscaled).is_some());
+    let scaled = typed_with(characters, |_, n| {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.xf *= Affine::scale(2.0);
+    });
+    assert!(writer::with_own_strokes(&scaled).is_none());
+}
+
 /// Only type outside a group whose geometry effect bakes its members gets a stroke of its own.
 #[test]
 fn character_strokes_stay_on_type_in_a_group_whose_members_are_baked() {
@@ -20102,18 +20158,54 @@ fn strokes_beside_characters_that_no_style_holds_are_centered_with_a_warning() {
 }
 
 /// Type with a stroke inside its characters whose art style doesn't fit in the object limit stays type
-/// with a centered stroke on its characters, with the warning, where that fits.
+/// with a centered stroke on its characters at its drawn width, with the warning, where that fits.
 #[test]
 fn a_stroke_inside_characters_whose_art_style_does_not_fit_stays_on_them() {
     use vectorcraft_doc::StrokeAlign;
-    let plain = export_ai_editing(&typed_with(sided_characters(StrokeAlign::Center), |_, _| {}), &opts()).unwrap();
-    let room = crate::import::objects_read(&plain.program).unwrap();
-    let out = export_within(&typed_with(sided_characters(StrokeAlign::Inside), |_, _| {}), &opts(), room).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    for scale in [1.0, 2.0] {
+        let scaled = |align| {
+            typed_with(sided_characters(align), |_, n| {
+                let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+                t.xf *= Affine::scale(scale);
+            })
+        };
+        let plain = export_ai_editing(&scaled(StrokeAlign::Center), &opts()).unwrap();
+        let room = crate::import::objects_read(&plain.program).unwrap();
+        let out = export_within(&scaled(StrokeAlign::Inside), &opts(), room).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), "{scale}: {:?}", out.warnings);
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{scale}: one object") };
+        let NodeKind::Text(t) = &got.kind else { panic!("{scale}: type, not {got:?}") };
+        let stroke = &t.runs[0].style;
+        assert!(stroke.has_stroke() && stroke_sides(got).is_empty(), "{scale}: {got:?}");
+        assert_eq!(stroke.stroke_align, StrokeAlign::Center);
+        let width = stroke.stroke_width * t.xf.determinant().abs().sqrt();
+        assert!((width - 1.5 * scale).abs() < 1e-3, "{scale}: {width}");
+    }
+}
+
+/// Without room for its art style, type with a promoted stroke and a hidden fill of its own is
+/// written as outlines, with the warning about type.
+#[test]
+fn type_with_a_hidden_fill_whose_art_style_does_not_fit_is_outlined() {
+    use vectorcraft_doc::StrokeAlign;
+    let doc = typed_with(sided_characters(StrokeAlign::Inside), |_, n| {
+        n.appearance.items.push(AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(solid(LEAF)) }));
+    });
+    let full = export_ai_editing(&doc, &opts()).unwrap();
+    let back = crate::ai_alone(&full.program).unwrap().0;
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::Text(_)));
+    let room = crate::import::objects_read(&full.program).unwrap();
+    let out = export_within(&doc, &opts(), room - 1).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
     let back = crate::ai_alone(&out.program).unwrap().0;
-    let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("one object") };
-    let NodeKind::Text(t) = &got.kind else { panic!("type, not {got:?}") };
-    assert!(t.runs[0].style.has_stroke() && stroke_sides(got).is_empty(), "{got:?}");
+    let (mut text, mut paths) = (0, 0);
+    back.walk(|n| {
+        text += usize::from(matches!(n.kind, NodeKind::Text(_)));
+        paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+    });
+    assert_eq!(text, 0);
+    assert!(paths > 0);
 }
 
 /// The alignment and dashes of a character stroke without paint or width draw nothing and give no warning.

@@ -114,6 +114,25 @@ fn objects_on_path_groups_are_read_back_live() {
     }
 }
 
+/// A key path with an inside stroke keeps both its art style and its attachment record.
+#[test]
+fn an_objects_on_path_group_keeps_its_key_paths_inside_stroke() {
+    use vectorcraft_doc::StrokeAlign;
+    let mut doc = Document::new(200.0, 200.0);
+    let mut path = spine(&mut doc, ring());
+    path.appearance.stroke_mut().unwrap().align = StrokeAlign::Inside;
+    let members = tags(&mut doc);
+    let g = attached(&mut doc, path, members, CENTER, 0.0);
+    let doc = holding(doc, g);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::ON_PATH || w == writer::STROKES), "{:?}", out.warnings);
+    let back = crate::ai_alone(&out.program).unwrap().0;
+    let g = first(&back);
+    let rec = record(g).expect("the attachment record");
+    assert_eq!(rec.members.len(), 3);
+    assert_eq!(child(g, rec.path).appearance.stroke().unwrap().align, StrokeAlign::Inside);
+}
+
 /// A group with a Drop Shadow along the path that fits the object limit only without its art style is
 /// written without it and keeps its place on the path.
 #[test]

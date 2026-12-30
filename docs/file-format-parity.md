@@ -550,8 +550,9 @@ private editing data. VectorCraft:
   an art style when they are solid colors or shown gradient fills of different gradients, without brushes or
   effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
   stroke inside or outside the path, or with a width profile, stays live in an art style, also as the only paint of a path
-  or beside one fill, and so does such a stroke of a type object's own appearance. A solid stroke inside or
-  outside the characters of eligible single-run type is written as a stroke of the type object. A visible Pathfinder
+  or beside one fill, and so does such a stroke of a type object's own appearance. A width profile needs version 15
+  or later. A solid stroke inside or outside the characters of eligible single-run type is written as a stroke of
+  the type object. A visible Pathfinder
   or other stroke-reading effect on the object or on one of its fills or strokes prevents that move. Where type can be
   written without an art style, including eligible type in a symbol's art, the fallback keeps a centered character
   stroke with a warning. Type that needs an art style is written as outlines when the style can't be written. Type in
@@ -574,9 +575,11 @@ private editing data. VectorCraft:
   pattern on it, a list of five or more than six lengths, in version 14 data, past the
   256, or after 512 comparisons in one save. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
-  clipping paths, and an object with one shown fill or stroke that type wraps around are written
-  with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and
-  strokes have its opacity mask and visibility variables too. Area type that wraps around a path or compound path whose
+  clipping paths, and wrap objects with one shown fill or plain stroke are written
+  with a path for each fill and stroke that has its opacity and blending mode. A path or compound path with one
+  eligible inside, outside, or variable-width stroke keeps its art style, and the area type that wraps around it
+  stays editable. The paths of a clipping path's fills and strokes have its opacity mask and visibility variables
+  too. Area type that wraps around a path or compound path whose
   several solid fills and strokes, or whose fill and stroke with an opacity or a blending mode of their own, are kept in
   an art style is written as type; around one written with a path for each fill and stroke, one with a gradient fill,
   one with a brush on a stroke or one with dashes fitted to corners, it is written as outlines. A dynamic symbol's
