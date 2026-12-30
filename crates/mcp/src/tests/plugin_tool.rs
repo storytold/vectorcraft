@@ -3,7 +3,9 @@
 //! process-wide.
 
 use serde_json::{Value, json};
+use vectorcraft_engine::ViewInfo;
 use vectorcraft_plugins::wat as module;
+use vectorcraft_tools::Overlay;
 
 use crate::{Backend, Headless, call_tool};
 
@@ -77,6 +79,74 @@ fn a_pointer_gesture_hovers_with_a_plugin_s_tool() {
     assert_eq!(hover(&[100, 110]), json!([]));
     let said = hover(&[120]);
     assert!(said[0]["status"].as_str().is_some_and(|m| m.starts_with("Ray: No anchor here.")), "{said}");
+}
+
+/// A `leave` event after a `move` sends the plug-in its `hoverEnd`, whose answer has the guides shown then. A second
+/// `leave` has no hover to end.
+#[test]
+fn a_pointer_gesture_ends_the_hover_of_a_plugin_s_tool() {
+    let mut h = Headless::with_document();
+    h.session.allow_plugin_grants_from_requests();
+    let permissions = ["ui.tool", "ui.hover"];
+    let manifest = json!({
+        "id": "mcp.tool.leaves", "name": "Ray", "version": "1.0.0", "abi": 1, "api": 10, "kind": "tool", "toolGroup": "rectangle",
+        "permissions": permissions,
+    });
+    let guide = |dashed: bool| json!({"guides": [{"points": [[0, 0], [9, 9]], "dashed": dashed}]}).to_string();
+    let wat = module::tool(&manifest.to_string(), &[("hover", &guide(true)), ("hoverEnd", &guide(false))]);
+    let data = vectorcraft_format::base64_encode(&wat::parse_str(&wat).unwrap());
+    h.session.execute("plugin.install", &json!({"dataBase64": data, "grant": permissions, "replace": true})).unwrap();
+    command(&mut h, "tool.select", json!({"tool": "plugin.mcp.tool.leaves"})).unwrap();
+    let mut guides = |events: Value| {
+        reply(&mut h, "pointer_gesture", &json!({"events": events})).unwrap();
+        let shown = h.session.overlays(ViewInfo::default());
+        shown.iter().filter_map(|o| if let Overlay::Path { dashed, .. } = o { Some(*dashed) } else { None }).collect::<Vec<_>>()
+    };
+    assert_eq!(guides(json!([{"kind": "leave"}])), [] as [bool; 0], "no hover to end");
+    assert_eq!(guides(json!([{"kind": "move", "x": 100, "y": 100}])), [true]);
+    assert_eq!(guides(json!([{"kind": "leave"}])), [false], "the answer to `hoverEnd`");
+    assert_eq!(guides(json!([{"kind": "move", "x": 100, "y": 100}, {"kind": "leave"}, {"kind": "leave"}])), [false]);
+}
+
+#[test]
+fn a_leave_does_not_open_a_document() {
+    let mut h = Headless::new();
+    reply(&mut h, "pointer_gesture", &json!({"events": [{"kind": "leave"}]})).unwrap();
+    assert!(h.session.active().is_none());
+}
+
+/// A leave clears a built-in tool's hover when the button is up.
+#[test]
+fn a_leave_ends_a_hover_but_not_a_held_press() {
+    let mut h = Headless::with_document();
+    let tool = "anchorEraserBrush";
+    command(&mut h, "tool.select", json!({"tool": tool})).unwrap();
+    let mut circles = |events: Value| {
+        reply(&mut h, "pointer_gesture", &json!({"events": events})).unwrap();
+        h.session.overlays(ViewInfo::default()).iter().filter(|o| matches!(o, Overlay::Path { .. })).count()
+    };
+    assert_eq!(circles(json!([{"kind": "move", "x": 100, "y": 100}])), 1, "the eraser's circle");
+    assert_eq!(circles(json!([{"kind": "leave"}])), 0);
+    assert_eq!(circles(json!([{"kind": "down", "x": 100, "y": 100}, {"kind": "leave"}])), 1, "the press keeps the pointer");
+    assert_eq!(circles(json!([{"kind": "up", "x": 100, "y": 100}, {"kind": "leave"}])), 0);
+    for (args, error) in [
+        (json!({"tool": "pen", "events": [{"kind": "leave", "x": "5"}]}), "event 0: `x` must be a number"),
+        (json!({"tool": "pen", "events": [{"kind": "leave", "space": "screen"}]}), "event 0: `pointer_gesture` requires document coordinates"),
+        (
+            json!({"tool": "pen", "events": [{"kind": "leave", "mods": {"shift": "yes"}}]}),
+            "event 0: `mods` must be an object of true or false values",
+        ),
+        (json!({"tool": "pen", "events": [{"kind": "leave"}], "mods": true}), "`mods` must be an object of true or false values"),
+        (
+            json!({"tool": "pen", "events": [{"kind": "move", "x": 100, "y": 100}, {"kind": "leave", "space": "window"}]}),
+            "event 1: `space` must be doc or screen",
+        ),
+    ] {
+        let refused = reply(&mut h, "pointer_gesture", &args).unwrap_err();
+        assert!(refused.strip_prefix("pointer_gesture: ").is_some_and(|r| r.starts_with(error)), "{args}: {refused}");
+        assert_eq!(h.session.tool_id(), tool, "{args}");
+        assert!(!h.session.overlays(ViewInfo::default()).iter().any(|o| matches!(o, Overlay::Path { .. })), "{args}: the eraser's circle returned");
+    }
 }
 
 #[test]

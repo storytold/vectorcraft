@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, LiveEntry, Lock, NodeId, OrientedBox, SavedSelection, Selection};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, u64_req};
+use crate::action_art::StudioOrigins;
 
 /// Register the Action Studio commands.
 pub fn specs() -> Vec<CommandSpec> {
@@ -625,7 +626,9 @@ fn replaces_selection(command: &str, params: &Value) -> bool {
 /// outer `false` confines every step), save-path requirements OR. The artboard is the
 /// outermost batch's: an inner batch never ran, its steps ran under the outer one.
 #[derive(Clone, Copy)]
-struct Carry {
+struct Carry<'a> {
+    /// The entry the steps come from.
+    entry: &'a LiveEntry,
     file_access: bool,
     require_save_path: bool,
     artboard: Option<u64>,
@@ -798,16 +801,21 @@ pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut 
 /// inside the playback batch, so its own steps take its place. The recorded params are
 /// the journal's; replay takes the replay-only values out, as an action's steps do. `s`
 /// resolves the recorded batch's artboard into each step's own parameter, as the batch
-/// runner would resolve its outer artboard at playback. Each step carries whether it lost
-/// explicit object IDs and now acts on the selection.
+/// runner would resolve its outer artboard at playback. A step on the Type tool's selection in
+/// type that an earlier entry of `steps`, or an earlier step of its own entry, made names the type
+/// this playback makes ([`StudioOrigins`]).
+/// Each step carries whether it lost explicit object IDs and now acts on the selection.
 fn flattened_steps(s: &Session, steps: &[LiveEntry]) -> Vec<(Value, bool)> {
-    fn expand(s: &Session, step: Value, carry: &Carry, out: &mut Vec<(Value, bool)>) {
+    fn expand<'a>(s: &Session, step: Value, carry: &Carry<'a>, origins: &mut StudioOrigins<'a>, out: &mut Vec<(Value, bool)>) {
         let Some(command) = step.get("command").and_then(Value::as_str).map(str::to_string) else { return };
         if command != "command.batch" {
             let mut command = command;
             let mut params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
             let had_object_ids = command.starts_with("object.") && params.get("ids").is_some_and(|v| !v.is_null());
             crate::command_sets::strip_replay_only(&command, &mut params);
+            // Before the target goes: type that an earlier step made stays named.
+            origins.refer(carry.entry.id, &command, &mut params);
+            super::type_selection::leave_out_target(&mut params);
             // Played rotations, scales, reflections and shears act about the target's own pivot
             // rather than the recorded artboard-space origin or baked matrix translation.
             if matches!(command.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
@@ -866,13 +874,16 @@ fn flattened_steps(s: &Session, steps: &[LiveEntry]) -> Vec<(Value, bool)> {
         }
         let params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
         let next = Carry {
+            entry: carry.entry,
             file_access: carry.file_access && batch_bool(&params, "fileAccess", true),
             require_save_path: carry.require_save_path || batch_bool(&params, "requireSavePath", false),
             artboard: carry.artboard.or_else(|| params.get("artboard").and_then(Value::as_u64)),
         };
         if let Some(inner) = params.get("commands").and_then(Value::as_array) {
-            for step in inner {
-                expand(s, step.clone(), &next, out);
+            for (at, step) in inner.iter().enumerate() {
+                let from = out.len();
+                expand(s, step.clone(), &next, origins, out);
+                origins.add(carry.entry, Some(at), out, from);
             }
         }
     }
@@ -887,7 +898,7 @@ fn flattened_steps(s: &Session, steps: &[LiveEntry]) -> Vec<(Value, bool)> {
         })
         .collect();
     let mut out = Vec::new();
-    let carry = Carry { file_access: true, require_save_path: false, artboard: None };
+    let mut origins = StudioOrigins::default();
     for (entry, selects) in steps.iter().zip(selecting.into_iter().rev()) {
         let mut params = entry.params.clone();
         if selects && let Some(fields) = params.as_object_mut() {
@@ -896,8 +907,12 @@ fn flattened_steps(s: &Session, steps: &[LiveEntry]) -> Vec<(Value, bool)> {
                 fields.remove("select");
             }
         }
-        expand(s, json!({ "command": entry.command, "params": params }), &carry, &mut out);
+        let from = out.len();
+        let carry = Carry { entry, file_access: true, require_save_path: false, artboard: None };
+        expand(s, json!({ "command": entry.command, "params": params }), &carry, &mut origins, &mut out);
+        origins.add(entry, None, &out, from);
     }
+    origins.mark(&mut out);
     out
 }
 
@@ -999,6 +1014,9 @@ pub fn play_off_reason(s: &Session, id: u64) -> Option<String> {
     let has_ids = ["ids", "id"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
     if has_ids || s.names_its_target(command, params, false) {
         return None;
+    }
+    if super::type_selection::takes_selection(params) {
+        return super::type_selection::off_reason(s, command, params);
     }
     if stripped_ids || ON_THE_SELECTION.contains(&command) {
         let selection = match command {
