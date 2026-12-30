@@ -40032,6 +40032,11 @@ fn envelopes_the_reader_cannot_open_live_are_written_as_their_art() {
             options.bounds_margin = [0.5; 4];
         }
     });
+    let shifted = change(&|k| {
+        if let NodeKind::Envelope { options, .. } = k {
+            options.bounds_shift = [0.5, 0.0, -0.25, 0.0];
+        }
+    });
     let cases = [
         ("type with text wrap options", wrapped_type),
         ("mirrored type, written as its outlines", mirrored_type),
@@ -40041,6 +40046,7 @@ fn envelopes_the_reader_cannot_open_live_are_written_as_their_art() {
         ("top object past the grid's limit", crowded),
         ("fractional fidelity", fractional),
         ("margin kept", margin_kept),
+        ("mapping from a box that is moved against its contents", shifted),
     ];
     // On a large canvas too.
     let large: Vec<(String, Document)> =

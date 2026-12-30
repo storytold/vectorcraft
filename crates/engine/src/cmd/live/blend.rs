@@ -928,9 +928,7 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let expand = |d: &mut Document, sel: &mut Selection| -> Result<(Vec<NodeId>, Vec<NodeId>)> {
         let before = d.clone();
         let (ids, left) = before_expanding(d, &blends)?;
-        for b in &ids {
-            expand_blend(d, *b)?;
-        }
+        d.keep_envelope_sources_each(&ids, expand_blend)?;
         fit_expanded_wraps(&before, d, &ids)?;
         sel.set(ids.iter().copied());
         Ok((ids, left))
@@ -1034,21 +1032,26 @@ pub(crate) fn expand_blends(
     }
     blends.retain(|id| !kept.is_some_and(|kept| kept.contains(id)) && d.node(*id).is_some_and(&pick));
     refuse_painted(kept.is_none() && !blends.is_empty() && paints_effects_under(d, roots))?;
-    live::with_generation_budget(*left, || {
-        for &id in &blends {
-            let (mut n, mut stored) = drawn_blend(d, id).ok_or(EngineError::NoNode(id))?;
-            let _marks = marks_around(d, id);
-            let scope = PaintScope::of(d, id);
-            expand_blend_tree(d, &mut n, left, (kept, stored.as_mut()), scope)?;
-            if let Some(stored) = &stored {
-                settle_blend_art(&mut n, Some(stored));
+    let expand = |d: &mut Document| -> Result<()> {
+        live::with_generation_budget(*left, || {
+            for &id in &blends {
+                let (mut n, mut stored) = drawn_blend(d, id).ok_or(EngineError::NoNode(id))?;
+                let _marks = marks_around(d, id);
+                let scope = PaintScope::of(d, id);
+                expand_blend_tree(d, &mut n, left, (kept, stored.as_mut()), scope)?;
+                if let Some(stored) = &stored {
+                    settle_blend_art(&mut n, Some(stored));
+                }
+                fix_ids(d, &mut n);
+                settle_object_pieces(d, &mut n, in_clipping_path(d, id));
+                *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
             }
-            fix_ids(d, &mut n);
-            settle_object_pieces(d, &mut n, in_clipping_path(d, id));
-            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
-        }
-        Ok(blends)
-    })
+            Ok(())
+        })
+    };
+    // The box of a blend holds its spine, which its steps need not reach.
+    d.keep_envelope_sources(&blends, expand)?;
+    Ok(blends)
 }
 
 /// `n`, an object of `d` or art of one of its symbols, with each blend that Expand Appearance bakes an
@@ -1138,6 +1141,7 @@ fn expand_blend_tree(
     let _marks = vectorcraft_render::effects::holds_pathfinder(n).then(vectorcraft_doc::intertwine::MarkRaised::enter);
     let clip_at = n.clipping_path_index();
     let (clip, rest) = (scope.member(n, true), scope.member(n, false));
+    let source = live::envelope_source(n);
     let Some(children) = n.children_mut() else { return Ok(()) };
     let mut stored = stored.and_then(Node::children_mut).filter(|s| s.len() == children.len());
     for (i, child) in children.iter_mut().enumerate() {
@@ -1146,6 +1150,7 @@ fn expand_blend_tree(
             expand_blend_tree(d, Arc::make_mut(child), left, (kept, stored), if clip_at == Some(i) { clip } else { rest })?;
         }
     }
+    live::keep_envelope_source(n, source);
     Ok(())
 }
 

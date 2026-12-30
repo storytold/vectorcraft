@@ -31382,6 +31382,18 @@ is off, the content maps from its geometric bounds. Leaving Edit Contents measur
 strokes reach differently than when Edit Contents began, and always for an envelope whose file opened in Edit Contents.
 New envelopes have no margins, and no command sets them.
 
+A command that replaces an object in an envelope by its art keeps the box that the envelope maps from, so the art has the
+place and size that the object had: `symbol.breakLink`, `symbol.delete` when it expands the instances, `links.embed` for placed
+documents, `object.blend.expand`, `object.repeat.expand`, `object.repeater.toSymbolSet`, `object.envelope.expand`,
+`object.mesh.expand`, `object.expand`, `effect.expandAppearance`, `object.path.outlineStroke`, `type.createOutlines`,
+`object.rasterize` and `object.flattenTransparency`. When the art has other bounds than the object, native files hold the difference as `boundsShift`,
+and `object.envelope.info` reports it: `[top, bottom, left, right]`, how far the box, which the margins
+then grow, reaches past the content's geometric bounds, along the envelope's own axes. A side past them has points, and a
+side inside them has a negative share of their height or width, as margins have, or points for point-sized bounds.
+It scales with the envelope, counts with and without `distortAppearance`, and stays when the content is
+edited later. On leaving Edit Contents, the margins hold how far strokes reach past that box. A `.ai` has no
+place for the difference, so such an envelope is saved there as its art.
+
 With `keepStrokeWeight`, which needs `distortAppearance` and goes off with it, the strokes of paths in an envelope
 paint along the distorted paths at their own weight, as those of type do, and geometry effects still bend. An envelope
 opened from a `.ai` that draws its strokes so has it on. `object.envelope.options` sets it, and `object.envelope.info`

@@ -112,6 +112,22 @@ fn artwork_beside_the_photo_fits_the_middle_of_it() {
     assert!((b.width() / b.height() - 4.0).abs() < 1e-3 && b.width() < 400.0, "{b:?}");
 }
 
+/// New artwork lies on the whole surface, also when the box of the earlier artwork was kept from an object that
+/// it took the place of.
+#[test]
+fn replaced_artwork_maps_from_its_own_box() {
+    let (mut s, _, _, id) = mockup();
+    let envelope = NodeId(info(&mut s, id)["artwork"].as_u64().unwrap());
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    if let Some(NodeKind::Envelope { options, .. }) = doc.node_mut(envelope).map(|n| &mut n.kind) {
+        options.bounds_shift = [40.0, 0.0, 40.0, 0.0];
+    }
+    let square = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.execute("object.mockup.replaceArtwork", &json!({"id": id.0, "ids": [square.0]})).unwrap();
+    let source = vectorcraft_doc::live::envelope_source(s.doc().unwrap().doc.node(envelope).unwrap()).unwrap().bounds;
+    assert!(near(source, Rect::new(100.0, 100.0, 200.0, 200.0)), "{source:?}");
+}
+
 #[test]
 fn making_a_mockup_and_replacing_its_artwork_require_two_dimensions() {
     let (mut s, photo) = photo();

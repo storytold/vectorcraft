@@ -1282,7 +1282,8 @@ impl Node {
             NodeKind::PlacedDocument(p) => p.xf = a * p.xf,
             NodeKind::SymbolInstance { xf, .. } => *xf = a * *xf,
             NodeKind::Blend { children, spec } => Self::transform_blend(children, spec, a, sc, placed),
-            NodeKind::Envelope { content, kind, frame, .. } => {
+            NodeKind::Envelope { content, kind, frame, options, .. } => {
+                *options = options.moved(a * **frame, content, **frame);
                 for c in content.iter_mut() {
                     Arc::make_mut(c).transform_scaled(a, sc, placed);
                 }

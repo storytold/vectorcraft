@@ -555,8 +555,10 @@ fn replace_artwork(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit_keeping_template_sources("Replace Artwork", &art, |d, sel| {
         d.remove_many(&art)?;
         let n = d.node_mut(envelope).ok_or(EngineError::NoNode(envelope))?;
-        if let NodeKind::Envelope { content, kind, editing, frame, .. } = &mut n.kind {
+        if let NodeKind::Envelope { content, kind, editing, frame, options, .. } = &mut n.kind {
             (*content, **kind, *editing, **frame) = (nodes, mesh, false, Affine::IDENTITY);
+            // The surface is fitted to the box of the new artwork.
+            options.bounds_shift = [0.0; 4];
         }
         n.extras_mut().envelope_edit_margin = None;
         n.gather_text_wrap();

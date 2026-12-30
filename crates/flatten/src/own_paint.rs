@@ -329,12 +329,15 @@ fn paint_reaching(d: &Document, n: &mut Node, scope: PaintScope, change: Change<
     }
     let clip_at = n.clipping_path_index();
     let (clip, rest) = (scope.member(n, true), scope.member(n, false));
+    // A stroke that becomes a path counts in the box an envelope maps from.
+    let source = live::envelope_source(n);
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         let scope = if clip_at == Some(i) { clip } else { rest };
         if finds(c, scope, true, change) {
             changed |= paint_reaching(d, Arc::make_mut(c), scope, change);
         }
     }
+    live::keep_envelope_source(n, source);
     changed
 }
 
@@ -675,12 +678,15 @@ pub fn before_stored_targets(d: &mut Document, ids: &[NodeId], limit: usize) -> 
 
 /// Put `painted`, the objects that [`painted_roots`] changed, in their places in `d`.
 pub fn put_painted(d: &mut Document, painted: Vec<(NodeId, Node)>) -> Result<()> {
-    for (id, mut n) in painted {
-        adopt(d, &mut n);
-        effects::settle_object_pieces(d, &mut n, in_clipping_path(d, id));
-        *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
-    }
-    Ok(())
+    let ids: Vec<NodeId> = painted.iter().map(|(id, _)| *id).collect();
+    d.keep_envelope_sources(&ids, |d| -> Result<()> {
+        for (id, mut n) in painted {
+            adopt(d, &mut n);
+            effects::settle_object_pieces(d, &mut n, in_clipping_path(d, id));
+            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
+        }
+        Ok(())
+    })
 }
 
 /// The objects under `roots` of `d` that have to stay as they are when a step replaces what `replaced`

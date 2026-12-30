@@ -150,7 +150,8 @@ impl<'a> RepeatExpansion<'a> {
     }
 
     /// Place a Repeat, recording new IDs for the source IDs the caller already chose to track.
-    /// Flattening a selected descendant uses one placement for all selected source roots.
+    /// Flattening a selected descendant uses one placement for all selected source roots. The caller
+    /// keeps the boxes of the envelopes around the Repeat with [`Document::keep_envelope_sources_each`].
     pub fn replace_tracking(&mut self, d: &mut Document, id: NodeId, nested: bool, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<()> {
         let Some(mut n) = d.node(id).cloned() else { return Ok(()) };
         // The Repeats in it that become copies too, with `nested`, need their own settings before
@@ -356,11 +357,14 @@ impl<'a> RepeatExpansion<'a> {
         let rest = (clip.member(art, false), scope.member(art, false));
         let solid = self.solid;
         self.solid |= builds_faces(d, art);
+        // The document does not hold the envelopes in the copies yet.
+        let source = vectorcraft_doc::live::envelope_source(art);
         for (i, child) in art.children_mut().into_iter().flatten().enumerate() {
             let (clip, scope) = if clip_at == Some(i) { path } else { rest };
             self.scope = scope;
             self.finish_copies(d, Arc::make_mut(child), (nested, check_paint), placed_depth + 1, final_ids, clip)?;
         }
+        vectorcraft_doc::live::keep_envelope_source(art, source);
         self.scope = scope;
         self.solid = solid;
         self.enveloped = enveloped;

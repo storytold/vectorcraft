@@ -185,7 +185,7 @@ impl Reader<'_> {
     fn with_kept_looks(&mut self, mut n: Node, taken: &mut usize) -> Node {
         let kept = self.masked_looks.remove(&n.id).or_else(|| self.part_looks.remove(&n.id).map(|kept| kept.look));
         if let Some(mut look) = kept {
-            take_place(&mut look, &n);
+            take_place(&mut look, &n, &self.alpha_masked);
             self.drawn_parts.insert(look.id);
             self.restyled.retain(|(id, _)| *id != n.id);
             *taken += 1;

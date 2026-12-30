@@ -4979,7 +4979,17 @@ fn resolved_with(
         // An envelope maps the instances in it as plain art, which the groups in it paint.
         _ => {
             let _type_shapes = TypeOnOnePath::enter();
-            nodes.for_envelope(|| art_of(doc, paint_doc, m, outline, (nodes, shown), mapped)).map(|mut art| {
+            // Also where `outline` only outlines type. With `reserve`, and in a clipping path, the
+            // instances stay in place.
+            let bent = |m: &Node| {
+                let art = outline(m);
+                let stays = reserve.is_some() || nodes.drawn_instances || crate::bake::baking_clipping_path();
+                if art.is_some() || stays || !matches!(m.kind, NodeKind::SymbolInstance { .. }) {
+                    return art;
+                }
+                crate::live::outline_object_within(doc, m, Some(&|count| count <= nodes.left()))
+            };
+            nodes.for_envelope(|| art_of(doc, paint_doc, m, &bent, (nodes, shown), mapped)).map(|mut art| {
                 unmark_instances(&mut art);
                 art
             })

@@ -1479,9 +1479,7 @@ fn repeat_expand(s: &mut Session, p: &Value) -> Result<Value> {
         let before = d.clone();
         let (reps, left) = before_expanding(d, &reps)?;
         let mut work = RepeatExpansion::new(placed);
-        for r in &reps {
-            work.replace(d, *r, false)?;
-        }
+        d.keep_envelope_sources_each(&reps, |d, id| work.replace(d, id, false))?;
         super::intertwine::fit_expanded_wraps(&before, d, &reps)?;
         sel.set(reps.iter().copied());
         Ok((reps, left, work.into_linked()))
@@ -1535,9 +1533,7 @@ pub(super) fn expand_repeats(
         reps.retain(|id| !kept.contains(id));
     }
     work.kept = kept.as_deref().cloned();
-    for id in reps {
-        work.replace(d, id, true)?;
-    }
+    d.keep_envelope_sources_each(&reps, |d, id| work.replace(d, id, true))?;
     enveloped.extend(work.left_to_envelopes.drain());
     if let (Some(kept), Some(all)) = (kept, work.kept.take()) {
         *kept = all;

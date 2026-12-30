@@ -2158,11 +2158,13 @@ pub fn nodes_bounds_alike<const N: usize>(lists: [&[Arc<Node>]; N], doc: &crate:
     measure(&doc.symbol_boxes())
 }
 
-/// Whether `n` holds an envelope around a symbol instance, also in the art of the symbols it shows.
-/// The symbols in `seen` have been checked. A symbol that is measured by a square
+/// Whether `n` holds an envelope that can draw past its surface: one around a symbol instance or with a
+/// box moved against its content ([`super::EnvelopeOptions::bounds_shift`]), also in the art of the
+/// symbols it shows. The symbols in `seen` have been checked. A symbol that is measured by a square
 /// ([`crate::SymbolBoxes::depth`]) has no art to bend.
 fn bends_symbols(n: &Node, symbols: &crate::SymbolBoxes, seen: &mut HashSet<String>) -> bool {
     match &n.kind {
+        NodeKind::Envelope { options, .. } if options.bounds_shift != [0.0; 4] => true,
         NodeKind::Envelope { content, .. } if content.iter().any(|c| crate::inline::holds_instances(c)) => true,
         NodeKind::SymbolInstance { symbol, .. } => {
             let art = if seen.insert(symbol.clone()) { symbols.depth(symbol).and(symbols.symbol_art(symbol)) } else { None };

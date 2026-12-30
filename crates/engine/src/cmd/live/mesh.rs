@@ -1854,11 +1854,15 @@ fn expand_meshes_within(d: &mut Document, meshes: &[NodeId], expansion: &MeshExp
         groups.push((*id, mesh_group(d, &n, expansion)?));
     }
     let count = groups.len();
-    for (id, g) in groups {
-        *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
-    }
-    fit_freed_wraps(&before, d, meshes.iter().copied())?;
-    Ok((count, overlap_unwrapped_pieces(&before, d, meshes, expansion)))
+    let ids: Vec<NodeId> = groups.iter().map(|(id, _)| *id).collect();
+    let overlapping = d.keep_envelope_sources(&ids, |d| -> Result<Vec<NodeId>> {
+        for (id, g) in groups {
+            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
+        }
+        fit_freed_wraps(&before, d, meshes.iter().copied())?;
+        Ok(overlap_unwrapped_pieces(&before, d, meshes, expansion))
+    })?;
+    Ok((count, overlapping))
 }
 
 /// The gradient meshes that Object › Expand made groups of pieces of, for its last step to settle.
@@ -1899,7 +1903,7 @@ impl ExpandedMeshes {
             let global_edit = s.doc_mut()?.global_edit.take();
             let settled = s.edit("Expand", |d, _| {
                 // Check 3D effects on the art as it is now.
-                overlap_unwrapped_pieces(&before, d, &meshes, &MeshExpansion::default());
+                d.keep_envelope_sources(&meshes, |d| overlap_unwrapped_pieces(&before, d, &meshes, &MeshExpansion::default()));
                 Ok(())
             });
             s.doc_mut()?.global_edit = global_edit;
@@ -1966,11 +1970,12 @@ pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let expand = |d: &mut Document, sel: &mut Selection| {
         let mut out = vec![];
         expansion.left.set(mesh_budget(d));
-        for m in &meshes {
-            let Some(n) = d.node(*m).cloned() else { continue };
+        d.keep_envelope_sources_each(&meshes, |d, m| -> Result<()> {
+            let Some(n) = d.node(m).cloned() else { return Ok(()) };
             let expanded = expand_mesh(d, &n, session_id.map(|session| (session, n.id)), &expansion)?;
-            out.extend(replace_with(d, *m, vec![expanded])?);
-        }
+            out.extend(replace_with(d, m, vec![expanded])?);
+            Ok(())
+        })?;
         sel.set(out.iter().copied());
         Ok(out)
     };

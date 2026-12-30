@@ -4330,7 +4330,7 @@ impl Writer<'_> {
             NodeKind::Mesh(m) => self.styled_mesh(n.id, m).map(LiveArt::Mesh),
             NodeKind::Blend { .. } => {
                 let plain = without_effects(n);
-                self.live_blend(&plain).map(|b| LiveArt::Blend(plain, b))
+                self.live_blend(&plain).map(|b| LiveArt::Blend(plain, Box::new(b)))
             }
             NodeKind::Envelope { .. } => {
                 let plain = without_effects(n);
@@ -5568,7 +5568,7 @@ const FITS_ONCE: [&str; 2] = [super::images::IMAGE_DATA, super::paints::GRADIENT
 /// its record, or the blend or envelope without its effects and what its data holds.
 enum LiveArt {
     Mesh(StyledMesh),
-    Blend(Node, LiveBlend),
+    Blend(Node, Box<LiveBlend>),
     Envelope(Node, Record),
 }
 

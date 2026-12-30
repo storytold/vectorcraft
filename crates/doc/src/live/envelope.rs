@@ -188,6 +188,15 @@ pub struct EnvelopeOptions {
     /// envelope whose file draws its strokes so. New envelopes have it off.
     #[serde(skip_serializing_if = "crate::skip::is_default")]
     pub keep_stroke_weight: bool,
+    /// How far the box that [`Self::bounds_margin`] grows reaches past the content's geometric bounds at
+    /// the top, bottom, left and right, along the axes of the envelope's frame. A side past those bounds has
+    /// a positive shift in points. A side inside them has a negative shift, a share of
+    /// [`envelope_margin_lengths`], so content that is made smaller still has a box; for point-sized content
+    /// it is in points. Commands that replace an object in the envelope by art with other bounds set it, so
+    /// that the envelope maps from the box it had ([`crate::Document::keep_envelope_sources`]). New
+    /// envelopes have none.
+    #[serde(skip_serializing_if = "crate::skip::is_default")]
+    pub bounds_shift: [f64; 4],
 }
 
 impl Default for EnvelopeOptions {
@@ -200,6 +209,7 @@ impl Default for EnvelopeOptions {
             distort_pattern_fills: false,
             bounds_margin: [0.0; 4],
             keep_stroke_weight: false,
+            bounds_shift: [0.0; 4],
         }
     }
 }
@@ -214,6 +224,7 @@ impl EnvelopeOptions {
         distort_pattern_fills: false,
         bounds_margin: [0.0; 4],
         keep_stroke_weight: false,
+        bounds_shift: [0.0; 4],
     };
     /// Do gradients bend with the art?
     pub fn gradients(&self) -> bool {
@@ -224,8 +235,95 @@ impl EnvelopeOptions {
         self.distort_appearance && self.distort_pattern_fills
     }
     /// The box content with geometric bounds `r` maps from. Margins that aren't finite, are
-    /// negative or give a box that isn't finite count as none.
+    /// negative or give a box that isn't finite count as none, and so does a shift that gives a box
+    /// that isn't finite or is inside out.
     fn source_box(&self, r: Rect) -> Rect {
+        self.with_margins(self.shifted(r))
+    }
+
+    /// `r` with the [`Self::bounds_shift`], without the margins.
+    fn shifted(&self, r: Rect) -> Rect {
+        if self.bounds_shift == [0.0; 4] {
+            return r;
+        }
+        let lengths = envelope_margin_lengths(r).unwrap_or([1.0; 4]);
+        let [top, bottom, left, right] = std::array::from_fn(|side| {
+            let shift = self.bounds_shift[side];
+            if shift < 0.0 { shift * lengths[side] } else { shift }
+        });
+        let [x0, y0, x1, y1] = [r.x0 - left, r.y0 - top, r.x1 + right, r.y1 + bottom];
+        // Rounding can turn a box without a width or height inside out.
+        let slack = 1e-9 * [r.width(), r.height(), x1 - x0, y1 - y0].into_iter().fold(0.0, f64::max);
+        if ![x0, y0, x1, y1].iter().all(|c| c.is_finite()) || x1 < x0 - slack || y1 < y0 - slack {
+            return r;
+        }
+        Rect::new(x0, y0, x1.max(x0), y1.max(y0))
+    }
+
+    /// These options with the [`Self::bounds_shift`] that makes content with geometric bounds `now`
+    /// map from `source` and the margins around it. The shift is zero when the two boxes are the same.
+    /// Options that map from `source` stay as they are.
+    fn mapping_from(self, now: Rect, source: Rect) -> Self {
+        let unshifted = Self { bounds_shift: [0.0; 4], ..self };
+        if !now.is_finite() || !source.is_finite() {
+            return unshifted;
+        }
+        let source = self.with_lengths_of(now, source);
+        let past = |r: Rect| [r.y0 - source.y0, source.y1 - r.y1, r.x0 - source.x0, source.x1 - r.x1];
+        let size = [now.width(), now.height(), source.width(), source.height()].into_iter().fold(0.0, f64::max);
+        let is_source = |r: Rect| past(r).iter().all(|p| p.abs() <= 1e-9 * size);
+        if is_source(now) {
+            return unshifted;
+        }
+        if is_source(self.shifted(now)) {
+            return self;
+        }
+        let (past, lengths) = (past(now), envelope_margin_lengths(now).unwrap_or([1.0; 4]));
+        let bounds_shift: [f64; 4] = std::array::from_fn(|side| if past[side] < 0.0 { past[side] / lengths[side] } else { past[side] });
+        if bounds_shift.iter().all(|s| s.is_finite()) { Self { bounds_shift, ..self } } else { unshifted }
+    }
+
+    /// `source` with the sides of `now` along an axis where `source` has no length, also with the margins,
+    /// and `now` has one. The outline of a straight line would have no thickness mapped from the line's box.
+    fn with_lengths_of(&self, now: Rect, source: Rect) -> Rect {
+        let grown = self.with_margins(source);
+        let flat = |mapped: f64, new: f64| mapped < 1e-6 && new >= 1e-6;
+        let (x, y) = (flat(grown.width(), now.width()), flat(grown.height(), now.height()));
+        let (x0, x1) = if x { (now.x0, now.x1) } else { (source.x0, source.x1) };
+        let (y0, y1) = if y { (now.y0, now.y1) } else { (source.y0, source.y1) };
+        Rect::new(x0, y0, x1, y1)
+    }
+
+    /// These options for an envelope around `content`, which has not moved yet, when its frame `frame` moves to
+    /// `composed`. Where the envelope then keeps the page's axes ([`envelope_frame`]), the shifts in points
+    /// take the scale. So do the shares of content without a width or height, whose length can be the other
+    /// side's ([`envelope_margin_lengths`]).
+    pub(crate) fn moved(self, composed: Affine, content: &[Arc<Node>], frame: Affine) -> Self {
+        if self.bounds_shift == [0.0; 4] || envelope_frame(composed) != Affine::IDENTITY {
+            return self;
+        }
+        let [h, _, _, v, _, _] = composed.as_coeffs();
+        let scales = [v, v, h, h];
+        let to_frame = if usable_frame(frame) { frame.inverse() } else { Affine::IDENTITY };
+        let inside = self.bounds_shift.iter().any(|s| *s < 0.0);
+        // The lengths that the shares are of, before and after, for content without a width or height.
+        let lengths = inside.then(|| content_geometry(content, to_frame)).flatten().and_then(|r| {
+            let of = |w: f64, h: f64| envelope_margin_lengths(Rect::new(0.0, 0.0, w, h)).unwrap_or([1.0; 4]);
+            (r.width() < 1e-6 || r.height() < 1e-6).then(|| (of(r.width(), r.height()), of(r.width() * h, r.height() * v)))
+        });
+        let bounds_shift = std::array::from_fn(|side| {
+            let shift = self.bounds_shift[side];
+            match lengths {
+                _ if shift > 0.0 => shift * scales[side],
+                Some((before, after)) => shift * before[side] * scales[side] / after[side],
+                None => shift,
+            }
+        });
+        Self { bounds_shift, ..self }
+    }
+
+    /// `r` with the margins that [`Self::source_box`] counts.
+    fn with_margins(&self, r: Rect) -> Rect {
         let [top, bottom, left, right] = self.bounds_margin.map(f64::from);
         if !self.distort_appearance || !self.bounds_margin.iter().all(|m| m.is_finite() && *m >= 0.0) {
             return r;
@@ -583,10 +681,12 @@ fn geometric_of_sources(n: &Node, symbols: &SymbolBoxes, laid_out_again: bool) -
     }
 }
 
-/// Whether an envelope in `n`, or `n` itself, holds a symbol instance.
+/// Whether an envelope in `n`, or `n` itself, holds a symbol instance or the art a command put in place of
+/// one ([`EnvelopeOptions::bounds_shift`]), which it can draw past its surface.
 fn holds_enveloped_instances(n: &Node) -> bool {
     match &n.kind {
-        NodeKind::Envelope { content, .. } => content.iter().any(|c| crate::inline::holds_instances(c)),
+        NodeKind::Envelope { options, .. } if options.bounds_shift != [0.0; 4] => true,
+        NodeKind::Envelope { content, .. } if content.iter().any(|c| crate::inline::holds_instances(c)) => true,
         _ => n.children().into_iter().flatten().any(|c| holds_enveloped_instances(c)),
     }
 }
@@ -815,6 +915,23 @@ pub fn envelope_stroke_margin(stroked: Rect, plain: Rect) -> Option<[f32; 4]> {
     let margin =
         [(plain.y0 - stroked.y0) / v, (stroked.y1 - plain.y1) / v, (plain.x0 - stroked.x0) / h, (stroked.x1 - plain.x1) / h].map(|m| m as f32);
     margin.iter().all(|m| m.is_finite()).then_some(margin)
+}
+
+/// The [`EnvelopeOptions::bounds_margin`] that the strokes of `content` give in the axes of `frame`, zero for
+/// content without a width or height. With a [`EnvelopeOptions::bounds_shift`] in `options`, it holds how far
+/// the strokes reach past the shifted box.
+pub fn stroke_margin(content: &[Arc<Node>], frame: Affine, options: EnvelopeOptions) -> [f32; 4] {
+    let Some((stroked, plain)) = envelope_content_boxes(content, frame) else { return [0.0; 4] };
+    if options.bounds_shift == [0.0; 4] {
+        return envelope_stroke_margin(stroked, plain).unwrap_or_default();
+    }
+    let source = options.shifted(plain);
+    // Art that is past the box itself adds only what its strokes add.
+    let past = |r: Rect| [r.x0 - stroked.x0, r.y0 - stroked.y0, stroked.x1 - r.x1, stroked.y1 - r.y1];
+    let (over_art, over_box) = (past(plain), past(source));
+    let [left, top, right, bottom] = std::array::from_fn(|side| over_art[side].min(over_box[side]).max(0.0));
+    let grown = Rect::new(source.x0 - left, source.y0 - top, source.x1 + right, source.y1 + bottom);
+    envelope_stroke_margin(grown, source).unwrap_or_default()
 }
 
 /// Handle slots of a [`MeshPoint`]: towards the next column, previous column, next row, previous row.
@@ -1218,10 +1335,121 @@ fn content_geometry(content: &[Arc<Node>], to: Affine) -> Option<Rect> {
     content_set_box(content, false, to, false).or_else(|| content_set_box(content, false, to, true))
 }
 
+/// The options of envelope `n` and its content's geometric bounds in its frame; `None` for other nodes
+/// and for content without bounds.
+fn measured_options(n: &Node) -> Option<(EnvelopeOptions, Rect)> {
+    let NodeKind::Envelope { content, frame, options, .. } = &n.kind else { return None };
+    let to_frame = if usable_frame(**frame) { frame.inverse() } else { Affine::IDENTITY };
+    Some((*options, content_geometry(content, to_frame)?))
+}
+
+/// The source box and Edit Contents margin state before replacing an envelope's content.
+#[derive(Clone, Copy, Debug)]
+pub struct EnvelopeSource {
+    /// The box the envelope maps from, in its frame and without its margins.
+    pub bounds: Rect,
+    /// Whether the strokes reach as far as they did when Edit Contents began.
+    pub edit_margin: bool,
+}
+
+/// The source of envelope `n`, or `None` for other nodes and for content without bounds.
+pub fn envelope_source(n: &Node) -> Option<EnvelopeSource> {
+    let (options, plain) = measured_options(n)?;
+    let edit_margin = n.extras().envelope_edit_margin.is_some_and(|margin| Some(margin) == measured_stroke_margin(n, options));
+    Some(EnvelopeSource { bounds: options.shifted(plain), edit_margin })
+}
+
+/// The margins that the strokes in envelope `n` give with `options` ([`stroke_margin`]).
+fn measured_stroke_margin(n: &Node, options: EnvelopeOptions) -> Option<[f32; 4]> {
+    let NodeKind::Envelope { content, frame, .. } = &n.kind else { return None };
+    Some(stroke_margin(content, **frame, options))
+}
+
+/// The options and the Edit Contents margins with which envelope `n` maps its content from `source`, or
+/// `None` when it has them.
+fn kept_options(n: &Node, source: EnvelopeSource) -> Option<(EnvelopeOptions, Option<[f32; 4]>)> {
+    let (options, plain) = measured_options(n)?;
+    let began = n.extras().envelope_edit_margin;
+    let kept = options.mapping_from(plain, source.bounds);
+    let margin = if source.edit_margin { measured_stroke_margin(n, kept) } else { began };
+    ((kept, margin) != (options, began)).then_some((kept, margin))
+}
+
+/// Make envelope `n` map its content, which was replaced, from the box `source` that it mapped the
+/// earlier content from ([`envelope_source`]). Strokes that reached as far as when Edit Contents began
+/// count as unchanged. Other nodes stay as they are.
+pub fn keep_envelope_source(n: &mut Node, source: Option<EnvelopeSource>) {
+    let Some((kept, margin)) = source.and_then(|source| kept_options(n, source)) else { return };
+    if let NodeKind::Envelope { options, .. } = &mut n.kind {
+        *options = kept;
+    }
+    if n.extras().envelope_edit_margin != margin {
+        n.extras_mut().envelope_edit_margin = margin;
+    }
+}
+
+impl crate::Document {
+    /// Run `edit`, which replaces objects `ids` by art that looks the same, and make the envelopes around
+    /// them map from the boxes they mapped from before. An envelope maps from the bounds of its content,
+    /// and the art can have other bounds than the object: a symbol instance counts as a square of a
+    /// fixed size, a turned Repeat as more than its copies, a placed document as its page, and an object
+    /// with strokes or effects as its shape without them.
+    ///
+    /// The envelopes in the objects `ids` are left to `edit`, which can move them or make copies of them:
+    /// it calls [`keep_envelope_source`] where it changes what they hold.
+    pub fn keep_envelope_sources<T>(&mut self, ids: &[NodeId], edit: impl FnOnce(&mut Self) -> T) -> T {
+        let replaced: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        // One object has its path in the index.
+        let paths: Vec<Vec<usize>> =
+            if let [id] = ids { self.index_path(*id).into_iter().collect() } else { self.index_paths(ids.iter().copied()).into_values().collect() };
+        let mut looked_at = std::collections::HashSet::new();
+        let mut found = vec![];
+        for path in paths {
+            let around = self.ancestry_at(&path).unwrap_or_default();
+            for (depth, id) in around.into_iter().take_while(|id| !replaced.contains(id)).enumerate() {
+                if looked_at.insert(id)
+                    && let Some(source) = self.node(id).and_then(envelope_source)
+                {
+                    found.push((depth, id, source));
+                }
+            }
+        }
+        let made = edit(self);
+        // The bounds of an envelope follow the box it maps from, so those inside come first.
+        found.sort_by_key(|(depth, ..)| std::cmp::Reverse(*depth));
+        for (_, id, source) in found {
+            if self.node(id).is_some_and(|n| kept_options(n, source).is_some())
+                && let Some(n) = self.node_mut(id)
+            {
+                keep_envelope_source(n, Some(source));
+            }
+        }
+        made
+    }
+
+    /// Run each replacement in order, keeping the surrounding envelope boxes once for the batch.
+    /// A target inside another target also keeps the envelopes around its own edit, since the batch
+    /// skips envelopes inside the outer target.
+    pub fn keep_envelope_sources_each<E>(&mut self, ids: &[NodeId], mut edit: impl FnMut(&mut Self, NodeId) -> Result<(), E>) -> Result<(), E> {
+        let paths = self.index_paths(ids.iter().copied());
+        let nested: std::collections::HashSet<_> = paths
+            .iter()
+            .filter_map(|(&id, path)| {
+                let ancestors = self.ancestry_at(path)?;
+                ancestors.iter().any(|a| *a != id && paths.contains_key(a)).then_some(id)
+            })
+            .collect();
+        self.keep_envelope_sources(ids, |d| {
+            ids.iter().copied().try_for_each(|id| if nested.contains(&id) { d.keep_envelope_sources(&[id], |d| edit(d, id)) } else { edit(d, id) })
+        })
+    }
+}
+
 /// The bounds an envelope draws in, without strokes, with the symbol instances in the content
 /// measured by their art from `symbols`. The envelope maps an instance from the square that stands
 /// for a symbol ([`Node::geometric_bounds`]), so art past the square is drawn past the surface
-/// ([`envelope_bounds`]): the bounds are then those of the content's own box as the envelope maps
+/// ([`envelope_bounds`]), as is art that a command put in place of an instance
+/// ([`EnvelopeOptions::bounds_shift`]): the bounds are then those of the content's own box as the envelope maps
 /// it, and of the surface when some of the content is on it. Content inside the box the envelope
 /// maps from has the surface's bounds. Hidden content is part of the box the envelope maps from, but
 /// is not drawn past the surface.
@@ -1234,7 +1462,8 @@ pub(crate) fn envelope_drawn_bounds(
 ) -> Option<Rect> {
     let surface = envelope_bounds(content, kind, frame, options);
     let past_the_surface = || {
-        if !content.iter().any(|c| c.visible && crate::inline::holds_instances(c)) {
+        let reaches_past = |c: &Node| c.visible && (crate::inline::holds_instances(c) || holds_enveloped_instances(c));
+        if options.bounds_shift == [0.0; 4] && !content.iter().any(|c| reaches_past(c)) {
             return None;
         }
         let to_frame = if usable_frame(frame) { frame.inverse() } else { Affine::IDENTITY };
@@ -1286,7 +1515,8 @@ pub(crate) fn envelope_bounds_with(
                 // A reset or invalid frame remeasures live content on the transformed page
                 // axes. In particular, a Grid Repeat still uses its spacing on those axes.
                 if moved_frame != composed || !usable_frame(frame) || !usable_frame(composed) {
-                    return EnvelopeMap::new_with(kind, moved_frame, options, |to| measure(content, to * transform))?.bounds();
+                    return EnvelopeMap::new_with(kind, moved_frame, options.moved(composed, content, frame), |to| measure(content, to * transform))?
+                        .bounds();
                 }
             }
             EnvelopeMap::new_with(kind, frame, options, |to| measure(content, to))?.bounds_in(transform)
@@ -1620,6 +1850,33 @@ mod tests {
         }
     }
 
+    /// Art that takes the place of an instance is measured where the envelope draws it too, also in an envelope
+    /// around that one, in a group and in a Repeat.
+    #[test]
+    fn art_in_place_of_an_instance_is_measured_where_an_envelope_draws_it() {
+        let points = [(0.0, 0.0), (40.0, 0.0), (0.0, 40.0), (40.0, 40.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+        let doc = doc_with_symbol(Rect::new(20.0, 25.0, 40.0, 45.0));
+        let instances = mesh_node(1, points, vec![Arc::new(art_instance())]);
+        let mut art = instances.clone();
+        art.children_mut().unwrap()[0] = doc.symbols[0].art.clone();
+        keep_envelope_source(&mut art, envelope_source(&instances));
+        for (what, wrap) in [
+            ("an envelope", (|n| n) as fn(Node) -> Node),
+            ("an envelope around it", |n| {
+                let corners = [(0.0, 0.0), (40.0, 0.0), (0.0, 40.0), (40.0, 40.0)].map(|(x, y)| Point::new(x, y));
+                mesh_node(1, corners.to_vec(), vec![Arc::new(n)])
+            }),
+            ("a group", |n| Node::group(NodeId(4), vec![Arc::new(n)])),
+            ("a Repeat", |n| Node::new(NodeId(4), NodeKind::Repeat(crate::pattern::RepeatSpec::grid(vec![Arc::new(n)], 0.0, 0.0)))),
+        ] {
+            let measured = |n: &Node| crate::live::nodes_bounds_with(&[Arc::new(wrap(n.clone()))], &doc).unwrap();
+            let (got, want) = (measured(&art), measured(&instances));
+            assert!(want.x1 > 90.0 && want.y1 > 90.0, "{what}: {want:?} reaches past the surface");
+            let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {got:?}, not {want:?}");
+        }
+    }
+
     /// The bottom side of a top object has a tip 20 pt long and 2 pt wide. Art that reaches half its
     /// height below the square follows the tip down.
     #[test]
@@ -1887,6 +2144,11 @@ mod tests {
         changed(&|m| {
             if let NodeKind::Envelope { options, .. } = &mut m.kind {
                 options.bounds_margin = [0.1; 4];
+            }
+        });
+        changed(&|m| {
+            if let NodeKind::Envelope { options, .. } = &mut m.kind {
+                options.bounds_shift = [-0.1, 0.0, 10.0, 0.0];
             }
         });
     }
