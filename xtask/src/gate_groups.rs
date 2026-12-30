@@ -298,16 +298,16 @@ fn workflow(workflow: &str, groups: &[GateGroup]) -> Result<(), String> {
             }
         }
     }
-    let needs = format!("needs: [turn, {}]", names.join(", "));
     let has = |id: &str, job: &[&str], text: &str| {
         if job.iter().any(|l| l.trim() == text) { Ok(()) } else { Err(format!("{WHERE}: the `{id}` job has no `{text}`")) }
     };
     let gate = job(workflow, "gate").unwrap_or_default();
-    has("gate", &gate, &needs)?;
+    has("gate", &gate, &format!("needs: [turn, start, {}]", names.join(", ")))?;
     has("gate", &gate, &format!("for group in {}; do", names.join(" ")))?;
-    // This job goes away when the signing policy no longer names its checks.
+    // This job goes away when the signing policy no longer names its checks. It never runs on a pull
+    // request, so it does not need `start`.
     if let Some(earlier) = job(workflow, "earlier-names") {
-        has("earlier-names", &earlier, &needs)?;
+        has("earlier-names", &earlier, &format!("needs: [turn, {}]", names.join(", ")))?;
         // The row of the check that stands for every group.
         let row =
             earlier.iter().position(|l| l.trim() == "- check: gate / select legs").map_or(&[][..], |at| &earlier[at..earlier.len().min(at + 2)]);
@@ -515,6 +515,7 @@ mod tests {
             ("rest", "            (rest)\n", "            (other)\n", "the `rest` job differs from `interface` in `steps`"),
             ("gate", " formats rest; do", " rest; do", "the `gate` job has no `for group in"),
             ("gate", " formats, rest]\n", " formats]\n", "the `gate` job has no `needs:"),
+            ("gate", "[turn, start, ", "[turn, ", "the `gate` job has no `needs:"),
             ("earlier-names", " formats, rest]\n", " formats]\n", "the `earlier-names` job has no `needs:"),
             ("earlier-names", " formats rest\n", " formats\n", "the `earlier-names` job has no `groups: interface"),
         ] {
