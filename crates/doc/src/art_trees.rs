@@ -279,6 +279,25 @@ mod tests {
         assert!(!first.same(&differs));
     }
 
+    /// Trees that change places keep their masks, and the art of a mask that they share stays one tree.
+    #[test]
+    fn trees_changed_all_at_once_keep_their_masks() {
+        let mask = |opacity: f32| {
+            let mut art = Node::group(NodeId(9), vec![]);
+            art.opacity = opacity;
+            OpacityMask::new(art, true)
+        };
+        let (shared, other) = (mask(1.0), mask(0.5));
+        let art = [masked(1, &shared), masked(2, &other), masked(3, &shared)];
+        let turned: Vec<_> = art.iter().rev().cloned().collect();
+        let changed = ArtTrees::of(&art).map_roots(|roots| roots.iter().rev().cloned().collect());
+        assert_eq!(changed.tree_count(), ArtTrees::of(&art).tree_count());
+        assert_eq!([&turned[..], &art].map(|art| changed.same(&ArtTrees::of(art))), [true, false]);
+        // The objects as they are changed, with the masks of the others.
+        let mixed = [masked(3, &other), masked(2, &shared), masked(1, &shared)];
+        assert!(!changed.same(&ArtTrees::of(&mixed)));
+    }
+
     /// Comparing two groups that hold the same objects does not read those, nor a mask that both have, and takes
     /// one comparison for each pair of nested masks.
     #[test]

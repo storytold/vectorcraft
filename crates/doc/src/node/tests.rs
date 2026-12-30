@@ -592,6 +592,34 @@ const KEEP_CORNERS: Scaling = Scaling {
     keep_brush_spaces: false,
 };
 
+/// Transforms go together only when every choice is the same. The pattern frame and the stroke scale are told
+/// apart by the caller.
+#[test]
+fn transforms_with_another_choice_do_not_go_together() {
+    fn scale(_: &mut crate::Effect, _: f64) {}
+    let plain = Scaling::default();
+    let others: &[(&str, Scaling)] = &[
+        ("strokes", Scaling { strokes: true, ..plain }),
+        ("effects", Scaling { effects: Some(scale), ..plain }),
+        ("keep_type_strokes", Scaling { keep_type_strokes: true, ..plain }),
+        ("symbol_art_strokes", Scaling { symbol_art_strokes: true, ..plain }),
+        ("keep_corners", Scaling { keep_corners: true, ..plain }),
+        ("stretch_corners", Scaling { stretch_corners: true, ..plain }),
+        ("patterns", Scaling { patterns: true, ..plain }),
+        ("keep_fit_when_flat", Scaling { keep_fit_when_flat: true, ..plain }),
+        ("repeater_extent", Scaling { repeater_extent: RepeaterExtent::All, ..plain }),
+        ("repeater_choice", Scaling { repeater_choice: Some(true), ..plain }),
+        ("keep_box_angle", Scaling { keep_box_angle: true, ..plain }),
+        ("start_corner_axes", Scaling { start_corner_axes: true, ..plain }),
+        ("keep_brush_spaces", Scaling { keep_brush_spaces: true, ..plain }),
+    ];
+    for (name, other) in others {
+        assert_eq!([other.same_choices(other), other.same_choices(&plain), plain.same_choices(other)], [true, false, false], "{name}");
+    }
+    let placed = Scaling { pattern_frame: Some(Affine::scale(2.0)), stroke_scale: Some(3.0), ..plain };
+    assert!(plain.same_choices(&placed));
+}
+
 #[test]
 fn a_stroke_scale_replaces_the_mean_scale_for_weights_and_dashes() {
     let scaling = |strokes, stroke_scale| Scaling { strokes, stroke_scale, ..Scaling::default() };
