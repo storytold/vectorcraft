@@ -140,7 +140,12 @@ impl Projective {
     }
 
     /// Affine approximation at a point (for objects that can't be warped: text, images, symbols).
+    /// A perspective warp gives its own derivative at `p` in front of its horizon. Its slope changes so
+    /// fast beside the horizon that steps of a fixed length would give another one.
     fn affine_near(&self, p: Point) -> Affine {
+        if let Some(exact) = self.is_projective().then(|| self.homography().affine_at(p)).flatten() {
+            return exact;
+        }
         let eps = 1.0;
         let o = self.apply(p);
         let ex = self.apply(p + Vec2::new(eps, 0.0)) - o;
@@ -220,7 +225,7 @@ fn warp_node(
             // No editable points: the affine approximation (which maps the gradients too).
             let b = measure(n, pr);
             if let Some(b) = b {
-                distort_whole(n, pr.affine_near(b.center()), warp_child, outer)?;
+                distort_whole(n, affine_at_center(n, b, pr)?, warp_child, outer)?;
             }
             return Ok(b);
         }
@@ -237,6 +242,17 @@ fn warp_node(
     Ok(before)
 }
 
+/// The affine map that moves `n`, an object without editable points measured by `b`, as the warp does at
+/// the center of `b`. An error when that center is at or past the warp's horizon, where the warp has no
+/// place for it.
+fn affine_at_center(n: &Node, b: Rect, pr: &Projective) -> Result<Affine> {
+    if !pr.is_projective() {
+        return Ok(pr.affine_near(b.center()));
+    }
+    let why = "cannot be distorted this way: its center would cross the warp's horizon";
+    pr.homography().affine_at(b.center()).ok_or_else(|| bad("object.distort", format!("object {} {why}", n.id.0)))
+}
+
 /// Replay an affine Free Distort on the peer's own anchors, meshes, and the mask art that follows it.
 /// An affine map is the same at every point, so symbol instances are not measured by their art.
 pub(super) fn warp_affine_node(n: &mut Node, xf: Affine, warp_child: &dyn Fn(&Node) -> bool) -> Result<()> {
@@ -248,8 +264,7 @@ pub(super) fn warp_affine_node(n: &mut Node, xf: Affine, warp_child: &dyn Fn(&No
 
 /// The bounds of `n` whose center places it in the warp `pr`: those of the art it draws, with a
 /// blend's own keys where the blend draws them. An envelope counts where it draws the art of its
-/// symbol instances, which can be past its own shape. When those bounds, grown by the 1 pt step of
-/// [`Projective::affine_near`], reach past the warp's horizon, every envelope in `n` counts by its own
+/// symbol instances, which can be past its own shape. When those bounds, grown by 1 pt, reach past the warp's horizon, every envelope in `n` counts by its own
 /// shape.
 fn bounds_for_warp(n: &Node, pr: &Projective, symbols: &SymbolBoxes) -> Option<Rect> {
     let placed = placed_within(n);

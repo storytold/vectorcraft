@@ -848,6 +848,22 @@ impl KeptKey {
     }
 }
 
+/// Checks whether a result computed from symbol instances can be reused.
+/// It can report a change when an unrelated symbol changed.
+pub struct SymbolState(KeptKey);
+
+impl SymbolState {
+    /// The state of the symbols of `doc`, or `None` when no object in `nodes` holds a symbol instance.
+    pub fn of(doc: &Document, nodes: &[Arc<Node>]) -> Option<Self> {
+        nodes.iter().any(|n| crate::inline::holds_instances(n)).then(|| Self(KeptKey::of(doc, outside_inputs())))
+    }
+
+    /// Whether the document's symbols still match. Inputs outside the document are not compared.
+    pub fn is_of(&self, doc: &Document) -> bool {
+        self.0.is_of(doc, self.0.inputs)
+    }
+}
+
 /// Art boxes, nesting depths, outlined layers, the boxes of inline graphics, the name index and the
 /// boxes of Repeats measured apart ([`SymbolBoxes::repeat_measured_apart`]) by boxes made by
 /// [`Document::kept_symbol_boxes`], kept for the next ones made for the same symbols.

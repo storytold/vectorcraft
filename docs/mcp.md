@@ -18571,7 +18571,7 @@ An envelope, a repeat and other live objects have no points of their own to warp
 the affine map that is closest to the warp at the center of the art it draws. An envelope can draw the art of a symbol
 instance past its own shape, and that art counts, also when the envelope is in a repeat. If the box of the
 art, with 1 pt added on each side, reaches past the warp's horizon, the object counts by the shapes of its envelopes.
-This rule is VectorCraft's own.
+When the center is at or past the horizon, the distort is an error and nothing changes. This rule is VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.distort","params":{"from":[-100,0,0,100],"angle":90,"corners":[[0,100],[0,0],[120,-20],[100,100]]}}}
@@ -21184,13 +21184,24 @@ pin drag or a turn cancels it: the art, its pins and the selected pins go back t
 undo step is added.
 
 The Puppet Warp tool's pins live in the document while the same art stays selected (never saved; Undo and Redo take
-them back with the art). `object.puppetWarp.pins {ids?}` reads them: `pins` (where each sits on the shape the pins
+them back with the art). `object.puppetWarp.pins {ids?, expand?}` reads them: `pins` (where each sits on the shape the pins
 started from), `moved` (where it is now), `angles`, and `auto: true` while none was placed (the tool's automatic pins:
-the centre and the end of each limb). The pins belong to the objects in the reply's `ids`, in that order: give the same
-ids in the same order to read or change them (an id given again is left out). Art given by other ids has no pins of its
-own yet, so its reply has the automatic ones. Edit `moved`, `angles` or the lists and pass the result back to
+the center and the end of each limb). When no pin has moved or turned the art, `leftOut` counts placed pins omitted
+because the mesh does not cover them. The reply includes it only when the count is positive. If a pin has moved or
+turned the art, the reply can include pins whose rest points are off the mesh at the requested `expand`.
+`object.puppetWarp` refuses those pins. Give the same `ids` in the same order to read or change the pins (an id given
+again is left out). Art given by other ids has no pins of its own yet, so its reply has the automatic ones. Edit
+`moved`, `angles` or the lists and pass the result back to
 `object.puppetWarp`: with `rest: true` the warp always starts from that rest shape, so warps don't stack and putting
 a pin back restores the original; every pin must be on the art's mesh, and empty lists remove the pins.
+
+Type, images, symbol instances, repeats, envelopes and other objects without points of their own each move as a whole,
+with the warp at the center of the art they draw. The mesh covers the box of that art, so pins can go anywhere in it. A
+symbol instance counts by its symbol's art. A symbol edit restarts the pins only if it changes the bounds of the art
+the pinned objects draw in their rest or warped shape. A fill-only symbol edit keeps the pins on their rest shape.
+Editing the pinned objects also restarts the pins. When the pins restart, they start from the objects as they are,
+and pins outside the mesh are left out.
+This rule is VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.puppetWarp.pins","params":{}}}

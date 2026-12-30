@@ -41,13 +41,13 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
     })
 }
 
-/// Apply a point map to every anchor and handle of `n` and its descendants. Gradients (pinned
-/// first if unplaced) follow the map's affine approximation at their centre; objects without
-/// editable points (text, images, symbols, meshes, live objects) get the approximation at their
-/// centre. Live shapes become plain paths.
-pub fn warp_node_with(n: &mut Node, f: &dyn Fn(Point) -> Point) {
+/// Map every anchor and handle of `n` and its descendants. Gradients are pinned first if needed
+/// and mapped by an affine approximation at their center. Objects without editable points use
+/// the approximation at the center of the art they draw, including symbol art from `symbols`.
+/// Live shapes become plain paths.
+pub fn warp_node_with(n: &mut Node, f: &dyn Fn(Point) -> Point, symbols: &SymbolBoxes) {
     start_warp_corner_axes(n, Affine::IDENTITY, None);
-    warp_node(n, f, None, None);
+    warp_node(n, f, None, Some(symbols));
 }
 
 /// Start corner axes where blends draw the art this tool warp maps. With `h`, type and symbol
@@ -61,7 +61,8 @@ pub fn start_warp_corner_axes(n: &mut Node, placement: Affine, h: Option<&Homogr
 }
 
 /// [`warp_node_with`] for the projective map `h` (perspective): type and symbol instances keep
-/// their flat art and are drawn through `h` (composed with the projection they had). Returns
+/// their flat art and are drawn through `h` (composed with the projection they had). Instances in
+/// other objects are measured as [`Node::geometric_bounds`] measures them. Returns
 /// `false` and leaves `n` as it is when `h` has a nonfinite entry or a zero denominator
 /// everywhere, or when a type or symbol instance's composed projection would be nonfinite.
 pub fn project_node(n: &mut Node, h: &Homography) -> bool {
@@ -108,27 +109,67 @@ fn projects_finitely(n: &Node, h: &Homography) -> bool {
 /// of its art behind the viewer. An envelope has the bounds of its own shape, also where it draws the
 /// art of an instance past that shape, and a clip group those of its clipping path.
 pub fn bounds_in_perspective(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
-    bounds_drawn(n, symbols, &|c| is_behind(c, symbols))
+    bounds_drawn(n, symbols, &|c| is_behind(c, symbols), &mut 0)
 }
 
+/// How many objects and anchors [`bounds_before_horizon`] copies to measure the copies of repeats one
+/// by one.
+const MEASURED_COPIES: usize = 20_000;
+
 /// [`bounds_in_perspective`] that also measures an instance as [`Node::geometric_bounds`] does when `h`
-/// maps part of its art beyond the horizon.
+/// maps part of its art beyond the horizon. Each copy that a repeat draws of an instance is measured by
+/// its own place, up to [`MEASURED_COPIES`]. In a repeat with more, all copies are measured as the
+/// stored instance is.
 fn bounds_before_horizon(n: &Node, symbols: &SymbolBoxes, h: &Homography) -> Option<Rect> {
     let is_past = |c: &Node| {
         matches!(c.kind, NodeKind::SymbolInstance { .. })
             && c.projected_corners(symbols).is_none_or(|corners| corners.into_iter().any(|p| h.apply(p).is_none()))
     };
-    bounds_drawn(n, symbols, &is_past)
+    let mut room = MEASURED_COPIES;
+    bounds_drawn(n, symbols, &is_past, &mut room)
 }
 
 /// [`bounds_in_perspective`] with the symbol instances that `left_out` holds for measured as
-/// [`Node::geometric_bounds`] measures them.
-fn bounds_drawn(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+/// [`Node::geometric_bounds`] measures them. `left_out` is asked for each copy of an instance in a
+/// repeat while `room` has enough objects and anchors left for the copies, and for the stored instance
+/// otherwise.
+fn bounds_drawn(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool, room: &mut usize) -> Option<Rect> {
+    if let Some(copies) = copies_to_measure(n, symbols.document(), room) {
+        return copies.iter().fold(None, |acc, c| craft_geom::union_opt(acc, bounds_drawn(c, symbols, left_out, room)));
+    }
     if let Some(members) = drawn_members(n) {
         let spine = blend_spine(n).and_then(|(path, _)| path.bounds());
-        return members.fold(spine, |acc, c| craft_geom::union_opt(acc, bounds_drawn(c, symbols, left_out)));
+        return members.fold(spine, |acc, c| craft_geom::union_opt(acc, bounds_drawn(c, symbols, left_out, room)));
     }
     if matches!(n.kind, NodeKind::Envelope { .. }) { n.geometric_bounds() } else { bounds_without_art(n, symbols, left_out) }
+}
+
+/// The copies that `n` draws when it is a repeat of symbol instances, with the objects and anchors in
+/// them taken from `room`. `None` for any other object and when `room` has fewer left.
+fn copies_to_measure(n: &Node, doc: &Document, room: &mut usize) -> Option<Vec<Node>> {
+    let NodeKind::Repeat(repeat) = &n.kind else { return None };
+    if *room == 0 {
+        return None;
+    }
+    let mut instances = false;
+    n.walk(&mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+    let size = objects_and_anchors(n);
+    if !instances || size > *room {
+        return None;
+    }
+    let needed = repeat.transforms(Some(doc)).len().saturating_mul(size);
+    *room = room.checked_sub(needed)?;
+    Some(repeat.expand(Some(doc)))
+}
+
+/// Count stored objects and anchors, including Intertwine areas, members, and opacity masks.
+/// A byte of text counts as an anchor.
+fn objects_and_anchors(n: &Node) -> usize {
+    let text = if let NodeKind::Text(t) = &n.kind { vectorcraft_doc::live::type_size(t) } else { 0 };
+    let areas: usize = vectorcraft_doc::intertwine::tier_areas(n).map(|(_, path)| path.anchor_count()).sum();
+    let mask = n.extras().mask.as_deref().map_or(0, |m| objects_and_anchors(&m.art));
+    let members: usize = n.children().into_iter().flatten().map(|c| objects_and_anchors(c)).sum();
+    1 + n.own_anchors() + text + areas + mask + members
 }
 
 /// The members whose drawn art is what `n` draws, for a group or layer without a clipping path, a
@@ -192,6 +233,13 @@ pub fn bounds_where_drawn(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
     without_art(n, symbols, &|c| is_behind(c, symbols), |n| n.drawn_geometric_bounds_with(symbols))
 }
 
+/// The box of what `n` draws, for an object that a warp moves as a whole: [`bounds_where_drawn`] with
+/// the key objects of each blend in `n` where the blend draws them.
+fn bounds_as_whole(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    let placed = vectorcraft_doc::hit::placed_within(n);
+    bounds_where_drawn(placed.as_ref().unwrap_or(n), symbols)
+}
+
 /// The geometric bounds of `n` with each symbol instance in it measured by its art from `symbols`, or as
 /// [`Node::geometric_bounds`] measures it where `left_out` holds for it.
 fn bounds_without_art(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
@@ -237,14 +285,18 @@ fn leave_out_art(n: &mut Node, left_out: &dyn Fn(&Node) -> bool, missing: &str, 
     }
 }
 
-/// [`bounds_in_perspective`] when `symbols` is given, else [`Node::geometric_bounds`].
-fn bounds_in(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+/// The bounds [`warp_node`] measures `n` by: [`bounds_in_perspective`] for a projection and
+/// [`bounds_as_whole`] for another map, or [`Node::geometric_bounds`] without `symbols`.
+fn bounds_to_warp(n: &Node, projects: bool, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
     match symbols {
-        Some(symbols) => bounds_in_perspective(n, symbols),
+        Some(symbols) if projects => bounds_in_perspective(n, symbols),
+        Some(symbols) => bounds_as_whole(n, symbols),
         None => n.geometric_bounds(),
     }
 }
 
+/// Apply the point map `f`, which is the projection `h` where one is given ([`warp_node_with`],
+/// [`project_node_with`]).
 fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, symbols: Option<&SymbolBoxes>) {
     if let Some(h) = h
         && matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
@@ -257,7 +309,7 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
         }
         return;
     }
-    let bounds = bounds_in(n, symbols);
+    let bounds = bounds_to_warp(n, h.is_some(), symbols);
     // Finite-difference step: 5% of the object (at least half a point).
     let eps = bounds.map_or(0.5, |b| (b.width().max(b.height()) * 0.05).max(0.5));
     // A step from a point in front of the viewer can reach past the horizon, so a projection gives
@@ -294,12 +346,22 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
         }
         _ => {
             if let Some(b) = bounds {
-                n.transform(near(b.center()), Scaling::default().for_edit());
+                let a = if h.is_some() { near(b.center()) } else { affine_in_box(f, b) };
+                n.transform(a, Scaling::default().for_edit());
             }
             return;
         }
     }
     n.appearance.warp_gradients(&near);
+}
+
+fn affine_in_box(f: &dyn Fn(Point) -> Point, bounds: Rect) -> craft_geom::Affine {
+    // Keep samples inside each nonzero axis and avoid division by zero on a flat box.
+    let step = |size: f64| {
+        let half = size * 0.5;
+        if half > 0.0 { (size * 0.05).max(0.5).min(half) } else { 0.5 }
+    };
+    vectorcraft_doc::live::affine_near_axes(f, bounds.center(), step(bounds.width()), step(bounds.height()))
 }
 
 /// Apply a point map to every anchor and handle of `path`.
@@ -312,20 +374,6 @@ fn warp_path(path: &mut craft_geom::PathData, f: &dyn Fn(Point) -> Point) {
 }
 
 pub use vectorcraft_doc::live::affine_near;
-
-/// Every anchor and handle position in `n` (for meshes and bounds).
-pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
-    n.walk(&mut |c| match &c.kind {
-        NodeKind::Path { path, .. } => collect_path(path, out),
-        NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. } => {}
-        NodeKind::Envelope { .. } => out.extend(c.geometric_bounds().into_iter().flat_map(rect_corners)),
-        _ => {
-            if let Some(b) = c.geometric_bounds() {
-                out.extend([Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)]);
-            }
-        }
-    });
-}
 
 /// The points that [`project_node_with`] needs in front of the viewer. That is every anchor and handle
 /// it maps, those of blend spines, hidden objects and the clipped art of clip groups included: a point
@@ -443,7 +491,7 @@ mod tests {
         let before = Node::new(vectorcraft_doc::NodeId(2), kind);
         let mut turned = before.clone();
         let turn = Affine::new([-1.0, 0.0, 0.0, -1.0, 90.0, 80.0]);
-        warp_node_with(&mut turned, &|p| turn * p);
+        warp_node_with(&mut turned, &|p| turn * p, &Document::new(100.0, 100.0).symbol_boxes());
         let want = turn * EnvelopeMap::of(&before).unwrap().at(0.0, 0.0);
         let got = EnvelopeMap::of(&turned).unwrap().at(0.0, 0.0);
         assert!(got.distance(want) < 1e-6, "{got:?} should follow the corner to {want:?}");
@@ -496,6 +544,108 @@ mod tests {
         assert_eq!(bounds_in_perspective(&nested, &symbols), Some(want));
     }
 
+    /// Of the two copies in a mirror repeat, only the one whose art reaches past the horizon is measured
+    /// as the 20 pt square, whether it is the stored instance or the mirrored copy. Without room to
+    /// measure the copies, the stored instance decides for both.
+    #[test]
+    fn a_copy_past_the_horizon_leaves_the_measure_of_the_other_copy() {
+        // Points right of x = 220 are behind the viewer.
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0 / 220.0, 0.0, 1.0]]);
+        // The copies are mirrored across x = 150. The left one draws its art at 55 to 110 and the right
+        // one at 190 to 245, with its square at 190 to 210.
+        for (x, art, by_stored) in [(100.0, (-45.0, 10.0), (55.0, 245.0)), (200.0, (-10.0, 45.0), (90.0, 210.0))] {
+            let mut d = Document::new(400.0, 200.0);
+            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(art.0, -10.0, art.1, 10.0)), Appearance::default_art());
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(art) });
+            let instance = NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((x, 50.0)) };
+            let source = vec![Arc::new(Node::new(d.alloc_id(), instance))];
+            let kind = vectorcraft_doc::RepeatKind::Mirror { angle: 90.0, center: Point::new(150.0, 50.0) };
+            let n = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { source, kind }));
+            let symbols = d.symbol_boxes();
+            let close = |got: Option<Rect>, (x0, x1): (f64, f64)| {
+                let got = got.unwrap();
+                let far = got.origin().distance(Point::new(x0, 40.0)).max(Point::new(got.x1, got.y1).distance(Point::new(x1, 60.0)));
+                assert!(far < 1e-6, "stored at {x}: {got:?}, not {x0} to {x1}");
+            };
+            close(bounds_before_horizon(&n, &symbols, &h), (55.0, 210.0));
+            let is_past = |c: &Node| c.projected_corners(&symbols).is_some_and(|q| q.into_iter().any(|p| h.apply(p).is_none()));
+            // The repeat holds two objects, so its two copies take room for four.
+            for left in [0, 1, 3] {
+                let mut room = left;
+                close(bounds_drawn(&n, &symbols, &is_past, &mut room), by_stored);
+                assert_eq!(room, left, "nothing is measured one by one");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_repeats_share_the_remaining_measurement_room() {
+        use std::cell::Cell;
+        use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+        let mut d = Document::new(400.0, 200.0);
+        let art = shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0));
+        let art = Arc::new(Node::path(d.alloc_id(), art, Appearance::default_art()));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+        let instance = NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((100.0, 50.0)) };
+        let instance = Node::new(d.alloc_id(), instance);
+        let mut mirror = |source, angle, center| {
+            Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { source: vec![Arc::new(source)], kind: RepeatKind::Mirror { angle, center } }))
+        };
+        let inner = mirror(instance, 90.0, Point::new(150.0, 50.0));
+        let outer = mirror(inner, 0.0, Point::new(150.0, 100.0));
+
+        // The two outer copies cost six. The four left cover only one inner repeat.
+        let mut room = 10;
+        let visits = [Cell::new(0), Cell::new(0)];
+        let left_out = |n: &Node| {
+            if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
+                let half = usize::from((*xf * Point::ZERO).y > 100.0);
+                visits[half].set(visits[half].get() + 1);
+            }
+            false
+        };
+        assert!(bounds_drawn(&outer, &d.symbol_boxes(), &left_out, &mut room).is_some());
+        // The first inner repeat visits both copies. The second visits only its stored instance.
+        assert_eq!(visits.map(Cell::into_inner), [2, 1]);
+        assert_eq!(room, 0);
+    }
+
+    #[test]
+    fn a_repeat_with_large_type_or_intertwine_areas_uses_the_stored_instance_measure() {
+        let mut d = Document::new(400.0, 200.0);
+        let art = shapes::rectangle(Rect::new(-45.0, -10.0, 10.0, 10.0));
+        let art = Arc::new(Node::path(d.alloc_id(), art, Appearance::default_art()));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+        let instance = NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((100.0, 50.0)) };
+        let instance = Arc::new(Node::new(d.alloc_id(), instance));
+
+        let size = MEASURED_COPIES / 2;
+        let text = vectorcraft_doc::TextObject::point(Point::new(150.0, 50.0), &" ".repeat(size), Default::default());
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let points: Vec<_> = (0..size).map(|i| Point::new(140.0 + i as f64 / 1000.0, 45.0 + (i % 2) as f64)).collect();
+        let area = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+        let path = shapes::rectangle(Rect::new(140.0, 40.0, 160.0, 60.0));
+        let mut member = Node::path(d.alloc_id(), path, Appearance::default_art());
+        member.extras_mut().intertwine = Some(Box::new(area));
+        let intertwine = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(member)] });
+
+        for beside in [text, intertwine] {
+            let source = vec![instance.clone(), Arc::new(beside)];
+            let kind = vectorcraft_doc::RepeatKind::Mirror { angle: 90.0, center: Point::new(150.0, 50.0) };
+            let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { source, kind }));
+            let symbols = d.symbol_boxes();
+            // Only the mirrored instance's art reaches past x = 220.
+            let is_past = |n: &Node| {
+                matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.projected_corners(&symbols).is_some_and(|q| q.iter().any(|p| p.x > 220.0))
+            };
+            let mut room = MEASURED_COPIES;
+            let measured = bounds_drawn(&repeat, &symbols, &is_past, &mut room);
+            assert_eq!(measured, repeat.geometric_bounds_with(&symbols));
+            assert_eq!(room, MEASURED_COPIES);
+        }
+    }
+
     /// An unnamed instance of a symbol's variant that is measured without its art keeps the name of the
     /// symbol, which a Repeater's template finds it by.
     #[test]
@@ -535,7 +685,7 @@ mod tests {
     #[test]
     fn warp_node_maps_all_points_and_drops_live_shape() {
         let mut n = Node::path(vectorcraft_doc::NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
-        warp_node_with(&mut n, &|p| Point::new(p.x * 2.0, p.y + 1.0));
+        warp_node_with(&mut n, &|p| Point::new(p.x * 2.0, p.y + 1.0), &Document::new(100.0, 100.0).symbol_boxes());
         let b = n.geometric_bounds().unwrap();
         assert_eq!((b.x0, b.y0, b.x1, b.y1), (0.0, 1.0, 20.0, 11.0));
         if let NodeKind::Path { live, .. } = &n.kind {
@@ -549,7 +699,7 @@ mod tests {
         let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
         let mut n =
             Node::path(vectorcraft_doc::NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(grad, Paint::None, 0.0));
-        warp_node_with(&mut n, &|p| Point::new(p.x * 2.0, p.y + 1.0));
+        warp_node_with(&mut n, &|p| Point::new(p.x * 2.0, p.y + 1.0), &Document::new(100.0, 100.0).symbol_boxes());
         let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!() };
         let geom = g.geom.expect("pinned before the warp");
         assert!(geom.start.distance(Point::new(0.0, 6.0)) < 1e-9 && geom.end.distance(Point::new(20.0, 6.0)) < 1e-9, "{geom:?}");

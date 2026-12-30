@@ -267,6 +267,10 @@ pub trait Tool: Send {
     fn set_new_type(&mut self, _new_type: bool) {}
 
     fn set_option(&mut self, _key: &str, _value: &Value) {}
+    /// Set an option with the current document and selection.
+    fn set_option_on(&mut self, key: &str, value: &Value, _drawing: Option<(&Document, &Selection)>) {
+        self.set_option(key, value);
+    }
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
     /// option the tool doesn't have, a value of the wrong type or a number out of range
     /// (`tool.setOption` checks every option it is given with this before it sets any). A tool
