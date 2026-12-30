@@ -926,8 +926,8 @@ fn shape_key(p: &PathData) -> u64 {
 /// fill, a stroke with effects takes no part.
 ///
 /// The operation shows one style where shapes overlap, that of the front one, so the shapes are
-/// stacked by what they show: those that nothing paints are at the back, then those that only strokes
-/// paint, then those with a fill. The strokes and the fills are each in the order of the canvas:
+/// stacked by what they show: those where nothing draws ([`draws`]) are at the back, then those that only
+/// strokes draw on, then those with a fill. The strokes and the fills are each in the order of the canvas:
 /// those of `n` below the contents, the leaves' own, and those of `n` above the contents.
 ///
 /// Each shape comes with its place in the order of the objects ([`OwnPaint::order`]). `segments`
@@ -951,7 +951,7 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
     }
     let on_shapes_only = ON_SHAPES_ONLY.get();
     let painting = |items: &[AppearanceItem]| -> Vec<AppearanceItem> {
-        let mut items: Vec<AppearanceItem> = items.iter().filter(|i| paints(i)).cloned().collect();
+        let mut items: Vec<AppearanceItem> = items.iter().filter(|i| draws(i)).cloned().collect();
         if on_shapes_only {
             items.retain(|i| i.is_fill() && item_geometry(i).is_empty());
         }
@@ -995,7 +995,7 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
         if let Some(i) = shape {
             shapes[i].leaves.push(stack.len());
         }
-        let place = l.appearance.items.iter().any(paints).then(|| (top_painting_fill(&l.appearance).is_some(), CONTENTS));
+        let place = l.appearance.items.iter().any(draws).then(|| (top_painting_fill(&l.appearance).is_some(), CONTENTS));
         stack.push(Stacked { place, order, shape: l });
     }
     // Each fill and stroke of `n`, bottom to top, with its side and its geometry effects.
@@ -1360,9 +1360,9 @@ fn blends_inside(l: &Node) -> bool {
     l.blends_through() || l.appearance.items.iter().any(shades)
 }
 
-/// Does `item` paint with a shadow or glow in a blend mode other than Normal?
+/// Does `item` draw ([`draws`]) with a shadow or glow in a blend mode other than Normal?
 fn shades(item: &AppearanceItem) -> bool {
-    paints(item) && crate::raster_effects(item.effects()).iter().any(|fx| fx.mode().is_some_and(|m| m != BlendMode::Normal))
+    draws(item) && crate::raster_effects(item.effects()).iter().any(|fx| fx.mode().is_some_and(|m| m != BlendMode::Normal))
 }
 
 /// `l` drawn inside a group of `opacity` and `blend`: its opacity multiplied by `opacity`, and
@@ -1387,17 +1387,20 @@ fn item_drawn_in(item: &mut AppearanceItem, opacity: f32, blend: BlendMode) {
 }
 
 /// Give `l`, one of the shapes a group or compound shape takes part as, the group's fills and
-/// strokes `below` and `above` the ones `l` has of its own that paint. The opacity and blend mode of
+/// strokes `below` and `above` the ones `l` has of its own that draw ([`draws`]). The opacity and blend mode of
 /// `l` move onto its own fills and strokes, since the group's are not drawn with them: a path has one
 /// opacity over all its fills and strokes. A fill that one in front of it hides
 /// ([`hides_fills_below`]) is left out then, or it would show through. A fill under the inner half of
 /// a stroke stays, and shows through that stroke. When `l` isolates its blending, its own get Normal
 /// mode where art below `l` can show through, since one path cannot isolate them alone: only a fill
 /// above an opaque solid fill, both without visible effects, keeps its mode, when `l` is opaque in
-/// Normal mode. Their raster effects keep the blend modes of their own.
+/// Normal mode. Their raster effects keep the blend modes of their own. A stroke of no weight is left out
+/// when `l` is transparent or has another blend mode: these would not reach the background that its
+/// Rasterize draws.
 fn add_paint(l: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem]) {
     let mut own = std::mem::take(&mut l.appearance.items);
-    own.retain(paints);
+    let plain = (l.opacity, l.blend) == (1.0, BlendMode::Normal);
+    own.retain(|i| paints(i) || (plain && draws(i)));
     if std::mem::take(&mut l.isolate) {
         let mut covered = false;
         for i in &mut own {
@@ -2760,11 +2763,11 @@ fn styled(src: &Node, path: PathData, outline: bool) -> Node {
 }
 
 /// Give the fill or stroke of `n`, a path that isolates its blending, Normal mode in place of the
-/// isolation when it is the only one that paints and has no visible effects, overprint or brush.
+/// isolation when it is the only one that draws ([`draws`]) and has no visible effects, overprint or brush.
 /// Nothing inside `n` is below it, so it looks the same, and the canvas draws no offscreen picture
 /// for each piece of an operation.
 fn isolate_in_paint(n: &mut Node) {
-    let mut painting = n.appearance.items.iter_mut().filter(|i| paints(i));
+    let mut painting = n.appearance.items.iter_mut().filter(|i| draws(i));
     let (Some(item), None) = (painting.next(), painting.next()) else { return };
     let brush = matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
     if brush || item.overprint() || item.effects().iter().any(|e| e.visible) {
@@ -2838,6 +2841,24 @@ fn from_painting_end<T, R>(
     let mut out: Vec<R> = items.rev().map(one).collect();
     out.reverse();
     out
+}
+
+/// The one shape that a shape mode makes of `leaves`, the shapes of one member. It is empty when they have no
+/// area together. Fails when they cannot be united ([`unite_usable`]).
+fn united_leaves(leaves: &[Node], precision: f64) -> Result<PathData, po::PathOpsError> {
+    unite_parts(&leaves.iter().filter_map(geometry).collect::<Vec<_>>(), precision)
+}
+
+/// Does a shape mode take a shape from `leaves`, those of one member? One leaf with points is that shape, also
+/// without area. Several are one shape that needs an area ([`united_leaves`]). Leaves past the budget and those
+/// that cannot be united count as a shape, as the operation does not run then.
+fn gives_shape(leaves: &[Node], precision: f64) -> bool {
+    match leaves.iter().filter(|l| !has_no_points(l)).count() {
+        0 => false,
+        1 => true,
+        // The operation counts the steps of this union when it makes it for the result.
+        _ => !within_budget(leaves) || !united_leaves(leaves, precision).is_ok_and(|united| united.is_empty()),
+    }
 }
 
 /// `leaves`, the shapes Trim, Merge or Crop takes from one member, without their strokes: these three
@@ -3033,14 +3054,13 @@ fn operand_shapes(
             continue;
         }
         if shape_mode && lv.len() > 1 {
-            let parts: Vec<(PathData, FillRule)> = lv.iter().filter_map(geometry).collect();
+            let united = united_leaves(&lv, precision)?;
             let key = sources.len() as u64;
             let mark = lv.iter().flat_map(|l| l.appearance.items.iter()).find(|i| is_region_mark(i)).cloned();
             if let Some(mut top) = lv.pop() {
                 let mark = mark.filter(|_| !has_visible_fill(&top));
                 top.appearance.items.extend(mark);
-                let united = unite_parts(&parts, precision)?;
-                if united.is_empty() && !parts.is_empty() {
+                if united.is_empty() {
                     collapsed.push(key);
                 }
                 shapes.push(po::Shape::new(united, FillRule::NonZero, key));
@@ -3638,7 +3658,7 @@ fn pathfinder_pieces(
             }
             (shaped_operand(doc, lv, shape_mode, &mut segments), order)
         };
-        let has_shape = |(lv, _): &(Vec<Node>, Vec<usize>)| !lv.iter().all(has_no_points);
+        let has_shape = |(lv, _): &(Vec<Node>, Vec<usize>)| gives_shape(lv, options.precision);
         let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) =
             from_painting_end(painting_end(op), stack.iter(), member_shapes, has_shape).into_iter().unzip();
         let raised = if depends_on_order(op, all.iter().flatten().filter(|l| !has_no_points(l))) {
