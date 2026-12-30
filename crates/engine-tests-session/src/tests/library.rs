@@ -1895,6 +1895,25 @@ fn libraries_are_kept_in_files_across_sessions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Deleting a library asks the write guard, as each other write does. A refused delete keeps the
+/// library and its file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_guard_keeps_a_library() {
+    let dir = vectorcraft_testkit::TempDir::new("guarded-library");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    let id = run(&mut s, "library.create", json!({"name": "Kept"}))["id"].as_str().unwrap().to_string();
+    let file = dir.join(format!("{id}.vclibrary"));
+    let bytes = std::fs::read(&file).unwrap();
+    let guard = std::rc::Rc::new(|_: &std::path::Path| Err("this file stays".to_owned()));
+    let refused = vectorcraft_engine_base::file_access::with_write_guard(guard, || s.execute("library.delete", &json!({"library": id})));
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("this file stays"), "{error}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(run(&mut s, "library.list", json!({}))["libraries"][0]["name"], "Kept");
+}
+
 /// The document `g` stores.
 fn stored(g: &cmd::library::LibraryGraphic) -> vectorcraft_doc::Document {
     vectorcraft_format::load(&vectorcraft_format::base64_decode(&g.data).unwrap()).unwrap()

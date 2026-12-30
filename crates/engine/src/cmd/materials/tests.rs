@@ -95,6 +95,24 @@ fn a_script_reads_the_user_material_library_but_does_not_change_it() {
     assert!(!package.exists());
 }
 
+/// Removing an installed material asks the write guard, as each other write does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_guard_keeps_an_installed_material() {
+    let directory = vectorcraft_testkit::TempDir::new("guarded-material-library");
+    let mut s = set_up();
+    s.material_library_dir = Some(directory.to_string_lossy().into_owned());
+    let name = import(&mut s);
+    let id = command(&mut s, "material.library.save", json!({"name": name}))["id"].as_str().unwrap().to_string();
+    let package = directory.join(&id);
+    let bytes = std::fs::read(&package).unwrap();
+    let guard = std::rc::Rc::new(|_: &std::path::Path| Err("this file stays".to_owned()));
+    let refused = crate::file_access::with_write_guard(guard, || s.execute("material.library.remove", &json!({"id": id})));
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("this file stays"), "{error}");
+    assert_eq!(std::fs::read(&package).unwrap(), bytes);
+}
+
 /// A script sends no request to the external material catalog, by itself, in a batch or through an
 /// action, and no plug-in may run those commands. Adding an archive that is on the computer sends
 /// none, so a script may. `consent` is false here, so no request is sent when a call gets through.

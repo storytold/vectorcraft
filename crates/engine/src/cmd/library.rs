@@ -1265,8 +1265,11 @@ fn links_to(_: &str) -> Vec<String> {
     vec![]
 }
 
+/// Remove the file at `path` in the library folder, if there is one. The folder is the app's own: no
+/// root applies, but the script gate and the write guard do.
 #[cfg(not(target_arch = "wasm32"))]
 fn remove_file(path: &str) -> Result<()> {
+    crate::file_access::unconfined(|| crate::file_access::check_write_unrecorded(path)).map_err(EngineError::Other)?;
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
