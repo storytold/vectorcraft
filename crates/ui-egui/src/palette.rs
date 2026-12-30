@@ -642,6 +642,7 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry
         .iter()
         .zip(params)
         .filter(|(d, _)| d.id != menus::TODO)
+        .filter(|(d, _)| app.session.prefs.parametric_relations || !crate::canvas::parametric::control_key(&d.id))
         .enumerate()
         .map(|(at, (d, params))| {
             let home = homes.get(&d.id);
@@ -932,7 +933,10 @@ pub(crate) fn command_matches(app: &mut VectorcraftApp, ui: &egui::Ui, q: &str, 
             .collect()
     };
     let (items, items_index) = built.menu_items.get_or_init(|| {
-        let items = crate::custom_toolbars::items::search_entries(crate::i18n::current(), app.session.prefs.window_panels_in_one_list);
+        let mut items = crate::custom_toolbars::items::search_entries(crate::i18n::current(), app.session.prefs.window_panels_in_one_list);
+        if !app.session.prefs.parametric_relations {
+            items.retain(|entry| !crate::canvas::parametric::is_control(&entry.command().id, &entry.command().params));
+        }
         let index = index_of(ui, &items);
         (items, index)
     });
@@ -2147,7 +2151,12 @@ mod tests {
     /// leaves it showing rather than hiding it as the Window menu item does.
     #[test]
     fn a_panel_is_a_result_whose_pick_shows_it() {
-        let built = built_for(&app_on(Session::new()));
+        let mut app = app_on(Session::new());
+        let default = built_for(&app);
+        assert!(!default.entries.iter().any(|e| id_of(e) == "panel:parametric" || id_of(e).starts_with("sketch.")));
+        app.session.prefs.parametric_relations = true;
+        let built = built_for(&app);
+        assert!(built.entries.iter().any(|e| id_of(e) == "sketch.dimension"));
         let panels: std::collections::HashSet<_> = built.entries.iter().filter_map(|e| id_of(e).strip_prefix("panel:").map(str::to_owned)).collect();
         let listed: std::collections::HashSet<_> = crate::state::all_panels().map(|(id, _)| id.to_owned()).collect();
         assert_eq!(panels, listed);

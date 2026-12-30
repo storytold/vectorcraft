@@ -21,6 +21,7 @@ edit.preferences {"category":*}
 file.documentColorMode {"mode":*}
 file.newProfiles.applyDefaults {"name":*}
 perspective.grid.preset {*}
+sketch.choose {"kind":*}
 ui.recolorDialog {*"preset":true}
 view.proofSetup {*}
 view.screenMode {"mode":*}

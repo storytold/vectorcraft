@@ -937,6 +937,7 @@ pub(crate) fn command_looks(app: &mut VectorcraftApp, ui: &egui::Ui, id: u32) ->
     commands
         .into_iter()
         .zip(texts)
+        .filter(|(id, _)| app.session.prefs.parametric_relations || !crate::canvas::parametric::control_key(id))
         .map(|(id, listed)| {
             let own = labels.get(&id).map(|l| shown_label(l));
             let text = items::button_text(&id, listed, one_list);
@@ -1248,7 +1249,7 @@ pub(crate) fn add_menu(
             }
         });
         Menu::submenu_row(ui, tl!("Add Menu Item"), |ui, _| {
-            let all = items::menu_bar_items_with_panels(app.session.prefs.window_panels_in_one_list);
+            let all = items::menu_bar_items_for(app.session.prefs.window_panels_in_one_list, app.session.prefs.parametric_relations);
             let held = looks.iter().map(|l| l.id.as_str()).collect();
             menu_item_rows(ui, &all.rows, &all, &held, &name);
         });

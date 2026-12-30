@@ -269,6 +269,8 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                         prefs.keep_ellipse_anchors_live,
                         prefs.blend_options,
                         prefs.perspective_widget,
+                        (prefs.parametric_relations, prefs.pen_auto_relations, app.sketch.relation_inputs()),
+                        ui.control_bar,
                     ),
                 ),
                 (character(app, ctx), stroke_profiles(app, ctx), length_format(app)),

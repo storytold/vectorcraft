@@ -461,7 +461,10 @@ fn item_rows() -> &'static ItemRows {
 /// menu has, so the rows of a panel or a library stay under Window and its name.
 fn item_rows_on(target: Target) -> ItemRows {
     let mut rows = ItemRows::default();
-    for (name, items) in menus::menu_tree_with_panels(true) {
+    // This cache survives preference changes. Keep a row for every optional
+    // rule here and let the window's catalogue decide which rows are visible.
+    let listed = menus::Listed { panels_in_one_list: true, parametric_relations: true, ..Default::default() };
+    for (name, items) in menus::menu_tree_named(true, &listed) {
         rows.add(&items, &mut vec![name.to_string()], target.platforms());
     }
     rows
@@ -2363,6 +2366,7 @@ fn list(app: &VectorcraftApp, p: &Value) -> Result<Value, String> {
     let rows = snapshot
         .entries
         .iter()
+        .filter(|e| app.session.prefs.parametric_relations || !crate::canvas::parametric::control_key(&e.key))
         .filter(|e| listed(&keymap, e))
         .filter(|e| q.is_empty() || e.label.to_lowercase().contains(&q) || e.key.to_lowercase().contains(&q))
         .map(|e| {

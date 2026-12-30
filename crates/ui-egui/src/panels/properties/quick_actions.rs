@@ -122,7 +122,7 @@ fn added(app: &VectorcraftApp, id: &str, lang: crate::i18n::Lang) -> Option<Show
     if id.starts_with(TOOL) {
         return tool_shown(id, lang);
     }
-    let items = items::menu_bar_items();
+    let items = items::menu_bar_items_for(false, app.session.prefs.parametric_relations);
     let item = items.find(id).filter(|item| item.built())?;
     let enabled = selection_target(&item.command.id).is_none_or(|(without, has_target)| {
         (match without {
@@ -403,7 +403,7 @@ pub(crate) fn more_rows(app: &mut VectorcraftApp, shown: &[Shown]) -> Vec<MoreRo
             out.push(MoreRow::Item(default_shown(&action), addable));
         }
     }
-    let all = items::menu_bar_items();
+    let all = items::menu_bar_items_for(false, app.session.prefs.parametric_relations);
     let lang = crate::i18n::current();
     let menus: Vec<(&String, &[items::Row])> = all
         .rows

@@ -52,6 +52,7 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
             }
         }
         let mut reversed = super::directions::reversals(&turning).into_iter();
+        let mut turned = std::collections::BTreeMap::new();
         for unit in units {
             let together = (unit.rule == FillRule::NonZero).then(|| reversed.next().unwrap_or(false));
             for mut p in unit.paths {
@@ -63,9 +64,12 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
                 }
                 if let NodeKind::Path { path, live, .. } = &mut pn.kind {
                     *live = None;
-                    for sp in &mut path.subpaths {
+                    for (i, sp) in path.subpaths.iter_mut().enumerate() {
                         if together.unwrap_or_else(|| reversed.next().unwrap_or(false)) {
                             sp.reverse();
+                            let flips = turned.entry(pn.id).or_insert_with(Vec::new);
+                            flips.resize(i + 1, false);
+                            flips[i] = true;
                         }
                     }
                 }
@@ -82,6 +86,9 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
         super::mark_replacement(d, &ids, &mut c);
         c.gather_text_wrap();
         d.wrap(&ids, |_| c)?;
+        if !turned.is_empty() {
+            super::super::parametric::infer::reversed(d, &turned)?;
+        }
         Ok(cid)
     };
     let (id, wrap_dropped) = with_dropped(|| {

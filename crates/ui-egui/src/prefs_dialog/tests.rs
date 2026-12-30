@@ -3736,3 +3736,23 @@ fn searching_for(key: &str, increment: Value) -> crate::tests::panel_harness::Pa
     search_for_the_name(&mut panel, key);
     panel
 }
+
+#[test]
+fn parametric_preference_controls_pen_options_in_the_draft_and_after_apply() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("Selection & Anchor Display"));
+    assert_eq!(field(&a, "parametricRelations"), false);
+    assert!(row_state(&mut a, "parametricRelations").is_some_and(|(enabled, _)| enabled));
+    assert!(row_state(&mut a, "penAutoRelations").is_none());
+    set_in_window(&mut a, "parametricRelations", PrefValue::Bool(true));
+    assert!(row_state(&mut a, "penAutoRelations").is_some_and(|(enabled, _)| enabled));
+    set_in_window(&mut a, "penAutoRelations", PrefValue::Bool(true));
+    apply(&mut a).unwrap();
+    assert!(a.session.prefs.parametric_relations && a.session.prefs.pen_auto_relations);
+    set_in_window(&mut a, "parametricRelations", PrefValue::Bool(false));
+    assert!(row_state(&mut a, "penAutoRelations").is_none());
+    apply(&mut a).unwrap();
+    assert!(!a.session.prefs.parametric_relations);
+    assert!(a.session.prefs.pen_auto_relations);
+}

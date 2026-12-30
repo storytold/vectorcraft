@@ -968,6 +968,9 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let count = st.selection.objects.len();
     let has_first = st.selection.objects.first().is_some_and(|id| st.doc.node(*id).is_some());
+    if app.session.prefs.parametric_relations && app.session.tool_id() == "pen" && group_on(app, "toolOptions") {
+        group(ui, rank::GROUP, |ui| crate::canvas::parametric::auto_relations(app, ui));
+    }
     let show_count = app.session.prefs.show_selection_count_in_control_bar;
     if group_on(app, "snapping") {
         snapping_menus(app, ui);

@@ -9,6 +9,7 @@ use craft::ui::form::FieldGroup;
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::patterns::panels::Inspector;
 
+use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::sections::{HeaderStrength, Panel};
 use egui::Ui;
@@ -274,9 +275,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let pending = app.ui.properties_panel.measure_pending || edited;
     let changed = content_changed || (pending && !dragging);
     app.ui.properties_panel.measure_pending = pending && !changed;
+    let pen = pen_options(app);
     let mut sections = |ui: &mut Ui, _: &mut BodyCx<'_>| {
         // The reference panel's labels end in a colon beside fields that keep their own width.
         Stack::new().fill_width().labels(LabelScheme::Form).show(ui, |ui, _| {
+            if pen {
+                section(tl!("Pen")).show(ui, |ui, _| crate::canvas::parametric::auto_relations(app, ui));
+            }
             if editing_artboards {
                 artboard_sections::artboard_sections(app, ui);
             } else if first.is_none() {
@@ -297,7 +302,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The panel `Inspector::show` makes, shown here so that new sections are measured before they are placed and the
     // frame is not discarded and drawn again.
     let mut panel = Panel::new(header).titled().strength(HeaderStrength::Quiet).labels(LabelScheme::Inspector).pad(Pad::None);
-    panel = panel.id_salt(egui::IdSalt::new(key));
+    // Memoized sections take their IDs from this panel. The Pen header inserts
+    // a sibling above them, so keep its layout separate across tool switches.
+    panel = panel.id_salt(egui::IdSalt::new((key, pen)));
     if changed {
         #[cfg(test)]
         SECTION_MEASURES.with(|n| n.set(n.get() + 1));
@@ -313,6 +320,10 @@ fn close_paint_popovers(app: &mut VectorcraftApp, ui: &Ui) {
     }
     super::close_properties_paint_popover(app);
     app.ui.properties_panel.stroke_popover_open = false;
+}
+
+fn pen_options(app: &VectorcraftApp) -> bool {
+    app.session.prefs.parametric_relations && app.session.tool_id() == "pen" && !app.ui.control_bar
 }
 
 /// Closes the Grid Options popover when its button is not shown, so it does not open again with the button.
@@ -335,6 +346,7 @@ fn content_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.session.tool_id().hash(&mut h);
+    (app.session.prefs.parametric_relations, pen_options(app)).hash(&mut h);
     if let Some(st) = app.session.active() {
         let selection = &st.selection;
         (st.uid, st.isolation, &selection.objects, selection.key, selection.target, &selection.slices).hash(&mut h);
@@ -352,6 +364,32 @@ fn content_key(app: &VectorcraftApp) -> u64 {
 /// scroll position stays.
 fn target_key(app: &VectorcraftApp) -> Option<u64> {
     app.session.active().map(|st| st.uid)
+}
+
+fn relation_buttons(app: &VectorcraftApp, ui: &mut Ui) {
+    let relations = crate::canvas::parametric::relation_tiles(app);
+    let show_relation = |ui: &mut Ui, kind| {
+        let glyph = crate::canvas::parametric::RelationGlyph(kind);
+        let command = CommandRef::with_params("sketch.choose", json!({ "kind": kind }));
+        let name = tl!(kind.label());
+        IconButton::command(IconSpec::glyph(&glyph), command).label(name).tooltip(name).show(ui);
+    };
+    Row::new().wrap(true).show(ui, |ui, _| {
+        let Some((&last, preceding)) = relations.split_last() else {
+            let name = tl!("Choose points or edges…");
+            IconButton::command(IconId::new("link"), "sketch.panel").label(name).tooltip(name).show(ui);
+            return;
+        };
+        for &kind in preceding {
+            show_relation(ui, kind);
+        }
+        // Keep More beside the last action when the dock is narrowed.
+        Row::new().show(ui, |ui, _| {
+            show_relation(ui, last);
+            let name = tl!("All relations and dimensions");
+            IconButton::command(IconId::new("ellipsis"), "sketch.panel").label(name).tooltip(name).show(ui);
+        });
+    });
 }
 
 /// The sections of a selection, in the reference order.
@@ -397,6 +435,9 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
     }
     appearance_section::appearance_section(app, ui);
     selection_sections::align(app, ui);
+    if app.session.prefs.parametric_relations && matches!(kind, Some(NodeKind::Path { .. })) {
+        section(tl!("Relations")).show(ui, |ui, _| relation_buttons(app, ui));
+    }
     if n_sel > 1 {
         selection_sections::pathfinder(app, ui);
     }

@@ -80,6 +80,7 @@ pub mod linkfiles;
 pub mod links;
 mod live;
 pub mod paired_pdf;
+pub mod parametric;
 pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
@@ -418,6 +419,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(fontfromart::specs());
         v.extend(create::specs());
         v.extend(dimension::specs());
+        v.extend(parametric::specs());
         v.extend(object::specs());
         v.extend(path::specs());
         v.extend(select::specs());

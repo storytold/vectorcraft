@@ -165,6 +165,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "hideCornerWidgetAbove",
                 ],
             ),
+            section("Drawing", &["parametricRelations", "penAutoRelations"]),
             section("Enable Rubber Band For", &["penRubberBand", "curvatureRubberBand"]),
         ],
     },

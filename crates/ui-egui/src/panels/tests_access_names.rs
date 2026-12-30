@@ -64,6 +64,9 @@ fn every_panel_names_its_controls_and_reports_their_values() {
     for (scene, app, only) in SCENES {
         for (id, _) in crate::state::all_panels().filter(|(id, _)| only.is_none_or(|only| only == *id)) {
             let mut app = app();
+            if id == crate::canvas::parametric::PANEL {
+                app.session.prefs.parametric_relations = true;
+            }
             // This panel shows its controls once a job has read the font list, which these frames do not wait for.
             #[cfg(not(target_arch = "wasm32"))]
             if id == super::FONTS_ID {

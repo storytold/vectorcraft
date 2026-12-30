@@ -295,17 +295,23 @@ pub(crate) fn menu_bar_items() -> Arc<MenuBarItems> {
 /// in submenus. Each layout is built again when the interface language changes (the Window menu is in the language's
 /// order) and when the scripts do ([`crate::scripts_menu::rows`]).
 pub(crate) fn menu_bar_items_with_panels(one_list: bool) -> Arc<MenuBarItems> {
+    // Saved buttons must round-trip even while the preference hides their menu.
+    menu_bar_items_for(one_list, true)
+}
+
+/// The rows offered by Add Menu Item and Quick Actions in the current window.
+pub(crate) fn menu_bar_items_for(one_list: bool, parametric_relations: bool) -> Arc<MenuBarItems> {
     type Kept = (&'static str, Arc<[ScriptRow]>, Arc<MenuBarItems>);
-    static GROUPED: Mutex<Option<Kept>> = Mutex::new(None);
-    static ONE_LIST: Mutex<Option<Kept>> = Mutex::new(None);
-    let layout = if one_list { &ONE_LIST } else { &GROUPED };
+    static LAYOUTS: [[Mutex<Option<Kept>>; 2]; 2] = [const { [const { Mutex::new(None) }; 2] }; 2];
+    let layout = &LAYOUTS[usize::from(one_list)][usize::from(parametric_relations)];
     let lang = crate::i18n::current().code();
     // Read before the menus are walked: a listing that comes during the walk builds the items again.
     let scripts = crate::scripts_menu::rows();
     let current = |(code, rows, _): &&Kept| *code == lang && (Arc::ptr_eq(rows, &scripts) || **rows == *scripts);
     let kept = layout.lock().ok().and_then(|kept| kept.as_ref().filter(current).map(|(.., items)| items.clone()));
     kept.unwrap_or_else(|| {
-        let mut items = MenuBarItems::of(menus::menu_tree_with_panels(one_list), Target::current());
+        let listed = menus::Listed { panels_in_one_list: one_list, parametric_relations, ..Default::default() };
+        let mut items = MenuBarItems::of(menus::menu_tree_named(true, &listed), Target::current());
         items.add_unlisted(&scripts);
         let items = Arc::new(items);
         if let Ok(mut kept) = layout.lock() {

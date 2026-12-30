@@ -15,6 +15,20 @@ fn within_group(label: &'static str, id: &'static str) -> Node {
     Node::Item(Item::new(CommandRef::with_params(id, serde_json::Value::Null), label).alternate(group))
 }
 
+fn sketch_menu(title: &'static str, dimensions: bool) -> Node {
+    use vectorcraft_engine::cmd::parametric::Kind;
+    let mut rows: Vec<_> =
+        Kind::ALL.iter().copied().filter(|k| k.dimension() == dimensions).map(|k| cp(k.label(), "sketch.choose", json!({"kind": k}))).collect();
+    if dimensions {
+        rows.splice(..0, [c("Parametric Dimension", "sketch.dimension"), Sep]);
+    } else {
+        rows.splice(..0, [c("Relation Wheel", "sketch.wheel"), Sep]);
+        rows.extend([Sep, c("Auto Relations", "sketch.autoRelations")]);
+    }
+    rows.extend([Sep, c("Parametric Relations…", "sketch.panel")]);
+    sub(title, rows)
+}
+
 /// The in-window and native menu tree. The in-window bar skips the VectorCraft menu (see
 /// `menu_bar`); the native Mac bar is composed from the whole tree (see `native_menu`).
 /// `english_names` is Preferences › Type › Show Font Names in English (the Type → Font labels
@@ -32,6 +46,8 @@ pub(crate) fn menu_tree_with_panels(one_list: bool) -> Vec<(&'static str, Vec<No
 /// The names the menus list as rows of their own after their fixed rows.
 #[derive(Default, Hash, PartialEq)]
 pub struct Listed {
+    /// Include Object's sketch menus and the corresponding Window panel.
+    pub parametric_relations: bool,
     /// Whether Object › Repeat › Radial, Grid and Mirror open Repeat Options after making the repeat
     /// (Preferences › General › Repeat), so their labels end in "…".
     pub repeat_options_on_make: bool,
@@ -55,6 +71,7 @@ impl Listed {
     /// The names `app` holds now.
     pub fn of(app: &crate::VectorcraftApp) -> Listed {
         Listed {
+            parametric_relations: app.session.prefs.parametric_relations,
             repeat_options_on_make: app.session.prefs.repeat_options_on_make,
             application_frame: crate::application_frame::listed(app),
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
@@ -68,6 +85,12 @@ impl Listed {
 
 pub fn menu_tree_named(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec<Node>)> {
     let mut tree = built_in_tree(english_names, listed);
+    if listed.parametric_relations
+        && let Some((_, items)) = tree.iter_mut().find(|(title, _)| *title == "Object")
+    {
+        // Follow Transform and Arrange.
+        items.splice(2..2, [sketch_menu("Relations", false), sketch_menu("Dimensions", true)]);
+    }
     crate::dialogs::plugin::place_commands(&mut tree);
     tree
 }

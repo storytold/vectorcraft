@@ -933,3 +933,17 @@ fn recent_font_slots_share_one_icon() {
         assert_eq!(icon(id, ToolIcons::Current), None, "{id}");
     }
 }
+
+#[test]
+fn parametric_toolbar_choices_follow_the_switch_without_losing_saved_buttons() {
+    let parallel = r#"sketch.choose {"kind":"parallel"}"#;
+    for one_list in [false, true] {
+        for enabled in [false, true, false] {
+            let items = menu_bar_items_for(one_list, enabled);
+            assert_eq!(items.find(parallel).is_some(), enabled);
+            assert_eq!(items.find("sketch.dimension").is_some(), enabled);
+        }
+    }
+    assert!(can_hold(parallel));
+    assert_eq!(saved_id(parallel), parallel);
+}

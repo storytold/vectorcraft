@@ -325,6 +325,7 @@ pub(super) fn keywords_in(lang: Lang, key: &str, english: &str) -> &'static str 
 pub(super) fn shown_here(app: &VectorcraftApp, key: &str) -> bool {
     on_this_platform(key)
         && match key {
+            "penAutoRelations" => app.session.prefs.parametric_relations,
             // Only where the session keeps script grants: not without a settings folder, and not on the web.
             script_access::KEY => app.session.script_data_dir().is_some(),
             "editOriginal" => app.services.check_application.is_some() && app.services.open_in_application.is_some(),
@@ -456,6 +457,7 @@ impl Live<'_> {
     /// Whether the window shows the row `key`.
     fn visible(&self, key: &str) -> bool {
         match key {
+            "penAutoRelations" => self.bool_of("parametricRelations"),
             script_access::KEY => self.w.script_access.is_some(),
             _ => shown_here(self.app, key),
         }

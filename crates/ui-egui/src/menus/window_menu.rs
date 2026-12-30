@@ -76,7 +76,9 @@ pub(super) fn place(id: &str) -> Option<Place> {
         "character" | "paragraph" | "glyphs" | "charStyles" | "openType" | "paraStyles" | "tabs" => Place::Always(TYPE),
         panels::FONTS_ID | panels::retype::ID => Place::Grouped(TYPE),
         "colorGuide" | "colorThemes" | panels::color_wheel::ID | panels::swatch_strip::ID => Place::Grouped(COLOR_TOOLS),
-        panels::blend::ID | panels::path_length::ID | "patternOptions" | panels::repeater::ID => Place::Grouped(OBJECT_TOOLS),
+        crate::canvas::parametric::PANEL | panels::blend::ID | panels::path_length::ID | "patternOptions" | panels::repeater::ID => {
+            Place::Grouped(OBJECT_TOOLS)
+        }
         "imageTrace" | panels::concept_vector::ID | panels::mockup::ID => Place::Grouped(IMAGES),
         panels::asset_export::ID | "docInfo" | panels::flattener_preview::ID | panels::preflight::ID | "separations" => Place::Grouped(OUTPUT),
         panels::css_properties::ID | panels::svg_interactivity::ID | panels::svg_source::ID | panels::script_console::ID | panels::variables::ID => {
@@ -155,7 +157,7 @@ fn panel_rows(listed: &Listed) -> Vec<Node> {
     let mut submenus: BTreeMap<&'static str, Vec<Node>> = BTreeMap::new();
     for (id, label) in crate::state::all_panels() {
         let place = place(id).unwrap_or(Place::Top);
-        if place == Place::Unlisted {
+        if place == Place::Unlisted || (id == crate::canvas::parametric::PANEL && !listed.parametric_relations) {
             continue;
         }
         let row = if id == crate::panels::learn::ID {

@@ -1259,6 +1259,12 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         app.canvas.tool_hover = ToolHover::None;
         return (ToolHostResponse::default(), None);
     }
+    if let Some(space) = pass.space
+        && app.ui.screen_mode != 3
+        && super::parametric::intercept(app, ui, &space)
+    {
+        return (ToolHostResponse::default(), None);
+    }
     follow_color_field(app, ui, pass);
     // Once a frame, before its press, which then uses the new tool; a held press (its grab) waits for the frame after
     // the release, and a pointer over another window for the pointer to come in.

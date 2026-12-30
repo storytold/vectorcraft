@@ -66,6 +66,21 @@ fn every_panel_has_a_place() {
 }
 
 #[test]
+fn parametric_panel_follows_the_preference_in_both_window_layouts() {
+    set_current(Lang::EN);
+    for panels_in_one_list in [false, true] {
+        for parametric_relations in [false, true] {
+            let menu = rows(&Listed { panels_in_one_list, parametric_relations, ..Listed::default() });
+            let at_top = labels(&menu).contains(&Some("Parametric Relations"));
+            assert_eq!(at_top, panels_in_one_list && parametric_relations);
+            if !panels_in_one_list {
+                assert_eq!(submenu(&menu, OBJECT_TOOLS).contains(&"Parametric Relations"), parametric_relations);
+            }
+        }
+    }
+}
+
+#[test]
 fn unlisted_panels_have_no_window_panel_row_in_either_layout() {
     set_current(Lang::EN);
     let unlisted: HashSet<_> = crate::state::all_panels().map(|(id, _)| id).filter(|id| place(id) == Some(Place::Unlisted)).collect();
