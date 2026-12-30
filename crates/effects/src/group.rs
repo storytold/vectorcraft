@@ -5219,7 +5219,7 @@ pub fn solids_may_carry_raster(n: &Node) -> bool {
 /// paint when `n` holds its members as they are drawn already ([`closed_member_shapes`]). `settled`: an
 /// effect that runs on the art afterward can close an open subpath, so those fills paint the closed
 /// subpaths alone.
-fn evaluate_container_carrying(
+pub(crate) fn evaluate_container_carrying(
     doc: Option<&Document>,
     n: &Node,
     given: Option<&[(PathData, FillRule)]>,

@@ -3000,6 +3000,34 @@ fn type_in_effects_and_live_art_on_a_plane_is_counted_before_it_is_outlined() {
     assert!(!drawn(&both, false, 3099).0, "the type in both masks counts");
 }
 
+/// A tight plane budget refuses copies that run now and leaves a 3D group's copies for later.
+#[test]
+fn flat_art_on_a_plane_leaves_the_copies_of_a_solid_for_later() {
+    let plane = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    let draw = |member: Node, mut left| {
+        let mut flat = with(Node::group(NodeId(50), vec![Arc::new(member)]), "path.offsetPath", json!({"offset": 1}));
+        let nodes = crate::reshape::SymbolNodes::default();
+        let result = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+            (crate::reshape::draw_instance_on_plane(None, &mut flat, plane, &nodes, false), 0)
+        });
+        (result.is_some_and(|(done, _)| done), left, flat)
+    };
+    let squares = [rect(31, 0.0, 0.0, 10.0, 10.0, 0.0), rect(32, 20.0, 0.0, 30.0, 10.0, 0.0)];
+    let params = json!({"moveH": 1, "copies": 20});
+    let group = with(Node::group(NodeId(51), squares.clone().map(Arc::new).into()), "distort.transform", params.clone());
+    let (done, left, _) = draw(group.clone(), 8);
+    assert!(!done && left == 8, "the group is refused before making copies");
+
+    let (done, _, flat) = draw(with(group, EXTRUDE, json!({})), 8);
+    assert!(done, "the 3D group's copies can run later");
+    let solid = &flat.children().unwrap()[0];
+    assert!(solid.appearance.effects.iter().any(|e| e.visible && e.id == "distort.transform"));
+
+    let member = with(squares[0].clone(), "distort.transform", json!({"moveH": 1, "copies": 20, "strokes": true}));
+    let (done, left, _) = draw(member, 8);
+    assert!(!done && left == 8, "the path is refused before making its own copies");
+}
+
 /// Art on a plane that is left out for its number of copies is told to the evaluation around it.
 #[test]
 fn flat_art_left_out_for_its_copies_is_a_generation_refusal() {
