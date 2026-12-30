@@ -278,6 +278,31 @@ fn inline_graphics_in_a_group_with_a_pathfinder_effect_are_counted() {
     }
 }
 
+/// A space counts beside an inline graphic when it is underlined or struck through, as the effect takes the bar.
+#[test]
+fn the_bar_of_a_space_beside_an_inline_graphic_is_counted() {
+    for (underline, strikethrough, want) in [(false, false, 1), (true, false, 2), (false, true, 2)] {
+        let mut s = session();
+        let text = type_with_square(&mut s, true);
+        edit(&mut s, text, |n| {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.runs[0].text = "   ".into();
+            t.runs[0].style.underline = underline;
+            t.runs[0].style.strikethrough = strikethrough;
+        });
+        let g = group(&mut s, &[text]);
+        edit(&mut s, g, |n| n.appearance.effects.push(Effect { id: "pathfinder.divide".into(), params: json!({}), visible: true }));
+        let doc = &s.doc().unwrap().doc;
+        for taker in [OperandTaker::ShapeMode, OperandTaker::Pathfinder, OperandTaker::Trap] {
+            assert_eq!(operand_count(doc, &[g], taker), want, "{taker:?}, underline: {underline}, strikethrough: {strikethrough}");
+        }
+        let hook = |n: &Node| vectorcraft_render::effects::outline_object(Some(doc), n);
+        let drawn = vectorcraft_render::effects::pathfinder_children(Some(doc), doc.node(g).unwrap(), Some(&hook)).unwrap();
+        let drawn: Vec<Node> = drawn.iter().map(|n| Node::clone(n)).collect();
+        assert_eq!(area(&drawn, &blue()) > 1.0, want == 2, "the effect takes the bar");
+    }
+}
+
 /// Hidden type in a group that a Transform effect reshapes adds neither its letters nor its graphics.
 #[test]
 fn the_inline_graphics_of_hidden_type_take_no_part() {

@@ -2343,8 +2343,9 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 *placed.entry(par).or_default() += 1;
                 let compound_par = par.filter(|p| d.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
                 if let Some(par_id) = compound_par {
+                    // A compound path draws its hidden members too, so hidden art goes beside it and stays hidden.
                     match c.kind {
-                        NodeKind::Compound { children, .. } => {
+                        NodeKind::Compound { children, .. } if c.visible => {
                             let count = children.len();
                             for (offset, child) in children.into_iter().enumerate() {
                                 let mut child_node = Arc::unwrap_or_clone(child);
@@ -2362,7 +2363,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                                 *placed.entry(par).or_default() += count - 1;
                             }
                         }
-                        NodeKind::Path { .. } => {
+                        NodeKind::Path { .. } if c.visible => {
                             c.appearance = Default::default();
                             if let NodeKind::Path { live, .. } = &mut c.kind {
                                 *live = None;

@@ -2880,6 +2880,28 @@ fn an_artwork_drop_keeps_the_members_of_an_isolated_compound_path_separate() {
     assert!(placed.iter().all(|node| matches!(node.kind, NodeKind::Path { .. })));
 }
 
+/// A compound path draws all its members, so a hidden path pasted while one is isolated goes beside it and
+/// stays hidden. A visible one becomes a member.
+#[test]
+fn a_hidden_path_is_pasted_beside_the_isolated_compound_path() {
+    for (visible, members) in [(true, 3), (false, 2)] {
+        let mut s = session();
+        let other = rect(&mut s, 100.0, 100.0, 20.0, 20.0);
+        sel(&mut s, &[other]);
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.clipboard.nodes[0].visible = visible;
+        let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 40.0, 10.0, 20.0, 20.0));
+        sel(&mut s, &[a, b]);
+        let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+        s.execute("object.isolate", &json!({"id": compound.0})).unwrap();
+        s.execute("edit.pasteInPlace", &json!({})).unwrap();
+        let d = doc(&s);
+        assert_eq!(d.node(compound).unwrap().children().unwrap().len(), members, "visible: {visible}");
+        let hidden: Vec<_> = d.layers[0].children().unwrap().iter().filter(|n| !n.visible).collect();
+        assert_eq!(hidden.len(), usize::from(!visible), "visible: {visible}");
+    }
+}
+
 /// Art dropped in another document is stacked as in its own, each object once, whatever order the ids are in.
 #[test]
 fn artwork_drop_keeps_the_stacking_order_of_the_source() {

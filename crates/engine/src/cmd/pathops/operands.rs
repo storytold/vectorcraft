@@ -459,12 +459,19 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
         count(&symbol.art, true, around, true, false, out);
         out.inside.pop();
     }
+    /// Does `t` draw a letter, or an underline or strikethrough, which spaces have too?
+    fn draws_letters(t: &vectorcraft_doc::TextObject) -> bool {
+        t.runs.iter().filter(|r| r.inline.is_none()).any(|r| {
+            let barred = r.style.underline || r.style.strikethrough;
+            !r.text.trim().is_empty() || (barred && r.text.contains(|c: char| !c.is_control()))
+        })
+    }
     /// Count `leaf`, a leaf shape or a live object or symbol instance that counts as one.
     fn count_leaf(leaf: &Node, around: Option<&Around>, out: &mut Count) {
         if let NodeKind::Text(t) = &leaf.kind
             && out.combined
         {
-            let letters = t.runs.iter().any(|r| r.inline.is_none() && !r.text.trim().is_empty());
+            let letters = draws_letters(t);
             let graphics = t.runs.iter().filter_map(|r| r.inline.as_ref()).take(MAX_COUNTED_GRAPHICS);
             // Two shapes are enough for every operation. A graphic without a symbol draws nothing.
             let shown = graphics.filter(|g| out.d.symbol(&g.symbol).is_some()).take(2).count();
@@ -477,7 +484,7 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
             && (out.taker == OperandTaker::Pathfinder || !out.inside.is_empty() || operates_on_letters(leaf))
             && t.runs.iter().any(|r| r.inline.is_some())
         {
-            out.total += usize::from(t.runs.iter().any(|r| r.inline.is_none() && !r.text.trim().is_empty()));
+            out.total += usize::from(draws_letters(t));
             let here = Around(leaf, around);
             let around = around.map(|_| &here);
             for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
