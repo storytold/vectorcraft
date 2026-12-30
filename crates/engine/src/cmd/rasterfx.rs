@@ -3357,6 +3357,7 @@ fn inks_for(out: &mut Document, which: Which) {
 fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     // The symbols and patterns of the placed files are among those of the mounted copy.
     let mounted = doc.with_placed_art();
+    report.number_pieces_after(&mounted);
     let holds = doc.layers.iter().any(|n| holds_stage(n))
         || mounted.symbols.iter().any(|s| holds_stage(&s.art))
         || mounted.patterns.iter().any(|p| p.art.iter().any(|n| holds_stage(n)))
@@ -3366,6 +3367,7 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
     }
     let mut out = Document::clone(&mounted);
     out.keep_inline_sizes_of(&mounted);
+    report.reserve_piece_ids(&mut out);
     inks_for(&mut out, report.which);
     let mut changed = false;
     report.overridden_symbols = overridden_symbols(&out);
@@ -3406,7 +3408,7 @@ fn placed_file_images(out: &mut Document, report: &mut FlattenReport, holds: imp
     let _resources = WrittenHidden::in_resources();
     for key in keys {
         let Some(art) = out.placed_file_art(&key) else { continue };
-        if let Some(art) = report.prepare_placed_file(&key, out, &art, prepare) {
+        if let Some(art) = report.in_placed_file(&key, |report| prepare(&mut *out, &art, report)) {
             made.push((key, art));
         }
     }
@@ -3782,6 +3784,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     report.staging = false;
     report.placed_rasters.clear();
     report.clear_prepared_masks();
+    let pre = pre.or_else(|| report.with_piece_ids(doc));
     let doc = pre.as_ref().unwrap_or(doc);
     // Geometry effects first, so the vector objects kept above shadows are final.
     let baked = effects::bake_document(doc);
@@ -4577,7 +4580,9 @@ mod tests {
         // The warnings of a PDF of one artboard: the file shows on the first.
         let warnings = |artboard: usize| {
             let mut report = super::FlattenReport::new(super::Which::All, &d);
-            assert!(super::placed_file_images(&mut mounted.clone(), &mut report, |_| true, prepare).is_empty());
+            report.number_pieces_after(&mounted);
+            let mut out = report.with_piece_ids(&mounted).expect("the file has an id that the document has not given out");
+            assert!(super::placed_file_images(&mut out, &mut report, |_| true, prepare).is_empty());
             let opts = vectorcraft_pdf::PdfOptions { artboards: Some(vec![artboard]), ..Default::default() };
             super::keep_written_reductions(&mut report, &d, &mounted, &opts).unwrap();
             report.warnings()

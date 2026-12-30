@@ -5,19 +5,18 @@
 //! export makes.
 
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::Rect;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::swatches::{node_paints, node_paints_mut, walk_with_masks};
+use vectorcraft_doc::swatches::{node_paints, node_paints_mut};
 use vectorcraft_doc::{Document, ImageBlob, Node};
 use vectorcraft_render::DecodeFailures;
 
 use super::report::{FlattenReport, MembersLeft, ObjectLoss, Reduction, UNSIZED_SYMBOLS, reduction_warnings, unturned_warning};
 use super::{BlendLosses, Result, UNDECODED, Which, imaged};
 use crate::cmd::fileio::{HiddenArtwork, drawn_definitions, drawn_ids, shown_art};
-use crate::cmd::fonts::{PrintedImage, PrintedObjects, exported_art};
+use crate::cmd::fonts::{PrintedImage, PrintedObjects, SharedArt, exported_art};
 
 /// The images left out while the raster effects of the document were rendered, those that
 /// [`vectorcraft_render::decode_failures`] counts, and the images of effects that lose a blend mode.
@@ -74,10 +73,10 @@ impl LostImages {
         }
     }
 
-    /// The warning about the written `objects`, and pieces that belong to no object of `art` or of the placed
-    /// file they were made in, that hold more turned images than staging makes.
-    pub fn unturned_from(&self, art: &Document, objects: &PrintedObjects) -> Option<String> {
-        unturned_warning(Self::written(&self.unturned, art, objects).count())
+    /// The warning about the written `objects`, and pieces that belong to no object, that hold more turned
+    /// images than staging makes.
+    pub fn unturned_from(&self, objects: &PrintedObjects) -> Option<String> {
+        unturned_warning(Self::written(&self.unturned, objects).count())
     }
 
     /// Add the warning of [`Self::unturned_from`] for an export of `doc` to `warnings`. The other arguments
@@ -85,7 +84,7 @@ impl LostImages {
     pub fn note_unturned(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork, omit_masks: bool, warnings: &mut Vec<String>) {
         if let Some(which) = self.which.filter(|_| !self.unturned.is_empty()) {
             let written = exported_art(&doc.with_placed_art(), regions, hidden, omit_masks, false, &|n| imaged(n, which));
-            warnings.extend(self.unturned_from(doc, &written.objects));
+            warnings.extend(self.unturned_from(&written.objects));
         }
     }
 
@@ -103,7 +102,10 @@ impl LostImages {
             let id = r.instance.unwrap_or(r.id);
             let listed = objects.ids.contains(&id) || id.0 >= first_new_id;
             match &r.file {
-                Some(file) => listed && !objects.unshown_files.contains(file),
+                Some(file) => {
+                    let in_file = objects.in_files.get(file).is_some_and(|ids| ids.contains(&id));
+                    (listed || in_file) && !objects.unshown.contains(&SharedArt::File(file.clone()))
+                }
                 None => listed,
             }
         };
@@ -193,42 +195,25 @@ impl LostImages {
 
     /// [`Self::no_room`], for the objects whose failures `counts` takes.
     fn written_loss(&self, art: &Document, images: &[PrintedImage], objects: &PrintedObjects, counts: fn(&DecodeFailures) -> bool) -> bool {
-        Self::written(&self.by_object, art, objects).map(|loss| &loss.images).filter(|lost| counts(lost)).any(|lost| {
+        Self::written(&self.by_object, objects).map(|loss| &loss.images).filter(|lost| counts(lost)).any(|lost| {
             images.iter().any(|image| image.in_effect && lost.no_room_for(&image.blob))
                 || self.staged_images.iter().any(|blob| lost.no_room_for(blob))
                 || lost.no_room_outside(art.images.values())
         })
     }
 
-    /// Those of `losses` that are of `objects`, and those of pieces that belong to no object of `art` or of the placed
-    /// file they were made in. Those of objects in placed files that show in no written art are left
-    /// out, whatever their ids. The objects of a file have ids of the file's own, which can be higher
-    /// than those of `art`.
-    fn written<'a>(losses: &'a [ObjectLoss], art: &Document, objects: &'a PrintedObjects) -> impl Iterator<Item = &'a ObjectLoss> {
-        let first_new_id = art.peek_next_id();
-        let shown = move |loss: &ObjectLoss| loss.file.as_ref().is_none_or(|file| !objects.unshown_files.contains(file));
-        // The document holds the symbols and patterns of its files, so a loss in one of them has no file.
-        let prints = move |loss: &ObjectLoss| match &loss.file {
-            Some(file) => objects.in_files.get(file).is_some_and(|ids| ids.contains(&loss.id)),
-            None => objects.ids.contains(&loss.id) || objects.in_files.values().any(|ids| ids.contains(&loss.id)),
+    /// Those of `losses` that are of `objects`, and those of pieces that belong to no object. Those in
+    /// placed files, symbols and patterns that show in no written art are left out, whatever their ids:
+    /// the objects of a file have ids of the file's own.
+    fn written<'a>(losses: &'a [ObjectLoss], objects: &'a PrintedObjects) -> impl Iterator<Item = &'a ObjectLoss> {
+        let shown = move |loss: &ObjectLoss| loss.art.as_ref().is_none_or(|art| !objects.unshown.contains(art));
+        let prints = move |loss: &ObjectLoss| match &loss.art {
+            Some(SharedArt::File(file)) => objects.in_files.get(file).is_some_and(|ids| ids.contains(&loss.id)),
+            // The document holds the symbols and patterns of its files too. Baking can put the art of a file
+            // in the layers.
+            _ => objects.ids.contains(&loss.id) || objects.in_files.values().any(|ids| ids.contains(&loss.id)),
         };
-        let is_new = move |loss: &ObjectLoss| (loss.file.is_some() || loss.id.0 >= first_new_id) && !prints(loss);
-        // The ids that no object of the document has, and those of each file without the objects of that
-        // file.
-        let mut pieces: HashMap<Option<&'a str>, HashSet<_>> = HashMap::new();
-        for loss in losses.iter().filter(|loss| shown(loss) && is_new(loss)) {
-            pieces.entry(loss.file.as_deref()).or_default().insert(loss.id);
-        }
-        for (file, ids) in &mut pieces {
-            if let Some(Some(art)) = file.and_then(|file| objects.files.get(file)) {
-                walk_with_masks(art, &mut |n| {
-                    ids.remove(&n.id);
-                });
-            }
-        }
-        let is_piece = move |loss: &ObjectLoss| pieces.get(&loss.file.as_deref()).is_some_and(|ids| ids.contains(&loss.id));
-        let written = move |loss: &&ObjectLoss| shown(loss) && (prints(loss) || is_piece(loss));
-        losses.iter().filter(written)
+        losses.iter().filter(move |loss| shown(loss) && (loss.piece || prints(loss)))
     }
 
     /// Add the undecoded image note to `warnings`, once, when an export of `doc` over `regions`
@@ -256,7 +241,7 @@ impl LostImages {
         let written = exported_art(&mounted, regions, hidden, omit_masks, false, &|n| imaged(n, which));
         // Effects that the preparation leaves alone (a hidden object's, or those SVG draws live)
         // lose nothing, whatever is lost in art the file leaves out.
-        if Self::written(&self.by_object, doc, &written.objects).next().is_none() {
+        if Self::written(&self.by_object, &written.objects).next().is_none() {
             return Ok(false);
         }
         Ok(written.missing_in_effect || self.missing_from(doc, &written.images, &written.objects)?)
@@ -333,7 +318,7 @@ mod tests {
 
         let noted = |doc: &Document, regions: Option<&[Rect]>| {
             [Which::Pixel { cmyk: false, filters: true }, Which::All].map(|which| {
-                let unturned = [shown, member].map(|id| ObjectLoss { file: None, id, images: DecodeFailures::default() }).into();
+                let unturned = [shown, member].map(|id| ObjectLoss { art: None, id, piece: false, images: DecodeFailures::default() }).into();
                 let lost = LostImages { which: Some(which), unturned, ..Default::default() };
                 let mut warnings = vec![];
                 lost.note_unturned(doc, regions, HiddenArtwork::Omitted, false, &mut warnings);
@@ -351,7 +336,18 @@ mod tests {
 
     /// What is left out where object `id` of the document, or of the placed file `file`, lost an image.
     fn lost_by(id: NodeId, file: Option<&str>, which: Which) -> LostImages {
-        let loss = ObjectLoss { file: file.map(str::to_owned), id, images: DecodeFailures::default() };
+        let art = file.map(|key| SharedArt::File(key.to_owned()));
+        only(ObjectLoss { art, id, piece: false, images: DecodeFailures::default() }, which)
+    }
+
+    /// [`lost_by`] of `id`, a piece that the flattening made.
+    fn lost_by_piece(id: NodeId, file: Option<&str>, which: Which) -> LostImages {
+        let mut lost = lost_by(id, file, which);
+        lost.by_object[0].piece = true;
+        lost
+    }
+
+    fn only(loss: ObjectLoss, which: Which) -> LostImages {
         LostImages { any: true, which: Some(which), by_object: vec![loss], ..Default::default() }
     }
 
@@ -375,7 +371,7 @@ mod tests {
         doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
         let piece = NodeId(doc.peek_next_id());
         for (which, count) in [(Which::Pixel { cmyk: false, filters: true }, 0), (Which::All, 1)] {
-            let lost = lost_by(piece, None, which);
+            let lost = lost_by_piece(piece, None, which);
             let mut warnings = vec![];
             lost.note_over(&doc, None, HiddenArtwork::Omitted, false, &mut warnings);
             assert_eq!(warnings.len(), count, "{warnings:?}");
@@ -411,7 +407,7 @@ mod tests {
 
     /// The warnings of an export of `doc` that lost an image in a piece the flattening made.
     fn noted(doc: &Document, which: Which, omit_masks: bool) -> Vec<String> {
-        let lost = lost_by(NodeId(doc.peek_next_id()), None, which);
+        let lost = lost_by_piece(NodeId(doc.peek_next_id()), None, which);
         let mut warnings = vec![];
         lost.note_over(doc, None, HiddenArtwork::Omitted, omit_masks, &mut warnings);
         warnings
@@ -507,7 +503,8 @@ mod tests {
             (piece, near_area, vec![UNDECODED]),
         ] {
             let mut warnings = vec![];
-            lost_by(id, Some(key), Which::All).note_over(&doc, Some(&[area]), HiddenArtwork::Omitted, false, &mut warnings);
+            let lost = if id == piece { lost_by_piece(id, Some(key), Which::All) } else { lost_by(id, Some(key), Which::All) };
+            lost.note_over(&doc, Some(&[area]), HiddenArtwork::Omitted, false, &mut warnings);
             assert_eq!(warnings, expected, "{id:?} over {area:?}");
         }
     }
@@ -539,6 +536,54 @@ mod tests {
             lost_by(id, file, Which::All).note_over(&doc, Some(&[near_area]), HiddenArtwork::Omitted, false, &mut warnings);
             assert_eq!(warnings, expected, "{id:?} of {file:?}");
         }
+    }
+
+    /// The objects in the symbols and patterns of a placed file have higher ids than the document gives
+    /// out. A loss of one is noted where its symbol or pattern shows, and is no loss of a piece. A loss
+    /// of a piece in the same art is noted there too, and nowhere else.
+    #[test]
+    fn a_loss_in_a_symbol_or_pattern_of_a_placed_file_is_noted_where_it_shows() {
+        let mut file = Document::new(100.0, 100.0);
+        let ids = [NodeId(60), NodeId(61), NodeId(62)];
+        let [near, far, tile] = ids.map(|id| {
+            let mut n = blurred_missing_image(&mut file);
+            n.id = id;
+            Arc::new(n)
+        });
+        file.symbols.push(Symbol { name: "Near".into(), art: near, dynamic: false });
+        file.symbols.push(Symbol { name: "Far".into(), art: far, dynamic: false });
+        file.patterns.push(PatternDef::new("Tile", vec![tile]));
+        let instance = |id, name: &str, xf| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: name.into(), xf });
+        let shape = craft_geom::shapes::rectangle(Rect::new(10.0, 70.0, 30.0, 80.0));
+        let paint = Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
+        let filled = Node::path(NodeId(72), shape, Appearance::basic(paint, Paint::None, 1.0));
+        let art = vec![instance(70, "Near", Affine::IDENTITY), instance(71, "Far", Affine::translate((50.0, 50.0))), filled];
+        let (doc, _) = placing("engine-file-lost-image-shared-art", 65, file, art);
+        assert!(doc.peek_next_id() < ids[0].0);
+
+        let (flat, lost) = super::super::flatten_raster_effects_noting(&doc, None);
+        assert!(flat.unwrap().peek_next_id() > ids[2].0, "pieces get ids that no object of the file has");
+        let areas = [Rect::new(0.0, 0.0, 45.0, 45.0), Rect::new(55.0, 55.0, 100.0, 100.0), Rect::new(0.0, 55.0, 45.0, 100.0)];
+        let noted = |lost: &LostImages| {
+            areas.map(|area| {
+                let mut warnings = vec![];
+                lost.note_over(&doc, Some(&[area]), HiddenArtwork::Omitted, false, &mut warnings);
+                warnings == [UNDECODED]
+            })
+        };
+        let (mut found, mut of_pieces) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+        for loss in lost.by_object {
+            let (id, piece) = (loss.id, loss.piece);
+            let mut lost = only(loss, Which::All);
+            found.insert(id, (piece, noted(&lost)));
+            // A piece has an id that is on no object.
+            (lost.by_object[0].id, lost.by_object[0].piece) = (NodeId(1000), true);
+            of_pieces.insert(id, noted(&lost));
+        }
+        let [near, far, tile] = ids;
+        let expected = [(near, [true, false, false]), (far, [false, true, false]), (tile, [false, false, true])];
+        assert_eq!(of_pieces.into_iter().collect::<Vec<_>>(), expected);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), expected.map(|(id, areas)| (id, (false, areas))));
     }
 
     #[test]

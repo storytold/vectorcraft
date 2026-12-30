@@ -4,7 +4,7 @@
 //! images than they can make.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, MaskId, Node, NodeId, NodeKind, OpacityMask};
@@ -13,6 +13,7 @@ use vectorcraft_render::DecodeFailures;
 use super::placed_rasters::PlacedRasters;
 use super::symbols::StagedSymbols;
 use super::{BlendLosses, ShadowCache, Stored, Which};
+use crate::cmd::fonts::SharedArt;
 
 /// The warning for [`FlattenReport::unsized_symbols`].
 pub(crate) const UNSIZED_SYMBOLS: &str =
@@ -41,8 +42,12 @@ pub(super) struct FlattenReport {
     pub mask_files: HashMap<String, String>,
     /// The key of the placed file whose art is made into images, which has object ids of its own.
     file: Option<String>,
-    /// The object IDs present in the file art before this pass prepares it.
-    file_source_ids: BTreeSet<NodeId>,
+    /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
+    first_new_id: u64,
+    /// The next id of the document itself: no object of its own has this id or a higher one.
+    own_next_id: u64,
+    /// The symbols and patterns of the document itself, as [`Definition::key`].
+    own_definitions: HashSet<(bool, String)>,
     /// The names of the symbols made for the sizes of instances, and of the symbol each one is made from.
     pub sized_from: HashMap<String, String>,
     /// Whether the images being made are those of staging, which later effects can draw.
@@ -52,9 +57,8 @@ pub(super) struct FlattenReport {
     /// The symbol instance whose art is being looked at in its place ([`Self::in_instance`]).
     instance: Option<NodeId>,
     pub reductions: Vec<Reduction>,
-    /// The objects with more turned images than staging makes, each with the placed file that holds it, as
-    /// for [`ObjectLoss::file`].
-    staging_fallbacks: Vec<(Option<String>, NodeId)>,
+    /// The objects with more turned images than staging makes, without lost images.
+    staging_fallbacks: Vec<ObjectLoss>,
     /// The keys of the images made at the resolution of an object's own Rasterize effect.
     own_resolution: BTreeSet<String>,
     /// The images that failed to decode in the raster effects of each object that lost any.
@@ -101,8 +105,6 @@ pub(super) struct FlattenReport {
     /// The adjusted group whose art [`super::drawn_before_images`] did not make, until the next group is looked
     /// at: its effects are not evaluated again.
     pub refused_group: Option<NodeId>,
-    /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
-    first_new_id: u64,
     pub svg_previews: Option<SvgPreviews>,
     /// What baking may still make of the masks and tiles that the flattening bakes.
     pub art_left: vectorcraft_render::effects::ArtAllowance,
@@ -228,9 +230,11 @@ impl SvgPreviews {
 
 /// The images that the raster effects of one object lost.
 pub(super) struct ObjectLoss {
-    /// The key of the placed file that holds the object. `None` for an object of the document.
-    pub file: Option<String>,
+    /// The placed file, symbol or pattern that holds the object. `None` for an object in the layers.
+    pub art: Option<SharedArt>,
     pub id: NodeId,
+    /// Whether `id` is of a piece that the flattening made, and of no object.
+    pub piece: bool,
     pub images: DecodeFailures,
 }
 
@@ -239,6 +243,8 @@ pub(super) struct ObjectLoss {
 pub(super) struct Definition {
     /// Whether staging made the image ([`FlattenReport::staging`]).
     pub staged: bool,
+    /// Whether it is one of the document itself and of no placed file.
+    own: bool,
     /// Whether it is a pattern, and its name.
     pub key: (bool, String),
 }
@@ -278,7 +284,10 @@ impl Reduction {
 }
 
 impl FlattenReport {
+    /// `doc` is the document before the files that it places are mounted.
     pub fn new(which: Which, doc: &Document) -> Self {
+        let symbols = doc.symbols.iter().map(|symbol| (false, symbol.name.clone()));
+        let patterns = doc.patterns.iter().map(|pattern| (true, pattern.name.clone()));
         Self {
             which,
             clips: true,
@@ -291,7 +300,9 @@ impl FlattenReport {
             mask_definitions: Default::default(),
             mask_files: HashMap::new(),
             file: None,
-            file_source_ids: BTreeSet::new(),
+            first_new_id: doc.peek_next_id(),
+            own_next_id: doc.peek_next_id(),
+            own_definitions: symbols.chain(patterns).collect(),
             sized_from: Default::default(),
             staging: false,
             definition: None,
@@ -323,7 +334,6 @@ impl FlattenReport {
             placements_left: vectorcraft_doc::live::max_generated(),
             groups_live: false,
             refused_group: None,
-            first_new_id: doc.peek_next_id(),
             svg_previews: None,
             art_left: vectorcraft_render::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated()),
             keeps_live: false,
@@ -336,27 +346,75 @@ impl FlattenReport {
         }
     }
 
-    pub fn prepare_placed_file(&mut self, key: &str, doc: &mut Document, art: &Node, prepare: super::Prepare) -> Option<Node> {
-        self.file = Some(key.to_owned());
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
-            self.file_source_ids.insert(n.id);
+    /// Number the flattening's pieces after the objects in the files mounted in `doc` and in its symbols
+    /// and patterns: a file has ids of its own, which can be higher than those the document gives out.
+    /// Call this before any piece is made, and make the pieces in a document that
+    /// [`Self::reserve_piece_ids`] or [`Self::with_piece_ids`] prepared.
+    pub fn number_pieces_after(&mut self, doc: &Document) {
+        let mut last = 0;
+        let mut see = |art: &Node| vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| last = last.max(n.id.0));
+        doc.symbols.iter().for_each(|symbol| see(&symbol.art));
+        doc.patterns.iter().flat_map(|pattern| &pattern.art).for_each(|art| see(art));
+        doc.placed_files_where(|art| {
+            see(art);
+            false
         });
-        // Generated pieces need IDs distinct from the source objects of this file.
-        if let Some(id) = self.file_source_ids.last() {
-            doc.reserve_ids(id.0.saturating_add(1));
+        self.first_new_id = self.first_new_id.max(last.saturating_add(1));
+    }
+
+    /// Make `doc` give out only ids for pieces from here on.
+    pub fn reserve_piece_ids(&mut self, doc: &mut Document) {
+        doc.reserve_ids(self.first_new_id);
+        // A document reserves ids up to a limit.
+        self.first_new_id = self.first_new_id.min(doc.peek_next_id());
+    }
+
+    /// A copy of `doc` after [`Self::reserve_piece_ids`]. `None` when `doc` gives out only such ids.
+    pub fn with_piece_ids(&mut self, doc: &Document) -> Option<Document> {
+        if doc.peek_next_id() >= self.first_new_id {
+            return None;
         }
-        let made = self.in_shared_art(key, None, |report| prepare(doc, art, report));
+        let mut out = doc.clone();
+        self.reserve_piece_ids(&mut out);
+        Some(out)
+    }
+
+    /// Run `make` on the art of the placed file `key`, as [`Self::in_shared_art`] does.
+    pub fn in_placed_file<T>(&mut self, key: &str, make: impl FnOnce(&mut Self) -> T) -> T {
+        self.file = Some(key.to_owned());
+        let made = self.in_shared_art(key, None, make);
         self.file = None;
-        self.file_source_ids.clear();
         made
+    }
+
+    /// Ids from here on are of no object that a resolution warning can name in the art being looked at.
+    /// In the document's own layers, symbols and patterns, those include the objects of a placed file
+    /// whose art baking put there with the ids of the file.
+    fn first_unnamed_id(&self) -> u64 {
+        let own = self.file.is_none() && self.definition.as_ref().is_none_or(|definition| definition.own);
+        if own { self.own_next_id } else { self.first_new_id }
+    }
+
+    /// The placed file, symbol or pattern whose art is being looked at. `None` in the layers. The copy of a
+    /// file that opacity masks show counts as the file that the document has.
+    fn shared_art(&self) -> Option<SharedArt> {
+        if let Some(key) = &self.file {
+            return Some(SharedArt::File(self.mask_files.get(key).unwrap_or(key).clone()));
+        }
+        let (pattern, name) = &self.definition.as_ref()?.key;
+        Some(if *pattern { SharedArt::Pattern(name.clone()) } else { SharedArt::Symbol(name.clone()) })
     }
 
     /// Run `make` on the art of the symbol `name`, or the pattern `name` with `pattern`, as
     /// [`Self::in_shared_art`] does. An image that staging makes for a symbol of `sized_from` counts for
     /// the document's own symbol.
     pub fn in_definition<T>(&mut self, pattern: bool, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
-        let source = if self.staging && !pattern { self.sized_from.get(name) } else { None };
-        let definition = Definition { staged: self.staging, key: (pattern, source.map_or_else(|| name.to_owned(), String::clone)) };
+        // Art made for a size keeps the ids of the objects in its source.
+        let source = if pattern { None } else { self.sized_from.get(name) };
+        let source = (pattern, source.map_or_else(|| name.to_owned(), String::clone));
+        let own = self.own_definitions.contains(&source);
+        let key = if self.staging { source } else { (pattern, name.to_owned()) };
+        let definition = Definition { staged: self.staging, own, key };
         self.in_shared_art(name, Some(definition), make)
     }
 
@@ -557,20 +615,22 @@ impl FlattenReport {
     pub fn record_lost(&mut self, original: &Node, before: u64) {
         let images = DecodeFailures::since(before);
         if images.any() {
-            self.lost.push(ObjectLoss { file: self.source_file(), id: original.id, images });
+            let loss = self.loss_of(original, images);
+            self.lost.push(loss);
         }
     }
 
-    /// The key that the document has for the placed file whose art is made into images.
-    fn source_file(&self) -> Option<String> {
-        self.file.as_ref().map(|key| self.mask_files.get(key).unwrap_or(key).clone())
+    /// `images` lost by `original`, an object of the art being looked at or a piece of one.
+    fn loss_of(&self, original: &Node, images: DecodeFailures) -> ObjectLoss {
+        let (id, art) = (original.id, self.shared_art());
+        ObjectLoss { art, id, piece: id.0 >= self.first_new_id, images }
     }
 
     /// Note that `original` stays live, as staging has no room for its turned images. In the copy of a
     /// placed file that opacity masks show, it is of the source, as for [`Self::record_lost`].
     pub fn record_staging_fallback(&mut self, original: &Node) {
         if !vectorcraft_doc::cancel::is_cancelled() {
-            self.staging_fallbacks.push((self.source_file(), original.id));
+            self.staging_fallbacks.push(self.loss_of(original, DecodeFailures::default()));
             self.unstaged.insert((self.file.clone(), original.id));
         }
     }
@@ -596,9 +656,18 @@ impl FlattenReport {
     /// the flattening made to `original`, a document object (the innermost one, as the walk returns
     /// from it). A reduction on a piece with the id of `original` but no name takes its name. The
     /// symbol instances that the reductions note also become `original`, when it is not in the art
-    /// of one.
+    /// of one. A reduction on an object of a placed file that baking put into the document's own art goes
+    /// to the object of the document around it, which the warning can name. A lost image or fallback stays
+    /// with the object of the file, as it counts only where that object prints.
     pub fn attribute_since(&mut self, (reductions, lost, staging_fallbacks): (usize, usize, usize), original: &Node) {
-        let generated = |id: NodeId| id.0 >= self.first_new_id && !self.file_source_ids.contains(&id);
+        if original.id.0 < self.first_new_id {
+            let fallbacks = self.staging_fallbacks.iter_mut().skip(staging_fallbacks);
+            for loss in self.lost.iter_mut().skip(lost).chain(fallbacks).filter(|loss| loss.piece) {
+                (loss.id, loss.piece) = (original.id, false);
+            }
+        }
+        let first_unnamed = self.first_unnamed_id();
+        let generated = |id: NodeId| id.0 >= first_unnamed;
         if generated(original.id) {
             return;
         }
@@ -611,12 +680,6 @@ impl FlattenReport {
                 reduction.id = original.id;
                 reduction.name.clone_from(&original.name);
             }
-        }
-        for loss in self.lost.iter_mut().skip(lost).filter(|loss| generated(loss.id)) {
-            loss.id = original.id;
-        }
-        for (_, id) in self.staging_fallbacks.iter_mut().skip(staging_fallbacks).filter(|(_, id)| generated(*id)) {
-            *id = original.id;
         }
     }
 
@@ -632,8 +695,10 @@ impl FlattenReport {
     /// The objects with more turned images than staging makes ([`unturned_warning`]), each once, for
     /// [`super::LostImages`] to warn about.
     pub fn take_unturned(&mut self) -> Vec<ObjectLoss> {
-        let objects: BTreeSet<_> = std::mem::take(&mut self.staging_fallbacks).into_iter().collect();
-        objects.into_iter().map(|(file, id)| ObjectLoss { file, id, images: DecodeFailures::default() }).collect()
+        let mut objects = std::mem::take(&mut self.staging_fallbacks);
+        let mut seen = HashSet::new();
+        objects.retain(|object| seen.insert((object.art.clone(), object.id)));
+        objects
     }
 }
 
@@ -751,26 +816,31 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_mask_definition_keeps_its_decode_losses_under_the_source_id() {
-        let mut doc = Document::new(100.0, 100.0);
+    /// Draws an image that cannot be decoded for the raster effects of `original`, and notes it.
+    fn lose_image(doc: &mut Document, original: &Node, report: &mut FlattenReport) {
         let mut source = image(72.0);
-        source.id = doc.alloc_id();
         let NodeKind::Image(im) = &mut source.kind else { panic!("an image") };
         (im.width, im.height) = (10, 10);
         doc.images.insert(im.key.clone(), ImageBlob::png(b"\x89PNG\r\n\x1a\n".to_vec()));
+        let before = vectorcraft_render::decode_failures();
+        super::super::render(
+            doc,
+            source,
+            craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
+            1.0,
+            vectorcraft_render::RenderOptions { anti_alias: vectorcraft_render::AntiAlias::None, ..Default::default() },
+        );
+        report.record_lost(original, before);
+    }
+
+    #[test]
+    fn a_mask_definition_keeps_its_decode_losses_under_the_source_id() {
+        let mut doc = Document::new(100.0, 100.0);
+        let source = Node::group(doc.alloc_id(), vec![]);
         let mut report = FlattenReport::new(Which::All, &doc);
         report.mask_definitions.insert("Mask copy".into());
         report.in_definition(false, "Mask copy", |report| {
-            let before = vectorcraft_render::decode_failures();
-            super::super::render(
-                &mut doc,
-                source.clone(),
-                craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
-                1.0,
-                vectorcraft_render::RenderOptions { anti_alias: vectorcraft_render::AntiAlias::None, ..Default::default() },
-            );
-            report.record_lost(&source, before);
+            lose_image(&mut doc, &source, report);
             report.record(&doc, &source, &image(36.0));
         });
         assert!(matches!(&report.lost[..], [loss] if loss.id == source.id && loss.images.any()));
@@ -780,13 +850,10 @@ mod tests {
         report.mask_files.insert("File copy".into(), "File".into());
         for key in ["File copy", "File"] {
             report.file = Some(key.into());
-            let before = vectorcraft_render::decode_failures();
-            let opts = vectorcraft_render::RenderOptions { anti_alias: vectorcraft_render::AntiAlias::None, ..Default::default() };
-            super::super::render(&mut doc, source.clone(), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0), 1.0, opts);
-            report.record_lost(&source, before);
+            lose_image(&mut doc, &source, &mut report);
         }
-        let files: Vec<Option<&str>> = report.lost.iter().map(|loss| loss.file.as_deref()).collect();
-        assert_eq!(files, [Some("File"); 2]);
+        let files: Vec<Option<SharedArt>> = report.lost.iter().map(|loss| loss.art.clone()).collect();
+        assert_eq!(files, [(); 2].map(|()| Some(SharedArt::File("File".into()))));
         assert!(report.warnings().is_empty());
     }
 
@@ -876,6 +943,65 @@ mod tests {
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains(&format!("object {}", original.id.0)), "{:?}", warnings);
+    }
+
+    /// The symbols of a placed file can hold objects with ids that the document has not given out. A
+    /// piece made of one gets an id that is on no object, and is reported under the object.
+    #[test]
+    fn a_piece_in_a_symbol_with_high_ids_is_reported_under_its_object() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 300.0;
+        let object = Node::group(NodeId(1000), vec![]);
+        let art = Arc::new(object.clone());
+        let mut report = FlattenReport::new(Which::All, &doc);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Badge".into(), art, dynamic: false });
+        report.number_pieces_after(&doc);
+        doc = report.with_piece_ids(&doc).expect("the document can give out the id of the object");
+        let piece = Node::group(doc.alloc_id(), vec![]);
+        assert_eq!(piece.id, NodeId(1001));
+        assert!(report.with_piece_ids(&doc).is_none(), "its ids are past that of the object");
+        report.in_definition(false, "Badge", |report| {
+            report.record(&doc, &piece, &image(36.0));
+            report.attribute_since((0, 0, 0), &object);
+        });
+
+        let warnings = report.warnings();
+        assert!(matches!(&warnings[..], [w] if w.contains("object 1000:")), "{warnings:?}");
+    }
+
+    /// Baking a geometry effect puts the art of a placed file into the layers, symbols or patterns of
+    /// the document, where an object of the file keeps its high id. Its resolution warning names the object
+    /// of the document around it. In a symbol of the file, the warning names the object itself. An image
+    /// that it lost stays with it, as a loss counts only where the object prints.
+    #[test]
+    fn file_art_baked_into_the_document_is_reported_under_the_object_around_it() {
+        let in_file = Node::group(NodeId(1000), vec![]);
+        for (definition, own) in [(None, true), (Some((false, "Own")), true), (Some((true, "Own tile")), true), (Some((false, "File")), false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.raster_effects_ppi = 300.0;
+            let placed = Node::group(doc.alloc_id(), vec![]);
+            let symbol = |name: &str, art: &Node| vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art.clone()), dynamic: false };
+            doc.symbols.push(symbol("Own", &placed));
+            doc.patterns.push(vectorcraft_doc::PatternDef::new("Own tile", vec![Arc::new(placed.clone())]));
+            let mut report = FlattenReport::new(Which::All, &doc);
+            doc.symbols.push(symbol("File", &in_file));
+            report.number_pieces_after(&doc);
+            let mut make = |report: &mut FlattenReport| {
+                report.record(&doc, &in_file, &image(36.0));
+                lose_image(&mut doc, &in_file, report);
+                report.attribute_since((0, 0, 0), &in_file);
+                report.attribute_since((0, 0, 0), &placed);
+            };
+            match definition {
+                Some((pattern, name)) => report.in_definition(pattern, name, make),
+                None => make(&mut report),
+            }
+            let lost: Vec<_> = report.lost.iter().map(|loss| (loss.id, loss.piece)).collect();
+            assert_eq!(lost, [(in_file.id, false)], "{definition:?}");
+            let expected = if own { placed.id } else { in_file.id };
+            let warnings = report.warnings();
+            assert!(matches!(&warnings[..], [w] if w.contains(&format!("object {}:", expected.0))), "{definition:?}: {warnings:?}");
+        }
     }
 
     /// A piece can keep the id of the object it is made of without its name.

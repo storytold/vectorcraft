@@ -631,11 +631,18 @@ pub(super) struct PrintedObjects {
     pub ids: HashSet<NodeId>,
     /// The objects of placed files, and of the symbols and patterns that they draw, by the file's key.
     pub in_files: HashMap<String, HashSet<NodeId>>,
-    /// The art of each placed file that shows, as the document shows it, by the file's key. `None` for
-    /// a file that could not be read.
-    pub files: BTreeMap<String, Option<Arc<Node>>>,
-    /// The keys of the placed files that the document has read and that show in no art that prints.
-    pub unshown_files: BTreeSet<String>,
+    /// The placed files that the document has read, and its symbols and patterns, that show in no art
+    /// that prints.
+    pub unshown: HashSet<SharedArt>,
+}
+
+/// Art that a document holds once and shows wherever it is used, by the key of the placed file or the
+/// name of the symbol or pattern.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum SharedArt {
+    File(String),
+    Symbol(String),
+    Pattern(String),
 }
 
 /// The pixels of an image that prints.
@@ -949,8 +956,8 @@ struct Printed<'a> {
     objects: HashSet<NodeId>,
     /// [`PrintedObjects::in_files`].
     objects_in_files: HashMap<String, HashSet<NodeId>>,
-    /// [`PrintedObjects::files`]: the placed files whose art was walked.
-    files: BTreeMap<String, Option<Arc<Node>>>,
+    /// The keys of the placed files whose art was walked.
+    files: BTreeSet<String>,
     /// Which images in the art being walked draw their pixels, for [`Printed::images`].
     pixels: ImagePixels,
     painting: bool,
@@ -1202,7 +1209,7 @@ impl<'a> Printed<'a> {
             around: Around::default(),
             objects: HashSet::new(),
             objects_in_files: HashMap::new(),
-            files: BTreeMap::new(),
+            files: BTreeSet::new(),
             pixels: ImagePixels::All,
             painting: true,
             knockout: d.page_knockout,
@@ -1227,8 +1234,7 @@ impl<'a> Printed<'a> {
 
     /// What the walk found.
     fn into_art(self) -> PrintedArt {
-        let mut unshown_files: BTreeSet<String> = self.d.placed_files_where(|_| true).into_iter().collect();
-        unshown_files.retain(|key| !self.files.contains_key(key));
+        let unshown = self.unshown();
         PrintedArt {
             fonts: self.fonts,
             overflow: self.overflow,
@@ -1237,8 +1243,20 @@ impl<'a> Printed<'a> {
             missing_image: self.missing_image,
             missing_in_effect: self.missing_in_effect,
             raster_patterns: if self.omit_pattern_tiles { self.patterns.into_iter().map(|(name, _)| name).collect() } else { BTreeSet::new() },
-            objects: PrintedObjects { ids: self.objects, in_files: self.objects_in_files, files: self.files, unshown_files },
+            objects: PrintedObjects { ids: self.objects, in_files: self.objects_in_files, unshown },
         }
+    }
+
+    /// [`PrintedObjects::unshown`]: the files, symbols and patterns of the document that the walk did
+    /// not reach.
+    fn unshown(&self) -> HashSet<SharedArt> {
+        let instances = self.symbols.iter().map(|(name, _)| name.as_str());
+        let symbols: HashSet<&str> = instances.chain(self.overridden.iter().map(|(name, ..)| name.as_str())).collect();
+        let patterns: HashSet<&str> = self.patterns.iter().map(|(name, _)| name.as_str()).collect();
+        let files = self.d.placed_files_where(|_| true).into_iter().filter(|key| !self.files.contains(key)).map(SharedArt::File);
+        let left_symbols = self.d.symbols.iter().filter(|s| !symbols.contains(s.name.as_str())).map(|s| SharedArt::Symbol(s.name.clone()));
+        let left_patterns = self.d.patterns.iter().filter(|p| !patterns.contains(p.name.as_str())).map(|p| SharedArt::Pattern(p.name.clone()));
+        files.chain(left_symbols).chain(left_patterns).collect()
     }
 
     fn state(&self) -> WalkState {
@@ -1507,8 +1525,7 @@ impl<'a> Printed<'a> {
                 let offset = print_move(n);
                 let shifted = translated_areas(areas, offset);
                 let areas = offset.and(shifted.as_ref().or(areas));
-                let d = self.d;
-                self.files.entry(p.key.clone()).or_insert_with(|| p.art_read(Some(d)).0.map(|read| read.shown_art().clone()));
+                self.files.insert(p.key.clone());
                 let own = std::mem::replace(&mut self.own, false);
                 // The file's objects have ids of its own, which objects around it can have too.
                 let around = std::mem::take(&mut self.objects);

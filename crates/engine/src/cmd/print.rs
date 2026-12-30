@@ -1158,7 +1158,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         let found = art_warnings(warning_art, &set, &printed_areas, bitmap, live, false);
         refuse_without_inks(&found, &prepared_losses)?;
         note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
-        prepared_losses.extend(lost.unturned_from(warning_art, &found.objects));
+        prepared_losses.extend(lost.unturned_from(&found.objects));
         let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
         // The driver's options go to the print queue with the job, not into the PDF.
         let driver = set.printer_options.clone();
@@ -1269,7 +1269,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let found = art_warnings(warning_art, &options.settings, &areas, bitmap, omits, true);
     refuse_without_inks(&found, &prepared_losses)?;
     note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
-    prepared_losses.extend(lost.unturned_from(warning_art, &found.objects));
+    prepared_losses.extend(lost.unturned_from(&found.objects));
     let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
     warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
