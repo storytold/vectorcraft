@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_metafile::Kind;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
@@ -31,6 +31,12 @@ use super::{
     create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, with_black_output,
     writable, write_file,
 };
+
+mod covered;
+mod placed;
+
+use covered::covered_area;
+use placed::{Found, Placed, holders, is_dressed, objects_of};
 
 const C: &str = "document.exportForScreens";
 /// The Asset Export panel's export, which exports through [`export`].
@@ -325,7 +331,8 @@ fn ignores_use_artboards(format: &str) -> bool {
 /// wrong type and that the encoder reads late or not at all. [`readable_settings`] leaves the same values
 /// out of stored settings. A saved step keeps such a `flattener`, which [`export`] leaves out.
 fn check_option_types(format: &str, options: &Value) -> Result<()> {
-    if ignores_use_artboards(format) {
+    // An EPS row writes its artboard whatever the value is, so the encoder never sees a wrong one.
+    if format == "eps" || ignores_use_artboards(format) {
         super::encode::use_artboards(C, options)?;
     }
     if matches!(format, "dxf" | "dwg") && options.get("selectedOnly").is_some_and(|value| !value.is_null()) {
@@ -396,6 +403,19 @@ impl Row {
         Ok(row)
     }
 
+    /// Use Artboard Size goes over `useArtboards: false`, which writes the bounds of the art: takes it out of the options
+    /// and out of those under `svg`. A value that is not a boolean stays, so the encoder still refuses it.
+    fn keep_artboards(&mut self) {
+        let drop = |options: Option<&mut Value>| {
+            if let Some(o) = options.and_then(Value::as_object_mut).filter(|o| o.get("useArtboards") == Some(&json!(false))) {
+                o.remove("useArtboards");
+            }
+        };
+        drop(self.options.get_mut("svg"));
+        drop(Some(&mut self.options));
+        self.key = self.file_key();
+    }
+
     /// What makes two rows the same file: two rows that would write the same bytes under the same
     /// name are one file.
     fn file_key(&self) -> String {
@@ -436,13 +456,14 @@ impl Row {
 
 /// The settings the Asset Export panel shares with the dialog: what is exported, not which art
 /// or where to.
-pub const SHARED_KEYS: [&str; 6] = ["formats", "preset", "settings", "prefix", "subfolders", "antiAlias"];
+pub const SHARED_KEYS: [&str; 7] = ["formats", "preset", "settings", "prefix", "subfolders", "antiAlias", "artboardSize"];
 
 /// The keys `document.exportForScreens` reads: those of [`ScreenParams`], the formats and their
 /// settings, `antiAlias`, `exportPreset`, `acknowledgeLoss` and `openLocation`, which the app reads.
-pub(crate) const PARAM_KEYS: [&str; 26] = [
+pub(crate) const PARAM_KEYS: [&str; 27] = [
     "artboard",
     "artboards",
+    "artboardSize",
     "range",
     "folder",
     "zip",
@@ -481,6 +502,9 @@ struct ScreenParams {
     include_bleed: bool,
     /// Include Artboard Fill: the artboards' background colors behind the art (default on).
     include_artboard_fill: Option<bool>,
+    /// Use Artboard Size: the files of assets, layers and the selection have the size of the
+    /// artboard their art is on ([`home_board`]), with the art at its place on it.
+    artboard_size: bool,
     subfolders: bool,
     preset: Option<String>,
     prefix: Option<String>,
@@ -550,6 +574,8 @@ struct Item {
     every_artboard: Option<Arc<Document>>,
     /// Does `doc` hold the art of an asset, a layer or the selection alone ([`OutputCrops::isolated`])?
     alone: bool,
+    /// What gives `doc`, and those of `cuts`, their region.
+    frame: Frame,
     /// Where the effects in `doc` draw, shared by its artboards ([`board_document`]).
     drawn: Arc<OnceLock<super::save::DrawnBoxes>>,
 }
@@ -559,6 +585,22 @@ impl Item {
     fn for_row(&self, r: &Row) -> (&Arc<Document>, Rect) {
         let kind = CropKind::of(r.format.id);
         self.cuts.iter().find(|cut| cut.kind == kind).map_or((&self.doc, self.region), |cut| (&cut.doc, cut.region))
+    }
+
+    /// Are the files of the size of an artboard: is this an artboard, or art with Use Artboard Size that is on one?
+    fn on_artboard(&self) -> bool {
+        if self.alone { matches!(self.frame, Frame::Artboard { .. }) } else { self.every_artboard.is_none() }
+    }
+
+    /// What gives the file of row `r` its size.
+    fn frame_in(&self, r: &Row) -> Frame {
+        let kind = CropKind::of(r.format.id);
+        self.cuts.iter().find(|cut| cut.kind == kind).map_or(self.frame, |cut| cut.frame)
+    }
+
+    /// Does the file of row `r` have the size of an artboard that some of the art in it reaches past?
+    fn crosses_artboard_in(&self, r: &Row) -> bool {
+        self.frame_in(r) == Frame::Artboard { crosses: true } && !self.is_empty_in(r)
     }
 
     /// Does the file of row `r` show nothing of the art?
@@ -614,6 +656,116 @@ struct Cut {
     kind: CropKind,
     doc: Arc<Document>,
     region: Rect,
+    frame: Frame,
+}
+
+/// What gives the files of an [`Item`] their size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Frame {
+    /// The bounds of the art, or the artboard that the item is.
+    Own,
+    /// Use Artboard Size: the artboard the art is on. `crosses` when some of the art reaches past it.
+    Artboard { crosses: bool },
+    /// Use Artboard Size, with art on no artboard: the bounds of the art.
+    NoArtboard,
+}
+
+/// The note on an export with Use Artboard Size of art that is on no artboard.
+pub const OFF_ARTBOARDS: &str = "some of the art is on no artboard: its files have the size of the art";
+
+/// The note on an export with Use Artboard Size to one of [`UNCUT_FORMATS`] of art that crosses the edge of its artboard.
+pub const PAST_ARTBOARD: &str = "DXF, DWG, WMF, PICT and VectorCraft files, and AI, EPS, PDF and SVG files with editing data, can keep whole objects and groups past the artboard";
+
+/// The formats that write an object that crosses the edge of the page whole and have no note of their own on it.
+const UNCUT_FORMATS: [&str; 7] = ["dxf", "dwg", "wmf", "pict", "vectorcraft", "ai", "eps"];
+
+/// The artboard of `doc` that objects `ids` are on, whose crop is `art`: the one that shows the largest part of them, by
+/// the area that the boxes of what each object draws cover on it.
+/// The first artboard wins ties. `None` when no artboard shows any.
+fn home_board(doc: &Document, crops: &OutputCrops, ids: &[NodeId], art: Rect) -> Option<Rect> {
+    let overlap = |a: Rect, b: Rect| {
+        let part = Rect::new(a.x0.max(b.x0), a.y0.max(b.y0), a.x1.min(b.x1), a.y1.min(b.y1));
+        (part.x1 > part.x0 && part.y1 > part.y0).then_some(part)
+    };
+    let boards: Vec<Rect> = doc.artboards.iter().map(|b| b.rect).filter(|board| overlap(*board, art).is_some()).collect();
+    if boards.is_empty() {
+        return None;
+    }
+    let found = objects_of(doc, ids);
+    let parts: Vec<Rect> = if found.iter().flat_map(|of| &of.objects).map(Placed::places).sum::<usize>() < 2 {
+        vec![art]
+    } else {
+        // The gaps between the objects are on no artboard, so each counts by its own bounds. What the groups and layers
+        // that hold it clip or change is measured by its crop.
+        let drawn_doc = doc.without_template_sublayers();
+        let symbols = drawn_doc.symbol_boxes();
+        let drawn = |n: &Arc<Node>| vectorcraft_render::encode::output_bounds_of(&symbols, std::slice::from_ref(n));
+        let shown = |of: &Found| {
+            if !of.measured {
+                return crops.crop(&[of.id]).into_iter().collect::<Vec<_>>();
+            }
+            let cut = holders(doc, of.id).any(|holder| holder.clips() || is_dressed(holder));
+            let Some(inside) = (if cut { crops.crop(&[of.id]) } else { Some(art) }) else { return vec![] };
+            let boxes = of.objects.iter().filter_map(|o| Some(o.boxes(drawn(&o.node)?)));
+            boxes.flatten().filter_map(|part| overlap(part, inside)).collect()
+        };
+        found.iter().flat_map(shown).collect()
+    };
+    if let [only] = boards[..] {
+        return parts.iter().any(|part| overlap(*part, only).is_some()).then_some(only);
+    }
+    let mut best: Option<(f64, Rect)> = None;
+    for board in boards {
+        let on_board: Vec<Rect> = parts.iter().filter_map(|part| overlap(*part, board)).collect();
+        let shown = covered_area(&on_board);
+        // Equal parts on two artboards can differ by rounding.
+        if shown > 0.0 && best.is_none_or(|(most, _)| shown > most * (1.0 + 1e-12)) {
+            best = Some((shown, board));
+        }
+    }
+    best.map(|(_, board)| board)
+}
+
+/// The objects that the file of layer `id` of `doc` holds, with hidden and template sublayers kept whole for editing.
+fn layer_art(doc: &Document, id: u64) -> Vec<NodeId> {
+    fn walk(layer: &Node, out: &mut Vec<NodeId>) {
+        for n in layer.children().into_iter().flatten().filter(|n| !n.is_ruler_guide()) {
+            if n.is_layer() && n.visible && !n.is_template() {
+                walk(n, out);
+            } else {
+                out.push(n.id);
+            }
+        }
+    }
+    let mut art = vec![];
+    if let Some(layer) = doc.node(NodeId(id)) {
+        walk(layer, &mut art);
+    }
+    art
+}
+
+/// The ones among layers `ids` of `doc` that Export for Screens has art to export of: those with a crop of their own art.
+/// The files of links are looked for from `base`.
+pub fn layers_with_art(doc: &Document, ids: &[NodeId], base: crate::cmd::links::LinkBase<'_>) -> HashSet<NodeId> {
+    let layers: Vec<(NodeId, Vec<NodeId>)> =
+        ids.iter().filter(|id| doc.node(**id).is_some_and(Node::is_layer)).map(|id| (*id, layer_art(doc, id.0))).collect();
+    let all: Vec<NodeId> = layers.iter().flat_map(|(_, art)| art.iter().copied()).collect();
+    let crops = OutputCrops::of(doc, &all, base);
+    layers.into_iter().filter(|(_, art)| shows_any(doc, art) && crops.crop(art).is_some()).map(|(id, _)| id).collect()
+}
+
+/// Is any of objects `ids` of `doc`, or an object in the groups and layers among them, visible? The crop of a group
+/// whose objects are all hidden is that of their layout boxes, so it does not tell.
+fn shows_any(doc: &Document, ids: &[NodeId]) -> bool {
+    fn shows(n: &Node) -> bool {
+        n.visible
+            && !n.is_template()
+            && match &n.kind {
+                NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().any(|c| shows(c)),
+                _ => true,
+            }
+    }
+    ids.iter().any(|id| doc.node(*id).is_some_and(shows))
 }
 
 /// The crops the files of `rows` have, each once: the one of pictures and pages first, which PNG, SVG,
@@ -836,6 +988,10 @@ fn rows_of(s: &Session, p: &Value, preset: Option<&str>) -> Result<Vec<Row>> {
             // Two rows whose options are now the same are one file.
             r.key = r.file_key();
         }
+    }
+    let of_art = ["assets", "layers", "selection"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    if of_art && p.get("artboardSize") == Some(&json!(true)) {
+        rows.iter_mut().for_each(Row::keep_artboards);
     }
     Ok(rows)
 }
@@ -1216,7 +1372,7 @@ fn is_refused_option(format: &str, key: &str, value: &Value) -> bool {
     !value.is_null()
         && match key {
             "flattener" => matches!(format, "eps" | "pdf") && !value.is_object(),
-            "useArtboards" => ignores_use_artboards(format) && !value.is_boolean(),
+            "useArtboards" => (format == "eps" || ignores_use_artboards(format)) && !value.is_boolean(),
             "selectedOnly" => matches!(format, "dxf" | "dwg") && !value.is_boolean(),
             _ => false,
         }
@@ -1281,7 +1437,7 @@ pub struct ScreenExportPreset {
 
 /// What a preset keeps: the formats, their settings, the naming and the folders; not which art
 /// (it changes with the document) nor where to (unless given).
-pub const PRESET_KEYS: [&str; 15] = [
+pub const PRESET_KEYS: [&str; 16] = [
     "formats",
     "settings",
     "preset",
@@ -1294,6 +1450,7 @@ pub const PRESET_KEYS: [&str; 15] = [
     "subfolders",
     "includeBleed",
     "includeArtboardFill",
+    "artboardSize",
     "antiAlias",
     "folder",
     "fullDocument",
@@ -1596,7 +1753,7 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
 /// `settings` (a document's export settings) with export preset `name` applied as the Asset
 /// Export panel applies one: its formats (or mobile/density `preset`), its format settings over
 /// the ones there, its prefix (none when it has none), its folders (`folders`, or `subfolders`)
-/// with Create Sub-folders on for a folder per row, and its anti-aliasing.
+/// with Create Sub-folders on for a folder per row, its anti-aliasing and its Use Artboard Size.
 pub(crate) fn with_export_preset(s: &Session, cmd: &str, settings: &mut Map<String, Value>, name: &str) -> Result<()> {
     let preset = find_preset(s, name).ok_or_else(|| bad(cmd, format!("no export preset `{name}` (see document.exportPresets.list)")))?.settings;
     if let Some(formats) = preset.get("formats") {
@@ -1638,6 +1795,9 @@ pub(crate) fn with_export_preset(s: &Session, cmd: &str, settings: &mut Map<Stri
     }
     if let Some(aa) = preset.get("antiAlias") {
         settings.insert("antiAlias".into(), aa.clone());
+    }
+    if let Some(on) = preset.get("artboardSize").filter(|v| v.is_boolean()) {
+        settings.insert("artboardSize".into(), on.clone());
     }
     Ok(())
 }
@@ -1684,7 +1844,7 @@ fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, ungro
 /// Include Bleed grew the artboard (`grown`), the artboard already holds the bleed, so the document
 /// is written with a bleed of 0: opened again, its pages are not grown by the bleed a second time.
 /// An asset, a layer, a selection or Full Document keeps all the art it holds, its template
-/// sublayers included. The writer of a legacy `.ai` file leaves out what is off the page.
+/// sublayers included; with Use Artboard Size only the art on the artboard. The writer of a legacy `.ai` file leaves out what is off the page.
 fn board_document(item: &Item, grown: bool) -> Document {
     let mut d = single_artboard(&item.doc, item.region, &item.name);
     if let (Some(a), Some(from)) = (d.artboards.first_mut(), item.doc.artboards.get(item.artboard.unwrap_or(0))) {
@@ -1692,7 +1852,8 @@ fn board_document(item: &Item, grown: bool) -> Document {
     }
     if item.alone || item.every_artboard.is_some() {
         (d.last_view, d.layers_open) = (None, None);
-    } else {
+    }
+    if item.on_artboard() {
         super::save::keep_art_on(&mut d, item.region, item.drawn.get_or_init(|| super::save::DrawnBoxes::of(&item.doc)));
     }
     if grown && item.every_artboard.is_none() {
@@ -1726,8 +1887,10 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     let selection = o.selection_mode()?;
     let selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
     let original = s.doc()?.doc.clone();
-    // Include Bleed: each artboard grown by the document's bleed.
-    let grown = o.include_bleed && original.setup.has_bleed();
+    // Include Bleed: each artboard grown by the document's bleed. The files of assets, layers and a
+    // selection have the bounds of their art, or with Use Artboard Size those of the artboard as it is.
+    let pieces = o.assets.is_some() || o.layers.is_some() || o.selection.is_some();
+    let grown = o.include_bleed && original.setup.has_bleed() && !pieces;
     let doc = if grown {
         let mut d = (*original).clone();
         for a in &mut d.artboards {
@@ -1738,14 +1901,16 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         original.clone()
     };
     // A PDF page of an artboard keeps the artboard as its TrimBox and puts its row's bleed around
-    // it once: it is written from the document with the artboards as they are. Assets, layers and
-    // a selection are written on a page of their own bounds, which Include Bleed doesn't grow.
-    let ungrown = (grown && o.assets.is_none() && o.layers.is_none() && o.selection.is_none()).then_some(original);
+    // it once: it is written from the document with the artboards as they are.
+    let ungrown = grown.then_some(original);
     let trim_inner_lobes = trims_inner_lobes();
     let type_edges = s.prefs.warn_type_over_artboard_edge;
     let base = crate::cmd::links::LinkBase::of(s.doc()?);
-    let (items, crop_lobe_fallback) =
-        with_trim_inner_lobes(trim_inner_lobes, || with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, &rows, Some(base))));
+    let ((items, crop_lobe_fallback), opened_clips) = with_trim_inner_lobes(trim_inner_lobes, || {
+        crate::cmd::rasterfx::with_opened_clip_warning(|| {
+            with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, &rows, Some(base)))
+        })
+    });
     let items = items?;
     for row in &rows {
         let regions = items.iter().filter(|item| !item.is_empty_in(row)).map(|item| item.for_row(row).1);
@@ -1848,6 +2013,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         trim_inner_lobes,
         type_edges,
         crop_lobe_fallback,
+        opened_clips,
         hidden: None,
         ungrown,
         link_paths,
@@ -1939,6 +2105,7 @@ impl<'a> FileNamer<'a> {
             empty: Vec::new(),
             every_artboard: None,
             alone: item.alone,
+            frame: item.frame,
             drawn: Default::default(),
         });
         let (sub, file) = naming.file(document.as_ref().unwrap_or(item), index, self.files, r);
@@ -1970,6 +2137,8 @@ pub struct ScreenExport {
     type_edges: bool,
     /// Whether evaluating art for a crop kept a stroke's inner lobes.
     crop_lobe_fallback: bool,
+    /// The warning when a crop was measured with clipping paths open.
+    opened_clips: Option<&'static str>,
     /// The export folder and the name the request that prepared the export may see it by, when the
     /// folder came from the `exportPreset` and is outside that request's read roots: the reply and
     /// the errors of [`ScreenExport::write`] name it as [`export_for_screens`] does.
@@ -2034,6 +2203,7 @@ impl ScreenExportSettings {
         let mut settings = p.as_object()?.clone();
         settings.remove("zip");
         settings.remove("assets");
+        settings.remove("layers");
         settings.remove("acknowledgeLoss");
         remove_passwords(&mut settings);
         let first_folders = first_folders(&s.prefs);
@@ -2167,7 +2337,19 @@ fn zip_name(naming: &Naming) -> String {
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
-    let ScreenExport { o, mut rows, naming, items, unused, crop_lobe_fallback, ungrown, link_paths, document_fonts: _document_fonts, .. } = export;
+    let ScreenExport {
+        o,
+        mut rows,
+        naming,
+        items,
+        unused,
+        crop_lobe_fallback,
+        opened_clips,
+        ungrown,
+        link_paths,
+        document_fonts: _document_fonts,
+        ..
+    } = export;
     let base = crate::cmd::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
     let many_colors = share_pens(&mut rows, &items, base)?;
     let folder = o.folder.as_deref().filter(|f| !f.is_empty());
@@ -2183,19 +2365,35 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     if crop_lobe_fallback {
         add_note(&mut notes, Note::loss(STROKE_OUTLINE_LOBES));
     }
+    if let Some(warning) = opened_clips {
+        add_note(&mut notes, Note::loss(warning));
+    }
     if many_colors {
         add_note(&mut notes, Note::loss(MANY_COLORS));
+    }
+    if items.iter().any(|item| item.frame == Frame::NoArtboard) {
+        add_note(&mut notes, Note::setting(OFF_ARTBOARDS));
+    }
+    // `null` leaves Preserve Editing to the PDF settings, which can turn it on.
+    let editable = |r: &Row| match r.format.id {
+        "pdf" => r.options["preserveEditing"] != false,
+        "svg" | "svgz" => r.options["preserveEditing"] == true || r.options["svg"]["preserveEditing"] == true,
+        id => UNCUT_FORMATS.contains(&id),
+    };
+    let uncut = |r: &Row| editable(r) && items.iter().any(|item| item.crosses_artboard_in(r));
+    if rows.iter().any(uncut) {
+        add_note(&mut notes, Note::setting(PAST_ARTBOARD));
     }
     // The document a PDF row writes: with Include Bleed, the artboards as they are.
     let pdf_doc = ungrown.as_deref();
     // A PDF page of an artboard has the artboard as its trim, with or without Include Bleed. A
     // page of its art's bounds has every object at its edge: it doesn't say whether art stops
     // short of the bleed.
-    let artboard_page = o.assets.is_none() && o.layers.is_none() && o.selection.is_none();
-    let mut write = |doc: &Document, format: &str, options: &Value| -> Result<(Vec<u8>, Vec<vectorcraft_svg::LinkedImage>)> {
+    let artboard_page = |item: &Item, r: &Row| !item.alone || matches!(item.frame_in(r), Frame::Artboard { .. });
+    let mut write = |on_page: bool, doc: &Document, format: &str, options: &Value| -> Result<(Vec<u8>, Vec<vectorcraft_svg::LinkedImage>)> {
         // The steps are the files: an encoder's own steps (artboards, pages) are not reported.
         let file = vectorcraft_doc::cancel::quiet(|| super::encode::encode_with_images(doc, format, options, base))?;
-        for n in file.notes.into_iter().filter(|n| artboard_page || !super::pdf::is_short_of_bleed(&n.text)) {
+        for n in file.notes.into_iter().filter(|n| on_page || !super::pdf::is_short_of_bleed(&n.text)) {
             add_note(&mut notes, n);
         }
         Ok((file.bytes, file.images))
@@ -2215,15 +2413,16 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
             step += 1;
             let Some(name) = namer.next(&mut out, index, item, r) else { continue };
             let single = artboards.as_ref().filter(|_| r.format.id == "pdf");
+            let on_page = artboard_page(item, r);
             let (bytes, images) = if let Some(boards) = single {
                 let mut options = r.options.clone();
                 options["range"] = json!(boards.iter().map(|b| (b + 1).to_string()).collect::<Vec<_>>().join(", "));
-                write(pdf_doc.unwrap_or(&item.doc), "pdf", &options)?
+                write(on_page, pdf_doc.unwrap_or(&item.doc), "pdf", &options)?
             } else if let (Some(all), "pdf") = (&item.every_artboard, r.format.id) {
                 // One page per artboard.
                 let mut options = r.options.clone();
                 options["range"] = json!("all");
-                write(pdf_doc.unwrap_or(all), "pdf", &options)?
+                write(on_page, pdf_doc.unwrap_or(all), "pdf", &options)?
             } else if r.whole_document() && item.artboard.is_some() {
                 let b = item.artboard.unwrap_or(0);
                 let d = board_docs
@@ -2236,7 +2435,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 if r.format.id == "eps" {
                     options["useArtboards"] = json!(true);
                 }
-                write(&d, r.format.id, &options)?
+                write(on_page, &d, r.format.id, &options)?
             } else {
                 let (art, region) = item.for_row(r);
                 let doc = if r.format.id == "pdf" { pdf_doc.unwrap_or(art) } else { art };
@@ -2244,11 +2443,12 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 if r.format.raster {
                     options[HELD_BYTES] = json!(out.kept_bytes());
                 }
-                // A drawing of an artboard holds the art over that artboard, as its other files do.
-                if matches!(r.format.id, "dxf" | "dwg") && !item.alone && item.every_artboard.is_none() {
+                // A drawing of an artboard holds the art over that artboard, as its other files do, and so does one of an
+                // asset, a layer or a selection that has the size of its artboard.
+                if matches!(r.format.id, "dxf" | "dwg") && item.on_artboard() {
                     options["useArtboards"] = json!(true);
                 }
-                write(doc, r.format.id, &options)?
+                write(on_page, doc, r.format.id, &options)?
             };
             let sub = name.rsplit_once('/').map_or(String::new(), |(sub, _)| format!("{sub}/"));
             let images: Vec<(String, _)> = images.into_iter().map(|image| (format!("{sub}{}", image.name), image.bytes)).collect();
@@ -2352,6 +2552,7 @@ pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String
         empty: Vec::new(),
         every_artboard: None,
         alone: item.alone,
+        frame: item.frame,
         drawn: Default::default(),
     });
     let (sub, file) = naming.file(document.as_ref().unwrap_or(item), 0, 0, r);
@@ -2406,30 +2607,42 @@ fn items(
     rows: &[Row],
     art: Option<crate::cmd::links::LinkBase<'_>>,
 ) -> Result<Vec<Item>> {
-    // The objects of a layer that are cut out for its file.
-    let layer_art = |id: u64| {
-        let mut art = vec![];
-        crate::cmd::assets::art_under(doc, NodeId(id), &mut art);
-        art
-    };
     // Without the Full Document or artboards, the crops of the objects cut out.
     let cut_out: Option<Vec<NodeId>> = match (&o.assets, &o.layers) {
         _ if art.is_none() || o.full_document => None,
         (Some(ids), _) => Some(ids.iter().filter_map(|id| doc.asset(*id)).flat_map(|a| a.nodes.iter().copied()).collect()),
-        (None, Some(ids)) => Some(ids.iter().flat_map(|id| layer_art(*id)).collect()),
+        (None, Some(ids)) => Some(ids.iter().flat_map(|id| layer_art(doc, *id)).collect()),
         (None, None) => selection.map(|_| selected.to_vec()),
     };
     let crops = art.zip(cut_out).map(|(base, ids)| OutputCrops::of(doc, &ids, base));
     // The art of `ids` alone, as an item named `name`, cut once for each crop the rows need in
-    // which it shows something.
+    // which it shows something. With Use Artboard Size every crop uses the artboard of the
+    // picture crop when there is one.
     let kinds = crop_kinds(rows);
     let cuts_of = |ids: &[NodeId], name: &str| -> Vec<Cut> {
         let Some(crops) = &crops else {
-            return vec![Cut { kind: CropKind::Art, doc: doc.clone(), region: Rect::ZERO }];
+            return vec![Cut { kind: CropKind::Art, doc: doc.clone(), region: Rect::ZERO, frame: Frame::Own }];
         };
         let ids = doc.paint_order(ids.iter().copied());
-        let cut = |kind: &CropKind| crops.isolated_as(&ids, name, *kind).map(|(d, region)| Cut { kind: *kind, doc: Arc::new(d), region });
-        kinds.iter().filter_map(cut).collect()
+        let mut home =
+            if o.artboard_size && !kinds.contains(&CropKind::Art) { crops.crop(&ids).map(|art| home_board(doc, crops, &ids, art)) } else { None };
+        let mut cuts = vec![];
+        for kind in &kinds {
+            let mut frame = Frame::Own;
+            let page = |art: Rect| {
+                if !o.artboard_size {
+                    return None;
+                }
+                let board = *home.get_or_insert_with(|| home_board(doc, crops, &ids, art));
+                let past = |board: Rect| [board.x0 - art.x0, board.y0 - art.y0, art.x1 - board.x1, art.y1 - board.y1];
+                let crosses = |board: Rect| past(board).iter().any(|by| *by > 1e-6);
+                frame = board.map_or(Frame::NoArtboard, |board| Frame::Artboard { crosses: crosses(board) });
+                board
+            };
+            let Some((d, region)) = crops.isolated_on(&ids, name, *kind, page) else { continue };
+            cuts.push(Cut { kind: *kind, doc: Arc::new(d), region, frame });
+        }
+        cuts
     };
     // The same for a file of every row: `None` when one of the crops shows nothing.
     let alone = |ids: &[NodeId], name: &str| Some(cuts_of(ids, name)).filter(|cuts| crops.is_none() || cuts.len() == kinds.len());
@@ -2455,11 +2668,11 @@ fn items(
         for kind in crop_kinds(rows) {
             let only_pdf = || kind == CropKind::Art && rows.iter().all(|r| r.format.id == "pdf" || CropKind::of(r.format.id) != kind);
             let Some(base) = art.filter(|_| !only_pdf()) else {
-                cuts.push(Cut { kind, doc: doc.clone(), region: Rect::ZERO });
+                cuts.push(Cut { kind, doc: doc.clone(), region: Rect::ZERO, frame: Frame::Own });
                 continue;
             };
             let region = measured(kind, base).ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
-            cuts.push(Cut { kind, doc: Arc::new(single_artboard(doc, region, &doc.title)), region });
+            cuts.push(Cut { kind, doc: Arc::new(single_artboard(doc, region, &doc.title)), region, frame: Frame::Own });
         }
         let name = filename.to_string();
         let stem = safe_file_name(&name);
@@ -2486,7 +2699,9 @@ fn items(
         for id in ids {
             let layer = doc.node(NodeId(*id)).filter(|n| n.is_layer()).ok_or_else(|| bad(C, format!("no layer {id} (see layer.list)")))?;
             let name = layer.display_name();
-            let cuts = alone(&layer_art(*id), &name).ok_or_else(|| bad(C, format!("layer `{name}` has no art to export")))?;
+            let art = layer_art(doc, *id);
+            let cuts = if shows_any(doc, &art) { alone(&art, &name) } else { None };
+            let cuts = cuts.ok_or_else(|| bad(C, format!("layer `{name}` has no art to export")))?;
             pieces.push((name, cuts, Vec::new()));
         }
         if pieces.is_empty() {
@@ -2536,7 +2751,19 @@ fn items(
             let name = a.map(|a| a.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| stem.clone());
             let (region, drawn) = (a.map_or(Rect::ZERO, |a| a.rect), drawn.clone());
             let (cuts, empty) = (Vec::new(), Vec::new());
-            Item { name, stem, doc: doc.clone(), artboard: Some(b), region, cuts, empty, every_artboard: None, alone: false, drawn }
+            Item {
+                name,
+                stem,
+                doc: doc.clone(),
+                artboard: Some(b),
+                region,
+                cuts,
+                empty,
+                every_artboard: None,
+                alone: false,
+                frame: Frame::Own,
+                drawn,
+            }
         })
         .collect())
 }
@@ -2547,12 +2774,12 @@ fn item_of(name: String, stem: String, mut cuts: Vec<Cut>, empty: Vec<RowArt>) -
     if cuts.is_empty() {
         return None;
     }
-    let Cut { doc, region, .. } = cuts.remove(0);
-    Some(Item { name, stem, doc, artboard: Some(0), region, cuts, empty, every_artboard: None, alone: true, drawn: Default::default() })
+    let Cut { doc, region, frame, .. } = cuts.remove(0);
+    Some(Item { name, stem, doc, artboard: Some(0), region, cuts, empty, every_artboard: None, alone: true, frame, drawn: Default::default() })
 }
 
-/// Keep the params of a successful export in the document (without `zip`, a delivery detail,
-/// `assets`, a choice of art, and `acknowledgeLoss`, which holds for one export), so the dialog reopens on them.
+/// Keep the params of a successful export in the document (without `zip`, a delivery detail, `assets` and
+/// `layers`, choices of art, and `acknowledgeLoss`, which holds for one export), so the dialog reopens on them.
 fn remember(s: &mut Session, p: &Value) {
     if let Some(settings) = ScreenExportSettings::prepare(s, p) {
         settings.remember(s);

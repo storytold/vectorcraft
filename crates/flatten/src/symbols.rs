@@ -176,7 +176,9 @@ pub fn expands_as_drawn(inst: &Node) -> bool {
 /// a Repeat and the outlines of type. The copies of raised members in drawn art keep their marks inside
 /// a compound shape or a Pathfinder effect ([`crate::intertwine::marks_around`]). With `incomplete`, an
 /// instance stays when a geometry effect in the art drawn for it could not be applied in full, which
-/// `incomplete` is set for. → whether it was replaced; `None` when it does not fit.
+/// `incomplete` is set for. The connectors in drawn art keep their paths and the attachments whose
+/// ports the art has at their ends ([`Document::reid_drawn_with_connectors`]). → whether it was
+/// replaced; `None` when it does not fit.
 pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64, incomplete: Option<&mut bool>) -> Result<Option<bool>> {
     let Some(inst) = d.node(id).cloned() else { return Ok(Some(false)) };
     let bound = expanded_bound(d, &inst);
@@ -199,7 +201,9 @@ pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64, incom
     vectorcraft_render::effects::settle_object_pieces(d, &mut art, crate::in_clipping_path(d, id));
     let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
     *left = rest;
-    let art = Node { id, visible: inst.visible, locked: inst.locked, ..d.reid(&art) };
+    let mut art = d.reid_drawn_with_connectors(art, id);
+    art.visible = inst.visible;
+    art.locked = inst.locked;
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = art;
     note_dropped(wrap_dropped);
     Ok(Some(true))

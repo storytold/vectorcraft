@@ -250,7 +250,15 @@ fn with_hooks_for<R>(doc: Option<&Document>, origin: Vec2, visible_only: bool, f
     // Is the art of a pattern's tile being evaluated? The fill that places the tile is rebased already.
     let in_tile = Cell::new(false);
     let here = || if in_tile.get() { Vec2::ZERO } else { origin };
-    let outline = |n: &Node| outline_rebased(doc, n, here());
+    let outline = |n: &Node| {
+        let mut art = outline_rebased(doc, n, here())?;
+        // The effects of what an instance in perspective shows run on the flat art, before its plane.
+        if n.projection().is_some() && matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::group::holds_undrawn(&art) {
+            crate::group::instance_members_as_drawn(doc, n, &mut art);
+        }
+        crate::marks::mark_bent_instance(n, &mut art);
+        Some(art)
+    };
     let tiles = |name: &str, xf: Affine, region: Rect, art: TileArt| {
         let art = |n: &Node| {
             let outer = in_tile.replace(true);
@@ -1186,7 +1194,7 @@ mod tests {
 
     /// A gradient that the art of an instance in perspective fits to its box fits the box of what the
     /// envelope makes of it, at the angle of the plane, also in an envelope in the envelope and after a
-    /// geometry effect that the envelope bends. One placed in the art stays where the plane draws it.
+    /// geometry effect, which runs before the plane. One placed in the art stays where the plane draws it.
     #[test]
     fn envelopes_move_the_fitted_gradients_of_an_instance_in_perspective_with_its_art() {
         use vectorcraft_doc::color::{Gradient, GradientGeom, GradientKind, GradientPaint};
@@ -1229,7 +1237,9 @@ mod tests {
                     marked.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
                 }
                 let doc = doc_with_symbols(vec![("Shaded", Node::group(NodeId(30), vec![Arc::new(marked)]))]);
-                let mut art = projected(outline_object(Some(&doc), &instance(10, "Shaded")).unwrap());
+                let mut flat = outline_object(Some(&doc), &instance(10, "Shaded")).unwrap();
+                crate::group::members_as_drawn(Some(&doc), &mut flat);
+                let mut art = projected(flat);
                 if !placed {
                     fit(&mut art);
                 }
@@ -1431,9 +1441,9 @@ mod tests {
         };
         let ids = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
         let offset = "path.offsetPath";
-        // Revolve builds the solid of an object that also has Extrude & Bevel.
+        // Revolve builds the solid of an object that also has Extrude & Bevel, which then draws nothing.
         let group = with(&[(crate::EXTRUDE, true), (offset, true), ("pathfinder.add", true), (crate::REVOLVE, true), ("distort.zigZag", true)]);
-        assert_eq!(ids(&group), [crate::EXTRUDE, crate::REVOLVE, "distort.zigZag"]);
+        assert_eq!(ids(&group), [crate::REVOLVE, "distort.zigZag"]);
         let [flat] = group.children().expect("a group").as_slice() else { panic!("one instance") };
         assert_eq!(ids(flat), [offset]);
 
@@ -1638,8 +1648,8 @@ mod tests {
     }
 
     /// The pieces of [`envelopes_keep_the_fills_of_a_path_apart_that_its_pathfinder_effect_leaves_alone`]
-    /// stay apart in flat art drawn on a plane for a 3D effect, and the Pathfinder effect of a path
-    /// with a 3D effect on a fill goes on the piece with it, whose faces it combines.
+    /// stay apart in flat art drawn on a plane, and the Pathfinder effect of a path with a 3D effect on
+    /// a fill goes on the piece with it, whose faces it combines.
     #[test]
     fn the_pieces_of_a_path_on_a_plane_keep_its_pathfinder_effect_for_faces_only() {
         let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
@@ -1653,7 +1663,7 @@ mod tests {
         let combines = |n: &Node| n.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id));
 
         let mut flat = Node::group(NodeId(30), vec![Arc::new(united.clone())]);
-        assert!(crate::reshape::draw_instance_on_plane(None, &mut flat, PLANE, &crate::reshape::SymbolNodes::default()));
+        assert!(crate::reshape::draw_instance_on_plane(None, &mut flat, PLANE, &crate::reshape::SymbolNodes::default(), false));
         assert!(boxes(&flat).len() > 1, "the fills are objects of their own");
         flat.walk(&mut |n| assert!(!crate::group::has_pathfinder(n), "{n:?}"));
 
@@ -1695,8 +1705,26 @@ mod tests {
         }
     }
 
+    /// The Offset Path of a group in the symbol of an instance in perspective runs before the plane draws the
+    /// group in an envelope: the 25 pt square grows to 35 pt first.
+    #[test]
+    fn envelopes_bend_the_effect_of_a_group_as_the_plane_draws_it() {
+        let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut grown = Node::group(NodeId(30), vec![Arc::new(square(31, look()))]);
+        let params = serde_json::json!({"offset": 5});
+        grown.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+        let doc = doc_with_symbols(vec![("Grown", Node::group(NodeId(29), vec![Arc::new(grown)]))]);
+        let whole = Node::path(NodeId(31), shapes::rectangle(Rect::new(0.0, 0.0, 35.0, 35.0)), look());
+        for distort_appearance in [false, true] {
+            let options = EnvelopeOptions { distort_appearance, ..Default::default() };
+            let want = bent(&doc, projected(Node::group(NodeId(30), vec![Arc::new(whole.clone())])), options);
+            let got = bent(&doc, on_plane(instance(10, "Grown")), options);
+            assert_drawn_alike(&got, &want, &format!("distort appearance: {distort_appearance}"));
+        }
+    }
+
     /// The geometry effect of a painted clipping path in the symbol of an instance in perspective
-    /// reshapes its region and its stroke alike, both after the plane draws the path.
+    /// reshapes its region and its stroke alike, both before the plane draws the path.
     #[test]
     fn envelopes_clip_on_the_plane_where_the_stroke_of_the_clipping_path_is() {
         let mut clip = square(31, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
@@ -1704,8 +1732,9 @@ mod tests {
         clip.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
         let doc = doc_with_symbols(vec![("Clipped", clipping(clip))]);
         let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
-        let drawn = projected(outline_object(Some(&doc), &instance(10, "Clipped")).unwrap());
-        let want = bent(&doc, drawn, options);
+        let mut flat = outline_object(Some(&doc), &instance(10, "Clipped")).unwrap();
+        crate::group::members_as_drawn(Some(&doc), &mut flat);
+        let want = bent(&doc, projected(flat), options);
         let mut regions = 0;
         want.walk(&mut |n| regions += usize::from(n.clips()));
         assert_eq!(regions, 1, "the stroke is apart from the clip group: {want:?}");

@@ -9,7 +9,7 @@
 //! All three keep the object's coverage, so they paint nothing outside it. Their patterns lie in
 //! document space around the object's centre, as the Brush Strokes' and Texture filters' do.
 
-use craft_geom::Point;
+use craft_geom::{Affine, Point};
 
 use super::PixelSpace;
 use super::brushstrokes::{LEFT, MARGIN};
@@ -101,12 +101,20 @@ const TIDE: f64 = 4.0;
 /// that fall to the right, `stroke` (0..10) long, and streaked by the bristles; each pixel keeps its
 /// hue. The lightest tones of the object are lightened to full brightness by `intensity` (0..10), so
 /// they lose their detail, over a range that `highlight` (0..20) widens (see
-/// [`Canvas::highlights`]). Coverage is kept.
-pub(super) fn smudge_stick(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, stroke: f64, highlight: f64, intensity: f64) {
+/// [`Canvas::highlights`]). `turn` turns the strokes and streaks. Coverage is kept.
+pub(super) fn smudge_stick(
+    px: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    space: &PixelSpace,
+    (stroke, highlight, intensity): (f64, f64, f64),
+    turn: Affine,
+) {
     if ![stroke, highlight, intensity].iter().all(|v| v.is_finite()) {
         return;
     }
-    let (Some(place), Some(mut art)) = (Place::new(space, w, h), Canvas::new(px, w, h, space)) else { return };
+    // The object's bounds stay along the page's axes.
+    let (Some(place), Some(mut art)) = (Place::new(&space.carried(turn), w, h), Canvas::new(px, w, h, space)) else { return };
     let lift = art.highlights(&art.tone(), highlight);
     let intensity = (intensity / 10.0).clamp(0.0, 1.0) as f32;
     // Light specks go, but not dark lines as thin: the strokes widen those.

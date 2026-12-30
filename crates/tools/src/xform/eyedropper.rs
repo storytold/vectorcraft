@@ -1605,7 +1605,8 @@ impl Tool for EyedropperTool {
                 self.mesh_points = Arc::new(self.given_mesh_points.iter().copied().collect());
                 self.mesh_points_join_selection = false;
             }
-            "textSelection" => self.text_selection.set_option(key, value),
+            // `prevTool` comes with the characters from the Type tool, and goes back to it with them.
+            "textSelection" | "prevTool" => self.text_selection.set_option(key, value),
             _ => {}
         }
     }

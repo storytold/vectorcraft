@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater",
             ["Object", "Repeat"],
             None,
-            "{ids?: two or more outermost objects (one is enough with createMode all; default: the selection),boundary?: id (the path, compound path, text object or image the copies fill: type by its letters, which follow edits of the text, and an image by its frame), createMode?: largest|first|all (what the copies fill without boundary; largest: the outermost path, compound path, text object or image with the largest geometric bounds area, guides and text without a visible character excluded, backmost in a tie; first: the first of ids, or the object selected first; all: every object is repeated, on a new rectangle without paint, three steps of the grid wide and high around them; an error with boundary; default: prefs repeaterCreateMode; a saved step or a call from a running filter plug-in without it fills the largest path or compound path), data?: {format, geometry} (start from copied geometry even with repeaterLastSettings off; without data use the preference, or defaults in saved steps and calls from a running filter plug-in; listed defaults assume no starting settings; a hex grid in them is fitted to the shapes; call options apply over any start), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool (ZigZag and Waves with fixedSegments 0 then need a gap of at least 0.001 pt; Concentric, Spiral, Offset Spiral and Polygonal Spiral read radialOptions.gap), fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers (count is a target: a crowded boundary or the work limit can leave fewer copies), minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary (a boundary with several contours makes at most one ring), radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, sourceSelection?: together|cycle|random|backdrop (together), sourceSeed?: nonnegative 32-bit integer, extentW?, extentH?: pt (the cell; default: the shapes' size, scaled up with its proportions kept until the larger side is at least 1 pt, then a side under 0.01 pt raised to 0.01 pt; a side with no length gets 1 pt), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the default cell, even when extentW or extentH is given; extentW + spaceX and extentH + spaceY must each be above 0), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), hexGrid?: none|auto|hexByRow|hexByColumn (none; the others fit the cell to the shapes, with symbol instances measured by their artwork, keeping their proportions inside extentW and extentH, and set the spaces and shifts for an even gap around each hexagon; auto is by row for a cell at least as tall as it is wide, otherwise by column; an error with a different spaceX, spaceY, shiftX or shiftY, or with fixedTileCount), hexGap?: pt between the tiles of a hex grid (above minus the cell's width by row or height by column; 0; needs hexGrid), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), copyRotation?: deg clockwise (turns every copy about its own center; -360..360 inclusive; 0), fixedTileCount?: bool (a whole number of cells across and down the boundary), resizeChangesCount?: bool (a stretch changes the number of copies instead of scaling them, as object.transform's repeaterExtent, with Grid geometry and no template; default: the starting settings', else prefs repeaterResizeChangesCount; a saved step or a call from a running filter plug-in with neither leaves the Repeater without one), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true, or false with createMode all; true: clip the copies to the boundary; false: draw whole copies whose centers are inside it), distorted?: bool (false, apply the boundary's shape effects to the repeated content), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % 0..1000 (20, 100; outside it: an error), rotateByTone?: bool (false), toneRotation?: deg clockwise -360..360 (45; outside it: an error)} make a Repeater that arranges copies of the shapes in the boundary. If the default Grid without a hex grid reaches the 100,000-copy limit or runs out of layout work, VectorCraft tries a minimum of 1 pt per cell side with gaps of a quarter of that side → {id}",
+            "{ids?: two or more outermost objects (one is enough with createMode all; default: the selection),boundary?: id (the path, compound path, text object or image the copies fill: type by its letters, which follow edits of the text, and an image by its frame), createMode?: largest|first|all (what the copies fill without boundary; largest: the outermost path, compound path, text object or image with the largest geometric bounds area, guides and text without a visible character excluded, backmost in a tie; first: the first of ids, or the object selected first; all: every object is repeated, on a new rectangle without paint, three steps of the grid wide and high around them; an error with boundary; default: prefs repeaterCreateMode; a saved step or a call from a running filter plug-in without it fills the largest path or compound path), data?: {format, geometry} (start from copied geometry even with repeaterLastSettings off; without data use the preference, or defaults in saved steps and calls from a running filter plug-in; listed defaults assume no starting settings; a hex grid in them is fitted to the shapes; call options apply over any start), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool (ZigZag and Waves with fixedSegments 0 then need a gap of at least 0.001 pt; Concentric, Spiral, Offset Spiral and Polygonal Spiral read radialOptions.gap), fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers (count is a target: a crowded boundary or the work limit can leave fewer copies), minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary (a boundary with several contours makes at most one ring), radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, sourceSelection?: together|cycle|random|backdrop (together), sourceSeed?: nonnegative 32-bit integer, extentW?, extentH?: pt (the cell; default: the shapes' size, scaled up with its proportions kept until the larger side is at least 1 pt, then a side under 0.01 pt raised to 0.01 pt; a side with no length gets 1 pt), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the default cell, even when extentW or extentH is given; extentW + spaceX and extentH + spaceY must each be above 0), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), hexGrid?: none|auto|hexByRow|hexByColumn|matchShape (none; the others fit the cell to the shapes, with symbol instances measured by their artwork, keeping their proportions inside extentW and extentH, and set the spaces and shifts for an even gap around each hexagon; auto is by row for a cell at least as tall as it is wide, otherwise by column; matchShape sets angle from the edges of the one closed regular hexagon among ids, an error for other shapes or with a different angle; an error with a different spaceX, spaceY, shiftX or shiftY, or with fixedTileCount), hexGap?: pt between the tiles of a hex grid (above minus the cell's width by row or height by column; 0; needs hexGrid), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), copyRotation?: deg clockwise (turns every copy about its own center; -360..360 inclusive; 0), fixedTileCount?: bool (a whole number of cells across and down the boundary), resizeChangesCount?: bool (a stretch changes the number of copies instead of scaling them, as object.transform's repeaterExtent, with Grid geometry and no template; default: the starting settings', else prefs repeaterResizeChangesCount; a saved step or a call from a running filter plug-in with neither leaves the Repeater without one), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true, or false with createMode all; true: clip the copies to the boundary; false: draw whole copies whose centers are inside it), distorted?: bool (false, apply the boundary's shape effects to the repeated content), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % 0..1000 (20, 100; outside it: an error), rotateByTone?: bool (false), toneRotation?: deg clockwise -360..360 (45; outside it: an error)} make a Repeater that arranges copies of the shapes in the boundary. If the default Grid without a hex grid reaches the 100,000-copy limit or runs out of layout work, VectorCraft tries a minimum of 1 pt per cell side with gaps of a quarter of that side → {id}",
             has_selection,
             make
         ),
@@ -1074,10 +1074,12 @@ fn hex_source(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Document, cmd: &str)
     spec.repeater_source_bounds(grid, doc).ok_or_else(|| bad(cmd, "the shapes have no size to fit a hex grid to, or are too complex to measure"))
 }
 
-/// Fits a hex grid to the source artwork inside its current cell and updates the spacing. A grid without a hex grid
-/// stays as it is.
+/// Fits a hex grid to the source artwork inside its current cell and updates the spacing. One that matches the angle of
+/// its hexagon reads that angle again, and becomes automatic when the artwork is not one regular hexagon. A grid without
+/// a hex grid stays as it is.
 fn fit_hex_cell(spec: &RepeatSpec, geometry: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<()> {
     if geometry.hex.is_some() {
+        geometry.match_hexagon(spec.hexagon_angle());
         let source = hex_source(spec, geometry, doc, cmd)?;
         let scale = geometry.cell_scale(source);
         if !geometry.fit_cell(source, true, true, scale) {
@@ -1095,13 +1097,40 @@ fn hex_choice(p: &Value, cmd: &str) -> Result<Option<Option<HexLayout>>> {
         Some(v) if v == "none" => Ok(Some(None)),
         Some(v) => serde_json::from_value(v.clone())
             .map(|layout| Some(Some(layout)))
-            .map_err(|_| bad(cmd, "hexGrid must be none, auto, hexByRow or hexByColumn")),
+            .map_err(|_| bad(cmd, "hexGrid must be none, auto, hexByRow, hexByColumn or matchShape")),
     }
+}
+
+/// Turn `n` to the hexagon that `spec` repeats when its hex grid matches the shape's angle. `chosen` says that the call
+/// `p` picks that layout: shapes that are not one regular hexagon, and an `angle` other than the hexagon's, are then
+/// errors. Without it, such shapes or an angle that differs from the one of `old` make the hex grid automatic.
+/// Another geometry than Grid keeps its angle, and the match then waits for the Grid geometry.
+fn match_hex_angle(p: &Value, old: &RepeaterGrid, n: &mut RepeaterGrid, spec: &RepeatSpec, chosen: bool, cmd: &str) -> Result<()> {
+    if n.hex.is_none_or(|hex| hex.layout != HexLayout::MatchShape) {
+        return Ok(());
+    }
+    let mut angle = spec.hexagon_angle();
+    if chosen && angle.is_none() {
+        return Err(bad(cmd, "hexGrid matchShape needs one shape to repeat, a closed regular hexagon with straight edges"));
+    }
+    if n.geometry != RepeaterGeometry::Grid {
+        return Ok(());
+    }
+    let turned = if chosen { given(p, "angle").is_some() } else { n.angle != old.angle };
+    if turned && angle.is_some_and(|angle| !n.has_hexagon_angle(angle)) {
+        if chosen {
+            return Err(bad(cmd, "hexGrid matchShape sets angle: leave it out, or set hexGrid to auto"));
+        }
+        angle = None;
+    }
+    n.match_hexagon(angle);
+    Ok(())
 }
 
 /// Set the hex grid of `n`, which holds the other options `p` gives on `old`, a layout of `spec`.
 /// Turning it on, or changing its gap, the cell or the frame the art is measured in, fits the cell to
-/// the art and works out Space and Shift. A different Space or Shift, or Fixed Tile Count, turns it off.
+/// the art and works out Space and Shift, after reading the angle of a hexagon it matches
+/// ([`match_hex_angle`]). A different Space or Shift, or Fixed Tile Count, turns it off.
 fn apply_hex(p: &Value, old: &RepeaterGrid, n: &mut RepeaterGrid, spec: &RepeatSpec, doc: &Document, cmd: &str) -> Result<()> {
     let chosen = hex_choice(p, cmd)?;
     let gap = given(p, "hexGap").map(|_| number_or(p, "hexGap", 0.0, cmd)).transpose()?;
@@ -1114,7 +1143,7 @@ fn apply_hex(p: &Value, old: &RepeaterGrid, n: &mut RepeaterGrid, spec: &RepeatS
         if gap.is_some() {
             return Err(bad(
                 cmd,
-                "hexGap needs a hex grid: set hexGrid to auto, hexByRow or hexByColumn, and leave out spaces, shifts and fixedTileCount",
+                "hexGap needs a hex grid: set hexGrid to auto, hexByRow, hexByColumn or matchShape, and leave out spaces, shifts and fixedTileCount",
             ));
         }
         n.turn_hex_off();
@@ -1131,6 +1160,7 @@ fn apply_hex(p: &Value, old: &RepeaterGrid, n: &mut RepeaterGrid, spec: &RepeatS
     }
     let gap = gap.unwrap_or_else(|| old.hex.map_or(0.0, |hex| hex.gap));
     n.hex = Some(HexGrid { layout, gap });
+    match_hex_angle(p, old, n, spec, chosen.is_some(), cmd)?;
     // The copies keep the size they have in the old cell, measured as the old layout measures the shapes.
     let scale = old.cell_scale(hex_source(spec, old, doc, cmd)?);
     if !n.fit_cell(hex_source(spec, n, doc, cmd)?, sets("extentW"), sets("extentH"), scale) {

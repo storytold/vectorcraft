@@ -1,6 +1,9 @@
 use super::drawn::{DrawnPlace, DrawnSearch};
+use super::filter_box::{raster_paint_box, with_live_brush_art, without_template_layers};
 use super::glow::inner_glow_filter;
-use super::nodes::{MASK, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width};
+use super::nodes::{
+    MASK, MAX_SYMBOL_NEST, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
+};
 use super::outlined::{EffectGroup, ListedFx};
 use super::output::sanitize_id;
 use super::text::extra_decimals;
@@ -10,7 +13,7 @@ use super::{
     Writer, Written, WrittenPattern, WrittenShape, base64_encode, blend_css, css, fmt_num, stroke,
 };
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use vectorcraft_color::{Freeform, cms::Model};
 use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::contour_corners::region_box;
@@ -18,6 +21,74 @@ use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, NESTED_WARNING};
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 use vectorcraft_doc::{NodeKind, PatternDef, StandIn, SymbolBoxes};
+use vectorcraft_effects::{TILES_TOO_DETAILED, TileWork, TileWriter, TypeStrokes};
+
+/// The warning for a pattern whose period takes more tile positions than a fill places.
+const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color";
+
+/// A pattern where it is painted: its address and the coefficients of its transform.
+type PlacedPattern = (usize, [u64; 6]);
+
+/// What the `<pattern>` defs that count may still hold, and the room kept for those that a filter was
+/// chosen for before they are written.
+#[derive(Debug, Default)]
+pub(super) struct PeriodRoom {
+    work: TileWork,
+    /// What was taken for each def that isn't written yet.
+    ahead: BTreeMap<PlacedPattern, usize>,
+    /// The sum of `ahead`.
+    kept: usize,
+}
+
+impl PeriodRoom {
+    /// Whether there is room for the def of `placed`, which `reserve` takes unless it is kept already.
+    /// With `ahead` it is kept for the def, and else used for it. A def that finds no room gets what is
+    /// kept for others, so that art looked at but never written leaves no def without room.
+    fn take(&mut self, placed: PlacedPattern, ahead: bool, mut reserve: impl FnMut(&mut TileWork) -> bool) -> bool {
+        if ahead && self.ahead.contains_key(&placed) {
+            return true;
+        }
+        if !ahead && let Some(size) = self.ahead.remove(&placed) {
+            self.kept -= size;
+            return true;
+        }
+        let before = self.work.left();
+        if reserve(&mut self.work) {
+            if ahead {
+                let size = before - self.work.left();
+                self.ahead.insert(placed, size);
+                self.kept += size;
+            }
+            return true;
+        }
+        if ahead || self.kept == 0 {
+            return false;
+        }
+        self.work.give_back(before + self.kept);
+        let fits = reserve(&mut self.work);
+        if fits {
+            self.ahead.clear();
+            self.kept = 0;
+        } else {
+            self.work.give_back(before);
+        }
+        fits
+    }
+}
+
+/// Which of the defs `written` for one placement of a pattern serves art in `nest` pattern tiles, in an
+/// opacity mask when `in_mask`, with clips as fine as `stretch` ([`Writer::clip_stretch`]) and images of
+/// `sizes`. `None` when another one is written for it.
+fn serving_pattern<'w>(written: &'w [WrittenPattern], nest: u32, in_mask: bool, stretch: f64, sizes: &ImageSizes) -> Option<&'w WrittenPattern> {
+    let serving = || written.iter().filter(|w| w.nesting.serves(nest) && w.in_mask.is_none_or(|m| m == in_mask));
+    // Past the limit, a definition for another tile size can serve in the same mask context.
+    let best = serving().max_by(|a, b| {
+        let fine = |w: &WrittenPattern| w.fine_for.min(stretch);
+        let served = a.sampled.serves(sizes).cmp(&b.sampled.serves(sizes));
+        fine(a).total_cmp(&fine(b)).then(served).then_with(|| a.sampled.fallback_cmp(&b.sampled, sizes))
+    });
+    best.filter(|w| (w.fine_for >= stretch && w.sampled.serves(sizes)) || nest >= MAX_TILE_DEPTH || serving().count() >= MAX_IMAGE_SIZES)
+}
 
 /// The warning for embedded CMYK images.
 pub const CMYK_IMAGES: &str = "SVG has only RGB colors: CMYK images are written as sRGB";
@@ -91,12 +162,11 @@ fn web_image(b: &ImageBlob) -> Cow<'_, ImageBlob> {
 /// Whether the canvas converts the gray or RGB samples of `img` to sRGB from the ICC profile its
 /// file embeds ([`vectorcraft_doc::source_icc::source_profile`]). [`web_image`] writes such an image
 /// with its own samples and that profile, which viewers convert from, as they do for the tagged
-/// PNG and JPEG files it passes on. An sRGB profile, one the canvas can't use, one of another color
-/// space and that of floating-point gray samples, which the canvas draws as RGB numbers, are left
-/// out.
+/// PNG and JPEG files it passes on. An sRGB profile, one the canvas can't use and one of another color
+/// space are left out.
 fn in_own_profile(img: &craft_image_codecs::Image) -> bool {
     let layout = img.layout();
-    let gray = layout.is_gray() && !img.sample_type().is_float();
+    let gray = layout.is_gray();
     if !gray && !layout.is_rgb() {
         return false;
     }
@@ -417,7 +487,7 @@ struct PatternPlacement {
     decimals: u8,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
     /// Note `color` (linked to `swatch`, when it is) as written to the file in sRGB: a CMYK or Lab
     /// color, or any color of a spot swatch (counted once by name, whatever its tint), goes into
     /// [`Self::warn_converted_colors`]'s count. RGB and gray colors that are not linked to a spot
@@ -657,7 +727,7 @@ impl Writer<'_> {
 
     /// The link the file names for image `im`: its own with [`ImageMode::Link`], or when its pixels
     /// are missing. `None` when the file holds its pixels.
-    pub(super) fn external_image_link<'a>(&self, im: &'a vectorcraft_doc::ImageObject) -> Option<&'a vectorcraft_doc::LinkInfo> {
+    pub(super) fn external_image_link<'i>(&self, im: &'i vectorcraft_doc::ImageObject) -> Option<&'i vectorcraft_doc::LinkInfo> {
         let link = im.link.as_ref()?;
         let external = self.opts.images == ImageMode::Link || self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty());
         external.then_some(link)
@@ -670,18 +740,20 @@ impl Writer<'_> {
     }
 
     /// [`Self::paint`] for a fill or stroke of `opacity`, with the opacity to write: less when a
-    /// pattern nested too deep is written as one color that isn't opaque.
+    /// pattern is written as one color that isn't opaque ([`Self::one_paint_pattern`]).
     pub(super) fn paint_at_opacity(&mut self, p: &Paint, bounds: Option<Rect>, opacity: f32) -> (String, f32) {
         let paint = match p {
             Paint::None => "none".into(),
             Paint::Pattern { pattern, xf } => {
                 let doc = self.doc;
                 if let Some(def) = doc.pattern(pattern).filter(|def| def.nests_too_deep(*xf, self.pattern_nest)) {
-                    return self.one_paint_pattern(def, opacity);
+                    self.pattern_reach = MAX_TILE_DEPTH + 1;
+                    return self.one_paint_pattern(def, opacity, NESTED_WARNING);
                 }
                 match self.pattern_def(pattern, *xf) {
-                    Some(id) => format!("url(#{id})"),
-                    None => "none".into(),
+                    Ok(Some(id)) => format!("url(#{id})"),
+                    Ok(None) => "none".into(),
+                    Err((def, warning)) => return self.one_paint_pattern(def, opacity, warning),
                 }
             }
             Paint::Solid { color, swatch, .. } => self.hex(color, swatch.as_deref()),
@@ -690,67 +762,139 @@ impl Writer<'_> {
         (paint, opacity)
     }
 
-    /// The paint for a pattern nested too deep for tiles.
-    fn nested_pattern_paint(&self, def: &PatternDef) -> StandIn {
-        let doc = self.doc;
-        let brushes = vectorcraft_brush::BrushLookup::default();
-        def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some()).unwrap_or_else(|| StandIn::plain(Paint::solid(Color::gray(0.5))))
-    }
-
     /// Whether the SVG fill or stroke value for `paint` is `none`.
     pub(super) fn writes_no_paint(&self, paint: &Paint) -> bool {
         match paint {
             Paint::None => true,
             Paint::Pattern { pattern, xf } => self.doc.pattern(pattern).is_none_or(|def| {
-                if def.nests_too_deep(*xf, self.pattern_nest) {
-                    self.nested_pattern_paint(def).paint.is_none()
-                } else {
-                    self.pattern_nest >= MAX_TILE_DEPTH
-                }
+                if def.nests_too_deep(*xf, self.pattern_nest) { self.stand_in(def).paint.is_none() } else { self.pattern_nest >= MAX_TILE_DEPTH }
             }),
             _ => false,
         }
     }
 
-    /// Writes the paint for a pattern nested too deep for tiles and adjusts its opacity.
-    fn one_paint_pattern(&mut self, def: &PatternDef, opacity: f32) -> (String, f32) {
-        self.pattern_reach = MAX_TILE_DEPTH + 1;
-        let found = self.nested_pattern_paint(def);
-        if !found.paint.is_none() {
-            self.warn(NESTED_WARNING);
+    /// The one paint of `def`, whose tiles aren't written for the reason that `warning` gives, for a fill
+    /// or stroke of `opacity` ([`PatternDef::stand_in_paint`]): gray for art without a color to take.
+    fn one_paint_pattern(&mut self, def: &PatternDef, opacity: f32, warning: &str) -> (String, f32) {
+        let found = self.stand_in(def);
+        // Art that paints nothing can be hidden art that the file would have kept.
+        if !found.paint.is_none() || self.opts.hidden_layers {
+            self.warn(warning);
         }
         (self.paint(&found.paint, None), opacity * found.opacity)
     }
 
-    /// A `<pattern>` def for pattern `name` placed by `xf`: one period (super-tile) of the tiling,
-    /// with every instance that reaches into it.
-    fn pattern_def(&mut self, name: &str, xf: Affine) -> Option<String> {
-        let doc = self.doc;
-        let def = doc.pattern(name)?;
+    /// The paint and opacity that `def` is written as in place of its tiles.
+    fn stand_in(&self, def: &PatternDef) -> StandIn {
+        let brushes = vectorcraft_brush::BrushLookup::default();
+        let found = def.stand_in_paint(false, &|st| brushes.stroke(self.doc, st).is_some());
+        found.unwrap_or_else(|| StandIn::plain(Paint::solid(Color::gray(0.5))))
+    }
+
+    /// The one paint that pattern `def`, placed by `xf` and drawn `at` a place in the art being written, is
+    /// written as: no paint under a placement without an inverse. `None` when it is written as its tiles. A
+    /// filter is chosen by this before the art under it is written, so room found for a period is kept for
+    /// its def. The room for patterns in the tiles of others or of a brush isn't looked at: those are
+    /// placed as each tile is written.
+    pub(super) fn written_stand_in(&self, def: &PatternDef, xf: Affine, at: DrawnPlace) -> Option<StandIn> {
         let m = self.xf * xf;
-        // Tiny's clips outside strokes are as fine as the patterns around this one enlarge them: a def
-        // written for a smaller size is too coarse, unless no more can be written.
-        let stretch = if self.tiny() { self.around_stretch } else { 1.0 };
+        if m.is_finite() && !m.inverse().is_finite() {
+            return Some(StandIn::plain(Paint::None));
+        }
+        let direct = at.patterns == 0 && !at.in_brush;
+        let one_paint = def.nests_too_deep(xf, self.pattern_nest + at.patterns)
+            || self.period_copies.refused(def)
+            || (direct && !self.pattern_written(def, m, at.in_mask()) && !self.period_fits(def, m, true));
+        one_paint.then(|| self.stand_in(def))
+    }
+
+    /// Whether the file has a `<pattern>` def that serves `def` placed by `m` in the art being written, or
+    /// with `masked` in an opacity mask of it.
+    fn pattern_written(&self, def: &PatternDef, m: Affine, masked: bool) -> bool {
+        let key = self.pattern_key(&def.name, m);
+        let own = self.own_pattern_key(&key);
+        let (in_mask, stretch) = (masked || self.canvas_space.in_mask, self.clip_stretch());
+        let (_, sizes) = self.pattern_sizes(def, m);
+        let written = [key, own].map(|key| self.patterns.get(&key).map_or(&[][..], Vec::as_slice));
+        written.iter().any(|written| serving_pattern(written, self.pattern_nest, in_mask, stretch, &sizes).is_some())
+    }
+
+    /// How much the patterns around the art being written enlarge Tiny's clips outside strokes, which are
+    /// as fine as that: a def written for a smaller size is too coarse, unless no more can be written.
+    fn clip_stretch(&self) -> f64 {
+        if self.tiny() { self.around_stretch } else { 1.0 }
+    }
+
+    /// The space the canvas draws the tile of `def`, placed by `m`, in, and the sizes that the images of
+    /// gradients in its def follow. The canvas draws the tile as an image, which can be larger or smaller
+    /// than the tile is on the page.
+    fn pattern_sizes(&self, def: &PatternDef, m: Affine) -> (Affine, ImageSizes) {
+        let place = self.canvas_space.place;
+        let page = place.page * self.outer_xf * m;
+        let drawn = def.drawn_space(page, place.drawn);
+        (drawn, ImageSizes::of(drawn * page, page))
+    }
+
+    /// Whether the file has room for the copies of `def`'s art, placed by `m`, that a `<pattern>` holds,
+    /// where they count ([`vectorcraft_effects::PeriodCopies::counted`]). With `ahead`, the room is kept
+    /// until the def is written, which then takes no more ([`PeriodRoom`]).
+    fn period_fits(&self, def: &PatternDef, m: Affine, ahead: bool) -> bool {
+        let Some(count) = self.period_copies.counted(def, self.pattern_nest) else { return true };
+        let writer = TileWriter {
+            hidden: self.opts.hidden_layers,
+            masks: !self.tiny(),
+            // Type that is written as text counts as its outlines too: a file writes ruby, vertical type
+            // and some others that way (see [`Self::text_node`]).
+            type_outlines: true,
+            type_strokes: TypeStrokes::InType,
+            inline_depth: MAX_SYMBOL_NEST,
+            clear: true,
+            trimmed_outlines: true,
+            clipped_strokes: true,
+            conic_wedges: CONIC_WEDGES,
+            diamond_quadrants: true,
+            ..TileWriter::default()
+        }
+        .drawn_under(self.outer_xf * m);
+        let (doc, brushes) = (self.doc, &self.brushes);
+        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
+            let (brush, path) = (brushes.stroke(doc, st)?, path?);
+            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+        };
+        let placed = (std::ptr::from_ref(def).addr(), m.as_coeffs().map(f64::to_bits));
+        self.period_room.borrow_mut().take(placed, ahead, |work| work.reserve(doc, def, count, writer, &mut art))
+    }
+
+    /// The warning for a pattern whose period isn't written as a `<pattern>`: finding its copies takes more
+    /// tile positions than a fill places, or the file has no room for them ([`Self::period_fits`]).
+    fn period_refusal(&self, def: &PatternDef, m: Affine) -> Option<&'static str> {
+        if self.period_copies.refused(def) {
+            return Some(PATTERN_TILES);
+        }
+        (!self.period_fits(def, m, false)).then_some(TILES_TOO_DETAILED)
+    }
+
+    /// The id of a `<pattern>` def for pattern `name` placed by `xf`: one period (super-tile) of the
+    /// tiling, with every instance that reaches into it. `Ok(None)` for a missing pattern, a placement
+    /// without an inverse, or a pattern left out at the nesting limit. The error gives the pattern and
+    /// warning for a period written as one paint ([`Self::period_refusal`]).
+    fn pattern_def(&mut self, name: &str, xf: Affine) -> Result<Option<String>, (&'a PatternDef, &'static str)> {
+        let doc = self.doc;
+        let Some(def) = doc.pattern(name) else { return Ok(None) };
+        let m = self.xf * xf;
+        // The placement in the def being written, which instances with other transforms can share.
+        if m.is_finite() && !m.inverse().is_finite() {
+            return Ok(None);
+        }
+        let stretch = self.clip_stretch();
         let PatternPlacement { key, bent, placed, decimals: tile_decimals } = self.pattern_placement(name, def, m);
         let nest = self.pattern_nest;
-        // The canvas draws the tile as an image, which can be larger or smaller than the tile is on the
-        // page: the images of gradients in the def follow that size.
         let placed_on_page = self.outer_xf * m;
         let place = self.canvas_space.place;
-        let page = place.page * placed_on_page;
-        let drawn = def.drawn_space(page, place.drawn);
-        let sizes = ImageSizes::of(drawn * page, page);
+        let (drawn, sizes) = self.pattern_sizes(def, m);
         let in_mask = self.canvas_space.in_mask;
-        let serving = || self.patterns.get(&key).into_iter().flatten().filter(|w| w.nesting.serves(nest) && w.in_mask.is_none_or(|m| m == in_mask));
-        // Past the limit, a definition for another tile size can serve in the same mask context.
-        let best = serving().max_by(|a, b| {
-            let fine = |w: &WrittenPattern| w.fine_for.min(stretch);
-            let served = a.sampled.serves(&sizes).cmp(&b.sampled.serves(&sizes));
-            fine(a).total_cmp(&fine(b)).then(served).then_with(|| a.sampled.fallback_cmp(&b.sampled, &sizes))
-        });
-        if let Some(written) =
-            best.filter(|w| (w.fine_for >= stretch && w.sampled.serves(&sizes)) || nest >= MAX_TILE_DEPTH || serving().count() >= MAX_IMAGE_SIZES)
-        {
+        let written = self.patterns.get(&key).map_or(&[][..], Vec::as_slice);
+        if let Some(written) = serving_pattern(written, nest, in_mask, stretch, &sizes) {
             self.pattern_reach = self.pattern_reach.max(nest + written.nesting.levels);
             let (id, finest) = (written.id.clone(), written.fine_for);
             self.fine_clips += usize::from(finest.is_finite());
@@ -763,11 +907,14 @@ impl Writer<'_> {
                 self.warn(stroke::OUTSIDE_CLIP_INEXACT);
             }
             self.warn_shared_blends(&id, true);
-            return Some(id);
+            return Ok(Some(id));
         }
         // Only a pattern that paints nothing gets here this deep.
         if nest >= MAX_TILE_DEPTH {
-            return None;
+            return Ok(None);
+        }
+        if let Some(warning) = self.period_refusal(def, m) {
+            return Err((def, warning));
         }
         if self.tiny() {
             self.warn("SVG Tiny 1.2 has no patterns: viewers limited to it leave out pattern fills and strokes");
@@ -852,7 +999,19 @@ impl Writer<'_> {
         self.def(1, &head);
         self.defs.push_str(&content);
         self.def(1, "</pattern>");
-        Some(id)
+        Ok(Some(id))
+    }
+
+    /// The key in [`Self::patterns`] of the defs for pattern `name` with transform `m`.
+    fn pattern_key(&self, name: &str, m: Affine) -> String {
+        format!("{name}|{}|{:?}", self.decimals, m.as_coeffs())
+    }
+
+    /// The key of those with `key` that are written for the transforms around this user space
+    /// ([`Self::pattern_placement`]).
+    fn own_pattern_key(&self, key: &str) -> String {
+        let [a, b, c, d, ..] = self.outer_xf.as_coeffs();
+        format!("{key}|{:?}", [a, b, c, d])
     }
 
     /// What a def for pattern `name` with transform `m` is written for. The pieces of a bent image
@@ -860,7 +1019,7 @@ impl Writer<'_> {
     /// change too. Past the limit, such tiles share the def.
     fn pattern_placement(&mut self, name: &str, def: &PatternDef, m: Affine) -> PatternPlacement {
         const MAX_PLACED_PATTERNS: u32 = 256;
-        let mut key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
+        let mut key = self.pattern_key(name, m);
         let (own_axes, decimals) = (!keeps_page_axes(self.outer_xf), self.placed_decimals(self.outer_xf * m));
         let bent = !self.opts.editor_markers && (own_axes || decimals > self.decimals) && {
             let (doc, lookup) = (self.doc, &self.symbol_lookup);
@@ -869,8 +1028,7 @@ impl Writer<'_> {
         };
         let placed = bent && own_axes;
         if placed {
-            let [a, b, c, d, ..] = self.outer_xf.as_coeffs();
-            let own = format!("{key}|{:?}", [a, b, c, d]);
+            let own = self.own_pattern_key(&key);
             if self.placed_patterns < MAX_PLACED_PATTERNS || self.patterns.contains_key(&own) {
                 key = own;
             } else {
@@ -1593,8 +1751,8 @@ impl Writer<'_> {
 
     /// Open one `<g filter>` per visible raster effect of `n`, or of its fill or stroke `item`,
     /// outermost last effect, or the groups of an effect that starts at the outline of `n`
-    /// ([`Self::open_outlined`]). The outermost one takes `fade`, the opacity and
-    /// blend mode of `n` ([`Self::open_effect`]); it is left when no effect is written. Each has
+    /// ([`Self::open_outlined`]). The outermost one takes `fade`, the opacity and blend mode of `n` or
+    /// the blend mode of `item` ([`Self::open_effect`]); it is left when no effect is written. Each has
     /// the attribute `mixes` ([`Self::wrapper_mixes`]). Returns the groups to close
     /// ([`Self::close_effects`]) and whether a live SVG filter was written.
     pub(super) fn open_filters(
@@ -1634,36 +1792,8 @@ impl Writer<'_> {
                 && k + 1 == fx.len()
             {
                 let fid = self.fresh_id("filter");
-                // The filter as it is drawn: a region given against the object's box is measured
-                // against the object alone, which is all it runs on ([`live_svg_filter`]).
-                let mut input = n.clone();
-                input.appearance.effects.clear();
-                // Its box in the filter's user space: in a turned or skewed one, the box of the
-                // object's geometry turned into it, grown by what its strokes and other paint add
-                // around it in the document: a square that far to each side, as it measures in
-                // user space along each axis (a miter corner reaches that far along both). What type
-                // paints past its box is measured where it is, in user space.
-                let symbols = self.symbol_lookup.unmeasured();
-                let mut left = MAX_BOX_OBJECTS;
-                let user_box = if sf.moves_only() {
-                    let visual = if sf.measured() { box_with_type(&symbols, &input, None, &mut left) } else { input.visual_bounds_with(&symbols) };
-                    visual.unwrap_or_default() - sf.origin()
-                } else {
-                    let visual = input.visual_bounds_with(&symbols).unwrap_or_default();
-                    let geometric = input.geometric_bounds_with(&symbols).unwrap_or(visual);
-                    let margin = [geometric.x0 - visual.x0, geometric.y0 - visual.y0, visual.x1 - geometric.x1, visual.y1 - geometric.y1]
-                        .into_iter()
-                        .fold(0.0, f64::max);
-                    let to_user = sf.to_doc().inverse();
-                    let type_box = (sf.measured() && vectorcraft_effects::type_reach_within(&symbols, &input) > 0.0)
-                        .then(|| box_with_type(&symbols, &input, Some((to_user, false)), &mut left))
-                        .flatten();
-                    input.transform(to_user, false);
-                    let [a, b, c, d, _, _] = to_user.as_coeffs();
-                    let turned = input.geometric_bounds_with(&symbols).unwrap_or_default();
-                    let painted = turned.inflate(margin * (a.abs() + c.abs()), margin * (b.abs() + d.abs()));
-                    type_box.map_or(painted, |b| painted.union(b))
-                };
+                // Only a region given against the object's box reads the box.
+                let user_box = if sf.measured() { self.live_filter_box(n, sf) } else { Rect::ZERO };
                 let def = sf.written_xml(user_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
                 if let Some(def) = &def {
                     self.def(1, def);
@@ -1768,6 +1898,92 @@ impl Writer<'_> {
             opened.push(EffectGroup::isolated());
         }
         (opened, live_filter_written)
+    }
+
+    /// The box of `n` in the user space of its live SVG filter `sf`, which a region given against the
+    /// object's box is measured against. The filter is the only raster effect of the object itself
+    /// ([`live_svg_filter`]) and runs on what its fills, strokes and members paint with their own raster
+    /// effects, so the box holds their shadows, glows and blurs ([`raster_paint_box`]). Brushed strokes
+    /// count by the brush art they draw ([`Self::brush_box_in`]) and not by their weights. An object that
+    /// paints nothing has the box of its shape.
+    fn live_filter_box(&self, n: &Node, sf: &vectorcraft_effects::svg_filter::SvgFilterFx) -> Rect {
+        let symbols = self.symbol_lookup.unmeasured();
+        let brushes = vectorcraft_brush::BrushLookup::default();
+        let to = sf.to_doc().inverse();
+        let mut shown = without_template_layers(n);
+        // What a kept hidden or faded object paints.
+        (shown.visible, shown.opacity) = (true, 1.0);
+        shown.appearance.effects.retain(|e| !vectorcraft_effects::is_raster(&e.id));
+        let mut brushed = vectorcraft_render::can_hold_brush(&symbols, &shown);
+        shown.walk(&mut |c| brushed |= vectorcraft_brush::has_brush(c));
+        if !brushed {
+            let raster = raster_paint_box(&symbols, &brushes, &shown, to);
+            shown.appearance.effects.clear();
+            return craft_geom::union_opt(plain_filter_box(&symbols, shown, sf), raster).unwrap_or_default();
+        }
+        let mut left = MAX_BOX_OBJECTS;
+        let shown = with_live_brush_art(&symbols, &shown, &mut left);
+        let raster = raster_paint_box(&symbols, &brushes, &shown, to);
+        let mut art = without_raster_effects(&shown);
+        left = MAX_BOX_OBJECTS;
+        let drawn = self.brush_box_in(&symbols, &brushes, &art, to, &mut left);
+        let drawn = if left == 0 { vectorcraft_render::brush_art_bounds_with(&symbols, &art).map(|b| to.transform_rect_bbox(b)) } else { drawn };
+        art.appearance.effects.clear();
+        left = MAX_BOX_OBJECTS;
+        let others = without_brushed_strokes(&symbols, &brushes, &art, false, &mut left);
+        let others = others.and_then(|n| plain_filter_box(&symbols, n, sf));
+        craft_geom::union_opt(craft_geom::union_opt(others, drawn), raster)
+            .or_else(|| {
+                left = MAX_BOX_OBJECTS;
+                let shape = without_brushed_strokes(&symbols, &brushes, &art, true, &mut left)?;
+                plain_filter_box(&symbols, shape, sf)
+            })
+            .unwrap_or_default()
+    }
+
+    /// Measures brush art in the filter's space, piece by piece for turned or skewed axes.
+    /// Expanded symbols and live objects count against `left`. Stops when the budget runs out.
+    /// Art with effects uses document bounds.
+    fn brush_box_in(&self, symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node, to: Affine, left: &mut usize) -> Option<Rect> {
+        if *left == 0 {
+            return None;
+        }
+        let whole = || vectorcraft_render::brush_art_bounds_with(symbols, n).map(|b| to.transform_rect_bbox(b));
+        let [a, b, c, d, ..] = to.as_coeffs();
+        let along_axes = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
+        if along_axes || has_visible_effects(n) {
+            return whole();
+        }
+        if !n.visible || n.opacity <= 0.0 || n.is_guide() || n.is_template() {
+            return None;
+        }
+        if let Some(art) = vectorcraft_render::live_brush_art(symbols, n, left) {
+            return self.brush_box_in(symbols, brushes, &art, to, left);
+        }
+        if *left == 0 {
+            return None;
+        }
+        let member = |b: Option<Rect>, c: &Node| craft_geom::union_opt(b, self.brush_box_in(symbols, brushes, c, to, left));
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                let mut room = usize::MAX;
+                let mut painted = n.clone();
+                painted.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(s) if !(s.width > 0.0 && s.opacity > 0.0)));
+                let pieces = vectorcraft_brush::node_pieces_within(brushes, self.doc, &painted, &mut room)?;
+                if pieces.iter().any(holds_effects) {
+                    return whole();
+                }
+                pieces.iter().fold(None, |b, p| craft_geom::union_opt(b, brush_piece_box_in(symbols, p, to)))
+            }
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if n.appearance.items.is_empty() => {
+                if n.clips() {
+                    let paint = n.clipping_path()?.clip_paint();
+                    return [paint.background, paint.stroke].iter().flatten().fold(None, member);
+                }
+                n.drawn_children().map(AsRef::as_ref).fold(None, member)
+            }
+            _ => whole(),
+        }
     }
 
     /// The box of what the filters of `effects` run on: `n`'s visual box with the room its type needs
@@ -1993,7 +2209,7 @@ fn live_svg_filter(effects: &[vectorcraft_doc::Effect]) -> Option<vectorcraft_ef
 
 /// The most objects that the symbol instances, live objects and inline graphics in one filtered
 /// object may expand to while its box is measured ([`box_with_type`]). Nesting can multiply them.
-const MAX_BOX_OBJECTS: usize = 65_536;
+pub(super) const MAX_BOX_OBJECTS: usize = 65_536;
 
 /// The visual box of `n`, holding what the type in it draws past that box
 /// ([`vectorcraft_effects::type_reach_within`]): the type is measured by its glyph outlines, in
@@ -2063,6 +2279,114 @@ fn box_with_type(symbols: &SymbolBoxes, n: &Node, to: Option<(Affine, bool)>, le
     };
     // The outlines keep the symbol instances nested in the art, which can hold type as well.
     craft_geom::union_opt(base, drawn.and_then(|d| box_with_type(symbols, &d, to.map(|(to, _)| (to, true)), left)))
+}
+
+/// The box of `n`, an object without effects of its own, in the user space of the SVG filter `sf`, with
+/// each stroke counted by its weight. In a turned or skewed space it is the box of the object's
+/// geometry turned into it, grown by what its strokes and other paint add around it in the document: a
+/// square that far to each side, as it measures in user space along each axis (a miter corner reaches
+/// that far along both). What type paints past its box is measured where it is, in user space.
+fn plain_filter_box(symbols: &SymbolBoxes, mut n: Node, sf: &vectorcraft_effects::svg_filter::SvgFilterFx) -> Option<Rect> {
+    let mut left = MAX_BOX_OBJECTS;
+    if sf.moves_only() {
+        return box_with_type(symbols, &n, None, &mut left).map(|b| b - sf.origin());
+    }
+    let visual = n.visual_bounds_with(symbols)?;
+    let geometric = n.geometric_bounds_with(symbols).unwrap_or(visual);
+    let margin =
+        [geometric.x0 - visual.x0, geometric.y0 - visual.y0, visual.x1 - geometric.x1, visual.y1 - geometric.y1].into_iter().fold(0.0, f64::max);
+    let to_user = sf.to_doc().inverse();
+    let type_box =
+        (vectorcraft_effects::type_reach_within(symbols, &n) > 0.0).then(|| box_with_type(symbols, &n, Some((to_user, false)), &mut left)).flatten();
+    n.transform(to_user, false);
+    let [a, b, c, d, _, _] = to_user.as_coeffs();
+    let turned = n.geometric_bounds_with(symbols)?;
+    let painted = turned.inflate(margin * (a.abs() + c.abs()), margin * (b.abs() + d.abs()));
+    craft_geom::union_opt(Some(painted), type_box)
+}
+
+/// Has `n` itself, or one of its fills and strokes, a visible effect?
+fn has_visible_effects(n: &Node) -> bool {
+    let shown = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|e| e.visible);
+    shown(&n.appearance.effects) || n.appearance.items.iter().any(|i| shown(i.effects()))
+}
+
+/// Has `n` or an object in it a visible effect ([`has_visible_effects`])?
+pub(super) fn holds_effects(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds = holds || has_visible_effects(c));
+    holds
+}
+
+/// `n` without the raster effects of its own, of its fills and strokes and of the objects in it.
+fn without_raster_effects(n: &Node) -> Node {
+    let shapes = |effects: &mut Vec<vectorcraft_doc::Effect>| effects.retain(|e| !vectorcraft_effects::is_raster(&e.id));
+    let mut n = n.clone();
+    shapes(&mut n.appearance.effects);
+    n.appearance.items.iter_mut().for_each(|i| shapes(i.effects_mut()));
+    if let Some(children) = n.children_mut() {
+        children.iter_mut().for_each(|c| *c = std::sync::Arc::new(without_raster_effects(c)));
+    }
+    n
+}
+
+/// `n` without brushed strokes on its shape, its type path or the members of its plain groups.
+/// A path that only such strokes paint is left out, unless `keep` is set or its place among the
+/// members has a meaning, as in a clip group. A symbol instance or live object that shows brushed
+/// strokes is given as the art it draws, whose objects come off `left`. Past `left` it stays as it is.
+pub(super) fn without_brushed_strokes(
+    symbols: &SymbolBoxes,
+    brushes: &vectorcraft_brush::BrushLookup,
+    n: &Node,
+    keep: bool,
+    left: &mut usize,
+) -> Option<Node> {
+    let doc = symbols.document();
+    if let Some(art) = vectorcraft_render::live_brush_art(symbols, n, left) {
+        return without_brushed_strokes(symbols, brushes, &art, keep, left);
+    }
+    let mut n = n.clone();
+    match &mut n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
+            let unbrushed = |i: &AppearanceItem| !matches!(i, AppearanceItem::Stroke(s) if brushes.stroke(doc, s).is_some());
+            let items = n.appearance.items.len();
+            n.appearance.items.retain(unbrushed);
+            if let NodeKind::Text(t) = &mut n.kind
+                && let Some(paint) = &mut t.type_path_paint
+            {
+                paint.items.retain(unbrushed);
+            }
+            let bare = n.appearance.items.len() < items && !n.appearance.items.iter().any(vectorcraft_effects::paints);
+            (keep || !bare || matches!(n.kind, NodeKind::Text(_))).then_some(n)
+        }
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if n.appearance.items.is_empty() && !n.appearance.effects.iter().any(|e| e.visible) => {
+            let keep = keep || n.clips() || n.extras().shaper.is_some() || n.extras().trace.is_some();
+            if let Some(children) = n.children_mut() {
+                let members = std::mem::take(children);
+                let mut kept = Vec::with_capacity(members.len());
+                for c in &members {
+                    kept.extend(without_brushed_strokes(symbols, brushes, c, keep, left).map(std::sync::Arc::new));
+                }
+                *children = kept;
+            }
+            Some(n)
+        }
+        _ => Some(n),
+    }
+}
+
+/// Measures a brush piece in filter space, skipping unpainted paths and transparent groups.
+fn brush_piece_box_in(symbols: &SymbolBoxes, n: &Node, to: Affine) -> Option<Rect> {
+    if n.opacity > 0.0 && !paints_nothing(n) {
+        match &n.kind {
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } => {
+                n.drawn_children().fold(None, |b, c| craft_geom::union_opt(b, brush_piece_box_in(symbols, c, to)))
+            }
+            _ => painted_box_in(symbols, n, to),
+        }
+    } else {
+        None
+    }
 }
 
 /// The visual box of `n` in the space `to` maps the document to: of each path in `n`, the part of its
@@ -2390,6 +2714,56 @@ mod web_image_tests {
                 assert_eq!(png.icc.as_deref(), Some(icc.as_slice()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod period_room_tests {
+    use super::*;
+
+    /// Room kept for a def is taken once. A def that finds none gets what is kept for others, and leaves
+    /// it kept when that is too little.
+    #[test]
+    fn room_kept_for_a_pattern_is_taken_once_and_yields_to_one_that_is_written() {
+        let placed = |def: usize| (def, Affine::IDENTITY.as_coeffs().map(f64::to_bits));
+        let take = |room: &mut PeriodRoom, def: usize, cost: usize, ahead: bool| {
+            let fits = room.take(placed(def), ahead, |work| {
+                let left = work.left();
+                work.give_back(left.saturating_sub(cost));
+                if cost > left {
+                    work.give_back(left);
+                }
+                cost <= left
+            });
+            (fits, room.work.left())
+        };
+        let mut room = PeriodRoom { work: TileWork::with_limit(400), ..PeriodRoom::default() };
+        assert_eq!([true, true, false].map(|ahead| take(&mut room, 1, 300, ahead)), [(true, 100); 3], "one def, found twice and written");
+        assert_eq!(take(&mut room, 1, 300, false), (false, 100), "what was kept is used");
+        assert_eq!(take(&mut room, 2, 60, true), (true, 40));
+        assert_eq!(take(&mut room, 3, 90, true), (false, 40), "a def that isn't written yet takes nothing from another");
+        assert_eq!(take(&mut room, 3, 101, false), (false, 40), "too much even with what is kept");
+        assert_eq!(take(&mut room, 3, 90, false), (true, 10));
+        assert_eq!(take(&mut room, 2, 60, false), (false, 10));
+    }
+
+    /// A def whose gradients depend on being in an opacity mask serves only art that is in one too, and
+    /// one with clips outside strokes no art that is enlarged more.
+    #[test]
+    fn a_pattern_def_serves_art_in_its_own_mask_context_and_size() {
+        let sizes = ImageSizes::of(Affine::IDENTITY, Affine::IDENTITY);
+        let written = |in_mask: Option<bool>, fine_for: f64| WrittenPattern {
+            id: "pattern".into(),
+            nesting: PatternNesting { at: 0, levels: 1 },
+            fine_for,
+            sampled: crate::export::SampledFor { canvas: None, page: None },
+            in_mask,
+        };
+        let serves = |defs: &[WrittenPattern]| [false, true].map(|in_mask| serving_pattern(defs, 0, in_mask, 2.0, &sizes).is_some());
+        assert_eq!(serves(&[written(None, f64::INFINITY)]), [true, true]);
+        assert_eq!(serves(&[written(Some(false), f64::INFINITY)]), [true, false]);
+        assert_eq!(serves(&[written(Some(true), 2.0)]), [false, true]);
+        assert_eq!(serves(&[written(None, 1.0)]), [false, false]);
     }
 }
 

@@ -1094,7 +1094,7 @@ fn clear_selection_leaves_nothing_to_export() {
 fn invalid_tab_view_and_document_folder_values_are_refused() {
     let (mut app, _) = app(1, false);
     open(&mut app);
-    for (key, value) in [("tab", "layers"), ("view", "tiles"), ("documentFolder", "yes")] {
+    for (key, value) in [("tab", "selection"), ("view", "tiles"), ("documentFolder", "yes"), ("artboardSize", "yes"), ("layers", "all")] {
         let before = field(&app, key);
         let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": key, "value": value}));
         assert_eq!(reply["ok"], false, "{reply}");

@@ -1211,6 +1211,29 @@ fn art_in_difference_knocks_out_or_overprints_the_spot_ink_below_it() {
     assert_eq!([20, 50, 80].map(|x| has_ink(&d, "Ink", x)), [false, true, true]);
 }
 
+/// A composite job writes DeviceCMYK colors with an output intent only for paint that overprints. An
+/// overprinting fill in Multiply does not, so the job is the same as without its overprint. Flattening
+/// asks for the process numbers before anything is drawn, and gets the answer of the job.
+#[test]
+fn a_composite_job_whose_only_overprint_blends_keeps_the_document_profile() {
+    let set = json!({"advanced": {"overprints": "preserve"}});
+    let printed = |object: BlendMode, blend: BlendMode, overprint: bool| {
+        let mut n = blending_square(901, 10.0, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), object);
+        let fill = n.appearance.fill_mut().unwrap();
+        (fill.blend, fill.overprint) = (blend, overprint);
+        let d = over_cyan(vec![n]);
+        (job(&d, set.clone()).bytes, prints_process_numbers(&d, &settings(set.clone()), Some(DocumentColors::Profile)))
+    };
+    let has_intent = |pdf: &[u8]| String::from_utf8_lossy(pdf).contains("/OutputIntent");
+    for object in [BlendMode::Normal, BlendMode::Multiply] {
+        let (pdf, numbers) = printed(object, BlendMode::Normal, true);
+        assert_eq!((has_intent(&pdf), numbers), (true, true), "a Normal fill overprints in an object in {object:?}");
+    }
+    let (multiplied, numbers) = printed(BlendMode::Normal, BlendMode::Multiply, true);
+    assert_eq!((has_intent(&multiplied), numbers), (false, false), "a Multiply fill does not");
+    assert!(multiplied == printed(BlendMode::Normal, BlendMode::Multiply, false).0, "the overprint changes nothing");
+}
+
 /// The copies of symbols and patterns that isolating objects draw blend as Normal on a spot plate
 /// too, so an overprinting pattern in Difference leaves the spot ink below it in its group.
 #[test]
@@ -1781,6 +1804,27 @@ fn composite_simulation_keeps_the_overprint_of_isolating_type_in_a_group() {
         pdf.matches("/Itrue").count()
     };
     assert_eq!(groups(true), groups(false) + 1);
+}
+
+/// Characters that overprint in a half-opaque group leave the ink below the group solid on a plate
+/// their color has no ink on. Those that knock out lighten it.
+#[test]
+fn overprinting_characters_in_a_half_opaque_group_keep_the_ink_below_on_separations() {
+    let lightened = |overprint_fill: bool| {
+        let fill = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        let style = vectorcraft_doc::CharStyle { size: 48.0, fill, overprint_fill, ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "Hi", style);
+        let text = Node::new(vectorcraft_doc::NodeId(902), NodeKind::Text(Box::new(text)));
+        let mut around = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(text)]);
+        around.opacity = 0.5;
+        let opts = PrintOptions { settings: settings(json!({"output": {"mode": "separations"}})), ..Default::default() };
+        let d = over_cyan(vec![around]);
+        let p = plan(&d, &opts).unwrap();
+        let cyan = render_region(&p.plates[0], Rect::new(0.0, 0.0, 200.0, 100.0), 1.0);
+        (0..200).filter(|x| cyan.over_white(*x, 50)[0] > 40).count()
+    };
+    assert_eq!(lightened(true), 0);
+    assert!(lightened(false) > 0);
 }
 
 /// A brushed stroke that overprints in a path that isolates blending covers the ink below the path

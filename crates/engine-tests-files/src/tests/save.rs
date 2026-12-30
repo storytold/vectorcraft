@@ -248,7 +248,7 @@ fn refused_multi_file_save_never_calls_the_writer() {
         let mut calls = 0;
         let error = confine(roots.as_ref(), || {
             job.write_unless(
-                |_| None,
+                |_, _| None,
                 |_, _| {
                     calls += 1;
                     Ok(())
@@ -261,6 +261,53 @@ fn refused_multi_file_save_never_calls_the_writer() {
         assert!(error.contains("outside the write root"), "{error}");
         assert_eq!(error.contains(&outside.to_string_lossy().to_string()), explicit, "{error}");
         assert_eq!(std::fs::read(&own).unwrap(), original);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A save of several files, one of which the document was read from with losses, hands every path to the caller's
+/// check first, so the caller can ask about that file. A caller that goes on without the loss accepted is refused
+/// before any file is written, and one that accepts it writes them all.
+#[test]
+fn the_check_of_a_save_sees_a_file_read_from_with_losses_before_the_save_is_refused() {
+    use crate::cmd::fileio::save_job;
+
+    let d = dir("lossy-check");
+    let own = path(&d, "doc.vectorcraft");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    s.execute("document.save", &json!({"path": own, "separateArtboards": true})).unwrap();
+    let there: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path().to_string_lossy().into_owned()).collect();
+    assert!(there.len() > 1, "{there:?}");
+    let source = there.iter().find(|p| **p != own).unwrap().clone();
+    let real = std::fs::canonicalize(&source).unwrap();
+    let st = s.doc_mut().unwrap();
+    st.imported_from = Some(source.clone());
+    st.import_losses = vec!["hidden layers".into()];
+    for (accepted, stops) in [(false, true), (false, false), (true, false)] {
+        let p = if accepted { json!({"separateArtboards": true, "acknowledgeLoss": [real]}) } else { json!({"separateArtboards": true}) };
+        let plan = save_plan(&s, SaveMode::Save, &p).unwrap();
+        let job = save_job(&mut s, plan).unwrap();
+        let (mut seen, mut written) = (0, 0);
+        let reply = job.write_unless(
+            |paths, _| {
+                seen = paths.len();
+                stops.then(|| json!("asks"))
+            },
+            |_, _| {
+                written += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(seen, there.len(), "the check sees every file");
+        assert_eq!(written, if accepted { there.len() } else { 0 });
+        if stops {
+            assert_eq!(reply.unwrap(), json!("asks"));
+        } else if accepted {
+            reply.unwrap();
+        } else {
+            assert!(reply.unwrap_err().to_string().contains("acknowledgeLoss"));
+        }
     }
     let _ = std::fs::remove_dir_all(d);
 }

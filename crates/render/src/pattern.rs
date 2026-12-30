@@ -777,7 +777,7 @@ fn rasterize_as<T>(
     let repeats = r.band_pixels.repeated_draws(&band_pixels);
     let pixels = finish(r, &mut ctx);
     r.mask_art_depth = 0;
-    r.frame_placed_composite_proof = None;
+    r.frame_placed_composite_proofs.clear();
     // Tiles skip the standard frame-end sweep.
     r.brushes.sweep(r.stamp);
     (pixels, r.image_left_out.take().unwrap_or(false) || images_left_out() > pattern_images_left_out, band_pixels, repeats)

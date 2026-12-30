@@ -479,9 +479,12 @@ pub struct MergeInput {
 /// ([`shape_builder_shapes`]). A clip group, and an object that a clipping mask around it cuts, has
 /// the outline of its shape: what the masks show of it.
 pub fn merge_inputs(doc: &Document, leaves: &[&Node], shapes: &[po::Shape], open_filled_as_closed: bool) -> Vec<MergeInput> {
-    // Closing an open subpath keeps its anchors, and cutting it to a mask does not.
-    let same =
-        |a: &PathData, b: &PathData| a.subpaths.len() == b.subpaths.len() && a.subpaths.iter().zip(&b.subpaths).all(|(a, b)| a.anchors == b.anchors);
+    // Closing an open subpath as its fill does keeps its anchors but for the handles past its ends, and
+    // cutting it to a mask does not.
+    let same = |a: &PathData, b: &PathData| {
+        let alike = |a: &SubPath, b: &SubPath| a.anchors == b.anchors || !a.closed && a.closed_for_fill() == *b;
+        a.subpaths.len() == b.subpaths.len() && a.subpaths.iter().zip(&b.subpaths).all(|(a, b)| alike(a, b))
+    };
     let lines = lines_of(doc, leaves);
     leaves
         .iter()

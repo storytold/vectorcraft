@@ -89,7 +89,7 @@ fn add_placed(symbols: &SymbolBoxes, n: &Node, files: &HashSet<String>, area: &m
 /// art also draws in the copies round it). Objects that an edit doesn't touch
 /// keep their identity, so this costs what changed, not the size of the document.
 pub fn changed(old: &Document, new: &Document) -> Changed {
-    changed_with(old, new, None, &crate::RenderOptions::default(), 0.0)
+    changed_with(old, new, None, &crate::RenderOptions::default(), 0.0, &mut None)
 }
 
 impl crate::Renderer {
@@ -136,8 +136,10 @@ impl crate::Renderer {
         }
         // Both versions have the same symbols and brushes.
         self.measure_reaches_in(&[old, new]);
+        let mut inks = self.placed_inks.take();
         let renderer = (!crate::proof::overprints(opts)).then_some(&mut *self);
-        let changed = changed_with(old, new, renderer, opts, px);
+        let changed = changed_with(old, new, renderer, opts, px, &mut inks);
+        self.placed_inks = inks;
         self.measure_reaches_in(&[]);
         changed
     }
@@ -167,10 +169,17 @@ impl crate::Renderer {
     }
 }
 
-fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Renderer>, opts: &crate::RenderOptions, px: f64) -> Changed {
+fn changed_with(
+    old: &Document,
+    new: &Document,
+    renderer: Option<&mut crate::Renderer>,
+    opts: &crate::RenderOptions,
+    px: f64,
+    inks: &mut Option<crate::proof::PlacedInks>,
+) -> Changed {
     if new.pattern_edit.is_some()
         || !old.same_outside_layers(new)
-        || crate::proof::placed_inks_changed(old, new, opts)
+        || crate::proof::placed_inks_changed(old, new, opts, inks)
         || crate::proof::drawn_symbols_changed(old, new, opts)
     {
         return Changed::Everything;
@@ -1357,9 +1366,10 @@ fn ends_closed(n: &Node) -> bool {
 }
 
 /// Are `a` and `b` the same but for where the anchors of their paths are: two paths, or two
-/// compound paths with the same members by id, without extras, live shapes, guides or clipping?
+/// compound paths with the same members by id, without live shapes, guides, or clipping? The only
+/// extras allowed are the axes of the connector ports.
 fn same_but_anchors(a: &Node, b: &Node) -> bool {
-    let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = a;
+    let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras: _ } = a;
     let kinds = match (kind, &b.kind) {
         (
             NodeKind::Path { path: p, rule: r, live: None, clipping: false, guide: false },
@@ -1374,7 +1384,6 @@ fn same_but_anchors(a: &Node, b: &Node) -> bool {
         }
         _ => false,
     };
-    let none = vectorcraft_doc::Extras::default();
     kinds
         && *id == b.id
         && *name == b.name
@@ -1387,8 +1396,8 @@ fn same_but_anchors(a: &Node, b: &Node) -> bool {
         && *knockout_shape == b.knockout_shape
         && *appearance == b.appearance
         && *bbox_angle == b.bbox_angle
-        && *extras == none
-        && b.extras == none
+        && a.extras().only_ports()
+        && b.extras().only_ports()
 }
 
 /// Does `n` paint each pixel from the segments near it alone: no effects, every visible fill and

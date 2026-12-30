@@ -153,6 +153,42 @@ struct Lost {
     rops: u32,
 }
 
+impl Lost {
+    /// The warnings, one for each kind that was counted. The forms for one and for more are whole
+    /// sentences, which a translation can match.
+    fn warnings(&self) -> Vec<String> {
+        let mut out = vec![];
+        match self.skipped {
+            0 => {}
+            n @ 1 => out.push(format!("{n} record of kinds VectorCraft doesn't read was skipped")),
+            n => out.push(format!("{n} records of kinds VectorCraft doesn't read were skipped")),
+        }
+        match self.images {
+            0 => {}
+            n @ 1 => out.push(format!("{n} image or pattern brush that couldn't be read was left out")),
+            n => out.push(format!("{n} images or pattern brushes that couldn't be read were left out")),
+        }
+        match self.clips {
+            0 => {}
+            n @ 1 => {
+                out.push(format!("{n} clip couldn't be applied as the file sets it: what is drawn after it may show more or less than the file does"))
+            }
+            n => out.push(format!(
+                "{n} clips couldn't be applied as the file sets them: what is drawn after them may show more or less than the file does"
+            )),
+        }
+        match self.rops {
+            0 => {}
+            n @ 1 => {
+                out.push(format!("{n} raster operation VectorCraft doesn't play (such as inverting what is below) was drawn another way or left out"))
+            }
+            n => out
+                .push(format!("{n} raster operations VectorCraft doesn't play (such as inverting what is below) were drawn another way or left out")),
+        }
+        out
+    }
+}
+
 /// Clip paths already made, by address (the `Arc` keeps the address from being reused); None for
 /// one that clips nothing in the picture.
 type MadeClips = HashMap<*const ClipPath, (Arc<ClipPath>, Option<Arc<Clip>>)>;
@@ -1022,43 +1058,7 @@ impl Mapper {
         }
         let out = std::mem::take(&mut self.out);
         let out = self.cut_wide(out);
-        let s = |n: u32| if n == 1 { "" } else { "s" };
-        let was = |n: u32| if n == 1 { "was" } else { "were" };
-        let n = lost.skipped;
-        if n > 0 {
-            let skipped = if n == 1 {
-                format!("{n} record of kinds VectorCraft doesn't read was skipped")
-            } else {
-                format!("{n} records of kinds VectorCraft doesn't read were skipped")
-            };
-            self.warnings.push(skipped);
-        }
-        let n = lost.images;
-        if n > 0 {
-            self.warnings.push(format!(
-                "{n} image{} or pattern brush{} that couldn't be read {} left out",
-                s(n),
-                if n == 1 { "" } else { "es" },
-                was(n)
-            ));
-        }
-        let n = lost.clips;
-        if n > 0 {
-            self.warnings.push(format!(
-                "{n} clip{} couldn't be applied as the file sets {}: what is drawn after {} may show more or less than the file does",
-                s(n),
-                if n == 1 { "it" } else { "them" },
-                if n == 1 { "it" } else { "them" }
-            ));
-        }
-        let n = lost.rops;
-        if n > 0 {
-            self.warnings.push(format!(
-                "{n} raster operation{} VectorCraft doesn't play (such as inverting what is below) {} drawn another way or left out",
-                s(n),
-                was(n)
-            ));
-        }
+        self.warnings.extend(lost.warnings());
         let children = nest(&mut self.doc, out);
         let mut layer = Node::layer(self.doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
         if let Some(c) = layer.children_mut() {

@@ -876,6 +876,30 @@ fn refuses_too_complex(s: &mut Session, cmd: &str, p: serde_json::Value) {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{p}");
 }
 
+/// Divide Objects Below with a closed path keeps a path that is too complex to cut. The reply says so when
+/// the closed path cuts another object, and it is the error when it does not.
+#[test]
+fn divide_objects_below_with_a_closed_path_keeps_a_path_too_complex_to_cut() {
+    const CMD: &str = "object.path.divideObjectsBelow";
+    let mut s = session();
+    let bars = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    make_too_complex(&mut s, bars);
+    let square = rect(&mut s, 640.0, 100.0, 20.0, 20.0);
+    let whole = path(&s, bars);
+    let cutter = rect(&mut s, 100.0, 90.0, 550.0, 20.0);
+    s.execute("select.set", &json!({"ids": [cutter.0]})).unwrap();
+    let r = s.execute(CMD, &json!({})).unwrap();
+    assert_eq!(r["ids"].as_array().map(Vec::len), Some(2), "the square is cut: {r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("an object was not cut")), "{r}");
+    assert!(s.doc().unwrap().doc.node(square).is_none() && path(&s, bars) == whole);
+
+    let cutter = rect(&mut s, 100.0, 200.0, 50.0, 50.0);
+    s.execute("select.set", &json!({"ids": [cutter.0]})).unwrap();
+    let error = s.execute(CMD, &json!({})).unwrap_err().to_string();
+    assert!(!error.contains("cuts no object below it"), "{error}");
+    assert!(s.doc().unwrap().doc.node(cutter).is_some() && path(&s, bars) == whole);
+}
+
 /// The Eraser over a path too complex to cut is an error that changes nothing: with a plain tip, one
 /// that varies, and the marquee. Between that path's contours it still erases other art.
 #[test]

@@ -1,11 +1,15 @@
-//! The entries of What's New for this version.
+//! The entries of What's New for the release [`RELEASE`].
 //!
-//! To announce a feature, add a [`Feature`] with an id no earlier version used, in its section, and two pictures of the
-//! app, 432 × 288 pixels, in `assets/whats-new/`: `<name>-light.png` and `<name>-dark.png`. The features of an earlier
-//! version go when the next one's come.
+//! To announce a feature, add a [`Feature`] in its section, with an id that starts with the release, and two pictures of
+//! the app, 432 × 288 pixels, in `assets/whats-new/`: `<name>-light.png` and `<name>-dark.png`. Its `Pull requests:`
+//! comment names the ones it covers. The features of an earlier release go when the next one's come. `cargo xtask
+//! whats-new` reads this file, and a release stops while the list is not for it.
 
 use crate::font_studio::SettingsTab;
 use crate::{addons, closed_docs, dialogs, panels};
+
+/// The release the entries are for, as `MAJOR.MINOR`. Its patch releases show the same list.
+pub(super) const RELEASE: &str = "0.28";
 
 /// What an entry's Show Me opens.
 #[derive(Clone, Copy, Debug)]
@@ -100,6 +104,7 @@ pub(super) const SECTIONS: &[Section] = &[
 
 const FIRST: &[Feature] = &[
     Feature {
+        // Pull requests: #15782.
         id: "0.28.mockup",
         name: tl_later!("Mockup"),
         line: tl_later!(
@@ -110,6 +115,7 @@ const FIRST: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #12918, #13072, #14445.
         id: "0.28.materialsAndReflections",
         name: tl_later!("3D Materials and Reflections"),
         line: tl_later!(
@@ -120,6 +126,7 @@ const FIRST: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #14462, #14516, #14883, #14887.
         id: "0.28.drawingsToFont",
         name: tl_later!("Turn Your Drawings into a Font"),
         #[cfg(not(target_arch = "wasm32"))]
@@ -136,6 +143,7 @@ const FIRST: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #15580.
         id: "0.28.fitTextToPath",
         name: tl_later!("Fit Text to Path"),
         line: tl_later!(
@@ -146,6 +154,7 @@ const FIRST: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #14720, #15127.
         id: "0.28.newEffects",
         name: tl_later!("New Effects"),
         line: tl_later!(
@@ -156,6 +165,7 @@ const FIRST: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #12959, #14811.
         id: "0.28.shapesFitTogether",
         name: tl_later!("Shapes That Fit Together"),
         line: tl_later!(
@@ -167,6 +177,9 @@ const FIRST: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #12863, #13093, #13095, #13105, #13106, #13117, #13146, #13148, #13149, #13150, #13152, #13155.
+        // Pull requests: #13159, #13161, #13162, #13163, #13164, #13889, #13944, #13945, #13946, #13947, #14363.
+        // Pull requests: #15617.
         id: "0.28.iconsAndCursors",
         name: tl_later!("New Icons and Cursors"),
         line: tl_later!(
@@ -180,6 +193,7 @@ const FIRST: &[Feature] = &[
 
 const DRAWING: &[Feature] = &[
     Feature {
+        // Pull requests: #12904.
         id: "0.28.infiniteCanvas",
         name: tl_later!("Infinite Canvas"),
         line: tl_later!("Draw as far out as you like. In New Document, set Canvas to Infinite under Advanced Options."),
@@ -188,6 +202,7 @@ const DRAWING: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #12065, #12066, #12067, #13881, #13943.
         id: "0.28.repeater",
         name: tl_later!("Repeater"),
         line: tl_later!(
@@ -198,6 +213,7 @@ const DRAWING: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #14183, #14452.
         id: "0.28.livelierBrushes",
         name: tl_later!("Livelier Brushes"),
         line: tl_later!(
@@ -208,6 +224,7 @@ const DRAWING: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #13358.
         id: "0.28.duplicateLinked",
         name: tl_later!("Duplicate Linked"),
         line: tl_later!("Object › Duplicate Linked turns art into a symbol and adds a second copy, so that one edit changes both."),
@@ -216,6 +233,7 @@ const DRAWING: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #13147, #13924, #14038.
         id: "0.28.smarterGuides",
         name: tl_later!("Smarter Guides"),
         line: tl_later!(
@@ -227,6 +245,7 @@ const DRAWING: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #13641, #13654.
         id: "0.28.sliceShapes",
         name: tl_later!("Slice Shapes"),
         line: tl_later!(
@@ -237,6 +256,7 @@ const DRAWING: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #12479.
         id: "0.28.centerline",
         name: tl_later!("Centerline"),
         line: tl_later!(
@@ -253,6 +273,7 @@ const TYPE_AND_COLOR: &[Feature] = &[
     // The web build has no Fonts panel and downloads no fonts.
     #[cfg(not(target_arch = "wasm32"))]
     Feature {
+        // Pull requests: #13614, #14444.
         id: "0.28.freeFonts",
         name: tl_later!("Free Fonts in the App"),
         line: tl_later!(
@@ -263,6 +284,7 @@ const TYPE_AND_COLOR: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #13471, #13683, #13707.
         id: "0.28.findFont",
         name: tl_later!("Find the Right Font"),
         #[cfg(not(target_arch = "wasm32"))]
@@ -277,6 +299,7 @@ const TYPE_AND_COLOR: &[Feature] = &[
     },
     #[cfg(not(target_arch = "wasm32"))]
     Feature {
+        // Pull requests: #14152, #14158, #15203.
         id: "0.28.colorsAtHand",
         name: tl_later!("Colors Close at Hand"),
         line: tl_later!(
@@ -288,6 +311,7 @@ const TYPE_AND_COLOR: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #14152, #15203.
         id: "0.28.swatchStrip",
         name: tl_later!("Colors Close at Hand"),
         line: tl_later!("Drag the Swatch Strip narrow to keep your swatches in one column. Libraries keep color themes for any document."),
@@ -297,6 +321,7 @@ const TYPE_AND_COLOR: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #14633.
         id: "0.28.swatchGradients",
         name: tl_later!("Gradients from Your Swatches"),
         line: tl_later!("Select two or more color swatches, or a group of them, and choose Make Gradient in the menu of the Swatches panel."),
@@ -305,6 +330,7 @@ const TYPE_AND_COLOR: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #14625.
         id: "0.28.cleanerTrace",
         name: tl_later!("Cleaner Image Trace"),
         line: tl_later!("Turn on Variable Width in the Image Trace panel to keep the widths of lines you trace as strokes."),
@@ -316,6 +342,7 @@ const TYPE_AND_COLOR: &[Feature] = &[
 
 const EVERYDAY: &[Feature] = &[
     Feature {
+        // Pull requests: #12867, #14913.
         id: "0.28.getWorkBack",
         name: tl_later!("Get Your Work Back"),
         line: tl_later!(
@@ -328,6 +355,7 @@ const EVERYDAY: &[Feature] = &[
     // The web build saves by downloading, so it makes no automatic saves.
     #[cfg(not(target_arch = "wasm32"))]
     Feature {
+        // Pull requests: #12081.
         id: "0.28.autosave",
         name: tl_later!("Autosave"),
         line: tl_later!(
@@ -340,6 +368,7 @@ const EVERYDAY: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #13062.
         id: "0.28.actionStudio",
         name: tl_later!("Action Studio"),
         line: tl_later!("Press Record, and what you do becomes a list of steps. Play them again, group them, or save them as an action."),
@@ -358,6 +387,7 @@ const EVERYDAY: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #13351.
         id: "0.28.quickActions",
         name: tl_later!("Quick Actions Panel"),
         line: tl_later!("Keep the buttons for what you have selected in a panel of their own."),
@@ -366,6 +396,7 @@ const EVERYDAY: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #13588.
         id: "0.28.findSetting",
         name: tl_later!("Find Any Setting"),
         line: tl_later!("Turn it on, and Help › Search Commands also finds settings inside panels, dialogs and Preferences."),
@@ -375,6 +406,7 @@ const EVERYDAY: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #14469.
         id: "0.28.touchControls",
         name: tl_later!("Touch Controls"),
         line: tl_later!(
@@ -390,6 +422,7 @@ const FILES: &[Feature] = &[
     // The browser gives a web page the whole file.
     #[cfg(not(target_arch = "wasm32"))]
     Feature {
+        // Pull requests: #15920, #15929, #15933.
         id: "0.28.biggerFiles",
         name: tl_later!("Open Bigger Files"),
         line: tl_later!(
@@ -400,6 +433,7 @@ const FILES: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #14843.
         id: "0.28.exportEach",
         name: tl_later!("Export Every Object at Once"),
         line: tl_later!("File › Export Selection as Multiple Assets makes an asset of each object you select, ready to export in one go."),
@@ -408,6 +442,7 @@ const FILES: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #14168.
         id: "0.28.modelExport",
         name: tl_later!("3D Models for Other Apps"),
         line: tl_later!(
@@ -418,6 +453,7 @@ const FILES: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #11518.
         id: "0.28.freehand",
         name: tl_later!("FreeHand Files"),
         line: tl_later!("Open drawings from FreeHand 8 to 11 with their layers, paths and type to edit."),
@@ -426,6 +462,7 @@ const FILES: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #14072, #15013.
         id: "0.28.avifAndJpegXl",
         name: tl_later!("AVIF and JPEG XL Images"),
         line: tl_later!("Open AVIF and JPEG XL pictures, or place them in a document. JPEG XL export is lossless and keeps transparency."),
@@ -435,6 +472,7 @@ const FILES: &[Feature] = &[
         ..FEATURE
     },
     Feature {
+        // Pull requests: #15013.
         id: "0.28.avifAndJpegXl",
         name: tl_later!("JPEG XL Images"),
         line: tl_later!("Open JPEG XL pictures, or place them in a document. JPEG XL export is lossless and keeps transparency."),

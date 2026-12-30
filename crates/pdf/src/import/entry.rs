@@ -111,10 +111,10 @@ pub(super) const SPAN_OUTLINES_OVER_LETTERS: &str = "some text with replacement 
 pub(crate) const SPAN_LETTERS_SHOW_BELOW: &str = "some see-through letters of text with replacement text are drawn over letters at the same place: \
      they show the letters below them, which they replace in the file";
 
-/// Warning: the import's objects and memory left no room for the knockout group of filled type and a see-through stroke
-/// that replaces the fill in the file ([`crate::import_lines`]).
+/// Warning: the import's objects and memory left no room for the knockout group of type and see-through type
+/// over it, such as a stroke over its fill, that replaces it in the file ([`crate::import_lines`]).
 pub(crate) const TYPE_STROKES_SHOW_FILLS: &str = "the file draws more objects than can be imported: \
-     some see-through strokes of type show the fill below them, which they replace in the file";
+     some see-through type shows the type below it, which it replaces in the file";
 
 /// Warning: where glyphs in text with replacement text overlap, their strokes at another opacity than the
 /// fills are over the fills of all of them, and strokes show through each other between type objects only
@@ -918,6 +918,7 @@ fn read_pages(
     // The page's art can come in beside art of the editing data, in the profile that has.
     let in_profile = opts.placed || any_picked(crate::pages::has_editing_data);
     b.colors.rgb_apart = in_profile;
+    b.colors.picked = Some(picked.clone());
     let cache = InterpreterCache::new();
     let mut x = 0.0;
     // Where the next page's art may begin (a `.ai` page's art reaches past its artboard).

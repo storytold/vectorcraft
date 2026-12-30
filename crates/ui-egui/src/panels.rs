@@ -2203,6 +2203,20 @@ pub(crate) fn swatch_paint_params(p: &Paint) -> Value {
     v
 }
 
+/// [`swatch_paint_params`] to store `p` in a swatch. A gradient that keeps an aspect ratio and focal
+/// point without a vector ([`vectorcraft_color::GradientPaint::shape`]) is placed on the box swatches
+/// are stored on, so that the params give its focal point beside a vector.
+pub(crate) fn stored_paint_params(p: &Paint) -> Value {
+    match p {
+        Paint::Gradient(g) if g.geom.is_none() && g.own_shape().is_some() => {
+            let mut placed = g.clone();
+            placed.pin(vectorcraft_doc::GraphicStyle::UNIT_BOX);
+            swatch_paint_params(&Paint::Gradient(placed))
+        }
+        _ => swatch_paint_params(p),
+    }
+}
+
 /// A CMYK ink percent row's rule over `range`: [`whole_steps`], showing and taking the decimals that the scope's
 /// `InkDecimals` gives an ink percent. The decimals come from the framework's rule for the Grayscale K, an ink percent
 /// like C, M, Y and K, so rows the app builds itself read the same setting as the Color panel's.
@@ -2770,6 +2784,21 @@ mod tests {
         let p = paint_params(&g);
         assert_eq!(p["gradient"]["kind"], "linear");
         assert_eq!(p["gradient"]["stops"].as_array().unwrap().len(), 2);
+        // A shape kept without a vector is stored with a vector and its focal point, and applied as fractions.
+        let mut oval = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::new(vectorcraft_color::GradientKind::Radial, vec![]));
+        oval.pin(vectorcraft_doc::GraphicStyle::UNIT_BOX);
+        if let Some(geom) = &mut oval.geom {
+            geom.aspect = 0.5;
+            geom.set_focal(Some(craft_geom::Point::new(0.6, 0.5)));
+        }
+        let shape = oval.own_shape();
+        let fitted = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { geom: None, shape, ..oval }));
+        let stored = stored_paint_params(&fitted)["gradient"].clone();
+        assert_eq!(stored["aspect"], json!(50.0));
+        assert!((stored["focal"][0].as_f64().unwrap() - 0.6).abs() < 1e-9, "{stored}");
+        let applied = swatch_paint_params(&fitted)["gradient"].clone();
+        assert_eq!((applied.get("start"), applied.get("focal")), (None, None));
+        assert!((applied["focalOffset"][0].as_f64().unwrap() - 0.2).abs() < 1e-9, "{applied}");
         assert_eq!(paint_params(&vectorcraft_doc::pattern::pattern_paint("Dots")), json!({"pattern": "Dots"}));
         assert_eq!(p["gradient"]["stops"][0]["midpoint"], json!(0.5));
         let tint = Paint::Solid { color: Color::gray(0.5), swatch: Some("Ink".into()), tint: 0.5 };

@@ -85,7 +85,7 @@ fn alternate_glyph() -> u32 {
     let mapped: std::collections::HashSet<u32> = f.charmap().mappings().map(|(_, g)| g.to_u32()).collect();
     let names = f.glyph_names();
     (1..f.glyph_names().num_glyphs())
-        .find(|g| !mapped.contains(g) && super::text::glyph_char(names.get(skrifa::GlyphId::new(*g)).unwrap().as_str()) == '\u{2022}')
+        .find(|g| !mapped.contains(g) && super::text::glyph_char(names.get(skrifa::GlyphId::new(*g)).unwrap().as_str()).is_none())
         .and_then(|g| {
             // One with an outline.
             let (o, _) = super::type42::glyph(FONT, g)?;
@@ -114,10 +114,44 @@ fn art_a_kshow_procedure_draws_stays_out_of_the_group_of_outlined_glyphs() {
     ));
     let o = super::tests::objects(&r.document);
     let [glyphs, squares @ ..] = o.as_slice() else { panic!("{o:#?}") };
-    assert_eq!((glyphs.name.as_deref(), glyphs.children().map(Vec::len)), (Some("H\u{2022}H"), Some(3)), "{o:#?}");
+    assert_eq!((glyphs.name.as_deref(), glyphs.children().map(Vec::len)), (Some("HH"), Some(3)), "{o:#?}");
     assert_eq!(squares.len(), 2, "{o:#?}");
     assert!(squares.iter().all(|n| (bounds(n).width() - 2.0).abs() < 0.01), "{o:#?}");
     assert!(bounds(&squares[0]).x0 < bounds(&squares[1]).x0, "in the order drawn: {o:#?}");
+}
+
+/// The group of a string's outlines is named by the characters of the glyphs that stand for one, or by the font when
+/// none does.
+#[test]
+fn a_group_of_outlines_leaves_glyphs_without_a_character_out_of_its_name() {
+    let (h, bullet) = (glyph('H').0, glyph('•').0);
+    let program = font(&[h, bullet, alternate_glyph()]);
+    for (shown, name) in [("\\001\\003", "H"), ("\\002\\003", "•"), ("\\003\\003", "Plain42")] {
+        let r = read(&format!("{program}/Plain42 findfont 40 scalefont setfont 10 20 moveto ({shown}) show"));
+        let names: Vec<_> = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Group { .. })).map(|n| n.name.clone()).collect();
+        assert_eq!(names, [Some(name.to_string())], "{shown}");
+    }
+}
+
+/// A code whose glyph name the font lacks shows the font's glyph for missing characters, glyph 0. A
+/// control code without a glyph shows nothing.
+#[test]
+fn a_missing_glyph_name_shows_the_glyph_for_missing_characters() {
+    let program = font(&[glyph('H').0]).replace("/g1 put ", "/g1 put Encoding 2 /nope put ");
+    for (used, count) in [
+        ("(\\001) show", 0),
+        ("(\\002) show", 1),
+        ("(\\001\\002\\003) show", 2),
+        ("(\\002) false charpath fill", 1),
+        ("(\\002\\003) false charpath fill", 1),
+        // The square alone: the path of the code is the point it starts from.
+        ("(\\003) false charpath fill 50 50 5 5 rectfill", 1),
+    ] {
+        let r = read(&format!("{program}/Plain42 findfont 40 scalefont setfont 10 20 moveto {used}"));
+        let paths = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
+        assert_eq!(paths, count, "{used}: {:?}", r.warnings);
+        assert_eq!(super::tests::program_warnings(&r.warnings), Vec::<&String>::new(), "{used}");
+    }
 }
 
 #[test]
@@ -535,7 +569,7 @@ fn private_use_glyph_names_stand_for_no_character() {
     assert_eq!(post_name_char("uniF100"), Some('\u{F100}'));
     assert_eq!(post_name_char("uni20AC"), Some('€'));
     assert_eq!(post_name_char("A"), Some('A'));
-    assert_eq!(post_name_char("bullet"), Some('\u{2022}'));
+    assert_eq!(["bullet", "uni2022", "u2022"].map(post_name_char), [Some('\u{2022}'); 3]);
     assert_eq!(post_name_char("g12"), None);
 }
 

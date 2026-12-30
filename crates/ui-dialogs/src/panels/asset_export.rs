@@ -111,12 +111,15 @@ pub(super) fn thumb_image(r: &mut vectorcraft_render::Renderer, doc: &Document, 
     // the tile (Layers row thumbs stay cheap without it).
     let opts = vectorcraft_render::RenderOptions { image_mips: true, precise: true, supersample: true, ..Default::default() };
     const PAPER: Option<[u8; 4]> = Some([255, 255, 255, 255]);
-    let img = match art {
+    // The files of a layer leave out its template sublayers.
+    let shown = |n: &&Node| {
+        let n = Arc::new((*n).clone());
+        Document::with_all_template_sublayers_emptied(&n).unwrap_or(n)
+    };
+    let art: Vec<Arc<Node>> = art.iter().map(shown).collect();
+    let img = match art.as_slice() {
         [one] => r.render_node_thumbnail_words_with(doc, one, px, PAPER, &opts),
-        many => {
-            let group = Node::group(NodeId(0), many.iter().map(|n| Arc::new((*n).clone())).collect());
-            r.render_node_thumbnail_words_with(doc, &group, px, PAPER, &opts)
-        }
+        _ => r.render_node_thumbnail_words_with(doc, &Node::group(NodeId(0), art), px, PAPER, &opts),
     }?;
     Some(crate::canvas::color_image_owned(img))
 }

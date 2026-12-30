@@ -74,14 +74,22 @@ fn shadow_passes(d: &Document) -> usize {
 
 #[test]
 fn pdf_reuses_isolated_shadows_of_integrally_translated_rectangles() {
-    let mut d = Document::new(240.0, 100.0);
-    for x in [10.0, 60.0, 110.0, 160.0] {
-        let n = rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), Color::rgb(0.25, 0.5, 0.75));
-        add(&mut d, with(n, shadow()));
+    // Scaling a rectangle sets the axes of its connector ports, which draw nothing.
+    for scaled in [false, true] {
+        let mut d = Document::new(240.0, 100.0);
+        for x in [10.0, 60.0, 110.0, 160.0] {
+            let mut n = with(rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), Color::rgb(0.25, 0.5, 0.75)), shadow());
+            if scaled {
+                n.transform(Affine::scale(0.5), false);
+                n.transform(Affine::scale(2.0), false);
+                assert!(n.extras().port_frame.is_some());
+            }
+            add(&mut d, n);
+        }
+        assert_eq!(shadow_passes(&d), 1, "scaled: {scaled}");
+        d.raster_effects_ppi = 300.0;
+        assert_eq!(shadow_passes(&d), 4, "scaled: {scaled}");
     }
-    assert_eq!(shadow_passes(&d), 1);
-    d.raster_effects_ppi = 300.0;
-    assert_eq!(shadow_passes(&d), 4);
 }
 
 fn live_rectangle_shadow_passes(radius: f64) -> usize {
@@ -526,18 +534,34 @@ fn exports_and_print_warn_about_symbols_without_room_for_their_size() {
 }
 
 /// Art made for the sizes of instances has a limit on its anchors apart from the one on its objects:
-/// instances past it keep the art of the symbol.
+/// instances past it keep the art of the symbol. The frame of area type and the areas of an Intertwine
+/// group count as paths do.
 #[test]
 fn art_for_the_sizes_of_instances_has_a_limit_on_anchors() {
-    let mut d = marked(blur());
-    for (i, scale) in [2.0, 3.0, 4.0].into_iter().enumerate() {
-        let one = instance(&mut d, "Mark", Affine::translate((40.0 + 60.0 * i as f64, 100.0)) * Affine::scale(scale));
-        add(&mut d, one);
-    }
-    // Each size holds the four anchors of a square.
-    for (anchors, made) in [(12, 3), (11, 2), (3, 0)] {
-        let flat = with_sized_room((usize::MAX, anchors), || crate::flatten_raster_effects(&d).unwrap());
-        assert_eq!(flat.symbols.iter().filter(|s| s.name.starts_with("Mark ")).count(), made, "room for {anchors} anchors");
+    let square = marked(blur());
+    let mut area_type = marked(blur());
+    let mut text = TextObject::point(Point::ZERO, "Type", CharStyle { size: 4.0, ..CharStyle::default() });
+    text.kind = TextKind::Area { frame: shapes::polygon(Point::ZERO, 10.0, 12, 0.0) };
+    let text = Node::new(area_type.alloc_id(), NodeKind::Text(Box::new(text)));
+    area_type.symbols[0].art = Arc::new(with(text, blur()));
+    let mut intertwined = marked(blur());
+    let mut raised = rect(&mut intertwined, Rect::new(-10.0, -10.0, 5.0, 5.0), Color::BLACK);
+    raised.extras_mut().intertwine = Some(Box::new(shapes::polygon(Point::ZERO, 4.0, 6, 0.0)));
+    raised.extras_mut().intertwine_tiers = vec![shapes::polygon(Point::ZERO, 2.0, 5, 0.0)];
+    let over = rect(&mut intertwined, Rect::new(-5.0, -5.0, 10.0, 10.0), Color::rgb(0.9, 0.2, 0.0));
+    let group = Node::new(intertwined.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(raised), Arc::new(over)] });
+    intertwined.symbols[0].art = Arc::new(with(group, blur()));
+    // The anchors that the art holds at each size: two squares and the areas of both tiers for the group.
+    for (what, mut d, holds) in [("a square", square, 4), ("area type", area_type, 12), ("an Intertwine group", intertwined, 19)] {
+        for (i, scale) in [2.0, 3.0, 4.0].into_iter().enumerate() {
+            let one = instance(&mut d, "Mark", Affine::translate((40.0 + 60.0 * i as f64, 100.0)) * Affine::scale(scale));
+            add(&mut d, one);
+        }
+        for (anchors, made) in [(3 * holds, 3), (3 * holds - 1, 2), (holds - 1, 0)] {
+            let flat = with_sized_room((usize::MAX, anchors), || crate::flatten_raster_effects(&d).unwrap());
+            let sizes = flat.symbols.iter().filter(|s| s.name.starts_with("Mark ")).count();
+            assert_eq!(sizes, made, "{what}, room for {anchors} anchors");
+        }
     }
 }
 

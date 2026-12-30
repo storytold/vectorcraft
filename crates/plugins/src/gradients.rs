@@ -70,7 +70,7 @@ impl GivenGradients {
         let mut out = Self::default();
         for p in paints {
             let Paint::Gradient(g) = p else { continue };
-            if let Some(geom) = g.geom {
+            for geom in [g.geom, g.shape].into_iter().flatten() {
                 out.aspects.insert(is_conic(g.gradient.kind), geom.aspect);
             }
             if let Some(c) = g.contour {
@@ -85,10 +85,11 @@ impl GivenGradients {
     /// gradient of another kind, which does not use its contour, loses such a contour instead.
     pub(crate) fn check(&self, g: &mut GradientPaint, at: &str) -> Result<()> {
         let kind = g.gradient.kind;
-        if let Some(geom) = g.geom.as_mut().filter(|geom| !in_range(kind, geom.aspect)) {
+        for (key, geom) in [("geom", &mut g.geom), ("shape", &mut g.shape)] {
+            let Some(geom) = geom.as_mut().filter(|geom| !in_range(kind, geom.aspect)) else { continue };
             geom.aspect = self.aspects.get(is_conic(kind), geom.aspect).ok_or_else(|| {
                 let (lo, hi) = GradientGeom::ASPECT_RANGE.into_inner();
-                let at = format!("{at}.geom.aspect");
+                let at = format!("{at}.{key}.aspect");
                 if is_conic(kind) {
                     out_err(&at, format!("`aspect` must be from {lo} to {hi}, or from -{hi} to -{lo}"))
                 } else {
@@ -114,7 +115,10 @@ impl GivenGradients {
         let Paint::Gradient(g) = p else { return Ok(()) };
         let kind = g.gradient.kind;
         let conic = is_conic(kind);
-        if let Some(geom) = g.geom.as_mut().filter(|geom| !in_range(kind, geom.aspect) && self.aspects.get(conic, geom.aspect).is_none()) {
+        for geom in [g.geom.as_mut(), g.shape.as_mut()].into_iter().flatten() {
+            if in_range(kind, geom.aspect) || self.aspects.get(conic, geom.aspect).is_some() {
+                continue;
+            }
             let (lo, hi) = GradientGeom::ASPECT_RANGE.into_inner();
             geom.aspect = if conic { GradientGeom::clamp_aspect(geom.aspect) } else { geom.aspect.clamp(lo, hi) };
         }

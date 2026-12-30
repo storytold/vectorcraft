@@ -1332,18 +1332,21 @@ fn rendered_members_in_an_offset_group_follow_the_layer_around_it() {
     }
 }
 
-/// The art of a symbol instance without geometry effects does not follow the effects of the layer
-/// around the instance: a rendered member in it gives the shaded faces for the Offset Path of a group
-/// in the symbol, and its image without one.
+/// The Offset Path of a layer reaches the art of a symbol instance without geometry effects in it, as
+/// that of a group in the symbol does: a rendered member there gives the shaded faces. Under a
+/// Transform effect of the layer it gives its image.
 #[test]
-fn rendered_members_in_a_plain_instance_do_not_follow_the_effects_around_it() {
+fn rendered_members_in_a_plain_instance_follow_the_effects_around_it() {
     use serde_json::json;
     use vectorcraft_doc::Symbol;
 
     let effect = |id: &str| Effect { id: id.into(), params: json!({"offset": 2, "moveH": 10}), visible: true };
-    for (layer_effect, layer_paints, offset_group, image) in
-        [("distort.transform", true, true, false), ("path.offsetPath", false, false, true), ("path.offsetPath", false, true, false)]
-    {
+    for (layer_effect, layer_paints, offset_group, image) in [
+        ("distort.transform", true, true, false),
+        ("distort.transform", false, false, true),
+        ("path.offsetPath", false, false, false),
+        ("path.offsetPath", false, true, false),
+    ] {
         let mut d = Document::new(200.0, 200.0);
         let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
         d.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
@@ -1402,11 +1405,11 @@ fn rendered_members_in_an_offset_repeat_give_their_faces_in_a_painted_group() {
     }
 }
 
-/// A symbol instance without effects of its own stays whole under a layer whose effects leave
-/// images as they are, so its art, here an instance with a Transform, keeps the image of a 3D
-/// object in Rendered mode, as the raster draws it.
+/// A symbol instance without effects of its own is not baked, and it keeps the image of a 3D object in
+/// Rendered mode in its art, here in an instance with a Transform, when its layer has a fill of its own:
+/// the effects of such a layer leave the 3D effects in it as they are.
 #[test]
-fn a_plain_symbol_instance_keeps_its_image_under_the_effects_of_its_layer() {
+fn a_plain_symbol_instance_keeps_its_image_under_the_effects_of_a_painted_layer() {
     use serde_json::json;
     use vectorcraft_doc::Symbol;
 
@@ -1421,7 +1424,10 @@ fn a_plain_symbol_instance_keeps_its_image_under_the_effects_of_its_layer() {
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, root.clone()).unwrap();
     let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
-    d.node_mut(layer).unwrap().appearance.effects.push(offset);
+    let look = black_square(&mut d, Rect::ZERO).appearance;
+    let around = d.node_mut(layer).unwrap();
+    around.appearance = look;
+    around.appearance.effects.push(offset);
     assert!(!effects::needs_bake(&root), "the instance stays live");
 
     let plain = Scratch::new(d.clone(), Default::default()).plain_root(&root, &d, root.id, None);

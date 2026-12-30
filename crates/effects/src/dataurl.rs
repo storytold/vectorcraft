@@ -2,6 +2,8 @@
 //! (<https://url.spec.whatwg.org/#url-parsing>): spaces before the scheme, tabs and line breaks
 //! anywhere and the scheme's letter case don't matter.
 
+use std::borrow::Cow;
+
 /// The raster image types SVG filters and SVG glyphs may hold: PNG, JPEG, GIF and WebP.
 const RASTER_TYPES: [&str; 5] = ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"];
 
@@ -37,9 +39,36 @@ pub fn without_breaks(v: &str) -> String {
     v.replace(['\t', '\n', '\r'], "")
 }
 
+/// URL `v` for a reader that ignores tabs and line breaks between characters, but not inside a percent
+/// escape: a copy without them ([`without_breaks`]) when an escape holds one.
+pub fn with_whole_escapes(v: &str) -> Cow<'_, str> {
+    let is_break = |b: &u8| matches!(b, b'\t' | b'\n' | b'\r');
+    let bytes = v.as_bytes();
+    let is_split = |at: usize| bytes.get(at + 1..).is_some_and(|rest| rest.iter().take(2).any(is_break));
+    if v.match_indices('%').any(|(at, _)| is_split(at)) { without_breaks(v).into() } else { v.into() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a break inside an escape takes a copy of the URL.
+    #[test]
+    fn a_break_inside_an_escape_is_taken_out() {
+        for (url, whole) in [
+            ("data:,%\t69", Some("data:,%69")),
+            ("data:,%6\n9", Some("data:,%69")),
+            ("data:,a\r%\n\t6\r9", Some("data:,a%69")),
+            ("data:,%69\t%6A\nb", None),
+            ("data:,a\tb", None),
+            ("data:,100%", None),
+            ("data:,%6", None),
+            ("data:,%é\t", None),
+        ] {
+            let read = with_whole_escapes(url);
+            assert_eq!((matches!(read, Cow::Owned(_)), &*read), (whole.is_some(), whole.unwrap_or(url)), "{url:?}");
+        }
+    }
 
     #[test]
     fn a_data_url_is_told_as_the_url_standard_reads_it() {

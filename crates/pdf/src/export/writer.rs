@@ -232,6 +232,7 @@ impl Writer {
         for m in moves {
             ex.symbol_limit = ex.symbol_nodes.saturating_add(share);
             ex.tile_work.give_back(tile_share);
+            ex.period_cells = super::paint::PeriodCells::with_limit(tile_share);
             ex.mask_tile_work.give_back(mask_tile_share);
             let place = place_at(*m);
             let placed = place != Affine::IDENTITY;

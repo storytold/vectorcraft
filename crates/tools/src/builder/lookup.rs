@@ -262,11 +262,13 @@ fn same_gradient_shape(a: &GradientPaint, b: &GradientPaint) -> bool {
         return false;
     }
     let angle = |g: &GradientPaint| g.geom.filter(|geom| geom.length() > 0.0).map_or(g.angle, |geom| geom.angle_deg());
-    let aspect = |g: &GradientPaint| g.geom.map_or(1.0, |geom| geom.aspect);
+    // Without a vector, a gradient has the aspect and focal point that it takes to each box.
+    let shape = |g: &GradientPaint| g.geom.map(|geom| geom.drawn_as(g.gradient.kind)).or_else(|| g.own_shape());
+    let aspect = |g: &GradientPaint| shape(g).map_or(1.0, |geom| geom.aspect);
     let focal = |g: &GradientPaint| {
-        let geom = g.geom.as_ref()?;
+        let geom = shape(g)?;
         // Measured from the ellipse's center, which loses no precision far from the origin.
-        let centered = GradientGeom { start: Point::ORIGIN, end: (geom.end - geom.start).to_point(), ..*geom };
+        let centered = GradientGeom { start: Point::ORIGIN, end: (geom.end - geom.start).to_point(), ..geom };
         Some((centered.unit_frame()?.inverse() * (geom.focal? - geom.start).to_point()).to_vec2())
     };
     let turn = (angle(a) - angle(b) + 180.0).rem_euclid(360.0) - 180.0;
@@ -786,7 +788,7 @@ pub fn shape_builder_shapes<'a>(doc: &'a Document, roots: &[NodeId], open_filled
 
 /// The paths and compound paths of `roots` that bound Fill Area areas, whatever clips them, keyed by
 /// leaf index, with the objects they came from: the open subpaths of filled paths are closed where
-/// that encloses an area (the fill bounds a region, as if an invisible edge closed it) when
+/// that encloses an area (the fill bounds a region, as if an invisible straight edge closed it) when
 /// `open_filled_as_closed`. Unfilled open paths and straight lines stay open and cut the regions
 /// they cross, and so do filled open paths without `open_filled_as_closed` or whose fills Don't Fill
 /// Open Paths keeps from drawing ([`fill_closes`]). A path, face or edge
@@ -814,7 +816,9 @@ fn outlines_of<'a>(doc: &'a Document, roots: &[NodeId], open_filled_as_closed: b
             continue;
         }
         for sp in s.path.subpaths.iter_mut().filter(|sp| !sp.closed) {
-            sp.closed = po::encloses_area(sp);
+            if po::encloses_area(sp) {
+                *sp = sp.closed_for_fill();
+            }
         }
     }
     (shapes, leaves)

@@ -15,7 +15,7 @@ pub(crate) struct Ranges<'a> {
     source: Source<'a>,
     /// Why the source could not be read, the first time it failed.
     failed: Mutex<Option<SourceError>>,
-    /// Set when the reads check the free memory.
+    /// Tracks free memory for reads and reader allocations when enabled.
     memory: Option<MemoryCheck>,
 }
 
@@ -46,6 +46,17 @@ impl<'a> Ranges<'a> {
         }
         Ok(self.source.reader(offset).read_exact(out)?)
     }
+
+    fn remember_error(&self, error: SourceError) -> io::Error {
+        let kind = match &error {
+            SourceError::Io(error) => error.kind(),
+            SourceError::Memory => io::ErrorKind::OutOfMemory,
+            _ => io::ErrorKind::Other,
+        };
+        let message = error.to_string();
+        self.failed.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(error);
+        io::Error::new(kind, message)
+    }
 }
 
 impl ByteSource for Ranges<'_> {
@@ -54,15 +65,12 @@ impl ByteSource for Ranges<'_> {
     }
 
     fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
-        self.fill(offset, out).map_err(|e| {
-            let kind = match &e {
-                SourceError::Io(error) => error.kind(),
-                _ => io::ErrorKind::Other,
-            };
-            let message = e.to_string();
-            self.failed.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
-            io::Error::new(kind, message)
-        })
+        self.fill(offset, out).map_err(|error| self.remember_error(error))
+    }
+
+    fn check_memory(&self, bytes: usize) -> io::Result<()> {
+        let Some(memory) = &self.memory else { return Ok(()) };
+        memory.take(bytes as u64, bytes as u64).map_err(|error| self.remember_error(error))
     }
 }
 
@@ -75,6 +83,7 @@ mod tests {
     fn the_ranges_of_a_source_keep_why_it_could_not_be_read() {
         let ranges = Ranges::new(Source::Borrowed(b"abcdef"));
         assert_eq!(ByteSource::len(&ranges), 6);
+        assert!(ranges.check_memory(usize::MAX).is_ok());
         let mut out = [0; 3];
         ranges.read_at(2, &mut out).unwrap();
         assert_eq!(&out, b"cde");
@@ -99,7 +108,18 @@ mod tests {
         use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
 
         let ranges = Ranges::checked(Source::Borrowed(b"a"), Some(MemoryCheck::due()));
-        with_free(Some(SPARE_MEMORY - 1), None, || ranges.read_at(0, &mut [0])).unwrap_err();
+        let error = with_free(Some(SPARE_MEMORY - 1), None, || ranges.read_at(0, &mut [0])).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert!(matches!(ranges.check(), Err(SourceError::Memory)));
+    }
+
+    #[test]
+    fn a_checked_allocation_keeps_the_memory_error() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let ranges = Ranges::checked(Source::Borrowed(b"a"), Some(MemoryCheck::due()));
+        let error = with_free(Some(SPARE_MEMORY), None, || ranges.check_memory(1)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
         assert!(matches!(ranges.check(), Err(SourceError::Memory)));
     }
 }

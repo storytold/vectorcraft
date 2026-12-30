@@ -834,7 +834,7 @@ impl Pass<'_> {
         if !changed {
             return (None, 0);
         }
-        // An element that an entity repeats can't be given a `style`.
+        // An element that an entity repeats can't be given one `style` here and another there.
         let all = edits.bytes();
         let made = (!edits.conflict()).then(|| edits.apply_counting(svg));
         match made.filter(|(svg, _)| super::parse(svg).is_ok()) {

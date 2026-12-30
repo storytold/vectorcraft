@@ -506,9 +506,12 @@ pub(crate) fn isolate_draw_inside_group(s: &mut Session, target: NodeId, group: 
     Ok(())
 }
 
+/// Why Draw Inside can't start: [`draw_inside_target`] finds no object to draw into.
+pub const DRAW_INSIDE_NEEDS_TARGET: &str = "Draw Inside needs exactly one selected path, compound path or text";
+
 /// The object Draw Inside would draw into: the one selected object, when it is a path, a compound
 /// path or type.
-fn inside_target(st: &crate::DocState) -> Option<NodeId> {
+pub fn draw_inside_target(st: &crate::DocState) -> Option<NodeId> {
     let first = st.selection.objects.first().copied()?;
     let fits = matches!(st.doc.node(first).map(|n| &n.kind), Some(NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)));
     (fits && st.selection.len() == 1).then_some(first)
@@ -524,15 +527,15 @@ fn draw_mode(s: &mut Session, p: &Value) -> Result<Value> {
         // Behind).
         None => match s.draw_mode {
             crate::DrawMode::Normal => crate::DrawMode::Behind,
-            crate::DrawMode::Behind if inside_target(s.doc()?).is_some() => crate::DrawMode::Inside,
+            crate::DrawMode::Behind if draw_inside_target(s.doc()?).is_some() => crate::DrawMode::Inside,
             _ => crate::DrawMode::Normal,
         },
         Some(o) => return Err(bad("view.drawMode", format!("unknown mode `{o}`"))),
     };
     if mode == crate::DrawMode::Inside {
-        match inside_target(s.doc()?) {
+        match draw_inside_target(s.doc()?) {
             Some(t) => s.draw_inside = Some(t),
-            None => return Err(bad("view.drawMode", "Draw Inside needs exactly one selected path, compound path or text")),
+            None => return Err(bad("view.drawMode", DRAW_INSIDE_NEEDS_TARGET)),
         }
     } else {
         s.draw_inside = None;

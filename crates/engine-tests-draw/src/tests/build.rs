@@ -2128,6 +2128,58 @@ fn shape_builder_closes_filled_open_paths() {
     assert_eq!(r["lines"].as_array().unwrap().len(), 1);
 }
 
+/// The fill of an open bow tie closes it, although the signed areas of its two lobes cancel: the lobe
+/// at the invisible closing edge is a region like the other one, and Fill Area copies it.
+#[test]
+fn shape_builder_closes_a_filled_bow_tie() {
+    let mut s = session();
+    let r = s.execute("path.create", &json!({"anchors": [{"x": 0, "y": 0}, {"x": 100, "y": 100}, {"x": 100, "y": 0}, {"x": 0, "y": 100}]})).unwrap();
+    let p = NodeId(r["id"].as_u64().unwrap());
+    set_fill(&mut s, p, Color::rgb(0.0, 1.0, 0.0));
+    let r = s.execute("shapeBuilder.regions", &json!({"ids": [p.0]})).unwrap();
+    let areas: Vec<f64> = r["regions"].as_array().unwrap().iter().map(|r| r["area"].as_f64().unwrap()).collect();
+    assert_eq!(areas.len(), 2, "{r}");
+    assert!(areas.iter().all(|a| (a - 2500.0).abs() < 1e-3), "{areas:?}");
+    assert_eq!(r["lines"], json!([]));
+    // A point in the lobe that the closing edge bounds.
+    let r = s.execute("shapeBuilder.copyRegion", &json!({"ids": [p.0], "point": [10, 50]})).unwrap();
+    assert!((area(&s, NodeId(r["id"].as_u64().unwrap())) - 2500.0).abs() < 1e-3);
+    let r = s.execute("shapeBuilder.merge", &json!({"ids": [p.0], "points": [[10, 50]]})).unwrap();
+    assert!((area(&s, NodeId(r["merged"].as_u64().unwrap())) - 2500.0).abs() < 1e-3);
+}
+
+/// Handles that the end anchors of a filled open path have on the side away from it, as the Pen tool
+/// can leave them, do not bend the edge that closes its fill: Shape Builder and Fill Area take the
+/// area the fill draws, and a merge inside a clipping mask that shows all of the path still finds the
+/// path as it is drawn, open.
+#[test]
+fn shape_builder_closes_an_open_path_with_end_handles_by_a_straight_line() {
+    let mut s = session();
+    let anchors = json!([{"x": 0, "y": 0, "in": [-80, 90]}, {"x": 100, "y": 0}, {"x": 100, "y": 100, "out": [10, 190]}]);
+    let p = NodeId(s.execute("path.create", &json!({ "anchors": anchors })).unwrap()["id"].as_u64().unwrap());
+    set_fill(&mut s, p, Color::rgb(0.0, 1.0, 0.0));
+    let (drawn, _) = outline(&node(&s, p));
+    let sp = &drawn.subpaths[0];
+    assert!(!sp.closed && sp.anchors[0].has_in() && sp.anchors[2].has_out(), "{sp:?}");
+
+    let r = s.execute("shapeBuilder.regions", &json!({"ids": [p.0]})).unwrap();
+    let areas: Vec<f64> = r["regions"].as_array().unwrap().iter().map(|r| r["area"].as_f64().unwrap()).collect();
+    assert_eq!(areas.len(), 1, "{r}");
+    assert!((areas[0] - 5000.0).abs() < 1e-3, "{areas:?}");
+    // A point between the straight closing edge and the curve that the handles would make of it.
+    assert!(s.execute("shapeBuilder.copyRegion", &json!({"ids": [p.0], "point": [30, 60]})).is_err());
+    let r = s.execute("shapeBuilder.copyRegion", &json!({"ids": [p.0], "point": [75, 25]})).unwrap();
+    assert!((area(&s, NodeId(r["id"].as_u64().unwrap())) - 5000.0).abs() < 1e-3);
+
+    let mask = rect(&mut s, -300.0, -300.0, 900.0, 900.0);
+    s.execute("object.clippingMask.make", &json!({"ids": [p.0, mask.0]})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let (shapes, leaves) = vectorcraft_tools::builder::shape_builder_shapes(d, &[p], true);
+    assert!(shapes[0].path.subpaths[0].closed);
+    let inputs = vectorcraft_tools::builder::merge_inputs(d, &leaves, &shapes, true);
+    assert_eq!(inputs[0].outline.as_ref(), Some(&drawn));
+}
+
 /// Consider Open Filled Paths as Closed off: a filled open path is only an edge, as an unfilled
 /// one is, so it forms no region and a click inside it merges nothing.
 #[test]

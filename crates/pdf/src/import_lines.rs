@@ -16,6 +16,8 @@
 //!   text out in the frame breaks it where the file does. Carried fonts are used for this check;
 //! - point type of several lines comes as a line each too, none of them wrapped. Such lines in a
 //!   row, stepping down evenly, are one point type object again, a paragraph per line (#12833).
+//! - see-through or blended type over other type of its text object replaces it with text knockout on:
+//!   the type objects that are left apart then are in one knockout group ([`knockout`]).
 //!
 //! Other lines stay objects of their own.
 
@@ -32,8 +34,11 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
+use self::knockout::{FilledStrokes, knock_out_text_objects};
 use crate::import::OutlinedLines;
 use crate::import_text::{LineFacts, OutlineArea, median, outlines_glyph, same_opacity};
+
+mod knockout;
 
 /// Which page each imported object is on, and which are clipped to it.
 #[derive(Default)]
@@ -120,7 +125,7 @@ fn rebuild_page(
     nodes.retain(|n| !outlined.contains_key(&n.id) || n.geometric_bounds().is_some());
     // In a knockout group the stroked type hides the fill below it, which a stroke of the same
     // object lets show through.
-    let parts = if knockout { HashMap::new() } else { join_fills_and_strokes(nodes, lines, &mut clips, ids) };
+    let mut strokes = if knockout { FilledStrokes::default() } else { join_fills_and_strokes(nodes, lines, &mut clips, ids) };
     if !pages.round_strokes.is_empty() {
         for node in nodes.iter_mut() {
             // The type in a knockout group made of these lines.
@@ -132,8 +137,11 @@ fn rebuild_page(
             set_round_stroke(node, lines, pages);
         }
     }
-    join_paragraphs(nodes, lines, &mut clips);
-    take_strokes_apart(nodes, &parts, &mut clips, ids);
+    let joined = join_paragraphs(nodes, lines, &mut clips);
+    if !knockout {
+        knock_out_text_objects(nodes, lines, &joined, &mut strokes, &mut clips, ids);
+    }
+    take_strokes_apart(nodes, &strokes.parts, &mut clips, ids);
     clips.restore(nodes);
 }
 
@@ -777,16 +785,17 @@ fn group_lines(
 /// in which a line and its stroke stay one object ([`Pair::One`]) where they can. The stroked type's
 /// clip to the page (`clips`) goes to the object or group. `ids`: the id of a new group. Without room
 /// for one the lines stay apart.
-/// → by the id of each object of [`Pair::Parts`], that of the stroked type taken off it later.
+/// → the objects that have both, and by the id of each of [`Pair::Parts`] that of the stroked type taken off
+/// it later.
 fn join_fills_and_strokes(
     nodes: &mut Vec<Arc<Node>>,
     lines: &HashMap<NodeId, LineFacts>,
     clips: &mut PageClips,
     ids: &mut dyn FnMut() -> Option<NodeId>,
-) -> HashMap<NodeId, NodeId> {
+) -> FilledStrokes {
     let mut parts = HashMap::new();
     if !nodes.iter().any(|n| !hides(n) && lines.contains_key(&n.id)) {
-        return parts;
+        return FilledStrokes::default();
     }
     let mut kept: Vec<(Arc<Node>, Option<OrientedBox>)> = Vec::with_capacity(nodes.len());
     let mut groups = TypeGroups::new();
@@ -839,7 +848,7 @@ fn join_fills_and_strokes(
         }
         n
     }));
-    parts
+    FilledStrokes { parts, all: stroked.into_keys().collect() }
 }
 
 /// The objects among `nodes` that have both a fill and a stroke that replaces it ([`Pair::Parts`]), as
@@ -994,6 +1003,7 @@ fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>) -> Option<Bloc
             break;
         }
         let alike = n.opacity == head.opacity
+            && n.knockout_shape == head.knockout_shape
             && n.blend == head.blend
             && n.knockout == head.knockout
             && n.appearance == head.appearance
@@ -1275,22 +1285,24 @@ fn lines_overlap(laid: &TextLayout, runs: &[Option<Stroke>], strokes: &[Stroke])
     })
 }
 
+/// A pen that draws a stroke `width` wide with `join` between its segments.
+fn pen(width: f64, join: LineJoin, miter_limit: f64) -> Stroke {
+    let join = match join {
+        LineJoin::Miter => Join::Miter,
+        LineJoin::Round => Join::Round,
+        LineJoin::Bevel => Join::Bevel,
+    };
+    Stroke::new(width).with_join(join).with_miter_limit(miter_limit)
+}
+
 /// Is one object `t` laid out as `laid` drawn as its lines are (`head` is the first one's node)?
 /// Not when they overlap and are stroked, see-through or blended.
 fn drawn_alike(head: &Node, t: &TextObject, laid: &TextLayout) -> bool {
-    let stroke = |width, join, miter_limit| {
-        let join = match join {
-            LineJoin::Miter => Join::Miter,
-            LineJoin::Round => Join::Round,
-            LineJoin::Bevel => Join::Bevel,
-        };
-        Stroke::new(width).with_join(join).with_miter_limit(miter_limit)
-    };
-    let of_run = |s: &CharStyle| s.has_stroke().then(|| stroke(s.stroke_width, s.stroke_join, s.stroke_miter_limit));
+    let of_run = |s: &CharStyle| s.has_stroke().then(|| pen(s.stroke_width, s.stroke_join, s.stroke_miter_limit));
     let runs: Vec<_> = t.runs.iter().map(|r| of_run(&r.style)).collect();
     // Imported type starts with no appearance items; [`join_strokes`] and
     // [`join_fills_and_strokes`] add a stroke, or a fill and a stroke.
-    let of_item = |i: &AppearanceItem| if let AppearanceItem::Stroke(s) = i { Some(stroke(s.width, s.join, s.miter_limit)) } else { None };
+    let of_item = |i: &AppearanceItem| if let AppearanceItem::Stroke(s) = i { Some(pen(s.width, s.join, s.miter_limit)) } else { None };
     let strokes: Vec<_> = head.appearance.items.iter().filter_map(of_item).collect();
     let composited = head.opacity < 0.999 || head.blend != BlendMode::Normal || !head.appearance.items.is_empty() || runs.iter().any(Option::is_some);
     !(composited && lines_overlap(laid, &runs, &strokes))
@@ -1367,7 +1379,9 @@ fn join(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, b: &mut Block) 
 
 /// Lines of type in a row among `nodes` that were one type object in the file's editor become one
 /// again (see [`join`]). A line's clip to the page (`clips`) goes to that object.
-fn join_paragraphs(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, clips: &mut PageClips) {
+/// → by the id of each such object, those of its lines.
+fn join_paragraphs(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, clips: &mut PageClips) -> HashMap<NodeId, Vec<NodeId>> {
+    let mut lines_of = HashMap::new();
     let old = std::mem::take(nodes);
     nodes.reserve(old.len());
     let mut rest = old.as_slice();
@@ -1380,6 +1394,7 @@ fn join_paragraphs(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts
                 let mut head = head.clone();
                 Arc::make_mut(&mut head).kind = NodeKind::Text(Box::new(text));
                 rest.iter().take(joined).skip(1).for_each(|line| clips.join(line.id, head.id));
+                lines_of.insert(head.id, rest.iter().take(joined).map(|line| line.id).collect());
                 nodes.push(head);
                 rest = rest.get(joined..).unwrap_or_default();
                 continue;
@@ -1392,4 +1407,5 @@ fn join_paragraphs(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts
         nodes.extend_from_slice(kept);
         rest = after;
     }
+    lines_of
 }

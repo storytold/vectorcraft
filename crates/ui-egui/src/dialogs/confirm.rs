@@ -500,7 +500,7 @@ pub(crate) fn open_replace_files(app: &VectorcraftApp) -> Option<Vec<String>> {
 }
 
 /// The text under the question about replacing files as shown, while it is open.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn open_replace_note(app: &VectorcraftApp) -> Option<String> {
     app.dialogs()?.with(|host| Some(host.get::<ReplaceFilesPrompt>()?.0.shown_paragraphs(&app.host).join("\n")))
 }

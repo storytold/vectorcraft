@@ -27,6 +27,12 @@ use kurbo::{
 
 use crate::{FontDb, FontFace};
 
+mod kept_glyphs;
+pub(crate) use kept_glyphs::KeptGlyphs;
+use kept_glyphs::{FaceGlyphs, Sampled};
+mod ring;
+use ring::{Ring, closest_start, squares_below};
+
 /// At most this many faces are indexed.
 pub const MAX_FACES: usize = 96;
 /// At most this many encoded characters of one face are indexed (in code point order).
@@ -265,6 +271,7 @@ impl GlyphMatch {
 }
 
 /// A shape reduced for matching: points along each contour, centred.
+#[derive(Clone)]
 struct Signature {
     contours: usize,
     /// Centred points, [`SAMPLES`] per contour.
@@ -423,8 +430,9 @@ impl RetypeIndex {
             // The face's glyphs that could near match, with how far their key is from the closest
             // wanted one: the closest share of them are indexed, whatever their glyph order.
             let keep = share(near_glyphs);
-            let mut close: Vec<(f64, u32, char, BezPath)> = vec![];
-            let trim = |close: &mut Vec<(f64, u32, char, BezPath)>| {
+            let read = FaceGlyphs::new(db, face, unloaded);
+            let mut close: Vec<(f64, u32, char, Option<BezPath>)> = vec![];
+            let trim = |close: &mut Vec<(f64, u32, char, Option<BezPath>)>| {
                 close.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                 close.truncate(keep);
             };
@@ -435,15 +443,14 @@ impl RetypeIndex {
                 Some(k) => Box::new(k.iter().map(|&(gid, ch, key, count)| (gid, ch, key, count, None))),
                 None => Box::new(drawn_keys(db, face, script).map(|(gid, ch, key, count, outline)| (gid, ch, key, count, Some(outline)))),
             };
-            for (gid, ch, key, count, drawn) in glyphs {
+            for (gid, ch, key, count, mut drawn) in glyphs {
                 // The budget holds inside a face too: no glyph is sampled past it.
                 if entries.len() >= MAX_GLYPHS {
                     break 'faces;
                 }
                 if keys.contains(&key) {
-                    let outline = drawn.unwrap_or_else(|| db.outline_uncached(face, gid));
-                    if let Some(sig) = signatures(&outline, false).into_iter().next() {
-                        entries.push(Entry { face: fi, gid, ch, sig, drawn: outline_hash(&outline), outline, exact: true });
+                    if let Some(Sampled { sig, outline, drawn }) = read.sampled(gid, drawn) {
+                        entries.push(Entry { face: fi, gid, ch, sig, drawn, outline, exact: true });
                     }
                     continue;
                 }
@@ -452,21 +459,20 @@ impl RetypeIndex {
                     continue;
                 }
                 face_checks += 1;
-                let outline = drawn.unwrap_or_else(|| db.outline_uncached(face, gid));
-                let Some(g) = near_key(&outline) else { continue };
+                let Some(g) = read.near_key(gid, &mut drawn) else { continue };
                 let Some(d) = near.iter().filter(|k| k.close_to(&g)).map(|k| k.apart(&g)).min_by(f64::total_cmp) else { continue };
-                close.push((d, gid, ch, outline));
+                close.push((d, gid, ch, drawn));
                 if close.len() >= keep.saturating_mul(2) {
                     trim(&mut close);
                 }
             }
             trim(&mut close);
-            for (_, gid, ch, outline) in close {
+            for (_, gid, ch, drawn) in close {
                 if entries.len() >= MAX_GLYPHS {
                     break 'faces;
                 }
-                if let Some(sig) = signatures(&outline, false).into_iter().next() {
-                    entries.push(Entry { face: fi, gid, ch, sig, drawn: outline_hash(&outline), outline, exact: false });
+                if let Some(Sampled { sig, outline, drawn }) = read.sampled(gid, drawn) {
+                    entries.push(Entry { face: fi, gid, ch, sig, drawn, outline, exact: false });
                 }
             }
         }
@@ -600,9 +606,6 @@ impl RetypeIndex {
             let mut poses: Vec<(Pose, f64)> = vec![];
             for sig in &variants {
                 let Some((z, residual)) = fit(&e.sig, sig) else { continue };
-                if residual > TOLERANCE {
-                    continue;
-                }
                 // The glyph's origin is (0, 0) in font units: it lands at centre − z·glyph centre.
                 let gc = mul(z, e.sig.centre);
                 let pose = Pose { scale: z.0.hypot(z.1), angle: z.1.atan2(z.0), origin: Point::new(sig.centre.x - gc.x, sig.centre.y - gc.y) };
@@ -923,6 +926,9 @@ const MAX_NEAR_POSES: usize = 8;
 /// A near-matched glyph's pose and leftover distance, and its other poses, each with its own.
 type NearPoses = (Pose, f64, Vec<(Pose, f64)>);
 
+/// A scaled turn of a glyph and the leftover distance under it.
+type TurnFit = ((f64, f64), f64);
+
 /// `out` (each match with its face's index) without the matches past the first
 /// [`MAX_CANDIDATES`] of each face, so faces drawn alike (copies of one font under other names)
 /// do not crowd out the glyphs of the faces after them.
@@ -1033,8 +1039,9 @@ fn near_signature(path: &BezPath) -> Option<Signature> {
 /// turn, every glyph contour takes the shape contour, start and direction closest to it, and the
 /// turn is fitted again over them all, for up to [`REFITS`] rounds. The turns that fit about
 /// equally well (a glyph that looks alike turned) and within `limit` are kept, the one nearest
-/// upright first ([`fits_within`]). Each point comparison is taken from `work`; none when it runs
-/// out before the first turn is fitted, and the turns fitted so far when it runs out after.
+/// upright first ([`fits_within`]). Each step takes the most point comparisons it can need from `work`,
+/// also when it makes fewer; none when it runs out before the first turn is fitted, and the turns fitted
+/// so far when it runs out after.
 fn near_fit(g: &Signature, s: &Signature, limit: f64, work: &mut u64) -> Vec<((f64, f64), f64)> {
     fits_within(near_turns(g, s, work).unwrap_or_default(), limit)
 }
@@ -1063,29 +1070,18 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
     let (go, so) = (by_len(&g.lens), by_len(&s.lens));
     let (&ga, &sa) = (go.first()?, so.first()?);
     let gpts = |c: usize| g.pts.get(c * SAMPLES..(c + 1) * SAMPLES);
-    let spts = |c: usize| s.pts.get(c * m..(c + 1) * m);
-    // The point of shape contour `b` matched to glyph sample j, from start k (in samples, and
-    // between two samples read on the line joining them), forward or back.
-    let at = |b: &[Point], k: f64, j: usize, back: bool| {
-        let step = (j * NEAR_OVERSAMPLE) as f64;
-        let x = (if back { k - step } else { k + step }).rem_euclid(m as f64);
-        let i = (x.floor() as usize).min(m - 1);
-        let (p, q) = (b.get(i).copied().unwrap_or(Point::ZERO), b.get((i + 1) % m).copied().unwrap_or(Point::ZERO));
-        p.lerp(q, x - i as f64)
-    };
-    // The fit of glyph contour `a` onto shape contour `b` from start k: Σ b·conj(a) and Σ|a|².
-    let sums = |a: &[Point], b: &[Point], k: f64, back: bool| {
+    // The shape's contours, each read from start k (in samples, and between two samples on the
+    // line joining them), forward or back.
+    let rings = s.pts.chunks(m).map(Ring::new).collect::<Option<Vec<Ring>>>()?;
+    // The fit of glyph contour `a` onto the points `b` of a shape contour: Σ b·conj(a) and Σ|a|².
+    let sums = |a: &[Point], b: &[Point]| {
         let (mut re, mut im, mut aa) = (0.0, 0.0, 0.0);
-        for (j, p) in a.iter().enumerate() {
-            let q = at(b, k, j, back);
+        for (p, q) in a.iter().zip(b) {
             re += q.x * p.x + q.y * p.y;
             im += q.y * p.x - q.x * p.y;
             aa += p.x * p.x + p.y * p.y;
         }
         (re, im, aa)
-    };
-    let sse = |a: &[Point], b: &[Point], k: f64, back: bool, z: (f64, f64)| {
-        a.iter().enumerate().map(|(j, p)| at(b, k, j, back).distance_squared(mul(z, *p))).sum::<f64>()
     };
     // Every start and direction of the longest pair, with its own best turn. The shape's second
     // longest contour, when within a tenth of the longest's length, is tried against the glyph's
@@ -1093,6 +1089,9 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
     // out a little apart in a traced shape, and the glyph's longest is then the other one.
     let longest = s.lens.get(sa).copied().unwrap_or(0.0);
     let a0 = gpts(ga)?;
+    // The most a turn may leave of the longest pair to fit it about as well as one that leaves `best`.
+    let window = |best: f64| best * 1.5 + 1e-12 * s.spread * s.spread;
+    let mut closest = f64::INFINITY;
     let mut firsts: Vec<(f64, (f64, f64))> = vec![];
     for (i, &sc) in so.iter().take(2).enumerate() {
         if i > 0 {
@@ -1103,15 +1102,22 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
             let Some(left) = work.checked_sub(first_cost).filter(|l| *l >= round_cost) else { break };
             *work = left;
         }
-        let b0 = spts(sc)?;
+        let b0 = rings.get(sc)?;
         for back in [false, true] {
             for k in 0..m {
-                let (re, im, aa) = sums(a0, b0, k as f64, back);
+                let b = b0.whole(k, back);
+                let (re, im, aa) = sums(a0, b);
                 if aa <= 0.0 || !aa.is_finite() {
                     return None;
                 }
                 let z = (re / aa, im / aa);
-                firsts.push((sse(a0, b0, k as f64, back, z), z));
+                // One past the window of the closest so far is past the closest one's too.
+                let limit = window(closest).next_up();
+                let squares = squares_below(a0, b, z, limit);
+                if squares < limit {
+                    closest = closest.min(squares);
+                    firsts.push((squares, z));
+                }
             }
         }
     }
@@ -1123,7 +1129,7 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
     // tried, at most MAX_TURNS of them, evenly by angle.
     const TURN_BINS: usize = 64;
     const MAX_TURNS: usize = 24;
-    let window = best * 1.5 + 1e-12 * s.spread * s.spread;
+    let window = window(best);
     let mut bins: Vec<Option<(f64, (f64, f64))>> = vec![None; TURN_BINS];
     for &(e, z) in firsts.iter().take_while(|(e, _)| *e <= window) {
         let ang = z.1.atan2(z.0);
@@ -1163,30 +1169,22 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
     // best under turn `z`; then the turn is fitted over every pair. The new turn and the leftover
     // distance; `None` inside for a fit with nothing to go on, and `None` for malformed readings.
     let pair_and_fit = |z: (f64, f64)| -> Option<Option<((f64, f64), f64)>> {
+        let mut between = [Point::ZERO; SAMPLES];
         let mut free: Vec<usize> = so.clone();
         let mut pairs: Vec<(usize, usize, f64, bool)> = vec![];
         for &gc in &go {
             let a = gpts(gc)?;
-            let mut pick: Option<(f64, usize, f64, bool)> = None;
-            for (fi, &sc) in free.iter().enumerate() {
-                let b = spts(sc)?;
-                for back in [false, true] {
-                    for k in 0..m {
-                        let e = sse(a, b, k as f64, back, z);
-                        if pick.is_none_or(|p| e < p.0) {
-                            pick = Some((e, fi, k as f64, back));
-                        }
-                    }
-                }
-            }
-            let (mut e, fi, mut k, back) = pick?;
+            let open = free.iter().map(|&sc| rings.get(sc)).collect::<Option<Vec<&Ring>>>()?;
+            // No start is a finite distance away.
+            let Some((mut e, fi, k0, back)) = closest_start(a, &open, z) else { return Some(None) };
             let sc = free.remove(fi);
             // The start between samples: the shape's samples need not fall where the glyph's do.
-            let b = spts(sc)?;
-            let k0 = k;
+            let b = rings.get(sc)?;
+            let k0 = k0 as f64;
+            let mut k = k0;
             for d in 1..16 {
                 let kd = k0 - 0.5 + d as f64 / 16.0;
-                let ed = sse(a, b, kd, back, z);
+                let ed = squares_below(a, b.from(kd, back, &mut between), z, e);
                 if ed < e {
                     (e, k) = (ed, kd);
                 }
@@ -1195,7 +1193,7 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
         }
         let (mut re, mut im, mut aa) = (0.0, 0.0, 0.0);
         for &(gc, sc, k, back) in &pairs {
-            let (r, i, a) = sums(gpts(gc)?, spts(sc)?, k, back);
+            let (r, i, a) = sums(gpts(gc)?, rings.get(sc)?.from(k, back, &mut between));
             re += r;
             im += i;
             aa += a;
@@ -1206,10 +1204,20 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
         let z = (re / aa, im / aa);
         let mut total = 0.0;
         for &(gc, sc, k, back) in &pairs {
-            total += sse(gpts(gc)?, spts(sc)?, k, back, z);
+            total += squares_below(gpts(gc)?, rings.get(sc)?.from(k, back, &mut between), z, f64::INFINITY);
         }
         let rel = (total / n).sqrt() / s.spread;
         Some(rel.is_finite().then_some((z, rel)))
+    };
+    // Turns that start close together settle on the same one, which is fitted once.
+    let mut tried: Vec<((f64, f64), Option<TurnFit>)> = vec![];
+    let mut fit_once = |z: (f64, f64)| -> Option<Option<TurnFit>> {
+        if let Some((_, fit)) = tried.iter().find(|(t, _)| *t == z) {
+            return Some(*fit);
+        }
+        let fit = pair_and_fit(z)?;
+        tried.push((z, fit));
+        Some(fit)
     };
     let mut results: Vec<((f64, f64), f64)> = vec![];
     'turns: for z0 in turns {
@@ -1225,7 +1233,7 @@ fn near_turns(g: &Signature, s: &Signature, work: &mut u64) -> Option<Vec<((f64,
                 break 'turns;
             };
             *work = left;
-            let Some((nz, rel)) = pair_and_fit(z)? else { break };
+            let Some((nz, rel)) = fit_once(z)? else { break };
             let settled = (nz.0 - z.0).hypot(nz.1 - z.1) <= 1e-6 * z.0.hypot(z.1);
             if fitted.is_none_or(|f| rel <= f.1) {
                 fitted = Some((nz, rel));
@@ -1552,7 +1560,8 @@ fn mul(z: (f64, f64), p: Point) -> Point {
 }
 
 /// The scaled turn `z` that best takes glyph `g`'s points onto shape `s`'s (both centred), and the
-/// leftover distance relative to the shape's spread; `None` for degenerate shapes.
+/// leftover distance relative to the shape's spread; `None` when that is more than [`TOLERANCE`] and
+/// for degenerate shapes.
 fn fit(g: &Signature, s: &Signature) -> Option<((f64, f64), f64)> {
     if g.pts.len() != s.pts.len() || g.pts.is_empty() {
         return None;
@@ -1568,14 +1577,11 @@ fn fit(g: &Signature, s: &Signature) -> Option<((f64, f64), f64)> {
         return None;
     }
     let z = (re / gg, im / gg);
-    let mut res = 0.0;
-    for (a, b) in g.pts.iter().zip(&s.pts) {
-        let p = mul(z, *a);
-        res += (p.x - b.x).powi(2) + (p.y - b.y).powi(2);
-    }
     let n = s.pts.len() as f64;
-    let rel = (res / n).sqrt() / s.spread;
-    rel.is_finite().then_some((z, rel))
+    // Twice the sum at the limit, so rounding leaves out no glyph within it.
+    let past = 2.0 * n * (TOLERANCE * s.spread).powi(2);
+    let rel = (squares_below(&g.pts, &s.pts, z, past) / n).sqrt() / s.spread;
+    (rel <= TOLERANCE).then_some((z, rel))
 }
 
 /// An outline flattened for the whole-outline check: its segments, points along them (every

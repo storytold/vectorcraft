@@ -72,6 +72,7 @@ use vectorcraft_flatten::placed::{clip_paints, clip_path, limit_placed};
 pub(super) use vectorcraft_flatten::placed::{copies, holds_art};
 use vectorcraft_import::psdsource::PsdSource;
 use vectorcraft_pdf::CropTo;
+use vectorcraft_render::effects::ClipRoom;
 use vectorcraft_text_import::{doc, docx, rtf, text};
 
 use super::clipboard::{layer_has_look, layer_looks};
@@ -252,14 +253,16 @@ fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&
     let notes = fileio::dxfimport::missing_image_notes(&links.missing);
     let source = |id: NodeId| paths.get(&id).and_then(|path| named.get(path)).into_iter().flatten().copied();
     let restored = super::links::give_back(src, &was, source, &mut links, true, path);
-    *nodes = std::mem::take(&mut src.layers).into_iter().map(Arc::unwrap_or_clone).collect();
-    if restored.is_empty() {
-        return false;
-    }
+    let layers = std::mem::take(&mut src.layers);
+    let natural = (!restored.is_empty()).then(|| restored_image_bounds(src, &layers));
+    *nodes = layers.into_iter().map(Arc::unwrap_or_clone).collect();
+    let Some((natural, approximated)) = natural else { return false };
     // A restored image can have a clipping path, which its placeholder is drawn without.
-    let natural = placed_bounds(&src.without_template_sublayers().symbol_boxes(), nodes, false);
-    if let Some(natural) = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0) {
+    if let Some(natural) = natural {
         loaded.natural = natural;
+    }
+    if approximated && !loaded.warnings.iter().any(|w| w == OPENED_CLIP_BOUNDS) {
+        loaded.warnings.push(OPENED_CLIP_BOUNDS.into());
     }
     // Two files of one name in different folders have the same note: one is dropped for each file given back.
     let mut dropped: HashMap<String, usize> = HashMap::new();
@@ -1081,11 +1084,12 @@ fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usiz
         let bounds = if frame.is_none() { placed_bounds(&symbols, &nodes, matches!(format.id, "svg" | "svgz")) } else { None };
         (nodes, frame, bounds)
     } else {
-        let n = doc.artboards.len();
-        let pages = if n == 1 { "page" } else { "pages" };
-        let board = doc.artboards.get(page - 1).map(|a| a.rect).ok_or_else(|| bad(cmd, format!("page {page}: `{name}` has {n} {pages}")))?;
+        let board = doc.artboards.get(page - 1).map(|a| a.rect).ok_or_else(|| no_page(cmd, page, &name, doc.artboards.len()))?;
         // An EPS file's art is whatever lies on the artboard.
-        let (nodes, bounds) = on_artboard(&symbols, &layers, board, crop);
+        let (nodes, bounds, approximated) = on_artboard(&symbols, &layers, board, crop);
+        if approximated {
+            warnings.push(OPENED_CLIP_BOUNDS.into());
+        }
         (nodes, crop.then_some(board), bounds)
     };
     let natural = clip.or(bounds).filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| no_art(cmd, &format!("`{name}`"), &warnings))?;
@@ -1381,11 +1385,12 @@ pub(crate) fn pdf_art(
     // The page placed is a PDF import's only one, with one layer; the editing data's art is
     // whatever lies on the artboard.
     let index = if alone { index } else { 0 };
-    let n = doc.artboards.len();
-    let pages = if n == 1 { "page" } else { "pages" };
-    let board = doc.artboards.get(index).map(|a| a.rect).ok_or_else(|| bad(cmd, format!("page {page}: `{name}` has {n} {pages}")))?;
+    let board = doc.artboards.get(index).map(|a| a.rect).ok_or_else(|| no_page(cmd, page, &name, doc.artboards.len()))?;
     let pages = if alone { &layers[..] } else { layers.get(index..=index).unwrap_or_default() };
-    let (nodes, bounds) = on_artboard(&symbols, pages, board, !bounding);
+    let (nodes, bounds, approximated) = on_artboard(&symbols, pages, board, !bounding);
+    if approximated {
+        warnings.push(OPENED_CLIP_BOUNDS.into());
+    }
     let clip = (!bounding).then_some(board);
     let frame = clip.or(bounds);
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
@@ -1444,6 +1449,92 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
     vectorcraft_render::encode::drawn_layout_bounds(symbols, &n)
 }
 
+/// Opens groups and layers in `n` whose clipping paths make copies so they show all their members.
+/// Keeps each path as an ordinary member in place ([`opened_clip`]), or keeps clipping by its region while
+/// `room` holds the copies where an effect places the art by its box. `painted`: whether a layer around `n`
+/// paints its shape. Returns whether any changed.
+fn open_copied_clips(n: &mut Arc<Node>, painted: bool, room: &ClipRoom) -> bool {
+    vectorcraft_render::effects::open_copied_clips(n, painted, room, &|painted, clip| opened_clip(painted, clip))
+}
+
+/// Clipping path `clip` to measure as an ordinary member once it is open: without its copies, unless it paints
+/// or a group or layer that holds it paints its shape (`painted`). The placed art draws those copies.
+fn opened_clip(painted: bool, clip: &Node) -> Node {
+    use vectorcraft_render::effects::{clip_without_copies, drawn_clip};
+    drawn_clip(painted, clip).unwrap_or_else(|| clip_without_copies(clip))
+}
+
+/// The warning for a frame measured with clipping paths open ([`on_artboard`]).
+const OPENED_CLIP_BOUNDS: &str = "Placement bounds were approximated with clipping paths open because their copies exceeded the object limit";
+
+/// A document that a placement is measured in, before and after its copying clips are open.
+struct OpenedClips {
+    before: Document,
+    opened: Document,
+    /// What the regions of clipping paths in the objects placed can still be made of.
+    room: ClipRoom,
+}
+
+impl OpenedClips {
+    /// Opens copying clips in the symbols and placed files used to measure placement.
+    fn new(doc: &Document, layers: &[Arc<Node>]) -> Self {
+        let mut doc = doc.clone();
+        doc.layers = layers.to_vec();
+        let before = doc.with_placed_art().into_owned();
+        let room = ClipRoom::new(vectorcraft_doc::live::max_generated());
+        let opened = vectorcraft_render::effects::layers_with_open_clips(&before, layers, &room, &|painted, clip| opened_clip(painted, clip));
+        Self { before, opened, room }
+    }
+}
+
+/// Opens copying clips in the art and resources used to measure a placement.
+struct PlacementMeasure {
+    clips: Option<OpenedClips>,
+}
+
+impl PlacementMeasure {
+    fn new(doc: &Document, layers: &[Arc<Node>], past: bool) -> Self {
+        Self { clips: past.then(|| OpenedClips::new(doc, layers)) }
+    }
+
+    /// The boxes of the symbols with copying clips open. `None` when the clips stay as they are.
+    fn symbols(&self) -> Option<SymbolBoxes<'_>> {
+        self.clips.as_ref().map(|clips| clips.opened.symbol_boxes())
+    }
+
+    /// The bounds of what `n` draws, with `n` added to `framed` when it draws something. `painted` as in
+    /// [`open_copied_clips`].
+    fn frame(&self, symbols: &SymbolBoxes, n: Arc<Node>, painted: bool, framed: &mut Vec<Arc<Node>>) -> Option<Rect> {
+        let bounds = exported_bounds(symbols, self.art(&n, painted))?;
+        framed.push(n);
+        Some(bounds)
+    }
+
+    /// Whether the bounds of the `framed` objects were measured with a clip open.
+    fn approximates(&self, framed: Vec<Arc<Node>>) -> bool {
+        self.clips.as_ref().is_some_and(|clips| vectorcraft_render::encode::shows_copied_clip(&clips.before, framed))
+    }
+
+    fn art(&self, n: &Arc<Node>, painted: bool) -> Arc<Node> {
+        let Some(clips) = &self.clips else { return n.clone() };
+        let mut art = n.clone();
+        open_copied_clips(&mut art, painted, &clips.room);
+        art
+    }
+}
+
+/// Measures the placement frame after restoring its linked images. The last value is as in [`on_artboard`].
+fn restored_image_bounds(doc: &Document, layers: &[Arc<Node>]) -> (Option<Rect>, bool) {
+    let drawn = doc.without_template_sublayers();
+    let past = vectorcraft_render::effects::clip_copies_pass_limit(&drawn, layers);
+    let measure = PlacementMeasure::new(&drawn, layers, past);
+    let symbols = measure.symbols().unwrap_or_else(|| drawn.symbol_boxes());
+    let mut framed = vec![];
+    let bounds = layers.iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure.frame(&symbols, n.clone(), false, &mut framed)));
+    let bounds = bounds.filter(|r| r.width() > 0.0 || r.height() > 0.0);
+    (bounds, bounds.is_some() && measure.approximates(framed))
+}
+
 /// The placeable art of `layers` that lies on `board`, as [`layer_objects`] gives it, and without
 /// `cropped` the bounds of what its objects draw. An object lies on it when its drawn bounds
 /// ([`exported_bounds`]) do, or, for an object that draws nothing, its visual bounds. A clipping
@@ -1451,40 +1542,60 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
 /// strokes or effects draw: they can fit the bounds of all its objects and draw on `board` from
 /// beside it. The bounds leave out what those fills, strokes and effects of a layer that doesn't
 /// clip add: the size of a linked file placed at its art's bounds is stored, and other bounds would
-/// scale its art.
-fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect, cropped: bool) -> (Vec<Node>, Option<Rect>) {
-    let on_board = |n: &Arc<Node>| {
-        let b = exported_bounds(symbols, Arc::clone(n)).or_else(|| n.visual_bounds_with(symbols));
+/// scale its art. When the copies in the clipping paths do not fit in the limit on generated objects,
+/// objects are measured with those paths open ([`open_copied_clips`]); the last value is whether an
+/// object that the bounds hold shows such a path.
+fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect, cropped: bool) -> (Vec<Node>, Option<Rect>, bool) {
+    let past = vectorcraft_render::effects::clip_copies_pass_limit(symbols.document(), layers);
+    on_artboard_with_clip_limit(symbols, layers, board, cropped, past)
+}
+
+/// Measures placeable art with copying clips open when `past` is true.
+fn on_artboard_with_clip_limit(
+    symbols: &SymbolBoxes,
+    layers: &[Arc<Node>],
+    board: Rect,
+    cropped: bool,
+    past: bool,
+) -> (Vec<Node>, Option<Rect>, bool) {
+    let measure = PlacementMeasure::new(symbols.document(), layers, past);
+    let opened_symbols = measure.symbols();
+    let symbols = opened_symbols.as_ref().unwrap_or(symbols);
+    let on_board = |n: &Arc<Node>, painted: bool| {
+        let n = measure.art(n, painted);
+        let b = exported_bounds(symbols, n.clone()).or_else(|| n.visual_bounds_with(symbols));
         b.is_some_and(|b| b.intersect(board).area() > 0.0 || board.contains(b.origin()))
     };
-    let (mut art, mut bounds) = (vec![], None);
+    let (mut art, mut bounds, mut framed) = (vec![], None, vec![]);
     for layer in layers.iter().filter(|l| placeable(l)) {
         let clips = matches!(layer.kind, NodeKind::Layer { clip: true, .. });
         let paints = layer.appearance.paints_members() || layer.appearance.effects.iter().any(|e| e.visible);
+        // The copies of a clipping path whose shape the layer paints draw, though nothing else paints them.
+        let painted = layer.appearance.items.iter().any(vectorcraft_render::effects::draws);
         let nodes = if clips || (cropped && paints) {
-            if !on_board(layer) {
+            if !on_board(layer, false) {
                 continue;
             }
             layer_objects(layer, false)
         } else {
             let mut kept = Node::clone(layer);
             if let Some(children) = kept.children_mut() {
-                children.retain(on_board);
+                children.retain(|c| on_board(c, painted));
             }
             layer_objects(&Arc::new(kept), false)
         };
         if !cropped {
             let drawn = if !clips && layer_looks(layer) {
                 let objects = nodes.iter().flat_map(|group| group.children().into_iter().flatten());
-                objects.fold(None, |acc, n| craft_geom::union_opt(acc, exported_bounds(symbols, Arc::clone(n))))
+                objects.fold(None, |acc, n| craft_geom::union_opt(acc, measure.frame(symbols, n.clone(), painted, &mut framed)))
             } else {
-                shown_bounds(symbols, &nodes)
+                nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure.frame(symbols, Arc::new(n.clone()), false, &mut framed)))
             };
             bounds = craft_geom::union_opt(bounds, drawn);
         }
         art.extend(nodes);
     }
-    (art, bounds)
+    (art, bounds, measure.approximates(framed))
 }
 
 /// The placeable art of the top-level layer `layer`, without guides ([`art_with_guides`]): its
@@ -2445,6 +2556,11 @@ fn no_art(cmd: &str, what: &str, warnings: &[String]) -> EngineError {
     bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
 }
 
+/// The error of command `cmd` for `page`, which the file `name` with `n` pages does not have.
+fn no_page(cmd: &str, page: usize, name: &str, n: usize) -> EngineError {
+    if n == 1 { bad(cmd, format!("page {page}: `{name}` has {n} page")) } else { bad(cmd, format!("page {page}: `{name}` has {n} pages")) }
+}
+
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
     let read = match s.place_hand_off.take() {
         Some(read) => {
@@ -3169,6 +3285,219 @@ mod tests {
     use vectorcraft_doc::Appearance;
 
     use super::*;
+
+    /// Placement uses open copying clips for the artboard query and the frame when copies exceed the limit.
+    #[test]
+    fn placement_opens_copying_clips_for_bounds_past_the_limit() {
+        let mut doc = Document::new(200.0, 100.0);
+        let paint = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({"moveH": 25, "copies": 2}),
+            visible: true,
+        });
+        let extent = Rect::new(0.0, 0.0, 100.0, 10.0);
+        let member = Node::path(doc.alloc_id(), shapes::rectangle(extent), paint.clone());
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip), Arc::new(member)]);
+        group.set_clips(true);
+        let outside = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(120.0, 0.0, 130.0, 10.0)), paint);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, group.clone()).unwrap();
+        doc.insert(Some(layer), 1, outside).unwrap();
+
+        let symbols = doc.symbol_boxes();
+        let board = Rect::new(50.0, 0.0, 60.0, 10.0);
+        let placed = |cropped| on_artboard_with_clip_limit(&symbols, &doc.layers, board, cropped, true);
+        assert_eq!(placed(false), (vec![group.clone()], Some(extent), true));
+        assert_eq!(placed(true), (vec![group], None, false));
+    }
+
+    /// Opening a marked clipping path keeps its fill, the copies that the fill paints and its place among the
+    /// members. An artboard that only a copy meets takes the group.
+    #[test]
+    fn placement_keeps_the_only_fill_on_the_board_when_opening_a_clip() {
+        let mut doc = Document::new(200.0, 100.0);
+        let extent = Rect::new(20.0, 0.0, 30.0, 10.0);
+        let fill = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(extent), fill);
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({"moveH": 25, "copies": 2}),
+            visible: true,
+        });
+        clip.set_clipping_path(true);
+        let hidden = |id, x| {
+            let mut n = Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default());
+            n.visible = false;
+            n
+        };
+        let before = hidden(doc.alloc_id(), 60.0);
+        let after = hidden(doc.alloc_id(), 80.0);
+        let order = [before.id, clip.id, after.id];
+        let copying = clip.appearance.effects.clone();
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(before), Arc::new(clip), Arc::new(after)]);
+        group.set_clips(true);
+        doc.insert(Some(doc.layers[0].id), 0, group.clone()).unwrap();
+
+        // The copies lie at 45 and 70 pt, where the other artboards are.
+        for board in [extent, Rect::new(45.0, 0.0, 55.0, 10.0), Rect::new(72.0, 0.0, 78.0, 10.0)] {
+            let placed = |cropped| on_artboard_with_clip_limit(&doc.symbol_boxes(), &doc.layers, board, cropped, true);
+            let (art, bounds, opened) = placed(false);
+            assert_eq!((art, opened), (vec![group.clone()], true), "{board:?}");
+            let bounds = bounds.unwrap();
+            assert!((bounds.x0 - 20.0).abs() < 1e-6 && (bounds.x1 - 80.0).abs() < 1e-6, "{bounds:?}");
+            assert_eq!(placed(true), (vec![group.clone()], None, false), "{board:?}");
+        }
+        let mut measured = Arc::new(group);
+        assert!(open_copied_clips(&mut measured, false, &ClipRoom::new(100)));
+        assert!(!measured.clips());
+        let members = measured.children().unwrap();
+        assert_eq!(members.iter().map(|n| n.id).collect::<Vec<_>>(), order);
+        assert!(!members[1].is_clipping_path());
+        assert_eq!(members[1].appearance.effects, copying);
+    }
+
+    /// The copies of a clipping path without paint count when its group, or one around that, paints its shape,
+    /// and only then.
+    #[test]
+    fn placement_keeps_the_copies_of_a_clip_that_its_group_paints() {
+        let fill = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let mut clip = Node::path(NodeId(1), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), Appearance::default());
+        let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 25, "copies": 2}), visible: true };
+        clip.appearance.effects.push(copies.clone());
+        let plain = Appearance::default();
+        for (look, around, kept) in [(&fill, &plain, vec![copies.clone()]), (&plain, &fill, vec![copies]), (&plain, &plain, vec![])] {
+            let mut group = Node::group(NodeId(2), vec![Arc::new(clip.clone())]);
+            group.appearance = look.clone().into();
+            group.set_clips(true);
+            let mut outer = Node::group(NodeId(3), vec![Arc::new(group)]);
+            outer.appearance = around.clone().into();
+            let mut outer = Arc::new(outer);
+            assert!(open_copied_clips(&mut outer, false, &ClipRoom::new(100)));
+            let group = &outer.children().unwrap()[0];
+            assert_eq!(group.children().unwrap()[0].appearance.effects, kept);
+        }
+    }
+
+    /// An artboard that only a copy of a clipping path reaches keeps the clip group when its layer paints the
+    /// shape of that path, and not otherwise.
+    #[test]
+    fn placement_keeps_a_clip_group_whose_copies_its_layer_paints_on_the_artboard() {
+        let fill = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let mut doc = Document::new(200.0, 100.0);
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), Appearance::default());
+        let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 25, "copies": 2}), visible: true };
+        clip.appearance.effects.push(copies);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
+        group.set_clips(true);
+        let id = group.id;
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        // The second copy lies at 70 pt.
+        let board = Rect::new(72.0, 0.0, 78.0, 10.0);
+        for (look, kept) in [(fill, vec![id]), (Appearance::default(), vec![])] {
+            Arc::make_mut(&mut doc.layers[0]).appearance = look.into();
+            let (art, ..) = on_artboard_with_clip_limit(&doc.symbol_boxes(), &doc.layers, board, false, true);
+            let mut groups = vec![];
+            art.iter().for_each(|n| n.walk(&mut |n| groups.extend(n.clips().then_some(n.id))));
+            assert_eq!(groups, kept);
+        }
+    }
+
+    /// The frame counts as approximate only when an object in it shows a clip that was opened: not one in a
+    /// hidden layer or a hidden object, nor a Repeat source that no placement draws or in a Repeat without
+    /// placements.
+    #[test]
+    fn placement_bounds_are_approximate_only_when_an_opened_clip_is_shown() {
+        let mut doc = Document::new(200.0, 100.0);
+        let extent = Rect::new(0.0, 0.0, 100.0, 10.0);
+        let fill = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let square = |id| Node::path(id, shapes::rectangle(extent), fill.clone());
+        // Without paint, so that no copies are measured.
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(extent), Appearance::default());
+        for _ in 0..4 {
+            clip.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: json!({"moveH": 25, "copies": 100}),
+                visible: true,
+            });
+        }
+        let mut clipped = Node::group(doc.alloc_id(), vec![Arc::new(clip), Arc::new(square(doc.alloc_id()))]);
+        clipped.set_clips(true);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(clipped.clone()) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+        let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+        text.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Clipped"), Default::default())];
+        let inline = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let (layer, plain) = (doc.layers[0].id, square(doc.alloc_id()));
+        doc.insert(Some(layer), 0, plain).unwrap();
+
+        let file = vectorcraft_doc::PlacedDocument {
+            link: LinkInfo::new("clipped.vectorcraft"),
+            key: "placed-with-opened-clip".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![48]);
+        let art = Node::group(NodeId(0), vec![Arc::new(clipped.clone())]);
+        vectorcraft_doc::placed_document::prime(&file, blob.bytes.clone(), (Document::new(100.0, 100.0), art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+        doc.images.insert(file.key.clone(), blob);
+        let file = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(file)));
+
+        // A Template Repeat that draws one of its two sources.
+        let mut repeat = |plain: &str, copied: &str| {
+            let named = |n: Node, name: &str| Arc::new(Node { name: Some(name.into()), ..n });
+            let sources = vec![named(square(doc.alloc_id()), plain), named(clipped.clone(), copied)];
+            let mut r = vectorcraft_doc::RepeatSpec::repeater(sources, Arc::new(square(doc.alloc_id())));
+            let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut r.kind else { panic!("expected a Repeater") };
+            grid.geometry = vectorcraft_doc::repeater::RepeaterGeometry::Template;
+            let area = vectorcraft_doc::repeater_template::TemplateArea { name: "Shown".into(), bounds: extent };
+            grid.template = vectorcraft_doc::repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
+            Node::new(doc.alloc_id(), NodeKind::Repeat(r))
+        };
+        let (plain_shown, copied_shown) = (repeat("Shown", "Unused"), repeat("Unused", "Shown"));
+
+        // A Repeater with an empty boundary places nothing.
+        let empty = Node::path(doc.alloc_id(), craft_geom::PathData::default(), Appearance::default());
+        let unplaced = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(clipped.clone())], Arc::new(empty));
+        assert_eq!(unplaced.instances(Some(&doc)), 0);
+        let unplaced = Node::new(doc.alloc_id(), NodeKind::Repeat(unplaced));
+
+        // The steps of a blend can show a hidden member of a key.
+        let member = Node { visible: false, ..clipped.clone() };
+        let key = Node::group(doc.alloc_id(), vec![Arc::new(square(doc.alloc_id())), Arc::new(member)]);
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let children = vec![Arc::new(key), Arc::new(square(doc.alloc_id()))];
+        let blended = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+
+        let shown = [(clipped, true), (instance, true), (inline, true), (file, true), (copied_shown, true), (blended, true)];
+        for (shown, copied) in shown.into_iter().chain([(plain_shown, false), (unplaced, false)]) {
+            let within = Node::group(doc.alloc_id(), vec![Arc::new(square(doc.alloc_id())), Arc::new(shown)]);
+            for (layer_visible, visible) in [(true, true), (true, false), (false, true)] {
+                let mut within = within.clone();
+                Arc::make_mut(&mut within.children_mut().unwrap()[1]).visible = visible;
+                let mut layer = Node::clone(&doc.layers[0]);
+                layer.id = doc.alloc_id();
+                layer.visible = layer_visible;
+                *layer.children_mut().unwrap() = vec![Arc::new(within)];
+                let layers = [doc.layers[0].clone(), Arc::new(layer)];
+
+                assert!(vectorcraft_render::effects::clip_copies_pass_limit(&doc, &layers));
+                let (_, bounds, placed) = on_artboard(&doc.symbol_boxes(), &layers, extent, false);
+                let (restored, restored_opened) = restored_image_bounds(&doc, &layers);
+                let shows = layer_visible && visible;
+                let expected = shows && copied;
+                assert_eq!((placed, restored_opened), (expected, expected), "copied: {copied}, layer: {layer_visible}, object: {visible}");
+                if !shows {
+                    assert_eq!((bounds, restored), (Some(extent), Some(extent)));
+                }
+            }
+        }
+    }
 
     /// In a clip group whose marked clipping path lies above its members, a hidden object or a guide
     /// below the path is not taken for the path, nor the path for art.
