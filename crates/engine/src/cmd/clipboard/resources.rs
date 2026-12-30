@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::Brush;
-use vectorcraft_color::swatch::{REGISTRATION, registration};
+use vectorcraft_color::swatch::{InkColor, REGISTRATION, registration};
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::swatches::walk_with_masks;
@@ -35,6 +35,7 @@ use vectorcraft_doc::{
 pub use vectorcraft_flatten::names::SymbolOptions;
 use vectorcraft_flatten::names::{could_be_legacy_plate_prefix, has_swatch_source_tag};
 pub(in crate::cmd) use vectorcraft_flatten::names::{numbered_swatch_copy, numbered_swatch_name};
+use vectorcraft_render::effects::addons::duotone::DUOTONE;
 
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
 use super::super::inline::symbols_sized;
@@ -47,6 +48,10 @@ use super::super::patterncmds::add_pattern;
 use super::super::{EngineError, Result, Session, bad, unique_name};
 use super::Clipboard;
 use crate::session::{each_text_where, remeasure_tree};
+
+mod cut_out;
+
+pub(in crate::cmd) use cut_out::cut_to_layers;
 
 /// A resource kind objects refer to (graphic styles by id, the others by name).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -81,6 +86,10 @@ impl Res {
 /// A reference from art to a resource.
 enum Ref<'a> {
     Name(Res, &'a str),
+    /// Text in a plug-in effect setting.
+    Setting(&'a str),
+    /// The art of a plug-in effect that paints, which can name any swatch or pattern of the document.
+    PaintedOutput,
     ImagePlates(&'a str, &'a vectorcraft_doc::LinkInfo),
     /// A colour linked to a swatch, at a tint.
     Swatch(&'a str, f32),
@@ -120,6 +129,26 @@ fn appearance_refs(a: &Appearance, f: Visit) {
     // The graphics mapped onto the faces of its 3D effects name symbols.
     for s in vectorcraft_render::effects::appearance_graphic_symbols(a) {
         f(Ref::Name(Res::Symbol, &s));
+    }
+    let effects = a.effects.iter().chain(a.items.iter().flat_map(AppearanceItem::effects));
+    // Duotone tones name swatches.
+    for tone in effects.clone().filter(|e| e.id == DUOTONE).filter_map(|e| e.params.get("tones")?.as_array()).flatten() {
+        if let Some(name) = tone.get("swatch").and_then(Value::as_str) {
+            f(Ref::Name(Res::Swatch, name));
+        }
+    }
+    // Plug-in settings and what a plug-in paints can name swatches and patterns.
+    if effects.clone().filter_map(|e| vectorcraft_plugins::effect::plugin_id(&e.id)).any(vectorcraft_plugins::effect::paints_output) {
+        f(Ref::PaintedOutput);
+    }
+    let mut settings: Vec<_> = effects.filter(|e| e.id.starts_with(vectorcraft_plugins::PREFIX)).map(|e| &e.params).collect();
+    while let Some(value) = settings.pop() {
+        match value {
+            Value::String(text) => f(Ref::Setting(text)),
+            Value::Array(items) => settings.extend(items),
+            Value::Object(fields) => settings.extend(fields.values()),
+            _ => {}
+        }
     }
     for it in &a.items {
         paint_refs(it.paint(), f);
@@ -170,10 +199,22 @@ fn swap_reset_family(n: &mut Node, out: bool) {
 /// The attribute a character or paragraph style names its font family in.
 const STYLE_FAMILY: &str = "font_family";
 
+/// The appearances `n` keeps: its own, that of its type path, and those a Shaper group gives its faces and
+/// edges, also the ones that are hidden now and can reappear.
+fn node_looks(n: &Node) -> impl Iterator<Item = &Appearance> {
+    let type_path = if let NodeKind::Text(t) = &n.kind { t.type_path_paint.as_deref() } else { None };
+    let shaper = n.extras().shaper.iter().flat_map(|spec| spec.piece_looks());
+    std::iter::once(&*n.appearance).chain(type_path).chain(shaper)
+}
+
 /// Every reference in the subtree of `n` (opacity-mask art included).
 fn node_refs(n: &Node, f: Visit) {
     n.walk(&mut |m| {
-        appearance_refs(&m.appearance, f);
+        node_looks(m).for_each(|ap| appearance_refs(ap, f));
+        // An image's colorize paint, a Repeater's generated color and what a dynamic symbol's instance
+        // paints its art with.
+        let extras = [&m.extras().colorize, &m.extras().repeater_color].into_iter().filter_map(|p| p.as_deref());
+        extras.chain(vectorcraft_doc::swatches::override_paints(m)).for_each(|p| paint_refs(p, f));
         if let Some(dimension) = &m.extras().dimension {
             f(Ref::DimensionFamily(&dimension.options.font_family));
         }
@@ -207,9 +248,6 @@ fn node_refs(n: &Node, f: Visit) {
         }
         match &m.kind {
             NodeKind::Text(t) => {
-                if let Some(ap) = &t.type_path_paint {
-                    appearance_refs(ap, f);
-                }
                 for r in &t.runs {
                     f(Ref::Family(&r.style.font_family));
                     paint_refs(&r.style.fill, f);
@@ -265,12 +303,7 @@ fn appearance_filters(a: &Appearance, out: &mut BTreeSet<(String, String)>) {
 /// The SVG filter effects in the subtree of `n` (opacity-mask art included).
 fn node_filters(n: &Node, out: &mut BTreeSet<(String, String)>) {
     n.walk(&mut |m| {
-        appearance_filters(&m.appearance, out);
-        if let NodeKind::Text(t) = &m.kind
-            && let Some(ap) = &t.type_path_paint
-        {
-            appearance_filters(ap, out);
-        }
+        node_looks(m).for_each(|ap| appearance_filters(ap, out));
         if let Some(mask) = &m.extras().mask {
             node_filters(&mask.art, out);
         }
@@ -287,12 +320,7 @@ fn appearance_filter_names(a: &Appearance, out: &mut BTreeSet<String>) {
 /// The names the SVG filter effects in the subtree of `n` give (opacity-mask art included).
 fn node_filter_names(n: &Node, out: &mut BTreeSet<String>) {
     n.walk(&mut |m| {
-        appearance_filter_names(&m.appearance, out);
-        if let NodeKind::Text(t) = &m.kind
-            && let Some(ap) = &t.type_path_paint
-        {
-            appearance_filter_names(ap, out);
-        }
+        node_looks(m).for_each(|ap| appearance_filter_names(ap, out));
         if let Some(mask) = &m.extras().mask {
             node_filter_names(&mask.art, out);
         }
@@ -302,6 +330,12 @@ fn node_filter_names(n: &Node, out: &mut BTreeSet<String>) {
 /// A global or spot colour of its own (not a tint of another swatch): what colours link to.
 fn is_base(w: &Swatch) -> bool {
     (w.global || w.spot) && matches!(w.paint, Paint::Solid { swatch: None, .. })
+}
+
+/// Are the tints of `w`, a swatch of `d`, mixed from the RGB color `source`, or from none when that is
+/// `None`? Only a CMYK document mixes them from one ([`Document::own_ink`]).
+fn tints_alike(d: &Document, w: &Swatch, source: Option<Color>) -> bool {
+    d.color_mode != ColorMode::Cmyk || d.own_ink(w).and_then(|ink| ink.tints) == source
 }
 
 /// The definitions references lead to: a document's, or the clipboard's own.
@@ -363,17 +397,17 @@ fn named<'l, T>(index: &OnceCell<NameIndex>, list: &'l [T], name_of: impl Fn(&T)
     at.iter().filter_map(move |&i| list.get(i))
 }
 
-/// The brushes references lead to: a document's library, read the first time a brush is used
-/// (`vectorcraft_brush::library` parses it), or the clipboard's own.
+/// The brushes references lead to: a document's library, read the first time a brush is used,
+/// or the clipboard's own.
 enum Brushes<'a> {
-    Lazy(&'a Document, &'a OnceCell<Vec<Brush>>),
+    Lazy(&'a Document, &'a OnceCell<Vec<Brush>>, fn(&Document) -> Vec<Brush>),
     Ready(&'a [Brush]),
 }
 
 impl<'a> Brushes<'a> {
     fn get(&self) -> &'a [Brush] {
         match *self {
-            Brushes::Lazy(d, cell) => cell.get_or_init(|| vectorcraft_brush::library(d)),
+            Brushes::Lazy(d, cell, read) => cell.get_or_init(|| read(d)),
             Brushes::Ready(list) => list,
         }
     }
@@ -390,7 +424,7 @@ impl<'a> Defs<'a> {
             styles: &d.graphic_styles,
             char_styles: &d.char_styles,
             para_styles: &d.para_styles,
-            brushes: Brushes::Lazy(d, brushes),
+            brushes: Brushes::Lazy(d, brushes, vectorcraft_brush::library),
             graph_designs: &d.graph_designs,
             placed: None,
             index: DefIndex::default(),
@@ -412,6 +446,10 @@ enum Source<'a> {
 #[derive(Default)]
 pub(super) struct Used {
     names: BTreeMap<Res, BTreeSet<String>>,
+    /// Whether what plug-in effects can name counts as used ([`Ref::Setting`], [`Ref::PaintedOutput`]).
+    follow_settings: bool,
+    /// Whether every swatch and pattern was noted for a [`Ref::PaintedOutput`].
+    all_paints: bool,
     image_plates: BTreeSet<String>,
     mapped_images: BTreeMap<String, BTreeSet<PlateMapping>>,
     /// The tints (below 100 %) of each swatch used, as [`tint_key`] gives them.
@@ -550,8 +588,26 @@ impl Used {
                 }
                 return;
             }
+            Ref::Setting(name) => {
+                if self.follow_settings {
+                    self.note_name(defs, Res::Swatch, name, todo);
+                    self.note_name(defs, Res::Pattern, name, todo);
+                }
+                return;
+            }
+            Ref::PaintedOutput => {
+                if self.follow_settings && !std::mem::replace(&mut self.all_paints, true) {
+                    defs.swatches.iter().for_each(|w| self.note_name(defs, Res::Swatch, &w.name, todo));
+                    defs.patterns.iter().for_each(|p| self.note_name(defs, Res::Pattern, &p.name, todo));
+                }
+                return;
+            }
             Ref::Name(res, name) => (res, name),
         };
+        self.note_name(defs, res, name, todo);
+    }
+
+    fn note_name<'a>(&mut self, defs: &Defs<'a>, res: Res, name: &str, todo: &mut Vec<Source<'a>>) {
         let set = self.names.entry(res).or_default();
         if set.contains(name) {
             return;
@@ -562,7 +618,7 @@ impl Used {
             Res::Image => {
                 if let Some(blob) = defs.images.get(name) {
                     for (ink, _) in blob.spot_plates() {
-                        self.note(defs, Ref::Name(Res::Swatch, &ink), todo);
+                        self.note_name(defs, Res::Swatch, &ink, todo);
                     }
                 }
             }
@@ -600,6 +656,30 @@ impl Used {
         let named = is_base(w) || matches!(w.paint, Paint::Gradient(_));
         !w.is_reserved() && (named && self.has(Res::Swatch, &w.name) || w.tint_of().is_some_and(|(b, t)| self.has_tint(b, t)))
     }
+}
+
+/// Keep the symbols and patterns that `doc`'s layers use directly or through the definitions they
+/// reach.
+pub(in crate::cmd) fn retain_art_symbols_and_patterns(doc: &mut Document) {
+    if doc.symbols.is_empty() && doc.patterns.is_empty() {
+        return;
+    }
+    let used = {
+        let brushes = OnceCell::new();
+        let defs = Defs::of(doc, &brushes);
+        let layers = doc.layers.iter().map(|n| &**n);
+        Used::of(&defs, layers)
+    };
+    doc.symbols.retain(|s| used.has(Res::Symbol, &s.name));
+    doc.patterns.retain(|p| used.has(Res::Pattern, &p.name));
+}
+
+/// Whether the art of `n` itself names a symbol, a pattern or a brush, whose art can hold images.
+pub(in crate::cmd) fn names_art_resources(n: &Node) -> bool {
+    let mut names = false;
+    let mut found = |r: Ref<'_>| names |= matches!(r, Ref::Name(Res::Symbol | Res::Pattern | Res::Brush, _) | Ref::PlacedBrush(..));
+    node_refs(n, &mut found);
+    names
 }
 
 /// What a preview of some art shows besides the art itself ([`art_resources`]).
@@ -681,6 +761,10 @@ pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a No
     }
     if used.names.contains_key(&Res::Swatch) {
         doc.spot_use_lab.hash(&mut h);
+        for (name, source) in doc.tint_sources.iter().filter(|(name, _)| used.has(Res::Swatch, name)) {
+            name.hash(&mut h);
+            saved(&mut h, source);
+        }
     }
     // Decides whether the art's open paths show their fills.
     doc.setup.dont_fill_open_paths.hash(&mut h);
@@ -1008,7 +1092,7 @@ struct Relink {
     /// Graphic style id on the clipboard → its id in the document. Links to other ids are dropped.
     styles: BTreeMap<u32, u32>,
     /// Swatch (its name in the document) → the colour linked colours show at 100 %.
-    colors: BTreeMap<String, Color>,
+    colors: BTreeMap<String, InkColor>,
     /// A custom Kinsoku set the pasted paragraphs and paragraph styles hold → the document's set
     /// they take, or none (Hard) when the document has no room for it ([`Clipboard::import_kinsoku_sets`]).
     kinsoku: HashMap<KinsokuSet, Option<Arc<KinsokuSet>>>,
@@ -1075,6 +1159,14 @@ impl Relink {
             }
             false
         });
+        // A stop mixes its tints as the document's swatch does.
+        if let Paint::Gradient(g) = p {
+            for stop in &mut g.gradient.stops {
+                if let Some(base) = stop.swatch.as_ref().and_then(|l| self.colors.get(l)) {
+                    stop.tints = base.stop_source(stop);
+                }
+            }
+        }
     }
     fn appearance(&self, a: &mut Appearance) {
         a.map_material_texture_keys(|key| self.name(Res::Image, key));
@@ -1088,21 +1180,23 @@ impl Relink {
             }
         }
         // A 3D effect's mapped graphics and Map Art maps follow their symbols' names in the
-        // document. Each name is looked up once, so renames that chain (A to B, B to C) do not
-        // apply twice.
+        // document, and the tones of a Duotone those of their swatches. Each name is looked up once,
+        // so renames that chain (A to B, B to C) do not apply twice.
         let items = a.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut());
         for e in a.effects.iter_mut().chain(items) {
-            let key = if vectorcraft_render::effects::takes_graphics(&e.id) {
-                vectorcraft_render::effects::GRAPHICS
+            let (key, res, field) = if vectorcraft_render::effects::takes_graphics(&e.id) {
+                (vectorcraft_render::effects::GRAPHICS, Res::Symbol, "symbol")
             } else if vectorcraft_render::effects::takes_map_art(&e.id) {
-                vectorcraft_render::effects::MAP_ART
+                (vectorcraft_render::effects::MAP_ART, Res::Symbol, "symbol")
+            } else if e.id == DUOTONE {
+                ("tones", Res::Swatch, "swatch")
             } else {
                 continue;
             };
             let list = e.params.get_mut(key).and_then(Value::as_array_mut);
             for g in list.into_iter().flatten() {
-                if let Some(Value::String(s)) = g.get_mut("symbol") {
-                    self.name(Res::Symbol, s);
+                if let Some(Value::String(s)) = g.get_mut(field) {
+                    self.name(res, s);
                 }
             }
         }
@@ -1168,6 +1262,11 @@ impl Relink {
         }
         if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
             self.links(Arc::make_mut(&mut m.art));
+        }
+        if let Some(e) = n.extras_if_any() {
+            [&mut e.colorize, &mut e.repeater_color].into_iter().filter_map(|p| p.as_deref_mut()).for_each(|p| self.paint(p));
+            e.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten().for_each(|p| self.paint(p));
+            e.shaper.iter_mut().flat_map(|spec| spec.looks_mut()).for_each(|look| self.appearance(look));
         }
         if let Some(cm) = n.extras_if_any().and_then(|e| e.color_mask.as_deref_mut()) {
             self.name(Res::Image, &mut cm.key);
@@ -1437,7 +1536,14 @@ impl<'c> Def<'c> {
         let mut g = |r: Ref<'_>| match r {
             Ref::Name(res, n) => f(res, n),
             Ref::PlacedBrush(_, n) => f(Res::Brush, n),
-            _ => {}
+            Ref::Setting(_)
+            | Ref::PaintedOutput
+            | Ref::ImagePlates(..)
+            | Ref::Swatch(..)
+            | Ref::Style(_)
+            | Ref::Family(_)
+            | Ref::DimensionFamily(_)
+            | Ref::Placed(..) => {}
         };
         match self {
             Def::Style(_, s) => {
@@ -1972,11 +2078,19 @@ impl Imported {
 impl Clipboard {
     /// `nodes` (from `src`) and the resources of `src` they use. The type in them that still has a
     /// font name as the file of `src` gave it gets its font here ([`Session::resolve_clipboard_fonts`]);
-    /// `src` keeps the name.
+    /// `src` keeps the name. Nodes that share too large an opacity mask keep the stored names too
+    /// ([`Self::check_mask_copies`]): finding the fonts copies the mask of each node.
     pub(crate) fn gather(src: &Document, nodes: Vec<Node>) -> Self {
+        let shared_mask_objects = crate::cmd::object::shared_mask_objects(&nodes);
+        let clip = Self { shared_mask_objects, ..Self::gather_resources(src, nodes) };
+        if clip.check_mask_copies(1).is_err() { clip } else { Session::resolve_clipboard_fonts(src, clip) }
+    }
+
+    /// `nodes` and the resources they use, with their font names as stored in `src`.
+    pub(super) fn gather_resources(src: &Document, nodes: Vec<Node>) -> Self {
         let library = OnceCell::new();
         let used = Used::of(&Defs::of(src, &library), &nodes);
-        Session::resolve_clipboard_fonts(src, Self::with_used(src, &used, &library, nodes))
+        Self::with_used(src, &used, &library, nodes)
     }
 
     /// [`Self::gather`] for `src` with its placed files mounted and their brushes named
@@ -2036,6 +2150,7 @@ impl Clipboard {
             symbol_variants: src.symbol_variants().into_iter().filter(|(name, _)| used.has(Res::Symbol, name)).collect(),
             patterns: src.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).cloned().collect(),
             swatches: src.swatches_iter().filter(|w| used.carries(w)).cloned().collect(),
+            tint_sources: src.tint_sources.iter().filter(|(name, _)| used.has(Res::Swatch, name)).map(|(name, s)| (name.clone(), *s)).collect(),
             graphic_styles: src.graphic_styles.iter().filter(|g| g.id != 0 && used.styles.contains(&g.id)).cloned().collect(),
             char_styles: pick(Res::CharStyle, &src.char_styles),
             para_styles: pick(Res::ParaStyle, &src.para_styles),
@@ -2116,8 +2231,14 @@ impl Clipboard {
         bases
             .into_iter()
             .filter_map(|w| Some((w, *ours.get(w.name.as_str())?)))
-            .filter(|(w, t)| is_base(t) && (t.paint != w.paint || t.spot != w.spot))
+            .filter(|(w, t)| is_base(t) && (t.paint != w.paint || t.spot != w.spot || !tints_alike(d, t, self.tint_source_of(w))))
             .collect()
+    }
+
+    /// The RGB color that the tints of `w`, a swatch here, are mixed from ([`Document::own_ink`]).
+    fn tint_source_of(&self, w: &Swatch) -> Option<Color> {
+        let source = self.tint_sources.get(&w.name).filter(|_| w.spot && self.source_settings.color_mode == ColorMode::Cmyk)?;
+        (w.paint.color() == Some(source.shown)).then_some(source.ink)
     }
 
     /// Add the resources the objects use to `d` (inside the paste's undo step) and work out how
@@ -2151,11 +2272,11 @@ impl Clipboard {
             return;
         }
         let used = self.used(d);
-        let colors: BTreeMap<String, Color> = self
+        let colors: BTreeMap<String, InkColor> = self
             .conflicts(d, &used)
             .into_iter()
             .filter(|(w, _)| choices.of(&w.name) == SwatchChoice::Merge)
-            .filter_map(|(w, t)| d.own_color(t).map(|c| (w.name.clone(), c)))
+            .filter_map(|(w, t)| d.own_ink(t).map(|c| (w.name.clone(), c)))
             .collect();
         if colors.is_empty() {
             return;
@@ -2768,7 +2889,8 @@ impl Clipboard {
         for swatch in self.swatches.iter().filter(|w| used.carries(w)) {
             occupied.insert(swatch.name.clone());
         }
-        let namespace = SwatchNames { plates: plate_names, occupied, orphaned, reserved: &choices.reserved };
+        let tints = bases.iter().filter_map(|w| Some((w.name.clone(), self.tint_source_of(w)?))).collect();
+        let namespace = SwatchNames { plates: plate_names, occupied, orphaned, reserved: &choices.reserved, tints };
         let conflicts: BTreeSet<String> =
             if same_doc { BTreeSet::new() } else { self.conflicts(d, used).into_iter().map(|(w, _)| w.name.clone()).collect() };
         // What links to a name that several swatches have follows the first of them. The others come in
@@ -2797,12 +2919,24 @@ impl Clipboard {
                 out.reserved_named |= reserved_named;
                 p
             };
+            // A swatch the paste adds brings the source of its tints.
+            if let Some(name) = p.new_name(&w.name) {
+                match self.tint_sources.get(&w.name) {
+                    Some(source) => {
+                        d.tint_sources.insert(name, *source);
+                    }
+                    None if d.tint_sources.contains_key(&name) => {
+                        d.tint_sources.remove(&name);
+                    }
+                    None => {}
+                }
+            }
             place(out, w, &p);
         }
         // Linked colours show the document's swatch of their link.
         for w in &bases {
             let name = out.relink.renamed(Res::Swatch, &w.name);
-            if let Some(c) = index.get(d, &name).and_then(|w| d.own_color(w)) {
+            if let Some(c) = index.get(d, &name).and_then(|w| d.own_ink(w)) {
                 out.relink.colors.insert(name, c);
             }
         }
@@ -3260,6 +3394,9 @@ struct SwatchNames<'a> {
     orphaned: BTreeSet<String>,
     /// [`SwatchChoices::reserved`].
     reserved: &'a BTreeMap<String, Swatch>,
+    /// The RGB colors that the tints of the pasted spot swatches are mixed from, by the swatches' names
+    /// ([`Clipboard::tint_source_of`]).
+    tints: BTreeMap<String, Color>,
 }
 
 /// Where a swatch is in a document: the color group it is in, counted from 1 (0: none), and its place
@@ -3388,7 +3525,10 @@ fn add_swatch(
     let plate = namespace.plates.contains(&w.name);
     let copy = |n: &str| swatch_copy(&w.name, n, plate);
     let permitted = |n: &str| n == w.name || (!namespace.occupied.contains(n) && (!plate || n.len() <= vectorcraft_doc::separated::MAX_NAME));
-    let same = |n: &str| index.get(d, n).is_some_and(|t| *t == Swatch { name: n.to_string(), ..w.clone() });
+    let tints = namespace.tints.get(&source.name).copied();
+    let same = |n: &str| {
+        index.get(d, n).is_some_and(|t| *t == Swatch { name: n.to_string(), ..w.clone() } && (!is_base(source) || tints_alike(d, t, tints)))
+    };
     let kept = (!same_doc && numbered_name(&w.name) && !index.taken(&w.name)).then(|| reserved.get(&w.name)).flatten();
     let (owns, held) = (kept.is_some_and(|o| o == source), kept.is_some_and(|o| o != source));
     let is_owner = |t: &Swatch, o: &Swatch| {
@@ -3439,6 +3579,36 @@ fn add_swatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pasted art takes the names its swatches and patterns have in the document in each paint it keeps
+    /// beside its appearance.
+    #[test]
+    fn paints_kept_beside_the_appearance_are_relinked() {
+        use vectorcraft_doc::shaper::{EdgeEdit, ShaperSpec};
+        use vectorcraft_doc::{NodeId, SymbolOverride};
+
+        let linked = |name: &str| Paint::Solid { color: Color::BLACK, swatch: Some(name.into()), tint: 1.0 };
+        let painted = |swatch: &str, pattern: &str| {
+            let mut n = Node::group(NodeId(1), vec![]);
+            let paints = (Some(vectorcraft_doc::pattern::pattern_paint(pattern)), Some(linked(swatch)));
+            let mut extras = n.extras_mut();
+            extras.colorize = Some(Box::new(linked(swatch)));
+            extras.repeater_color = Some(Box::new(linked(swatch)));
+            extras.symbol_overrides = vec![SymbolOverride { fill: paints.0, stroke: paints.1, ..Default::default() }];
+            // A look that a Shaper group gives an edge, with a Duotone.
+            let mut look = Appearance::basic(Paint::None, linked(swatch), 1.0);
+            look.effects.push(Effect { id: DUOTONE.into(), params: json!({"tones": [{"swatch": swatch}]}), visible: true });
+            let edge = EdgeEdit { source: 0, sides: [vec![], vec![]], anchor: craft_geom::Point::ZERO, erase: false, paint: Some(look) };
+            extras.shaper = Some(Box::new(ShaperSpec { faces: vec![], edges: vec![edge] }));
+            drop(extras);
+            n
+        };
+        let renamed = |from: &str, to: &str| BTreeMap::from([(from.to_string(), to.to_string())]);
+        let renames = BTreeMap::from([(Res::Swatch, renamed("Ink", "Ink 2")), (Res::Pattern, renamed("Checks", "Checks 2"))]);
+        let mut art = painted("Ink", "Checks");
+        Relink { renames, ..Relink::default() }.links(&mut art);
+        assert_eq!(art, painted("Ink 2", "Checks 2"));
+    }
 
     /// The outline that area type flows around doesn't tell definitions apart when a wrap object in the
     /// art gives both the same one now. Its options do, and so does an outline without a wrap object in

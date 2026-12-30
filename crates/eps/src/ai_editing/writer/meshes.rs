@@ -22,7 +22,9 @@
 //! art cut to a clipping object is written whole, in a clipping group of the region it is cut to, as
 //! an image there is. On a large canvas a mesh is written at the canvas's scale, as paths are. A
 //! point linked to a spot or global process swatch is written in the swatch's named color at its tint
-//! ([`MeshInk`]). The reader reads no Lab colors in a mesh: a point in a Lab color, also one linked
+//! ([`MeshInk`]). A mesh in the tints of a CMYK ink's RGB color has the ink in its RGB form, and one in
+//! its CMYK tints in the CMYK form; one with both is written as its drawn look. The reader reads no Lab
+//! colors in a mesh: a point in a Lab color, also one linked
 //! to a Lab global swatch, is written in RGB, as a Lab fill is (in a CMYK document a point in an RGB
 //! or Lab color is written in CMYK). A mesh whose colors then mix to clearly other ones or that mixes
 //! two spot colors ([`same_between`]), or with a point in a Lab spot color or in a Lab swatch's color
@@ -34,7 +36,7 @@
 //! would change which part shows, so a folded mesh most of whose corners turn the negative way is
 //! written as its drawn look.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use craft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, Vec2};
@@ -65,6 +67,11 @@ const MAX_SPACE_BYTES: usize = 16 * 1024 * 1024;
 /// The most anchors a region that clips a mesh holds before it is cut to where the mesh can paint
 /// ([`region_over`]): many meshes in one clipping group each write their region.
 const MAX_WHOLE_REGION: usize = 1000;
+
+/// The places a mesh of the document is written in, on the layers or in a symbol's definition
+/// ([`Writer::art_place`]): itself, its own drawn look, and those of a group that holds it and of a
+/// group around that one, the deepest that groups with art styles nest.
+pub(super) const PLACES: usize = 4;
 
 #[cfg(test)]
 thread_local! {
@@ -106,15 +113,38 @@ struct MeshInk {
     own: Color,
     /// The color as the reader reads it from `space`.
     full: Color,
+    /// The RGB color its tints below 100% are mixed from ([`ai_ops::rgb_ink`]), also one that is its own.
+    rgb: Option<Color>,
     spot: bool,
 }
 
 impl MeshInk {
-    /// Whether `p`, linked to this swatch, shows its color at its tint.
+    /// Whether `p`, linked to this swatch, shows its color at its tint: below 100%, the tint of its RGB
+    /// color where it is written in that, as the reader shows it.
     fn shows(&self, p: &MeshPoint) -> bool {
-        let own = self.own.tinted(unit(p.tint));
-        p.color == own || (p.color.model() == own.model() && shows_alike(p.color, own))
+        let tint = unit(p.tint);
+        shows_tint(p, self.rgb.filter(|_| tint < 1.0).unwrap_or(self.own).tinted(tint))
     }
+
+    /// Write an ink with an RGB color for a mesh in which it has the tints of that color (`in_rgb`), in the
+    /// RGB form of its color space, or for one in its CMYK tints, in the CMYK form. The reader shows each
+    /// form in its own tints, whatever the swatch's are.
+    fn take_form(&mut self, in_rgb: bool) {
+        match self.rgb {
+            Some(rgb) if in_rgb => {
+                let mut space = String::from("[");
+                ps::push_nums(&mut space, &ai_ops::rgb_values(rgb).map(f64::from));
+                let _ = write!(space, "/DeviceRGB {} /Spot]", ps::bytes(self.name.as_bytes()));
+                (self.space, self.full) = (space, rgb);
+            }
+            _ => self.rgb = None,
+        }
+    }
+}
+
+/// Whether `p` shows `tint`, the tint of its swatch: that color, or one of its model that looks alike.
+fn shows_tint(p: &MeshPoint, tint: Color) -> bool {
+    p.color == tint || (p.color.model() == tint.model() && shows_alike(p.color, tint))
 }
 
 /// Whether `a` and `b` show within [`SETTLE_SHOWN`] of each other in each channel.
@@ -143,11 +173,14 @@ impl Writer<'_> {
         self.meshes_live && self.clip.is_none() && self.defining.is_empty()
     }
 
-    /// May mesh `m`, which is not one of the document's own, be written here as a mesh
-    /// ([`Self::mesh_art`])? Past the object limit this holds for a mesh whose record was not
-    /// built: the caller checks the room for its patches.
-    pub(super) fn mesh_writable(&self, m: &GradientMesh) -> bool {
-        self.meshes_here() && self.mesh_art(NodeId(0), m).is_some()
+    /// Is there room within the limits ([`Self::has_art_room`]) for mesh `m`, which is not one of the
+    /// document's own, to be written here as a mesh, whole ([`Self::mesh_art`])? `None` when it isn't
+    /// written as one here however much room there is.
+    pub(super) fn mesh_fits(&self, m: &GradientMesh) -> Option<bool> {
+        if !self.meshes_here() {
+            return None;
+        }
+        self.mesh_art(NodeId(0), m).map(|a| a.record.is_some())
     }
 
     /// How mesh `m`, object `id`, is written as a mesh, or `None` when the reader would read it
@@ -235,12 +268,14 @@ impl Writer<'_> {
     }
 
     /// Where the art being written is, as an index of an entry of [`Writer::own_meshes`] and
-    /// [`Writer::own_names`]: 0 on the layers and in the definition of a pattern or a brush, 2 in a
-    /// symbol's definition (an instance baked into art on a layer keeps the ids of its symbol's
-    /// objects), and 1 more in the drawn look of an object with an art style, which is written beside
-    /// the object.
+    /// [`Writer::own_names`]: 0 on the layers and in the definition of a pattern or a brush, [`PLACES`]
+    /// in a symbol's definition (an instance baked into art on a layer keeps the ids of its symbol's
+    /// objects), and more in the drawn look of an object with an art style, which is written beside the
+    /// object: 1 more, and another for each object with an art style that holds that object
+    /// ([`Writer::styled_around`]), up to the last place.
     pub(super) fn art_place(&self) -> usize {
-        2 * usize::from(self.in_symbol) + usize::from(self.in_look)
+        let look = if self.in_look { self.styled_around.saturating_add(1).min(PLACES - 1) } else { 0 };
+        PLACES * usize::from(self.in_symbol) + look
     }
 
     /// The first swatch named `name` in the active document, or the built-in Registration swatch.
@@ -294,7 +329,12 @@ impl Writer<'_> {
             };
             let kind = if spot { "/Spot" } else { "/Process" };
             let _ = write!(space, "{model} {} {kind}]", ps::bytes(read_name.as_bytes()));
-            MeshInk { space, name: read_name, own, full, spot }
+            // An ink that the swatch itself has in RGB is written in CMYK too in a CMYK document.
+            let rgb = match own {
+                Color::Rgb { .. } if spot && self.doc.color_mode == ColorMode::Cmyk => Some(ai_ops::as_written(own)),
+                _ => ai_ops::rgb_ink(self.doc, name),
+            };
+            MeshInk { space, name: read_name, own, full, rgb, spot }
         });
         MeshSwatch { ink, keep: spot, global }
     }
@@ -320,6 +360,21 @@ impl Writer<'_> {
         for name in m.points.iter().filter_map(|p| p.swatch.as_deref()) {
             swatches.entry(name).or_insert_with(|| self.mesh_swatch(name));
         }
+        // The inks with an RGB color that a point has another tint of than a CMYK one.
+        let mut in_rgb: HashSet<&str> = HashSet::new();
+        for p in m.points.iter().filter(|p| unit(p.tint) < 1.0) {
+            if let Some(name) = p.swatch.as_deref()
+                && let Some(ink) = swatches.get(name).and_then(|s| s.ink.as_ref()).filter(|ink| ink.rgb.is_some())
+                && (matches!(ink.own, Color::Rgb { .. }) || !shows_tint(p, ink.own.tinted(unit(p.tint))))
+            {
+                in_rgb.insert(name);
+            }
+        }
+        for (name, swatch) in &mut swatches {
+            if let Some(ink) = &mut swatch.ink {
+                ink.take_form(in_rgb.contains(name));
+            }
+        }
         let swatch_of = |p: &MeshPoint| p.swatch.as_deref().and_then(|name| swatches.get(name));
         let mut inks: Vec<Option<&MeshInk>> = m.points.iter().map(|p| swatch_of(p).and_then(|s| s.ink.as_ref()).filter(|ink| ink.shows(p))).collect();
         let (need, mut link_bytes, space_bytes) = ink_bytes(m, &inks);
@@ -331,7 +386,7 @@ impl Writer<'_> {
             link_bytes = 0;
             link_spare = 0;
         }
-        // The points as the reader reads them: in the color of the swatch at the tint, or in the
+        // The points as the reader joins them: in the color of the swatch at the tint, or in the
         // document's color model ([`ai_ops::in_mode`]).
         let mut held = m.clone();
         let mut lost_links = false;
@@ -440,10 +495,13 @@ impl Writer<'_> {
 
     /// Mesh `m`, object `id`, to be written with an art style ([`Self::with_style`]), which only art
     /// that isn't cut to a clipping object is; `None` when it is written as its drawn look
-    /// ([`Self::mesh_art`]) or there is no room for it. The object holds the mesh twice, in its drawn
-    /// look too, so the swatch names of both have to fit in the reader's budget.
-    pub(super) fn styled_mesh(&self, id: NodeId, m: &GradientMesh) -> Option<StyledMesh> {
-        let record = self.mesh_art(id, m)?.record?;
+    /// ([`Self::mesh_art`]) or, with the limit's warning, there is no room for it. The object holds the
+    /// mesh twice, in its drawn look too, so the swatch names of both have to fit in the reader's budget.
+    pub(super) fn styled_mesh(&mut self, id: NodeId, m: &GradientMesh) -> Option<StyledMesh> {
+        let Some(record) = self.mesh_art(id, m)?.record else {
+            self.warn(super::OBJECT_LIMIT);
+            return None;
+        };
         let spare = self.mesh_link_spare.max(record.link_spare);
         let total = record.link_bytes.saturating_mul(2).saturating_add(self.mesh_link_bytes).saturating_add(spare);
         if record.link_bytes > 0 && total > MAX_MESH_LINK_BYTES {
@@ -492,13 +550,13 @@ pub(super) fn patch_objects(m: &GradientMesh) -> usize {
 
 /// How many meshes `doc` holds on its layers and in its symbols' art, their opacity masks' art
 /// included, by id, in each place one is written ([`Writer::art_place`]).
-pub(in crate::ai_editing) fn own_meshes(doc: &Document) -> HashMap<NodeId, [usize; 4]> {
+pub(in crate::ai_editing) fn own_meshes(doc: &Document) -> HashMap<NodeId, [usize; 2 * PLACES]> {
     let mut own = HashMap::new();
-    let roots = doc.layers.iter().map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&s.art, 2)));
+    let roots = doc.layers.iter().map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&s.art, PLACES)));
     for (n, place) in roots {
         walk_with_masks(n, &mut |n| {
             if matches!(n.kind, NodeKind::Mesh(_)) {
-                own.entry(n.id).or_insert([0; 4]).iter_mut().skip(place).take(2).for_each(|left| *left += 1);
+                own.entry(n.id).or_insert([0; 2 * PLACES]).iter_mut().skip(place).take(PLACES).for_each(|left| *left += 1);
             }
         });
     }
@@ -774,7 +832,7 @@ fn same_between(read: &GradientMesh, m: &GradientMesh, inks: &[Option<&MeshInk>]
                 at[1..].iter().all(|&i| first.zip(read.points.get(i)).is_some_and(|(a, b)| same_color(&a.color, &b.color)))
             };
             let unlinked = corners.iter().zip(&inks).any(|(p, k)| k.is_none() && p.is_some_and(|p| p.swatch.is_some()));
-            let linked = unlinked || inks.iter().flatten().any(|k| k.full.model() != k.own.model());
+            let linked = unlinked || inks.iter().flatten().any(|k| k.full.model() != k.own.model() || k.rgb.is_some());
             let lab = any(|p| matches!(p.color, Color::Lab { .. }));
             let converted = mode == ColorMode::Cmyk && (lab || any(|p| matches!(p.color, Color::Rgb { .. })));
             if !(converted || linked) || (one_color && read_one_color()) {

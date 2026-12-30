@@ -465,7 +465,8 @@ fn help_bar_toggle_is_independent_and_saved_in_workspaces() {
     let restored: crate::state::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
     assert!(restored.help_bar);
     let window = menu_nodes("Window");
-    assert!(command_rows(&window).iter().any(|(label, id, _)| (*label, *id) == ("Help Bar", "window.helpBar")));
+    let toolbars = submenu_nodes(&window, "Toolbars").unwrap();
+    assert!(command_rows(toolbars).iter().any(|(label, id, _)| (*label, *id) == ("Help Bar", "window.helpBar")));
 }
 
 /// Help starts with Search Commands…, the command search's own command, showing its shortcut,
@@ -1532,12 +1533,13 @@ fn precise_cursors_command_toggles_the_preference() {
 #[test]
 fn the_preference_toggles_refuse_parameters() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    for id in ["view.preciseCursors", "view.boundingBoxStaysSquare", "file.saveToFileAutomatically"] {
+    for id in ["view.preciseCursors", "view.boundingBoxStaysSquare", "file.saveToFileAutomatically", "window.panelsInOneList"] {
         assert_eq!(app.run(id, json!({"on": false})), Err("unknown parameter `on`; the command takes no parameters".into()), "{id}");
     }
     assert!(!app.session.prefs.use_precise_cursors);
     assert!(!app.session.prefs.bounding_box_stays_square);
     assert!(!app.session.prefs.save_to_file_automatically);
+    assert!(!app.session.prefs.window_panels_in_one_list);
 }
 
 /// The commands of the Pen, Curvature and Scissors switches turn the switch the other way, return whether it is on and
@@ -1577,6 +1579,7 @@ fn preference_commands_update_an_open_preferences_window() {
         ("view.preciseCursors", "usePreciseCursors"),
         ("view.boundingBoxStaysSquare", "boundingBoxStaysSquare"),
         ("file.saveToFileAutomatically", "saveToFileAutomatically"),
+        ("window.panelsInOneList", "windowPanelsInOneList"),
         ("penOptions.rubberBand", "penRubberBand"),
         ("penOptions.autoAddDelete", "disableAutoAddDelete"),
         ("curvatureOptions.rubberBand", "curvatureRubberBand"),
@@ -2177,9 +2180,12 @@ fn window_menu_panels_are_sorted_alphabetically_in_active_language() {
     let type_labels: Vec<String> = type_sub.iter().map(|it| item_display(it, fr)).collect();
     let type_keys: Vec<String> = type_labels.iter().map(|l| name_sort_key(l)).collect();
     assert!(type_keys.windows(2).all(|w| w[0] <= w[1]), "Type submenu must be alphabetical: {type_labels:?}");
-    assert_eq!(type_labels, vec!["Caractère", "Glyphes", "OpenType", "Paragraphe", "Styles de caractère", "Styles de paragraphe", "Tabulations",]);
+    assert_eq!(
+        type_labels,
+        vec!["Caractère", "Glyphes", "OpenType", "Paragraphe", "Polices", "Retaper", "Styles de caractère", "Styles de paragraphe", "Tabulations",]
+    );
 
-    // 4. In Polish: Łącza (Links) folds to L and sorts before Warstwy and Zmienne.
+    // 4. In Polish: Łącza (Links) folds to L and sorts before Warstwy (Layers).
     let pl = Lang::from_code("pl").unwrap();
     set_current(pl);
     let window_pl = menu_nodes("Window");
@@ -2190,7 +2196,6 @@ fn window_menu_panels_are_sorted_alphabetically_in_active_language() {
     assert!(pl_keys.windows(2).all(|w| w[0] <= w[1]), "Polish panels must be alphabetical: {pl_labels:?}");
     let pos_pl = |name: &str| pl_labels.iter().position(|l| l == name).unwrap_or_else(|| panic!("missing {name} in {pl_labels:?}"));
     assert!(pos_pl("Łącza") < pos_pl("Warstwy"), "Łącza before Warstwy");
-    assert!(pos_pl("Warstwy") < pos_pl("Zmienne"), "Warstwy before Zmienne");
 
     set_current(prev);
 }
@@ -2264,10 +2269,10 @@ fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     app.session.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 50.0), view).unwrap();
     app.session.pointer(&PointerEvent::new(PointerKind::Up, 50.0, 50.0), view).unwrap();
     assert!(app.session.tool_ends_on_escape(view), "there is an unfinished Pen path to protect");
+    let path = app.session.active().unwrap().selection.objects[0];
     let shift_hold = egui::Modifiers { shift: true, ..hold };
     let key = |pressed| egui::Event::Key { key: egui::Key::F7, physical_key: Some(egui::Key::F7), pressed, repeat: false, modifiers: shift_hold };
-    frame(&mut app, shift_hold, vec![egui::Event::ModifiersChanged(shift_hold), key(true)]);
-    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "{os:?}: the assigned shortcut switches the loan between Pen clicks");
+    check_borrowed_selection_during_pan(&mut app, &ctx, hold, cmd, os, &frame, &key);
     frame(&mut app, egui::Modifiers::NONE, vec![key(false), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
     frame(
         &mut app,
@@ -2283,6 +2288,7 @@ fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     assert_eq!(app.session.tool_id(), "pen", "a key dispatched after the modifier release cannot make a permanent switch");
     assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"), "the expired shortcut cannot alter the new hold");
     assert!(app.session.tool_ends_on_escape(view), "the same Pen path remains open");
+    check_ordinary_borrowed_click_can_deselect_the_open_path(&mut app, hold, cmd, path, &frame, &toggle);
 
     app.run("tool.select", json!({"tool": "groupSelection"})).unwrap();
     app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
@@ -2292,6 +2298,75 @@ fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     frame(&mut app, egui::Modifiers::NONE, vec![]);
     frame(&mut app, hold, vec![]);
     assert_eq!(app.session.lent_tool_id(&cmd), Some("groupSelection"), "the new hold again borrows the user's normal choice");
+}
+
+fn check_borrowed_selection_during_pan(
+    app: &mut VectorcraftApp,
+    ctx: &egui::Context,
+    hold: egui::Modifiers,
+    cmd: vectorcraft_tools::Mods,
+    os: egui::os::OperatingSystem,
+    frame: &impl Fn(&mut VectorcraftApp, egui::Modifiers, Vec<egui::Event>),
+    key: &impl Fn(bool) -> egui::Event,
+) {
+    let shift_hold = egui::Modifiers { shift: true, ..hold };
+    let canvas_pointer = app.canvas_view().expect("the canvas is drawn").rect.center();
+    frame(app, hold, vec![egui::Event::PointerMoved(canvas_pointer)]);
+    let prior_motion = app.canvas.view_moved.expect("the canvas records its initial view");
+    app.view_mut().expect("the active view").center.x += 10.0;
+    frame(app, hold, vec![]);
+    let motion = app.canvas.view_moved.expect("the canvas records the pan");
+    assert_ne!(motion.0, prior_motion.0, "the view motion starts the hover cache wait");
+
+    let shift_cmd = vectorcraft_tools::Mods { shift: true, ..cmd };
+    frame(app, shift_hold, vec![]);
+    let (drawing, held, cursor) = app.canvas.hover_cursor.expect("the pan caches a hover before the shortcut");
+    assert_eq!((drawing, held), ("pen", shift_cmd), "{os:?}: the cache keys on Pen and the normalized Shift and Cmd hold");
+    assert_ne!(cursor, vectorcraft_tools::Cursor::Arrow, "{os:?}: the cached Direct Selection cursor differs from Selection");
+
+    frame(app, shift_hold, vec![egui::Event::ModifiersChanged(shift_hold), key(true)]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "{os:?}: the assigned shortcut switches the loan between Pen clicks");
+    frame(app, shift_hold, vec![]);
+    assert_eq!(app.canvas.view_moved, Some(motion), "the shortcut leaves the same view-motion wait active");
+    assert!((0.0..crate::canvas::HOVER_STILL_SECS).contains(&(craft::ui::runtime::frame::clock(ctx) - motion.1)));
+    let (tool, held, cursor) = app.canvas.hover_cursor.expect("the pan keeps a cached hover");
+    assert_eq!((tool, held), (drawing, shift_cmd), "{os:?}: the shortcut keeps the same drawing tool and normalized modifiers");
+    assert_eq!(app.session.hover_tool_id(&held), "selection", "hover reports the borrowed tool while hit-testing is throttled");
+    assert_eq!(cursor, vectorcraft_tools::Cursor::Arrow, "the visible cursor follows the same borrowed tool during the wait");
+    // A Shift-click on the empty canvas leaves the Pen path selected.
+    let selected = app.session.active().unwrap().selection.clone();
+    let button = |pressed| egui::Event::PointerButton { pos: canvas_pointer, button: egui::PointerButton::Primary, pressed, modifiers: shift_hold };
+    frame(app, shift_hold, vec![button(true)]);
+    assert_eq!(app.session.tool_id(), "selection", "the canvas press borrows the same tool as hover");
+    frame(app, shift_hold, vec![button(false)]);
+    assert_eq!(app.session.tool_id(), "pen", "releasing the canvas press returns to Pen");
+    assert_eq!(app.session.active().unwrap().selection, selected, "the empty Shift-click keeps the Pen selection");
+    assert!(app.session.tool_ends_on_escape(app.view_info()), "Pen can still continue the selected path");
+}
+
+fn check_ordinary_borrowed_click_can_deselect_the_open_path(
+    app: &mut VectorcraftApp,
+    hold: egui::Modifiers,
+    cmd: vectorcraft_tools::Mods,
+    path: vectorcraft_doc::NodeId,
+    frame: &impl Fn(&mut VectorcraftApp, egui::Modifiers, Vec<egui::Event>),
+    toggle: &impl Fn(&mut VectorcraftApp) -> serde_json::Value,
+) {
+    assert_eq!(toggle(app), json!({"tool": "pen"}), "switching the borrowed arrow keeps Pen active");
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"));
+    let canvas_pointer = app.canvas_view().expect("the canvas is drawn").rect.center();
+    let before = app.session.active().unwrap().history.undo.len();
+    let button = |pressed| egui::Event::PointerButton { pos: canvas_pointer, button: egui::PointerButton::Primary, pressed, modifiers: hold };
+    frame(app, hold, vec![button(true)]);
+    assert_eq!(app.session.tool_id(), "selection", "an ordinary Cmd/Ctrl press still uses the borrowed arrow");
+    frame(app, hold, vec![button(false)]);
+    assert_eq!(app.session.tool_id(), "pen");
+    let state = app.session.active().unwrap();
+    assert!(!state.selection.objects.contains(&path), "the ordinary click can deselect the path");
+    let drawing = state.doc.node(path).and_then(|node| node.path_data()).expect("selection does not delete the path");
+    assert!(!drawing.subpaths.last().expect("the path has a subpath").closed, "selection does not close the geometry");
+    assert_eq!(state.history.undo.len(), before, "selection does not commit artwork");
+    assert!(!app.session.tool_ends_on_escape(app.view_info()), "the deselected path is no longer active");
 }
 
 #[test]

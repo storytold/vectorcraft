@@ -8,6 +8,24 @@ use crate::*;
 
 include!("support/library.rs");
 
+/// A refused native save leaves both the library's artwork and its save count unchanged.
+#[test]
+fn oversized_artwork_is_not_added_to_a_library() {
+    let mut s = session();
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let id = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].clone();
+    run(&mut s, "object.pattern.make", json!({"ids": [id], "name": "Dots", "edit": false}));
+    let saves = s.libraries.saves();
+    let too_much_art = vectorcraft_format::FormatError::TooMuchArt.to_string();
+    for params in [json!({"kind": "graphic", "ids": [id]}), json!({"kind": "fillPattern", "swatch": "Dots"})] {
+        let result = vectorcraft_format::with_save_node_budget(0, || s.execute("library.add", &params));
+        assert!(result.unwrap_err().to_string().contains(&too_much_art), "{params}");
+        let library = s.libraries.get("Brand").unwrap();
+        assert!(library.graphics.is_empty() && library.patterns.is_empty());
+        assert_eq!(s.libraries.saves(), saves);
+    }
+}
+
 /// Saving while a dialog previews a change writes the drawing without the preview, and writes nothing
 /// when that drawing has no unsaved changes.
 #[test]
@@ -108,6 +126,36 @@ fn a_move_or_copy_keeps_the_items_in_a_file_however_a_save_fails() {
     }
 }
 
+/// After a move that failed, one of the two libraries that then have a linked graphic has its file: the
+/// one it was moved to when the other library's file was damaged, else the one it was in.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_move_leaves_a_linked_graphics_file_with_one_library() {
+    use crate::cmd::fileio::{Left, WRITES_LEAVE};
+    let (damaged, refused) = (Some(Left::Damaged), Some(Left::Unchanged));
+    for (writes, owner) in [(vec![None, damaged], "Client"), (vec![None, refused], "Brand"), (vec![None, refused, refused], "Brand")] {
+        let dir = vectorcraft_testkit::TempDir::new("library-linked-move-fails");
+        let mut s = session();
+        s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+        let r = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+        run(&mut s, "library.create", json!({"name": "Client"}));
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        run(&mut s, "select.set", json!({"ids": [r]}));
+        let g = run(&mut s, "library.add", json!({"kind": "graphic", "name": "Logo"}))["id"].clone();
+        run(&mut s, "library.use", json!({"kind": "graphic", "item": g, "place": "linked"}));
+        WRITES_LEAVE.with(|w| w.borrow_mut().extend(&writes));
+        let moved = s.execute("library.moveItems", &json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
+        let unused = WRITES_LEAVE.with(|w| std::mem::take(&mut *w.borrow_mut()));
+        assert!(moved.is_err() && unused.is_empty(), "{writes:?}: {moved:?}, {unused:?}");
+        // The next change of each library writes it.
+        for library in ["Client", "Brand"] {
+            run(&mut s, "library.createGroup", json!({"library": library, "name": "New"}));
+            let text = std::fs::read_to_string(dir.join(format!("{library}.vclibrary"))).unwrap();
+            assert_eq!(text.contains("linkedFiles"), library == owner, "{writes:?}: {library}");
+        }
+    }
+}
+
 /// A move that added nothing to the other library, and whose items can't leave theirs, does not write
 /// the other file a second time.
 #[cfg(not(target_arch = "wasm32"))]
@@ -177,10 +225,38 @@ fn a_library_whose_folder_cannot_be_flushed_is_made() {
     assert!(dir.join(format!("{id}.vclibrary")).is_file());
 }
 
+/// A new linked file that was written, though its folder could not be flushed, is placed. One that was not
+/// written whole does not stay.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_new_linked_file_is_placed_or_removed_after_a_failed_write() {
+    use crate::cmd::fileio::{Left, WRITES_LEAVE};
+    for left in [Left::Written, Left::Damaged, Left::Unchanged] {
+        let dir = vectorcraft_testkit::TempDir::new("library-linked-unflushed");
+        let mut s = session();
+        s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        let id = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].clone();
+        let g = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id]}))["id"].clone();
+        WRITES_LEAVE.with(|w| w.borrow_mut().push_back(Some(left)));
+        let placed = s.execute("library.use", &json!({"kind": "graphic", "item": g, "place": "linked"}));
+        WRITES_LEAVE.with(|w| w.borrow_mut().clear());
+        let written = left == Left::Written;
+        assert_eq!(placed.is_ok(), written, "{left:?}: {placed:?}");
+        let files = std::fs::read_dir(dir.join("Linked Graphics")).unwrap().count();
+        let named = s.libraries.get("Brand").unwrap().graphics[0].linked_files.len();
+        assert_eq!((files, named), (usize::from(written), usize::from(written)), "{left:?}");
+    }
+}
+
 /// A library whose file could not be read again is not written: the change that makes it too large
-/// is undone, and the export is refused.
+/// for the free memory is undone, and the export is refused. With the memory for it, a library longer
+/// than one chunk is saved, exported, imported and read again.
 #[test]
 fn a_library_too_large_to_read_again_is_not_written() {
+    use crate::cmd::library::FILE_TEXT_BUILDS;
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+    let no_memory = SourceError::Memory.to_string();
     let dir = std::env::temp_dir().join(format!("vc-libraries-size-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut s = session();
@@ -191,9 +267,9 @@ fn a_library_too_large_to_read_again_is_not_written() {
     let before = std::fs::read(&file).unwrap();
     let max = &crate::cmd::library::MAX_FILE_IN_TEST;
     let usual = max.replace(before.len() as u64);
-    let refused = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_err().to_string();
+    let refused = |s: &mut Session, id: &str, p: Value| with_free(Some(SPARE_MEMORY), None, || s.execute(id, &p)).unwrap_err().to_string();
     let e = refused(&mut s, "library.add", json!({"kind": "fillColor", "color": "#00ff00", "name": "Green"}));
-    assert!(e.contains("larger than 512 MB"), "{e}");
+    assert!(e.contains(&no_memory), "{e}");
     assert_eq!(run(&mut s, "library.get", json!({}))["colors"].as_array().unwrap().len(), 1);
     assert_eq!(std::fs::read(&file).unwrap(), before);
     run(&mut s, "library.export", json!({}));
@@ -202,10 +278,56 @@ fn a_library_too_large_to_read_again_is_not_written() {
     run(&mut t, "library.create", json!({"name": "Full"}));
     run(&mut t, "library.add", json!({"kind": "fillColor", "color": "#ff0000", "name": "Red"}));
     let e = refused(&mut t, "library.add", json!({"kind": "fillColor", "color": "#00ff00", "name": "Green"}));
-    assert!(e.contains("larger than 512 MB"), "{e}");
+    assert!(e.contains(&no_memory), "{e}");
     max.set(before.len() as u64 - 1);
+    let builds = FILE_TEXT_BUILDS.get();
     let e = refused(&mut s, "library.export", json!({}));
-    assert!(e.contains("larger than 512 MB"), "{e}");
+    assert!(e.contains(&no_memory), "{e}");
+    assert_eq!(FILE_TEXT_BUILDS.get(), builds);
+    let e = refused(&mut t, "library.import", json!({"path": file}));
+    assert!(e.contains(&no_memory), "{e}");
+    with_free(Some(SPARE_MEMORY + (1 << 20)), None, || {
+        for session in [&mut s, &mut t] {
+            run(session, "library.add", json!({"kind": "fillColor", "color": "#00ff00", "name": "Green"}));
+        }
+        run(&mut s, "library.export", json!({}));
+        assert_eq!(run(&mut t, "library.import", json!({"path": file}))["colors"], 2);
+        let mut again = session();
+        again.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+        assert_eq!(run(&mut again, "library.get", json!({}))["colors"].as_array().unwrap().len(), 2);
+        // A list of 10,000 numbers takes more memory than there is, though its text is 20 KB. The same
+        // text in a string does not.
+        let list = vec!["0"; 10_000].join(",");
+        let mut import = |more: String| t.execute("library.import", &json!({"data": format!(r#"{{"name": "\"Many", "more": {more}}}"#)}));
+        let e = import(format!("[{list}]")).unwrap_err().to_string();
+        assert!(e.contains(&no_memory), "{e}");
+        assert_eq!(import(format!(r#""{list}""#)).unwrap()["name"], "\"Many");
+    });
     max.set(usual);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn base64_library_import_needs_room_for_decoding() {
+    use crate::cmd::library::MAX_FILE_IN_TEST;
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+
+    let mut s = session();
+    let text = json!({"name": "Brand", "padding": "x".repeat(32 << 10)}).to_string();
+    let len = text.len() as u64;
+    let b64 = json!({"dataBase64": vectorcraft_format::base64_encode(text.as_bytes())});
+    let plain = json!({"data": text});
+    let usual = MAX_FILE_IN_TEST.replace(1024);
+    // This leaves room to parse the borrowed text but falls one byte short of the allowance
+    // for decoding the base64 and reading the library.
+    let enough = SPARE_MEMORY + 2 * len;
+    let refused = with_free(Some(enough - 1), None, || s.execute("library.import", &b64));
+    let borrowed = with_free(Some(enough - 1), None, || s.execute("library.import", &plain));
+    let decoded = with_free(Some(enough), None, || s.execute("library.import", &b64));
+    MAX_FILE_IN_TEST.set(usual);
+
+    assert!(refused.unwrap_err().to_string().contains(&SourceError::Memory.to_string()));
+    assert_eq!(borrowed.unwrap()["name"], "Brand");
+    assert_eq!(decoded.unwrap()["name"], "Brand (2)");
 }

@@ -1,7 +1,7 @@
 //! Preferences: `prefs.get` / `prefs.set` / `prefs.reset` / `prefs.list`.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeKind;
+use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, validate};
@@ -20,6 +20,128 @@ fn keep_drawing_tool_during_selection_hold_defaults_off_and_round_trips() {
     assert_eq!(saved.to_json()[key], json!(true));
     s.execute("prefs.reset", &json!({"category": "Selection & Anchor Display"})).unwrap();
     assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+}
+
+/// Hide Anchor Points with the Selection and Shape Tools is on in new preferences and in saved preferences from before
+/// it, and stays off once it is turned off and saved.
+#[test]
+fn hiding_anchors_with_the_selection_and_shape_tools_defaults_on_and_round_trips() {
+    let key = "hideAnchorsWithSelectionAndShapeTools";
+    let mut older = Prefs::default().to_json();
+    assert_eq!(older.as_object_mut().unwrap().remove(key), Some(json!(true)));
+    let older: Prefs = serde_json::from_value(older).unwrap();
+    assert!(older.hide_anchors_with_selection_and_shape_tools);
+
+    let mut s = Session::new();
+    set_pref(&mut s, key, json!(false));
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(!saved.hide_anchors_with_selection_and_shape_tools);
+    s.execute("prefs.reset", &json!({"category": "Selection & Anchor Display"})).unwrap();
+    assert!(s.prefs.hide_anchors_with_selection_and_shape_tools);
+}
+
+/// Saved preferences whose value has the wrong type are named and get their defaults. The other preferences are read,
+/// and a key this version does not have is not named.
+#[test]
+fn saved_preferences_of_the_wrong_type_are_named_and_the_others_are_read() {
+    let saved = json!({"keyboardIncrement": 7, "lockGuidesByDefault": true, "notAPreference": 1});
+    let mut expected = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!((expected.0.keyboard_increment, expected.0.lock_guides_by_default), (7.0, true));
+    assert_eq!(expected.1, []);
+
+    let bad = [
+        ("snappingTolerance", json!("wide")),
+        ("constrainAngle", json!([45.0])),
+        ("showSliceNumbers", json!(null)),
+        ("hyphenationLanguage", json!(5)),
+        ("printPresets", json!({"name": "Proof"})),
+        ("toolSettings", json!([{"pen": {}}])),
+        ("pathfinder", json!([0.5, "yes"])),
+        ("transparencyGridSize", json!({"large": null, "small": null})),
+    ];
+    let mut damaged = saved;
+    for (key, value) in bad {
+        damaged[key] = value;
+        expected.1.push(UnreadPreference { key: key.into(), entries: vec![] });
+    }
+    let (prefs, mut unread) = Prefs::from_saved(damaged.as_object().unwrap());
+    unread.sort_unstable();
+    expected.1.sort_unstable();
+    assert_eq!((prefs, unread), expected);
+}
+
+/// A saved list, map or group of options with entries that can't be read keeps the others in their order, and the
+/// entries left out are named: by their name or key, and by their place in a list when they have no name.
+#[test]
+fn the_entries_of_a_saved_list_that_can_be_read_are_kept_and_the_others_are_named() {
+    let saved = json!({
+        "printPresets": [{"name": "Proof"}, {"name": "Broken", "settings": 5}, "Lost", {"name": ""}, {"name": 3}, {"name": "", "settings": 5}],
+        "colorThemes": [{"name": "No colors"}],
+        "toolSettings": {"pen": {"rubberBand": false}, "pencil": "smooth"},
+        "scriptPreferences": {"count": {"integer": 4}, "size": {"length": 2}},
+        "pathfinder": {"precision": 0.5, "removeUnpainted": "yes"},
+    });
+    let (prefs, mut unread) = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!(prefs.print_presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Proof", ""]);
+    assert_eq!(prefs.color_themes, []);
+    assert_eq!(json!(prefs.tool_settings), json!({"pen": {"rubberBand": false}}));
+    assert_eq!(json!(prefs.script_preferences), json!({"count": {"integer": 4}}));
+    assert_eq!(prefs.pathfinder, PathfinderOptions { precision: 0.5, ..Default::default() });
+
+    unread.sort_unstable();
+    let unread: Vec<(&str, Vec<&str>)> = unread.iter().map(|u| (u.key.as_str(), u.entries.iter().map(String::as_str).collect())).collect();
+    let expected = [
+        ("colorThemes", vec!["No colors"]),
+        ("pathfinder", vec!["removeUnpainted"]),
+        ("printPresets", vec!["Broken", "#3", "#5", "#6"]),
+        ("scriptPreferences", vec!["size"]),
+        ("toolSettings", vec!["pencil"]),
+    ];
+    assert_eq!(unread, expected);
+}
+
+/// A group of options saved as a list of its fields in order, and a choice saved as an object of one key, are values
+/// of the wrong type too, alone or in a list or a group.
+#[test]
+fn saved_options_in_a_list_and_choices_in_an_object_are_not_read() {
+    let mut saved = json!({"keyboardIncrement": 7, "printPresets": [{"name": "Proof"}]});
+    let (expected, _) = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!(expected.print_presets.len(), 1);
+    for (key, value) in [
+        ("pathfinder", json!([0.5, true])),
+        ("pluginInstructionBudget", json!({"large": null})),
+        ("transparencyGridSize", json!({"large": null})),
+        ("printPresets", json!([{"name": "Proof"}, ["Lost"]])),
+    ] {
+        saved[key] = value;
+    }
+    let (prefs, mut unread) = Prefs::from_saved(saved.as_object().unwrap());
+    assert_eq!(prefs, expected);
+    unread.sort_unstable();
+    let left_out = |key: &str, entries: &[&str]| UnreadPreference { key: key.into(), entries: entries.iter().map(|e| (*e).into()).collect() };
+    let named = [
+        left_out("pathfinder", &[]),
+        left_out("pluginInstructionBudget", &[]),
+        left_out("printPresets", &["#2"]),
+        left_out("transparencyGridSize", &[]),
+    ];
+    assert_eq!(unread, named);
+}
+
+/// A saved version that can't be read does not make the settings saved with it older ones: they stay as saved.
+#[test]
+fn a_saved_version_that_cannot_be_read_updates_no_setting() {
+    let saved = json!({
+        "smoothBitmaps": true, "defaultsVersion": "1",
+        "toolSettings": {"shapeBuilder": {"pickColorFrom": "artwork"}}, "toolSettingsVersion": "1"
+    });
+    let (mut prefs, mut unread) = Prefs::from_saved(saved.as_object().unwrap());
+    unread.sort_unstable();
+    assert_eq!(unread.iter().map(|u| u.key.as_str()).collect::<Vec<_>>(), ["defaultsVersion", "toolSettingsVersion"]);
+    prefs.migrate_defaults();
+    prefs.migrate_tool_settings();
+    assert!(prefs.smooth_bitmaps);
+    assert_eq!(prefs.tool_settings["shapeBuilder"]["pickColorFrom"], "artwork");
 }
 
 /// The Convert to Artboards Offset is 0 in new and older saved preferences, takes a length on either side of 0 and is
@@ -56,6 +178,20 @@ fn settings_that_hide_snapping_controls_default_off_and_are_kept_apart() {
         let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
         assert_eq!((&saved.to_json()[on], &saved.to_json()[off]), (&json!(true), &json!(false)), "only {on} is saved as on");
     }
+}
+
+/// The status bar's render times are off in new preferences and in preferences saved before the setting existed. Saved
+/// preferences keep the setting once it is on.
+#[test]
+fn status_bar_render_times_default_off_and_are_saved() {
+    let key = "showStatusBarTimings";
+    let legacy: Prefs = serde_json::from_value(json!({"taskBarPaintPopover": true})).unwrap();
+    assert_eq!(legacy.to_json()[key], json!(false));
+    let mut s = Session::new();
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+    set_pref(&mut s, key, json!(true));
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(saved.show_status_bar_timings);
 }
 
 #[test]
@@ -230,6 +366,21 @@ fn contrast_takes_standard_high_and_system() {
     }
     assert!(s.execute("prefs.set", &json!({"key": "uiContrast", "value": "auto"})).is_err());
     assert_eq!(s.prefs.ui_contrast, "standard");
+}
+
+/// Panel Dividers starts at Gray, also in preferences saved without it, and takes its three choices by id or label.
+#[test]
+fn panel_dividers_take_gray_tint_and_glow() {
+    let old: Prefs = serde_json::from_value(json!({"uiContrast": "high"})).unwrap();
+    assert_eq!(old.panel_dividers, "gray");
+    let mut s = Session::new();
+    assert_eq!(s.prefs.panel_dividers, "gray");
+    for (value, saved) in [("Accent Glow", "glow"), ("tint", "tint"), ("Gray", "gray"), ("glow", "glow")] {
+        s.execute("prefs.set", &json!({"key": "panelDividers", "value": value})).unwrap();
+        assert_eq!(s.prefs.panel_dividers, saved);
+    }
+    assert!(s.execute("prefs.set", &json!({"key": "panelDividers", "value": "red"})).is_err());
+    assert_eq!(s.prefs.panel_dividers, "glow");
 }
 
 #[test]
@@ -413,6 +564,29 @@ fn lock_guides_by_default_is_off_and_older_preferences_leave_guides_unlocked() {
     assert!(!s.guides_locked());
     assert!(s.execute("prefs.set", &json!({"key": "lockGuidesByDefault", "value": "yes"})).is_err());
     assert!(!s.guides_locked() && !s.prefs.lock_guides_by_default);
+}
+
+/// Show Handles When Multiple Anchors Are Selected is off by default and in preferences saved without it; preferences
+/// saved with it on keep it on, so every handle of a selected path takes a press in that session.
+#[test]
+fn a_saved_show_handles_when_multiple_anchors_are_selected_stays_on() {
+    // Whether a Direct Selection drag of the first anchor's handle moves it, with the whole path selected.
+    let drags = |saved: serde_json::Value| {
+        let mut s = Session::new();
+        s.apply_prefs(serde_json::from_value(saved).unwrap());
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let anchors = json!([{"x": 100, "y": 300, "out": [100, 200]}, {"x": 300, "y": 300, "in": [300, 200]}]);
+        let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let view = ViewInfo { smart_guides: false, ..Default::default() };
+        s.select_tool("directSelection", view).unwrap();
+        for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Drag, 140.0), (PointerKind::Up, 140.0)] {
+            s.pointer(&PointerEvent::new(kind, x, 200.0), view).unwrap();
+        }
+        s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[0].h_out.x > 120.0
+    };
+    assert!(!drags(json!({"keyboardIncrement": 4})), "off by default");
+    assert!(drags(json!({"keyboardIncrement": 4, "showHandlesMultipleAnchors": true})), "a saved on stays on");
 }
 
 /// On Copy: PDF is on by default and in preferences saved without it; preferences saved with it
@@ -711,7 +885,7 @@ fn plugin_instruction_budget_defaults_to_normal_and_validates() {
     let other_values = [json!("unlimited"), json!(5), json!(null), json!(["large"]), json!({"large": true}), json!("LARGE")];
     let saved_files = other_values.map(|v| json!({"keyboardIncrement": 4, "pluginInstructionBudget": v}));
     for saved in std::iter::once(json!({"keyboardIncrement": 4})).chain(saved_files) {
-        let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
+        let (read, _) = Prefs::from_saved(saved.as_object().unwrap());
         assert_eq!((read.plugin_instruction_budget, read.keyboard_increment), (PluginBudget::Normal, 4.0), "{saved}");
     }
     let l = s.execute("prefs.list", &json!({})).unwrap();
@@ -768,7 +942,7 @@ fn explorer_app_icon_defaults_off_and_takes_only_a_boolean() {
     let back: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
     assert!(back.explorer_app_icon);
     for saved in [json!({"keyboardIncrement": 4.0}), json!({"keyboardIncrement": 4.0, "explorerAppIcon": "yes"})] {
-        let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
+        let (read, _) = Prefs::from_saved(saved.as_object().unwrap());
         assert_eq!((read.explorer_app_icon, read.keyboard_increment), (false, 4.0), "{saved}");
     }
     s.execute("prefs.reset", &json!({"category": "File Handling"})).unwrap();
@@ -1030,6 +1204,7 @@ fn use_precise_cursors_swaps_the_tools_own_pointers_for_a_crosshair() {
     // Off: the pointer of each tool whose own pointer the preference replaces.
     let own = [
         ("pen", Cursor::Pen),
+        ("quickPen", Cursor::QuickPen),
         ("addAnchor", Cursor::PenAdd),
         ("deleteAnchor", Cursor::PenDelete),
         ("anchorPoint", Cursor::AnchorPoint),
@@ -1129,6 +1304,7 @@ fn precise_cursors_replace_every_pen_state() {
     use vectorcraft_tools::Cursor;
     for c in [
         Cursor::Pen,
+        Cursor::QuickPen,
         Cursor::PenDrawing,
         Cursor::PenAdd,
         Cursor::PenDelete,
@@ -1873,6 +2049,31 @@ fn angle_ticks_while_rotating_reach_the_tools() {
     let refused = s.execute("prefs.set", &json!({"key": "rotationAngleTicks", "value": "yes"}));
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(s.execute("prefs.get", &json!({"key": "rotationAngleTicks"})).unwrap(), json!(true), "unchanged");
+}
+
+/// Smart Guides › Angle Tick Step (5° by default) and Shift Step While Rotating (45°, #973) reach the tools' context.
+/// `prefs.set` refuses a number outside 1° to 180°, and one in a saved preferences file stands for the default.
+#[test]
+fn rotation_steps_reach_the_tools() {
+    let mut s = new_doc();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let steps = |s: &mut Session| s.with_tool_context(v, |cx| (cx.rotation_tick_step, cx.rotation_shift_step));
+    assert_eq!(steps(&mut s), (5.0, 45.0), "the defaults");
+    set_pref(&mut s, "rotationTickStep", json!(15));
+    set_pref(&mut s, "rotationShiftStep", json!(22.5));
+    assert_eq!(steps(&mut s), (15.0, 22.5));
+    for key in ["rotationTickStep", "rotationShiftStep"] {
+        for bad in [json!(0), json!(0.5), json!(181), json!(-15), json!("wide")] {
+            assert!(s.execute("prefs.set", &json!({"key": key, "value": bad})).is_err(), "{key}: {bad}");
+        }
+    }
+    assert_eq!(steps(&mut s), (15.0, 22.5), "a refused value changes nothing");
+
+    s.prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert_eq!(steps(&mut s), (15.0, 22.5), "saved and read again");
+    (s.prefs.rotation_tick_step, s.prefs.rotation_shift_step) = (0.0, 1000.0);
+    assert_eq!(steps(&mut s), (5.0, 45.0));
 }
 
 /// Smart Guides › Level Guides While Rotating (off by default, #13044) reaches the tools' context,

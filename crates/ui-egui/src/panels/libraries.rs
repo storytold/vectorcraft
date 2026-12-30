@@ -28,8 +28,8 @@ use craft::keymap::{CommandRef, Mods};
 use craft::theme::variant::Tone;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, Gap, LeadSource, ListDrag, Props as _, ReorderRule, Scroll,
-    SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
+    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, LeadSource, ListDrag, Props as _, ReorderRule, Scroll, SelectMode,
+    Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
@@ -575,6 +575,8 @@ struct Allows {
     apply: bool,
     /// Whether the Type tool is editing type for text to be placed in.
     inline: bool,
+    /// Whether a graphic can be placed linked.
+    linked: bool,
     /// The type object a drag of it alone adds as text.
     text_object: Option<NodeId>,
 }
@@ -1097,7 +1099,8 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The context menu of `item` alone, hanging from its collection: Edit and Place for a graphic; Edit,
+    /// The context menu of `item` alone, hanging from its collection: Edit, Place and Place Linked (with a
+    /// document open and a library folder to keep the linked file in) for a graphic; Edit,
     /// Place Copy, Place Without Styles and Place Inline (while the Type tool edits type) for a text
     /// item; Apply Character Style (with type selected) and Add to Character Styles (the document's,
     /// not applied) for a character style; Add to Swatches for a color theme; Copy To and Move To;
@@ -1114,6 +1117,9 @@ impl<'a> View<'a> {
                 }
                 if MenuItem::new(tl!("Place")).show(ui).ran {
                     act = Some(Act::Run("library.use", this.clone()));
+                }
+                if MenuItem::new(tl!("Place Linked")).enabled(self.allows.linked).show(ui).ran {
+                    act = Some(Act::Run("library.use", json!({ "kind": "graphic", "item": key, "place": "linked" })));
                 }
             }
             if kind == ItemKind::Text {
@@ -1225,9 +1231,8 @@ fn heading(kind: ItemKind) -> &'static str {
 /// What the parts report comes from the input of the pass they show in, so a second pass in one
 /// frame runs nothing again.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let artcraft = crate::artcraft_account::library_in_use(app);
     let Some(lib_id) = app.session.libraries.current().map(str::to_string) else {
-        if no_library(ui, artcraft) {
+        if no_library(ui) {
             ask_name(app, None);
         }
         return;
@@ -1246,7 +1251,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         // Whether a character style's Apply Character Style is enabled (looked up only when the library has one).
         let apply =
             has_doc && !lib.char_styles.is_empty() && vectorcraft_engine::cmd::textstyles::target_style_attrs(session, &json!({}), false).is_some();
-        let allows = Allows { document: active_document, apply, inline, text_object };
+        let allows = Allows { document: active_document, apply, inline, linked: has_doc && session.libraries.can_link(), text_object };
         let (picked_in, selection) = std::mem::take(&mut state.library_picks);
         let selection = if picked_in == lib_id { selection } else { Selection::default() };
         let mut view = View::new(&lib_id, lib, &state.library_search, state.libraries_list_view, session.fill_active, allows)
@@ -1255,9 +1260,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Panel::new(tl!("Libraries")).footer(|ui, _| footer(ui, has_doc, &acts)).show(ui, |ui, _| {
             let search = (!view.empty).then_some(&mut state.library_search);
             header(ui, &session.libraries, &lib_id, &mut state.libraries_list_view, search, &acts);
-            if artcraft {
-                Text::new(artcraft_line()).shade(Shade::Muted).show(ui);
-            }
             view.show(ui, &mut state.library_groups_closed, &acts);
         });
         state.library_picks = (lib_id.clone(), view.selection);
@@ -1277,36 +1279,23 @@ fn dragged_type(app: &VectorcraftApp, ui: &Ui) -> Option<NodeId> {
     }
 }
 
-/// Where the pictures of the person's ArtCraft account are: they are in no library here.
-fn artcraft_line() -> &'static str {
-    tl!("For pictures in your ArtCraft account, open ArtCraft Library.")
-}
-
-/// The panel with no library: what libraries are, and Create New Library. → whether it was pressed. `artcraft` adds the
-/// line about the ArtCraft account.
-fn no_library(ui: &mut Ui, artcraft: bool) -> bool {
+/// The panel with no library: what libraries are, and Create New Library. → whether it was pressed.
+fn no_library(ui: &mut Ui) -> bool {
     let shown = Panel::new(tl!("Libraries")).show(ui, |ui, _| {
         super::notice_frame(ui, |ui| {
-            let mut create = false;
-            Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
-                create = Notice::new(
-                    Tone::Neutral,
-                    tl!(
-                        "Keep graphics, colors and text styles here to use them in any document. Libraries are stored on this machine — no account required."
-                    ),
-                )
-                .title(tl!("Local Libraries"))
-                .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("library"))))
-                .layout(NoticeLayout::Centred)
-                .action(NoticeAction::new(tl!("Create New Library")))
-                .show(ui)
-                .action
-                .is_some();
-                if artcraft {
-                    Notice::new(Tone::Neutral, artcraft_line()).layout(NoticeLayout::Centred).id_salt("artcraft").show(ui);
-                }
-            });
-            create
+            Notice::new(
+                Tone::Neutral,
+                tl!(
+                    "Keep graphics, colors and text styles here to use them in any document. Libraries are stored on this machine — no account required."
+                ),
+            )
+            .title(tl!("Local Libraries"))
+            .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("library"))))
+            .layout(NoticeLayout::Centred)
+            .action(NoticeAction::new(tl!("Create New Library")))
+            .show(ui)
+            .action
+            .is_some()
         })
         .unwrap_or_default()
     });

@@ -50,7 +50,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageBlob};
 
 use super::fileio::{self, SAVE_FORMATS, SaveJob, SaveMode, SavePlan};
-use super::{CommandSpec, EngineError, Result, Session, bad, cmd, str_param};
+use super::{CommandSpec, EngineError, Result, Session, bad, cmd, text_param};
 use crate::DocState;
 
 /// Documents with more objects than this are complex: with Preferences → Turn off Data Recovery
@@ -1493,7 +1493,7 @@ impl RecoveryJob {
     /// [`Self::write`] once `turn` gives the turn to write; its error writes nothing.
     fn write_in(&self, turn: impl FnOnce() -> std::result::Result<MutexGuard<'static, ()>, String>) -> std::result::Result<Value, String> {
         let store = self.store.as_ref();
-        let doc = self.save.doc();
+        let doc = &*super::links::with_previews_apart(self.save.doc());
         // A linked image keeps its preview, as a save writes it (the images in the stored brushes'
         // art counted too).
         let linked = super::links::with_brush_art(doc).linked_only_images();
@@ -2151,15 +2151,16 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
 type Target = (String, Vec<String>, Vec<Hold>);
 
 /// The copies a command acts on, by gone app's area, each area held until its hold is dropped:
-/// `file` (a copy a crash left behind), else every one.
+/// `file` (a copy a crash left behind), or every one when `p` leaves `file` out ([`text_param`]
+/// refuses a value of another type).
 fn targets(s: &mut Session, store: &dyn RecoveryStore, cmd: &str, p: &Value, discard: bool, warnings: &mut Vec<String>) -> Result<Vec<Target>> {
+    let file = text_param(p, "file", cmd)?;
     let mut copies = vec![];
     for area in store.areas().map_err(EngineError::Other)? {
         if let Some(names) = discover(store, &area, warnings) {
             copies.extend(copies_in(&names));
         }
     }
-    let file = str_param(p, "file");
     if let Some(f) = file
         && !copies.iter().any(|(_, c)| c == f)
     {
@@ -2372,7 +2373,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
 pub(crate) fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.recovery.restore";
     let store = need_store(s, C)?;
-    let one = str_param(p, "file").is_some();
+    let one = text_param(p, "file", C)?.is_some();
     let (mut restored, mut failed, mut warnings) = (vec![], vec![], vec![]);
     for (area, files, hold) in targets(s, store.as_ref(), C, p, false, &mut warnings)? {
         for f in files {

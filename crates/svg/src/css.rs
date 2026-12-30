@@ -304,9 +304,9 @@ pub(crate) fn font_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> 
     p
 }
 
-/// The spacing, kerning, OpenType features and decorations of character style `st`, whose face
-/// `face` names, lengths written by `len`. The decorations are drawn as `lines` ([`decoration_props`]).
-pub(crate) fn type_props(st: &CharStyle, face: &FaceNames, lines: Option<DecorationMetrics>, len: &dyn Fn(f64) -> String) -> Props {
+/// The spacing, kerning, OpenType features, and decorations of a character style.
+/// `separate` disables ligatures to match the source layout.
+pub(crate) fn type_props(st: &CharStyle, face: &FaceNames, lines: Option<DecorationMetrics>, len: &dyn Fn(f64) -> String, separate: bool) -> Props {
     let mut p = Props::new();
     // Tracking and manual kerning both add space after every character, in thousandths of the em
     // of the font size written (the vertical scale, see `font_props`). The canvas spaces them by
@@ -321,8 +321,14 @@ pub(crate) fn type_props(st: &CharStyle, face: &FaceNames, lines: Option<Decorat
         p.push(("font-kerning", "none".into()));
     }
     let mut listed = listed_features(st);
-    let differing = differing_features(st, &listed);
+    let differing = differing_features(st, &listed, separate);
     listed.extend(differing.into_iter().filter(|(tag, _)| face.features.contains(tag)));
+    if separate {
+        // The file's glyph boundaries take precedence over the run's ligature settings.
+        let ligatures = ["liga", "clig", "dlig"];
+        listed.retain(|(tag, _)| !ligatures.contains(tag));
+        listed.extend(ligatures.map(|tag| (tag, 0)));
+    }
     if !listed.is_empty() {
         let settings: Vec<String> = listed.iter().map(|(tag, value)| format!("\"{tag}\" {value}")).collect();
         p.push(("font-feature-settings", settings.join(", ")));
@@ -411,7 +417,7 @@ fn listed_features(st: &CharStyle) -> Vec<(&str, u32)> {
 /// letter-spaced type, and the layout only turns off the ligatures, past a tracking of its own
 /// ([`vectorcraft_text::ligatures_suppressed_by`]). A setting takes precedence over the reader's rule
 /// (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>).
-fn differing_features(st: &CharStyle, listed: &[(&str, u32)]) -> Vec<(&'static str, u32)> {
+fn differing_features(st: &CharStyle, listed: &[(&str, u32)], separate: bool) -> Vec<(&'static str, u32)> {
     let spaced = st.tracking + st.kerning.unwrap_or(0.0) != 0.0;
     let (own, explicit) = vectorcraft_text::OtFeatures::for_style(st, false);
     let ligatures = own.ligatures && (explicit || !vectorcraft_text::ligatures_suppressed_by(st.tracking));
@@ -419,6 +425,9 @@ fn differing_features(st: &CharStyle, listed: &[(&str, u32)]) -> Vec<(&'static s
     let default = [!spaced, !spaced, !spaced, false];
     let features = OWN_FEATURES.into_iter().zip(drawn).zip(default);
     let differing = features.filter_map(|((tag, drawn), default)| {
+        if separate && matches!(tag, "liga" | "clig") {
+            return None;
+        }
         let read = listed.iter().rev().find(|(t, _)| *t == tag).map_or(default, |(_, value)| *value != 0);
         (read != drawn).then_some((tag, u32::from(drawn)))
     });
@@ -429,8 +438,13 @@ fn differing_features(st: &CharStyle, listed: &[(&str, u32)]) -> Vec<(&'static s
 /// font `other`, which the file holds whole, needs for the characters it draws of the type: `other` has
 /// no feature that needs a setting and that `own` lacks, and a reader draws it at its default axis values
 /// ([`axes_suit`]).
-pub(crate) fn settings_suit(st: &CharStyle, own: Option<&std::sync::Arc<vectorcraft_text::FontFace>>, other: &vectorcraft_text::FontFace) -> bool {
-    let needed = differing_features(st, &listed_features(st));
+pub(crate) fn settings_suit(
+    st: &CharStyle,
+    own: Option<&std::sync::Arc<vectorcraft_text::FontFace>>,
+    other: &vectorcraft_text::FontFace,
+    separate: bool,
+) -> bool {
+    let needed = differing_features(st, &listed_features(st), separate);
     needed.into_iter().all(|(tag, _)| own.is_some_and(|own| has_feature(own, tag)) || !has_feature(other, tag)) && axes_suit(st, own, other)
 }
 
@@ -467,6 +481,21 @@ fn axes_suit(st: &CharStyle, own: Option<&std::sync::Arc<vectorcraft_text::FontF
 fn period_decimals(period: f64, reach: f64, least: u8) -> u8 {
     let d = (100.0 * reach / (period * period)).log10().ceil();
     if d.is_nan() || d == f64::INFINITY { 12 } else { d.clamp(f64::from(least), 12.0) as u8 }
+}
+
+/// Preserve distinct positions of an ink mix in CSS percentages.
+fn mix_decimals<I: Iterator<Item = f64>>(mixes: bool, positions: impl Fn() -> I, decimals: u8) -> u8 {
+    if mixes { crate::stop_decimals(positions, decimals, 12) } else { decimals }
+}
+
+/// A conic stop's percentage clockwise from the seam.
+fn conic_percent(t: f32, mirrored: bool, mixes: bool) -> f64 {
+    let turn = match (mirrored, mixes) {
+        (true, true) => 1.0 - f64::from(t),
+        (true, false) => f64::from(1.0 - t),
+        _ => f64::from(t),
+    };
+    turn * 100.0
 }
 
 /// A colour at `opacity`: `#rrggbb` when opaque, else `rgba()`.
@@ -624,7 +653,16 @@ pub fn css_rules(doc: &Document, ids: &[NodeId], opts: &CssOptions) -> CssSheet 
 /// artboard the rule is positioned from. Art for which it gives `None` has no picture: its rule is
 /// its visual bounds, a symbol instance's those of its symbol's art, and a warning says so.
 pub fn css_rules_with(doc: &Document, ids: &[NodeId], opts: &CssOptions, picture: &dyn Fn(&Node) -> Option<(Rect, Rect)>) -> CssSheet {
-    let mut w = Rules { doc, opts, picture, sheet: CssSheet::default(), seen: HashSet::new(), names: HashSet::new(), next_suffix: HashMap::new() };
+    let mut w = Rules {
+        doc,
+        opts,
+        picture,
+        sheet: CssSheet::default(),
+        seen: HashSet::new(),
+        names: HashSet::new(),
+        next_suffix: HashMap::new(),
+        in_mask: false,
+    };
     for n in ids.iter().filter_map(|id| doc.node(*id)) {
         w.object(n);
     }
@@ -642,6 +680,8 @@ struct Rules<'a> {
     names: HashSet<String>,
     /// The next suffix to try for each base class name, lower case.
     next_suffix: HashMap<String, usize>,
+    /// Whether the current object's art is on the opacity mask editing layer.
+    in_mask: bool,
 }
 
 /// The CSS of one object's art, and why it is approximate.
@@ -661,6 +701,13 @@ impl Art {
 impl Rules<'_> {
     fn len(&self, points: f64) -> String {
         self.opts.units.len(points)
+    }
+
+    /// Solid color `c` at `opacity` ([`color_css`]), as the canvas shows it
+    /// ([`vectorcraft_doc::inks::shown_solid`]).
+    fn solid(&self, c: &Color, opacity: f32) -> String {
+        let shown = if self.in_mask { *c } else { vectorcraft_doc::inks::shown_solid(self.doc, c) };
+        color_css(&shown, opacity)
     }
 
     fn warn(&mut self, w: &str) {
@@ -713,6 +760,7 @@ impl Rules<'_> {
             }
         };
         let class = self.class_name(&name);
+        self.in_mask = self.doc.mask_edit.is_some_and(|edit| self.doc.ancestry(n.id).is_some_and(|ids| ids.contains(&edit.layer)));
         let art = self.art(n);
         let rasterized = self.opts.rasterize && art.unsupported.is_some();
         let picture = if rasterized { (self.picture)(n) } else { None };
@@ -816,7 +864,7 @@ impl Rules<'_> {
         // The topmost of each, as the canvas shows it on top.
         if let Some(f) = fills.last() {
             match &f.paint {
-                Paint::Solid { color, .. } => art.props.push(("background-color", color_css(color, f.opacity))),
+                Paint::Solid { color, .. } => art.props.push(("background-color", self.solid(color, f.opacity))),
                 Paint::Gradient(g) => match self.gradient(g, bounds, f.opacity) {
                     Some(css) => art.props.push(("background-image", css)),
                     None => art.unsupported(if g.gradient.kind == GradientKind::Contour { "a contour gradient" } else { "a freeform gradient" }),
@@ -846,7 +894,7 @@ impl Rules<'_> {
         };
         let width = self.len(s.width);
         match &s.paint {
-            Paint::Solid { color, .. } => art.props.push(("border", format!("{width} {style} {}", color_css(color, s.opacity)))),
+            Paint::Solid { color, .. } => art.props.push(("border", format!("{width} {style} {}", self.solid(color, s.opacity)))),
             Paint::Gradient(g) => match self.gradient(g, s.paint_bounds(bounds), s.opacity) {
                 Some(css) => {
                     // A border image takes the place of the border's style
@@ -873,7 +921,9 @@ impl Rules<'_> {
         // (https://www.w3.org/TR/css-images-3/#repeating-gradients). A conic one: its stops
         // repeated around the turn. CSS holds no swatches, so the stops need no links.
         let kind = g.gradient.kind;
-        let shown = g.gradient.without_links();
+        let shown = crate::export::shown_gradient(self.doc, &g.gradient, self.in_mask);
+        let mixes = matches!(shown, std::borrow::Cow::Owned(_));
+        let shown = shown.without_links();
         let cycle = if kind == GradientKind::Conic { None } else { shown.cycle() };
         let (gradient, geom, repeating) = match cycle {
             Some((cycle, runs)) => {
@@ -898,8 +948,10 @@ impl Rules<'_> {
             _ => 2,
         };
         let stops = |pos: &dyn Fn(f32) -> f64, decimals: u8| {
+            let percent = |t| pos(t) * 100.0;
+            let decimals = mix_decimals(mixes, || gradient.expanded().map(|s| percent(s.0)), decimals);
             let stops: Vec<String> =
-                gradient.expanded().map(|(t, c, o, _)| format!("{} {}%", color_css(&c, o * opacity), fmt_num(pos(t) * 100.0, decimals))).collect();
+                gradient.expanded().map(|(t, c, o, _)| format!("{} {}%", color_css(&c, o * opacity), fmt_num(percent(t), decimals))).collect();
             stops.join(", ")
         };
         match g.gradient.kind {
@@ -962,13 +1014,15 @@ impl Rules<'_> {
                 if (geom.aspect.abs() - 1.0).abs() > 1e-9 && geom.unit_frame().is_some() {
                     self.warn("conic gradients are written circular (an elliptical sweep is left out)");
                 }
-                let mut stops: Vec<(f32, Color, f32)> = gradient.expanded().map(|(t, c, o, _)| (t, c, o)).collect();
-                if geom.is_mirrored() {
+                let mut stops: Vec<_> = gradient.expanded().collect();
+                let mirrored = geom.is_mirrored();
+                if mirrored {
                     stops.reverse();
-                    stops.iter_mut().for_each(|s| s.0 = 1.0 - s.0);
                 }
+                let percent = |t| conic_percent(t, mirrored, mixes);
+                let decimals = mix_decimals(mixes, || stops.iter().map(|s| percent(s.0)), 2);
                 let stops: Vec<String> =
-                    stops.iter().map(|(t, c, o)| format!("{} {}%", color_css(c, o * opacity), fmt_num(f64::from(*t) * 100.0, 2))).collect();
+                    stops.iter().map(|(t, c, o, _)| format!("{} {}%", color_css(c, o * opacity), fmt_num(percent(*t), decimals))).collect();
                 let at = format!("at {} {}", self.len(geom.start.x - b.x0), self.len(geom.start.y - b.y0));
                 Some(format!("conic-gradient(from {}deg {at}, {})", fmt_num(from, 2), stops.join(", ")))
             }
@@ -988,6 +1042,7 @@ impl Rules<'_> {
         if n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
             art.unsupported("fills or strokes on the type object");
         }
+        let separate = t.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
         // Type that Shrink Text to Fit or Dynamic Text scales is written in the styles it draws in.
         let fitted = vectorcraft_text::drawn(t);
         let t = &*fitted;
@@ -1003,13 +1058,15 @@ impl Rules<'_> {
         let len = |v: f64| self.len(v);
         art.props.extend(font_props(&st, &face, &len));
         match &st.fill {
-            Paint::Solid { color, .. } => art.props.push(("color", color.to_hex())),
+            Paint::Solid { color, .. } => art.props.push(("color", self.solid(color, 1.0))),
             Paint::None => art.props.push(("color", "transparent".into())),
             _ => art.unsupported("type painted with a gradient or a pattern"),
         }
         if st.has_stroke() {
             match &st.stroke {
-                Paint::Solid { color, .. } => art.props.push(("-webkit-text-stroke", format!("{} {}", self.len(st.stroke_width), color.to_hex()))),
+                Paint::Solid { color, .. } => {
+                    art.props.push(("-webkit-text-stroke", format!("{} {}", self.len(st.stroke_width), self.solid(color, 1.0))))
+                }
                 _ => art.unsupported("type painted with a gradient or a pattern"),
             }
         }
@@ -1017,7 +1074,7 @@ impl Rules<'_> {
         // Turned characters have neither, as in SVG export.
         let lined = (st.underline || st.strikethrough) && st.rotation == 0.0;
         let lines = lined.then(|| vectorcraft_text::FontDb::global().style_face(&st)).flatten();
-        art.props.extend(type_props(&st, &face, lines.map(|f| f.decoration_metrics()), &len));
+        art.props.extend(type_props(&st, &face, lines.map(|f| f.decoration_metrics()), &len, separate));
         if let Some(l) = st.leading {
             art.props.push(("line-height", self.len(l)));
         }
@@ -1037,34 +1094,69 @@ impl Rules<'_> {
         }
     }
 
-    /// Shadows and glows as `box-shadow` (type: `text-shadow`), a Gaussian blur as `filter`. A drop
-    /// shadow with Darkness is left out and the art marked unsupported.
+    /// Shadows and glows as `box-shadow` (type: `text-shadow`), and Gaussian blurs as `filter`, which
+    /// blurs the shadows listed before it too. A shadow or outer glow listed after a blur is a
+    /// `drop-shadow()` in the filter, cast from the blurred art. The glow is fainter there than on the
+    /// canvas, where it falls from the blurred art's whole shape. A drop shadow with Darkness or an
+    /// Inner Glow with positive opacity listed after a shadow, glow or blur marks the art unsupported.
     fn effects(&mut self, n: &Node, text: bool, art: &mut Art) {
         let fx = &n.appearance.effects;
         if fx.iter().any(|e| e.visible && !vectorcraft_effects::is_raster(&e.id)) {
             art.unsupported("live effects");
         }
         let mut shadows = vec![];
-        let mut filter = None;
+        let mut filter = vec![];
+        let (mut painted, mut blurred) = (false, false);
         for f in vectorcraft_effects::raster_effects_of(fx, n.id.0) {
-            match f {
-                RasterFx::DropShadow { darkness: Some(_), .. } => art.unsupported("drop shadows with Darkness"),
+            let follows_paint = painted;
+            painted = vectorcraft_effects::paints_silhouette(painted, std::slice::from_ref(&f));
+            let below = match f {
+                RasterFx::DropShadow { darkness: Some(_), .. } => {
+                    art.unsupported("drop shadows with Darkness");
+                    continue;
+                }
                 RasterFx::DropShadow { opacity, dx, dy, blur, color, .. } => {
-                    shadows.push(format!("{} {} {} {}", self.len(dx), self.len(dy), self.len(blur), color_css(&color, opacity)))
+                    (format!("{} {}", self.len(dx), self.len(dy)), blur, self.solid(&color, opacity))
                 }
-                RasterFx::OuterGlow { opacity, blur, color, .. } => shadows.push(format!("0 0 {} {}", self.len(blur), color_css(&color, opacity))),
-                RasterFx::InnerGlow { opacity, blur, color, center: false, .. } if !text => {
-                    shadows.push(format!("inset 0 0 {} {}", self.len(blur), color_css(&color, opacity)))
+                RasterFx::OuterGlow { opacity, blur, color, .. } => {
+                    if blurred && opacity > 0.0 {
+                        art.unsupported("an outer glow on blurred art");
+                    }
+                    ("0 0".into(), blur, self.solid(&color, opacity))
                 }
-                RasterFx::GaussianBlur { radius, .. } => filter = Some(format!("blur({})", self.len(radius / 2.0))),
-                RasterFx::InnerGlow { .. } | RasterFx::Feather { .. } => art.unsupported("inner glows or feathering"),
-                RasterFx::Pixel(_) | RasterFx::Rasterize(_) => art.unsupported("pixel effects"),
+                RasterFx::InnerGlow { opacity, blur, color, center: false, .. } if !text && !follows_paint => {
+                    shadows.push(format!("inset 0 0 {} {}", self.len(blur), self.solid(&color, opacity)));
+                    continue;
+                }
+                RasterFx::GaussianBlur { radius, .. } => {
+                    filter.push(format!("blur({})", self.len(radius / 2.0)));
+                    blurred |= radius > 0.0;
+                    continue;
+                }
+                RasterFx::InnerGlow { opacity: 0.0, .. } => continue,
+                RasterFx::InnerGlow { .. } | RasterFx::Feather { .. } => {
+                    art.unsupported("inner glows or feathering");
+                    continue;
+                }
+                RasterFx::Pixel(_) | RasterFx::Rasterize(_) => {
+                    art.unsupported("pixel effects");
+                    continue;
+                }
+            };
+            let (offset, blur, color) = below;
+            if blurred {
+                // `drop-shadow()` takes a standard deviation, which is half the blur of a `box-shadow`.
+                filter.push(format!("drop-shadow({offset} {} {color})", self.len(blur / 2.0)));
+            } else {
+                shadows.push(format!("{offset} {} {color}", self.len(blur)));
             }
         }
         if !shadows.is_empty() {
             art.props.push((if text { "text-shadow" } else { "box-shadow" }, shadows.join(", ")));
         }
-        art.props.extend(filter.map(|f| ("filter", f)));
+        if !filter.is_empty() {
+            art.props.push(("filter", filter.join(" ")));
+        }
     }
 }
 
@@ -1284,6 +1376,7 @@ mod tests {
             seen: HashSet::new(),
             names: HashSet::new(),
             next_suffix: HashMap::new(),
+            in_mask: false,
         };
         assert_eq!(w.class_name("a-3"), "a-3");
         let names: Vec<String> = (0..4).map(|_| w.class_name("A")).collect();
@@ -1310,7 +1403,7 @@ mod tests {
         use vectorcraft_doc::GlyphForm;
         let prop = |form, key: &str| {
             let st = CharStyle { proportional_metrics: true, glyph_form: form, ..CharStyle::default() };
-            type_props(&st, &FaceNames::of(&st), None, &|v| format!("{v}px")).into_iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+            type_props(&st, &FaceNames::of(&st), None, &|v| format!("{v}px"), false).into_iter().find(|(k, _)| *k == key).map(|(_, v)| v)
         };
         assert_eq!(prop(GlyphForm::Default, "font-feature-settings").as_deref(), Some("\"palt\" 1"));
         assert_eq!(prop(GlyphForm::Jis78, "font-feature-settings").as_deref(), Some("\"palt\" 1, \"jp78\" 1"));

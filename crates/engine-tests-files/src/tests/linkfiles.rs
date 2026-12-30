@@ -425,6 +425,80 @@ fn a_copy_stays_inside_the_write_root() {
 }
 
 #[test]
+fn a_refused_copy_folder_gives_the_same_error_when_the_name_is_taken() {
+    let (_dir, root) = folder("refused-copy-folder");
+    let mut s = session_for(&root);
+    let original = root.join("orig/photo.png");
+    write(&original, &png(4, 4, RED));
+    let id = placed(&mut s, &original);
+    let doc = root.join("doc");
+    std::fs::create_dir_all(&doc).unwrap();
+    s.execute("document.save", &json!({"path": doc.join("poster.vectorcraft")})).unwrap();
+    let found = root.join("found/photo.png");
+    let bytes = png(4, 4, BLUE);
+    write(&found, &bytes);
+    let roots = crate::file_access::AutomationRoots::new(&[&root.join("found")], &[&root.join("found")]).unwrap();
+    let params = json!({"ids": [id], "path": found, "copy": true});
+    let refused = |s: &mut Session| crate::file_access::confine(roots.as_ref(), || s.execute("links.relink", &params)).unwrap_err().to_string();
+    let free = refused(&mut s);
+    assert!(free.contains("outside the write root"), "{free}");
+    let copy = doc.join("photo.png");
+    write(&copy, &bytes);
+    assert_eq!(refused(&mut s), free);
+    // Where the folder may be read, the same file there is used: that writes nothing.
+    let readable = crate::file_access::AutomationRoots::new(&[&root], &[&root.join("found")]).unwrap();
+    let r = crate::file_access::confine(readable.as_ref(), || s.execute("links.relink", &params)).unwrap();
+    assert_eq!((&r["copied"], &r["kept"]), (&json!([]), &json!([{"from": found, "to": copy}])));
+}
+
+/// A link in a folder that may only be read, to a file outside the read root, is a taken name: the same
+/// file under the next name is used.
+#[cfg(unix)]
+#[test]
+fn a_copy_folder_that_may_only_be_read_is_searched_past_a_link_that_leads_out() {
+    let (_dir, root) = folder("readable-copy-folder");
+    let mut s = session_for(&root);
+    let original = root.join("orig/photo.png");
+    write(&original, &png(4, 4, RED));
+    let id = placed(&mut s, &original);
+    let doc = root.join("doc");
+    std::fs::create_dir_all(&doc).unwrap();
+    s.execute("document.save", &json!({"path": doc.join("poster.vectorcraft")})).unwrap();
+    let (found, bytes) = (root.join("found/photo.png"), png(4, 4, BLUE));
+    write(&found, &bytes);
+    let secret = root.join("secret/photo.png");
+    write(&secret, &bytes);
+    std::os::unix::fs::symlink(&secret, doc.join("photo.png")).unwrap();
+    let numbered = doc.join("photo 2.png");
+    write(&numbered, &bytes);
+    let roots = crate::file_access::AutomationRoots::new(&[&doc, &root.join("found")], &[&root.join("found")]).unwrap();
+    let params = json!({"ids": [id], "path": found, "copy": true});
+    let r = crate::file_access::confine(roots.as_ref(), || s.execute("links.relink", &params)).unwrap();
+    assert_eq!((&r["copied"], &r["kept"]), (&json!([]), &json!([{"from": found, "to": numbered}])));
+}
+
+/// A `maxSeconds` outside 1 to 600, or one that is no number, is refused and starts no search.
+#[test]
+fn a_search_time_outside_its_range_is_refused() {
+    let (_dir, root) = folder("seconds");
+    let mut s = session_for(&root);
+    write(&root.join("orig/a.png"), &png(4, 4, RED));
+    placed(&mut s, &root.join("orig/a.png"));
+    std::fs::remove_file(root.join("orig/a.png")).unwrap();
+    for command in ["links.findFiles", "text.findFontFiles"] {
+        for seconds in [json!(0), json!(601), json!(-5), json!("5"), json!(null)] {
+            let error = s.execute(command, &json!({"folder": root, "maxSeconds": seconds})).unwrap_err().to_string();
+            assert!(error.contains("`maxSeconds`"), "{command} {seconds}: {error}");
+        }
+    }
+    assert_eq!(s.execute("links.findFiles", &json!({})).unwrap()["state"], "idle", "no search started");
+    for seconds in [1, 600] {
+        s.execute("links.findFiles", &json!({"folder": root, "maxSeconds": seconds})).unwrap();
+        assert_ne!(finished(&mut s)["state"], "searching");
+    }
+}
+
+#[test]
 fn junk_search_params_never_fail_internally() {
     let (_dir, root) = folder("junk");
     let mut s = session_for(&root);
@@ -459,14 +533,27 @@ fn junk_search_params_never_fail_internally() {
         json!({"folder": root, "ids": [-1]}),
         json!({"folder": root, "ids": [id, id]}),
     ]);
-    let mut started = 0;
     for p in &cases {
         let r = s.execute("links.findFiles", p);
         assert!(!internal(&r), "{p}: {r:?}");
+        // None of the junk values is a time from 1 to 600 seconds, and only `true` is a switch.
+        let junk = p.get("maxSeconds").is_some() || p.get("stop").is_some_and(|stop| !stop.is_boolean());
+        assert!(!junk || matches!(r, Err(EngineError::BadParams { .. })), "{p}: {r:?}");
         if r.is_ok() && p.get("folder").is_some_and(Value::is_string) {
-            started += 1;
             assert_ne!(finished(&mut s)["state"], "searching", "{p}");
         }
     }
-    assert!(started > 30, "only {started} searches started");
+    // The same keys with good values start a search after all of those.
+    for p in [
+        json!({"folder": root}),
+        json!({"folder": root, "maxSeconds": 1}),
+        json!({"folder": root, "maxSeconds": 600}),
+        json!({"folder": root, "stop": false}),
+        json!({"folder": root, "ids": [id]}),
+    ] {
+        let before = s.execute("links.findFiles", &json!({})).unwrap()["id"].clone();
+        let r = s.execute("links.findFiles", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r["id"].is_u64() && r["id"] != before, "{p}: a search of its own: {r}");
+        assert_ne!(finished(&mut s)["state"], "searching", "{p}");
+    }
 }

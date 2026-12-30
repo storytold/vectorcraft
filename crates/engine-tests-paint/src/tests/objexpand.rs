@@ -55,9 +55,9 @@ fn selected(s: &Session) -> Node {
 
 /// A clip group's clipping path and contents.
 fn clip_parts(n: &Node) -> (&Node, Vec<&Node>) {
-    match &n.kind {
-        NodeKind::Group { clip: true, children } => (&children[0], children[1..].iter().map(|c| &**c).collect()),
-        k => panic!("expected a clip group, got {k:?}"),
+    match n.children().filter(|_| n.clips()).and_then(|children| vectorcraft_doc::split_clipping_path(children)) {
+        Some((clip, clipped)) => (&**clip, clipped.map(|c| &**c).collect()),
+        None => panic!("expected a clip group, got {:?}", n.kind),
     }
 }
 
@@ -1031,6 +1031,55 @@ fn reshaped_type_keeps_the_shadow_through_its_lowest_fill_when_expanded() {
     assert!(diff < 100, "{diff} pixels differ");
 }
 
+/// A Transform effect listed after the drop shadow of type scales that shadow's offset on the canvas.
+/// Expand Appearance keeps it, also when a fill below the characters casts a shadow of its own.
+#[test]
+fn a_types_shadow_beside_that_of_its_fill_expands_scaled_by_a_later_transform() {
+    let mut s = session();
+    let style = vectorcraft_doc::text::CharStyle::default();
+    if vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).is_none() {
+        eprintln!("skipped: built without a font that draws the type");
+        return;
+    }
+    // The edges of the letters lie between whole pixels. Images finer than the canvas keep them sharp.
+    run(&mut s, "document.rasterEffectsSettings", json!({"resolution": 140}));
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 70, "y": 120, "text": "HI", "size": 60}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    let shadow = |x: f64, y: f64| json!({"x": x, "y": y, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"});
+    let effect = |id: &str, params: Value| vectorcraft_render::effects::new_effect(id, &params).unwrap();
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    fill.effects.push(effect("stylize.dropShadow", shadow(0.0, 3.0)));
+    s.edit("Fill", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        n.appearance.items = vec![AppearanceItem::Fill(fill)];
+        n.appearance.set_contents_at(1);
+        n.appearance.effects =
+            vec![effect("stylize.dropShadow", shadow(8.0, 0.0)), effect("distort.transform", json!({"scaleH": 200, "scaleV": 200}))];
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let mut live = 0;
+    selected(&s).walk(&mut |n| live += n.appearance.effects.len() + n.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>());
+    assert_eq!(live, 0, "the shadows became images");
+    let after = render(&s);
+    // The images are drawn between whole pixels, which changes the smoothed edges of the shadows. Each pixel
+    // keeps a color between those that it and the pixels around it had. A shadow offset by half as much
+    // would break that in a strip along the letters.
+    let strays = |x: u32, y: u32| {
+        let around: Vec<_> = (y - 1..=y + 1).flat_map(|v| (x - 1..=x + 1).map(move |u| (u, v))).map(|(u, v)| before.pixel(u, v)).collect();
+        after.pixel(x, y).iter().enumerate().any(|(i, q)| {
+            let least = around.iter().map(|p| p[i]).min().unwrap();
+            let most = around.iter().map(|p| p[i]).max().unwrap();
+            *q < least.saturating_sub(64) || *q > most.saturating_add(64)
+        })
+    };
+    let diff = (1..199).flat_map(|y| (1..199).map(move |x| (x, y))).filter(|&(x, y)| strays(x, y)).count();
+    assert_eq!(diff, 0, "{diff} pixels have a color that was not beside them");
+}
+
 #[test]
 fn a_blurred_type_fill_expands_with_its_frame_when_it_multiplies() {
     let style = vectorcraft_doc::text::CharStyle::default();
@@ -1142,7 +1191,7 @@ fn each_copys_shadow_on_a_live_object_expands_as_the_canvas_draws_it() {
 /// larger and averaged, so it holds that blur.
 const VISIBLE_BLUR: f64 = 4.0;
 
-/// A type fill with a Multiply shadow and a blur expands into one image with the frame that the
+/// A type fill with a blur and a Multiply shadow after it expands into one image with the frame that the
 /// shadow blends with.
 #[test]
 fn a_blurred_type_fills_multiply_shadow_expands_blended_with_its_frame() {
@@ -1159,7 +1208,7 @@ fn a_blurred_type_fills_multiply_shadow_expands_blended_with_its_frame() {
     let shadow = json!({"x": 25, "y": 8, "blur": 0, "opacity": 100, "mode": "multiply", "color": "#00ffff"});
     let shadow = vectorcraft_render::effects::new_effect("stylize.dropShadow", &shadow).unwrap();
     let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 1.0)));
-    fill.effects = vec![shadow, blur.clone()];
+    fill.effects = vec![blur.clone(), shadow];
     let mut frame_paint = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0);
     frame_paint.effects.push(blur);
     s.edit("Type appearance", |d, _| {
@@ -1273,7 +1322,7 @@ fn a_path_with_a_blurred_multiply_fill_expands_as_one_knockout_element() {
     assert!(diff < 150, "{diff} pixels differ");
 }
 
-/// A fill with a Multiply shadow and a blur stays in one image with the fill under it, which the
+/// A fill with a blur and a Multiply shadow after it stays in one image with the fill under it, which the
 /// shadow blends with.
 #[test]
 fn a_blurred_fills_multiply_shadow_expands_blended_with_the_fill_under_it() {
@@ -1286,7 +1335,7 @@ fn a_blurred_fills_multiply_shadow_expands_blended_with_the_fill_under_it() {
     // The shadow shows through the translucent fill that casts it.
     let mut upper = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 1.0)));
     upper.opacity = 0.5;
-    upper.effects = vec![shadow, blur];
+    upper.effects = vec![blur, shadow];
     s.edit("Appearance", |d, _| {
         d.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(lower), AppearanceItem::Fill(upper)];
         Ok(())
@@ -1374,23 +1423,49 @@ fn a_moved_rasterize_image_expands_blended_with_the_art_behind_it() {
 const BLEND_LOSS_WARNING: &str =
     "raster effects made some objects into images: the blend modes of their fills, strokes and shadows don't reach the art behind them";
 
-/// An image can hold one blend mode: Expand Appearance says so once when a fill has both a Multiply
-/// shadow and a blur, on however many objects.
+/// An image can hold one blend mode: Expand Appearance says so once when a fill has a blur and a
+/// Multiply shadow after it, on however many objects. A blur after the shadow takes it into its
+/// pixels on the canvas too, so nothing is lost.
 #[test]
 fn a_shadows_blend_mode_lost_in_an_image_warns_once() {
-    let mut s = session();
-    let shadow = json!({"x": 6, "y": 6, "blur": 0, "opacity": 75, "mode": "multiply"});
-    let mut ids = vec![];
-    for x in [20, 110] {
-        ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 40, "width": 50, "height": 50}))["id"].clone());
+    let shadow = ("stylize.dropShadow", json!({"x": 6, "y": 6, "blur": 0, "opacity": 75, "mode": "multiply"}));
+    let blur = ("blur.gaussian", json!({"radius": 3}));
+    for (effects, warning) in [([blur.clone(), shadow.clone()], json!([BLEND_LOSS_WARNING])), ([shadow, blur], Value::Null)] {
+        let mut s = session();
+        let mut ids = vec![];
+        for x in [20, 110] {
+            ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 40, "width": 50, "height": 50}))["id"].clone());
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            run(&mut s, "paint.setFill", json!({"color": "#2255cc"}));
+            for (effect, params) in &effects {
+                run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "item": 0}));
+            }
+        }
+        run(&mut s, "select.set", json!({"ids": ids}));
+        let out = run(&mut s, "effect.expandAppearance", json!({}));
+        assert_eq!(out["warningDetails"], warning, "{effects:?}");
+    }
+}
+
+/// The image of a group with a Multiply Inner Glow does not blend the glow with the art behind a
+/// half-transparent member.
+#[test]
+fn a_groups_inner_glow_over_a_translucent_member_warns_when_expanded() {
+    for (opacity, warning) in [(1.0, Value::Null), (0.5, json!([BLEND_LOSS_WARNING]))] {
+        let mut s = session();
+        let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 50, "height": 50}))["id"].as_u64().unwrap());
         run(&mut s, "paint.setStroke", json!({"none": true}));
         run(&mut s, "paint.setFill", json!({"color": "#2255cc"}));
-        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow, "item": 0}));
-        run(&mut s, "effect.apply", json!({"effect": "blur.gaussian", "params": {"radius": 3}, "item": 0}));
+        s.edit("Opacity", |d, _| {
+            d.node_mut(id).unwrap().opacity = opacity;
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "object.group", json!({}));
+        run(&mut s, "effect.apply", json!({"effect": "stylize.innerGlow", "params": {"mode": "multiply", "color": "#888888", "blur": 4}}));
+        let out = run(&mut s, "effect.expandAppearance", json!({}));
+        assert_eq!(out["warningDetails"], warning, "opacity {opacity}: {out}");
     }
-    run(&mut s, "select.set", json!({"ids": ids}));
-    let out = run(&mut s, "effect.expandAppearance", json!({}));
-    assert_eq!(out["warningDetails"], json!([BLEND_LOSS_WARNING]));
 }
 
 /// Two shadows with different modes share one image. Nothing is lost when only one of them shows, or

@@ -1952,13 +1952,21 @@ fn brush_freehand_continued_by_one_point_refuses_a_bad_connect() {
     let mut s = session();
     let r = s.execute("brush.freehand", &json!({"points": [[10, 10], [60, 40], [120, 10]], "style": "brush", "brush": "Charcoal"})).unwrap();
     let p = NodeId(r["id"].as_u64().unwrap());
+    let art = rect(&mut s, 300.0, 300.0, 10.0, 10.0);
+    let clip = NodeId(s.execute("path.create", &json!({"d": "M290 290 L320 290 L320 320"})).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[art, clip]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
     let a = rect(&mut s, 200.0, 200.0, 10.0, 10.0);
     select(&mut s, &[a]);
     let undo = undo_steps(&s);
     let one = json!({"points": [[120, 10]], "extend": {"id": p.0, "end": "end"}, "brush": "Dots"});
-    for connect in
-        [json!({"id": p.0, "end": "end"}), json!({"id": a.0, "end": "middle"}), json!({"end": "end"}), json!({"id": 999_999, "end": "end"})]
-    {
+    for connect in [
+        json!({"id": p.0, "end": "end"}),
+        json!({"id": a.0, "end": "middle"}),
+        json!({"end": "end"}),
+        json!({"id": 999_999, "end": "end"}),
+        json!({"id": clip.0, "end": "start"}),
+    ] {
         let mut params = one.clone();
         params["connect"] = connect;
         assert!(s.execute("brush.freehand", &params).is_err(), "{params}");
@@ -2659,6 +2667,50 @@ fn hue_shift_without_a_key_takes_the_most_used_art_color() {
     assert_eq!(b["colorization"], json!({"method": "hueShift", "key": color(0.0, 0.0, 0.0)}));
 }
 
+/// The key color of Hue Shift is read the same way by New Brush, Brush Options and Stroke Options: a
+/// color in any form is kept as a color object, and one that gives no color is refused and changes
+/// nothing.
+#[test]
+fn a_hue_shift_key_that_is_no_color_is_refused_and_a_hex_one_is_kept_as_a_color() {
+    let mut s = session();
+    let dot = rect(&mut s, 10.0, 200.0, 20.0, 8.0);
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Dots", "ids": [dot.0]})).unwrap();
+    let id = NodeId(s.execute("path.create", &json!({"d": "M50 50 L200 50"})).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[id]);
+    s.execute("brush.apply", &json!({"name": "Dots"})).unwrap();
+    let params = |key: &Value| json!({"colorization": {"method": "hueShift", "key": key}});
+    let calls = |key: &Value| -> [(&str, Value); _] {
+        [
+            ("brush.new", json!({"type": "scatter", "name": "New", "ids": [dot.0], "params": params(key)})),
+            ("brush.options", json!({"name": "Dots", "params": params(key)})),
+            ("brush.objectOptions", json!({"params": params(key)})),
+        ]
+    };
+    for key in [json!({"model": "gray", "k": 1e300}), json!("not a color"), json!(5), json!({"model": "rgb"})] {
+        for (command, p) in calls(&key) {
+            let before = s.doc().unwrap().doc.clone();
+            let undo = s.doc().unwrap().history.undo.len();
+            let error = s.execute(command, &p).unwrap_err().to_string();
+            assert!(error.contains("bad color"), "{command} {key}: {error}");
+            assert!(s.doc().unwrap().doc == before, "{command} {key}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{command} {key}");
+        }
+    }
+    // A stroke drops the options equal to its brush's, so each command takes a color of its own.
+    let keys = [("#ff0000", [1.0, 0.0, 0.0]), ("#00ff00", [0.0, 1.0, 0.0]), ("#0000ff", [0.0, 0.0, 1.0])];
+    for (i, (hex, [r, g, b])) in keys.into_iter().enumerate() {
+        let (command, p) = calls(&json!(hex))[i].clone();
+        let want = json!({"method": "hueShift", "key": serde_json::to_value(vectorcraft_color::Color::rgb(r, g, b)).unwrap()});
+        let answer = s.execute(command, &p).unwrap_or_else(|e| panic!("{command}: {e}"));
+        let kept = match command {
+            "brush.new" => s.execute("brush.get", &json!({"name": answer["name"]})).unwrap()["colorization"].clone(),
+            "brush.options" => s.execute("brush.get", &json!({"name": "Dots"})).unwrap()["colorization"].clone(),
+            _ => s.execute(command, &json!({})).unwrap()["options"]["colorization"].clone(),
+        };
+        assert_eq!(kept, want, "{command}");
+    }
+}
+
 /// Brush Options merges an art brush's `scale` field by field: an edit that gives only the start
 /// guide keeps the end guide.
 #[test]
@@ -2978,7 +3030,7 @@ fn break_link_leaves_out_an_instances_pathfinder_effect() {
 }
 
 /// In Draw Behind, Place Symbol Instance puts the instance directly below the bottommost selected
-/// object (beside the compound path that holds a selected path, above a clipping path), or at the
+/// object (beside the compound path that holds a selected path, below a clipping path too), or at the
 /// bottom of the current layer with nothing selected, selected and in one undo step. Draw Normal
 /// and Draw Inside keep it on top, and a locked layer refuses it with no edit.
 #[test]
@@ -3027,14 +3079,16 @@ fn placed_instances_go_below_the_selection_in_draw_behind() {
         assert_eq!(kids(&s, layer), vec![inst, compound, p], "{mode}");
         s.execute("edit.undo", &json!({})).unwrap();
     }
-    // In a clipping layer the clipping path stays at the bottom, the selected clipping path too.
+    // In a clipping layer drawing behind stays independent of the mask's position.
     s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
     s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
-    assert_eq!(kids(&s, layer), vec![compound, inst]);
+    assert_eq!(kids(&s, layer), vec![inst, compound]);
     for picked in [&[][..], &[compound]] {
         select(&mut s, picked);
         let p = place(&mut s);
-        assert_eq!(kids(&s, layer), vec![compound, p, inst], "{picked:?}");
+        let expected = if picked.is_empty() { vec![p, inst, compound] } else { vec![inst, p, compound] };
+        assert_eq!(kids(&s, layer), expected, "{picked:?}");
+        assert_eq!(s.doc().unwrap().doc.node(layer).unwrap().clipping_path().map(|c| c.id), Some(compound));
         s.execute("edit.undo", &json!({})).unwrap();
     }
     // A locked layer takes nothing.
@@ -4049,8 +4103,8 @@ fn symbol_nine_slice_guides_round_trip() {
 }
 
 /// Symbols panel › Select All Unused (#4918): a symbol counts as used when an instance in the art,
-/// a pattern tile, the art of a brush or a used symbol places it; one placed only inside an unused
-/// symbol is unused too. Delete Symbol with `names` deletes several in one undo step.
+/// a pattern tile, the art of a brush or a used symbol places it, or type shows it inline; one
+/// placed only inside an unused symbol is unused too. Delete Symbol with `names` deletes several in one undo step.
 #[test]
 fn symbol_unused_lists_the_symbols_nothing_places_and_delete_takes_several() {
     let mut s = session();
@@ -4074,6 +4128,11 @@ fn symbol_unused_lists_the_symbols_nothing_places_and_delete_takes_several() {
     s.execute("select.set", &json!({"ids": [nested.0]})).unwrap();
     let lonely = symbol(&mut s, "Lonely", None);
     s.execute("edit.clear", &json!({"ids": [lonely.0]})).unwrap();
+    // In type only, as an inline graphic.
+    let inline = symbol(&mut s, "Inline", Some(80.0));
+    s.execute("edit.clear", &json!({"ids": [inline.0]})).unwrap();
+    let text = s.execute("text.create", &json!({"x": 10, "y": 200, "text": "Type", "size": 20})).unwrap()["id"].clone();
+    s.execute("text.insertInline", &json!({"id": text, "at": 4, "symbol": "Inline"})).unwrap();
     // In a brush's art only.
     let in_brush = symbol(&mut s, "Brushed", Some(60.0));
     s.execute("brush.new", &json!({"type": "art", "name": "B", "ids": [in_brush.0]})).unwrap();
@@ -4093,11 +4152,11 @@ fn symbol_unused_lists_the_symbols_nothing_places_and_delete_takes_several() {
     let before = s.doc().unwrap().history.undo.len();
     s.execute("symbol.delete", &json!({"names": ["Placed", "Nested", "Lonely"]})).unwrap();
     let names = |s: &Session| s.doc().unwrap().doc.symbols.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
-    assert_eq!(names(&s), ["Inner", "Outer", "Brushed"]);
+    assert_eq!(names(&s), ["Inner", "Outer", "Inline", "Brushed"]);
     assert_eq!(s.doc().unwrap().history.undo.len(), before + 1);
     assert!(unused(&mut s).is_empty());
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(names(&s), ["Placed", "Inner", "Outer", "Nested", "Lonely", "Brushed"]);
+    assert_eq!(names(&s), ["Placed", "Inner", "Outer", "Nested", "Lonely", "Inline", "Brushed"]);
     // Deleting a symbol and the one placed inside it, in either order, expands every instance
     // while both definitions are still there: no instance is left without its symbol.
     for order in [["Inner", "Outer"], ["Outer", "Inner"]] {
@@ -4114,7 +4173,7 @@ fn symbol_unused_lists_the_symbols_nothing_places_and_delete_takes_several() {
     for bad in [json!({"names": []}), json!({"names": "Placed"}), json!({"names": [1]}), json!({"names": ["Placed", "Nope"]})] {
         assert!(s.execute("symbol.delete", &bad).is_err(), "{bad}");
     }
-    assert_eq!(names(&s).len(), 6);
+    assert_eq!(names(&s).len(), 7);
 }
 
 /// Does `n`, or a node under it, place symbol `name`?

@@ -75,6 +75,38 @@ fn tiling_pages_are_print_preview_tiles() {
     assert!(close(rect(&pages[0]["page"]), rect(&pv["tiles"][0]["tiles"][0])));
 }
 
+/// The brush art of a placed file counts as art that prints: Ignore Artboards takes it in, and Skip Blank Artboards
+/// keeps an artboard that only it reaches.
+#[test]
+fn the_printed_area_holds_the_brush_art_of_a_placed_file() {
+    // A line drawn with a 20 pt nib, placed by its bounds, which are 1 pt wide.
+    let mut file = Document::new(100.0, 100.0);
+    let mut lib = vectorcraft_brush::library(&file);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    nib.size = 20.0;
+    vectorcraft_brush::store(&mut file, &lib);
+    let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let (id, layer) = (file.alloc_id(), file.layers[0].id);
+    let line = craft_geom::shapes::line((50.0, 40.0).into(), (50.0, 60.0).into());
+    file.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, line, look)).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("printed-placed-nib");
+    let path = dir.join("nib.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&file)).unwrap();
+
+    // The line stands 5 pt left of the artboard, and the nib paints 10 pt either side of it.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    s.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [-5, 100], "crop": "bounding"})).unwrap();
+    let pages = tiling(&mut s, json!({"artboards": "ignore", "scaling": "tileFull", "autoRotate": false}))["pages"].clone();
+    let left = rect(&pages[0]["page"])[0];
+    assert!((left + 15.0).abs() < 1.0, "the first page starts at the nib's left edge: {left}");
+    let kept = s.execute("print.preview", &json!({"settings": {"skipBlank": true}})).unwrap();
+    assert_eq!(kept["sheets"].as_array().unwrap().len(), 1, "the nib reaches the artboard");
+}
+
 #[test]
 fn untiled_pages_come_from_the_sheets_once_per_page() {
     let mut s = session();

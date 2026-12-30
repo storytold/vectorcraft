@@ -986,21 +986,6 @@ impl RasterBounds {
         (!self.empty).then_some(self.frame)
     }
 
-    /// Both boxes together, or the painted one when only one paints. The grid box is kept only
-    /// when both have one.
-    fn union(self, other: Self) -> Self {
-        match (self.empty, other.empty) {
-            (false, true) => self,
-            (true, false) => other,
-            _ => Self {
-                frame: self.frame.union(other.frame),
-                page: self.page.zip(other.page).map(|(a, b)| a.union(b)),
-                extent: self.extent.zip(other.extent).map(|(a, b)| a.union(b)),
-                empty: self.empty,
-            },
-        }
-    }
-
     /// These boxes grown by what `fx` paints past them. A Rasterize makes its image on the document's
     /// grid at `ppi`: on white over the whole [`Self::extent`], else over the paint. With Create
     /// Clipping Mask it paints only inside `clip`. Empty paint stays empty through an effect that
@@ -1049,35 +1034,20 @@ impl RasterBounds {
     }
 }
 
-/// The paint of one raster stack. Rasterize can clip the incoming paint to the original outline.
+/// The paint of one raster stack: each effect spreads what the effects before it paint. Rasterize can
+/// clip that to the original outline, or to the image of an earlier Rasterize on white without a
+/// clipping mask.
 fn spread_stack(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64) -> RasterBounds {
-    spread_stack_and_clip(fx, r, clip, a, ppi).0
-}
-
-/// [`spread_stack`], and the outline a later Create Clipping Mask clips to: after a Rasterize on
-/// white without one, its image.
-fn spread_stack_and_clip(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64) -> (RasterBounds, Option<RasterBounds>) {
-    let fx = &*drawn_rasterize(fx);
-    let changes_content =
-        |fx: &RasterFx| matches!(fx, RasterFx::Feather { .. } | RasterFx::GaussianBlur { .. } | RasterFx::Pixel(_) | RasterFx::Rasterize(_));
-    if let Some(at) = fx.iter().rposition(|fx| matches!(fx, RasterFx::Rasterize(_))) {
-        let paints_around = fx.get(at + 1..).is_some_and(|rest| rest.iter().any(|fx| !changes_content(fx)));
-        let split = if paints_around { Some(at + 1) } else { (at > 0).then_some(at) };
-        if let Some((before, after)) = split.and_then(|split| Some((fx.get(..split)?, fx.get(split..)?))) {
-            let (inner, clip) = spread_stack_and_clip(before, r, clip, a, ppi);
-            return spread_stack_and_clip(after, inner, clip, a, ppi);
+    let spread = |(s, clip): (RasterBounds, Option<RasterBounds>), fx: &RasterFx| {
+        if fx.is_below() && !reaches(fx) {
+            // It paints nothing, and still gives the next ones more room.
+            return (RasterBounds { extent: s.grown_extent(fx, ppi), ..s }, clip);
         }
-    }
-    let below = fx.iter().filter(|fx| fx.is_below() && reaches(fx));
-    let (content, later_clip) = fx.iter().filter(|fx| changes_content(fx)).fold((r, clip), |(s, clip), fx| {
         let next = s.spread(fx, clip, a, ppi);
         let image_clips = matches!(fx, RasterFx::Rasterize(z) if z.white && !z.clipping_mask);
         (next, if image_clips { Some(next) } else { clip })
-    });
-    let drawn = below.fold(None, |s, fx| Some(s.unwrap_or(r).spread(fx, clip, a, ppi))).map_or(content, |b| b.union(content));
-    // Each effect in turn gives the next ones more room, whichever of them it paints around.
-    let extent = fx.iter().fold(r, |s, fx| RasterBounds { extent: s.grown_extent(fx, ppi), ..s }).extent;
-    (RasterBounds { extent, ..drawn }, later_clip)
+    };
+    drawn_rasterize(fx).iter().fold((r, clip), spread).0
 }
 
 /// `r`, a box in the frame `a` maps document coordinates to, grown by the document distance `d`.
@@ -2280,7 +2250,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 }
                 // The boundary, filled and with the effects that distort it, holds the clipped copies.
                 let RepeatKind::Repeater(grid) = &r.kind else { return None };
-                let mut filled = (**r.boundary()?).clone();
+                let mut filled = r.boundary_area()?;
                 filled.appearance = Appearance::default_art().into();
                 let mut group = Node::group(n.id, vec![Arc::new(filled)]);
                 group.appearance.effects.clone_from(&grid.boundary_distortion.as_ref()?.effects);
@@ -2361,9 +2331,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// it. The box of art stretched through 9-slice guides can be larger than the art. Without
     /// geometry effects on the instance it finds that reach in the symbol's art with the instance's
     /// paint overrides and the strokes it scales, scaled and turned whole without 9-slice guides, past
-    /// the box of the art as the symbol has it and of the art with the overrides, or past the box of
-    /// the latter alone when the instance scales its strokes, with and without the hidden members of
-    /// the art ([`vectorcraft_doc::symbol_overrides::reach_past_scaled_art`]). Art that takes the
+    /// the box of the art as the symbol has it with the paint that the overrides draw farther, or past
+    /// the box of the art with the overrides when the instance scales its strokes, with and without the
+    /// hidden members of the art ([`vectorcraft_doc::symbol_overrides::reach_past_scaled_art`]). Art that takes the
     /// effects of the instance's fill or stroke is grown from the box with those effects, and then by
     /// the raster effects of that fill or stroke again.
     fn symbol_art_extent(&self, n: &Node, art: &Node) -> Option<Rect> {
@@ -3216,13 +3186,49 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let raises = !self.three_d && !has_pathfinder(n) && !geometry_effects(n).is_empty();
         let raised = raises.then(|| with_raised_ids(n, &mut { MAX_LIVE_OBJECTS })).flatten();
         let n = raised.as_ref().unwrap_or(n);
-        // Clicks test the members of a clip in this art as they are ([`Self::with_drawn_members`]), so
-        // they take the paths where the images are drawn.
-        let placed = || match drawn_container(doc, n) {
-            Some(art) if !self.three_d && clips_effects(&art, false) => Err(()),
-            art => Ok(art),
+        // Clicks test the members of a clip in this art as they are ([`Self::with_drawn_members`]).
+        let placed = || -> Result<Option<Node>, ()> {
+            let art = drawn_container(doc, n);
+            let drawn = match &art {
+                Some(art) if !self.three_d => self.with_drawn_clip_members(art, false)?,
+                _ => None,
+            };
+            Ok(drawn.or(art))
         };
         vectorcraft_doc::live::undoing_failed_work(placed).unwrap_or_else(|()| evaluate_container(doc, n))
+    }
+
+    /// `n`, evaluated art, with each object in a clip group or layer that has geometry effects still to
+    /// apply replaced by its [`Self::drawn_art`], as an object outside a clip is. `clipped` when `n` is in
+    /// such a clip. `None` when there is no such object, and an error for one without drawn art and for one
+    /// that is a clipping path or in one, whose effects shape the region it clips to.
+    fn with_drawn_clip_members(&self, n: &Node, clipped: bool) -> Result<Option<Node>, ()> {
+        let clip = n.clipping_path_index();
+        let clipped = clipped || n.clips();
+        let mut drawn: Option<Node> = None;
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            if clip == Some(i) {
+                let mut reshapes = false;
+                c.walk(&mut |part| reshapes |= has_geometry(&part.appearance.effects));
+                if reshapes {
+                    return Err(());
+                }
+                continue;
+            }
+            let art = if clipped && has_geometry(&c.appearance.effects) {
+                let mut art = self.drawn_art(c).ok_or(())?;
+                art.visible &= c.visible;
+                Some(art)
+            } else {
+                self.with_drawn_clip_members(c, clipped)?
+            };
+            if let Some(art) = art
+                && let Some(slot) = drawn.get_or_insert_with(|| n.clone()).children_mut().and_then(|children| children.get_mut(i))
+            {
+                *slot = Arc::new(art);
+            }
+        }
+        Ok(drawn)
     }
 
     /// The shape of path or compound path `n` where Transform effects move the image of a fill's or
@@ -3335,16 +3341,6 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let strokes = strokes.or(paint.stroke).map(Arc::new);
         Some(Node::group(n.id, background.into_iter().chain(std::iter::once(Arc::new(clip.only_fills()))).chain(strokes).collect()))
     }
-}
-
-/// Whether `n`, with `clipped` when it is in a clip group or layer, has an object in such a clip with
-/// geometry effects still to apply.
-fn clips_effects(n: &Node, clipped: bool) -> bool {
-    if clipped && has_geometry(&n.appearance.effects) {
-        return true;
-    }
-    let clipped = clipped || n.clips();
-    n.children().is_some_and(|ch| ch.iter().any(|c| clips_effects(c, clipped)))
 }
 
 /// Whether an appearance item is a painted stroke that can be trimmed.

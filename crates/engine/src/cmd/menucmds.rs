@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Each…",
             ["Object", "Transform"],
             Some("Cmd+Alt+Shift+D"),
-            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes → {ids}",
+            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes; moving an on-canvas object completely outside the drawing area is an error → {ids}",
             has_selection,
             transform_each
         ),
@@ -151,7 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop Image",
             ["Object"],
             None,
-            "{rect?: [x, y, width, height] | trim?: true (to the pixels that aren't fully transparent, pixel for pixel; an image with none to cut is left as it is, trimmed: false), ppi?: number (without trim: the cropped image's resolution in pixels per inch, resampled from the cut pixels; 1 to 2400, at most the image's own, or 300 for a linked image; default the image's own; a rect over the whole image with a new ppi only resamples it)} crop the selected image (default: to the artboard it sits on); what its Color Mask hides stays hidden; a linked image that shows its preview is an error: embed or relink it first → {id, width, height, trimmed? (with trim), warning? (without trim: as object.rasterize says), warningDetails?: the same warnings as separate strings}",
+            "{rect?: [x, y, width, height] | trim?: true (to the pixels that aren't fully transparent, pixel for pixel; an image with none to cut is left as it is, trimmed: false), ppi?: number (without trim: the cropped image's resolution in pixels per inch, resampled from the cut pixels; 1 to 2400, at most the image's own, or 300 for a linked image; default the image's own; a rect over the whole image with a new ppi only resamples it)} crop the selected image (default: to the artboard it sits on); what its Color Mask hides stays hidden; a linked image that shows its preview is an error: embed or relink it first; the artwork of a Mockup stays where it lies when its photo is cropped, and a crop that leaves the Mockup's surface far off the photo is an error → {id, width, height, trimmed? (with trim), warning? (without trim: as object.rasterize says), warningDetails?: the same warnings as separate strings}",
             has_image,
             crop_image
         ),
@@ -732,6 +732,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         let targets = if copy { duplicate_in(d, sel, &roots, Affine::IDENTITY)? } else { roots.clone() };
         // The document before the transform, copies included, for the Repeater layout check below.
         let before_extent = (objects && sc.repeater_extent != RepeaterExtent::Whole && scales_change).then(|| vectorcraft_doc::Document::clone(d));
+        let on_area_before = if objects { super::object::on_drawing_area(d, &targets) } else { Vec::new() };
         // Measure each object's geometric bounds first, with symbol instances measured by their art.
         let symbols = d.symbol_boxes();
         let boxes: Vec<Option<Rect>> = targets.iter().map(|id| d.node(*id).and_then(|n| n.geometric_bounds_with(&symbols))).collect();
@@ -805,6 +806,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             extent_check.record(before, extent_targets, sc.repeater_extent);
         }
         super::object::transform_character_tiles(d, &moves);
+        super::object::ensure_stayed_on_drawing_area(d, &on_area_before)?;
         Ok(targets)
     };
     let ids = s.edit_with_mesh_transforms_validated(label, edit, |stage| extent_check.validate(stage, label))?;
@@ -1100,13 +1102,14 @@ fn rasterize_art_showing(
         vectorcraft_render::effects::Rasterize::whole_pixels(pixels)
     };
     let region = Rect::new(b.x0, b.y0, b.x0 + px(b.x0, b.x1) / scale, b.y0 + px(b.y0, b.y1) / scale);
-    // Create Clipping Mask: the image is clipped to the art's outline with its geometry effects
-    // applied, as on the canvas.
+    // Create Clipping Mask uses the art's outline with its geometry effects applied. The outline
+    // places letters on the grid of the image that draws them with Type anti-aliasing.
+    let pixels = Affine::scale(scale) * Affine::translate(-region.origin().to_vec2());
     let clip = look
         .clipping_mask
         .then(|| {
             let outlines = nodes.iter().filter_map(|n| {
-                let (bp, rule) = vectorcraft_render::drawn_outline(doc, n)?;
+                let (bp, rule) = vectorcraft_render::drawn_outline_on_pixels(doc, n, pixels, anti_alias)?;
                 let mut p = Node::path(n.id, PathData::from_bezpath(&bp), Appearance::default());
                 if let NodeKind::Path { rule: r, .. } = &mut p.kind {
                     *r = rule;
@@ -1195,7 +1198,7 @@ fn rasterize_sources(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
             return Err(bad(cmd, format!("id {} is part of a compound path or another object; give that object's id", id.0)));
         }
         // A clipping path's image would clip its siblings to a rectangle.
-        if parent.is_some_and(Node::clips) && d.position(*id).is_some_and(|(_, i, _)| i == 0) {
+        if parent.and_then(Node::clipping_path).is_some_and(|c| c.id == *id) {
             let message = if parent.is_some_and(Node::is_layer) {
                 "is a layer's clipping path and cannot be rasterized on its own"
             } else {
@@ -1299,6 +1302,7 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let (id, image_id, wrap_dropped) = s.edit("Rasterize", |d, sel| {
         let threaded = super::threads::frames(d);
         let mut node = image.into_node(d);
+        super::object::mark_replacement(d, &roots, &mut node);
         // The image takes the place of the objects in text wrap when they share their options.
         let wrap_dropped = super::textwrap::share_wrap(d, &mut node, &roots);
         let image_id = image_in(&node);
@@ -1509,6 +1513,9 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
         let gid = d.alloc_id();
         let mut g = Node::group(gid, tiles);
         g.name = Some("Object Mosaic".into());
+        if delete {
+            super::object::mark_replacement(d, &[id], &mut g);
+        }
         // Tiles with spacing between them have no room for type inside, and a negative offset takes
         // from all sides of each.
         let spaced = gx > 0.0 || gy > 0.0;
@@ -1737,13 +1744,14 @@ fn resize_premultiplied(img: &image::RgbaImage, w: u32, h: u32) -> Result<image:
     Ok(res)
 }
 
-/// Whether resampling a `sw` × `sh` image to `w` × `h` fits in [`MAX_RASTER_ALLOC`]: the source and
+/// Whether resampling a `sw` × `sh` image to `w` × `h` fits in the memory one image may take
+/// ([`vectorcraft_doc::max_raster_alloc`]): the source and
 /// its weighted 16-bit copy (12 bytes a pixel), the resampler's float rows between its two passes
 /// (16 bytes a pixel, `sw` × `h`) and the 16-bit and 8-bit results (12 bytes a pixel of `w` × `h`).
 pub(crate) fn check_resample_size(sw: u32, sh: u32, w: u32, h: u32) -> Result<()> {
     let (sw, sh, w, h) = (u64::from(sw), u64::from(sh), u64::from(w), u64::from(h));
     let bytes = (sw * sh).saturating_mul(12).saturating_add((sw * h).saturating_mul(16)).saturating_add((w * h).saturating_mul(12));
-    if bytes > crate::cmd::fileio::MAX_RASTER_ALLOC {
+    if bytes > vectorcraft_doc::max_raster_alloc() {
         return Err(bad("object.cropImage", format!("an image of {sw} × {sh} pixels is too large to resample")));
     }
     Ok(())
@@ -1936,14 +1944,21 @@ fn decode_stored(c: &str, blob: &vectorcraft_doc::ImageBlob) -> Result<vectorcra
     // Print rasters run to gigabytes decoded: the same allowance opening them has.
     // The image's size as RGBA, read from its header, is held to that allowance before anything
     // is decoded (#1717).
-    if let Some((w, h)) = vectorcraft_doc::header_size(&blob.bytes)
-        && u64::from(w) * u64::from(h) > fileio::MAX_RASTER_ALLOC / 4
-    {
-        return Err(bad(c, format!("an image of {w} × {h} pixels is too large to draw")));
+    let allowance = vectorcraft_doc::raster_allowance(&blob.bytes);
+    // The size and the memory it needs, by its decoded samples or its RGBA pixels.
+    let too_large = || {
+        let layout = craft_image_codecs::detect(&blob.bytes).and_then(|format| vectorcraft_doc::decode::decoded_layout(&blob.bytes, format));
+        match layout.or_else(|| vectorcraft_doc::header_size(&blob.bytes).map(|(w, h)| (w, h, 4))) {
+            Some((w, h, per_pixel)) => bad(c, vectorcraft_doc::too_large_to_draw(w, h, per_pixel, allowance)),
+            None => bad(c, "the image is too large to draw"),
+        }
+    };
+    if vectorcraft_doc::header_size(&blob.bytes).is_some_and(|(w, h)| u64::from(w) * u64::from(h) > allowance / 4) {
+        return Err(too_large());
     }
-    match vectorcraft_doc::decode::decode_within(&blob.bytes, fileio::MAX_RASTER_ALLOC) {
+    match vectorcraft_doc::decode::decode_within(&blob.bytes, allowance) {
         Ok(Some(decoded)) => Ok(decoded),
-        Ok(None) => Err(bad(c, "the image is too large to draw")),
+        Ok(None) => Err(too_large()),
         Err(e) => Err(bad(c, format!("the image's pixels can't be read: {e}"))),
     }
 }
@@ -2013,7 +2028,7 @@ fn put_pixels(s: &mut Session, id: NodeId, cut: Cut, shown: Option<MaskPixels>) 
 /// Crop Image's edit: an image of the pixels `own`, `width` × `height` and placed by `xf`, takes the
 /// place of image `id`. `shown` is what the image's color mask shows of it: the mask keeps its
 /// settings and hides those pixels. With `None`, an image that has a color mask takes one made
-/// again for the new pixels ([`super::refresh_color_masks`]).
+/// again for the new pixels ([`super::refresh_color_masks`]). A Mockup's surface stays in place on it.
 fn put_cropped(
     s: &mut Session,
     id: NodeId,
@@ -2033,15 +2048,15 @@ fn put_cropped(
                 masked
             }
         });
-        if let Some(n) = d.node_mut(id) {
-            if let Some(masked) = masked
-                && let Some(m) = n.extras_mut().color_mask.as_deref_mut()
-            {
-                (m.key, m.from) = (masked, key.clone());
-            }
-            n.kind = NodeKind::Image(Box::new(ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None }));
+        let Some(n) = d.node_mut(id) else { return Ok(()) };
+        let before = n.clone();
+        if let Some(masked) = masked
+            && let Some(m) = n.extras_mut().color_mask.as_deref_mut()
+        {
+            (m.key, m.from) = (masked, key.clone());
         }
-        Ok(())
+        n.kind = NodeKind::Image(Box::new(ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None }));
+        super::mockup::photo_cropped(d, &before)
     })
 }
 
@@ -2069,12 +2084,14 @@ fn mask_image(s: &mut Session, _: &Value) -> Result<Value> {
         let mut clip = super::pathops::shape_node(d, outline, None);
         super::object::as_clipping_path(&mut clip)?;
         let pid = clip.id;
-        let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
         let gid = d.alloc_id();
-        d.keep_template_sources(&[id], |d| {
-            d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
-            d.insert(Some(gid), 0, clip)?;
-            d.move_node(id, Some(gid), usize::MAX)
+        // An image that was a clipping path is art in the group, which clips in its place.
+        d.wrap(&[id], |mut children| {
+            for child in children.iter_mut().filter(|child| child.is_clipping_path()) {
+                Arc::make_mut(child).set_clipping_path(false);
+            }
+            children.push(Arc::new(clip));
+            Node::new(gid, NodeKind::Group { children, clip: true })
         })?;
         sel.set([pid]);
         Ok((gid, pid))
@@ -2412,12 +2429,23 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     let ids: Vec<NodeId> = art.iter().map(|(id, _)| *id).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
     s.edit_with_mesh_transforms("Rearrange Artboards", |d, _, record| {
+        let on_area_before = super::object::on_drawing_area(d, &ids);
+        let check_boards = !d.canvas.is_infinite();
         for (id, dl) in &art {
             if let Some(n) = d.node_mut(*id) {
                 let xf = Affine::translate(*dl);
                 n.transform(xf, sc);
                 record(*id, xf, sc);
                 super::object::keep_pixel_aligned(n, sc);
+            }
+        }
+        super::object::ensure_stayed_on_drawing_area(d, &on_area_before)?;
+        if check_boards {
+            for (a, dl) in d.artboards.iter().zip(&deltas) {
+                let next = a.rect + *dl;
+                if d.artboard_fits_drawing_area(a.rect) && !d.artboard_fits_drawing_area(next) {
+                    return Err(EngineError::Other(crate::ARTBOARD_OFF_DRAWING_AREA_ERR.into()));
+                }
             }
         }
         let mut moved = vec![];

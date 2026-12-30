@@ -135,10 +135,10 @@ fn process_inks(inks: impl Iterator<Item = [f32; 4]>) -> usize {
     (0..4).filter(|&i| inks.iter().any(|ink| ink[i] > 0.0)).count()
 }
 
-/// The stops `gradient` is written with, the midpoints between two amounts of black ink in that ink
-/// alone ([`Gradient::with_black_midpoints`]).
+/// The stops `gradient` is written with, the midpoints between two colors in inks mixed in inks
+/// ([`Gradient::with_ink_midpoints`]).
 fn written_stops(gradient: &Gradient) -> Vec<(f32, Color, f32)> {
-    gradient.with_black_midpoints().as_ref().unwrap_or(gradient).expanded_stops()
+    gradient.with_ink_midpoints().as_ref().unwrap_or(gradient).expanded_stops()
 }
 
 /// A pattern of dashes starts at the start of the path when its offset is shorter than this.
@@ -324,9 +324,16 @@ enum Size {
     Over(usize),
 }
 
+/// The lesser of [`MAX_TILE_WORK`] and four times the limit on generated objects
+/// ([`live::max_generated`]). It is [`MAX_TILE_WORK`] unless a test lowers that limit.
+fn max_tile_work() -> usize {
+    MAX_TILE_WORK.min(live::max_generated().saturating_mul(4))
+}
+
 impl Default for TileWork {
+    /// Room for the tiles of one page ([`max_tile_work`]).
     fn default() -> Self {
-        Self::with_limit(MAX_TILE_WORK)
+        Self::with_limit(max_tile_work())
     }
 }
 
@@ -391,7 +398,7 @@ impl TileWork {
                     brush_art,
                     type_art,
                     left: up_to,
-                    copies: live::MAX_GENERATED,
+                    copies: live::max_generated(),
                     nest: 0,
                     inlines: 0,
                     brush_overprints: false,

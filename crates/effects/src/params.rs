@@ -289,6 +289,15 @@ fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), Str
     if id == "blur.gaussian" && switch("linear") {
         return Err("`linear` must be true or false".into());
     }
+    if crate::takes_stroke_bounds(id) && switch(crate::STROKE_BOUNDS) {
+        return Err(format!("`{}` must be true or false", crate::STROKE_BOUNDS));
+    }
+    if crate::takes_on_art(id) && switch("onArt") {
+        return Err("`onArt` must be true or false".into());
+    }
+    if id == "stylize.feather" && switch("wide") {
+        return Err("`wide` must be true or false".into());
+    }
     Ok(())
 }
 

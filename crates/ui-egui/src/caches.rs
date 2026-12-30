@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -152,7 +152,7 @@ pub struct CanvasCache {
     pub slices: Option<SliceCache>,
     /// The art the auto slices of [`Self::slices`] cover, brush art and effects included.
     pub slice_reach: Option<SliceReach>,
-    /// The print tiling's pages for the document revision, PPD file stamp and stroke trimming key (View → Show Print Tiling).
+    /// The print tiling's pages for the document revision, PPD file stamp and live art inputs (View → Show Print Tiling).
     pub print_tiling: Option<PrintTilingCache>,
     /// When the cached tiling last failed, for bounded retries of an unchanged PPD.
     pub print_tiling_failed: Option<crate::print::PpdInstant>,
@@ -161,6 +161,8 @@ pub struct CanvasCache {
     pub live_paint_gaps: Option<LivePaintGapsCache>,
     /// The guides View → Show Font Metric Guides draws. A frame that does not draw them drops them.
     pub metric_guides: Option<MetricGuidesCache>,
+    /// Why documents on screen show no font metric guides, one reason for each, the last one given at the end.
+    pub(crate) guide_errors: Vec<GuideError>,
     /// Type → Find Font's list of the document's fonts and whether the document misses one, for a
     /// version of the document's content and of the available fonts: the dialog reads them every
     /// frame.
@@ -262,9 +264,14 @@ pub struct CanvasCache {
     /// Art this gesture carried off the canvas has shown a copy, which Alt-Drag Keeps the Copy When Alt Is Released
     /// First keeps: its drop on another view of its document copies with Alt up too (`canvas::drops`).
     pub(crate) kept_copy: bool,
+    /// Backquote was held with the Selection tool at the running gesture's last drag or release, so its move shifts the
+    /// patterns and leaves the objects in place: it takes no art to another document or app (`canvas::drops`).
+    pub(crate) moves_patterns: bool,
     /// The uid of the document a tab rest showed while art carried off the canvas waits over it: only its canvas takes
     /// the art, so a target closed or left by other means carries nothing (`canvas::drops`).
     pub carry_target: Option<u64>,
+    /// The press that can take art out of the app's windows, and the system's drag of it (`canvas::drag_out`).
+    pub(crate) drag_out: canvas::drag_out::DragOutState,
     /// Where a library text held over the canvas goes into the type under it (`canvas::drops`).
     pub(crate) type_places: vectorcraft_tools::text::TypePlaces,
     /// The window with the pane that would take the art carried off the canvas, the main window's frame it was held
@@ -352,6 +359,8 @@ pub struct CanvasCache {
     pub images_with_other_art: Option<((u64, u64), bool)>,
     /// Whether the Smooth tool can work on the selection's paths, for (document uid, revision).
     pub smooth_paths: Option<((u64, u64), bool)>,
+    /// Whether a selected object shows an outline for Live Paint: the Quick Actions read it on each frame.
+    pub(crate) live_paint_outline: Cell<Option<LivePaintOutlineCache>>,
     /// What the Contextual Task Bar keeps of its members between passes.
     pub task_bar_members: crate::canvas::task_bar::members::MemberState,
     /// Whether the selection mixes colours, for (document uid, revision): the Properties panel's
@@ -542,6 +551,18 @@ pub struct MetricGuidesCache {
     pub error: Option<String>,
 }
 
+/// One of [`CanvasCache::guide_errors`]: the message, which leaves the status bar with its document's guides.
+#[derive(Debug)]
+pub(crate) struct GuideError {
+    /// The document's uid.
+    pub(crate) doc: u64,
+    pub(crate) message: String,
+    /// [`crate::state::UiState::status_sets`] after the status bar last got this message from here.
+    pub(crate) sets: u64,
+    /// Whether a canvas of this pass asked for the document's guides and the message still holds.
+    pub(crate) current: bool,
+}
+
 /// [`CanvasCache::find_font`]: the document's fonts as `text.fonts` lists them, and whether
 /// [`vectorcraft_engine::cmd::fontfiles::missing_fonts`] finds any (`None` until it is asked).
 #[derive(Clone, Debug)]
@@ -600,8 +621,22 @@ pub struct SymbolInstances {
     pub shared: Option<Option<String>>,
 }
 
-/// [`CanvasCache::print_tiling`]: pages for (document uid, revision), the PPD file stamp and stroke trimming.
-pub type PrintTilingCache = (((u64, u64), Option<crate::print::PpdStamp>, u64), std::sync::Arc<Vec<vectorcraft_pdf::TilingPage>>);
+/// [`CanvasCache::print_tiling`]: pages and the inputs of the completed layout.
+pub type PrintTilingCache = (PrintTilingInputs, Arc<Vec<vectorcraft_pdf::TilingPage>>);
+
+/// Layout inputs and the last comparison of the document's held placed files.
+pub struct PrintTilingInputs {
+    /// The document uid and revision, PPD stamp, stroke trimming, plug-ins and font layout.
+    pub(crate) key: ((u64, u64), Option<crate::print::PpdStamp>, [u64; 3]),
+    /// The process-wide read revision at which the document's placed reads were last checked.
+    pub(crate) checked_reads: u64,
+    /// The document's full parsed files, including the files that they place.
+    pub(crate) placed_reads: Vec<u64>,
+}
+
+/// [`CanvasCache::live_paint_outline`]: whether a selected object shows an outline, for (document uid,
+/// revision, plug-ins, type layout inputs).
+pub(crate) type LivePaintOutlineCache = ((u64, u64, u64, u64), bool);
 
 /// [`CanvasCache::shape_angle`]: the selected live shape's angle, for (document uid, revision, kind
 /// of shape).
@@ -688,6 +723,12 @@ pub struct CacheKey {
     pub smooth_images: bool,
     /// Isolation mode's group or layer ([`vectorcraft_render::RenderOptions::isolated`]).
     pub isolated: Option<u64>,
+    /// General › Show Clipped Art in Isolation Mode, while something is isolated
+    /// ([`vectorcraft_render::RenderOptions::clipped_art_in_isolation`]).
+    pub clipped_art: bool,
+    /// Tenths of a percent (`0..=1000`) for non-isolated artwork opacity in isolation mode
+    /// ([`vectorcraft_render::RenderOptions::isolation_dim`]).
+    pub isolation_dim: u16,
     /// Appearance of Black › On Screen › Display All Blacks as Rich Black
     /// ([`vectorcraft_render::RenderOptions::rich_black`]).
     pub rich_black: bool,

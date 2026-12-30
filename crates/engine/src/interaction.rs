@@ -11,6 +11,12 @@ pub(crate) struct MeshPickSnapshot {
     pub(crate) cleared: Option<MeshPointSelection>,
 }
 
+/// Error returned when a transformation would move an on-canvas object completely outside the drawing area.
+pub const OFF_DRAWING_AREA_ERR: &str = "Objects cannot be moved completely outside the drawing area";
+
+/// Error returned when an artboard edit would move an on-canvas artboard outside the drawing area.
+pub const ARTBOARD_OFF_DRAWING_AREA_ERR: &str = "Artboards cannot be moved outside the drawing area; the result would exceed the canvas";
+
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
 pub struct Interaction {
@@ -48,10 +54,22 @@ pub struct Interaction {
     /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// The `object.setBounds` request that the matrix in [`Interaction::preview`] was found for. On another baseline
+    /// the request is applied again, since the same matrix gives art of another size other bounds.
+    pub(crate) preview_request: Option<(String, Value)>,
+    /// The art drawn or changed by the current stroke preview.
+    pub(crate) preview_stroke_art: Option<NodeId>,
     /// Whether the stored matrix should report pixel alignment when reapplied.
     pub(crate) preview_warn_on_snap: bool,
     /// The preview is queued for release rather than already applied.
     pub(crate) preview_queued: bool,
+    /// The latest preview is one of the tool's drag, applied or queued. In an interaction the drag only joined, a
+    /// caller's preview can be the latest.
+    pub(crate) tool_preview: bool,
+    /// The drag lost all its targets. Release can still close the interaction.
+    pub(crate) tool_targets_lost: bool,
+    /// The drag's baseline before its first outside edit.
+    pub(crate) tool_start_doc: Option<Arc<Document>>,
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
@@ -141,8 +159,9 @@ pub struct Interaction {
     /// Whether this interaction has shown a copy: a preview made one, and it was the last of its batch
     /// where [`crate::Session::pointer_samples`] fed one.
     pub(crate) copy_shown: bool,
-    /// The bounding box of `selection` in `doc`, measured once for a move drag
-    /// ([`crate::Session::move_drag_box`]): each step offsets it by the drag's move.
+    /// The bounding box of `selection` in `doc` for a move drag ([`crate::Session::move_drag_box`]).
+    /// It is measured once for the starting document and again when a command or a patch replaces
+    /// that document. Each step offsets it by the drag's move.
     pub(crate) move_box: std::sync::OnceLock<Option<vectorcraft_doc::OrientedBox>>,
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
@@ -162,6 +181,10 @@ pub struct Interaction {
     /// An edit of the Type tool's text moved its place into the document without the preview
     /// ([`crate::Session::text_place_to_baseline`]). Stores the art selection and the editing frame on show before the move.
     pub(crate) text_place_on_baseline: Option<(Selection, NodeId)>,
+    /// A preview rejected with an error (e.g. moving off the drawing area): committing the
+    /// interaction fails with the same error so the user is alerted, instead of silently dropping
+    /// the drag.
+    pub rejected: Option<String>,
 }
 
 /// A frame of type with an anchor and a caret: bytes in that frame's text, or byte positions in its story.
@@ -181,6 +204,32 @@ impl Interaction {
     /// preview on show as it was.
     pub(crate) fn taken_back(&self, rollbacks: u64) -> u64 {
         rollbacks.saturating_sub(self.resumed_rollbacks)
+    }
+
+    /// Sends the coordinates of the tool's preview as the canvas's (`drawn`) when the baseline that replaced the one it
+    /// was made for draws an object it edits away from where it is stored. The tool gives the points the user sees, and
+    /// leaves `drawn` out while both places are the same.
+    pub(crate) fn keep_preview_on_canvas(&mut self) {
+        if self.tool_preview {
+            for (cmd, params) in self.preview.iter_mut().chain(&mut self.preview_request) {
+                crate::cmd::oncanvas::mark_drawn(cmd, params, &self.doc, &self.selection);
+            }
+        }
+    }
+
+    /// The command and params that apply the preview again on another baseline, and whether to report pixel alignment
+    /// for them. A request ([`Interaction::preview_request`]) decides that itself.
+    pub(crate) fn preview_to_repeat(&self) -> Option<((String, Value), bool)> {
+        let preview = self.preview.as_ref()?;
+        Some(match &self.preview_request {
+            Some(request) => (request.clone(), false),
+            None => (preview.clone(), self.preview_warn_on_snap),
+        })
+    }
+
+    /// Whether what is on show follows the active tool's drag: its preview is the latest, or the drag it began has none.
+    pub(crate) fn follows_tool(&self) -> bool {
+        self.tool_preview || (self.tool && self.preview.is_none())
     }
 
     /// Whether the preview on show is of character settings for new type.
@@ -540,6 +589,9 @@ pub(crate) struct BatchStash {
     pub(crate) open: Vec<u64>,
     /// The documents of `open` that its steps closed or replaced (Revert).
     pub(crate) docs: Vec<crate::DocState>,
+    /// The documents of `open` that library items were opened in and that had no file of their own when it started
+    /// ([`crate::cmd::library::Libraries::opened`]).
+    pub(crate) item_docs: Vec<u64>,
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,

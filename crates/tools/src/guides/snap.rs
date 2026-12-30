@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use vectorcraft_doc::hit::hit_test_visible;
 
 use super::targets::{PIXEL_ALIGNED, ShownTargets, Targets, is_whole, span};
@@ -199,7 +201,7 @@ impl PointSnap {
     }
 
     /// The targets `cx` shows, and how near they pull: those gathered, less the ruler guides and
-    /// guide objects while they are hidden (the ruler guides also while locked).
+    /// guide objects while they are hidden.
     fn shown(&self, cx: &ToolContext) -> Option<(&Targets, f64)> {
         if !cx.smart_guides && !cx.snap_to_point {
             return None;
@@ -766,7 +768,7 @@ struct SnapKey {
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
     isolation: Option<NodeId>,
-    view: [bool; 12],
+    view: [bool; 11],
     /// The Snap to Glyph options while it gives guides.
     snap_to_glyph: Option<GlyphSnap>,
     style: GuideStyle,
@@ -790,7 +792,6 @@ impl SnapKey {
                 cx.snap_to_grid,
                 cx.snap_to_grid && cx.force_snap_to_grid,
                 cx.grid_overrides_snap_targets(),
-                cx.guides,
                 cx.guides_visible,
                 cx.snap_tangent,
                 cx.snap_perpendicular,
@@ -814,7 +815,7 @@ pub(crate) struct SnapSettings {
     screen: Option<ScreenFrame>,
     zoom: f64,
     isolation: Option<NodeId>,
-    view: [bool; 12],
+    view: [bool; 11],
     snap_to_glyph: Option<GlyphSnap>,
     alignment_lines: bool,
     tolerances: [f64; 2],
@@ -1056,26 +1057,54 @@ impl DrawSnap {
 /// snaps as a drawn point does ([`DrawSnap`]). The targets ([`Targets::for_handle`]) are gathered
 /// on the first move that needs them and kept for the rest of the drag.
 #[derive(Default)]
-pub struct HandleSnap(pub(crate) DrawSnap);
+pub struct HandleSnap {
+    draw: DrawSnap,
+    at: Option<Point>,
+    /// The other anchors with a handle that moves with the dragged one.
+    with: Vec<(NodeId, usize, usize)>,
+}
 
 impl HandleSnap {
+    /// Snapping for a handle whose companions belong to the anchors in `with`.
+    pub(crate) fn along(with: Vec<(NodeId, usize, usize)>) -> Self {
+        Self { with, ..Self::default() }
+    }
+
+    /// Rebuild the snap targets with the dragged anchors at their current position.
+    pub(crate) fn reset_at(&mut self, at: Option<Point>) {
+        *self = Self { at, ..Self::along(std::mem::take(&mut self.with)) };
+    }
+
     /// Where the handle of anchor `ai` of subpath `si` of path `id` goes with the pointer at `p`,
     /// and the guides showing why.
     pub fn snap(&mut self, cx: &ToolContext, (id, si, ai): (NodeId, usize, usize), p: Point, shift: bool) -> (Point, Vec<Overlay>) {
-        // A path's anchor, or one of type on a path's path (#3565), where the canvas draws it.
-        let anchor = crate::drawn::drawn_part(cx.doc, id, |n| match &n.kind {
-            vectorcraft_doc::NodeKind::Text(t) => t.type_path().map(std::borrow::Cow::Owned),
-            _ => n.path_data().map(std::borrow::Cow::Borrowed),
-        })
-        .and_then(|path| path.subpaths.get(si)?.anchors.get(ai).copied());
-        if shift && let Some(a) = anchor {
-            return (a.p + constrain_angle_from(p - a.p, 45.0, cx.constrain_angle), vec![]);
+        let anchor_pos = || {
+            crate::drawn::drawn_part(cx.doc, id, |n| match &n.kind {
+                vectorcraft_doc::NodeKind::Text(t) => t.type_path().map(std::borrow::Cow::Owned),
+                _ => n.path_data().map(std::borrow::Cow::Borrowed),
+            })
+            .and_then(|path| path.subpaths.get(si)?.anchors.get(ai).map(|a| a.p))
+        };
+        if shift && let Some(at) = self.at.or_else(anchor_pos) {
+            return (at + constrain_angle_from(p - at, 45.0, cx.constrain_angle), vec![]);
         }
-        if self.0.targets.is_none() {
-            self.0.hold(cx, || Targets::for_handle(cx.snap_art(), id));
+        if self.draw.targets.is_none() {
+            self.draw.hold(cx, || {
+                // A move preview can change the path's anchor indexes.
+                let path_doc = if self.at.is_some() { cx.interaction_doc.unwrap_or(cx.doc) } else { cx.doc };
+                let mut seen = HashSet::from([id]);
+                let paths: Vec<_> = std::iter::once(id).chain(self.with.iter().map(|&(id, ..)| id).filter(|&id| seen.insert(id))).collect();
+                let moved = self.at.map(|at| {
+                    let editable = path_doc.editable();
+                    let anchors: HashSet<_> =
+                        std::iter::once((id, si, ai)).chain(self.with.iter().copied().filter(|&(id, ..)| editable(id))).collect();
+                    (anchors, at)
+                });
+                Targets::for_handle_at(cx.snap_art(), path_doc, &paths, moved.as_ref().map(|(anchors, at)| (anchors, *at)))
+            });
         }
-        let q = self.0.drag(cx, p, None);
-        (q, self.0.guides().to_vec())
+        let q = self.draw.drag(cx, p, None);
+        (q, self.draw.guides().to_vec())
     }
 }
 
@@ -1087,10 +1116,10 @@ pub fn snap_pick(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
 }
 
 /// Snap a transform tool's clicked or hovered reference point as [`snap_pick`] does, also to the
-/// visible object under the pointer when it is locked, else to the ruler guides (shown, with Lock
-/// Guides off; one locked on its own counts) and, with Smart Guides on, to the path segments of the
-/// same objects and the middles of the sides of their boxes. An anchor, a corner or a centre in
-/// reach wins, then a crossing, then the middle of a segment or side, then a path.
+/// visible object under the pointer when it is locked, else to the ruler guides (shown, locked or
+/// not) and, with Smart Guides on, to the path segments of the same objects and the middles of the
+/// sides of their boxes. An anchor, a corner or a centre in reach wins, then a crossing, then the
+/// middle of a segment or side, then a path.
 pub(crate) fn snap_reference_point(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
     snap_near(cx, p, true, cx.smart_guides, |t| t.with_rulers(cx))
 }

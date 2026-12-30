@@ -263,6 +263,47 @@ fn art_draws_when_a_fill_or_stroke_in_it_does() {
     assert_eq!([(); 3].map(|()| draws(&unpainted, &mut left)), [false, false, true], "two objects to look at");
 }
 
+/// Crop Marks draw around a path, a group and a type frame that paint nothing themselves, also where
+/// an instance places them. A hidden Crop Marks effect and one of a group without members draw nothing.
+#[test]
+fn crop_marks_draw_around_art_without_paint() {
+    let bare = |effects: Vec<Effect>| {
+        let mut n = square(1, effects);
+        n.appearance.items.clear();
+        n
+    };
+    let framed = |effects: Vec<Effect>| {
+        let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "", Default::default());
+        t.kind = vectorcraft_doc::text::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)) };
+        t.type_path_paint = Some(Box::new(Appearance { items: vec![], effects, ..Default::default() }));
+        Node::new(NodeId(2), NodeKind::Text(Box::new(t)))
+    };
+    let group = |members: Vec<Node>, effects: Vec<Effect>| {
+        let mut g = Node::group(NodeId(3), members.into_iter().map(Arc::new).collect());
+        g.appearance.effects = effects;
+        g
+    };
+    let off = || Effect { visible: false, ..crop_marks() };
+    let mut d = Document::new(200.0, 200.0);
+    for (name, effect) in [("marked", crop_marks()), ("unmarked", off())] {
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(bare(vec![effect])), dynamic: false });
+    }
+    let instance = |name: &str| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    for (what, n, draws) in [
+        ("a path", bare(vec![crop_marks()]), true),
+        ("a path with hidden marks", bare(vec![off()]), false),
+        ("a type frame", framed(vec![crop_marks()]), true),
+        ("a type frame with hidden marks", framed(vec![off()]), false),
+        ("a group", group(vec![bare(vec![])], vec![crop_marks()]), true),
+        ("a group around a marked path", group(vec![bare(vec![crop_marks()])], vec![]), true),
+        ("a group without members", group(vec![], vec![crop_marks()]), false),
+        ("an instance", instance("marked"), true),
+        ("an instance with hidden marks", instance("unmarked"), false),
+    ] {
+        assert_eq!(art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), draws, "{what}");
+    }
+}
+
 /// A brushed stroke draws when its path is long enough for a copy of the brush's art: in a symbol, the
 /// path as the instance places it. In a pattern it counts as drawing, as each tile places the
 /// copies at random. The pieces along the path aren't asked for when the brush's art is clear.
@@ -757,7 +798,7 @@ fn a_pinned_transform_keeps_its_reference_point_without_its_raster_effects() {
 
 /// The raster effects stored on a fill's Transform effect follow the object's Transform effect as
 /// they do in the list: when an earlier or a later Transform effect of the fill makes copies, which
-/// holds them back, when a pixel filter's cells scale, and when a turn leaves a blur as it is.
+/// holds them back, when a blur's radius scales, and when a turn leaves a blur as it is.
 #[test]
 fn stored_raster_effects_follow_the_objects_transform_as_listed_ones_do() {
     let path = shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
@@ -770,9 +811,9 @@ fn stored_raster_effects_follow_the_objects_transform_as_listed_ones_do() {
             vec![shadow(10.0, 0.0, 0.0), transform(json!({"rotate": 90})), transform(json!({"scaleH": 200, "scaleV": 200, "copies": 1}))],
         ),
         (
-            "a pixel filter",
+            "a scaled blur",
             json!({"scaleH": 300, "scaleV": 300}),
-            vec![fx("pixelate.crystallize", json!({"cellSize": 20})), transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0}))],
+            vec![fx("blur.gaussian", json!({"radius": 20})), transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0}))],
         ),
         (
             "a turned blur",
@@ -795,8 +836,8 @@ fn stored_raster_effects_follow_the_objects_transform_as_listed_ones_do() {
     }
 }
 
-/// The room of several raster effects is what Use Preview Bounds measures: a shadow or glow paints
-/// around the ones before it, and a blur spreads the art alone.
+/// The room of several raster effects is what Use Preview Bounds measures: each paints around or
+/// spreads what the ones before it paint, so a blur before a shadow leaves other room than after it.
 #[test]
 fn the_room_of_several_raster_effects_is_their_visual_bounds() {
     let glow = || fx("stylize.outerGlow", json!({"blur": 5}));
@@ -1581,6 +1622,21 @@ fn the_last_image_that_fits_in_the_places_of_an_instance_is_placed() {
     let [piece] = &group.children().unwrap()[..] else { panic!("one fill") };
     assert_eq!(crate::rasterize_stage(piece), Some(vec![3]));
     assert_eq!(crate::rasterize_stage(&crate::staged(piece, &[3])), None);
+}
+
+/// The image of a fill is not placed apart from the object when a Warp on the object measures its
+/// strokes: a piece with the fill alone would be bent in a smaller box.
+#[test]
+fn a_fills_image_is_not_placed_apart_under_a_stroke_measured_warp() {
+    for (measured, stroked, apart) in [(false, true, true), (true, true, false), (true, false, true)] {
+        let warp = fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": measured}));
+        let moved = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 10}))];
+        let mut n = filled(vec![moved], vec![warp]);
+        if stroked {
+            n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 20.0)));
+        }
+        assert_eq!(crate::item_image_group(&n).is_some(), apart, "measured with the strokes: {measured}, stroked: {stroked}");
+    }
 }
 
 /// Images in the opacity mask of an inline graphic share the limit with the images around the type, its
@@ -2438,7 +2494,7 @@ fn glows_blurs_and_feathers_scale_with_the_transform_after_them() {
         .iter()
         .map(|r| match r {
             RasterFx::OuterGlow { blur, .. } | RasterFx::InnerGlow { blur, .. } => *blur,
-            RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => *radius,
+            RasterFx::Feather { radius, .. } | RasterFx::GaussianBlur { radius, .. } => *radius,
             other => panic!("unexpected {other:?}"),
         })
         .collect();

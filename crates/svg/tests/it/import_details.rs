@@ -957,6 +957,22 @@ fn inkscape_pages_become_artboards() {
     assert_eq!(d.artboards.len(), 1);
 }
 
+/// Imported Inkscape pages recenter the document's drawing area on the final artboards rather
+/// than leaving it centered on the root `<svg>` placeholder size.
+#[test]
+fn inkscape_pages_recenter_drawing_area() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" width="100" height="100">
+        <sodipodi:namedview>
+            <inkscape:page x="0" y="0" width="100" height="100"/>
+            <inkscape:page x="9000" y="0" width="100" height="100"/>
+        </sodipodi:namedview>
+        <rect x="10" y="10" width="20" height="20" fill="red"/></svg>"#;
+    let d = import_with(svg, &ImportOptions::default()).unwrap().0;
+    assert_eq!(d.artboards.len(), 2);
+    assert_eq!(d.canvas_center, Some(d.artboards_center()));
+    assert!(d.artboards.iter().all(|a| d.artboard_fits_drawing_area(a.rect)), "all imported pages fit inside drawing area {:?}", d.drawing_area());
+}
+
 fn svg_doc() -> String {
     svg(r#"<rect x="10" y="10" width="20" height="20"/>"#)
 }
@@ -1662,6 +1678,44 @@ fn a_file_linked_from_a_filter_is_held_by_the_filter() {
     }
 }
 
+/// A TIFF that a filter in use links to warns about the extra channel that isn't shown, as one an
+/// `<image>` draws does, also when an `<image>` that isn't drawn links to the file too. A filter that
+/// nothing uses gives no warning.
+#[test]
+fn a_tiff_held_by_a_filter_warns_about_its_extra_channel() {
+    let channels = [vec![100; 4], vec![100; 4], vec![100; 4], vec![100; 4]];
+    let tiff =
+        vectorcraft_testkit::tiff::Tiff { width: 2, height: 2, photometric: 2, bits: 8, extra: &[0], channels: &channels, ..Default::default() };
+    let dir = folder("filterextrachannel");
+    std::fs::write(dir.join("img").join("a.tif"), vectorcraft_testkit::tiff::tiff(&tiff)).unwrap();
+    let undrawn = r#"<defs><image href="img/a.tif" width="9" height="9"/></defs>"#;
+    for (what, beside, uses) in [("used", "", 1), ("beside an image that isn't drawn", undrawn, 1), ("unused", "", 0)] {
+        let (d, w) = open_in(&dir, &format!("{}{beside}", filtered_by_image(r#"<feImage href="img/a.tif"/>"#, uses)));
+        assert_eq!(kept_filters(&d).len(), uses, "{what}");
+        let lost: Vec<&str> = w.iter().map(String::as_str).filter(|w| vectorcraft_svg::is_loss(w)).collect();
+        assert_eq!(lost, vec!["extra channels of TIFF images aren't shown"; uses], "{what}: {w:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A filter holds a BigTIFF file that it links to, as it holds a TIFF.
+#[test]
+fn a_filter_holds_a_bigtiff_file() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+
+    let img = Image::from_raw(2, 1, ChannelLayout::Rgb, SampleType::U8, vec![10, 200, 30, 10, 200, 30]).unwrap();
+    let dir = folder("filterbigtiff");
+    for big in [false, true] {
+        let tif = encode(&img, Format::Tiff, &EncodeOptions { tiff_bigtiff: big, ..Default::default() }).unwrap();
+        std::fs::write(dir.join("img").join("a.tif"), tif).unwrap();
+        let (d, w) = open_in(&dir, &filtered_by_image(r#"<feImage href="img/a.tif"/>"#, 1));
+        assert_eq!(w, ["images linked from filters are embedded in the document: img/a.tif"], "BigTIFF: {big}");
+        assert_eq!(kept_filters(&d).len(), 1, "BigTIFF: {big}");
+        assert_pixel(&render_artboard(&d), 10, 10, [10, 200, 30, 255], 12);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The filter of an object that a `<use>` shows from another SVG file holds the PNG file that its
 /// `<feImage>` links to, from the folder of that other file: the document draws it, also saved and opened
 /// again without the files, and a warning names the PNG file. A link that leads to no file from there is
@@ -1817,6 +1871,32 @@ fn files_in_the_filters_of_many_objects_share_a_limit() {
     symbol.art.walk(&mut |n| filters += n.appearance.effects.iter().filter(|e| e.id == vectorcraft_effects::SVG_FILTER).count());
     assert_eq!(filters, 1);
     assert_eq!(art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count(), most + 2);
+}
+
+/// The uses of a symbol whose art passes the limit of the filters' files stay instances of it: each has the
+/// filters that fitted when the symbol was made, all or some of them left out.
+#[test]
+fn a_symbol_made_past_the_filter_file_limit_keeps_its_instances() {
+    let dir = folder("filterpastsymbol");
+    let picture = noise(90);
+    std::fs::write(dir.join("img").join("a.png"), &picture).unwrap();
+    let url = "data:image/png;base64,".len() + picture.len().div_ceil(3) * 4;
+    let most = (64 << 20) / url;
+    let tile: String = (0..2).map(|i| format!(r#"<rect y="{}" width="50" height="50" filter="url(#f)"/>"#, i * 60)).collect();
+    let symbol = format!(r#"<symbol id="tile" overflow="visible">{tile}</symbol>"#);
+    let uses = r##"<use xlink:href="#tile"/>"##.repeat(3);
+    for fitting in [0, 1] {
+        let before = filtered_by_image(r#"<feImage href="img/a.png"/>"#, most - fitting);
+        let (d, w) = open_in(&dir, &format!("{symbol}{before}{uses}"));
+        let [symbol] = &d.symbols[..] else { panic!("one symbol is made") };
+        let mut filters = 0;
+        symbol.art.walk(&mut |n| filters += n.appearance.effects.iter().filter(|e| e.id == vectorcraft_effects::SVG_FILTER).count());
+        assert_eq!(filters, fitting);
+        let instances = art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        assert_eq!(instances, 3, "{fitting}");
+        assert_eq!(left_out(&w), ["images linked from filters were left out: a filter shows only the images it holds"]);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The patterns and symbols that are first shown by a use of a symbol that comes in as plain art count

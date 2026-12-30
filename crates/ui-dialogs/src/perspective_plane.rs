@@ -23,7 +23,8 @@ const OPENING_DOCUMENT: &str = "__openingDocument";
 const OPENING_REVERTS: &str = "__openingReverts";
 
 /// What becomes of the objects on the plane: (`objects` value, label).
-const OBJECTS: [(&str, &str); 3] = [("none", "Do Not Move"), ("move", "Move All Objects"), ("copy", "Copy All Objects")];
+const OBJECTS: [(&str, &str); 3] =
+    [("none", tl_later!("Do Not Move")), ("move", tl_later!("Move All Objects")), ("copy", tl_later!("Copy All Objects"))];
 
 /// The dialog's title: the plane it moves.
 fn title(plane: Plane) -> String {
@@ -37,7 +38,7 @@ fn title(plane: Plane) -> String {
 
 /// The rows: the location (stored in points, shown in the general unit) and what becomes of the objects.
 fn params(lengths: LengthUnits) -> Vec<Param> {
-    let objects = OBJECTS.iter().map(|(v, l)| (v.to_string(), (*l).into())).collect();
+    let objects = OBJECTS.iter().map(|(v, l)| (v.to_string(), tl!(*l).into())).collect();
     vec![
         Param::number("location", tl!("Location:"), 0.0, 1.0, 3).length(lengths),
         Param::new("objects", "", ParamKind::radio(objects, Some("none".into()))),
@@ -48,10 +49,14 @@ fn build<'a>(title: &str, lengths: LengthUnits, _fields: &'a mut DialogFields) -
     ParamDialog::new(KIND, title.to_string(), params(lengths))
 }
 
-/// Open the options of `plane` (`{plane}`; default the active plane), filled in with its location.
+/// Open the options of `plane` (the active plane by default), filled in with its location.
+/// Returns an error when the document's grid can't be read.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let state = app.session().active().ok_or("no document")?;
     let (document, reverts) = (state.uid, state.reverts);
+    if let Some(cause) = PerspectiveGrid::unreadable(&state.doc) {
+        return Err(cause);
+    }
     let g = PerspectiveGrid::current(&state.doc);
     let plane = match p.get("plane").and_then(Value::as_str) {
         Some(s) => Plane::parse(s).ok_or("plane must be left, right or ground")?,

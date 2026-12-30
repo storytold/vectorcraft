@@ -244,6 +244,21 @@ mod tests {
         Node::new(NodeId(100), NodeKind::Group { children: vec![mask.clone(), square(101, -2000.0, -2000.0, 4000.0)], clip: true })
     }
 
+    /// Of a nested clip group only the clipping path shapes a region, below its art or above it.
+    #[test]
+    fn a_nested_clip_group_is_read_by_its_clipping_path_wherever_it_lies() {
+        let mut mask = (*square(102, 0.0, 0.0, 40.0)).clone();
+        mask.set_clipping_path(true);
+        let mut nested = clip(&Arc::new(mask));
+        for on_top in [false, true] {
+            if on_top {
+                nested.children_mut().unwrap().reverse();
+            }
+            let holds = |id: u64| nested.live_clip_source_has(&|n: &Node| n.id == NodeId(id));
+            assert_eq!((holds(102), holds(101)), (true, false), "the clipping path on top: {on_top}");
+        }
+    }
+
     /// The box of the region `mask` clips to, in the axes `to` takes the page to.
     fn region(mask: &Node, to: Affine) -> Option<Rect> {
         mask.clip_shapes(None).into_iter().map(|(path, _)| (to * path).bounding_box()).reduce(|a, b| a.union(b))
@@ -556,7 +571,7 @@ mod tests {
             Node::new(NodeId(3), NodeKind::Blend { children: vec![square(4, 0.0, 0.0, 20.0), square(5, 50.0, 0.0, 20.0)], spec: Box::new(spec) });
         let mut bent = envelope(vec![square(6, 0.0, 0.0, 20.0)]);
         if let NodeKind::Envelope { kind, .. } = &mut bent.kind {
-            **kind = EnvelopeKind::TopObject { path: outline(796), corners: None };
+            **kind = EnvelopeKind::TopObject { path: outline(796), corners: None, axes: None };
         }
         for (what, n, objects) in [("type", wrapped, 1), ("a path", cut, 1), ("a blend", blend, 3), ("an envelope", bent, 2)] {
             assert_eq!(held_size(&n), 800 + objects, "{what}");

@@ -392,11 +392,12 @@ fn an_instance_too_deep_to_draw_is_left_out_with_a_warning() {
     assert_eq!(written(99), (0, true));
 }
 
-/// An instance with rounded corners linked to a graphic style with a long name is no copy itself, so its
-/// style's name takes none of the room for copies of art: it is written with the style, without the
-/// limit's warning, where a copy with such a name wouldn't fit.
+/// An instance with rounded corners linked to a graphic style with a long name stays live with its style,
+/// without the limit's warning, where its rounded art fits and a copy with such a name wouldn't: the
+/// name, like the instance, is no part of the copy of art in its drawn look. Without room for the art,
+/// the style goes with it, with the limit's warning.
 #[test]
-fn an_instance_whose_styles_name_does_not_fit_a_copy_is_written_with_the_style() {
+fn an_instances_long_style_name_takes_no_room_from_its_rounded_art() {
     // GUARDS: the instance was left out, though its art fits.
     let mut doc = Document::new(400.0, 100.0);
     let leaf = polygon(&mut doc, 4);
@@ -418,6 +419,7 @@ fn an_instance_whose_styles_name_does_not_fit_a_copy_is_written_with_the_style()
     };
     assert_eq!(written(writer::MAX_COPIED_ANCHORS), (1, 0, false));
     assert_eq!(written(99), (1, 0, false));
+    assert_eq!(written(1), (0, 0, true));
 }
 
 /// The limit holds 400 copies of a path of 10,000 anchors and 40 of one of 100,000, and 300 copies of
@@ -876,6 +878,34 @@ fn one_repeat_of_a_pattern_counts_the_copies_in_it() {
     }
 }
 
+/// Type with a pattern whose repeat has no room for its anchors has tiles written a few times in a save,
+/// not again for each type object: neither that repeat nor the tile of a hidden pattern under it.
+#[test]
+fn a_repeat_past_the_anchor_limit_isnt_written_for_each_type_object() {
+    let save = |count: usize| {
+        let mut doc = tiled_document(200.0, 40.0 + 20.0 * count as f64, &["Dots", "Rows"]);
+        let art = polygon(&mut doc, 50);
+        doc.patterns[1] = vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 40.0, 40.0),
+            tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+            ..vectorcraft_doc::PatternDef::new("Rows", vec![Arc::new(art)])
+        };
+        for i in 0..count {
+            let mut n = label(&mut doc, 10.0, 20.0 + 20.0 * i as f64, "Rows");
+            let hidden = AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(patterned("Dots", Affine::IDENTITY)) });
+            n.appearance = Appearance { items: vec![hidden, tiled_fill("Rows", Affine::IDENTITY)], ..Appearance::default() }.into();
+            put(&mut doc, n);
+        }
+        writer::TILES_WRITTEN.set(0);
+        let out = with_copied_anchors(100, || export_ai_editing(&doc, &opts()).unwrap());
+        assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+        writer::TILES_WRITTEN.get()
+    };
+    let few = save(2);
+    assert!((1..=4).contains(&few), "{few}");
+    assert_eq!(save(8), few);
+}
+
 /// The small members of a pattern's tiles go on being written, for as long as there is room for them,
 /// when a member of 40 squares in one path has no room: the dots take up most of the room.
 #[test]
@@ -940,6 +970,35 @@ fn instances_cut_away_leave_no_others_out() {
     let (anchors, left_out) = anchors_written(&with_copied_anchors(150, || export_ai_editing(&doc, &opts()).unwrap()));
     assert!(anchors.iter().sum::<usize>() >= 100 && !left_out, "{anchors:?}, left out: {left_out}");
     assert_eq!(writer::INSTANCES_PLACED.with(std::cell::Cell::get), 3);
+}
+
+/// Whether a clipping object cuts an instance away is told by where its symbol's 9-slice guides put the
+/// art, by the box they cut before the art's effects.
+#[test]
+fn a_nine_slice_instance_is_cut_away_by_the_box_of_the_art_before_its_effects() {
+    // The instance draws from -10 to 50 across. Guides that cut the box of the larger art would put it
+    // from -20 to 60.
+    let placed = |x: f64| {
+        let mut doc = Document::new(400.0, 100.0);
+        let polygon = polygon(&mut doc, 100);
+        add_symbol(&mut doc, "Polygon", polygon);
+        let mut leaf = square(&mut doc, Rect::new(0.0, 0.0, 20.0, 20.0), Color::BLACK);
+        leaf.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": 10.0}))];
+        add_symbol(&mut doc, "Leaf", leaf);
+        doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        // As many anchors are made as may be written before the last instance is looked at.
+        let mut members: Vec<Node> = (0..2).map(|_| isolated(&mut doc, "Polygon", 100.0)).collect();
+        let mut sliced = instance(&mut doc, "Leaf", Affine::scale_non_uniform(2.0, 1.0));
+        sliced.isolate = true;
+        members.push(sliced);
+        let members = group(&mut doc, members, false);
+        let cut = cut_by_a_group(&mut doc, &[Rect::new(x, 5.0, x + 2.0, 15.0)], members);
+        put(&mut doc, cut);
+        writer::INSTANCES_PLACED.with(|c| c.set(0));
+        with_copied_anchors(150, || export_ai_editing(&doc, &opts()).unwrap());
+        writer::INSTANCES_PLACED.with(std::cell::Cell::get)
+    };
+    assert_eq!([placed(45.0), placed(54.0)], [3, 2], "the art reaches the first square and not the second");
 }
 
 /// Brushed strokes that a clipping object cuts away whole don't use up the pieces that may be made: a

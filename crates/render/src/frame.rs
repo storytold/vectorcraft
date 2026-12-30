@@ -149,8 +149,15 @@ pub(crate) fn art_in_view(n: &Arc<Node>, view: Affine) -> ArtInView {
 
 /// The [`ArtInTypeGrid`] of `n` drawn through `view`.
 pub(crate) fn art_in_type_grid(n: &Arc<Node>, view: Affine) -> ArtInTypeGrid {
+    let (linear, phase) = type_grid(view);
+    (Arc::as_ptr(n) as usize, linear.map(f64::to_bits), phase)
+}
+
+/// The linear coefficients of `view`, and its [`type_phase`]: views with equal ones put type on the
+/// same whole pixels.
+pub(crate) fn type_grid(view: Affine) -> ([f64; 4], [i64; 2]) {
     let [a, b, c, d, _, _] = view.as_coeffs();
-    (Arc::as_ptr(n) as usize, [a, b, c, d].map(f64::to_bits), type_phase(view))
+    ([a, b, c, d], type_phase(view))
 }
 
 /// Where `view` puts the document's origin between whole pixels, in steps of 2^-30 pixels.
@@ -218,10 +225,10 @@ pub(crate) type PiecesEntry = (Arc<Node>, Arc<[Vec<Rect>]>, crate::fx::LiveBrush
 /// the pattern tiles in it.
 pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>, FxArtWarnings);
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct FxArtWarnings {
     pub(crate) lobes: bool,
-    pub(crate) uncut: u64,
+    pub(crate) export: crate::paint::DrawWarnings,
     /// The pattern tiles painted to make the art (Vector Halftone's dots).
     pub(crate) nesting: crate::pattern::Nesting,
 }
@@ -287,10 +294,12 @@ pub(crate) struct TypeEdgeEntry {
     /// The pattern tiles in these pixels.
     pub(crate) nesting: crate::pattern::Nesting,
     pub(crate) image: Arc<Pixmap>,
+    /// The made art that each reuse of these pixels counts again ([`Renderer::made_art`]).
+    pub(crate) made: u64,
     /// The contour gradients that each reuse of these pixels counts again.
     pub(crate) contours: crate::contour::ContourCounts,
-    /// How many Rasterize band fallbacks each reuse of these pixels reports.
-    pub(crate) rasterize_band_fallbacks: u64,
+    /// Export warnings that each reuse of these pixels reports.
+    pub(crate) warnings: crate::paint::DrawWarnings,
     /// Source pixels planned for the Rasterize bands of the pattern tiles in these pixels.
     pub(crate) band_pixels: fx::BandPixels,
 }
@@ -542,6 +551,14 @@ impl Frame<'_> {
         self.px * self.coarser
     }
 
+    /// This frame for art that is drawn through `map`, which does not flatten it.
+    pub(crate) fn placed_by(&self, map: Affine) -> Self {
+        // A pixel's size in document units through the view and the map, measured as a frame
+        // measures it from its view.
+        let px = self.px / map.determinant().abs().sqrt();
+        Self { view: self.view * map, visible: map.inverse().transform_rect_bbox(self.visible), px, output: self.output * map, ..*self }
+    }
+
     pub(crate) fn source_symbol(&self, name: &str) -> Option<&vectorcraft_doc::Symbol> {
         let symbols = self.unseparated?;
         #[cfg(test)]
@@ -713,6 +730,16 @@ impl Frame<'_> {
         #[cfg(test)]
         OFFSCREEN_PIXELS.with(|n| n.set(n.get() + u64::from(w) * u64::from(h)));
         let mut ctx = single_threaded_context(w, h);
+        ctx.set_aliasing_threshold(self.opts.anti_alias.threshold());
+        ctx
+    }
+
+    /// [`Self::offscreen_context`] that rasterizes on `threads` threads, for art drawn apart from the
+    /// frame's own multithreaded context.
+    pub(crate) fn threaded_context(&self, w: u16, h: u16, threads: u16) -> RenderContext {
+        #[cfg(test)]
+        OFFSCREEN_PIXELS.with(|n| n.set(n.get() + u64::from(w) * u64::from(h)));
+        let mut ctx = RenderContext::new_with(w, h, vello_cpu::RenderSettings { num_threads: threads, ..Default::default() });
         ctx.set_aliasing_threshold(self.opts.anti_alias.threshold());
         ctx
     }

@@ -14,6 +14,7 @@ use vectorcraft_format::{PREVIEW_SIDE, SaveOptions};
 
 use super::super::links::LinkBase;
 use super::super::{EngineError, Result, bad};
+use super::reader::{Native, Read, Reading, Source};
 use super::{Encoded, Format, FormatOption, Note};
 
 /// The options `document.save` and the native encoder read.
@@ -159,6 +160,19 @@ pub(super) struct Extras {
     pdf: bool,
 }
 
+/// Reads a native file: its JSON, then each image and profile after it into a buffer of its own.
+pub(super) fn read(file: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
+    let (mut doc, info, mut warnings) = super::load::decode_native(file)?;
+    super::wait_for_native_type_fonts(&doc);
+    warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
+    let native = Native {
+        pdf_compatible: info.pdf_compatible,
+        has_preview: info.has_preview,
+        old: info.is_old() || super::extension(reading.name) == vectorcraft_format::LEGACY_EXTENSION,
+    };
+    Ok(Read { native: Some(native), ..Read::of(doc, warnings) })
+}
+
 /// The options in `p` for saving `doc`, checked, with the profiles to embed (the preview and PDF
 /// are left to [`encode`]).
 pub(super) fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(SaveOptions, Extras)> {
@@ -217,9 +231,23 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
     Ok(Encoded::one_with_notes(out, warnings.into_iter().map(Note::loss).collect()))
 }
 
+/// `doc` as a file in the native format `f` holds it: without its edit modes, and for a template
+/// flagged so that opening it starts a new untitled document.
+fn document_for<'a>(doc: &'a Document, f: &Format) -> Cow<'a, Document> {
+    let doc = doc.without_edit_modes();
+    if f.id != "template" {
+        return doc;
+    }
+    let mut template = doc.into_owned();
+    template.template = true;
+    Cow::Owned(template)
+}
+
 /// [`encode`], written to `w` as it is made ([`vectorcraft_format::save_to`]: give it a buffered
 /// writer) → its warnings.
 pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>, w: impl std::io::Write) -> Result<Vec<String>> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let doc = &*document_for(doc, f);
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
     // Include Linked Files keeps placed documents' files; older versions get their art. Without it a
     // linked image is saved as a link with its preview whether or not its file is found.
@@ -249,14 +277,12 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
     let native = match full {
         Cow::Owned(full) if so.include_linked && so.version >= vectorcraft_format::PLACED_SINCE => {
             // Include available bytes without replacing missing, relinkable placed objects.
-            let mut original = doc.clone();
-            original.images = full.images;
-            Cow::Owned(original)
+            Cow::Owned(crate::cmd::place::document::with_files_of(doc, &full))
         }
         other => other,
     };
     // Without an Export for Screens folder outside the read roots.
-    let native = super::access::with_readable_settings_folder(&native);
+    let native = super::access::for_native_file(&native, so.include_linked);
     so.pretty = so.pretty_fits(&native);
     let limited = vectorcraft_format::save_to(&native, &so, w).map_err(|e| bad(cmd, e.to_string()))?;
     warnings.extend(limited_warnings(limited).into_iter().map(str::to_owned));
@@ -351,16 +377,14 @@ pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions, base: LinkB
             (Cow::Owned(full), warnings) => {
                 // Include available files, retaining placed objects even when their files
                 // are missing. Only drawn output substitutes unlinked preview images.
-                let mut original = doc.clone();
-                original.images = full.images;
-                (Cow::Owned(original), warnings)
+                (Cow::Owned(crate::cmd::place::document::with_files_of(doc, &full)), warnings)
             }
         }
     } else {
         (Cow::Borrowed(doc), Vec::new())
     };
     // Without an Export for Screens folder outside the read roots.
-    let native = super::access::with_readable_settings_folder(&native);
+    let native = super::access::for_native_file(&native, so.include_linked);
     let bytes = vectorcraft_format::save_with(&native, so).map_err(|e| bad(cmd, e.to_string()))?;
     Ok((bytes, warnings))
 }

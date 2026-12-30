@@ -11,6 +11,7 @@ use craft_geom::{Affine, Rect};
 use vectorcraft_doc::{MaskId, Node, OpacityMask};
 use vello_cpu::RenderContext;
 
+use crate::made_art::MadeArt;
 use crate::{Frame, Renderer, group};
 
 /// The most bytes of mask values one clipping path keeps while its parts are drawn, unless a single
@@ -39,6 +40,8 @@ struct KeptMask {
     work: u64,
     values: Option<Vec<u8>>,
     failure: Option<MaskFailure>,
+    /// The frame's counts of made art once the mask was drawn ([`Renderer::count_kept_made`]).
+    made: MadeArt,
 }
 
 /// The image failures of a discarded shared drawing.
@@ -141,8 +144,14 @@ impl Renderer {
         shared
     }
 
-    /// Draw `part` of what a clipping path paints, whose parts share the masks in `shared`.
+    /// Draw `part` of what a clipping path paints, whose parts share the masks in `shared`. It is dimmed
+    /// when the clipping path is art around the isolated object.
     pub(crate) fn draw_clip_part(&mut self, ctx: &mut RenderContext, f: &Frame, part: &Arc<Node>, shared: &mut SharedMasks, source: Option<&Node>) {
+        self.dimmed_around(ctx, f, part, &mut |r, c, fr| r.draw_clip_part_now(c, fr, part, shared, source));
+    }
+
+    /// [`Self::draw_clip_part`] past isolation mode's dimming.
+    fn draw_clip_part_now(&mut self, ctx: &mut RenderContext, f: &Frame, part: &Arc<Node>, shared: &mut SharedMasks, source: Option<&Node>) {
         std::mem::swap(&mut self.shared_masks, shared);
         if let Some(source) = source.filter(|_| crate::fx::draws_type_rows(part)) {
             let art = crate::frame::SourceArt::new(source);
@@ -181,8 +190,12 @@ impl Renderer {
         let Some((area, x, y)) = self.shared_masks.place(id, f, w, h) else { return self.mask_values(f, m, w, h) };
         let part = |values: &[u8]| cropped(values, usize::from(area.w), (x, y), (w, h));
         let (work, own, failure) = if let Some(mask) = self.shared_masks.kept.get(&id) {
-            (mask.work, mask.values.as_deref().map(part), mask.failure.clone())
+            let found = (mask.work, mask.values.as_deref().map(part), mask.failure.clone());
+            let made = mask.made;
+            self.count_kept_made(made);
+            found
         } else {
+            let made = self.made_art();
             let before = self.masks_drawn;
             let image_left_out = self.image_left_out;
             let decodes = crate::paint::DecodeMark::now();
@@ -194,6 +207,7 @@ impl Renderer {
             let failure = if values.is_none() && work > 0 {
                 let failure = MaskFailure { decodes: decodes.take(), patterns: crate::pattern::images_left_out() - patterns };
                 self.image_left_out = image_left_out;
+                self.set_made_art(made);
                 crate::pattern::restore_images_left_out(patterns);
                 if matches!(self.rasterize_band, Some(crate::RasterizeBand::Rejected)) {
                     self.rasterize_band = band;
@@ -203,7 +217,8 @@ impl Renderer {
                 None
             };
             if !crate::effects::render_allowance::refused() {
-                self.shared_masks.keep(id, KeptMask { work, values, failure: failure.clone() });
+                let made = self.made_art();
+                self.shared_masks.keep(id, KeptMask { work, values, failure: failure.clone(), made });
             }
             (work, own, failure)
         };
@@ -241,15 +256,16 @@ mod tests {
     fn the_masks_that_took_the_most_work_are_kept() {
         let arts: Vec<Arc<Node>> = (0..4).map(|i| Arc::new(Node::group(vectorcraft_doc::NodeId(i), vec![]))).collect();
         let [a, b, c, d] = [&arts[0], &arts[1], &arts[2], &arts[3]].map(id);
+        let mask = |work, values| KeptMask { work, values, failure: None, made: MadeArt::default() };
         let mut shared = SharedMasks::default();
-        shared.keep(a, KeptMask { work: 1, values: Some(vec![0; KEPT_BYTES + 1]), failure: None });
+        shared.keep(a, mask(1, Some(vec![0; KEPT_BYTES + 1])));
         assert!(shared.kept.contains_key(&a), "one mask is kept whatever its size");
-        shared.keep(b, KeptMask { work: 1, values: Some(vec![0; 8]), failure: None });
+        shared.keep(b, mask(1, Some(vec![0; 8])));
         assert!(!shared.kept.contains_key(&b) && shared.kept.contains_key(&a), "no more work than the mask kept");
-        shared.keep(c, KeptMask { work: 5, values: Some(vec![0; KEPT_BYTES]), failure: None });
+        shared.keep(c, mask(5, Some(vec![0; KEPT_BYTES])));
         assert!(!shared.kept.contains_key(&a) && shared.kept.contains_key(&c), "more work makes room");
         assert_eq!(shared.bytes, KEPT_BYTES);
-        shared.keep(d, KeptMask { work: 1, values: None, failure: None });
+        shared.keep(d, mask(1, None));
         assert!(shared.kept.contains_key(&d), "a mask with no values takes no room");
         assert_eq!((shared.bytes, shared.by_work.len()), (KEPT_BYTES, 2));
     }

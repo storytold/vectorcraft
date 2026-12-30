@@ -12,6 +12,7 @@ use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fontfiles::uses_font;
 use vectorcraft_engine::file_access::{AutomationRoots, confine};
+use vectorcraft_engine::font_export::{KEY, UNREADABLE_SETTINGS};
 use vectorcraft_engine::font_install::{Caller, Cancel, INSTALL, OwnFonts, REMOVE};
 use vectorcraft_text::FontDb;
 
@@ -142,6 +143,22 @@ fn refusals(dir: &Path) {
     assert!(taken.contains("Another installed font uses this family name"), "{taken}");
     let unknown = error(&mut s, INSTALL, &json!({"format": "otf"}));
     assert!(unknown.contains("format"), "{unknown}");
+    // Saved settings that cannot be read give no style, so a removal that needs it takes nothing out.
+    let mut unread = drawing(dir, "Kept Proof");
+    let doc = Arc::make_mut(&mut unread.doc_mut().unwrap().doc);
+    doc.unknown.insert(KEY.into(), json!({"family": "Kept Proof", "margin": "wide", "features": {"style": "bold"}}));
+    for params in [json!({}), json!({"family": "kept proof"})] {
+        let refused = error(&mut unread, REMOVE, &params);
+        assert!(refused.contains(UNREADABLE_SETTINGS), "{refused}");
+    }
+    let other_style = error(&mut unread, REMOVE, &json!({"family": "Kept Proof", "style": "bold"}));
+    assert!(other_style.contains("not installed"), "{other_style}");
+    let other = error(&mut unread, REMOVE, &json!({"family": "Other Proof"}));
+    assert!(other.contains("not installed"), "{other}");
+    let doc = Arc::make_mut(&mut unread.doc_mut().unwrap().doc);
+    doc.unknown.insert(KEY.into(), json!({"family": 5}));
+    let other = error(&mut unread, REMOVE, &json!({"family": "Other Proof"}));
+    assert!(other.contains("not installed"), "{other}");
     // The store is outside the automation roots.
     for (id, params) in [(INSTALL, json!({"margin": 90})), (REMOVE, json!({}))] {
         let refused = confine(Some(&AutomationRoots::none()), || error(&mut s, id, &params));

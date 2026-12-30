@@ -172,6 +172,8 @@ impl Builder<'_> {
         self.claim_frame(group);
         let current = group.or_else(|| self.current_group());
         self.marked.push((group, current));
+        // A tagged file marks some layers' forms as artifacts inside the optional content.
+        self.layer_begins |= self.aligned && self.scan.layer_forms.contains(&at);
     }
 
     /// The object just filled with the path `bp` itself, unstroked, in the same optional content group and
@@ -439,7 +441,7 @@ impl Builder<'_> {
                 };
                 let px = match alpha {
                     _ if white => {
-                        let a = alpha.map(|a| resize_alpha(&a, w, h)).unwrap_or_else(|| vec![255; (w * h) as usize]);
+                        let a = alpha.map(|a| resize_alpha(&a, w, h)).unwrap_or_else(|| vec![255; w as usize * h as usize]);
                         (a.into_iter().flat_map(|a| [255, 255, 255, a]).collect(), ChannelLayout::Rgba)
                     }
                     // An opaque image's samples are encoded as they are.
@@ -715,6 +717,15 @@ impl<'a> Device<'a> for Builder<'_> {
             let clips = self.clips.len();
             self.open_groups.layerless.push(clips);
             self.push_transparency_group(1.0, None, craft::pdf::interpret::BlendMode::Normal);
+        }
+        // The box of a layer that this app wrote ends at the page, where the art in it can go on: it
+        // cuts none of that art.
+        if self.nested == 0 && std::mem::take(&mut self.layer_begins) {
+            self.flush();
+            self.clips.push((self.clipped_view(), false));
+            self.stack.push(Frame::new(FrameKind::Skip));
+            self.clip_pair = Default::default();
+            return;
         }
         let area = self.clipped_view().intersect(path.bounding_box());
         let around = self.frame_len();
@@ -1042,6 +1053,24 @@ impl<'a> Device<'a> for Builder<'_> {
         self.pop_frame();
     }
 
+    fn push_fill_stroke_group(&mut self, mask: Option<SoftMask<'a>>, blend_mode: craft::pdf::interpret::BlendMode) {
+        self.fill_stroke_blends.push(self.next_blend());
+        self.push_transparency_group(1.0, mask, blend_mode);
+        self.set_knockout();
+    }
+
+    /// The interpreter sets no blend mode for what an uncolored Type 3 glyph draws next, so the one from before the
+    /// group comes back here.
+    fn pop_fill_stroke_group(&mut self) {
+        self.pop_transparency_group();
+        if let Some(blend) = self.fill_stroke_blends.pop()
+            && blend != self.next_blend()
+            && !self.waits(0, || Change::Blend(blend))
+        {
+            self.use_blend(blend);
+        }
+    }
+
     fn begin_marked_content(&mut self, tag: &[u8], _mcid: Option<i32>) {
         if self.nested > 0 {
             return;
@@ -1054,6 +1083,8 @@ impl<'a> Device<'a> for Builder<'_> {
         if self.nested > 0 {
             return;
         }
+        // The layer's form was not drawn.
+        self.layer_begins = false;
         // The span's glyphs are all known: its replacement goes to the lines and styles they cover.
         if self.actual.ending() {
             self.place_span();
@@ -1080,7 +1111,6 @@ impl<'a> Device<'a> for Builder<'_> {
         if self.nested > 0 {
             return;
         }
-        self.marked_round.push(self.marked.len());
         self.begin_marked(Mark::xobject(xobject));
     }
 
@@ -1088,16 +1118,11 @@ impl<'a> Device<'a> for Builder<'_> {
         if self.nested > 0 {
             return;
         }
-        let Some(round) = self.marked_round.pop() else { return };
-        // Its art is finished here, also that of a sequence its content leaves open.
-        if self.marked.iter().skip(round).any(|(group, _)| group.is_some()) {
+        // The interpreter has ended the sequences its content leaves open. Its art is finished here.
+        if self.marked.last().is_some_and(|(group, _)| group.is_some()) {
             self.flush();
         }
-        // One level ends with it. The sequences still open past that one end with their `EMC`, and the
-        // art after it is on the layer of the art round it.
-        self.marked.truncate(self.marked.len().saturating_sub(1).max(round));
-        let current = round.checked_sub(1).and_then(|i| self.marked.get(i)).and_then(|(_, current)| *current);
-        self.marked.iter_mut().skip(round).for_each(|open| *open = (None, current));
+        self.marked.pop();
     }
 
     fn actual_text(&mut self, text: &[u8]) {

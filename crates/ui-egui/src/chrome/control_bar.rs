@@ -299,6 +299,8 @@ pub(super) struct SnapChecks {
     options: smart_guides::States,
     /// The place in [`smart_guides::ANGLE_SETS`] of the construction guides' angles.
     angle_set: usize,
+    /// The rotation steps in use ([`smart_guides::steps`]).
+    steps: [f64; 2],
     /// The current document has a marked size and the snap to it is on, so Clear Size Reference has something to turn
     /// off. A reset or an import of the preferences can turn the snap off and leave the mark.
     snaps_to_marked_size: bool,
@@ -331,6 +333,7 @@ impl SnapChecks {
         SnapChecks {
             options: smart_guides::states(prefs),
             angle_set: smart_guides::angle_set(prefs),
+            steps: smart_guides::steps(prefs),
             snaps_to_marked_size: prefs.snap_to_size_reference && app.session.active().is_some_and(|st| st.has_size_reference()),
             smart_guides: view.smart_guides,
             snap_to_point: view.snap_to_point,
@@ -364,8 +367,8 @@ fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, params: &Value, ui: &Ui) -> M
     }
 }
 
-/// Shows the rows of the options of `group`, with their icons while `icons`, and the angles under Construction Guides;
-/// returns the command and params of the one that ran.
+/// Shows the rows of the options of `group`, with their icons while `icons`, the angles under Construction Guides and the
+/// rotation steps ([`smart_guides::step_under`]); returns the command and params of the one that ran.
 fn option_rows(group: Group, icons: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
     let mut ran = None;
     for (i, option) in smart_guides::of_group(group) {
@@ -377,7 +380,38 @@ fn option_rows(group: Group, icons: bool, checks: &SnapChecks, ui: &mut Ui) -> O
         if option.id == smart_guides::CONSTRUCTION {
             ran = angle_rows(checks.options[i], checks, ui).or(ran);
         }
+        if let Some(step) = smart_guides::step_under(option.id) {
+            // The ticks' step has nothing to space while the ticks are off.
+            let enabled = step.id != smart_guides::TICK_STEP || checks.options[i];
+            ran = step_rows(step, enabled, checks, ui).or(ran);
+        }
     }
+    ran
+}
+
+/// Shows the submenu of `step`: the ready steps, the one in use checked, and the row that asks for another. Its row is
+/// dimmed unless `enabled`. Returns the command and params of the row chosen.
+fn step_rows(step: &'static smart_guides::StepOption, enabled: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+    let label = tl!(step.label);
+    let in_use = smart_guides::STEPS.iter().position(|s| s.id == step.id).map(|i| checks.steps[i]);
+    let head = MenuItem::submenu(label).enabled(enabled).tooltip(step.tip(checks.smart_guides)).show(ui);
+    let mut ran = None;
+    Menu::show_submenu_for(ui, label, head, |ui, _| {
+        for (name, degrees) in smart_guides::STEP_CHOICES {
+            let on = in_use.is_some_and(|step| smart_guides::same_step(step, f64::from(degrees)));
+            // The rows dim too when the ticks go off while the submenu is open.
+            let row = MenuItem::new(tl!(name)).check(on).enabled(enabled);
+            let params = json!({ "angle": degrees });
+            if with_shortcut(row, step.id, &params, ui).show(ui).ran {
+                ran = Some((step.id, params));
+            }
+        }
+        Divider::horizontal().show(ui);
+        let other = MenuItem::new(tl!(step.other)).enabled(enabled);
+        if with_shortcut(other, step.id, &json!({}), ui).show(ui).ran {
+            ran = Some((step.id, json!({})));
+        }
+    });
     ran
 }
 
@@ -1053,10 +1087,10 @@ fn document_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     group(ui, rank::DETAIL, |ui| setup |= Button::new(tl!("Document Setup")).show(ui).clicked());
     ranked(ui, rank::GROUP, |ui| preferences |= Button::new(tl!("Preferences")).show(ui).clicked());
     if setup {
-        app.run("file.documentSetup", json!({})).ok();
+        crate::panels::run_or_report(app, "file.documentSetup", json!({}));
     }
     if preferences {
-        app.run("edit.preferences", json!({})).ok();
+        crate::panels::run_or_report(app, "edit.preferences", json!({}));
     }
 }
 
@@ -1068,8 +1102,9 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
     let placement = control_bar_placement(&app.ui);
     let groups = &app.ui.control_bar_hidden_groups;
     let show_count = app.session.prefs.show_selection_count_in_control_bar;
+    let rules = crate::theme::panel_rules(&app.session.prefs);
     let Some(st) = app.session.active() else {
-        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone(), crate::i18n::current())));
+        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone(), rules, crate::i18n::current())));
     };
     let session = &app.session;
     let tool = session.tool_id();
@@ -1110,7 +1145,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
         "control-slot",
         (
             (st.uid, st.revision, st.reverts),
-            (placement, groups.clone(), show_count, ctx.input(|input| input.modifiers)),
+            (placement, groups.clone(), show_count, rules, ctx.input(|input| input.modifiers)),
             (tool, inputs::tool_options(app, ctx), session.select_similar, session.prefs.interpolate_control_points),
             inputs::editing(app, ctx),
             inputs::alignment(app),
@@ -1152,7 +1187,8 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut picked = None;
     // PLAN: Crop Image's Apply and Cancel are `Bar::commit_cancel`, but chrome-w10's `control_bar_options(app, ui)`
     // takes no bar to put them on; chrome-w10 draws them as members.
-    let mut bar = Bar::new(tl!("Control"), BarKind::Options).gap(Gap::Tight).trailing(|ui, _| panel_menu(ui, &menu_rows, &mut picked));
+    let rules = crate::theme::panel_rules(&app.session.prefs);
+    let mut bar = Bar::new(tl!("Control"), BarKind::Options).gap(Gap::Tight).rules(rules).trailing(|ui, _| panel_menu(ui, &menu_rows, &mut picked));
     if floating {
         bar = bar.surface(SurfaceKind::Floating);
     }

@@ -1166,6 +1166,7 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         "preserveAspectRatio",
         "overflow",
         "data-vc-blend",
+        "data-vc-glow-gain",
         "data-vc-face",
         // SVG Interactivity: event attributes, kept as text.
         "onclick",
@@ -1398,6 +1399,11 @@ fn handmade_pdf_with(content: &str, resources: &str, media: &str, more: &[Vec<u8
 
 /// The PDF of the objects `objs` (numbered from 1, the catalog first).
 fn pdf_of(objs: &[Vec<u8>]) -> Vec<u8> {
+    pdf_of_with_xref(objs, false)
+}
+
+/// Writes the given objects with a classic cross-reference table or a cross-reference stream.
+fn pdf_of_with_xref(objs: &[Vec<u8>], stream: bool) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = vec![];
     for (i, o) in objs.iter().enumerate() {
@@ -1407,12 +1413,80 @@ fn pdf_of(objs: &[Vec<u8>]) -> Vec<u8> {
         out.extend_from_slice(b"\nendobj\n");
     }
     let xref = out.len();
+    if stream {
+        let own = offsets.len() + 1;
+        let size = own + 1;
+        out.extend_from_slice(
+            format!("{own} 0 obj\n<< /Type /XRef /Size {size} /Root 1 0 R /W [1 4 2] /Length {} >>\nstream\n", size * 7).as_bytes(),
+        );
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 255, 255]);
+        for offset in offsets.into_iter().chain([xref]) {
+            out.push(1);
+            out.extend_from_slice(&u32::try_from(offset).unwrap().to_be_bytes());
+            out.extend_from_slice(&[0, 0]);
+        }
+        out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        return out;
+    }
     out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
     for off in offsets {
         out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
     out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
     out
+}
+
+/// A two-page PDF with an uncompressed image of more than 1 MiB drawn only on the second page.
+fn pdf_for_picked_page(stream: bool) -> Vec<u8> {
+    let body = |dict: &str, data: &[u8]| [format!("<< {dict} /Length {} >>\nstream\n", data.len()).as_bytes(), data, b"\nendstream"].concat();
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_vec(),
+        body("", b"0 0 5 5 re f"),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 6 0 R /Resources << /XObject << /Im 7 0 R >> >> >>".to_vec(),
+        body("", b"q 50 0 0 50 0 0 cm /Im Do Q"),
+        body("/Type /XObject /Subtype /Image /Width 1100 /Height 1000 /ColorSpace /DeviceGray /BitsPerComponent 8", &vec![b'a'; 1_100_000]),
+    ];
+    pdf_of_with_xref(&objects, stream)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: config().cases.min(32), ..config() })]
+
+    /// Mutates the structure and image bytes of both types of on-disk PDF.
+    #[test]
+    fn pdf_mutated_picked_page_never_panics(
+        cut in prop::sample::select(vec![0usize, 0, 0, 1, 12, 64, 128]),
+        flips in prop::collection::vec((0usize..1536, any::<u8>()), 0..10),
+    ) {
+        use vectorcraft_engine::cmd::fileio::{OpenFile, ReadFrom, open_read, read_input_for_open};
+
+        let dir = vectorcraft_testkit::TempDir::new("pdf-picked-page-fuzz");
+        let path = dir.join("picked.pdf");
+        for stream in [false, true] {
+            let mut bytes = pdf_for_picked_page(stream);
+            let len = bytes.len();
+            for &(i, c) in &flips {
+                let at = match i {
+                    0..512 => i,
+                    512..1024 => len - 1024 + i,
+                    _ => len / 2 + i,
+                };
+                bytes[at] = c;
+            }
+            bytes.truncate(len - cut);
+            std::fs::write(&path, &bytes).unwrap();
+            let file = OpenFile::open(&path).unwrap();
+            let from = ReadFrom { path: Some(path.to_string_lossy().into_owned()), stamp: None };
+            survive(if stream { "mutated xref stream" } else { "mutated xref table" }, || {
+                let read = read_input_for_open("picked.pdf", file.into(), from, &json!({"page": 1}), false, false, false).ok()?;
+                let mut session = vectorcraft_engine::Session::new();
+                open_read(&mut session, read).ok()?;
+                Some((*session.doc().ok()?.doc).clone())
+            })?;
+        }
+    }
 }
 
 /// A file filling thousands of paths with function-based shadings, each a long PostScript
@@ -4684,7 +4758,20 @@ fn pict_of(ops: &[(u16, Vec<u8>)]) -> Vec<u8> {
     b
 }
 
-/// A picture with shapes, a region, text, a pattern and a packed pixel map.
+/// The data of a picture's `CompressedQuickTime` opcode: a 4 × 4 image at 1:1, in the QuickTime
+/// format `codec`, that holds `data`.
+fn quicktime(codec: &[u8; 4], depth: i16, data: &[u8]) -> Vec<u8> {
+    let matrix = be16(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x4000, 0]);
+    // The matte and its rectangle, the transfer mode, the source rectangle, accuracy and mask.
+    let place = be16(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 0, 0]);
+    let start = [be16(&[0, 86]), codec.to_vec(), vec![0; 24], be16(&[4, 4]), vec![0; 8], (data.len() as u32).to_be_bytes().to_vec()].concat();
+    let description = [start, vec![0; 34], be16(&[depth, -1])].concat();
+    let image = [vec![0; 2], matrix, place, description, data.to_vec()].concat();
+    [(image.len() as u32).to_be_bytes().to_vec(), image].concat()
+}
+
+/// A picture with shapes, one of them inverted and one in a mode that adds its color, a region,
+/// text, a pattern, a packed pixel map and QuickTime images.
 fn pict_sample() -> Vec<u8> {
     let region = [be16(&[36, 0, 0, 20, 20]), be16(&[0, 0, 20, 0x7FFF, 10, 10, 20, 0x7FFF, 20, 0, 10, 0x7FFF, 0x7FFF])].concat();
     let table = be16(&[0, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, -1]);
@@ -4716,10 +4803,18 @@ fn pict_sample() -> Vec<u8> {
         (0x0D, be16(&[12])),
         (0x28, [be16(&[80, 10]), vec![3], b"abc".to_vec()].concat()),
         (0x98, pixmap),
+        (0x33, be16(&[0, 0, 10, 10])),
+        (0x1F, be16(&[0x4000, 0x4000, 0x4000])),
+        (0x08, be16(&[41])),
+        (0x31, be16(&[0, 0, 10, 10])),
+        // One color; four units of two bytes a line; one color.
+        (0x8200, quicktime(b"rpza", 16, &[0xE1, 0, 0, 7, 0xA0, 0x7C, 0])),
+        (0x8200, quicktime(b"rle ", 16, &[&[0; 6][..], &[1, 0xFC, 0x7C, 0, 0xFF].repeat(4)].concat())),
+        (0x8200, quicktime(b"smc ", 8, &[0xE1, 0, 0, 6, 0x60, 255])),
     ])
 }
 
-/// The sample the mutations start from opens with art and an image.
+/// The sample the mutations start from opens with art and its images.
 #[test]
 fn the_pict_sample_opens() {
     let l = vectorcraft_engine::cmd::fileio::load("x.pct", &pict_sample()).unwrap();
@@ -4731,13 +4826,14 @@ fn the_pict_sample_opens() {
         vectorcraft_doc::NodeKind::Text(_) => texts += 1,
         _ => {}
     });
-    assert!(paths > 8 && images == 1 && texts == 1, "{paths} paths, {images} images, {texts} texts, warnings {:?}", l.warnings);
+    assert!(paths > 8 && images == 4 && texts == 1, "{paths} paths, {images} images, {texts} texts, warnings {:?}", l.warnings);
 }
 
 /// PICT opcodes VectorCraft reads, and reserved ones it skips.
-const PICT_OPS: [u16; 40] = [
-    0x01, 0x03, 0x04, 0x07, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x13, 0x14, 0x1A, 0x1B, 0x20, 0x21, 0x22, 0x23, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x30,
-    0x31, 0x38, 0x41, 0x51, 0x61, 0x71, 0x81, 0x90, 0x91, 0x98, 0x99, 0x9A, 0x9B, 0xA1, 0x8200, 0x0024,
+const PICT_OPS: [u16; 50] = [
+    0x01, 0x03, 0x04, 0x05, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x13, 0x14, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23,
+    0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x30, 0x31, 0x33, 0x38, 0x41, 0x51, 0x61, 0x71, 0x73, 0x81, 0x83, 0x90, 0x91, 0x98, 0x99, 0x9A, 0x9B, 0xA1, 0x8200,
+    0x8201, 0x0024,
 ];
 
 proptest! {
@@ -8709,9 +8805,9 @@ proptest! {
 /// files, a dialog, menu commands, E4X, an operator and a message to another app.
 const SCRIPT_SAMPLE: &str = concat!(
     "#target acme_2-12-en_US\n",
+    "#targetengine session\n",
     "//@include \"lib/util.jsxinc\"\n",
     "#includepath \"lib;shared\"\n",
-    "#targetengine session\n",
     "var doc = app.activeDocument;\n",
     "var w = new Window(\"dialog { text: 'Tidy' }\");\n",
     "var f = File.saveDialog('Save'); f.open('w'); f.write(doc.acmeName); f.close();\n",
@@ -9308,7 +9404,8 @@ fn pdf_a_huge_form_drawn_over_and_over_is_refused_in_bounded_time() {
     let one_form = (64 << 20) + square.len();
     assert!(walked > 0, "the page's scan reads the form");
     assert!(walked <= vectorcraft_pdf::form_content_limit() + one_form, "{walked} bytes of form content walked");
-    assert!(e.as_deref().is_some_and(|e| e.contains("no document was imported")), "{e:?}");
+    let limit = format!("the forms a page draws have more than {} bytes of content", vectorcraft_pdf::form_content_limit());
+    assert!(e.as_deref().is_some_and(|e| e.contains(&limit) && e.contains("no document was imported")), "{e:?}");
 }
 
 // A large file the reader would fail on says which stream (#4366): an image with its size in

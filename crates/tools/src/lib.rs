@@ -28,9 +28,11 @@ pub mod extra;
 pub mod fit_text;
 pub mod guides;
 pub mod intertwine;
+pub mod marks;
 pub mod meshblend;
 pub mod meshedit;
 pub mod mirror;
+pub mod mockupwidget;
 pub mod nineslice;
 pub mod objects_on_path;
 pub mod option_check;
@@ -45,6 +47,7 @@ pub mod quickpen;
 pub mod repeat_grid;
 pub mod repeat_radial;
 pub mod repeater;
+pub mod rotation_step;
 pub mod rulerguide;
 pub mod select;
 pub mod select_by_path;
@@ -78,12 +81,13 @@ pub mod connector_edit;
 mod context;
 mod cursor;
 mod input;
+mod join_ends;
 mod kept_patterns;
 mod readout;
 mod swatch_place;
 
 pub use context::{
-    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, anchor_size_delta,
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, RulerTicks, ScreenFrame, ToolContext, anchor_size_delta,
     box_handle_side, in_isolation, nudge_step, ordinary_isolation,
 };
 pub use cursor::{Cursor, TipRing};
@@ -214,6 +218,11 @@ pub trait Tool: Send {
     fn draws_deferred_square_box(&self) -> bool {
         false
     }
+    /// Does the drag in progress ask the host to show the outlines of the art as it was before the
+    /// drag, beside the tool's own overlays?
+    fn shows_original(&self) -> bool {
+        false
+    }
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a
     /// long Blob Brush or Eraser drag, the band of a long smoothing drag outlined again after a
     /// zoom change)? The host then draws again on the next frame, even when the pointer holds still.
@@ -237,6 +246,14 @@ pub trait Tool: Send {
     }
     /// Replace the picked mesh points after a command renumbered some, during a drag too.
     fn keep_mesh_points(&mut self, _picked: meshedit::MeshPointSelection) {}
+    /// Were the held mesh points picked together with the selection (by a marquee or a Lasso loop), so
+    /// that Direct Selection moves both? The session hands this over with the points.
+    fn mesh_points_join_selection(&self) -> bool {
+        false
+    }
+    /// Take over what [`Tool::mesh_points_join_selection`] said of the points another tool held, after
+    /// [`Tool::keep_mesh_points`].
+    fn set_mesh_points_join_selection(&mut self, _join: bool) {}
     /// Move the pending selection restoration along with a Type or Eyedropper text range.
     fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         None
@@ -329,8 +346,9 @@ pub trait Tool: Send {
     fn wants_text(&self) -> bool {
         false
     }
-    /// The tool a gradient stop's one-shot pick switches back to after its click (the Eyedropper
-    /// armed by the Gradient panel's eyedropper); None when no such pick is armed.
+    /// The tool a one-shot pick for a gradient stop, a freeform point or the active fill or stroke
+    /// switches back to after its click (the Eyedropper armed by the Gradient panel's or the Fill and
+    /// Stroke popover's eyedropper); None when no such pick is armed.
     fn returns_to(&self) -> Option<&str> {
         None
     }
@@ -436,28 +454,50 @@ pub trait Tool: Send {
     fn after_command(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
     }
+    /// Does the tool hold points that it names by number, which a command from outside it can change
+    /// ([`Self::after_command`])? Direct Selection holds the points it picked on a blend's spine, and the point or
+    /// segment of a spine it pressed or drags.
+    fn holds_numbered_points(&self) -> bool {
+        false
+    }
     /// The undo history moved outside the tool (an edit, Undo or Redo the tool did not make), or
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.
     fn history_moved(&mut self) {}
     /// The meshes and envelopes whose points the drag under way names by index, from its press on.
-    /// The session ends the drag when a command from outside the tool adds or removes their lines.
+    /// Points that only move along with the selection count once the drag has begun. The session ends the drag when a command from outside the tool adds or removes their lines.
     fn dragged_meshes(&self) -> Vec<NodeId> {
         vec![]
     }
-    /// The paths whose anchors or segments the drag under way names by index though they aren't
-    /// selected, once it has begun. The session ends the drag when a command from outside the tool
-    /// numbers them anew.
+    /// The blend whose spine points or segments the drag under way names by index, once it has begun. The session
+    /// ends the drag when a command from outside the tool numbers them anew.
+    fn dragged_spine(&self) -> Option<NodeId> {
+        None
+    }
+    /// The paths, and the type on a path, whose anchors or segments the drag under way names by index,
+    /// once it has begun. Include paths whose selected anchors or segments the drag moves. The session
+    /// ends the drag when a command from outside the tool numbers them anew.
     fn dragged_paths(&self) -> Vec<NodeId> {
         vec![]
     }
-    /// The anchors of other paths that move with the direct-selected ones when an arrow key nudges
-    /// them, and the curves that bend with a picked one, as the `with` of `object.nudge`.
+    /// The paths, the type on a path and the blends (for their spines) whose points or segments the press under way
+    /// names by index, while its drag has not begun. When an edit from outside the tool numbers them anew, the
+    /// session drops the press ([`Self::drop_press`]) before the tool gets its next drag or release.
+    fn pressed_art(&self) -> Vec<NodeId> {
+        vec![]
+    }
+    /// The anchors of other paths that move with the direct-selected ones and the shapes selected whole when an
+    /// arrow key nudges them, and the curves that bend with a picked one, as the `with` of `object.nudge`.
     fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
         vec![]
     }
-    /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
-    /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
+    /// The picked mesh points that an arrow key moves with the rest of the selection, instead of their whole
+    /// meshes, as the `meshPoints` of `object.nudge`.
+    fn nudged_mesh_points(&self, _cx: &ToolContext) -> Vec<Value> {
+        vec![]
+    }
+    /// A press on the canvas went to a view tool, the borrowed selection tool, or the Plane
+    /// Switching Widget. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
     /// Time passes while the pointer button is held (`dt` seconds since the last tick, whether or
     /// not the pointer moved): tools that keep working while the brush holds still (Twirl, Pucker,
@@ -514,10 +554,21 @@ pub trait Tool: Send {
     fn finish_edit(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
     }
+    /// Drops the edit [`Tool::editing`] reports without applying it (Escape), and tells whether
+    /// there was one to drop. A tool that cannot drop its edit returns false.
+    fn cancel_edit(&mut self) -> bool {
+        false
+    }
     /// The Shape Builder's planar map of the selection, with the outline edges, and the gap it
     /// closes, when the tool has one. `shapeBuilder.merge` uses it in place of a map of its own
     /// when the map's inputs are the merge's inputs.
     fn shape_builder_map(&self) -> Option<(std::sync::Arc<builder::BuilderMap>, f64)> {
+        None
+    }
+    /// The inputs of [`Tool::shape_builder_map`] with the art they were read from.
+    /// `shapeBuilder.merge` uses them in place of reading the same art again
+    /// ([`builder::ReadArt::leaves_in`]).
+    fn shape_builder_art(&self) -> Option<builder::ReadArt> {
         None
     }
     /// The Shape Builder merge the tool computed on another thread for its last gesture, which
@@ -1052,7 +1103,10 @@ pub(crate) mod testutil {
         ToolContext {
             doc: d,
             ruler_origin: d.ruler_origin_for(0),
+            ruler_ticks: None,
             revision: (0, 0),
+            undo_step: 0,
+            step_undone: None,
             deferred_text_preview: false,
             selection: s,
             cancel_selection: None,
@@ -1071,6 +1125,7 @@ pub(crate) mod testutil {
             snap_to_slices: false,
             guides: true,
             guides_visible: true,
+            allow_snapping: true,
             hide_templates: false,
             snap_to_grid: false,
             force_snap_to_grid: true,
@@ -1109,6 +1164,7 @@ pub(crate) mod testutil {
             slices_hidden: false,
             slices_locked: false,
             auto_add_delete: true,
+            ease_arc_ends: false,
             select_new_art: true,
             select_width_edited_paths: false,
             width_start_arrow: false,
@@ -1129,9 +1185,11 @@ pub(crate) mod testutil {
             snap_tolerance: 2.0,
             handles_multiple: true,
             cmd_drag_scales_handles: false,
+            arrow_keys_move_handles: false,
             alt_drag_keeps_copy: false,
             // The engine has shown each preview a tool asked for, copies included.
             copy_shown: true,
+            reflect_drag_draws_axis: false,
             corner_widget_max_angle: 177.0,
             move_locked_with_artboard: false,
             pen_rubber_band: true,
@@ -1149,6 +1207,8 @@ pub(crate) mod testutil {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_tick_step: rotation_step::DEFAULT_TICK,
+            rotation_shift_step: rotation_step::DEFAULT_SHIFT,
             rotation_level_guides: false,
             snap_to_last_location: false,
             snap_moved_nearest: true,

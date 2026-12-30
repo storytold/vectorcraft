@@ -5,16 +5,53 @@
 //! label, value kind and where people change it ([`PrefControl`]). The Preferences dialog renders from it and
 //! `prefs.set` validates with it.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
-use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_param, switch_or, text_param};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, switch_or, text_param};
+use crate::file_access::{self, AutomationRoots};
 use crate::units::Measure;
 use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
 use vectorcraft_doc::process_setting::SavedSetting;
 use vectorcraft_doc::{GridPrefs, Unit};
 use vectorcraft_tools::addons::measure_inspect::DIVISIONS_RANGE;
+use vectorcraft_tools::rotation_step;
+
+/// The roots that some folder preferences keep to while the rest are saved with the caller's access.
+struct FolderRoots {
+    roots: Arc<AutomationRoots>,
+    keys: Vec<&'static str>,
+}
+
+thread_local! {
+    /// What [`with_folder_roots`] put in force on this thread.
+    static FOLDER_ROOTS: RefCell<Option<FolderRoots>> = const { RefCell::new(None) };
+}
+
+/// Runs `run`, a `prefs.set`, with the folder preferences `keys` kept inside `roots` as well as inside the roots in
+/// force. The other preferences keep the caller's access.
+pub fn with_folder_roots<T>(roots: Arc<AutomationRoots>, keys: Vec<&'static str>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<FolderRoots>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FOLDER_ROOTS.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(FOLDER_ROOTS.with(|slot| slot.replace(Some(FolderRoots { roots, keys }))));
+    run()
+}
+
+/// The roots that [`with_folder_roots`] keeps the folder preference `key` to, narrowed to those in force.
+fn extra_folder_roots(key: &str) -> Option<Arc<AutomationRoots>> {
+    let extra = FOLDER_ROOTS.with(|slot| {
+        let held = slot.borrow();
+        held.as_ref().filter(|held| held.keys.contains(&key)).map(|held| held.roots.clone())
+    })?;
+    Some(file_access::current().map_or_else(|| extra.clone(), |current| current.intersect(&extra)))
+}
 
 /// What kind of value a preference holds.
 #[derive(Clone, Copy, Debug)]
@@ -222,6 +259,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Resize Repeater Grids by Changing the Copy Count",
         bool
     ),
+    p!(
+        at "Repeater panel menu",
+        "repeaterCreateMode",
+        "General",
+        "Repeat",
+        "Repeater Create Mode",
+        choice(&[("largest", "Create in Largest Object"), ("first", "Create in First Selected"), ("all", "Create from All Selected")])
+    ),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
@@ -242,6 +287,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("alignPushTogether", "General", "Options", "Show Push Together Buttons", bool),
     p!("displayPrintSize", "General", "Options", "Display Print Size at 100% Zoom", bool),
     p!("doubleClickToIsolate", "General", "Options", "Double-Click to Isolate", bool),
+    p!("showClippedArtInIsolation", "General", "Options", "Show Clipped Art in Isolation Mode", bool),
+    p!(
+        "isolateActiveLayerWhenNothingSelected",
+        "General",
+        "Options",
+        "Enter Isolation Mode Isolates the Active Layer When Nothing Is Selected",
+        bool
+    ),
     p!("ungroupKeepsClippingMasks", "General", "Options", "Ungroup Keeps Clipping Masks", bool),
     p!("transformPatternTiles", "General", "Options", "Transform Pattern Tiles", bool),
     p!("scaleCorners", "General", "Options", "Scale Corners", bool),
@@ -323,7 +376,9 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
     p!("reshapeBendsNearPointer", "Selection & Anchor Display", "Selection", "Bend Segments Most Near the Pointer", bool),
     p!("cmdDragScalesHandles", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Drag Scales Both Handles in Proportion", bool),
+    p!("arrowKeysMoveHandles", "Selection & Anchor Display", "Selection", "Arrow Keys Move Selected Handles", bool),
     p!("altDragKeepsCopy", "Selection & Anchor Display", "Selection", "Alt-Drag Keeps the Copy When Alt Is Released First", bool),
+    p!("reflectDragDrawsAxis", "Selection & Anchor Display", "Selection", "Draw the Reflect Axis with One Drag", bool),
     p!("anchorSize", "Selection & Anchor Display", "Anchor Points, Handle, and Bounding Box Display", "Anchor Size", int(1, 7)),
     p!(
         "handleStyle",
@@ -351,6 +406,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Selection & Anchor Display",
         "Anchor Points, Handle, and Bounding Box Display",
         "Show Handles When Multiple Anchors Are Selected",
+        bool
+    ),
+    p!(
+        "hideAnchorsWithSelectionAndShapeTools",
+        "Selection & Anchor Display",
+        "Anchor Points, Handle, and Bounding Box Display",
+        "Hide Anchor Points with the Selection and Shape Tools",
         bool
     ),
     p!(
@@ -392,6 +454,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("unitsType", "Units", "", "Type", choice(TYPE_UNITS)),
     p!("unitsAsianType", "Units", "", "East Asian Type", choice(EAST_ASIAN_UNITS)),
     p!("numbersWithoutUnitsArePoints", "Units", "", "Numbers Without Units Are Points", bool),
+    p!("transformUnitSteps", "Units", "", "Smaller Steps for X, Y, W and H in Large Units", bool),
     p!("dimensionOptionsPerDocument", "Units", "", "Keep Dimension Tool Options with Each Document", bool),
     p!("identifyObjectsBy", "Units", "", "Identify Objects By", choice(&[("objectName", "Object Name"), ("xmlId", "XML ID")])),
     // Guides & Grid
@@ -436,6 +499,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("drawingSpacingGuides", "Smart Guides", "Display Options", "Drawing Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
     p!("rotationAngleTicks", "Smart Guides", "Display Options", "Angle Ticks While Rotating", bool),
+    p!("rotationTickStep", "Smart Guides", "Display Options", "Angle Tick Step", num(rotation_step::MIN, rotation_step::MAX, "°")),
+    p!("rotationShiftStep", "Smart Guides", "Display Options", "Shift Step While Rotating", num(rotation_step::MIN, rotation_step::MAX, "°")),
     p!("rotationLevelGuides", "Smart Guides", "Display Options", "Level Guides While Rotating", bool),
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
     p!("snapMovedNearest", "Smart Guides", "Display Options", "Snap Moved Objects by Nearest Point", bool),
@@ -544,6 +609,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     ),
     p!("uiColorScheme", "User Interface", "", "Color Scheme", choice(&[("modern", "Modern"), ("classic", "Classic")])),
     p!("uiContrast", "User Interface", "", "Contrast", choice(&[("standard", "Standard"), ("high", "High"), ("system", "System")])),
+    p!("panelDividers", "User Interface", "", "Panel Dividers", choice(&[("gray", "Gray"), ("tint", "Accent Tint"), ("glow", "Accent Glow")])),
     p!(
         "uiAccent",
         "User Interface",
@@ -568,6 +634,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("autoCollapseIconPanels", "User Interface", "", "Auto-Collapse Iconic Panels", bool),
     p!("taskBarPaintPopover", "User Interface", "", "Task Bar Fill and Stroke Popovers", bool),
     p!("hideStatusBarSnapping", "User Interface", "", "Hide Snapping Controls in the Status Bar", bool),
+    p!("showStatusBarTimings", "User Interface", "", "Show Render Times in the Status Bar", bool),
     p!("hidePropertiesSnapOptions", "User Interface", "", "Hide Snap Options in the Properties Panel", bool),
     p!(at "Swatches panel menu", "swatchGroupFolders", "User Interface", "", "Open Swatch Color Groups as Folders", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
@@ -580,10 +647,12 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("compactTabs", "User Interface", "", "Compact Tabs", bool),
     p!("regularWidthTabTitles", "User Interface", "", "Regular-Width Tab Titles", bool),
     p!("menuToggleCheckmarks", "User Interface", "Menus", "Use Checkmarks for Menu Toggles", bool),
+    p!("windowPanelsInOneList", "User Interface", "Menus", "Show All Panels in One List", bool),
     p!("systemTitleBar", "User Interface", "", "System Title Bar", bool),
     p!("appTitleBar", "User Interface", "", "VectorCraft Title Bar on Every Desktop", bool),
     p!("uiScaling", "User Interface", "UI Scaling", "Scale", num(0.75, 2.0, "×")),
     p!("scaleCursorWithUi", "User Interface", "UI Scaling", "Scale Cursor Proportional to UI", bool),
+    p!(at "Isolation mode bar", "isolationDimOpacity", "User Interface", "Options", "Dim Others in Isolation Mode", num(0.0, 100.0, "%")),
     // `auto` or a language code the shell registers (`zh-hant`); the shell shows it as a dropdown.
     p!("interfaceLanguage", "User Interface", "Language", "Language", text),
     p!(
@@ -675,6 +744,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("overrideCharColor", "Type", "Graphic Styles", "Graphic Styles Override Character Color", bool),
     // Object → Pattern → Tile Edge Color
     p!("patternTileEdgeColor", "Guides & Grid", "Pattern Editing", "Tile Edge Color", color),
+    p!("transparencyGridByDefault", "Guides & Grid", "Transparency Grid", "Show Transparency Grid by Default", bool),
     p!("transparencyGridOverride", "Guides & Grid", "Transparency Grid", "Override Per-Document Transparency Grid Settings", bool),
     p!(
         "transparencyGridSize",
@@ -898,14 +968,14 @@ impl Prefs {
 
     /// The folders the app reads (fonts, plug-ins) or writes (Data Recovery copies, the Templates
     /// folder it makes for its dialogs) on its own, with the access each needs.
-    fn folders_mut(&mut self) -> [(&mut String, &'static [crate::file_access::Access]); 4] {
+    fn folders_mut(&mut self) -> [(&'static str, &mut String, &'static [crate::file_access::Access]); 4] {
         use crate::file_access::Access;
         [
-            (&mut self.fonts_folder, &[Access::Read][..]),
-            (&mut self.plugins_folder, &[Access::Read][..]),
+            ("fontsFolder", &mut self.fonts_folder, &[Access::Read][..]),
+            ("pluginsFolder", &mut self.plugins_folder, &[Access::Read][..]),
             // Data Recovery lists and restores what is in its folder too.
-            (&mut self.recovery_folder, &[Access::Write, Access::Read][..]),
-            (&mut self.templates_folder, &[Access::Write][..]),
+            ("recoveryFolder", &mut self.recovery_folder, &[Access::Write, Access::Read][..]),
+            ("templatesFolder", &mut self.templates_folder, &[Access::Write][..]),
         ]
     }
 
@@ -915,17 +985,20 @@ impl Prefs {
     /// followed ([`Prefs::folders_mut`]'s order). Nothing is refused without roots, nor a folder
     /// cleared or kept.
     pub(crate) fn keep_folders(&self, next: &mut Prefs) -> (Vec<String>, [Option<PathBuf>; 4]) {
+        let roots = file_access::current();
+        self.keep_folders_with(next, |_| roots.clone())
+    }
+
+    fn keep_folders_with(&self, next: &mut Prefs, roots_for: impl Fn(&str) -> Option<Arc<AutomationRoots>>) -> (Vec<String>, [Option<PathBuf>; 4]) {
         let mut refused = vec![];
         let mut allowed = [const { None }; 4];
-        let Some(roots) = crate::file_access::current() else {
-            return (refused, allowed);
-        };
         let mut before = self.clone();
-        for (((old, _), (new, access)), allowed) in before.folders_mut().into_iter().zip(next.folders_mut()).zip(&mut allowed) {
+        for (((_, old, _), (key, new, access)), allowed) in before.folders_mut().into_iter().zip(next.folders_mut()).zip(&mut allowed) {
             let folder = new.trim();
             if folder.is_empty() || folder == old.trim() {
                 continue;
             }
+            let Some(roots) = roots_for(key) else { continue };
             match access.iter().map(|a| roots.check_resolved(folder, *a)).collect::<std::result::Result<Vec<_>, _>>() {
                 Ok(found) => *allowed = found.into_iter().next(),
                 Err(e) => {
@@ -944,7 +1017,6 @@ impl Prefs {
     /// startup). A saved record about another folder leaves the folder confined with no known place.
     /// A folder kept as it was keeps its record, whoever sets the preferences.
     pub(crate) fn note_confined_folders(&self, next: &mut Prefs, allowed: &[Option<PathBuf>; 4]) {
-        let confined = crate::file_access::current().is_some();
         let note = |old: &str, old_record: &Option<ConfinedFolder>, new: &str, record: &mut Option<ConfinedFolder>, real: &Option<PathBuf>| {
             let folder = new.trim();
             // A request passes on the record these preferences hold: any other was read with `next`.
@@ -954,7 +1026,7 @@ impl Prefs {
                 old_record.clone().or(saved)
             } else if saved.is_some() {
                 saved
-            } else if confined && !folder.is_empty() {
+            } else if real.is_some() {
                 Some(ConfinedFolder::chosen(folder, real.as_deref()))
             } else {
                 old_record.as_ref().map(|_| ConfinedFolder::lifted(folder))
@@ -981,7 +1053,8 @@ impl Prefs {
             if path.is_empty() || saved[key.as_str()].as_str().is_some_and(|s| s.trim() == path) {
                 continue;
             }
-            check(path)?;
+            let roots = extra_folder_roots(key);
+            file_access::confine(roots.as_ref(), || check(path))?;
         }
         Ok(())
     }
@@ -1047,6 +1120,10 @@ impl Session {
             log::warn!("{e}");
         }
         self.prefs.note_confined_folders(&mut p, &allowed);
+        self.install_prefs(p, publish);
+    }
+
+    fn install_prefs(&mut self, mut p: Prefs, publish: bool) {
         // Tool settings and defaults saved by an earlier version are updated once.
         p.migrate_tool_settings();
         p.migrate_defaults();
@@ -1175,8 +1252,11 @@ impl Session {
         }
     }
 
-    /// The hyphenation exceptions changed, and with them every text object's line breaks.
+    /// The hyphenation exceptions changed, and with them every text object's line breaks: type is measured
+    /// again, and Repeaters fill the letters where they are now, as after a change of the fonts
+    /// ([`super::fonts::fonts_changed`]).
     fn hyphenation_changed(&mut self) {
+        super::fonts::fonts_changed();
         for st in &mut self.docs {
             st.revision += 1;
         }
@@ -1468,8 +1548,8 @@ pub(crate) fn import_for_build(s: &mut Session, p: &Value, face_embedded: bool, 
 
 /// The preferences as `prefs.get`, `prefs.list`, `prefs.set` and `prefs.reset` show them to the
 /// request being served. Under automation read roots, a folder preference ([`FOLDER_PREFS`]) outside
-/// them is `null`, as `ui.inspect` leaves it out, an export preset's `folder` outside them is
-/// left out, and a page background image outside them in Save for Web's settings and presets is
+/// them is `null`, as `ui.inspect` leaves it out, the `folder` of an export preset or of the last
+/// Export for Screens outside them is left out ([`leave_out_hidden_export_folders`]), and a page background image outside them in Save for Web's settings and presets is
 /// empty ([`super::webexport::leave_out_hidden_backgrounds`]), as one a script's command may not read is. An empty value (the default folder) and a scratch
 /// disk choice ([`SCRATCH_CHOICES`]) are shown. Without roots the preferences are shown as they are,
 /// without the records of who chose a folder ([`CONFINED_FOLDERS`]).
@@ -1483,30 +1563,49 @@ fn shown_prefs(prefs: &Prefs) -> Value {
     if crate::file_access::current().is_none() {
         return all;
     }
-    // The app trims a folder before it uses it.
-    let hidden = |path: &str| !path.trim().is_empty() && crate::file_access::check_read(path.trim()).is_err();
     for key in FOLDER_PREFS {
         let Some(path) = all[key].as_str() else {
             continue;
         };
-        if hidden(path) && !(key.starts_with("scratch") && SCRATCH_CHOICES.contains(&path.trim())) {
+        if hidden_folder(path) && !(key.starts_with("scratch") && SCRATCH_CHOICES.contains(&path.trim())) {
             all[key] = Value::Null;
         }
     }
-    if let Some(presets) = all.get_mut("screenExportPresets").and_then(Value::as_array_mut) {
-        for settings in presets.iter_mut().filter_map(|p| p.get_mut("settings").and_then(Value::as_object_mut)) {
-            if settings.get("folder").and_then(Value::as_str).is_some_and(hidden) {
-                settings.remove("folder");
-            }
-        }
+    if let Some(all) = all.as_object_mut() {
+        leave_out_hidden_export_folders(all);
     }
     all
+}
+
+/// Whether `path`, trimmed as the app trims a folder before it uses it, is a folder the request being
+/// served may not read. Under read roots another platform's absolute path
+/// ([`crate::file_access::written_elsewhere`]) is one: the check reads it as a name in the working folder.
+fn hidden_folder(path: &str) -> bool {
+    let path = path.trim();
+    !path.is_empty() && (crate::file_access::written_elsewhere(path) || crate::file_access::check_read(path).is_err())
+}
+
+/// Takes out of `prefs`, the preferences as JSON, the export folders the request being served may not
+/// read: the ones of the export presets and of the last Export for Screens.
+pub fn leave_out_hidden_export_folders(prefs: &mut serde_json::Map<String, Value>) {
+    let leave_out = |settings: &mut Value| {
+        if let Some(settings) = settings.as_object_mut()
+            && settings.get("folder").and_then(Value::as_str).is_some_and(hidden_folder)
+        {
+            settings.remove("folder");
+        }
+    };
+    if let Some(last) = prefs.get_mut("lastScreenExport") {
+        leave_out(last);
+    }
+    let presets = prefs.get_mut("screenExportPresets").and_then(Value::as_array_mut);
+    presets.into_iter().flatten().filter_map(|preset| preset.get_mut("settings")).for_each(leave_out);
 }
 
 fn get(s: &mut Session, p: &Value) -> Result<Value> {
     s.refresh_stroke_trimming();
     let all = shown_prefs(&s.prefs);
-    match str_param(p, "key") {
+    match super::recorded_text(p, "key", "prefs.get")? {
         Some(k) if spec(k).is_some() || PREF_GROUPS.contains(&k) => Ok(all[k].clone()),
         Some(k) => Err(bad("prefs.get", format!("unknown preference `{k}`"))),
         None => Ok(json!({ "prefs": all })),
@@ -1542,8 +1641,13 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Sets preferences and reports warnings for the given build.
 pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web_build: bool) -> Result<Value> {
-    let mut values = p.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
-    if let Some(k) = str_param(p, "key") {
+    let mut values = match p.get("values") {
+        None => serde_json::Map::new(),
+        Some(Value::Object(values)) => values.clone(),
+        Some(_) if super::is_reading_saved_step() => serde_json::Map::new(),
+        Some(_) => return Err(bad("prefs.set", "`values` must be an object")),
+    };
+    if let Some(k) = super::recorded_text(p, "key", "prefs.set")? {
         values.insert(k.to_string(), p.get("value").cloned().ok_or_else(|| bad("prefs.set", "missing `value`"))?);
     }
     if values.is_empty() {
@@ -1552,11 +1656,13 @@ pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web
     let document_units = switch_or(p, "documentUnits", true, "prefs.set")?;
     let mut next = s.prefs.clone();
     next.set_values(&values).map_err(|e| bad("prefs.set", e))?;
-    if let Some(e) = s.prefs.keep_folders(&mut next).0.into_iter().next() {
+    let (refused, allowed) = s.prefs.keep_folders_with(&mut next, |key| extra_folder_roots(key).or_else(file_access::current));
+    if let Some(e) = refused.into_iter().next() {
         return Err(EngineError::Other(e));
     }
     s.prefs.check_folders(&values).map_err(EngineError::Other)?;
-    s.apply_prefs_with_trimming(next, values.contains_key("trimInnerStrokeLobes"));
+    s.prefs.note_confined_folders(&mut next, &allowed);
+    s.install_prefs(next, values.contains_key("trimInnerStrokeLobes"));
     // A grid set to the size the preferences already have still replaces the one a document was saved with.
     if values.contains_key("gridlineEvery") || values.contains_key("gridSubdivisions") {
         s.apply_grid_to_documents();

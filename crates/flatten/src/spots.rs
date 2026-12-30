@@ -73,6 +73,14 @@ impl FlattenedSpots {
         let spots = Spots { inks, shared, symbols, patterns, needs_plates: false, overprints: None, image_plates: true };
         if kept { FlattenedSpots::Kept(spots) } else { FlattenedSpots::Process(spots) }
     }
+
+    /// These inks with plates that show the overprints of the art, as [`Spots::overprints`] says.
+    pub fn overprinting(mut self, overprints: Option<DiscardWhite>) -> Self {
+        if let Self::Kept(spots) | Self::Process(spots) = &mut self {
+            spots.overprints = overprints;
+        }
+        self
+    }
 }
 
 /// Whether `a` and `b` are the private names ([`Document::private_placed_swatches`]) of one spot ink
@@ -279,8 +287,9 @@ impl Spots {
                     let shown = Stain::mixed(stain.filter(|_| place == Place::Row), p);
                     !shown.iter().all(|p| discard_white.discards(p))
                         && match ink {
-                            Some(ink) => place == Place::Image || !shown.iter().any(|p| solid_in_ink(p, ink)),
-                            None => shown.iter().all(|p| no_process_ink(d, p, discard_white)),
+                            Some(ink) => place == Place::Image || !shown.iter().any(|p| self.solid_in_ink(p, ink)),
+                            // Flattened art holds what it covers, so its process inks print over those below.
+                            None => self.image_plates || shown.iter().all(|p| no_process_ink(d, p, discard_white)),
                         }
                 });
             }
@@ -347,6 +356,11 @@ impl Spots {
         if prints && tint.is_finite() { tint.clamp(0.0, 1.0) } else { 0.0 }
     }
 
+    /// Whether paint `p` is a solid tint of spot ink `ink` above 0%, which covers all it paints.
+    fn solid_in_ink(&self, p: &Paint, ink: &str) -> bool {
+        matches!(p, Paint::Solid { swatch, tint, .. } if self.plate_amount(ink, swatch.as_deref(), *tint) > 0.0)
+    }
+
     /// The process colors of a color linked to `name`, one of these spot inks: a gradient stop's
     /// `plates`, which print with its tint, or none. `None` for another color, which stays as it is.
     fn process_for_spot(&self, name: Option<&str>, plates: StopPlates) -> Option<Color> {
@@ -366,9 +380,11 @@ impl Spots {
                 // Registration carries the mixed coverage through the regular plate recolor.
                 Paint::Solid { color: Color::BLACK, swatch: Some(REGISTRATION.into()), tint }
             } else {
+                // A corner in a spot ink adds no process ink: no CMYK ink, so that CMYK corners mix as inks.
+                let no_ink = Color::cmyk(0.0, 0.0, 0.0, 0.0);
                 let colors = corners.each_ref().map(|(color, name, tint)| {
                     let name = name.as_deref();
-                    self.process_for_spot(name, None).map_or((*color, name, *tint), |color| (color, None, 1.0))
+                    self.process_for_spot(name, None).map_or((*color, name, *tint), |_| (no_ink, None, 1.0))
                 });
                 Paint::solid(GradientMesh::mix_colors(colors, weights.map(f64::from)).0)
             };
@@ -599,11 +615,6 @@ fn keeps_inks(e: &Effect, takes: &mut dyn FnMut(BlendMode) -> bool) -> bool {
             RasterFx::Pixel(_) => false,
             shadow_or_glow => shadow_or_glow.mode().is_none_or(&mut *takes),
         })
-}
-
-/// Whether paint `p` is a solid tint of spot ink `ink` above 0%, which covers all it paints.
-fn solid_in_ink(p: &Paint, ink: &str) -> bool {
-    matches!(p, Paint::Solid { swatch: Some(name), tint, .. } if (name == ink || name == REGISTRATION) && *tint > 0.0)
 }
 
 /// Whether paint `p` puts down no process ink: a solid color or a gradient in spot inks of `d`, or

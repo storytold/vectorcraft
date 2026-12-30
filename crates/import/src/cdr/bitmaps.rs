@@ -1,5 +1,5 @@
 //! A drawing's bitmaps as embedded images: RGB and gray pixels as PNG, opaque CMYK pixels of at
-//! most [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] as a CMYK TIFF that keeps their inks and other
+//! most [`vectorcraft_doc::cmyk::max_cmyk_pixels`] as a CMYK TIFF that keeps their inks and other
 //! CMYK pixels as sRGB, Lab pixels as sRGB, and 1-bit pixels as a two-color PNG in the colors the
 //! object gives them, with clear pixels where it gives none.
 
@@ -30,15 +30,15 @@ pub(super) type StoredImage = (String, u32, u32);
 /// the pixels kept alive, and the stored image, or `None` when it could not be stored.
 pub(super) type Stored = HashMap<(usize, MonoColors), (Arc<Raster>, Option<StoredImage>)>;
 
-/// The most pixels of 1-bit bitmaps stored again in other colors, all bitmaps together: seven more
-/// copies of an A4 page at 1,200 dpi. The reader limits the pixels of all bitmaps, but not how many
+/// The most pixels of 1-bit bitmaps stored again in other colors for each chunk of the drawing, all
+/// bitmaps together: seven more copies of an A4 page at 1,200 dpi. The reader limits the pixels of all bitmaps, but not how many
 /// colors a drawing shows one of them in. The value is VectorCraft's own.
 pub(super) const MAX_RECOLORED_PIXELS: u64 = 1 << 30;
 
 impl Builder {
     /// Bitmap `img` placed by `to_doc`, as an image of the document; `None` when it shows no
-    /// pixels, lies past the document's range or can't be stored, the last two counted for the
-    /// warning that names left-out bitmaps.
+    /// pixels, lies past the document's range, doesn't fit the document or can't be stored, the last
+    /// three counted for the warning that names left-out bitmaps.
     /// Objects that show the same pixels in the same colors share one stored image.
     pub(super) fn image(&mut self, img: &cd::Image, to_doc: Affine) -> Option<Arc<Node>> {
         let r = &img.raster;
@@ -50,19 +50,27 @@ impl Builder {
             return None;
         }
         let colors = mono_colors(r, img.mono.as_ref())?;
+        // The clip is in the bitmap's pixel space, as its matrix takes the pixels.
+        let clip = img.clip.as_ref().map(|clip| PathData::from_bezpath(&(xf * bez(clip))));
+        if clip.as_ref().is_some_and(|path| path.is_empty() || !in_range(path)) {
+            self.note(Warning::TooDeep);
+            self.bitmaps_left_out += 1;
+            return None;
+        }
+        // A clipped bitmap also takes its clipping path and the group around the two.
+        let (anchors, objects) = clip.as_ref().map_or((0, 1), |path| (path.anchor_count(), 3));
+        let before = self.room;
+        if !self.take_room(anchors, objects) {
+            self.bitmaps_left_out += 1;
+            return None;
+        }
         let Some(stored) = self.stored_bitmap(r, colors) else {
+            self.room = before;
             self.bitmaps_left_out += 1;
             return None;
         };
         let mut n = Node::new(self.doc.alloc_id(), image_kind(stored, xf));
-        if let Some(clip) = &img.clip {
-            // The clip is in the bitmap's pixel space, as its matrix takes the pixels.
-            let path = PathData::from_bezpath(&(xf * bez(clip)));
-            if path.is_empty() || !in_range(&path) {
-                self.note(Warning::TooDeep);
-                self.bitmaps_left_out += 1;
-                return None;
-            }
+        if let Some(path) = clip {
             let mut mask = Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule: FillRule::EvenOdd, live: None, clipping: true, guide: false });
             mask.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
             let children = vec![Arc::new(mask), Arc::new(n)];
@@ -74,7 +82,7 @@ impl Builder {
     }
 
     /// The document image of bitmap `r` with its 1-bit pixels in `colors`, stored the first time:
-    /// its key and size. `None` when it can't be stored, or when a 1-bit bitmap already stored in
+    /// its key and size. `None` when it can't be stored, when the memory ran out, or when a 1-bit bitmap already stored in
     /// other colors would pass what [`MAX_RECOLORED_PIXELS`] still allows.
     pub(super) fn stored_bitmap(&mut self, r: &Arc<Raster>, colors: MonoColors) -> Option<StoredImage> {
         let at = Arc::as_ptr(r) as usize;
@@ -82,8 +90,16 @@ impl Builder {
             return found.clone();
         }
         let again = !self.bitmaps_seen.insert(at);
+        let pixels = u64::from(r.width) * u64::from(r.height);
         if again {
-            self.recolored_left = self.recolored_left.checked_sub(u64::from(r.width) * u64::from(r.height))?;
+            let Some(left) = self.recolored_left.checked_sub(pixels) else {
+                self.recolored_cut = true;
+                return None;
+            };
+            self.recolored_left = left;
+        }
+        if !self.has_memory_for_pixels(pixels) {
+            return None;
         }
         let found = raster(r, colors).ok().map(|RasterImage { key, blob, width, height, .. }| {
             self.doc.images.insert(key.clone(), blob);
@@ -134,12 +150,12 @@ fn inks_rgb8(cms: &Cms, inks: [f32; 4]) -> [u8; 3] {
 }
 
 /// Pixels `r` stored for embedding, 1-bit pixels in `colors`. Fails when the pixels as RGBA would
-/// pass [`vectorcraft_doc::MAX_RASTER_ALLOC`], the limit images are drawn within, or when
+/// pass [`vectorcraft_doc::max_raster_alloc`], the limit images are drawn within, or when
 /// their buffers don't match their size.
 fn raster(r: &Raster, colors: MonoColors) -> Result<RasterImage> {
     let (w, h) = (r.width, r.height);
     let count = u64::from(w) * u64::from(h);
-    if count == 0 || count.saturating_mul(4) > vectorcraft_doc::MAX_RASTER_ALLOC {
+    if count == 0 || count.saturating_mul(4) > vectorcraft_doc::max_raster_alloc() {
         return Err(err(format!("a bitmap of {w} × {h} pixels is too large to draw")));
     }
     let n = count as usize;
@@ -176,7 +192,7 @@ fn raster(r: &Raster, colors: MonoColors) -> Result<RasterImage> {
             samples(4, px.len())?;
             // Opaque inks are kept as they are; with transparency, or past the size kept as
             // inks, the pixels become sRGB in the active color settings, which are noted.
-            if alpha.is_none() && count <= vectorcraft_doc::cmyk::MAX_CMYK_PIXELS {
+            if alpha.is_none() && count <= vectorcraft_doc::cmyk::max_cmyk_pixels() {
                 let inks = vectorcraft_doc::cmyk::Inks::new(w, h, px.clone()).ok_or_else(bad)?;
                 let tiff = inks.into_cmyk_tiff(None, None).ok_or_else(|| err("the bitmap's inks couldn't be stored"))?;
                 return stored(Arc::unwrap_or_clone(tiff.bytes), "image/tiff", (w, h), None);
@@ -256,12 +272,82 @@ mod tests {
         Raster { width: 2, height: 1, pixels, alpha }
     }
 
+    fn bitmap(clip: Option<cd::Path>) -> cd::Image {
+        cd::Image {
+            raster: Arc::new(raster_of(Pixels::Gray(vec![0, 255]), None)),
+            matrix: cd::Matrix::IDENTITY,
+            clip,
+            fill: None,
+            outline: None,
+            mono: None,
+            opacity: 1.0,
+            blend: cd::Blend::Normal,
+            flags: cd::Flags::default(),
+        }
+    }
+
+    /// A bitmap takes one object from what a saved document may hold, and a clipped one takes the
+    /// anchors of its clipping path and three objects. One that does not fit is left out with the
+    /// limits warning, and its pixels are not stored.
+    #[test]
+    fn bitmaps_past_what_a_saved_document_may_hold_are_left_out() {
+        use super::super::room::Room;
+        let pt = |x: f64, y: f64| cd::Pt { x, y };
+        let corners = [pt(2.0, 0.0), pt(2.0, 1.0)].map(cd::Segment::Line).to_vec();
+        let clip = cd::Path { subpaths: vec![cd::SubPath { start: pt(0.0, 0.0), segments: corners, closed: true }] };
+        for (clip, takes) in [(None, Room { anchors: 0, objects: 1 }), (Some(clip), Room { anchors: 3, objects: 3 })] {
+            let img = bitmap(clip);
+            let mut b = Builder::new();
+            b.room = takes;
+            let clipped = b.image(&img, Affine::IDENTITY).map(|n| matches!(n.kind, NodeKind::Group { clip: true, .. }));
+            assert_eq!((clipped, b.room), (Some(img.clip.is_some()), Room { anchors: 0, objects: 0 }));
+            assert!(b.notes.is_empty(), "{:?}", b.notes);
+            let short = [Some(Room { objects: takes.objects - 1, ..takes }), takes.anchors.checked_sub(1).map(|anchors| Room { anchors, ..takes })];
+            for room in short.into_iter().flatten() {
+                let mut b = Builder::new();
+                b.room = room;
+                assert!(b.image(&img, Affine::IDENTITY).is_none(), "{room:?}");
+                assert_eq!((b.room, b.bitmaps_left_out, b.notes.as_slice()), (room, 1, [Warning::TooDeep].as_slice()));
+                assert_eq!(b.doc.images.len(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_bitmap_with_an_invalid_clip_takes_no_room() {
+        let wide = cd::SubPath {
+            start: cd::Pt { x: 0.0, y: 0.0 },
+            segments: vec![cd::Segment::Line(cd::Pt { x: crate::MAX_COORD + 1.0, y: 0.0 }), cd::Segment::Line(cd::Pt { x: 2.0, y: 1.0 })],
+            closed: true,
+        };
+        for (what, subpaths) in [("empty", vec![]), ("out of range", vec![wide])] {
+            let img = bitmap(Some(cd::Path { subpaths }));
+            let mut b = Builder::new();
+            let room = b.room;
+            assert!(b.image(&img, Affine::IDENTITY).is_none(), "{what}");
+            assert_eq!((b.room, b.bitmaps_left_out, b.notes.as_slice()), (room, 1, [Warning::TooDeep].as_slice()), "{what}");
+            assert!(b.doc.images.is_empty(), "{what}");
+        }
+    }
+
     /// Lab pixels become their sRGB colors: L* 100 with neutral a* and b* is white, L* 0 black.
     #[test]
     fn lab_pixels_become_srgb() {
         let img = raster(&raster_of(Pixels::Lab(vec![255, 128, 128, 0, 128, 128]), None), [None, None]).unwrap();
         let px: Vec<[u8; 4]> = decoded(&img).pixels().map(|p| p.0).collect();
         assert_eq!(px, [[255, 255, 255, 255], [0, 0, 0, 255]]);
+    }
+
+    /// Pixels are read within the limit one image has now: two take 8 bytes as RGBA or as inks.
+    #[test]
+    fn pixels_are_read_within_the_current_limit() {
+        for pixels in [Pixels::Rgb(vec![0; 6]), Pixels::Cmyk(vec![0; 8])] {
+            let r = raster_of(pixels, None);
+            let read = |max: u64| vectorcraft_doc::with_max_raster_alloc(max, || raster(&r, [None, None])).map(|i| i.blob.mime);
+            let kind = if matches!(r.pixels, Pixels::Cmyk(_)) { "image/tiff" } else { "image/png" };
+            assert_eq!(read(8).unwrap(), kind);
+            assert_eq!(read(7).unwrap_err().to_string(), "a bitmap of 2 × 1 pixels is too large to draw");
+        }
     }
 
     /// Opaque CMYK pixels are stored compressed as a CMYK TIFF that keeps their inks.

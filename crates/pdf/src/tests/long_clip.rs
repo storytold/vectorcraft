@@ -446,6 +446,26 @@ fn several_opaque_objects_are_drawn_part_by_part_in_a_file_without_masks() {
     assert_eq!(found.too_long(), 1, "{found:?}");
 }
 
+/// The image of a contour gradient on a long path is clipped to that path in a PDF 1.3 file, and drawn
+/// once for each part of it.
+#[test]
+fn a_contour_image_in_a_file_without_masks_is_drawn_for_each_part_of_a_long_outline() {
+    let bar = |i: u32| shapes::rectangle(Rect::new(f64::from(i) * 3.0, 0.0, f64::from(i) * 3.0 + 1.5, 600.0)).subpaths;
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    let mut d = Document::new(600.0, 600.0);
+    d.raster_effects_ppi = 72.0;
+    let shape = PathData::new((0..200).flat_map(bar).collect());
+    let node = Node::path(d.alloc_id(), shape, Appearance::basic(paint, Paint::None, 0.0));
+    d.insert(d.default_layer(), 0, node).unwrap();
+    let pdf = pdf_with(&d, json!({"compatibility": "1.3", "compression": {"compressText": false}}));
+    let found = outlines(&pdf);
+    assert_eq!(found.too_long(), 0, "{found:?}");
+    let parts = draws(&pdf);
+    assert!(parts > 1, "{found:?}");
+    assert_eq!(found.clips.len(), 2 * parts, "each part has its rectangle and its bars: {found:?}");
+}
+
 /// The parts of a clipping path in the art of another long one draw that art again too. Both count
 /// toward the same number of objects.
 #[test]
@@ -556,10 +576,11 @@ fn a_long_fill_that_shows_through_is_painted_once_through_a_mask() {
     assert_eq!(outlines.fills.len(), outlines.clips.len() + 1, "the parts of the mask and the paint: {outlines:?}");
 }
 
-/// The mask of a long clipping path is on a group, which an object with a blend mode blends as a whole: a
-/// gradient overprints the art below it in the group. In a short path each paint blends by itself.
+/// The mask of a long clipping path is on a group, which a stroke with a blend mode blends as a whole: a
+/// gradient overprints the art below it in the group. In a short path each paint blends by itself. An
+/// object with a blend mode is a group in both.
 #[test]
-fn a_gradient_overprints_in_the_mask_of_a_long_path_of_a_screen_object() {
+fn a_gradient_overprints_in_the_group_of_a_long_path_or_a_screen_object() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
     let [cyan, magenta] = [[1.0, 0.0], [0.0, 1.0]].map(|[c, m]| Color::Cmyk { c, m, y: 0.0, k: 0.0 });
     let ramp = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, cyan), GradientStop::new(1.0, magenta)]);
@@ -575,7 +596,7 @@ fn a_gradient_overprints_in_the_mask_of_a_long_path_of_a_screen_object() {
         let group = Node::new(NodeId(0), NodeKind::Group { children, clip: true });
         // Long enough for one copy of the art: the first is half its width from the start.
         let line = shapes::line(Point::new(0.0, 300.0), Point::new(600.0, 300.0));
-        let mut brushed = painted(line, stroke(1.0, |st| st.brush = Some("Art".into())));
+        let mut brushed = painted(line, stroke(1.0, |st| (st.brush, st.blend) = (Some("Art".into()), BlendMode::Screen)));
         store(&mut brushed, &[Brush { name: "Art".into(), kind: BrushKind::Scatter(Scatter { art: group, ..Default::default() }) }]);
 
         // A placement past the PDF number limits, a whole number of tiles away, writes the tiles one by one.
@@ -583,16 +604,17 @@ fn a_gradient_overprints_in_the_mask_of_a_long_path_of_a_screen_object() {
         let mut tiled = painted(grid(n), fill(far, |_| {}));
         let tile = Rect::new(0.0, 0.0, 100.0, 100.0);
         tiled.patterns.push(PatternDef { tile, ..PatternDef::new("Two", art(100.0)) });
+        let id = tiled.layers[0].children().unwrap()[0].id;
+        tiled.node_mut(id).unwrap().blend = BlendMode::Screen;
 
-        for (case, mut d) in [("brush art", brushed), ("tiles", tiled)] {
+        for (case, mut d, grouped, masks) in [("brush art", brushed, long, 0), ("tiles", tiled, true, 1)] {
             d.color_mode = ColorMode::Cmyk;
-            let id = d.layers[0].children().unwrap()[0].id;
-            d.node_mut(id).unwrap().blend = BlendMode::Screen;
             // The group of a page that blends with the paper has a mask of its own.
             d.page_isolate = true;
             let pdf = pdf(&d);
-            assert_eq!(is_masked(&pdf), long, "{case}, {n}");
-            assert_eq!(pdf.contains("[/DeviceN[/Cyan/Magenta]/DeviceCMYK"), long, "{case}, {n}");
+            // The mask of the long path, and that of the object's group, which does not isolate.
+            assert_eq!(pdf.replace(' ', "").matches("/S/Alpha").count(), masks + usize::from(long), "{case}, {n}");
+            assert_eq!(pdf.contains("[/DeviceN[/Cyan/Magenta]/DeviceCMYK"), grouped, "{case}, {n}");
             assert!(pdf.contains("/ShadingType 2"), "{case}, {n}");
         }
     }

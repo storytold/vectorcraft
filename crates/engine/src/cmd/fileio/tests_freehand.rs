@@ -57,6 +57,27 @@ fn place_and_open_refuse_oversized_freehand_before_handing_bytes_to_the_reader()
     assert_eq!(scoped.to_string(), READ_TOO_LARGE);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_freehand_drawing_read_whole_has_no_limit_where_the_free_memory_is_known() {
+    let drawing = vectorcraft_freehand::synth::demo_at(11);
+    let dir = vectorcraft_testkit::TempDir::new("freehand-whole");
+    let path = dir.join("renamed.bin");
+    std::fs::write(&path, &drawing).unwrap();
+    let name = path.to_str().unwrap();
+    let p = json!({"path": name});
+    vectorcraft_doc::source::with_free(Some(8 << 30), None, || {
+        let limit = freehand_input_limit();
+        assert_eq!(limit, usize::MAX);
+        assert_eq!(read_document_stream(name, drawing.as_slice(), limit).unwrap(), drawing);
+        assert!(check_document_data(name, &vectorcraft_format::base64_encode(&drawing), limit).is_ok());
+        assert_eq!(*importer::place_source(&p, "file.place", None).unwrap().bytes, drawing);
+        assert_eq!(importer::read_path(name, &p).unwrap(), drawing);
+        let scoped = with_read_limit(4, || read_document_file(name)).unwrap_err();
+        assert_eq!(scoped.to_string(), READ_TOO_LARGE);
+    });
+}
+
 #[test]
 fn inline_freehand_checks_decoded_bytes_including_padding_and_whitespace() {
     let encoded = |bytes: &[u8]| vectorcraft_format::base64_encode(bytes).replace('Q', " Q\n");

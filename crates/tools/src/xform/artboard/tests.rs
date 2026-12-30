@@ -119,6 +119,22 @@ fn bounds_follow_the_artboard_while_the_document_shows_the_preview() {
 }
 
 #[test]
+fn drag_large_distance_within_drawing_area_is_not_throttled() {
+    let mut d = two_boards();
+    let (s, p) = (Selection::default(), paint());
+    let mut t = ArtboardTool::default();
+    // Drag artboard 2 across 1500 points in one go:
+    let r1 = drag_board2(&cx(&d, &s, &p), &mut t, 500.0, 0.0);
+    assert_eq!(r1["dx"], 500.0);
+    // Simulating preview update mid-drag:
+    d.artboards[1].rect = Rect::new(1100.0, 0.0, 1300.0, 200.0);
+    let c = cx(&d, &s, &p);
+    // Continue dragging further to 1500 pt:
+    let r2 = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 2200.0, 100.0)));
+    assert_eq!(r2["dx"], 1500.0);
+}
+
+#[test]
 fn moving_snaps_to_other_artboards_with_smart_guides() {
     let d = two_boards();
     let (s, p) = (Selection::default(), paint());
@@ -1870,4 +1886,234 @@ fn visible_art_matching_respects_isolation_and_keeps_locked_inside_art() {
     d.artboards[0].rect = bounds;
     let c = ToolContext { isolation: Some(group), ..cx(&d, &s, &p) };
     assert_eq!(art_press(&c, at), None, "outside art cannot supply a match when the scope has no visible art");
+}
+
+#[test]
+fn resizing_outside_or_straddling_artboard_keeps_fixed_edge_and_never_collapses() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let da = d.drawing_area();
+    // 1. Legacy/imported artboard wholly outside the drawing area on the right.
+    let outside = Rect::new(da.x1 + 3000.0, 0.0, da.x1 + 3500.0, 500.0);
+    d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), name: "Outside".into(), rect: outside, ..d.artboards[0].clone() });
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = ArtboardTool { active: 1, ..Default::default() };
+    let right_handle = Handle::Right.pos(outside);
+    t.pointer(&c, &ev(PointerKind::Down, right_handle.x, right_handle.y));
+    let actions = t.pointer(&c, &ev(PointerKind::Drag, right_handle.x + 300.0, right_handle.y));
+    let preview = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Preview(cmd, v) if cmd == "artboard.setProps" => Some(v),
+            _ => None,
+        })
+        .expect("expected artboard.setProps preview");
+    assert!((preview["x"].as_f64().unwrap() - outside.x0).abs() < 1e-6, "fixed left edge must not move: {preview}");
+    assert!((preview["width"].as_f64().unwrap() - 800.0).abs() < 1e-6, "outside artboard must not collapse to zero: {preview}");
+
+    // 2. Normal artboard inside drawing area: dragging right handle far past da.x1 clamps x1 to da.x1 and keeps x0 fixed.
+    let inside = d.artboards[0].rect;
+    let mut t = ArtboardTool { active: 0, ..Default::default() };
+    let rh = Handle::Right.pos(inside);
+    t.pointer(&c, &ev(PointerKind::Down, rh.x, rh.y));
+    let actions = t.pointer(&c, &ev(PointerKind::Drag, da.x1 + 5000.0, rh.y));
+    let preview = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Preview(cmd, v) if cmd == "artboard.setProps" => Some(v),
+            _ => None,
+        })
+        .expect("expected artboard.setProps preview");
+    assert!((preview["x"].as_f64().unwrap() - inside.x0).abs() < 1e-6, "fixed left edge stays at x0: {preview}");
+    let x1 = preview["x"].as_f64().unwrap() + preview["width"].as_f64().unwrap();
+    assert!((x1 - da.x1).abs() < 1e-4, "moving right edge clamps to da.x1: {x1} vs {}", da.x1);
+}
+
+#[test]
+fn moving_wide_artboards_clamps_fitting_axis_independently() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let da = d.drawing_area();
+    // Add two extra artboards spanning wider than the drawing area on X, while fitting easily on Y.
+    d.artboards.push(vectorcraft_doc::Artboard {
+        id: d.next_artboard_id(),
+        name: "FarLeft".into(),
+        rect: Rect::new(da.x0 - 1000.0, 0.0, da.x0 - 500.0, 500.0),
+        ..d.artboards[0].clone()
+    });
+    d.artboards.push(vectorcraft_doc::Artboard {
+        id: d.next_artboard_id(),
+        name: "FarRight".into(),
+        rect: Rect::new(da.x1 + 500.0, 0.0, da.x1 + 1000.0, 500.0),
+        ..d.artboards[0].clone()
+    });
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = ArtboardTool { active: 1, others: vec![2], ..Default::default() };
+    let start = d.artboards[1].rect.center();
+    t.pointer(&c, &ev(PointerKind::Down, start.x, start.y));
+    let actions = t.pointer(&c, &ev(PointerKind::Drag, start.x + 200.0, start.y + 50_000.0));
+    let preview = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Preview(cmd, v) if cmd == "artboard.move" => Some(v),
+            _ => None,
+        })
+        .expect("expected artboard.move preview");
+    let dy = preview["dy"].as_f64().unwrap();
+    assert!((dy - (da.y1 - 500.0)).abs() < 1e-4, "Y axis must still clamp to da.y1 even when X exceeds da: dy={dy}, want={}", da.y1 - 500.0);
+}
+
+#[test]
+fn creating_artboard_outside_drawing_area_does_not_produce_degenerate_rect() {
+    let d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let da = d.drawing_area();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = ArtboardTool::default();
+
+    // 1. Pressing outside the drawing area and dragging further outside creates nothing and shows no marquee.
+    t.pointer(&c, &ev(PointerKind::Down, da.x1 + 400.0, 100.0));
+    t.pointer(&c, &ev(PointerKind::Drag, da.x1 + 900.0, 400.0));
+    assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(_))), "no zero-width degenerate marquee when dragging outside drawing area");
+    let up = t.pointer(&c, &ev(PointerKind::Up, da.x1 + 900.0, 400.0));
+    assert!(up.is_empty(), "no artboard created when starting outside drawing area: {up:?}");
+
+    // 2. Pressing inside near da.x1 and dragging diagonally outside clamps cleanly along the ray inside da.
+    let start = Point::new(da.x1 - 100.0, 100.0);
+    t.pointer(&c, &ev(PointerKind::Down, start.x, start.y));
+    t.pointer(&c, &ev(PointerKind::Drag, start.x + 400.0, start.y + 400.0));
+    let marquee = t.overlays(&c).into_iter().find_map(|o| match o {
+        Overlay::Marquee(r) => Some(r),
+        _ => None,
+    });
+    let r = marquee.expect("expected valid preview marquee when starting inside drawing area");
+    assert!(r.x1 <= da.x1 + 1e-6 && r.y1 <= da.y1 + 1e-6, "marquee must stay inside drawing area: {r:?}");
+    assert!((r.width() - 100.0).abs() < 1e-4 && (r.height() - 100.0).abs() < 1e-4, "ray clamp preserves diagonal 1:1 shape: {r:?}");
+}
+
+/// In an artboard outside the drawing area a Shift-drag draws no artboard, and a Shift-click still toggles it.
+#[test]
+fn shift_drag_in_an_artboard_outside_the_drawing_area_draws_nothing() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let da = d.drawing_area();
+    let outside = Rect::new(da.x1 + 2000.0, 0.0, da.x1 + 2500.0, 500.0);
+    d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), name: "Outside".into(), rect: outside, ..d.artboards[0].clone() });
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = ArtboardTool::default();
+    let shift = Mods { shift: true, ..Default::default() };
+    let at = outside.center();
+    let mut send = |kind, by: f64| {
+        let actions = t.pointer(&c, &ev(kind, at.x + by, at.y + by).with_mods(shift));
+        (actions, t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(_))), t.selected(&c))
+    };
+    send(PointerKind::Down, 0.0);
+    let (_, drawn, _) = send(PointerKind::Drag, 100.0);
+    assert!(!drawn, "nothing is drawn");
+    let (actions, _, selected) = send(PointerKind::Up, 100.0);
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(selected, [0], "a drag does not toggle the artboard");
+    send(PointerKind::Down, 0.0);
+    let (_, _, selected) = send(PointerKind::Up, 0.0);
+    assert!(selected.contains(&1), "a click selects it: {selected:?}");
+}
+
+/// Plain and Shift-drags use the pointer position to decide whether creation can start.
+#[test]
+fn create_drag_at_the_drawing_area_edge_uses_the_unsnapped_press() {
+    let (s, p) = (Selection::default(), paint());
+    let shift = Mods { shift: true, ..Default::default() };
+    for (edge, press_x, draws) in [(10_001.0, 10_002.0, false), (9_999.0, 9_998.0, true)] {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        d.canvas_center = Some(Point::new(edge - vectorcraft_doc::DRAWING_AREA_HALF, 250.0));
+        d.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+        let from = Point::new(press_x, 100.0);
+        let to = Point::new(9_900.0, 200.0);
+        let da = d.drawing_area();
+        assert_eq!(rect_contains_inclusive(da, from), draws);
+
+        for mods in [Mods::default(), shift] {
+            if mods.shift {
+                let straddling = Rect::new(edge - 200.0, 0.0, edge + 200.0, 500.0);
+                d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), rect: straddling, ..d.artboards[0].clone() });
+            }
+            let c = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
+            assert_eq!(rect_contains_inclusive(da, c.snap_grid_point(from)), !draws);
+
+            let mut t = ArtboardTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, from.x, from.y).with_mods(mods));
+            t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y).with_mods(mods));
+            assert_eq!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(_))), draws);
+            let actions = t.pointer(&c, &ev(PointerKind::Up, to.x, to.y).with_mods(mods));
+            if draws {
+                let want = Rect::new(to.x, from.y, da.x1, to.y);
+                assert_eq!(actions.first(), Some(&Action::Exec("artboard.new".into(), rect_params(want))));
+            } else {
+                assert!(actions.is_empty(), "{actions:?}");
+            }
+        }
+    }
+}
+
+/// On an infinite canvas a Shift-drag draws an artboard anywhere.
+#[test]
+fn shift_drag_in_a_distant_artboard_creates_on_an_infinite_canvas() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let outside = Rect::new(100_000.0, 0.0, 100_500.0, 500.0);
+    assert!(d.falls_off_drawing_area(outside));
+    d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), rect: outside, ..d.artboards[0].clone() });
+    d.canvas = vectorcraft_doc::CanvasKind::Infinite;
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { allow_snapping: false, ..cx(&d, &s, &p) };
+    let mut t = ArtboardTool::default();
+    let shift = Mods { shift: true, ..Default::default() };
+    let from = outside.center();
+    let to = from + Vec2::new(100.0, 100.0);
+    let want = Rect::from_points(from, to);
+    t.pointer(&c, &ev(PointerKind::Down, from.x, from.y).with_mods(shift));
+    t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y).with_mods(shift));
+    assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(r) if *r == want)));
+    let actions = t.pointer(&c, &ev(PointerKind::Up, to.x, to.y).with_mods(shift));
+    assert_eq!(actions.first(), Some(&Action::Exec("artboard.new".into(), rect_params(want))));
+}
+
+#[test]
+fn dragging_outside_artboard_does_not_jump_and_shift_drag_preserves_angle() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let da = d.drawing_area();
+    // Artboard wholly outside the drawing area on X, inside on Y.
+    let outside = Rect::new(da.x1 + 2000.0, 0.0, da.x1 + 2500.0, 500.0);
+    d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), name: "Outside".into(), rect: outside, ..d.artboards[0].clone() });
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = ArtboardTool { active: 1, ..Default::default() };
+    let start = outside.center();
+    t.pointer(&c, &ev(PointerKind::Down, start.x, start.y));
+    let actions = t.pointer(&c, &ev(PointerKind::Drag, start.x + 25.0, start.y));
+    let preview = actions.iter().find_map(|a| match a {
+        Action::Preview(cmd, v) if cmd == "artboard.move" => Some(v),
+        _ => None,
+    });
+    let dx = preview.expect("expected artboard.move preview")["dx"].as_f64().unwrap();
+    assert!((dx - 25.0).abs() < 1e-4, "outside artboard must move by drag delta instead of jumping: dx={dx}");
+
+    // Shift-constrained 45° drag from inside toward da.x1 shortens both axes equally.
+    let inside = Rect::new(da.x1 - 100.0, 0.0, da.x1 - 50.0, 50.0);
+    let d_shift = clamp_move_delta(inside, Vec2::new(200.0, 200.0), da, true);
+    assert!((d_shift.x - 50.0).abs() < 1e-6 && (d_shift.y - 50.0).abs() < 1e-6, "Shift clamp must preserve 45° direction: {d_shift:?}");
+}
+
+#[test]
+fn start_create_drag_clamps_the_snapped_press_point() {
+    let d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let da = d.drawing_area();
+    let (s, p) = (Selection::default(), paint());
+    let mut c = cx(&d, &s, &p);
+    c.snap_to_grid = true;
+    let mut t = ArtboardTool::default();
+    let edge = Point::new(da.x1 - 0.1, 100.0);
+    assert!(c.snap_grid_point(edge).x > da.x1);
+    t.start_create_drag(&c, edge);
+    let on_edge = |start: Point| (start.x - da.x1).abs() < 1e-6 && rect_contains_inclusive(da, start);
+    assert!(matches!(t.drag, Some(Drag::Create { start, .. }) if on_edge(start)), "{:?}", t.drag);
 }

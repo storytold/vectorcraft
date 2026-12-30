@@ -144,6 +144,32 @@ pub(crate) fn has_fx(n: &Node) -> bool {
         })
 }
 
+/// Does a node's own appearance draw effects that count against the frame's limit?
+pub(crate) fn has_drawn_fx(n: &Node) -> bool {
+    if !matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
+        return has_object_fx(n);
+    }
+    let reshapes = |e: &Effect| {
+        e.visible
+            && ((effects::is_geometry(&e.id) && effects::transform_translation(e).is_none_or(|(by, copies)| by != Vec2::ZERO || copies != 0))
+                || effects::is_adjustment(&e.id)
+                || effects::is_three_d(&e.id))
+    };
+    let draws = |fx: &[Effect]| {
+        fx.iter().any(reshapes)
+            || (fx.iter().any(|e| e.visible && effects::is_raster(&e.id))
+                && effects::raster_effects_of(fx, n.id.0).iter().any(|fx| effects::changes_pixels(fx) || effects::paints_with_mode(fx)))
+    };
+    draws(&n.appearance.effects)
+        || effects::has_crop_marks(n)
+        || effects::has_vector_bevel(n)
+        || effects::addons::halftone::has_halftone(n)
+        || effects::has_pathfinder(n)
+        || n.appearance.items.iter().any(|i| {
+            !i.effects().is_empty() && effects::draws(i) && (i.opacity() > 0.0 || effects::item_paints_without_input(i)) && draws(i.effects())
+        })
+}
+
 /// Does `n` carry visible object-level effects that only apply through its art (type, images,
 /// symbol instances, live objects; Crop Marks and colour adjustments on anything), is it type with
 /// a geometry or raster effect on a fill or stroke of its own ([`effects::has_type_row_raster`]) or an
@@ -199,13 +225,20 @@ pub(crate) fn draws_type_rows(n: &Node) -> bool {
     outlined_for_rows(n) && !effects::has_crop_marks(n) && !effects::has_vector_bevel(n) && !effects::addons::halftone::has_halftone(n)
 }
 
+/// Does a drawing with the view and edge smoothing `grid` put the outlines of `n` on whole pixels, when
+/// they are those of type ([`draws_type_rows`])?
+pub(crate) fn snaps_type_rows(n: &Node, grid: (Affine, crate::AntiAlias)) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    draws_type_rows(n) && crate::frame::text_snap(grid, t).is_some_and(|xf| vectorcraft_text::snaps_to_pixels(t, xf))
+}
+
 /// Can [`crate::RenderOptions::shadows_only`] draw the drop shadows and outer glows that `n` paints
 /// below its art, its own and those of its lowest `rows` fills and strokes? Not when its Crop
 /// Marks, Vector Halftone or copies paint its own, and not when one of those fills and strokes with
 /// raster effects paints through art made from `n` rather than on its path, as a fill or stroke does
 /// when Transform effects move the image of its Rasterize effect ([`effects::item_image_group`]).
 /// Type paints those below its characters on one path of its outline, the lowest piece of its art
-/// unless its frame or path paints under it.
+/// unless its frame or path paints under it or its Vector Bevel makes other art.
 pub fn casts_alone(n: &Node, rows: usize) -> bool {
     if effects::has_crop_marks(n)
         || effects::addons::halftone::has_halftone(n)
@@ -215,7 +248,7 @@ pub fn casts_alone(n: &Node, rows: usize) -> bool {
         return false;
     }
     let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n) && effects::item_image_group(n).is_none();
-    let under_type = outlined_for_rows(n) && !effects::has_painted_type_frame(n);
+    let under_type = draws_type_rows(n) && !effects::has_painted_type_frame(n);
     let lowest = if under_type { n.appearance.contents_at() } else { 0 };
     on_path
         || n.appearance.items.iter().take(rows).skip(lowest).all(|i| !effects::draws_effects(n, i) || effects::raster_effects(i.effects()).is_empty())

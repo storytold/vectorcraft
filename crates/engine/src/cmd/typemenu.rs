@@ -14,6 +14,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::LineInfo;
 
+use super::edit::check_named_editable;
 use super::object::choice;
 use super::textedit::CharChange;
 use super::threads::ThreadIndex;
@@ -48,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Area Type",
             ["Type"],
             None,
-            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the room between its indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
+            "{ids?|id? (point type that is hidden, locked or on a locked artboard is refused)} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the room between its indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
             |s| has_selected_text_kind(s, |kinds| kinds.point, "select point type"),
             to_area
         ),
@@ -57,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Point Type",
             ["Type"],
             None,
-            "{ids?|id?} area type → point type; soft line wraps become line breaks, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
+            "{ids?|id? (area type that is hidden, locked or on a locked artboard is refused)} area type → point type; soft line wraps become line breaks, also the one before text that does not fit, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
             |s| has_selected_text_kind(s, |kinds| kinds.area, "select area type"),
             to_point
         ),
@@ -156,7 +157,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste without Formatting",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{center?, dx?, dy?, swatchConflict?, profileMismatch?} paste as edit.paste; pasted text takes the default character style (one run) and leaves its character and paragraph styles behind, as do the labels of pasted graphs, which take a new graph's label character style and paragraph attributes (keeping their alignment); a pasted graph no longer keeps its labels' character and paragraph formats, so a later redraw sets them the same way → {ids, added, merged, renamed}",
+            "{center?, artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?} paste as edit.paste; pasted text takes the default character style (one run) and leaves its character and paragraph styles behind, as do the labels of pasted graphs, which take a new graph's label character style and paragraph attributes (keeping their alignment); a pasted graph no longer keeps its labels' character and paragraph formats, so a later redraw sets them the same way → {ids, added, merged, renamed}",
             has_clipboard,
             paste_plain
         ),
@@ -238,7 +239,7 @@ pub(super) fn has_selected_text_kind(s: &Session, takes: fn(TextKinds) -> bool, 
 const NO_TEXT_SELECTED: &str = "no text objects selected";
 
 /// A selected object or one of its descendants is type of any kind.
-pub(super) fn has_selected_text(s: &Session) -> std::result::Result<(), String> {
+pub(crate) fn has_selected_text(s: &Session) -> std::result::Result<(), String> {
     has_selected_text_kind(s, |kinds| kinds != TextKinds::default(), NO_TEXT_SELECTED)
 }
 
@@ -279,6 +280,17 @@ fn texts(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
         return Err(bad(cmd, "no text objects selected"));
     }
     Ok(t)
+}
+
+/// Is there type among `ids` ([`texts`]) of the kind `cmd` converts, which `takes` tells? Type of that
+/// kind that the params `p` name, itself or by an object holding it, and that can't be edited is an
+/// error ([`check_named_editable`]).
+fn converts(s: &Session, p: &Value, ids: &[NodeId], takes: fn(&TextKind) -> bool, cmd: &str) -> Result<bool> {
+    let d = &s.doc()?.doc;
+    let taken = |id: &NodeId| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if takes(&t.kind));
+    let found: Vec<NodeId> = ids.iter().copied().filter(taken).collect();
+    check_named_editable(s, p, &found, cmd)?;
+    Ok(!found.is_empty())
 }
 
 fn ids_json(ids: &[NodeId]) -> Value {
@@ -876,10 +888,10 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
 // ---------- Area / Point conversion ----------
 
 fn to_area(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = texts(s, p, "type.convertToAreaType")?;
+    const C: &str = "type.convertToAreaType";
+    let ids = texts(s, p, C)?;
     // With no point type among the objects, the document and its undo history stay as they are.
-    let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Point))) {
+    if !converts(s, p, &ids, |kind| matches!(kind, TextKind::Point), C)? {
         return Ok(ids_json(&ids));
     }
     s.edit("Convert To Area Type", |d, _| {
@@ -939,18 +951,18 @@ pub(super) fn point_to_area(t: &mut TextObject) {
     }
     let framed = |top: f64| {
         let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0, top, b.x1, b.y1.max(top + 1.0)));
-        TextKind::Area { frame: shapes::rectangle(frame) }
+        shapes::rectangle(frame)
     };
     let first = lay.lines.first();
     let top = first.map_or(b.y0, |l| l.baseline - l.first_baseline);
-    t.kind = framed(top);
+    t.set_new_frame(framed(top));
     // Area type moves its first line on to make room for its ruby, which point type does not: the
     // frame's top moves back by as much.
     if let Some(first) = first.filter(|_| !t.ruby.is_empty()) {
         let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &TextObject { wrap: vec![], ..t.clone() });
         let moved = laid.lines.first().map(|l| (lay.line_xf.inverse() * laid.line_xf * craft_geom::Point::new(l.x0, l.baseline)).y - first.baseline);
         if let Some(moved) = moved.filter(|m| m.is_finite()) {
-            t.kind = framed(top - moved);
+            t.set_new_frame(framed(top - moved));
         }
     }
     refresh_bounds(t);
@@ -1273,7 +1285,7 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     let placed = |sl: f64, depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
     let block = |frame: Rect| {
         let mut out = t.clone();
-        out.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+        out.set_new_frame(shapes::rectangle(frame));
         out.dynamic_text = true;
         refresh_bounds(&mut out);
         out
@@ -1347,11 +1359,23 @@ fn locate(runs: &[TextRun], byte: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// Where the text `plain` that does not fit its frame starts when `lay` wraps the line before it: past
+/// the spaces that end that line. `None` when all the text fits, no line does, or a paragraph return or a
+/// forced line break ends the last line.
+fn overflow_wrap(lay: &vectorcraft_text::TextLayout, plain: &str) -> Option<usize> {
+    let last = lay.lines.last().filter(|l| lay.overflow && l.end > 0)?;
+    let (held, left) = plain.split_at_checked(last.end)?;
+    let hard = ['\n', '\u{2028}'];
+    // The spaces after a break indent the next line.
+    let left = if held.ends_with(hard) { "" } else { left.trim_start_matches(' ') };
+    (!left.is_empty() && !left.starts_with(hard)).then(|| plain.len() - left.len())
+}
+
 fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = texts(s, p, "type.convertToPointType")?;
+    const C: &str = "type.convertToPointType";
+    let ids = texts(s, p, C)?;
     // With no area type among the objects, the document and its undo history stay as they are.
-    let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Area { .. }))) {
+    if !converts(s, p, &ids, |kind| matches!(kind, TextKind::Area { .. }), C)? {
         return Ok(ids_json(&ids));
     }
     s.edit("Convert To Point Type", |d, _| {
@@ -1370,6 +1394,8 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             // A line after a paragraph return or a forced line break (U+2028) already starts there.
             let hard = |b: usize| plain.get(..b).is_some_and(|s| s.ends_with(['\n', '\u{2028}']));
             let mut breaks: Vec<usize> = lay.lines.iter().skip(1).map(|l| l.start).filter(|&b| b > 0 && !hard(b)).collect();
+            // The first line that the frame has no room for is not among the lines.
+            breaks.extend(overflow_wrap(&lay, &plain));
             breaks.sort_unstable();
             breaks.dedup();
             for b in breaks.into_iter().rev() {
@@ -2686,6 +2712,8 @@ fn strip_formatting(n: &mut vectorcraft_doc::Node) {
 }
 
 fn paste_plain(s: &mut Session, p: &Value) -> Result<Value> {
+    // Showing merged colors copies each object's mask.
+    s.clipboard.check_mask_copies(1)?;
     let saved = s.clipboard.nodes.clone();
     // Pasted colors linked to a swatch merged with the document's show its color, so a pasted pie's legend labels take
     // the contrast of the wedges as pasted. A `swatchConflict` the paste refuses is left to its error.

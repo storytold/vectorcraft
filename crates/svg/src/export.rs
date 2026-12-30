@@ -1,6 +1,7 @@
 //! The SVG writer.
 
 use craft_svg::tree::usvg;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -25,6 +26,8 @@ use craft_svg::write::SvgWriter;
 
 use crate::css::{self, Props, blend_css, css_string};
 
+mod drawn;
+mod glow;
 mod images;
 mod nodes;
 mod output;
@@ -34,11 +37,12 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-use nodes::{BlendSearch, BlendsInside, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
+use nodes::{BlendSearch, BlendsInside, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
-pub(crate) use paint::{one_place, smooth_offset_decimals};
+pub use paint::SHARED_IMAGE_SIZE;
+pub(crate) use paint::{one_place, shown_gradient, smooth_offset_decimals};
 use text::{CarriedFace, FaceKey, FontPlace, FontUse};
 
 /// The space in which a stroke's weight and turns are measured.
@@ -261,7 +265,7 @@ fn write(
         changed_paths: Default::default(),
         symbol_blends: Default::default(),
         blend_search: Default::default(),
-        inline_runs: Default::default(),
+        type_runs: Default::default(),
         anonymous: false,
         suppress_identity: false,
         links: Links::default(),
@@ -285,6 +289,7 @@ fn write(
         stroke_instance_xf: Affine::IDENTITY,
         around_stretch: 1.0,
         fine_clips: 0,
+        canvas_space: CanvasSpace::default(),
         stroke_space: StrokeSpace::Placed,
         group_xf: Affine::IDENTITY,
         stroke_first: false,
@@ -463,8 +468,9 @@ fn write(
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the
 /// pixels, and whether the image is opaque. An opaque image also carries its color's model and
-/// component bits, since its midtones are tints in that model.
-type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
+/// component bits, since its midtones are tints in that model, and whether it is in an opacity mask,
+/// where a CMYK document shows those tints otherwise.
+type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<([u32; 5], bool)>);
 
 pub(crate) const GENERATED_CLASSES: &str = "data-vc-generated-classes";
 /// Attribute of the `<g>` elements of a knockout group that import can restore from its elements: a
@@ -552,6 +558,172 @@ impl PatternNesting {
     }
 }
 
+/// A `<pattern>` def that was written.
+struct WrittenPattern {
+    id: String,
+    /// How deep its content nests: one whose patterns were cut at the depth limit serves only the
+    /// depth it was written at.
+    nesting: PatternNesting,
+    /// The [`Writer::around_stretch`] its clips outside strokes were written for: infinite when it has
+    /// none ([`Writer::fine_clips`]).
+    fine_for: f64,
+    /// The sizes its images were sampled for.
+    sampled: SampledFor,
+    /// This records the tile's mask context if any gradients depend on it.
+    in_mask: Option<bool>,
+}
+
+/// The size a space is drawn at: how long a unit along x and along y is, and the cosine of the angle
+/// between the two. A turn or a reflection does not change the size.
+#[derive(Clone, Copy)]
+struct DrawnSize {
+    lengths: [f64; 2],
+    lean: f64,
+}
+
+impl DrawnSize {
+    /// The size at which `a` draws its space.
+    fn of(a: Affine) -> Self {
+        let [a, b, c, d, ..] = a.as_coeffs();
+        let (x, y) = (a.hypot(b), c.hypot(d));
+        let lean = if x * y > 0.0 { (a * c + b * d) / (x * y) } else { 0.0 };
+        Self { lengths: [x, y], lean }
+    }
+
+    /// Whether two sizes are equal. Transforms composed in another order can round differently.
+    fn same(self, other: Self) -> bool {
+        let same = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs());
+        let ([x, y], [across, down]) = (self.lengths, other.lengths);
+        same(x, across) && same(y, down) && (self.lean - other.lean).abs() <= 1e-6
+    }
+}
+
+/// The sizes a definition is drawn at, which its images of gradients are sampled for.
+#[derive(Clone, Copy)]
+struct ImageSizes {
+    /// The size on the canvas, which draws a pattern's tiles as an image. Freeform gradients use it.
+    canvas: DrawnSize,
+    /// The size on the page. The other gradients use it.
+    page: DrawnSize,
+}
+
+impl ImageSizes {
+    fn of(canvas: Affine, page: Affine) -> Self {
+        Self { canvas: DrawnSize::of(canvas), page: DrawnSize::of(page) }
+    }
+}
+
+/// The sizes the images in a definition were sampled for. A size is `None` when no image depends on it.
+#[derive(Clone, Copy)]
+struct SampledFor {
+    canvas: Option<DrawnSize>,
+    page: Option<DrawnSize>,
+}
+
+impl SampledFor {
+    /// Whether the images are those of a definition drawn at `sizes`.
+    fn serves(&self, sizes: &ImageSizes) -> bool {
+        self.canvas.is_none_or(|own| own.same(sizes.canvas)) && self.page.is_none_or(|own| own.same(sizes.page))
+    }
+
+    /// Ranks smaller sampling shortfall first, then closer lean, then smaller sampling area.
+    /// Each space's shortfall multiplies the undersampling factors along its axes. The comparison
+    /// uses the largest shortfall, absolute lean difference, and area among the spaces the images use.
+    fn fallback_cmp(&self, other: &Self, sizes: &ImageSizes) -> Ordering {
+        let shortfall = |sampled: &Self| {
+            [(sampled.canvas, sizes.canvas), (sampled.page, sizes.page)]
+                .into_iter()
+                .filter_map(|(own, want)| {
+                    let [x, y] = own?.lengths;
+                    let [across, down] = want.lengths;
+                    Some((across / x).max(1.0) * (down / y).max(1.0))
+                })
+                .fold(1.0, f64::max)
+        };
+        let lean = |sampled: &Self| {
+            [(sampled.canvas, sizes.canvas), (sampled.page, sizes.page)]
+                .into_iter()
+                .filter_map(|(own, want)| Some((own?.lean - want.lean).abs()))
+                .fold(0.0, f64::max)
+        };
+        let area =
+            |sampled: &Self| [sampled.canvas, sampled.page].into_iter().flatten().map(|size| size.lengths[0] * size.lengths[1]).fold(0.0, f64::max);
+        shortfall(other).total_cmp(&shortfall(self)).then_with(|| lean(other).total_cmp(&lean(self))).then_with(|| area(other).total_cmp(&area(self)))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_raster_fallback_prefers_less_undersampling_then_closer_lean_then_smaller_area() {
+    let want = ImageSizes::of(Affine::IDENTITY, Affine::scale_non_uniform(128.0, 1.0));
+    let sampled = |x, y| SampledFor { canvas: None, page: Some(DrawnSize::of(Affine::scale_non_uniform(x, y))) };
+    assert_eq!(sampled(64.0, 1.0).fallback_cmp(&sampled(1.0, 128.0), &want), Ordering::Greater);
+    let want = ImageSizes::of(Affine::IDENTITY, Affine::IDENTITY);
+    assert_eq!(sampled(2.0, 2.0).fallback_cmp(&sampled(256.0, 256.0), &want), Ordering::Greater);
+
+    let slant = |across| Affine::new([1.0, 0.0, across, 4.0, 0.0, 0.0]);
+    let want = ImageSizes::of(slant(3.0), slant(-3.0));
+    let sampled = |canvas, page| SampledFor { canvas: Some(DrawnSize::of(canvas)), page: Some(DrawnSize::of(page)) };
+    let matching = sampled(slant(3.0), slant(-3.0));
+    assert_eq!(matching.fallback_cmp(&sampled(slant(-3.0), slant(-3.0)), &want), Ordering::Greater);
+    assert_eq!(matching.fallback_cmp(&sampled(slant(3.0), slant(3.0)), &want), Ordering::Greater);
+}
+
+/// How many images that depend on a size were written, and uses of definitions that contain them.
+#[derive(Clone, Copy, Default)]
+struct SizedImages {
+    /// Those that depend on the size on the canvas.
+    canvas: usize,
+    /// Those that depend on the size on the page.
+    page: usize,
+}
+
+impl SizedImages {
+    /// What a definition written since `before` for `sizes` was sampled for.
+    fn sampled_since(self, before: Self, sizes: &ImageSizes) -> SampledFor {
+        SampledFor { canvas: (self.canvas > before.canvas).then_some(sizes.canvas), page: (self.page > before.page).then_some(sizes.page) }
+    }
+
+    /// Counts a use of a definition whose images were `sampled`.
+    fn count(&mut self, sampled: &SampledFor) {
+        self.canvas += usize::from(sampled.canvas.is_some());
+        self.page += usize::from(sampled.page.is_some());
+    }
+}
+
+/// How the page and the canvas draw the space that [`Writer::outer_xf`] maps to.
+#[derive(Clone, Copy, Default)]
+struct ArtPlace {
+    /// This maps the space onto the page: the identity outside of symbol definitions, and in one the
+    /// size its images are sampled for ([`Writer::symbol_place`]).
+    page: Affine,
+    /// This maps the space onto the page at the actual size of the instance the symbol definition
+    /// was written for, before rounding for image sampling.
+    shown: Affine,
+    /// This maps the page to the surrounding tile's drawing space ([`vectorcraft_doc::PatternDef::drawn_space`]).
+    /// Outside tiles it is the identity, except in a symbol's definition, where it corrects the
+    /// rounded page size to the rounded canvas size.
+    drawn: Affine,
+    /// [`Self::drawn`] for the actual size on the page ([`Self::shown`]) instead of the rounded one: the
+    /// two together map the space to the canvas before any rounding for image sampling.
+    shown_drawn: Affine,
+}
+
+/// How the canvas and the page draw the art being written, which images of gradients are sampled for.
+#[derive(Default)]
+struct CanvasSpace {
+    /// Where the art is drawn.
+    place: ArtPlace,
+    /// Whether the art uses screen colors, as in an opacity mask or its editing layer.
+    in_mask: bool,
+    /// Counts the images that depend on the size they are drawn at.
+    images: SizedImages,
+    /// Counts what a CMYK document shows otherwise in a mask: images of all-Lab freeform gradients,
+    /// gradients whose inks mix ([`Writer::note_mask_mix`]), solid colors that show in their inks
+    /// ([`Writer::shown_solid`]), and uses of definitions that contain any of them.
+    mask_images: usize,
+}
+
 /// A container, with the blend modes found in it.
 type ContainerBlends = (Arc<Node>, BlendsInside);
 
@@ -582,11 +754,8 @@ struct Writer<'a> {
     linked_names: HashSet<String>,
     names: HashMap<NodeId, String>,
     depth: usize,
-    /// `<pattern>` def ids by pattern name + placement, each with how deep its content nests (one
-    /// whose patterns were cut at the depth limit serves only the depth it was written at) and the
-    /// [`Self::around_stretch`] its clips outside strokes were written for: infinite when it has none
-    /// ([`Self::fine_clips`]).
-    patterns: HashMap<String, Vec<(String, PatternNesting, f64)>>,
+    /// `<pattern>` defs by pattern name + placement.
+    patterns: HashMap<String, Vec<WrittenPattern>>,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
     /// Pattern tiles being written inside one another.
@@ -640,8 +809,8 @@ struct Writer<'a> {
     symbol_blends: std::cell::RefCell<HashMap<ShownArt, BlendsInside>>,
     /// The search of symbol, file and brush art under way ([`Writer::search_symbol_art`]).
     blend_search: std::cell::RefCell<Option<BlendSearch>>,
-    /// What [`Writer::drawn_inline_runs`] found in the type of each object it laid out, with that type.
-    inline_runs: std::cell::RefCell<HashMap<vectorcraft_doc::NodeId, (vectorcraft_doc::TextObject, Vec<usize>)>>,
+    /// What [`Writer::drawn_runs`] found in the type of each object it laid out, with that type.
+    type_runs: std::cell::RefCell<HashMap<vectorcraft_doc::NodeId, (vectorcraft_doc::TextObject, DrawnRuns)>>,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
@@ -699,6 +868,8 @@ struct Writer<'a> {
     /// The clips outside strokes that depend on [`Self::around_stretch`], written or used again so far
     /// (SVG Tiny).
     fine_clips: usize,
+    /// How the canvas draws the art being written.
+    canvas_space: CanvasSpace,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
     /// The transform of the group that type is being written in (the identity outside such a group):

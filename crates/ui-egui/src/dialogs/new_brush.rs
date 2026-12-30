@@ -8,9 +8,7 @@
 //! the dialog's OK.
 
 use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
-use craft::ui::display::{Picture, PictureSize};
-use craft::ui::layout_components::Row;
-use craft::ui::list::{ThumbAspect, ThumbSize};
+use craft::ui::display::Picture;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::Label;
 use serde_json::Value;
@@ -78,6 +76,9 @@ fn sample_def(ty: &str) -> Value {
     brush.and_then(|b| serde_json::to_value(b).ok()).unwrap_or_default()
 }
 
+/// The width and the height of the stroke sample, as a ratio.
+const SAMPLE: (u16, u16) = (40, 10);
+
 /// The rows: the five types, a live stroke sample of the chosen type, those that need art off when
 /// there is none, and the note that says why.
 fn params(art: bool) -> Vec<Param> {
@@ -89,12 +90,13 @@ fn params(art: bool) -> Vec<Param> {
     }
     let preview = Param::custom("preview", "", |ui, fields, _| {
         let def = sample_def(chosen(fields));
-        Row::new()
+        let extent = brush_options::sample_extent(ui, SAMPLE);
+        brush_options::sample_stack(extent)
             .show(ui, |ui, _| {
-                Picture::painter("", ThumbAspect::new(40, 10), |cx, rect| {
+                Picture::painter(tl!("Brush Preview"), brush_options::ratio(SAMPLE), |cx, rect| {
                     crate::panels::brushes::paint_definition(cx, rect, None, &def);
                 })
-                .extent(PictureSize::Sample(ThumbSize::Large))
+                .extent(extent)
                 .show(ui);
             })
             .output

@@ -77,9 +77,12 @@ pub enum RasterFx {
         color: Color,
         center: bool,
     },
-    /// Soften the object's edges inward over `radius`.
+    /// Soften the object's edges inward over `radius`. Content without an outline is only blurred.
     Feather {
         radius: f64,
+        /// Fade the art as `.ai` files draw it, by its depth and a blur of its outline, and keep it
+        /// sharp ([`pixel::wide_feather_fade`]). Without it the art is blurred and fades by its depth.
+        wide: bool,
     },
     /// Blur the whole object (σ = radius / 2): its colours mixed as they are, or in linear light
     /// (`linear`, as an SVG filter asks with `color-interpolation-filters="linearRGB"`).
@@ -133,11 +136,75 @@ impl RasterFx {
             _ => 0.0,
         }
     }
-    /// [`Self::carries`] when the effect runs on `grid`: with the pixels it looks across, and one
-    /// more for the one that the art's edge covers in part.
+    /// How far (document units, along each axis of the raster) an effect looks that blurs what it reads
+    /// or takes something else from the pixels beside each pixel, with lines of the raster grid `line`
+    /// apart. In a raster with wider pixels it reads farther ([`Self::narrow_step_extra`]). `None` for
+    /// the effects that decide each pixel by itself, for those that read anywhere in the object, and
+    /// for those whose [`PixelFx::reach`] and [`Self::pixels_around`] hold all they read in pixels of
+    /// any size.
+    pub fn neighbor_reach(&self, line: f64) -> Option<f64> {
+        let reach = match self {
+            // An Inner Glow at zero opacity is not drawn.
+            RasterFx::InnerGlow { opacity, .. } if *opacity <= 0.0 => return None,
+            // A blur's three boxes reach three σ together.
+            RasterFx::Feather { radius, wide: true } => 3.0 * pixel::WIDE_FEATHER_BLUR * radius,
+            RasterFx::DropShadow { blur, .. }
+            | RasterFx::OuterGlow { blur, .. }
+            | RasterFx::InnerGlow { blur, .. }
+            | RasterFx::Feather { radius: blur, .. }
+            | RasterFx::GaussianBlur { radius: blur, .. } => 1.5 * blur,
+            RasterFx::Pixel(
+                PixelFx::AccentedEdges { .. }
+                | PixelFx::AngledStrokes { .. }
+                | PixelFx::Crosshatch { .. }
+                | PixelFx::Spatter { .. }
+                | PixelFx::SprayedStrokes { .. }
+                | PixelFx::GlowingEdges { .. }
+                | PixelFx::Glass { .. }
+                | PixelFx::OceanRipple { .. }
+                | PixelFx::Patchwork { .. },
+            ) => return None,
+            RasterFx::Pixel(p) => p.reach(line)?,
+            RasterFx::Rasterize(_) => return None,
+        };
+        (reach > 0.0).then_some(reach)
+    }
+    /// How far (document units) each step of an effect with a [`Self::neighbor_reach`] looks, one
+    /// after another ([`PixelFx::steps`]): that reach alone when there is one step. In a raster with
+    /// wider pixels each step reads its adjacent pixel instead.
+    pub fn neighbor_steps(&self, line: f64) -> Vec<f64> {
+        let Some(reach) = self.neighbor_reach(line) else { return vec![] };
+        let steps = if let RasterFx::Pixel(p) = self { p.steps() } else { vec![] };
+        if steps.is_empty() { vec![reach] } else { steps }
+    }
+    /// How far beyond [`Self::neighbor_reach`] the effect reads on `grid`, in document units: from
+    /// each of its [`Self::neighbor_steps`] to the adjacent pixel. Returns zero when the effect has no
+    /// such steps or each step already includes the adjacent pixel.
+    pub fn narrow_step_extra(&self, grid: PixelGrid) -> f64 {
+        self.neighbor_steps(grid.line).iter().map(|step| (grid.px - step).max(0.0)).sum()
+    }
+    /// [`Self::carries`] on `grid`, plus any extra reach from the narrow steps of an effect that carries
+    /// colors. For effects that look across a fixed number of pixels, also adds those pixels and one
+    /// more for partial coverage at the art's edge.
     pub fn carries_on(&self, bounds: Rect, grid: PixelGrid) -> f64 {
-        let pixels = self.pixels_around();
-        self.carries(bounds) + if pixels > 0.0 { (pixels + 1.0) * grid.px } else { 0.0 }
+        let (carries, pixels) = (self.carries(bounds), self.pixels_around());
+        let narrow = if carries > 0.0 { self.narrow_step_extra(grid) } else { 0.0 };
+        carries + narrow + if pixels > 0.0 { (pixels + 1.0) * grid.px } else { 0.0 }
+    }
+    /// How far (document units) from what it paints this effect reads on `grid`: as far as it
+    /// carries colors ([`Self::carries_on`]), or farther when it reads content whose colors it does
+    /// not carry, as Feather and Inner Glow do.
+    pub fn reads_on(&self, bounds: Rect, grid: PixelGrid) -> f64 {
+        let around = |reach: f64| reach + self.narrow_step_extra(grid) + self.pixels_around() * grid.px;
+        // A growth by part of a pixel blends in the whole pixel past it (`pixel::dilate_plane`).
+        let growth = self.silhouette_growth(grid.line);
+        let grown = if growth > 0.0 && grid.px > 0.0 { (growth / grid.px).ceil() * grid.px } else { growth };
+        self.carries_on(bounds, grid).max(self.neighbor_reach(grid.line).map_or(0.0, around)) + grown
+    }
+    /// How far (document units) this effect grows the silhouette of the art before it blurs it, with
+    /// lines of the raster grid `line` apart: a quarter of a grid pixel for Outer Glow.
+    pub fn silhouette_growth(&self, line: f64) -> f64 {
+        if matches!(self, RasterFx::OuterGlow { .. }) { 0.25 * line } else { 0.0 }
     }
     /// This effect with a Rasterize that takes the document's resolution at `ppi` ([`Rasterize::at_document_ppi`]).
     pub fn at_document_ppi(&self, ppi: f64) -> RasterFx {
@@ -152,12 +219,8 @@ impl RasterFx {
     pub fn spread(&self, bounds: Rect, line: f64) -> Rect {
         match self {
             RasterFx::Rasterize(r) => r.image(bounds, line),
-            RasterFx::OuterGlow { .. } => {
-                let o = self.outset(bounds) + 0.25 * line;
-                bounds.inflate(o, o)
-            }
             fx => {
-                let o = fx.outset(bounds);
+                let o = fx.outset(bounds) + fx.silhouette_growth(line);
                 bounds.inflate(o, o)
             }
         }
@@ -614,7 +677,7 @@ fn read_raster(effects: &[Effect]) -> Vec<RasterFx> {
                     color: color_param(&p, Color::WHITE),
                     center: text(&p, "source", "edge").eq_ignore_ascii_case("center"),
                 },
-                "stylize.feather" => RasterFx::Feather { radius: num(&p, "radius", 5.0).clamp(0.0, 1000.0) },
+                "stylize.feather" => RasterFx::Feather { radius: num(&p, "radius", 5.0).clamp(0.0, 1000.0), wide: flag(&p, "wide", false) },
                 "blur.gaussian" => {
                     RasterFx::GaussianBlur { radius: num(&p, "radius", 5.0).clamp(0.0, GAUSSIAN_BLUR_MAX_RADIUS), linear: flag(&p, "linear", false) }
                 }
@@ -1153,9 +1216,9 @@ pub fn pixels_blend(n: &Node) -> BlendMode {
 
 /// Draw the image that the effects of `n` make with the blend mode `blend` of the fill or stroke that
 /// `n` is: as the mode of `n`, or as that of its pixels alone ([`pixels_blend`]) when shadows or glows
-/// with modes of their own draw beside the image. A Rasterize effect takes earlier shadows and glows
-/// into its image. An effect that changes pixels after the last Transform effect that places the
-/// image ([`placed_image_end`]) also takes the shadows and glows before that placement into its pixels.
+/// with modes of their own draw beside the image. An effect that changes pixels takes the shadows and
+/// glows listed before it into its pixels, also those before the last Transform effect that places
+/// the image ([`placed_image_end`]).
 pub(crate) fn blend_image(n: &mut Node, blend: BlendMode) {
     if blend == BlendMode::Normal {
         return;
@@ -1165,7 +1228,7 @@ pub(crate) fn blend_image(n: &mut Node, blend: BlendMode) {
         .map(|end| raster_effects(&effects[end..]))
         .filter(|tail| tail.iter().any(changes_pixels))
         .unwrap_or_else(|| raster_effects(effects));
-    let beside = fx.iter().rev().take_while(|fx| !matches!(fx, RasterFx::Rasterize(_))).any(paints_with_mode);
+    let beside = crate::beside_pixels(&fx).iter().any(paints_with_mode);
     if beside {
         n.extras_mut().image_marks.get_or_insert_default().blend = blend;
     } else {
@@ -1184,7 +1247,7 @@ pub fn paints_with_mode(fx: &RasterFx) -> bool {
 /// Does `fx` draw the content as pixels instead of letting it draw directly?
 pub fn changes_pixels(fx: &RasterFx) -> bool {
     match fx {
-        RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => *radius > 0.0,
+        RasterFx::Feather { radius, .. } | RasterFx::GaussianBlur { radius, .. } => *radius > 0.0,
         RasterFx::Pixel(_) | RasterFx::Rasterize(_) => true,
         _ => false,
     }
@@ -1328,7 +1391,7 @@ pub(crate) fn placed_image_end(n: &Node) -> Option<usize> {
 }
 
 /// `fx` without the Rasterize effects before the last [`MAX_RASTERIZE`].
-pub(crate) fn drawn_rasterize(fx: &[RasterFx]) -> Cow<'_, [RasterFx]> {
+pub fn drawn_rasterize(fx: &[RasterFx]) -> Cow<'_, [RasterFx]> {
     let is_rasterize = |fx: &RasterFx| matches!(fx, RasterFx::Rasterize(_));
     let count = fx.iter().filter(|fx| is_rasterize(fx)).count();
     if count <= MAX_RASTERIZE {
@@ -1819,8 +1882,7 @@ fn counted_before(before: &[Effect]) -> Option<Vec<Effect>> {
 
 /// How far the visible raster effects of `before`, the effects listed before a Transform effect in
 /// the same list, paint past the art, as Use Preview Bounds measures them: the box they paint round
-/// a point at the origin. A shadow or glow paints around the ones before it, and a blur or pixel
-/// filter spreads the art alone. Each follows the Transform effects between it and the end of the
+/// a point at the origin. Each paints around, or spreads, what the ones before it paint. Each follows the Transform effects between it and the end of the
 /// list, one with Random on by the shares of the object `seed` names; before one that makes copies,
 /// and before a random one without a `seed`, it counts at its own distances ([`followed`]). Only
 /// effects that [`follows`] accepts count, and Radial Blur does not: its reach depends on the size
@@ -1831,19 +1893,15 @@ fn room(before: &[Effect], seed: Option<u64>, back: Affine) -> Rect {
     if back != Affine::IDENTITY {
         before.to_mut().iter_mut().for_each(|e| follow_transform(e, back, Affine::IDENTITY));
     }
-    let (mut spread, mut around) = (0.0, Rect::ZERO);
-    let mut paint = |o: Vec2, blur: f64| around = around.union((around + o).inflate(blur.max(0.0), blur.max(0.0)));
-    for fx in read_raster(&before) {
-        match fx {
-            RasterFx::DropShadow { dx, dy, blur, opacity, .. } if opacity > 0.0 => paint(Vec2::new(dx, dy), blur),
-            RasterFx::OuterGlow { blur, opacity, .. } if opacity > 0.0 => paint(Vec2::ZERO, blur),
-            RasterFx::GaussianBlur { radius, .. } => spread += radius.max(0.0),
-            RasterFx::Pixel(PixelFx::Svg(_) | PixelFx::RadialBlur { .. }) => {}
-            RasterFx::Pixel(px) => spread += px.outset(Rect::ZERO).max(0.0),
-            _ => {}
-        }
-    }
-    around.union(Rect::ZERO.inflate(spread, spread))
+    let paint = |around: Rect, o: Vec2, blur: f64| around.union((around + o).inflate(blur.max(0.0), blur.max(0.0)));
+    read_raster(&before).into_iter().fold(Rect::ZERO, |around, fx| match fx {
+        RasterFx::DropShadow { dx, dy, blur, opacity, .. } if opacity > 0.0 => paint(around, Vec2::new(dx, dy), blur),
+        RasterFx::OuterGlow { blur, opacity, .. } if opacity > 0.0 => paint(around, Vec2::ZERO, blur),
+        RasterFx::GaussianBlur { radius, .. } => paint(around, Vec2::ZERO, radius),
+        RasterFx::Pixel(PixelFx::Svg(_) | PixelFx::RadialBlur { .. }) => around,
+        RasterFx::Pixel(px) => paint(around, Vec2::ZERO, px.outset(Rect::ZERO)),
+        _ => around,
+    })
 }
 
 /// `b`, the bounds of the art a Transform effect with params `p` takes, with the [`room`] that the
@@ -2030,17 +2088,21 @@ impl LaterGroups {
     /// Add the Transform effects of `owner`, such an object ([`contents_step`]), to those the
     /// members will still go through.
     pub(crate) fn enter(owner: &Node) -> Self {
-        Self::enter_effects(&owner.appearance.effects, owner.id.0)
+        Self::enter_outlined(&owner.appearance.effects, owner.id.0, crate::reshape::OutlinedMembers::enter_node(owner))
     }
 
     /// [`Self::enter`] for `effects`, applied to the art of the object `seed` names.
     pub(crate) fn enter_effects(effects: &[Effect], seed: u64) -> Self {
+        Self::enter_outlined(effects, seed, crate::reshape::OutlinedMembers::enter(effects))
+    }
+
+    fn enter_outlined(effects: &[Effect], seed: u64, outlined: crate::reshape::OutlinedMembers) -> Self {
         let (was, offset) = (LATER_GROUPS.with(|l| l.get()), LATER_OFFSET.with(|l| l.get()));
         LATER_OFFSET.with(|l| l.set(offset || crate::offset::offsets(effects)));
         if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
-        LaterGroups { was, offset, _outlined: crate::reshape::OutlinedMembers::enter(effects) }
+        LaterGroups { was, offset, _outlined: outlined }
     }
 
     /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order.
@@ -2099,7 +2161,14 @@ pub(crate) fn follow_transform(e: &mut Effect, a: Affine, later: Affine) {
 
 /// How far the visible raster effects of `effects`, a list of the object `seed` names
 /// ([`raster_effects_of`]), paint beyond `bounds`, the (effected) geometry's, in document units.
-/// Geometry effects are accounted for by evaluating them.
+/// Each effect reaches past what the earlier effects paint. A shadow or glow at zero opacity counts
+/// toward the largest reach. Later effects still use the earlier paint. Geometry effects are
+/// accounted for by evaluating them.
 pub fn outset(effects: &[Effect], bounds: Rect, seed: u64) -> f64 {
-    raster_effects_of(effects, seed).iter().map(|fx| fx.outset(bounds)).fold(0.0, f64::max)
+    let (_, largest) = raster_effects_of(effects, seed).iter().fold((0.0, 0.0_f64), |(painted, largest), fx| {
+        let reach = painted + fx.outset(bounds.inflate(painted, painted));
+        let painted = if fx.mode().is_some() && !paints_with_mode(fx) { painted } else { reach };
+        (painted, largest.max(reach))
+    });
+    largest
 }

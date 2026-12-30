@@ -18,6 +18,8 @@ use crate::panel_drag::PanelDrag;
 
 /// The command of a Save Selection row that recalls one of the document's saved selections.
 const RECALL: &str = "ui.layers.recall";
+/// The command of the menu's Show Opacity.
+const SHOW_OPACITY: &str = "ui.layers.showOpacity";
 
 // The footer's actions, in the order given to the bar.
 /// The footer's Delete Selection.
@@ -179,10 +181,12 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         command("layer.unlockAll", json!({}), tl!("Unlock All Layers"), !isolated && any_locked)
     });
     let remembers = doc.paste_remembers_layers;
+    let show_opacity = app.layers_panel().show_opacity;
     items.extend([
         Item::Separator,
         toggle("layer.pasteRemembersLayers", json!({"on": !remembers}), tl!("Paste Remembers Layers"), remembers),
         Item::Separator,
+        toggle(SHOW_OPACITY, json!({"on": !show_opacity}), tl!("Show Opacity"), show_opacity),
         command("ui.layersPanelOptions", json!({}), tl!("Panel Options…"), true),
     ]);
     items
@@ -221,15 +225,74 @@ pub fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     items(app).iter().for_each(|item| item.set_states(states));
 }
 
-/// Run this panel's own menu command: `ui.layers.recall {name}` recalls a saved selection and
-/// answers `None` for any other id. The panel's own command reveals nothing for the selection it
-/// makes ([`super::unrevealed`]).
+/// Run this panel's own menu commands: `ui.layers.recall {name}` recalls a saved selection and
+/// `ui.layers.showOpacity {on?}` shows or hides the Opacity control. Answers `None` for any other
+/// id. The panel's own command reveals nothing for the selection it makes ([`super::unrevealed`]).
 pub fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
-    if id != RECALL {
-        return None;
+    match id {
+        RECALL => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else { return Some(Err("`name` must be a name".into())) };
+            Some(super::unrevealed(app, |app| app.run("select.recall", json!({ "name": name }))))
+        }
+        SHOW_OPACITY => Some(set_show_opacity(app, params)),
+        _ => None,
     }
-    let Some(name) = params.get("name").and_then(Value::as_str) else { return Some(Err("`name` must be a name".into())) };
-    Some(super::unrevealed(app, |app| app.run("select.recall", json!({ "name": name }))))
+}
+
+/// `ui.layers.showOpacity {on?}`: shows the Opacity control under Search All with `on` true, hides
+/// it with false and switches it without `on`. Answers `{on}`.
+fn set_show_opacity(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
+    if !params.is_object() && !params.is_null() {
+        return Err("params must be an object or null".into());
+    }
+    if let Some(key) = params.as_object().and_then(|given| given.keys().find(|key| *key != "on")) {
+        return Err(format!("unknown parameter `{key}`; the command takes: on"));
+    }
+    let on = match params.get("on") {
+        None => !app.layers_panel().show_opacity,
+        Some(on) => on.as_bool().ok_or("`on` must be true or false")?,
+    };
+    app.layers_panel_mut().show_opacity = on;
+    Ok(json!({ "on": on }))
+}
+
+/// What the panel's Opacity control sets.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpacityTargets {
+    /// The layers, groups and objects whose opacity it shows.
+    pub ids: Vec<NodeId>,
+    /// Use the engine's mask editing target, which can be a compound member.
+    pub masked_object: bool,
+    /// Whether it can set them: off when they are all locked, hidden or drawn from a graph design, and with no `ids`.
+    pub editable: bool,
+}
+
+/// What the panel's Opacity control sets: the highlighted rows, as for the panel's other commands.
+/// With no row highlighted it is what the Transparency panel sets with no Appearance row or symbol
+/// part active: the object whose opacity mask is edited, else the targeted layer, group or object,
+/// else the selected objects. With nothing selected either it is the current layer, whose row the
+/// panel then shows highlighted, unless a selected ruler guide's row is. While an opacity mask is
+/// edited, the entry that stands for the mask counts as no row. Locked and hidden ones are left out,
+/// and so is art a graph draws from a design, which `transparency.set` does not change.
+pub fn opacity_targets(st: &vectorcraft_engine::DocState) -> OpacityTargets {
+    let mask = st.doc.mask_edit;
+    let in_mask = |id: &NodeId| mask.is_none_or(|m| *id != m.layer && st.doc.ancestry(*id).is_some_and(|a| a.contains(&m.layer)));
+    let mut rows = listed_highlighted_rows(st);
+    rows.retain(in_mask);
+    let masked_object = rows.is_empty() && mask.is_some();
+    if rows.is_empty() {
+        rows = mask.map_or_else(|| st.selection.subjects().to_vec(), |m| vec![m.object]);
+        if rows.is_empty() && st.selection.guides.is_empty() {
+            rows.extend(listed_current_layer(st));
+        }
+    }
+    let can_edit = st.doc.editable();
+    let editable: Vec<NodeId> = rows.iter().copied().filter(|id| can_edit(*id) && !st.doc.is_graph_design_art(*id)).collect();
+    if editable.is_empty() {
+        OpacityTargets { ids: rows, masked_object, editable: false }
+    } else {
+        OpacityTargets { ids: editable, masked_object, editable: true }
+    }
 }
 
 /// An entry of a row menu whose pick is the command `id` with `params`.

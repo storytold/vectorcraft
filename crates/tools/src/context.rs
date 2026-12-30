@@ -226,16 +226,41 @@ pub fn box_handle_side(theme_side: f64, anchor_size: u32) -> f64 {
     (theme_side + anchor_size_delta(anchor_size)).max(MIN_BOX_HANDLE_SIDE)
 }
 
+/// Evenly spaced ruler ticks, in document coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RulerTicks {
+    /// The point both rulers count from.
+    pub zero: Point,
+    /// The distance between neighboring ticks along x and along y.
+    pub spacing: Vec2,
+}
+
+impl RulerTicks {
+    /// `v` (an x with `along_x`, else a y) on the nearest tick; `v` itself where the spacing is unusable.
+    pub fn snap(&self, along_x: bool, v: f64) -> f64 {
+        let (zero, spacing) = if along_x { (self.zero.x, self.spacing.x) } else { (self.zero.y, self.spacing.y) };
+        if spacing.is_finite() && spacing > 0.0 { zero + ((v - zero) / spacing).round() * spacing } else { v }
+    }
+}
+
 /// Read-only context a tool sees.
 pub struct ToolContext<'a> {
     pub doc: &'a Document,
     /// The rulers' zero point with the view's active artboard (see
     /// [`Document::ruler_origin_for`]): where ruler ticks and measured positions count from.
     pub ruler_origin: Point,
+    /// The ticks the rulers show when they do not count `unit` from `ruler_origin` (video rulers).
+    pub ruler_ticks: Option<RulerTicks>,
     /// Which open document `doc` is (its process-unique id) and its revision, which moves with
     /// every change of the document or the selection: what a tool keeps between pointer events
     /// for the document as it is (the snap targets of hovering) is keyed on it.
     pub revision: (u64, u64),
+    /// The newest step in the current undo history, even when `doc` is an older snapshot on
+    /// screen. The number is unique to the step and survives Undo and Redo. It is 0 with no step.
+    pub undo_step: u64,
+    /// Whether Undo took back the step with this number (see [`Self::undo_step`]). A step that the
+    /// history no longer keeps but that is still in effect was not undone.
+    pub step_undone: Option<&'a dyn Fn(u64) -> bool>,
     /// The document is still the snapshot of an unapplied typing preview. The Type tool's
     /// pending runs are current text, rather than an edit from outside the tool.
     pub deferred_text_preview: bool,
@@ -272,6 +297,9 @@ pub struct ToolContext<'a> {
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
     pub guides_visible: bool,
+    /// The Allow Snapping preference. When off, the session clears `smart_guides`, `snap_to_grid`, `snap_to_pixel` and `snap_to_point`.
+    /// The slice tools read this field for their own ruler-guide pass.
+    pub allow_snapping: bool,
     /// View → Hide Template: omit template layers when checking what covers an anchor, and from what
     /// a transform tool's reference point snaps to.
     pub hide_templates: bool,
@@ -381,6 +409,9 @@ pub struct ToolContext<'a> {
     /// General → Disable Auto Add/Delete is off: the Pen adds an anchor on a selected path's
     /// segment and deletes one of its anchors.
     pub auto_add_delete: bool,
+    /// Ease Arc Ends Toward the Chord, the preference `shape.arc` draws with
+    /// ([`crate::draw2::ease_arc_ends`]).
+    pub ease_arc_ends: bool,
     /// Selection & Anchor Display → Select Newly Drawn Objects: off, the Pen, the Curvature tool
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
@@ -440,12 +471,16 @@ pub struct ToolContext<'a> {
     /// guide pulls the pointer while View → Snap to Point is on.
     pub snap_tolerance: f64,
     /// Selection & Anchor Display → Show handles when multiple anchors are selected: off, Direct
-    /// Selection shows and drags handles only while a single anchor is selected.
+    /// Selection shows and drags the handles of selected segments, and an anchor's only while no
+    /// other point is selected.
     pub handles_multiple: bool,
     /// Selection & Anchor Display → Cmd/Ctrl-Drag Scales Both Handles in Proportion (off by
     /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its
     /// anchor's handles by one factor, each on its own line, instead of mirroring the opposite one.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display → Arrow Keys Move Selected Handles (off by default): on, the
+    /// arrow keys nudge the direction handles picked with Direct Selection or Shared Points.
+    pub arrow_keys_move_handles: bool,
     /// Selection & Anchor Display → Alt-Drag Keeps the Copy When Alt Is Released First (off by
     /// default): on, a drag that has shown a copy goes on copying once Alt is let go
     /// ([`Self::drag_copies`]).
@@ -454,6 +489,9 @@ pub struct ToolContext<'a> {
     /// one failed (a perspective move whose pointer is past the plane's horizon, for one), made no copy,
     /// or came in the batch of samples being handled now.
     pub copy_shown: bool,
+    /// Selection & Anchor Display → Draw the Reflect Axis with One Drag (off by default): on, a drag
+    /// with the Reflect tool draws the axis from the point it starts on, not from the reference point.
+    pub reflect_drag_draws_axis: bool,
     /// Selection & Anchor Display → Hide Corner Widget for angles greater than (degrees): corners
     /// wider than this show no Live Corners widget.
     pub corner_widget_max_angle: f64,
@@ -497,9 +535,15 @@ pub struct ToolContext<'a> {
     /// far it is from the artboard's edges ([`guides::distance_guides`]).
     pub distance_guides: bool,
     /// Smart Guides → Angle Ticks While Rotating: with Smart Guides on, a rotation drag (the
-    /// bounding box, the Rotate tool, Free Transform) shows 5° angle ticks around its pivot and
+    /// bounding box, the Rotate tool, Free Transform) shows angle ticks around its pivot and
     /// snaps its turn to one within Snapping Tolerance ([`guides::ticks::rotation_ticks`]).
     pub rotation_angle_ticks: bool,
+    /// Smart Guides → Angle Tick Step: the degrees from one tick of [`Self::rotation_angle_ticks`] to
+    /// the next, in [`crate::rotation_step::RANGE`].
+    pub rotation_tick_step: f64,
+    /// Smart Guides → Shift Step While Rotating: the degrees of one step of a rotation drag with
+    /// Shift held, in [`crate::rotation_step::RANGE`]. It applies with Smart Guides off too.
+    pub rotation_shift_step: f64,
     /// Smart Guides → Level Guides While Rotating: with Smart Guides on, a rotation drag of art (the
     /// bounding box, the Rotate tool, Free Transform) snaps its turn to one that lines two of the
     /// selection's anchors up horizontally or vertically, within Snapping Tolerance, and shows a
@@ -561,6 +605,11 @@ impl<'a> ToolContext<'a> {
 }
 
 impl ToolContext<'_> {
+    /// The step (degrees) a rotation drag turns in: [`Self::rotation_shift_step`] with `shift`,
+    /// Shift held, else none.
+    pub fn shift_turn(&self, shift: bool) -> Option<f64> {
+        shift.then_some(self.rotation_shift_step)
+    }
     /// Whether a drag that copies while Alt is down copies now: `alt`, whether Alt is down;
     /// `copied`, whether the drag's last preview asked for a copy, which
     /// [`Self::alt_drag_keeps_copy`] keeps until the drag ends once one has shown

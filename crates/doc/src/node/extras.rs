@@ -68,6 +68,19 @@ pub struct ShapeSource {
     pub stroke: bool,
 }
 
+/// The part that a shape in evaluated art is of, among members that pass over each other
+/// ([`NodeExtras::woven`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WovenPart {
+    /// The number of the group of members among those that the effect has found so far.
+    pub weave: usize,
+    /// The index of the shape's member in that group, back to front.
+    pub part: usize,
+    /// Shapes of different levels do not pass over each other: the own fills and strokes of a group
+    /// around the members have stacked those apart.
+    pub level: usize,
+}
+
 /// How the images that Transform effects place are counted and blended for an object in evaluated
 /// art ([`NodeExtras::image_marks`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,12 +223,20 @@ pub struct NodeExtras {
     /// effects still use the stroke row after an Envelope maps this path. Documents do not save
     /// this flag.
     pub outlined_text_stroke: bool,
+    /// Art that type paints as a clipping path, in the temporary art of a symbol instance: the
+    /// effects of the instance's fill and stroke do not go on it. Documents do not save this flag.
+    pub clip_type_paint: bool,
     /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
     /// its members. Copies keep it. Documents do not save it.
     pub shape_source: Option<ShapeSource>,
+    /// The members of Intertwines that this shape is part of, from the innermost Intertwine out, while an
+    /// Effect › Pathfinder effect takes members that pass over each other. Copies keep it. Documents do
+    /// not save it.
+    pub woven: Vec<WovenPart>,
     /// The fills of clipping type ([`Node::clip_paint`]) whose characters' strokes have no paint and
-    /// only give an Outline Stroke effect their settings: its glyph outlines get a hidden stroke for
-    /// each character with a stroke weight above 0. Documents do not save this flag.
+    /// only give an Outline Stroke effect their settings, or a Warp or Twist with stroke bounds their
+    /// reach: its glyph outlines get a hidden stroke for each character with a stroke weight above 0.
+    /// Documents do not save this flag.
     pub hidden_text_strokes: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off,
@@ -236,6 +257,8 @@ pub struct NodeExtras {
     /// Dimension object: the live measurement it draws; its ordinary group children hold its
     /// exportable appearance (Object › Dimensions, the Dimension tool).
     pub dimension: Option<Box<crate::dimension::Dimension>>,
+    /// Object › Mockup: the group is a photo and the artwork laid on this surface of it.
+    pub mockup: Option<Box<crate::mockup::MockupSpec>>,
     /// The path endpoints linked to ports on other objects, with the routing rule.
     pub connector: Option<crate::connector::Connector>,
     /// The points a connector's route passes through between its ends, in order, in document coordinates.
@@ -331,6 +354,10 @@ pub struct NodeExtras {
     /// knockout group its knockout shape is the whole area of its triangle, not only where the
     /// image is opaque ([`Node::knockout_outline`]).
     pub warp_piece: bool,
+    /// As a warp piece, the corners of the triangle it was cut with, as fractions of the width and height
+    /// of its image. The triangle reaches past the piece's cell of the image, and past the image itself
+    /// at its edge. `None` for a piece of a file that does not hold it ([`crate::live::cut_outline`]).
+    pub warp_outline: Option<[[f32; 2]; 3]>,
     /// A group of the pieces a clipping path's fills and strokes draw once their geometry effects
     /// are applied, one path or compound path per fill and stroke, or of the painted frames of one story:
     /// as the clipping path of a clip group it paints those pieces as the path or the type paints its
@@ -375,7 +402,8 @@ pub struct NodeExtras {
     /// mark.
     pub symbol_art: bool,
     /// The clip group is the copy of a raised member of an Intertwine, which is drawn but adds no
-    /// shapes to a compound shape or a live Pathfinder effect around it. Art expanded under
+    /// shapes to a compound shape or a live Pathfinder effect around it. The effect takes from it where
+    /// the member is raised ([`crate::intertwine::raised_runs`]). Art expanded under
     /// [`crate::intertwine::MarkRaised`] has the mark. Documents save it, for the copies that Expand
     /// leaves in a compound shape or in a group with a Pathfinder effect.
     pub raised_copy: bool,
@@ -460,7 +488,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     operand_instance: false,
     converted_type: false,
     outlined_text_stroke: false,
+    clip_type_paint: false,
     shape_source: None,
+    woven: Vec::new(),
     hidden_text_strokes: false,
     pixelated: false,
     shaper: None,
@@ -469,6 +499,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     slice: None,
     perspective: None,
     dimension: None,
+    mockup: None,
     connector: None,
     port_frame: None,
     connector_waypoints: Vec::new(),
@@ -499,6 +530,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     pixel_aligned: false,
     color_mask: None,
     warp_piece: false,
+    warp_outline: None,
     clip_pieces: false,
     clip_intersect: false,
     clip_wrapper: false,
@@ -662,40 +694,40 @@ impl Node {
         }
     }
 
-    /// The members of this group or compound path that take its text wrap options, and the others: type
-    /// wraps around the clipping path of a clip group, so only that takes them.
-    fn members_by_text_wrap(&self) -> (Vec<&Arc<Node>>, Vec<&Arc<Node>>) {
+    /// The members of this group or compound path, bottom first, each with whether it takes the text
+    /// wrap options of the group: type wraps around the clipping path of a clip group, so only that
+    /// takes them.
+    fn members_by_text_wrap(&self) -> impl Iterator<Item = (bool, &Arc<Node>)> {
         let clip = self.clipping_path_index();
-        let (mut taking, mut others) = (vec![], vec![]);
-        for (i, c) in self.children().into_iter().flatten().enumerate() {
-            if clip.is_none_or(|clip| clip == i) { &mut taking } else { &mut others }.push(c);
-        }
-        (taking, others)
+        self.children().into_iter().flatten().enumerate().map(move |(i, c)| (clip.is_none_or(|clip| clip == i), c))
     }
 
     /// The text wrap options this group or compound path gives its shown members when they take its
     /// place ([`Self::text_wrap_to_give`]). A clip group gives them to its clipping path, and has none to
     /// give when that is hidden.
     pub fn text_wrap_for_members(&self) -> Option<crate::TextWrap> {
-        let (taking, _) = self.members_by_text_wrap();
-        self.text_wrap_to_give(taking.iter().map(|n| &***n)).filter(|_| taking.iter().any(|n| n.visible))
+        let taking = || self.members_by_text_wrap().filter(|(takes, _)| *takes).map(|(_, n)| &**n);
+        self.text_wrap_to_give(taking()).filter(|_| taking().any(|n| n.visible))
     }
 
     /// The members of this group or compound path as they are when they take its place: the shown ones
     /// have its text wrap options, also in place of their own, so type goes on wrapping around them. In a
     /// clip group only the clipping path has the options, and the shown art it clipped has none. The
-    /// members are as they were when it has none to give ([`Self::text_wrap_for_members`]).
+    /// members are as they were when it has none to give ([`Self::text_wrap_for_members`]). They stay in
+    /// their stacking order.
     pub fn members_with_text_wrap(&self) -> Vec<Arc<Node>> {
-        let (taking, clipped) = self.members_by_text_wrap();
-        let Some(wrap) = self.text_wrap_for_members() else { return taking.into_iter().chain(clipped).cloned().collect() };
-        let taking = taking.iter().map(|n| Self::with_text_wrap(n, Some(wrap)));
-        let clipped = clipped.into_iter().cloned().map(|mut n| {
+        let Some(wrap) = self.text_wrap_for_members() else { return self.children().cloned().unwrap_or_default() };
+        let given = |(takes, n): (bool, &Arc<Node>)| {
+            if takes {
+                return Self::with_text_wrap(n, Some(wrap));
+            }
+            let mut n = Arc::clone(n);
             if n.shows_text_wrap() {
                 Arc::make_mut(&mut n).clear_shown_text_wrap();
             }
             n
-        });
-        taking.chain(clipped).collect()
+        };
+        self.members_by_text_wrap().map(given).collect()
     }
 
     /// Does type find text wrap options in this object: its own, or those of a shown object in a group?

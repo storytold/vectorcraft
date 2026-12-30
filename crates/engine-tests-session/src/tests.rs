@@ -27,6 +27,7 @@ mod journal;
 pub(super) mod large_edits;
 mod layers;
 mod library;
+mod library_linked;
 mod library_notes;
 mod library_roots;
 mod library_text;
@@ -36,6 +37,7 @@ pub(super) mod menucmds;
 mod packs;
 mod panelcmds;
 mod params;
+mod path_roots;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_archives;
 mod plugin_events;

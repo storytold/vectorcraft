@@ -736,6 +736,155 @@ fn the_pieces_of_a_see_through_mesh_set_the_plates_of_the_whole_mesh() {
     }
 }
 
+/// An envelope that leaves `content` in place.
+fn enveloped(content: Vec<Node>) -> Node {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+    let envelope = NodeKind::Envelope {
+        content: content.into_iter().map(Arc::new).collect(),
+        kind: Box::new(kind),
+        fidelity: 50.0,
+        editing: false,
+        options: EnvelopeOptions::default(),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    Node::new(NodeId(0), envelope)
+}
+
+/// A mesh in an envelope is written in flat pieces, opaque or not, which set the plates of the whole mesh.
+#[test]
+fn the_pieces_of_a_mesh_in_an_envelope_set_the_plates_of_the_whole_mesh() {
+    for (left, right, inks) in [(NONE, CYAN, "/Cyan"), (YELLOW, CYAN, "/Cyan/Yellow")] {
+        for opacity in [1.0, 0.5] {
+            let art = enveloped(vec![two_patches(&Paint::solid(left), &Paint::solid(right), opacity)]);
+            let r = export_with_report(&brushed(art, |st| st.overprint = true), &options()).unwrap();
+            let pdf = text(&r);
+            assert_eq!(device_n_inks(&pdf), BTreeSet::from([inks]), "{inks}, {opacity}: {pdf}");
+            assert!(!pdf.contains(" 0 0 0 k"), "no white or cyan piece in DeviceCMYK: {inks}, {opacity}: {pdf}");
+            assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{inks}, {opacity}: {:?}", r.warnings);
+        }
+    }
+}
+
+/// A mesh that covers other art in its envelope, and one in a repeat, whose copies are not compared, set
+/// every process plate, with a warning.
+#[test]
+fn the_pieces_of_a_mesh_in_other_live_art_knock_out() {
+    let mesh = || two_patches(&Paint::solid(NONE), &Paint::solid(CYAN), 1.0);
+    let repeat = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(mesh())], 5.0, 5.0);
+    for (case, art) in [
+        ("over a square", enveloped(vec![square(0.0, 10.0, Paint::solid(YELLOW)), mesh()])),
+        ("repeated", Node::new(NodeId(0), NodeKind::Repeat(repeat))),
+    ] {
+        let r = export_with_report(&brushed(art, |st| st.overprint = true), &options()).unwrap();
+        let pdf = text(&r);
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{case}: {pdf}");
+        assert!(!pdf.contains("0 0 0 0 k"), "{case}: {pdf}");
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "{case}: {:?}", r.warnings);
+    }
+}
+
+/// A geometry effect cuts a mesh into pieces before the page is written. In the tiles of an overprinting fill
+/// they set the plates of the whole mesh, in an exported file and on composite printed pages. A page for In-RIP
+/// Separations converts the colors of an RGB document to CMYK after the mesh is cut.
+#[test]
+fn the_pieces_that_an_effect_cuts_a_mesh_into_set_the_plates_of_the_whole_mesh() {
+    let tiled = |mode: ColorMode, left: Color, right: Color| {
+        let mut art = two_patches(&Paint::solid(left), &Paint::solid(right), 1.0);
+        let params = serde_json::json!({"moveH": 5.0});
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        let mut d = magenta(mode);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 20.0), ..PatternDef::new("Tile", vec![Arc::new(art)]) });
+        add_overprinting(&mut d, pattern_paint("Tile"));
+        d
+    };
+    let print = |d: &Document, output: serde_json::Value| {
+        let settings = serde_json::from_value(serde_json::json!({"output": output})).unwrap();
+        crate::print(d, &crate::PrintOptions { settings, uncompressed: true, ..Default::default() }).unwrap().bytes
+    };
+    let printed = |d: &Document, mode: &str| print(d, serde_json::json!({"mode": mode}));
+
+    // With Overprint Black, the black pieces leave the cyan below them as it is.
+    let d = tiled(ColorMode::Cmyk, Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 }, CYAN);
+    for black in [true, false] {
+        let bytes = print(&d, serde_json::json!({"mode": "inRipSeparations", "overprintBlack": black}));
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Black"]), "overprint black: {black}: {pdf}");
+        assert_eq!(pdf.contains("0 0 0 1 k"), black, "overprint black: {black}: {pdf}");
+    }
+
+    let bytes = printed(&tiled(ColorMode::Rgb, Color::WHITE, Color::rgb(0.0, 1.0, 1.0)), "inRipSeparations");
+    let pdf = String::from_utf8_lossy(&bytes);
+    assert_eq!(device_n_inks(&pdf).len(), 1, "converted: {pdf}");
+    assert!(!pdf.contains("0 0 0 0 k"), "converted: {pdf}");
+
+    let d = tiled(ColorMode::Cmyk, NONE, CYAN);
+    let exported = export_with_report(&d, &options()).unwrap().bytes;
+    for (case, bytes) in [("exported", exported), ("composite", printed(&d, "composite")), ("in-RIP", printed(&d, "inRipSeparations"))] {
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan"]), "{case}: {pdf}");
+        assert!(!pdf.contains(" 0 0 0 k"), "{case}: no white or cyan piece in DeviceCMYK: {pdf}");
+    }
+}
+
+/// The pieces of a mesh share one DeviceN space, which is worked out for the mesh and not for each piece.
+#[test]
+fn the_pieces_of_a_mesh_share_a_space_that_is_worked_out_once() {
+    let spot = Paint::Solid { color: YELLOW, swatch: Some("Ink".into()), tint: 1.0 };
+    let [few, many] = [1, 4].map(|patches| {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0));
+        let mut mesh = GradientMesh::for_path_painted(&path, patches, patches, &Paint::solid(CYAN), MeshAppearance::Flat, 0.0).unwrap();
+        for (i, p) in mesh.points.iter_mut().enumerate() {
+            p.opacity = 0.5;
+            p.set_paint(&Paint::solid([CYAN, MAGENTA][i % 2]));
+        }
+        mesh.points[0].set_paint(&spot);
+        let mut d = brushed(Node::new(NodeId(0), NodeKind::Mesh(mesh)), |st| st.overprint = true);
+        d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(YELLOW), global: true, spot: true });
+        crate::export::INK_SPACES.with(|n| n.set(0));
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        assert_eq!(device_n_inks(&pdf).len(), 1, "{pdf}");
+        (crate::export::INK_SPACES.with(std::cell::Cell::get), pdf.matches("scn").count())
+    });
+    assert!(few.1 > 0 && many.1 > few.1, "{few:?} and {many:?} spaces and pieces");
+    assert!(few.0 > 0);
+    assert_eq!(few.0, many.0, "{few:?} and {many:?} spaces and pieces");
+}
+
+/// A gray piece of a mesh in all four process inks sets their plates too: as black ink alone it would keep the
+/// inks below it, which the mesh knocks out.
+#[test]
+fn the_gray_pieces_of_a_see_through_mesh_in_every_ink_set_every_plate() {
+    let rich = Paint::solid(Color::Cmyk { c: 0.4, m: 0.3, y: 0.2, k: 0.9 });
+    let d = brushed(two_patches(&Paint::solid(Color::gray(0.6)), &rich, 0.5), |st| st.overprint = true);
+    let pdf = text(&export_with_report(&d, &options()).unwrap());
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{pdf}");
+    assert!(pdf.contains("0 0 0 0.6 scn") && !pdf.contains("0 0 0 0.6 k"), "{pdf}");
+    // Grays alone in an RGB document stay gray, which sets every plate: black ink would show lighter.
+    let mut d = brushed(two_patches(&Paint::solid(Color::gray(0.6)), &Paint::solid(Color::gray(0.3)), 0.5), |st| st.overprint = true);
+    d.color_mode = ColorMode::Rgb;
+    let pdf = text(&export_with_report(&d, &options()).unwrap());
+    assert!(device_n_inks(&pdf).is_empty(), "{pdf}");
+}
+
+/// A 0% gray shape in the brush art of an overprinting stroke knocks out with Discard White Overprint on, as in
+/// printed separations: it stays DeviceGray, which sets every process plate. With the setting off it leaves the
+/// inks below it as they are, as a white in CMYK does.
+#[test]
+fn a_white_gray_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
+    for discard in [true, false] {
+        let mut art = square(0.0, 10.0, Paint::solid(Color::gray(0.4)));
+        let white = square(2.0, 6.0, Paint::solid(Color::gray(0.0)));
+        art = Node::group(NodeId(0), vec![Arc::new(art), Arc::new(white)]);
+        let mut d = brushed(art, |st| st.overprint = true);
+        d.setup.discard_white_overprint = discard;
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        let written = |op: &str| pdf.contains(&format!(" {op} "));
+        assert!(pdf.contains("/OP true") && written("0 0 0 0.4 k"), "discard: {discard}: {pdf}");
+        assert_eq!((written("1 g"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
+    }
+}
+
 /// The yellow points of a patch at 0% opacity, next to one that fades out, print nothing.
 #[test]
 fn an_invisible_patch_of_a_mesh_adds_no_plate() {
@@ -856,6 +1005,21 @@ fn a_blended_mesh_in_overprinting_brush_art_keeps_its_cmyk_colors() {
     }
 }
 
+/// Overprinting brush art of one Multiply object with a gradient fill over a yellow one: the gradient
+/// covers the yellow in the object's isolated group, so it sets every process plate.
+#[test]
+fn a_gradient_over_another_fill_of_a_blended_object_in_overprinting_brush_art_covers_it() {
+    let mut art = square(0.0, 10.0, Paint::solid(YELLOW));
+    art.appearance.items.push(AppearanceItem::Fill(FillLayer::new(paint(ramp(CYAN, TINT)))));
+    art.blend = BlendMode::Multiply;
+    let pdf = text(&export_with_report(&brushed(art, |st| st.overprint = true), &options()).unwrap());
+    assert!(pdf.contains("/Multiply") && pdf.contains("/OP true/op true/OPM 1"), "{pdf}");
+    let grouped = |object: &str| ["/Subtype/Form", "/Itrue", "0010k", "scn"].iter().all(|part| object.contains(part));
+    assert!(pdf.replace(' ', "").split("endobj").any(grouped), "both fills are in one isolated group: {pdf}");
+    assert!(pdf.contains("/ShadingType 2") && pdf.contains("/ColorSpace/DeviceCMYK"), "{pdf}");
+    assert!(!pdf.contains(CYAN_ALONE), "{pdf}");
+}
+
 #[test]
 fn translucent_brush_art_knocks_out_process_gradients_and_meshes() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
@@ -888,6 +1052,21 @@ fn translucent_brush_art_knocks_out_process_gradients_and_meshes() {
         }
         assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), warnings, "{resource}: {:?}", r.warnings);
     }
+}
+
+/// A gray over other art of the same brush leaves the inks of that art, as CMYK black does there: printed
+/// separations make each paint of the art of an overprinting stroke overprint by itself.
+#[test]
+fn a_gray_over_other_brush_art_leaves_its_inks_as_cmyk_black_does() {
+    let brushed_with = |top: Color| {
+        let art = vec![Arc::new(square(0.0, 10.0, Paint::solid(CYAN))), Arc::new(square(2.0, 6.0, Paint::solid(top)))];
+        let d = brushed(Node::group(NodeId(0), art), |st| st.overprint = true);
+        text(&export_with_report(&d, &options()).unwrap())
+    };
+    let gray = brushed_with(Color::gray(0.5));
+    assert!(gray.contains("/OP true") && gray.contains("1 0 0 0 k") && gray.contains("0 0 0 0.5 k"), "{gray}");
+    assert!(!gray.contains("0.5 g"), "{gray}");
+    assert_eq!(gray, brushed_with(Color::cmyk(0.0, 0.0, 0.0, 0.5)));
 }
 
 /// The pieces of a brush stroke, and tiles written one by one, are drawn in one overprinting form. A
@@ -1255,5 +1434,41 @@ fn flat_colors_and_stroke_slices_of_every_ink_warn_in_pdf_a_when_converted_to_rg
         }
         let r = export_with_report(&d, &o).unwrap();
         assert_eq!(count(&r, PDFA_KNOCKS_OUT), 1, "slices: {slices}: {:?}", r.warnings);
+    }
+}
+
+/// In a PDF/X-4 file, where grays are black ink, a gray piece of a mesh in all four process inks sets their
+/// plates too: as black ink alone it would keep the inks below it, which the mesh knocks out.
+#[test]
+fn the_gray_pieces_of_a_see_through_mesh_set_every_plate_in_pdf_x_4() {
+    let rich = Paint::solid(Color::Cmyk { c: 0.4, m: 0.3, y: 0.2, k: 0.9 });
+    let d = brushed(two_patches(&Paint::solid(Color::gray(0.6)), &rich, 0.5), |st| st.overprint = true);
+    let mut opts = PdfOptions { created: Some(0), ..options() };
+    opts.settings.standard = Standard::PdfX4;
+    opts.settings.compatibility = Standard::PdfX4.version();
+    let pdf = text(&export_with_report(&d, &opts).unwrap());
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{pdf}");
+    assert!(pdf.contains("0 0 0 0.6 scn") && !pdf.contains("0 0 0 0.6 k"), "{pdf}");
+    // Grays alone in an RGB document stay gray, which sets every plate: black ink would show lighter.
+    let mut d = brushed(two_patches(&Paint::solid(Color::gray(0.6)), &Paint::solid(Color::gray(0.3)), 0.5), |st| st.overprint = true);
+    d.color_mode = ColorMode::Rgb;
+    let pdf = text(&export_with_report(&d, &options()).unwrap());
+    assert!(device_n_inks(&pdf).is_empty(), "{pdf}");
+}
+
+/// A 0% gray shape in the brush art of an overprinting stroke knocks out in PDF/X-4 too with Discard White
+/// Overprint on: it is not written as black ink, which would keep the inks below it.
+#[test]
+fn a_white_gray_in_overprinting_brush_art_knocks_out_in_pdf_x_4() {
+    for discard in [true, false] {
+        let mut d = brushed(square(0.0, 10.0, Paint::solid(Color::gray(0.0))), |st| st.overprint = true);
+        d.setup.discard_white_overprint = discard;
+        let mut opts = PdfOptions { created: Some(0), ..options() };
+        opts.settings.standard = Standard::PdfX4;
+        opts.settings.compatibility = Standard::PdfX4.version();
+        let pdf = text(&export_with_report(&d, &opts).unwrap());
+        assert!(pdf.contains("/OP true"), "{pdf}");
+        let written = |op: &str| pdf.contains(&format!(" {op} "));
+        assert_eq!((written("1 scn"), written("0 0 0 0 k")), (discard, !discard), "discard: {discard}: {pdf}");
     }
 }

@@ -579,7 +579,8 @@ fn write_with(doc: &Document, o: LegacyAiOptions) -> LegacyAiOutput {
 /// [`LegacyAiOptions::outline_text`], else the type text strings can't hold) and left out where it
 /// writes text objects, its
 /// hidden objects shown when `o` writes them visible, its see-through objects, fills and strokes in
-/// full, and its gradient fills and strokes painted in their first stop's color.
+/// full, its gradient fills and strokes painted in their first stop's color, and the colorized images
+/// of a CMYK document in the inks of their color.
 fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
     // A run's glyphs, laid out, with its ruby's and its underline and strikethrough bars, as one
     // path with the run's fill (the renderer draws no type), over its colour bitmap glyphs as
@@ -646,6 +647,14 @@ fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
                 }
             };
             solid(&mut n.opacity);
+            // A CMYK document draws a colorized image in the inks of its color. The page can open in RGB, where the
+            // color itself would be drawn.
+            if doc.color_mode == ColorMode::Cmyk
+                && let Some(paint) = &mut n.extras_mut().colorize
+                && let Some(color) = paint.color()
+            {
+                **paint = Paint::solid(color.separated());
+            }
             for item in &mut n.appearance.items {
                 let paint = match item {
                     AppearanceItem::Fill(f) => {
@@ -1436,6 +1445,74 @@ fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
     assert!(close, "{samples:?}, expected {expected:?}");
     assert_eq!(samples[3..], [255; 3]);
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
+fn raster_samples(lines: &[&str]) -> Vec<u8> {
+    let hex: String =
+        lines.iter().filter_map(|l| l.strip_prefix('%')).filter(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+    assert!(rest.is_empty());
+    pairs.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect()
+}
+
+/// The canvas of a CMYK document draws the Gray, RGB or Lab color of a colorized image in the inks it
+/// separates into, and the pixels have the color of those inks, tinted or, where the image is
+/// partly clear, thinned over the paper.
+#[test]
+fn a_colorized_image_of_a_cmyk_document_has_the_color_of_its_inks() {
+    for color in [Color::gray(0.5), Color::rgb(0.0, 0.0, 1.0), Color::lab(50.0, 60.0, 40.0)] {
+        for opaque in [false, true] {
+            let mut doc = Document::new_with_mode(200.0, 100.0, ColorMode::Cmyk);
+            let mut n = colorized_image(&mut doc, (3, 1), vec![0, 128, 255], &Paint::solid(color), (10.0, 10.0));
+            n.extras_mut().colorize_opaque = opaque;
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, n).unwrap();
+            let text = String::from_utf8(write(&doc).bytes).unwrap();
+            let images = rasters(&text);
+            assert_eq!(images.len(), 1, "{color:?}, opaque {opaque}");
+            let samples = raster_samples(&images[0]);
+            let shown = |c: Color| c.separated().to_rgb().map(|v| v.clamp(0.0, 1.0) * 255.0);
+            let half = 127.0 / 255.0;
+            // A tint of the color, or half of its inks on the paper.
+            let middle = shown(if opaque { color.tinted(half) } else { color.separated().tinted(half) });
+            let expected: Vec<f32> = shown(color).into_iter().chain(middle).chain([255.0; 3]).collect();
+            assert_eq!(samples.len(), expected.len());
+            let close = samples.iter().zip(&expected).all(|(s, e)| (f32::from(*s) - e).abs() <= 2.0);
+            assert!(close, "{color:?}, opaque {opaque}: {samples:?}, expected {expected:?}");
+        }
+    }
+}
+
+#[test]
+fn a_partly_clear_pixel_of_an_opaque_colorized_image_scales_the_tints_inks() {
+    let gray = 64_u8;
+    let alpha = 128_u8;
+    let img = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgba, vec![gray, gray, gray, alpha]).unwrap();
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    let mut doc = Document::new_with_mode(200.0, 100.0, ColorMode::Cmyk);
+    let color = Color::rgb(0.0, 0.0, 1.0);
+    let mut n = colorized_image(&mut doc, (1, 1), vec![gray], &Paint::solid(color), (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+    doc.images.insert(im.key.clone(), ImageBlob::new("image/png", png));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, n).unwrap();
+    let text = String::from_utf8(write(&doc).bytes).unwrap();
+    let images = rasters(&text);
+    assert_eq!(images.len(), 1);
+    let samples = raster_samples(&images[0]);
+    assert_eq!(samples.len(), 3);
+
+    let inks = color.tinted(f32::from(255 - gray) / 255.0).separated();
+    let opacity = f32::from(alpha) / 255.0;
+    let [r, g, b, _] = inks.tinted(opacity).to_rgba8(1.0);
+    let expected = [r, g, b];
+    let [r, g, b, _] = inks.to_rgba8(1.0);
+    let rgb_mix = [r, g, b].map(|v| (f32::from(v) * opacity + 255.0 * (1.0 - opacity)).round() as u8);
+    let error = |pixel: &[u8]| (0..3).map(|i| pixel[i].abs_diff(expected[i])).max().unwrap();
+    let tolerance = 2;
+    assert!(error(&rgb_mix) > tolerance, "RGB mix {rgb_mix:?} and scaled inks {expected:?} are too close");
+    assert!(error(&samples) <= tolerance, "{samples:?}, expected {expected:?}");
 }
 
 /// An opaque colorized image takes its tints from the numbers the image stores, not from the
@@ -2943,10 +3020,12 @@ fn insert_aki_is_warned_as_left_out_of_text() {
     assert!((spaced - plain - 20.0).abs() < 0.05, "{plain} {spaced}");
 }
 
-/// Standard Vertical Roman Alignment is written as `Tv` and Tate-chu-yoko in horizontal type as a
-/// Kumi block recorded for later use, `TY` (§15.3.4), each where it changes: the marks read back
-/// on the same characters, a block is closed before its text object ends, and type with neither
-/// mark has neither operator.
+/// Standard Vertical Roman Alignment is written as `TV` and Tate-chu-yoko in horizontal type as a
+/// Kumi block recorded for later use, `TY` (§15.3.4). A text object with the alignment mark on
+/// some characters also writes `1 TV` before characters without it that come first. The marks read
+/// back on the same characters, and a block closes before its text object ends. Type with neither
+/// mark has neither operator. A file with the mark as `1 Tv`, as VectorCraft wrote it before, still
+/// opens as horizontal type with the mark.
 #[test]
 fn vertical_roman_and_tate_chu_yoko_are_written_and_read_back() {
     use vectorcraft_doc::{TextObject, TextRun};
@@ -2969,7 +3048,9 @@ fn vertical_roman_and_tate_chu_yoko_are_written_and_read_back() {
     assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
     let text = String::from_utf8(out.bytes.clone()).unwrap();
     assert_eq!((text.matches("1 TY\n").count(), text.matches("0 TY\n").count()), (2, 2), "{text}");
-    assert_eq!((text.matches("1 Tv\n").count(), text.matches("0 Tv\n").count()), (1, 1), "{text}");
+    assert_eq!((text.matches("0 TV\n").count(), text.matches("1 TV\n").count()), (1, 2), "{text}");
+    assert!(text.find("1 TV\n").unwrap() < text.find("(A) Tx\n").unwrap(), "{text}");
+    assert!(!text.contains(" Tv\n"), "{text}");
     // The last block ends before its text object does.
     assert!(text.contains("(34) Tx\n0 TY\nTO\n"), "{text}");
     let read = texts(&crate::import(&out.bytes).unwrap().document);
@@ -2985,15 +3066,22 @@ fn vertical_roman_and_tate_chu_yoko_are_written_and_read_back() {
         out
     };
     let s = |x: &str| x.to_string();
-    assert_eq!(
-        flags(&read[0].1),
-        [(s("A"), false, false), (s("12"), true, false), (s("b"), false, true), (s("c"), true, true), (s("34"), true, false)]
-    );
+    let marks = [(s("A"), false, false), (s("12"), true, false), (s("b"), false, true), (s("c"), true, true), (s("34"), true, false)];
+    assert_eq!(flags(&read[0].1), marks);
     assert_eq!(flags(&read[1].1), [(s("D"), false, false)]);
+    let before = text.replacen("1 TV\n", "", 1).replace("0 TV\n", "1 Tv\n").replace("1 TV\n", "0 Tv\n").replace("/TV {pop} bd", "/Tv {pop} bd");
+    // The procedure set's name in the header is enough to know such a file by.
+    let no_creator = before.replace("%%Creator: VectorCraft ", "%%Creator: other ");
+    assert_ne!(no_creator, before);
+    for file in [&before, &no_creator] {
+        let read = texts(&crate::import(file.as_bytes()).unwrap().document);
+        assert_eq!((flags(&read[0].1).as_slice(), read[0].1.vertical, read[1].1.vertical), (&marks[..], false, false));
+        assert_eq!(flags(&read[1].1), [(s("D"), false, false)], "the text after the marked one");
+    }
 
     // Type with neither mark has neither operator.
     let text = String::from_utf8(write(&typed()).bytes).unwrap();
-    assert!(!text.contains(" Tv\n") && !text.contains(" TY\n"), "{text}");
+    assert!(!text.contains(" TV\n") && !text.contains(" TY\n"), "{text}");
 }
 
 /// A legacy `.ai` text path holds the path and where the type starts on it, and no Align to Path

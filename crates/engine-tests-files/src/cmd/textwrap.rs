@@ -1777,7 +1777,7 @@ mod tests {
 
             apply(&mut s, &[group], "addon.cleanup.deepUngroup", &json!({ "includeClipGroups": clips }));
             let expected = if clips {
-                (vec![path, art, last], vec![(path, WRAP), (last, WRAP)])
+                (vec![art, path, last], vec![(path, WRAP), (last, WRAP)])
             } else {
                 (vec![clip, last], vec![(clip, WRAP), (art, OTHER), (last, WRAP)])
             };

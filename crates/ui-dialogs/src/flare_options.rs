@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use craft::ui::contract::Bind;
-use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamResult};
+use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft_geom::Point;
 use serde_json::{Map, Value, json};
@@ -28,7 +28,7 @@ use vectorcraft_tools::extra::{FLARE_OPTIONS, flare_params};
 use super::form;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
-use super::tool_options;
+use super::tool_options::{self, ToolRows};
 use crate::VectorcraftApp;
 use crate::canvas::general_lengths;
 use craft::ui::dialog::DialogId;
@@ -238,6 +238,21 @@ fn params(lengths: LengthUnits) -> Vec<Param> {
     ]
 }
 
+/// The option rows of the Flare tool with the values the next flare is drawn with. They edit no selected flare. Halo and
+/// Rays both have a Fuzziness, and Rays and Rings both have a Number, so a panel section shows the headings. The two
+/// numbers are whole.
+pub fn rows(app: &VectorcraftApp) -> ToolRows {
+    let mut params = params(general_lengths(app));
+    for row in &mut params {
+        if matches!(row.key.as_str(), "rays" | "rings")
+            && let ParamKind::Number { min, max, default, .. } = row.kind
+        {
+            row.kind = ParamKind::int(min.map(|n| n as i64), max.map(|n| n as i64), default as i64);
+        }
+    }
+    ToolRows::of(app, "flare", params).with_headings()
+}
+
 /// What the preview and OK run for the dialog `open` with the values `fields`: a click-created flare at that
 /// click, the selected flares with the settings changed; toolbar options draw no artwork.
 fn command(app: &VectorcraftApp, open: &Open, fields: &Map<String, Value>) -> Option<(String, Value)> {
@@ -351,19 +366,20 @@ fn accept(app: &mut VectorcraftApp, fields: &Map<String, Value>) -> Result<(), S
         // Options the tool would refuse leave the dialog open, before the flare is accepted.
         vectorcraft_tools::option_check::check_values(vectorcraft_tools::create("flare").as_ref(), &values)?;
     }
-    match app.object_dialogs_flare_mut().as_mut().and_then(|open| open.preview.take()) {
-        // Accept the preview once; option persistence follows successful artwork creation.
-        Some(preview) => {
-            if let Err(e) = preview.commit(app, &cmd, params) {
-                if let Some(open) = app.object_dialogs_flare_mut().as_mut() {
-                    open.preview = Some(LivePreview::default());
-                }
-                return Err(e);
-            }
+    let preview = app.object_dialogs_flare_mut().as_mut().and_then(|open| open.preview.take());
+    let previewed = preview.is_some();
+    let outer = app.session_mut().set_drawn_by_hand(true);
+    // Accept the preview once; option persistence follows successful artwork creation.
+    let drawn = match preview {
+        Some(preview) => preview.commit(app, &cmd, params),
+        None => app.run(&cmd, params),
+    };
+    app.session_mut().set_drawn_by_hand(outer);
+    if let Err(e) = drawn {
+        if previewed && let Some(open) = app.object_dialogs_flare_mut().as_mut() {
+            open.preview = Some(LivePreview::default());
         }
-        None => {
-            app.run(&cmd, params)?;
-        }
+        return Err(e);
     }
     if editing { Ok(()) } else { tool_options::set_options(app, "flare", values) }
 }

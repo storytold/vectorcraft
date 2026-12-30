@@ -231,8 +231,8 @@ fn the_live_effect_outlines_the_stroke_it_sits_on() {
     let parts = baked.node(id).unwrap().children().unwrap().to_vec();
     assert!(near(parts[1].geometric_bounds().unwrap().height(), 20.0, 0.01), "{:?}", parts[1].geometric_bounds());
     assert!(near(parts[2].geometric_bounds().unwrap().height(), 0.0, 1e-9), "the top stroke keeps the line");
-    // On the object, the effect outlines the top stroke.
-    s.execute("effect.apply", &json!({"effect": "path.outlineStroke", "item": null})).unwrap();
+    // On the object's path, the effect outlines the top stroke.
+    s.execute("effect.apply", &json!({"effect": "path.outlineStroke", "item": null, "params": {"onArt": false}})).unwrap();
     let doc = &s.doc().unwrap().doc;
     let n = doc.node(id).unwrap();
     let ctx = vectorcraft_render::effects::GeomContext::of(n);

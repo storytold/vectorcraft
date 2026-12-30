@@ -30,7 +30,6 @@ use vectorcraft_ui_egui::*;
 mod addons;
 mod app;
 mod application_frame;
-mod artcraft_account;
 mod canvas;
 mod chrome;
 mod community;

@@ -1,26 +1,38 @@
 //! Fonts panel (Window › Fonts): the fonts of the Craft apps' shared font store and the online sources it installs
-//! from, in craft-libs' [`FontsPanel`]. Browsing and searching read the font list built into the app. A font downloads
-//! once the person allows downloads, which the panel asks for at the first Install. Apply sets the font on the text the
-//! font menus act on, or makes it the font of type created next when no type is selected.
+//! from, in craft-libs' [`FontsPanel`]. Browsing and searching read the font list on this computer, without a request. A
+//! font downloads once the person allows downloads, which the panel asks for at the first Install. Apply sets the font on
+//! the text the font menus act on, or makes it the font of type created next when no type is selected. The panel menu
+//! opens [Font Sources](sources).
 //!
 //! The panel samples the selected text. The font list, which takes tens of megabytes, is read off the UI thread when
-//! the panel first shows and dropped when the panel closes. A panel closed during an install keeps it, and tells how the
-//! install ended when it shows again.
+//! the panel or Font Sources first shows and dropped when both are closed. A panel closed during an install keeps it,
+//! and tells how the install ended when it shows again.
 
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use craft::font_manager::store::{Installer, NoStore, SuiteStore};
 use craft::font_manager::{FaceInfo, FontsPanel, FontsPanelSettings, FontsPanelView, Options};
 use craft::font_store::Index;
+use craft::keymap::CommandRef;
+use craft::ui::runtime::commands::{CommandState, CommandStates};
 use egui::Ui;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
-use crate::panels::{FONTS_ID, Live};
+use crate::panels::{FONTS_ID, Live, PanelRow};
+
+pub(crate) mod sources;
 
 /// Why the font list isn't there: the job that read it ended without an answer.
 const LIST_ENDED: &str = "the font list could not be read";
+
+/// The panel's model, which [Font Sources](sources) works on too.
+type SharedPanel = Arc<Mutex<FontsPanel>>;
+
+fn lock(panel: &SharedPanel) -> MutexGuard<'_, FontsPanel> {
+    panel.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The panel, from the first time it shows until it is dropped.
 #[derive(Default)]
@@ -32,7 +44,43 @@ enum Model {
         installer: Arc<dyn Installer>,
         list: Receiver<Result<Index, String>>,
     },
-    Open(Box<FontsPanel>),
+    Open(Opened),
+}
+
+/// The panel over the font list it read.
+struct Opened {
+    panel: SharedPanel,
+    installer: Arc<dyn Installer>,
+    /// The sources were being updated at the last [`Opened::list_changed`].
+    updating: bool,
+    /// The sources the person had added then, while Font Sources was open.
+    added: Option<Vec<String>>,
+    /// An update of the sources ended while Font Sources was closed. The panel is kept until Font Sources opens and
+    /// shows how it ended: only the panel has the reasons why sources could not be downloaded.
+    unseen_update: bool,
+}
+
+impl Opened {
+    /// Opens a panel over `installer` and its font list, with the `settings` it had when it last closed.
+    fn new(installer: Arc<dyn Installer>, index: Result<Index, String>, settings: &FontsPanelSettings) -> Self {
+        let panel = Arc::new(Mutex::new(panel(installer.clone(), index, settings)));
+        Opened { panel, installer, updating: false, added: None, unseen_update: false }
+    }
+
+    /// Whether an update of the sources ended, or a source was added or removed, since the last call. `sources` says
+    /// that Font Sources is open: only there are sources added and removed. An update that ended while neither the
+    /// panel nor Font Sources showed ends here.
+    fn list_changed(&mut self, sources: bool) -> bool {
+        let (began, applied, updating) = {
+            let mut panel = lock(&self.panel);
+            (panel.fetching_sources(), panel.poll_sources(), panel.fetching_sources())
+        };
+        let updated = (std::mem::replace(&mut self.updating, updating) || began) && !updating;
+        self.unseen_update = !sources && (self.unseen_update || updated);
+        let added = sources.then(|| self.installer.user_sources().into_iter().map(|source| source.url).collect::<Vec<_>>());
+        let before = std::mem::replace(&mut self.added, added);
+        applied || updated || before.is_some() && self.added.is_some() && before != self.added
+    }
 }
 
 /// An app's Fonts panel.
@@ -82,15 +130,16 @@ impl Runtime {
     /// Whether an install or removal is running, or has not shown how it ended.
     fn is_busy(&self) -> bool {
         match &self.model {
-            Model::Open(panel) => panel.is_busy(),
+            Model::Open(open) => lock(&open.panel).is_busy(),
             Model::Closed | Model::Reading { .. } => false,
         }
     }
 
-    /// Drops the panel and its font list, unless it [is busy](Self::is_busy): the panel shows how the install or removal
-    /// ended when it opens again.
+    /// Drops the panel and its font list, unless it [is busy](Self::is_busy) or Font Sources has not shown how an update
+    /// ended: they show how the work ended when they open again.
     fn close(&mut self) {
-        if !self.is_busy() {
+        let unseen_update = matches!(&self.model, Model::Open(open) if open.unseen_update);
+        if !unseen_update && !self.is_busy() {
             self.model = Model::Closed;
         }
     }
@@ -130,7 +179,7 @@ fn panel(installer: Arc<dyn Installer>, index: Result<Index, String>, settings: 
 }
 
 /// The panel once its font list was read, or `None` while it is being read.
-fn opened<'a>(app: &'a mut VectorcraftApp, ctx: &egui::Context) -> Option<&'a mut FontsPanel> {
+fn opened(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<SharedPanel> {
     if matches!(app.fonts_panel.model, Model::Closed) {
         read_list(app, ctx);
     }
@@ -143,10 +192,10 @@ fn opened<'a>(app: &'a mut VectorcraftApp, ctx: &egui::Context) -> Option<&'a mu
         Model::Closed | Model::Open(_) => None,
     };
     if let Some((installer, index)) = answer {
-        app.fonts_panel.model = Model::Open(Box::new(panel(installer, index, &app.ui.fonts_panel)));
+        app.fonts_panel.model = Model::Open(Opened::new(installer, index, &app.ui.fonts_panel));
     }
-    match &mut app.fonts_panel.model {
-        Model::Open(panel) => Some(panel),
+    match &app.fonts_panel.model {
+        Model::Open(open) => Some(open.panel.clone()),
         Model::Closed | Model::Reading { .. } => None,
     }
 }
@@ -157,13 +206,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         FontsPanelView::show_loading(ui);
         return;
     };
+    let mut panel = lock(&panel);
     panel.set_selected_text(selected.as_deref());
     // The panel stops being busy in the frame that shows how an install ended.
     let before = panel.is_busy();
-    let applied = FontsPanelView::new(panel).show(ui).apply;
-    let worked = before || panel.is_busy();
+    let applied = FontsPanelView::new(&mut panel).show(ui).apply;
+    let busy = panel.is_busy();
     let settings = panel.settings().clone();
-    app.fonts_panel.worked |= worked;
+    drop(panel);
+    app.fonts_panel.worked |= before || busy;
+    if before && !busy {
+        // The view takes up the end of a read of the sources itself, so the next tick does not see it.
+        app.font_downloads.list_changed();
+    }
     if app.ui.fonts_panel != settings {
         app.ui.fonts_panel = settings;
     }
@@ -187,9 +242,37 @@ fn apply(app: &mut VectorcraftApp, face: &FaceInfo) {
     }
 }
 
-/// Each frame: a panel that was closed gives its font list back. One behind another tab keeps its search.
+/// The panel menu's row, Font Sources….
+pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
+    vec![PanelRow::Command(CommandRef::new(sources::CMD))]
+}
+
+/// The title of the panel menu's row.
+pub(crate) fn menu_states(_app: &VectorcraftApp, states: &mut CommandStates) {
+    states.set(CommandRef::new(sources::CMD), CommandState::new().title(tl!("Font Sources…")));
+}
+
+/// Runs the panel menu's command `ui.fonts.sources`, which opens [Font Sources](sources).
+pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _: &Value) -> Option<Result<Value, String>> {
+    (id == sources::CMD).then(|| sources::open(app))
+}
+
+/// Each frame: a panel that was closed gives its font list back, unless Font Sources is open. One behind another tab
+/// keeps its search. Font downloads read the list again once the panel or Font Sources changed it.
 pub(crate) fn tick(app: &mut VectorcraftApp) {
-    if !matches!(app.fonts_panel.model, Model::Closed) && !crate::panel_docking::open(&app.ui, FONTS_ID) {
+    if matches!(app.fonts_panel.model, Model::Closed) {
+        return;
+    }
+    let sources = sources::is_open(app);
+    if let Model::Open(open) = &mut app.fonts_panel.model
+        && open.list_changed(sources)
+    {
+        app.font_downloads.list_changed();
+        if let Some(ctx) = &app.ui_ctx {
+            ctx.request_repaint();
+        }
+    }
+    if !sources && !crate::panel_docking::open(&app.ui, FONTS_ID) {
         app.fonts_panel.close();
     }
 }

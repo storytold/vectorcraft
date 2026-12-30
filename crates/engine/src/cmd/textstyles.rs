@@ -27,7 +27,7 @@ use vectorcraft_text::edit::restyle_paragraphs;
 
 use super::clipboard::resources::{Imported, import_text_styles};
 use super::typecmd::{refresh_bounds, text_targets};
-use super::{CommandSpec, Result, Run, Session, bad, bool_or, has_doc, index, object_param, ok, str_param};
+use super::{CommandSpec, Result, Run, Session, bad, has_doc, index, object_param, ok, recorded_switch_or, str_param};
 
 /// What a style sets: a character style's character attributes or a paragraph style's paragraph
 /// attributes in `attrs`, and the character attributes a paragraph style gives its characters in
@@ -1392,7 +1392,9 @@ fn style_paint(d: &Document, paint: &mut vectorcraft_color::Paint, key: &str, c:
             if tints_fit && swatch.is_some_and(|w| same(&w.paint) || same(&super::gradient::unplaced(&w.paint))) {
                 return Ok(());
             }
-            g.gradient.stops.iter_mut().try_for_each(|stop| style_color(d, &mut stop.color, stop.swatch.as_deref(), stop.tint, key, c))
+            g.gradient.stops.iter_mut().try_for_each(|stop| style_color(d, &mut stop.color, stop.swatch.as_deref(), stop.tint, key, c))?;
+            d.source_stops(&mut g.gradient);
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -1408,7 +1410,7 @@ fn style_color(d: &Document, color: &mut vectorcraft_color::Color, swatch: Optio
         if d.swatch(name).is_none() {
             return Err(bad(c, format!("no swatch `{name}`")));
         }
-        let base = d.global_color(name).ok_or_else(|| bad(c, format!("`{name}` is a process colour: tints apply to global and spot colours")))?;
+        let base = d.ink_color(name).ok_or_else(|| bad(c, format!("`{name}` is a process colour: tints apply to global and spot colours")))?;
         *color = base.tinted(tint);
     }
     Ok(())
@@ -1495,7 +1497,7 @@ fn new_from(s: &mut Session, p: &Value, kind: Kind, copied: Option<&StyleAttrs>)
         },
     };
     let d = &s.doc()?.doc;
-    let name = match str_param(p, "name") {
+    let name = match super::recorded_text(p, "name", &c)? {
         Some(n) => n.trim().to_string(),
         None => new_style_name(d, kind == Kind::Para),
     };
@@ -1519,7 +1521,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let d = &s.doc()?.doc;
     let attrs = kind.attrs(d, &name).ok_or_else(|| bad(&c, format!("no style `{name}`")))?;
     let normal = kind.attrs(d, kind.normal()).unwrap_or_default();
-    let clear = bool_or(p, "clearOverrides", false);
+    let clear = recorded_switch_or(p, "clearOverrides", false, &c)?;
     // The style sets a leading, or clearing overrides gives the text Normal's.
     let sets_leading = kind == Kind::Char && (attrs.contains_key("leading") || (clear && normal.contains_key("leading")));
     let style_name = (name != kind.normal()).then(|| name.clone());

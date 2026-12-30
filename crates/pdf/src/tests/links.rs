@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Dict, Name};
-use craft_geom::{Affine, Rect, shapes};
+use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::Color;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
@@ -208,6 +208,33 @@ fn linked_live_objects_keep_their_links_in_a_group_with_an_effect() {
     }
 }
 
+/// A linked image with moved corners has one link, alone and in a group with a Transform effect, which
+/// moves the link with the image.
+#[test]
+fn a_linked_distorted_image_has_one_link() {
+    for moved in [None, Some(20.0)] {
+        let mut d = doc(200.0, 100.0);
+        let mut n = super::missing_image(Affine::translate((20.0, 30.0)) * Affine::scale(10.0));
+        n.set_image_corners([(20.0, 30.0), (70.0, 30.0), (60.0, 50.0), (20.0, 50.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+        n.edit_attrs(|a| a.url = "https://example.com/picture".into());
+        if let Some(by) = moved {
+            n = Node::group(NodeId(0), vec![Arc::new(d.reid(&n))]);
+            n.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"moveH": by}),
+                visible: true,
+            });
+        }
+        add(&mut d, n);
+        let pages = links(&export(&d, &PdfOptions::default()).unwrap());
+        let [(uri, rect)] = pages[0].as_slice() else { panic!("one link, moved by {moved:?}: {pages:?}") };
+        assert_eq!(uri, "https://example.com/picture");
+        let by = moved.unwrap_or_default() as f32;
+        // y up: 100 − 50 to 100 − 30.
+        assert!(near(*rect, [20.0 + by, 50.0, 70.0 + by, 70.0]), "moved by {moved:?}: {rect:?}");
+    }
+}
+
 #[test]
 fn each_page_links_its_own_artboard_objects() {
     let mut d = doc(200.0, 100.0);
@@ -268,6 +295,39 @@ fn links_cover_the_objects_of_another_document() {
     let report = export_with_report(&doc(200.0, 100.0), &o).unwrap();
     assert_eq!(links(&report.bytes), vec![Vec::<(String, [f32; 4])>::new()]);
     assert!(report.warnings.iter().any(|w| w.contains("URLs aren't clickable")), "{:?}", report.warnings);
+}
+
+/// The links of another document's type cover it in the composite fonts of that document, on the layers
+/// and in a symbol: also when the exported document has none, or another one of the same name.
+#[test]
+fn links_cover_the_type_of_another_document_in_its_composite_fonts() {
+    use vectorcraft_doc::{CharStyle, CompositeFont, CompositePart, CompositeParts, Symbol, TextObject};
+    let font = |size: f64| {
+        let part = CompositePart { size, ..CompositePart::new(vectorcraft_text::FALLBACK_FAMILY, "Regular") };
+        CompositeFont { name: "Sized parts".into(), parts: CompositeParts::all(part), custom: Vec::new() }
+    };
+    let typed = |y: f64| {
+        let style = CharStyle { size: 24.0, font_family: "Sized parts".into(), ..CharStyle::default() };
+        let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(10.0, y), "Hello", style))));
+        n.edit_attrs(|a| a.url = "https://example.com/type".into());
+        n
+    };
+    let mut from = doc(300.0, 100.0);
+    from.composite_fonts.push(font(300.0));
+    add(&mut from, typed(40.0));
+    from.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(typed(80.0)) });
+    let mut placed = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+    placed.edit_attrs(|a| a.url = "https://example.com/symbol".into());
+    add(&mut from, placed);
+    let own = links(&export(&from, &PdfOptions::default()).unwrap());
+    assert!(own[0].len() >= 2, "{own:?}");
+    for fonts in [vec![], vec![font(50.0)]] {
+        let mut flat = doc(300.0, 100.0);
+        flat.composite_fonts = fonts.into();
+        let o = PdfOptions { links_from: Some(from.clone()), ..Default::default() };
+        let found = links(&export(&flat, &o).unwrap());
+        assert_eq!(found, own, "with {} composite fonts in the exported document", flat.composite_fonts.len());
+    }
 }
 
 #[test]

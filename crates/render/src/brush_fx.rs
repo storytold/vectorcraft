@@ -153,7 +153,7 @@ impl Default for BrushCache {
             plugins: false,
             placed: false,
             definitions: Default::default(),
-            entries: FrameCache::new(lru::BRUSH_BUDGET, 512),
+            entries: FrameCache::new(lru::made_budget(lru::BRUSH_BUDGET), 512),
             bounds: FrameCache::new(lru::BRUSH_BOUNDS_BUDGET, 0),
             #[cfg(test)]
             made: 0,
@@ -491,6 +491,19 @@ impl Renderer {
         self.brushes.stroke(f.doc, st)
     }
 
+    /// Does a visible stroke of `n` draw with a brush whose art can be several shapes? The object's
+    /// opacity then has to fade that art as a whole: folded into the paints, it would show the shapes
+    /// through each other where they overlap, and those in groups would not take it. A Calligraphic
+    /// brush draws one filled path.
+    pub(crate) fn draws_brush_shapes(&mut self, f: &Frame, n: &Node) -> bool {
+        n.appearance.items.iter().any(|i| match i {
+            AppearanceItem::Stroke(st) if st.visible && !st.paint.is_none() && st.width > 0.0 => {
+                self.stroke_brush(f, st).is_some_and(|(brush, _)| !matches!(brush.kind, BrushKind::Calligraphic(_)))
+            }
+            _ => false,
+        })
+    }
+
     /// Where the brush art of stroke `st` of `n` along `bp` paints, with its outline when `outlined`
     /// asks for it, measured once while it is used and nothing the art is made from or shows
     /// changes. `source` is the item of `n` that `st` comes from. `None` when the stroke has no
@@ -611,6 +624,7 @@ impl Renderer {
         };
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
         if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {
+            self.render_queued(ctx);
             // On a drawn PostScript plate, brush art that overprints by itself shows the ink below too.
             let overprints = |plate: &vectorcraft_doc::BrushPlate| {
                 st.overprint || plate.is_drawn() && pieces.iter().any(|p| vectorcraft_doc::overprint::any_overprints(p))
@@ -639,7 +653,11 @@ impl Renderer {
     fn draw_brush_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, pieces: &[Arc<Node>], kept: bool) {
         let outer = (std::mem::replace(&mut self.made_again, !kept), self.cur.take());
         for p in pieces {
-            self.cur = (matches!(p.kind, NodeKind::Path { guide: false, .. }) && !crate::fx::has_fx(p)).then(|| p.clone());
+            if self.layer_is_full() {
+                break;
+            }
+            self.render_queued(ctx);
+            self.cur = (matches!(p.kind, NodeKind::Path { guide: false, .. }) && !crate::fx::has_fx(p)).then_some(p).cloned();
             if kept {
                 let owner = self.fx_owner.replace(p.clone());
                 self.draw_kept_node(ctx, f, p);
@@ -677,6 +695,39 @@ mod tests {
 
     fn dark(p: [u8; 4]) -> bool {
         (p[0] as u32 + p[1] as u32 + p[2] as u32) < 200
+    }
+
+    /// A path at 50% draws its brush art as a group at 50% holding the path does, whatever the kind of
+    /// the brush (#16207). The path crosses itself, so the shapes of the art overlap.
+    #[test]
+    fn object_opacity_fades_brush_art_as_a_whole() {
+        let doc = |brush: &str, object: f32, group: f32| {
+            let mut d = Document::new(200.0, 100.0);
+            let (id, around) = (d.alloc_id(), d.alloc_id());
+            let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+            ap.stroke_mut().unwrap().brush = Some(brush.into());
+            let mut line = craft_geom::BezPath::new();
+            line.move_to((20.0, 50.0));
+            line.curve_to((240.0, -40.0), (-40.0, 140.0), (180.0, 50.0));
+            line.line_to((40.0, 60.0));
+            let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&line), ap);
+            n.opacity = object;
+            let mut g = Node::group(around, vec![super::Arc::new(n)]);
+            g.opacity = group;
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, g).unwrap();
+            d
+        };
+        for brush in vectorcraft_brush::defaults() {
+            let name = brush.name.as_str();
+            let mut r = Renderer::new();
+            let solid = render(&mut r, &doc(name, 1.0, 1.0)).pixels;
+            let object = render(&mut r, &doc(name, 0.5, 1.0)).pixels;
+            let group = render(&mut r, &doc(name, 1.0, 0.5)).pixels;
+            assert_ne!(object, solid, "{name}: the path at 50% is as solid as at 100%");
+            let off = object.iter().zip(&group).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(off <= 2, "{name}: the path at 50% is up to {off} levels off the group at 50%");
+        }
     }
 
     #[test]

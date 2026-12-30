@@ -1,14 +1,13 @@
-//! Effect › Artistic (Cutout, Dry Brush, Film Grain, Fresco, Paint Daubs and Palette Knife; the others
-//! are in `drawn` and `paint`). Original filters built from public behavior documentation:
+//! Effect › Artistic (Dry Brush, Film Grain, Fresco, Paint Daubs and Palette Knife; the others
+//! are in `cutout`, `drawn` and `paint`). Original filters built from public behavior documentation:
 //! <https://helpx.adobe.com/illustrator/using/summary-effects.html> and
 //! <https://helpx.adobe.com/photoshop-elements/using/artistic-filters.html>.
 //! These are visual approximations, not reproductions of a proprietary algorithm.
 
-use super::patches::{Canvas, JUDGE};
-use super::pixelate::{Place, cell, rand};
-use super::texture::{luma, premultiply, smooth_noise, straight};
-use super::{PixelSpace, blur_plane, pick};
-use craft_geom::Point;
+use super::patches::{Canvas, JUDGE, share};
+use super::pixelate::{Place, rand};
+use super::texture::smooth_noise;
+use super::{PixelSpace, pick};
 
 const MARGIN: f64 = 1.0;
 
@@ -59,207 +58,40 @@ impl PaintDaubBrush {
     }
 }
 
-/// Keep the last cell's four corner values: magnified adjacent pixels often share a cell.
-/// The cache changes only cost, never the field, and needs constant storage per raster.
-#[derive(Default)]
-struct CellNoise {
-    last: Option<(i64, i64, [f64; 4])>,
-}
-
-impl CellNoise {
-    fn at(&mut self, salt: u64, q: Point) -> f64 {
-        let (Some(i), Some(j)) = (cell(q.x), cell(q.y)) else { return 0.0 };
-        let corners = match self.last {
-            Some((x, y, values)) if x == i && y == j => values,
-            _ => {
-                let at = |di: i64, dj: i64| 2.0 * rand(salt, i.wrapping_add(di), j.wrapping_add(dj), 0) - 1.0;
-                let values = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
-                self.last = Some((i, j, values));
-                values
-            }
-        };
-        let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
-        let (fx, fy) = (smooth(q.x - i as f64), smooth(q.y - j as f64));
-        let [a, b, c, d] = corners;
-        let top = a + (b - a) * fx;
-        let bottom = c + (d - c) * fx;
-        // Divide by the root sum of squared interpolation weights so corners and cell
-        // interiors have the same variance, rather than imprinting a contrast grid.
-        let norm = ((fx * fx + (1.0 - fx).powi(2)) * (fy * fy + (1.0 - fy).powi(2))).sqrt();
-        (top + (bottom - top) * fy) / norm
-    }
-}
-
-#[derive(Default)]
-struct FilmNoise {
-    low: CellNoise,
-    high: CellNoise,
-}
-
-impl FilmNoise {
-    fn at(&mut self, q: Point) -> f32 {
-        // Fixed independent rotations (0.6 and -0.35 radians) and a second-octave offset
-        // keep the two lattices from lining up with pixel rows or with each other.
-        let low = Point::new(0.8253356149096783 * q.x - 0.5646424733950354 * q.y, 0.5646424733950354 * q.x + 0.8253356149096783 * q.y);
-        let high = Point::new(
-            2.0 * (0.9393727128473789 * q.x + 0.34289780745545134 * q.y) + 0.37,
-            2.0 * (-0.34289780745545134 * q.x + 0.9393727128473789 * q.y) - 0.37,
-        );
-        // Normalising the blend can exceed the corner range, so bound the final field.
-        (0.8 * (0.65 * self.low.at(SALT_FILM, low) + 0.35 * self.high.at(SALT_FILM + 1, high))).clamp(-1.0, 1.0) as f32
-    }
-}
-
-/// Bounded footprint sampling during minification, with attenuation for very large pixels.
-/// Up to four samples approximate area filtering, not exact integration of every grain.
-fn grain_at(place: &Place, field: &mut FilmNoise, x: usize, y: usize) -> f32 {
-    if place.px <= 0.5 {
-        return field.at(place.at(x, y));
-    }
-    let mut sample = |dx, dy| field.at(place.to_rel * Point::new(x as f64 + dx, y as f64 + dy));
-    let diagonal = 0.5 * (sample(0.25, 0.25) + sample(0.75, 0.75));
-    // Blend sampling modes rather than changing the texture's strength suddenly at a zoom.
-    if place.px < 0.75 {
-        let t = ((place.px - 0.5) / 0.25) as f32;
-        return field.at(place.at(x, y)) * (1.0 - t) + diagonal * t;
-    }
-    if place.px <= 1.0 {
-        return diagonal;
-    }
-    let other = 0.5 * (sample(0.75, 0.25) + sample(0.25, 0.75));
-    let t = (0.5 * ((place.px - 1.0) / 0.5).min(1.0)) as f32;
-    // The four samples already average about a two-point footprint. Only wider pixels need
-    // extra attenuation; /px alone suppressed coarse grain twice (checked against dense sampling).
-    (diagonal * (1.0 - t) + other * t) / (place.px / 2.0).max(1.0) as f32
-}
-
-/// Film Grain: monochrome grain in shadows and midtones, with brighter highlights as
-/// `highlight` (0..20) widens their area. `intensity` (0..10) increases the highlight lift and
-/// quiets highlight grain, including when the Highlight Area is zero;
-/// `grain` (0..20) sets the noise strength. The smooth grain field lies relative to the object's
-/// bounds' centre, following translations and redraws; changing the bounds shifts the pattern.
-/// Its scale is in document units; minification uses bounded approximate footprint filtering.
-/// Coverage is preserved, including fully transparent pixels. Constant work and no allocations.
+/// Film Grain: each square point of the object is mixed with a random tone, as strongly as `grain`
+/// (0..20) says and no less in the shadows than in the lights; its hue stays. The lightest tones of
+/// the object are lightened to full brightness by `intensity` (0..10), over a range that `highlight`
+/// (0..20) widens (see [`Canvas::highlights`]). The grain lies around the centre of the object's
+/// bounds, so it moves with the object, and pixels larger than a point show it evened out.
+/// Coverage is kept.
 pub(super) fn film_grain(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, grain: f64, highlight: f64, intensity: f64) {
     if ![grain, highlight, intensity].iter().all(|v| v.is_finite()) {
         return;
     }
-    let Some(place) = Place::new(space, w, h) else { return };
     let grain = (grain / 20.0).clamp(0.0, 1.0) as f32;
-    let highlight = (highlight / 20.0).clamp(0.0, 1.0) as f32;
     let intensity = (intensity / 10.0).clamp(0.0, 1.0) as f32;
-    if grain == 0.0 && (intensity == 0.0 || highlight == 0.0) {
+    if grain == 0.0 && intensity == 0.0 {
         return;
     }
-    let mut field = FilmNoise::default();
-    place.each(px, |x, y, p| {
-        if p[3] == 0 {
-            return;
+    let (Some(place), Some(mut art)) = (Place::new(space, w, h), Canvas::new(px, w, h, space)) else { return };
+    let tone = art.tone();
+    let lift = art.highlights(&tone, highlight);
+    let (black_ink, bare) = (art.black_ink(), art.bare());
+    art.set_tone(|k| {
+        let own = f32::from(tone[k]);
+        // Skip clear pixels and pixels without colored ink.
+        if px[k][3] == 0 || bare[k] {
+            return own;
         }
-        let c = straight(*p);
-        let brightness = luma(c);
-        // Wider highlight areas include more midtones, without lifting black or growing a halo.
-        let threshold = 0.85 - 0.6 * highlight;
-        let t = ((brightness - threshold) / (1.0 - threshold)).clamp(0.0, 1.0);
-        let light = t * t * (3.0 - 2.0 * t) * highlight * intensity * 0.65;
-        // Keep the grain strength even across shadows and midtones, then quiet it smoothly
-        // above mid-grey to a quarter-strength floor at full intensity, before highlight
-        // headroom. This keeps a softer grain on cream. Black takes light speckles after
-        // clipping; white stays clean.
-        // This tonal curve is an interpretation of the public description, not a measured
-        // proprietary transfer function. Shared offsets stay neutral until a channel clips.
-        let upper = ((brightness - 0.5) * 2.0).clamp(0.0, 1.0);
-        let upper = upper * upper * (3.0 - 2.0 * upper);
-        let amplitude = (0.4 * (1.0 - upper * (0.5 + 0.5 * intensity))).max(0.1).min(1.0 - brightness);
-        let strength = amplitude * grain * (1.0 - light);
-        // With no highlight lift the starting premultiplied channels are whole bytes. A
-        // bounded offset below half a byte cannot change rounding, so avoid hashing it.
-        // Leave a small margin for straight/premultiplied floating-point roundoff.
-        if light == 0.0 && strength * f32::from(p[3]) < 0.45 {
-            return;
+        if grain == 0.0 {
+            return own + lift(own) * intensity;
         }
-        let noise = if strength > 0.0 { grain_at(&place, &mut field, x, y) * strength } else { 0.0 };
-        let c = c.map(|v| v + (1.0 - v) * light + noise);
-        *p = premultiply(c, f32::from(p[3]) / 255.0);
+        let random = 255.0 * (0.5 + place.evened(k % w, k / w, |i, j| rand(SALT_FILM, i, j, 0) - 0.5)) as f32;
+        let grained = own + (random - own) * grain;
+        let grained = if black_ink { grained.max(own) } else { grained };
+        grained + lift(own) * intensity
     });
-}
-
-/// The coverage-weighted Gaussian softening of the planes `planes` (premultiplied by `alpha`) by
-/// `sigma` pixels: each divided by the softened coverage, so transparency doesn't darken edges.
-fn soften(planes: &mut [Vec<f32>], alpha: &[f32], w: usize, h: usize, sigma: f64) {
-    let mut a = alpha.to_vec();
-    blur_plane(&mut a, w, h, sigma);
-    for plane in planes {
-        for (v, c) in plane.iter_mut().zip(alpha) {
-            *v *= c;
-        }
-        blur_plane(plane, w, h, sigma);
-        for (v, c) in plane.iter_mut().zip(&a) {
-            *v = if *c > 1e-4 { (*v / c).clamp(0.0, 1.0) } else { 0.0 };
-        }
-    }
-}
-
-/// The pixels' straight colour channels and their coverage (0..1), as planes.
-fn planes(px: &[[u8; 4]]) -> ([Vec<f32>; 3], Vec<f32>) {
-    let mut colours = std::array::from_fn(|_| Vec::with_capacity(px.len()));
-    let mut alpha = Vec::with_capacity(px.len());
-    for &p in px {
-        for (plane, channel) in colours.iter_mut().zip(straight(p)) {
-            plane.push(channel);
-        }
-        alpha.push(f32::from(p[3]) / 255.0);
-    }
-    (colours, alpha)
-}
-
-/// Cutout: the object as flat pieces of coloured paper. Its colours, softened as `simplicity`
-/// (0..10) asks and less as `fidelity` (1..3) keeps detail, fall into `levels` (2..8) steps per
-/// colour channel; each step's piece is painted in the average colour of what falls into it, so
-/// colours keep their hue. Slivers (the blends along softened edges) take the nearest large
-/// piece's colour, so the pieces meet with crisp edges. Coverage is kept.
-pub(super) fn cutout(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, levels: f64, simplicity: f64, fidelity: f64) {
-    if !([levels, simplicity, fidelity].iter().all(|v| v.is_finite()) && space.px.is_finite() && space.px > 0.0) {
-        return;
-    }
-    let levels = levels.round().clamp(2.0, 8.0) as usize;
-    // Simpler edges come from softer colours; more fidelity softens them less.
-    let sigma = 0.6 * simplicity.clamp(0.0, 10.0) * (4.0 - fidelity.clamp(1.0, 3.0)) / 3.0 / space.px;
-    let (mut colour, alpha) = planes(px);
-    soften(&mut colour, &alpha, w, h, sigma);
-    let at = |k: usize| [0, 1, 2].map(|i| colour[i].get(k).copied().unwrap_or(0.0));
-    let piece = |c: [f32; 3]| c.iter().fold(0, |n, v| n * levels + ((v * levels as f32) as usize).min(levels - 1));
-    // Each piece's colour: the coverage-weighted mean of the softened colours in it.
-    let mut sums = vec![[0.0f64; 4]; levels * levels * levels];
-    for (k, a) in alpha.iter().enumerate() {
-        let c = at(k);
-        let Some(sum) = sums.get_mut(piece(c)) else { continue };
-        for (s, v) in sum.iter_mut().zip(c) {
-            *s += f64::from(v * a);
-        }
-        sum[3] += f64::from(*a);
-    }
-    let mean = |sum: &[f64; 4]| [0, 1, 2].map(|i| (sum[i] / sum[3]) as f32);
-    let total: f64 = sums.iter().map(|s| s[3]).sum();
-    let heaviest = sums.iter().map(|s| s[3]).fold(0.0, f64::max);
-    // Pieces of at least 1% of the object (and always the largest one) are kept.
-    let large: Vec<[f32; 3]> = sums.iter().filter(|s| s[3] > 0.0 && (s[3] >= 0.01 * total || s[3] >= heaviest)).map(mean).collect();
-    let paint: Vec<Option<[f32; 3]>> = sums
-        .iter()
-        .map(|s| {
-            let c = (s[3] > 0.0).then(|| mean(s))?;
-            let far = |o: &[f32; 3]| o.iter().zip(c).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
-            large.iter().min_by(|a, b| far(a).total_cmp(&far(b))).copied()
-        })
-        .collect();
-    for (k, p) in px.iter_mut().enumerate() {
-        if p[3] == 0 {
-            continue;
-        }
-        if let Some(Some(c)) = paint.get(piece(at(k))) {
-            *p = premultiply(*c, f32::from(p[3]) / 255.0);
-        }
-    }
+    art.paint(px);
 }
 
 /// The window (points, across and down) of a Paint Daubs dab `size` (1..50) wide; the wide brushes'
@@ -324,9 +156,13 @@ pub(super) fn paint_daubs(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
 }
 
 /// Fresco: the object in short, coarse dabs on dark plaster. Its tones are spread so that the
-/// darkest fifth turns black and the lightest fifth white, and busy areas darken further.
-/// `brush_size` (1..10) and a smaller `brush_detail` (0..10) widen the dabs; `texture` (1..3)
-/// darkens the busy areas more. Coverage is kept.
+/// darkest fifth turns black and the lightest fifth white, and busy areas darken further. The
+/// transparent part of its bounds counts as white. In RGB, a tone that fills more than four
+/// fifths turns black unless its red, green or blue is at full strength, as in white and pure red.
+/// A shape gets a dark rim where it meets a lighter one. A thin dark line on white paper spreads
+/// into a gray band (see [`FrescoBands`]). A larger `brush_size` (1..10) and a smaller
+/// `brush_detail` (0..10) widen the dabs, and a larger brush widens the rims;
+/// `texture` (1..3) darkens the busy areas and the rims more. Coverage is kept.
 pub(super) fn fresco(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, brush_size: f64, brush_detail: f64, texture: f64) {
     if ![brush_size, brush_detail, texture].iter().all(|v| v.is_finite()) {
         return;
@@ -336,20 +172,108 @@ pub(super) fn fresco(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace,
     let coarse = 10.0 - brush_detail.clamp(0.0, 10.0);
     let texture = texture.round().clamp(1.0, 3.0) as f32;
     let tone = art.tone();
-    let spread = art.stretch(&tone, 0.2, 0.2);
+    let spread = art.crush(&tone, 0.2, 0.2);
+    let bands = FrescoBands::new(&art, &tone, brush_size);
     // Light and dark marks narrower than the window: none in a plain area or along a plain edge.
     let window = art.square(4.0 + 0.35 * brush_size + 0.1 * coarse);
-    let without_light = art.lightest(&art.darkest(&tone, &window), &window);
-    let without_dark = art.darkest(&art.lightest(&tone, &window), &window);
+    let marks: Vec<u8> =
+        art.without_dark(&tone, &window).iter().zip(art.without_light(&tone, &window)).map(|(light, dark)| light.saturating_sub(dark)).collect();
+    let even = 5.0 + 0.5 * brush_size;
+    let busy = art.rank(&marks, (even, even), 0.5);
+    // The dabs are laid on a picture without the marks that are narrower than half of one.
+    let clear = 3.6 + 0.35 * brush_size + 0.2 * coarse;
+    art.colour = art.ranked((clear, clear), 0.5);
+    let tone = art.tone();
+    let around = art.mean(&tone, 13.0 + brush_size);
+    let rim = 1.7 + 0.66 * brush_size;
+    let (beside, beyond) = (art.lightest(&tone, &art.neighbours(rim)), art.lightest(&tone, &art.neighbours(2.4 * rim)));
+    let black_ink = art.black_ink();
     art.set_tone(|k| {
-        let (own, busy) = (f32::from(tone[k]), f32::from(without_dark[k].saturating_sub(without_light[k])));
+        let (own, busy) = (f32::from(tone[k]), f32::from(busy[k]));
         let dabbed = spread[usize::from(tone[k])] * (-(0.03 + 0.01 * texture) * (busy - 9.0).max(0.0)).exp();
-        // A little of the first colour glimmers in the dark of a busy area.
-        dabbed.max(0.16 * (own - 30.0 * (texture - 1.0)).max(0.0) * (busy / 6.0).min(1.0))
+        let near = share(f32::from(beside[k]) - own, 14.0, 40.0);
+        let plain = near * (0.17 + 0.145 * texture);
+        // In a busy area the rim is wider, and as dark as the plaster.
+        let rough = (near * share(busy, 4.0, 8.0) * (0.7 + 0.1 * texture))
+            .max(share(f32::from(beyond[k]) - own, 45.0, 40.0) * share(busy, 6.0, 10.0) * (0.55 + 0.1 * texture));
+        let lit = if black_ink { 1.0 } else { 1.0 - plain.max(rough) };
+        // The lighter dabs of a busy area glimmer in its dark.
+        let glimmer = 0.1 * (own - 30.0 * (texture - 1.0)).max(0.0) + (1.3 - 0.15 * texture) * (own - around[k] - 1.0 - 2.5 * texture).max(0.0);
+        (dabbed * lit).max((glimmer * share(busy, 0.0, 6.0) * lit).min(120.0))
     });
     let side = 2.0 + 0.3 * brush_size + 0.1 * coarse;
     art.dab(0.0, side, side + JUDGE);
+    if let Some(bands) = bands {
+        bands.paint(&mut art);
+    }
     art.paint(px);
+}
+
+/// How far (points) Fresco spreads a thin line to either side.
+const BAND: f64 = 2.0;
+
+/// The gray bands that Fresco spreads the thin dark lines on white paper into. A brush up to 4
+/// paints them whole. A brush of 8 or more paints no band, but the dabs may keep a wider line.
+struct FrescoBands {
+    /// The paper around each pixel.
+    paper: [Vec<u8>; 3],
+    /// How much of each pixel a band covers (0..1), and how light it is beside the paper (0..1).
+    cover: Vec<f32>,
+    light: Vec<f32>,
+}
+
+impl FrescoBands {
+    /// The bands of `art`, whose tones are `tone`, or `None` where there are none.
+    fn new(art: &Canvas, tone: &[u8], brush_size: f64) -> Option<Self> {
+        let whole = ((8.0 - brush_size) / 4.0).clamp(0.0, 1.0) as f32;
+        if whole <= 0.0 {
+            return None;
+        }
+        let window = art.square(7.0);
+        let clear = art.without_dark(tone, &window);
+        let wide = art.mean(tone, 17.0);
+        // A line has light paper on both its sides, and more of it around than of anything dark.
+        let line: Vec<u8> = clear
+            .iter()
+            .zip(tone)
+            .zip(&wide)
+            .map(|((clear, own), wide)| {
+                let clear = f32::from(*clear);
+                let line = share(clear - f32::from(*own), 120.0, 40.0) * share(clear, 235.0, 10.0) * share(*wide, 150.0, 30.0);
+                (line * 255.0).round() as u8
+            })
+            .collect();
+        if line.iter().all(|v| *v == 0) {
+            return None;
+        }
+        let near = art.mean(tone, 5.0);
+        let weight: Vec<u8> = clear
+            .iter()
+            .zip(&near)
+            .map(|(clear, near)| (((f32::from(*clear) - near) / 255.0 - 0.2) * 1.3 * 255.0).clamp(0.0, 204.0).round() as u8)
+            .collect();
+        let (band, next) = (art.lightest(&line, &art.block(BAND)), art.block(1.0));
+        let (inner, weight) = (art.darkest(&band, &next), art.lightest(&weight, &next));
+        let light = band.iter().zip(&inner).zip(&weight).map(|((band, inner), weight)| {
+            let [band, inner, weight] = [*band, *inner, *weight].map(|v| f32::from(v) / 255.0);
+            // A heavier line leaves a darker band with darker borders.
+            0.6 * (1.0 - 1.2 * (weight - 0.3).max(0.0)) * (1.0 - weight * band * (1.0 - inner))
+        });
+        Some(FrescoBands {
+            light: light.collect(),
+            cover: band.iter().map(|v| f32::from(*v) / 255.0 * whole).collect(),
+            paper: [0, 1, 2].map(|c| art.without_dark(&art.colour[c], &window)),
+        })
+    }
+
+    /// Paint the bands over `art`.
+    fn paint(&self, art: &mut Canvas) {
+        for (plane, paper) in art.colour.iter_mut().zip(&self.paper) {
+            for (((v, paper), cover), light) in plane.iter_mut().zip(paper).zip(&self.cover).zip(&self.light) {
+                *v = (f32::from(*v) * (1.0 - cover) + f32::from(*paper) * light * cover).round() as u8;
+            }
+        }
+    }
 }
 
 /// How wide (points) Dry Brush's dabs are at Brush Size `size` (1..10) and Brush Detail `detail`

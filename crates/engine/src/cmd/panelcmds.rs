@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate Artboard",
             ["Window", "Artboards"],
             None,
-            "{index?: n | indices?: [n…] (default: the artboards the Artboard tool has selected), selectedArtboards?: [n…] (the journal records that default here, for a replay), art?: bool (default: the Artboard tool's moveArt option), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (locked and hidden art goes too; default: prefs moveLockedWithArtboard), side?: \"left\"|\"right\"|\"top\"|\"bottom\" (the copies go together on that side of the artboards they copy, 20 pt away)} a copy of each artboard, the copies placed together right of the last artboard as they lay (or on `side`), with copies of the art on each (fully inside, within its bleed or centered/overlapping on it, #4479) when `art`, in one undo step → {index: the first copy's index, indices: the copies' indices, ids: the art's copies}",
+            "{index?: n | indices?: [n…] (default: the artboards the Artboard tool has selected), selectedArtboards?: [n…] (the journal records that default here, for a replay), art?: bool (default: the Artboard tool's moveArt option), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (locked and hidden art goes too; default: prefs moveLockedWithArtboard), side?: \"left\"|\"right\"|\"top\"|\"bottom\" (the copies go together on that side of the artboards they copy, 20 pt away)} a copy of each artboard, the copies placed together right of the last artboard as they lay (or on `side`), with copies of the art on each (fully inside, within its bleed or centered/overlapping on it, #4479) when `art`, in one undo step (an error when copying an on-canvas artboard would place the copy outside the drawing area) → {index: the first copy's index, indices: the copies' indices, ids: the art's copies}",
             has_doc,
             artboard_duplicate
         ),
@@ -279,6 +279,12 @@ pub(crate) fn refuse_locked(d: &vectorcraft_doc::Document, indices: &[usize]) ->
     }
 }
 
+/// An error of command `cmd` when the new rectangles `now` move an artboard of `d` off the drawing area
+/// ([`vectorcraft_doc::Document::moves_artboard_off_drawing_area`]).
+pub(crate) fn refuse_off_drawing_area(d: &vectorcraft_doc::Document, now: &[(usize, Rect)], cmd: &str) -> Result<()> {
+    if d.moves_artboard_off_drawing_area(now) { Err(bad(cmd, crate::ARTBOARD_OFF_DRAWING_AREA_ERR)) } else { Ok(()) }
+}
+
 /// Does locked and hidden art go with an artboard (`lockedAndHidden` param, else prefs
 /// moveLockedWithArtboard)? Noted in the journal when `art` goes along, so a replay takes the same
 /// art whatever the preference is then.
@@ -427,6 +433,7 @@ pub(crate) fn artboard_copy(s: &mut Session, p: &Value, cut: bool) -> Result<Val
     let clip = Clipboard { source_artboard: boards.first().map(|a| a.rect), artboards: boards, ..Clipboard::copy(st, &art, false) };
     let copied = clip.nodes.len();
     if cut {
+        clip.check_mask_copies(1)?;
         s.edit("Cut Artboard", |d, sel| {
             super::layer::remove_artboards(d, sel, &indices)?;
             d.remove_many(&art)?;
@@ -446,13 +453,20 @@ pub(crate) fn artboard_copy(s: &mut Session, p: &Value, cut: bool) -> Result<Val
 /// guides and of its art (each just above its original) moved along → (the copies' indices, the
 /// art's copies). The art of all of them is copied together, so a thread or a connector that runs
 /// from one artboard to another runs between their copies. When `sc.patterns`, the pattern tiles of
-/// the art's copies move with them. Duplicate Artboards and Alt-drag.
+/// the art's copies move with them. When the copy of an artboard on the drawing area would not fit
+/// there, nothing is copied. Duplicate Artboards and Alt-drag.
 pub(crate) fn copy_artboards(
     d: &mut vectorcraft_doc::Document,
     arts: &[(usize, Vec<NodeId>)],
     dv: Vec2,
     sc: Scaling,
 ) -> Result<(Vec<usize>, Vec<NodeId>)> {
+    for (i, _) in arts {
+        let src = d.artboards.get(*i).ok_or_else(|| EngineError::Other("no such artboard".into()))?.rect;
+        if d.artboard_fits_drawing_area(src) && !d.artboard_fits_drawing_area(src + dv) {
+            return Err(bad("artboard.duplicate", crate::ARTBOARD_OFF_DRAWING_AREA_ERR));
+        }
+    }
     let (mut index, mut all) = (vec![], vec![]);
     // The artboard each object is copied from, and that artboard's copy.
     let mut owners = std::collections::HashMap::new();

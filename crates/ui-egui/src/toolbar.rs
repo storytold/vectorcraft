@@ -17,7 +17,8 @@ use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, Tran
 use craft::ui::buttons::{Button, ControlPlace, IconButton, PopupMark, RibbonLook, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, PopupKind, Props as _, Show as _, ShowContainer as _, Tracked, Trigger,
+    Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, PanelRules, PopupKind, Props as _, Show as _, ShowContainer as _, Tracked,
+    Trigger,
 };
 use craft::ui::display::Divider;
 use craft::ui::docking::{DockGrid, DockSizes, GroupAt};
@@ -83,7 +84,7 @@ impl Owner {
             Owner::Tools => Some(tl!("Tools").to_string()),
             Owner::Toolbar(id) => toolbar(*id),
             Owner::Strip(parent, first) => match tool_info(first) {
-                Some(tool) => Some(crate::i18n::fmt(tl!("{tool} Group"), &[("tool", tl!(tool.label))])),
+                Some(tool) => Some(crate::i18n::fmt(tl!("{tool} Group"), &[("tool", &crate::i18n::tool_name(crate::i18n::current(), tool))])),
                 None => parent.name(toolbar),
             },
         }
@@ -237,9 +238,10 @@ pub const BASIC: &[(&str, &[&[&str]])] = &[
 
 /// A tool's name with the key that picks it in the window of `ctx`, as its button's tip shows it.
 pub(crate) fn tip(ctx: &egui::Context, t: &ToolInfo) -> String {
+    let name = crate::i18n::tool_name(crate::i18n::current(), t);
     match commands::chord(ctx, &CommandRef::new(format!("tool:{}", t.id))) {
-        Some(chord) => format!("{} ({})", tl!(t.label), chord.display(crate::keymap::platform())),
-        None => tl!(t.label).to_string(),
+        Some(chord) => format!("{name} ({})", chord.display(crate::keymap::platform())),
+        None => name.into_owned(),
     }
 }
 
@@ -372,6 +374,16 @@ fn groups_of(app: &VectorcraftApp, owner: &Owner) -> Vec<Vec<&'static str>> {
 /// The tools of the group of `parent` whose first tool is `first`, a strip's; none once the group has gone.
 fn strip_tools(app: &VectorcraftApp, parent: &Owner, first: &str) -> Vec<&'static str> {
     groups_of(app, parent).into_iter().find(|g| g.first().is_some_and(|f| *f == first)).unwrap_or_default()
+}
+
+/// Whether `owner` has a rail to draw: the Tools panel, a toolbar the UI state holds, or a strip whose group its toolbar
+/// still has ([`held_strips`]).
+pub(crate) fn has_rail(app: &VectorcraftApp, owner: &Owner) -> bool {
+    match owner {
+        Owner::Tools => true,
+        Owner::Toolbar(id) => bar_of(&app.ui, *id).is_some(),
+        Owner::Strip(parent, _) => held_strips(app, parent).contains(&owner.panel()),
+    }
 }
 
 /// The dock grid of the rail panel `owner`: a cell for each tool slot and command button, and for a custom toolbar's
@@ -642,6 +654,8 @@ struct RailInputs {
     density: RailDensity,
     /// User Interface › Show Tool Group Labels.
     captions: bool,
+    /// User Interface › Panel Dividers: the look of the rule above the controls under the tools.
+    rules: PanelRules,
     /// The Edit Toolbar drawer is open on the rail.
     editing: bool,
 }
@@ -676,6 +690,7 @@ impl RailInputs {
             located,
             density: rail_density(app, owner),
             captions: app.session.prefs.tool_group_labels,
+            rules: crate::theme::panel_rules(&app.session.prefs),
             editing: editing(app, owner),
         })
     }
@@ -745,7 +760,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     // What the rail reads of the app goes through `RailInputs`, so that its version holds it.
     // PLAN: the sheet's `Cards<'a> { app }` cannot be held beside the footer's `&mut app`; Cards copies the two prefs.
     let Some(inputs) = RailInputs::of(app, &owner) else { return 0.0 };
-    let RailInputs { name, source, last_used, current, cards, opens, located, reveal: _, density, captions, editing: edited } = inputs;
+    let RailInputs { name, source, last_used, current, cards, opens, located, reveal: _, density, captions, rules, editing: edited } = inputs;
     model.refresh(source, last_used);
     let current = current.to_string();
     let tools_panel = owner == Owner::Tools;
@@ -770,6 +785,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         .tips(&cards)
         .active_look(crate::theme::active_look(&app.session.prefs, Some(ui.ctx())))
         .density(density)
+        .rules(rules)
         .bar_at_rest();
     if let Some(tool) = &located {
         rail = rail.mark(tool);
@@ -1014,6 +1030,9 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         corner_tool::ID => options_focus::show(app, corner_tool::ID, crate::addons::pathtools::ID),
         shared_edge::ID => options_focus::show(app, shared_edge::ID, crate::addons::pathtools::ID),
         parametric_shape::ID => options_focus::show(app, parametric_shape::ID, crate::addons::pathtools::shape::ID),
+        vectorcraft_tools::addons::parallel_offset::ID => {
+            options_focus::show(app, vectorcraft_tools::addons::parallel_offset::ID, crate::addons::pathtools::parallel_offset::ID)
+        }
         smart_pen::ID => options_focus::show(app, smart_pen::ID, crate::addons::pen::ID),
         // A plug-in's tool: the parameters its manifest declares.
         _ if plugin_options(tool) => crate::dialogs::plugin::open_tool(app, tool),
@@ -1665,14 +1684,14 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let state = BoxState::new([Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], pivot);
     let mut groups = TransformGroups::NONE;
     (groups.reference, groups.position, groups.size) = (true, true, true);
-    let out = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked))
+    let fields = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked))
         .rulers(rulers)
         .size_unit(SizeUnit::length(rulers.x, rulers.y))
         .length_decimals(crate::canvas::rulers::length_decimals)
         .reference_look(ReferencePointLook::Squares)
         .groups(groups)
-        .bar()
-        .show(ui);
+        .bar();
+    let out = crate::panels::transform::with_length_steps(app, fields).show(ui);
     if let Some(on) = out.linked {
         edits.push(("linked", json!(on)));
     }

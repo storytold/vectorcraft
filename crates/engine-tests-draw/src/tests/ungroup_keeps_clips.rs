@@ -109,7 +109,8 @@ fn clip_group_with_a_group_mask(s: &mut Session) -> (NodeId, NodeId) {
     let mask = s.doc().unwrap().doc.parent_of(a).unwrap();
     let g = id(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap());
     let doc = &s.doc().unwrap().doc;
-    assert_eq!(doc.position(mask).map(|(parent, i, _)| (parent, i)), Some((Some(g), 0)), "the group is the clipping path");
+    assert_eq!(doc.position(mask).map(|(parent, i, _)| (parent, i)), Some((Some(g), 1)), "the group is the clipping path");
+    assert_eq!(doc.node(g).unwrap().clipping_path().map(|c| c.id), Some(mask));
     (g, mask)
 }
 
@@ -121,7 +122,9 @@ fn with_the_preference_on_a_group_used_as_a_clipping_path_stays_whole() {
     let before = history(&s).0;
     let r = ungroup(&mut s, &[mask], json!({})).unwrap();
     assert!(exists(&s, mask), "the mask group stays");
-    assert_eq!(s.doc().unwrap().doc.position(mask).map(|(parent, i, _)| (parent, i)), Some((Some(g), 0)), "it still clips the group");
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.position(mask).map(|(parent, i, _)| (parent, i)), Some((Some(g), 1)));
+    assert_eq!(doc.node(g).unwrap().clipping_path().map(|c| c.id), Some(mask), "it still clips the group");
     assert_eq!(history(&s).0, before, "no undo step");
     assert!(r["warning"].as_str().is_some_and(|w| w.contains("select the clip group")), "{r}");
     assert!(!crate::cmd::selection_has_ungroup_target(&s), "Ungroup is not offered for it");
@@ -130,6 +133,17 @@ fn with_the_preference_on_a_group_used_as_a_clipping_path_stays_whole() {
     assert!(crate::cmd::selection_has_ungroup_target(&s), "with the preference off Ungroup is offered");
     ungroup(&mut s, &[mask], json!({})).unwrap();
     assert!(!exists(&s, mask), "with the preference off Ungroup takes the mask group apart as before");
+}
+
+/// Moves `id` to the bottom of clipping layer `layer` and makes it the layer's clipping path.
+/// Make/Release Clipping Mask clips by a path, so a group takes that role directly.
+fn clip_layer_by(s: &mut Session, layer: NodeId, id: NodeId) {
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let was = doc.node(layer).unwrap().clipping_path().unwrap().id;
+    doc.node_mut(was).unwrap().set_clipping_path(false);
+    doc.move_node(id, Some(layer), 0).unwrap();
+    doc.node_mut(id).unwrap().set_clipping_path(true);
+    assert_eq!(doc.node(layer).unwrap().clipping_path().map(|c| c.id), Some(id));
 }
 
 #[test]
@@ -141,8 +155,7 @@ fn with_the_preference_on_a_clipping_layer_group_stays_whole_and_the_warning_nam
     rect(&mut s, 140.0);
     let layer = s.doc().unwrap().doc.layers[0].id;
     s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
-    // Make/Release Clipping Mask clips by a path, so the group goes in the clipping path's place directly.
-    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).move_node(mask, Some(layer), 0).unwrap();
+    clip_layer_by(&mut s, layer, mask);
     assert_eq!(s.doc().unwrap().doc.position(mask).map(|(parent, i, _)| (parent, i)), Some((Some(layer), 0)), "the group clips the layer");
     let before = history(&s).0;
     let r = ungroup(&mut s, &[mask], json!({})).unwrap();
@@ -157,7 +170,7 @@ fn with_the_preference_on_a_clipping_layer_group_stays_whole_and_the_warning_nam
 
     // A clip group in the clipping path's place holds both masks.
     let g = clip_group(&mut s, 300.0);
-    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).move_node(g, Some(layer), 0).unwrap();
+    clip_layer_by(&mut s, layer, g);
     let r = ungroup(&mut s, &[g], json!({})).unwrap();
     assert!(exists(&s, g), "the clip group stays");
     assert!(r["warning"].as_str().is_some_and(|w| w.contains("Layers panel") && w.contains("Object › Clipping Mask › Release")), "{r}");

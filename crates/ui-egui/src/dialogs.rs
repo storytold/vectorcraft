@@ -36,6 +36,7 @@ pub(crate) mod action_step;
 pub use vectorcraft_ui_dialogs::action_stop;
 pub use vectorcraft_ui_dialogs::action_studio_limit;
 pub(crate) use vectorcraft_ui_dialogs::actions;
+pub(crate) mod added_fonts;
 pub(crate) mod artboard_guide_label;
 pub mod artboard_options;
 pub mod attributes_panel_options;
@@ -271,6 +272,7 @@ pub mod live_paint_gaps {
 }
 pub mod missing_fonts;
 pub mod missing_links;
+pub mod mojikumi_sets;
 pub mod navigator_panel_options;
 pub mod new_brush;
 pub use vectorcraft_ui_dialogs::new_color_group;
@@ -295,6 +297,7 @@ pub(crate) mod option_form {
     pub(super) mod tests;
 }
 pub mod package;
+pub mod paired_pdf;
 pub mod para_style_options;
 pub(crate) mod path_ops;
 pub mod pdf_presets {
@@ -582,6 +585,8 @@ mod tests_export;
 mod tests_export_selection;
 #[cfg(test)]
 mod tests_import_pdf;
+#[cfg(test)]
+mod tests_moved_path;
 #[cfg(test)]
 mod tests_package;
 #[cfg(test)]

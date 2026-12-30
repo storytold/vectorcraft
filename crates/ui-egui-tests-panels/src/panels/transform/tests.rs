@@ -704,7 +704,8 @@ fn a_typed_size_keeps_the_registration_point_in_place() {
 #[test]
 fn a_typed_width_can_be_smaller_than_the_bounding_box_drag_floor() {
     let mut app = new_app();
-    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 20000})).unwrap();
+    // Its middle is on the page, so that turned it is still on the drawing area.
+    app.run("shape.rectangle", json!({"x": 100, "y": -9900, "width": 100, "height": 20000})).unwrap();
     set_pref(&mut app, "usePreviewBounds", false);
     set_pref(&mut app, "constrainProportions", false);
     app.run("object.rotate", json!({"angle": 90})).unwrap();
@@ -712,6 +713,28 @@ fn a_typed_width_can_be_smaller_than_the_bounding_box_drag_floor() {
     p.type_into("Width", "1");
     let after = p.app().selection_page_box().unwrap().rect;
     assert!((after.width() - 1.0).abs() < 1e-6 && (after.height() - 100.0).abs() < 1e-6, "{after:?}");
+}
+
+/// Turning Smaller Steps for X, Y, W and H in Large Units on while the Properties panel is open changes what the next
+/// wheel notch over W does.
+#[test]
+fn the_wheel_follows_the_step_preference_while_the_panel_is_open() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    app.run("document.setUnits", json!({"units": "Centimeters"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+    let mut p = Panel::new(app, crate::panels::properties::show);
+    p.room(egui::vec2(400.0, 900.0));
+    let width = |p: &Panel| p.numeric_role("Width", Role::SPIN_BUTTON).and_then(|n| n.value).unwrap();
+    p.type_into("Width", "5");
+    p.wheel_field("Width", 1);
+    p.end_wheel();
+    assert!((width(&p) - 6.0).abs() < 1e-6, "a whole centimeter: {}", width(&p));
+    set_pref(&mut p.app(), "transformUnitSteps", true);
+    p.frame();
+    p.wheel_field("Width", 1);
+    p.end_wheel();
+    assert!((width(&p) - 6.1).abs() < 1e-6, "a tenth of a centimeter: {}", width(&p));
 }
 
 /// The wheel over W takes it down to 0 in one gesture and back up in the next.

@@ -12,7 +12,7 @@
 
 use super::boxes::entries;
 use super::numbers::{DEFAULTS, Numbers, Restart};
-use super::{Fib, Result, bytes_at, each_prl, spend, u16_at, u32_at};
+use super::{Fib, Result, bytes_at, each_prl, limits, spend_spare, u16_at, u32_at};
 
 /// The FibRgFcLcb97 pair of the sections.
 const PLCF_SED: usize = 6;
@@ -21,7 +21,7 @@ const CP: usize = 4;
 const SED: usize = 12;
 /// `Sed.fcSepx` of a section with the default properties.
 const NO_SEPX: u32 = u32::MAX;
-/// The most sections read.
+/// The most sections read for each chunk of the file.
 const MAX_SECTIONS: usize = 100_000;
 /// The largest value of `sprmSNFtn` and `sprmSNEdn`.
 const MAX_START: u16 = 16_383;
@@ -30,7 +30,7 @@ const MAX_START: u16 = 16_383;
 pub(super) struct Sections {
     /// The CP each one starts at; None when they don't rise from 0 to the main text's end or past it.
     pub(super) starts: Option<Vec<u32>>,
-    /// Their properties; None when nothing needs them or they can't be read.
+    /// Their properties; None when nothing needs them, they can't be read or there isn't the memory for them.
     pub(super) list: Option<Vec<Section>>,
 }
 
@@ -94,14 +94,15 @@ pub(super) fn has_list(table: &[u8], fib: &Fib, cmd: &str) -> bool {
 }
 
 /// How many sections the list of the document whose tables are in the stream `table` has; None when
-/// there is no list, its size is wrong, or it has more than [`MAX_SECTIONS`].
+/// there is no list, its size is wrong, or it has more than [`MAX_SECTIONS`] for each chunk whose memory is
+/// free.
 pub(super) fn count(table: &[u8], fib: &Fib, cmd: &str) -> Option<usize> {
-    entries(fib.part(table, PLCF_SED, cmd).ok()??, SED).filter(|n| *n <= MAX_SECTIONS)
+    entries(fib.part(table, PLCF_SED, cmd).ok()??, SED).filter(|n| !limits::left_out(*n, MAX_SECTIONS))
 }
 
 /// The sections of the document of the WordDocument stream `wd`, whose tables are in the stream
 /// `table`; their properties, when they are `needed`, are taken from `prl_left`. None when there is no
-/// list of them, it is damaged, or there are more than [`MAX_SECTIONS`].
+/// list of them, it is damaged, or there are more than [`count`] allows.
 pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, needed: Needed, prl_left: &mut usize, cmd: &str) -> Result<Option<Sections>> {
     let Ok(Some(plc)) = fib.part(table, PLCF_SED, cmd) else { return Ok(None) };
     let Some(n) = count(table, fib, cmd) else { return Ok(None) };
@@ -119,8 +120,10 @@ pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, needed: Needed, prl_l
 
 /// The properties of the `n` sections that the PlcfSed `plc` lists. Unless `all` are wanted whatever
 /// they are, None when those of one lie outside the stream `wd` or are cut short; the ones after it
-/// aren't read then.
+/// aren't read then. None too when they are past the limit of one chunk and there isn't the memory for
+/// more: the document opens without them, and they take nothing from `prl_left`.
 fn properties(wd: &[u8], plc: &[u8], n: usize, all: bool, prl_left: &mut usize, cmd: &str) -> Result<Option<Vec<Section>>> {
+    let before = *prl_left;
     let mut list = Vec::with_capacity(n);
     for i in 0..n {
         let Some(fc) = u32_at(plc, CP * (n + 1) + SED * i + 2) else { return Ok(None) };
@@ -131,7 +134,10 @@ fn properties(wd: &[u8], plc: &[u8], n: usize, all: bool, prl_left: &mut usize, 
         // A Sepx: the size of its Prls, a signed integer, then the Prls.
         let at = fc as usize;
         let grpprl = u16_at(wd, at).filter(|cb| *cb <= 0x7FFF).and_then(|cb| bytes_at(wd, at + 2, usize::from(cb)));
-        spend(prl_left, grpprl.map_or(0, <[u8]>::len), cmd)?;
+        if !spend_spare(prl_left, grpprl.map_or(0, <[u8]>::len), cmd)? {
+            *prl_left = before;
+            return Ok(None);
+        }
         let section = grpprl.map_or_else(|| Section { cut_short: true, ..Section::default() }, Section::of);
         if section.cut_short && !all {
             return Ok(None);
@@ -139,4 +145,70 @@ fn properties(wd: &[u8], plc: &[u8], n: usize, all: bool, prl_left: &mut usize, 
         list.push(section);
     }
     Ok(Some(list))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file of two chunks may list the sections of two, when there is the memory for them. Without it the
+    /// document opens without them.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn more_sections_than_one_chunk_has_need_free_memory() {
+        use vectorcraft_doc::source::with_free;
+
+        use crate::text::MAX_TEXT;
+
+        let read = |n: usize, free: u64| {
+            let table = vec![0u8; CP * (n + 1) + SED * n];
+            let mut fc_lcb = vec![(0, 0); PLCF_SED + 1];
+            fc_lcb[PLCF_SED] = (0, table.len() as u32);
+            let fib = Fib { nfib: 0x00C1, table_one: false, ccp_text: 0, stories: [0; 6], fc_lcb };
+            with_free(Some(free), None, || limits::reading(MAX_TEXT as u64 + 1, || Ok(count(&table, &fib, "test")))).map_err(|e| e.to_string())
+        };
+        assert_eq!(read(MAX_SECTIONS, 0), Ok(Some(MAX_SECTIONS)), "one chunk's sections ask for none");
+        assert_eq!(read(MAX_SECTIONS + 1, 0), Ok(None));
+        assert_eq!(read(MAX_SECTIONS + 1, 1 << 40), Ok(Some(MAX_SECTIONS + 1)));
+        assert_eq!(read(2 * MAX_SECTIONS + 1, 1 << 40), Ok(None));
+    }
+
+    /// Section properties past those of one chunk are left out when there isn't the memory for more. The
+    /// properties of the text are still read then, and have the whole limit.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn section_properties_without_memory_are_left_out() {
+        use vectorcraft_doc::source::with_free;
+
+        use super::super::{MAX_PRL_BYTES, spend};
+        use crate::text::MAX_TEXT;
+
+        /// The bytes of the properties that all the sections share, the most a Sepx can have.
+        const EACH: usize = 0x7FFF;
+        let wd = [&(EACH as u16).to_le_bytes()[..], &[0; EACH]].concat();
+        let read = |n: usize, free: u64| {
+            let mut table: Vec<u8> = (0..=n as u32).flat_map(u32::to_le_bytes).collect();
+            table.resize(table.len() + SED * n, 0);
+            let mut fc_lcb = vec![(0, 0); PLCF_SED + 1];
+            fc_lcb[PLCF_SED] = (0, table.len() as u32);
+            let fib = Fib { nfib: 0x00C1, table_one: false, ccp_text: 0, stories: [0; 6], fc_lcb };
+            with_free(Some(free), None, || {
+                limits::reading(MAX_TEXT as u64 + 1, || {
+                    let most = limits::count(MAX_PRL_BYTES);
+                    let mut left = most;
+                    let sections = super::read((&wd, &table), &fib, Needed { notes: true, headers: true }, &mut left, "test")?;
+                    spend(&mut left, EACH, "test")?;
+                    let sections = sections.map(|s| (s.starts.map(|starts| starts.len()), s.list.map(|list| list.len())));
+                    Ok((sections, most - left))
+                })
+            })
+            .map_err(|e| e.to_string())
+        };
+        let most = MAX_PRL_BYTES / EACH;
+        assert_eq!(read(most - 1, 0), Ok((Some((Some(most - 1), Some(most - 1))), most * EACH)), "one chunk's properties ask for none");
+        assert_eq!(read(most + 1, 0), Ok((Some((Some(most + 1), None)), EACH)));
+        assert_eq!(read(most + 1, 1 << 40), Ok((Some((Some(most + 1), Some(most + 1))), (most + 2) * EACH)));
+        let refused = read(2 * most + 2, 1 << 40).unwrap_err();
+        assert!(refused.contains("more than 32 MB of formatting properties"), "{refused}");
+    }
 }

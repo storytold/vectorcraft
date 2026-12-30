@@ -48,6 +48,8 @@ pub struct PanelOptions {
     pub thumb_groups: bool,
     /// Thumbnails on object rows.
     pub thumb_objects: bool,
+    /// Show Opacity in the panel's menu (off by default): an Opacity slider and field under Search All.
+    pub show_opacity: bool,
 }
 
 impl Default for PanelOptions {
@@ -60,6 +62,7 @@ impl Default for PanelOptions {
             thumb_layers: true,
             thumb_groups: true,
             thumb_objects: true,
+            show_opacity: false,
         }
     }
 }

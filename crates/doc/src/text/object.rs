@@ -155,6 +155,7 @@ impl TextObject {
             baked.push(style);
         }
         let breaks_as_in_file = self.source_lines_in_use().is_some();
+        let spaced_as_in_file = self.source_spacing_in_use().is_some();
         for (run, style) in self.runs.iter_mut().zip(baked) {
             run.style = style;
             if let Some(inline) = &mut run.inline {
@@ -192,6 +193,9 @@ impl TextObject {
         // The type and its frame grew together: its lines are the same.
         if breaks_as_in_file && let Some(inputs) = self.line_break_inputs() {
             self.source_lines.iter_mut().for_each(|lines| lines.inputs = inputs);
+        }
+        if spaced_as_in_file {
+            self.renew_source_spacing();
         }
         self.cached_bounds = None;
         self.cached_baselines.clear();
@@ -243,7 +247,10 @@ impl TextObject {
             whole_width: 1.0,
             list_count: 0,
             file_fonts: None,
+            placed_composite_fonts: None,
             source_lines: None,
+            cap_height_lines: false,
+            source_spacing: None,
             list_level_counts: Vec::new(),
             type_path_paint: None,
             fitted: None,
@@ -684,6 +691,15 @@ impl TextObject {
     pub fn char_paint_reach(&self) -> f64 {
         self.char_stroke_reach().max(self.transformed_outset(self.char_fill_outset()))
     }
+    /// [`Self::char_paint_reach`] of the character fills and strokes whose paint and opacity `shows` picks.
+    pub fn char_paint_reach_of(&self, shows: impl Fn(&Paint, f32) -> bool) -> f64 {
+        let fill = |r: &TextRun| if shows(&r.style.fill, 1.0) { r.style.fill.contour_outset() } else { 0.0 };
+        let stroke = |r: &TextRun| {
+            let stroke = r.style.has_stroke().then(|| r.style.stroke_layer());
+            stroke.filter(|st| shows(&st.paint, st.opacity)).map_or(0.0, |st| st.reach())
+        };
+        self.transformed_outset(self.runs.iter().map(|r| fill(r).max(stroke(r))).fold(0.0, f64::max))
+    }
     /// How far the characters' strokes can paint past their glyphs, their miter spikes and square
     /// caps included ([`StrokeLayer::reach`]), in document space: what a change of the type must
     /// redraw. They stretch with the type, so this is as far as its transform takes them on either
@@ -744,6 +760,12 @@ impl TextObject {
         }
         true
     }
+    /// Make this area type in the new frame `frame` (in text space), whose lines are measured as those
+    /// of new type are ([`Self::cap_height_lines`]). [`Self::reframe`] changes the frame of area type.
+    pub fn set_new_frame(&mut self, frame: PathData) {
+        self.kind = TextKind::Area { frame };
+        self.cap_height_lines = true;
+    }
     /// Area type's frame (the type area) in document space; None for other type.
     pub fn area_frame(&self) -> Option<PathData> {
         match &self.kind {
@@ -775,6 +797,11 @@ impl TextObject {
                 a.items.iter().any(|i| !i.paint().is_none())
             }
         })
+    }
+    /// Does this have a type path with visible Crop Marks, whatever
+    /// [`MarkedFramesLeftOut`](crate::marks::MarkedFramesLeftOut) leaves out?
+    pub(crate) fn has_marked_type_path(&self) -> bool {
+        !matches!(self.kind, TextKind::Point) && self.type_path_paint.as_deref().is_some_and(crate::Appearance::has_crop_marks)
     }
     /// How far the type path's strokes paint past it, in document space (0 without any).
     pub fn type_path_outset(&self) -> f64 {

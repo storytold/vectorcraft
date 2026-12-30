@@ -10,8 +10,8 @@
 //! straight or curved (#1111; Shift: its handles at right angles to the line between its anchors,
 //! at one length). Shift held at the press on an anchor moves it instead, handles and all (Shift
 //! still held: at 45° steps from where it was). Space held during a convert- or handle-drag moves
-//! the anchor, handles and all, as while drawing with the Pen. Blend spine points and handles
-//! follow the same conversions (#2544).
+//! the anchor with its handles as shaped so far, and shaping goes on from there once it is let go,
+//! as while drawing with the Pen. Blend spine points and handles follow the same conversions (#2544).
 //! Scissors: hover and click snap as the Pen does; click a path to split it there (Alt = add,
 //! as the Add Anchor Point tool does; Shift+Alt = split it and also split/rotate its
 //! variable-width stroke profile so widths stay in place). While hovering, the point
@@ -22,7 +22,7 @@
 
 use std::cell::{LazyCell, RefCell};
 
-use craft_geom::{CubicBez, ParamCurve, PathSeg, Point, SubPath};
+use craft_geom::{CubicBez, ParamCurve, PathSeg, Point, SubPath, Vec2};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_doc::hit::WHOLE_SEGMENT;
@@ -95,13 +95,44 @@ enum State {
     },
 }
 
-/// Gesture to resume after Space is released mid-drag (#3694).
-#[derive(Clone, Copy, Debug)]
-enum SpaceResume {
-    Convert { id: NodeId, si: usize, ai: usize },
-    Handle { id: NodeId, si: usize, ai: usize, out: bool },
-    SpineConvert { id: NodeId, ai: usize },
-    SpineHandle { id: NodeId, ai: usize, out: bool },
+/// Space moves the anchor with its handles. Each preview applies the full move to the original document.
+#[derive(Clone, Copy, Debug, Default)]
+struct SpaceMove {
+    /// The pointer at the last button-down or drag.
+    last: Point,
+    /// How far the anchor has moved since the press.
+    by: Vec2,
+    /// Space was held at the last drag.
+    held: bool,
+    /// The pointer is still where Space was released.
+    carried: bool,
+    /// The drag has shaped the handles. Until then Space moves the anchor with the handles it has.
+    shaped: bool,
+    /// Offset from the pointer after snapping to guides.
+    snapped: Vec2,
+    /// Guide snap offset carried through a Space move. Shift clears it.
+    grab: Vec2,
+}
+
+/// The object whose anchor, handle or segment a [`State`] names by number.
+struct Held {
+    id: NodeId,
+    /// The object is a blend, and the numbers are those of its spine.
+    spine: bool,
+    began: bool,
+}
+
+impl State {
+    fn held(&self) -> Option<Held> {
+        match *self {
+            Self::Idle => None,
+            Self::Convert { id, began, .. } | Self::Handle { id, began, .. } | Self::Move { id, began, .. } => Some(Held { id, spine: false, began }),
+            Self::SpineMove { id, began, .. } | Self::SpineConvert { id, began, .. } | Self::SpineHandle { id, began, .. } => {
+                Some(Held { id, spine: true, began })
+            }
+            Self::Reshape { id, began, spine, .. } => Some(Held { id, spine, began }),
+        }
+    }
 }
 
 /// How near the click a segment counts as exactly at it. Covers curve-meeting roundoff.
@@ -422,10 +453,13 @@ pub struct AnchorTool {
     scissors_cursor_snap: RefCell<DrawSnap>,
     /// The nearest-point search's last result, kept for redraws of the same hover.
     scissors_nearest_cache: RefCell<Option<(NearestKey, Option<Point>)>>,
-    /// Move offset while Shift-dragging an anchor or spine point (pointer, delta).
+    /// How far an anchor or spine point has moved (pointer, delta), while a Shift-drag or held Space
+    /// moves it.
     measure: Option<(Point, f64, f64)>,
-    /// While Space is held during a convert/handle drag, the shape gesture to return to.
-    space_resume: Option<SpaceResume>,
+    /// How far held Space has moved the anchor whose handles are being shaped.
+    space: SpaceMove,
+    /// How the drag that converts a point of a blend's spine numbers the spine's points.
+    spine_pin: Option<vectorcraft_doc::blend::EditableSpine>,
     /// Lent by the Pen for its Alt gestures: Alt-dragging a handle moves it independently, as
     /// without Alt, instead of linking it with the opposite handle.
     lent: bool,
@@ -460,7 +494,8 @@ impl AnchorTool {
             scissors_cursor_snap: RefCell::new(DrawSnap::default()),
             scissors_nearest_cache: RefCell::new(None),
             measure: None,
-            space_resume: None,
+            space: SpaceMove::default(),
+            spine_pin: None,
             lent: false,
         }
     }
@@ -838,15 +873,18 @@ impl AnchorTool {
 
     /// Unlike Direct Selection, Anchor Point has no remembered focus after a
     /// tool switch. Show the handles on selected blends so they stay editable.
-    fn spine_overlays(cx: &ToolContext) -> Vec<Overlay> {
+    /// A spine of several points shows only those of the point being converted while the handles of
+    /// several anchors are hidden.
+    fn spine_overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut out = vec![];
         for (id, path) in crate::direct::selected_spines(cx) {
-            let anchors: Vec<_> = path.anchors().filter(|(si, _, _)| *si == 0).collect();
-            if !cx.handles_multiple && anchors.len() > 1 {
-                continue;
-            }
+            let Some(sp) = path.subpaths.first() else { continue };
+            let anchors = &sp.anchors;
+            let one = !cx.handles_multiple && anchors.len() > 1;
+            let converted = if one { self.converted_spine_point(id, anchors.len()) } else { None };
+            let copy = if converted == Some(0) { self.closing_copy(sp) } else { None };
             let color = cx.doc.layer_color(id);
-            for (_, _, a) in anchors {
+            for (_, a) in anchors.iter().enumerate().filter(|(ai, _)| !one || converted == Some(*ai) || copy == Some(*ai)) {
                 for h in [a.h_in, a.h_out].into_iter().filter(|h| h.distance(a.p) > 1e-6) {
                     out.push(Overlay::Line { a: a.p, b: h, color, dashed: false });
                     out.push(Overlay::Handle { p: h, color });
@@ -854,6 +892,30 @@ impl AnchorTool {
             }
         }
         out
+    }
+
+    /// The end of the spine `sp` that a drag on its first point shapes too: the first change to a
+    /// closed spine opens it there, with a copy of the point at the end whose handles shape the
+    /// closing segment. None while the two lie at one place, and before the drag has shaped them.
+    fn closing_copy(&self, sp: &SubPath) -> Option<usize> {
+        let opened = !sp.closed && self.spine_pin.as_ref().is_some_and(|pin| pin.displayed.closed);
+        let apart = sp.anchors.first()?.p.distance(sp.anchors.last()?.p) > 1e-6;
+        sp.anchors.len().checked_sub(1).filter(|_| self.space.shaped && opened && apart)
+    }
+
+    /// Where the point of blend `id`'s spine that a drag converts is among the `count` points shown:
+    /// the first change to a replaced spine gives it a point at each key object, which numbers the
+    /// ones after them anew.
+    fn converted_spine_point(&self, id: NodeId, count: usize) -> Option<usize> {
+        let State::SpineConvert { id: blend, ai, began: true, .. } = self.state else { return None };
+        let pinned = self.spine_pin.as_ref().filter(|pin| pin.path.subpaths.first().is_some_and(|sp| sp.anchors.len() == count));
+        (blend == id).then(|| pinned.map_or(ai, |pin| vectorcraft_doc::blend::pinned_anchor(ai, &pin.splits)))
+    }
+
+    /// How the first change to the spine of blend `id` numbers its points.
+    fn spine_pin(cx: &ToolContext, id: NodeId) -> Option<vectorcraft_doc::blend::EditableSpine> {
+        let vectorcraft_doc::NodeKind::Blend { children, spec } = &cx.doc.node(id)?.kind else { return None };
+        vectorcraft_doc::blend::pin_spine_for_edit(children, spec)
     }
 
     /// The press on an anchor (or a selected blend's spine point) with Shift held moves it
@@ -878,39 +940,211 @@ impl AnchorTool {
         }
     }
 
-    fn space_move_from(cx: &ToolContext, st: State, p: Point, began: bool) -> (State, Option<SpaceResume>) {
-        match st {
-            State::Convert { id, si, ai, .. } => match Self::anchor_pos(cx, id, si, ai) {
-                Some(from) => (State::Move { id, si, ai, from, start: p, began }, Some(SpaceResume::Convert { id, si, ai })),
-                None => (st, None),
-            },
-            State::Handle { id, si, ai, out, .. } => match Self::anchor_pos(cx, id, si, ai) {
-                Some(from) => (State::Move { id, si, ai, from, start: p, began }, Some(SpaceResume::Handle { id, si, ai, out })),
-                None => (st, None),
-            },
-            State::SpineConvert { id, ai, .. } => match Self::spine_pos(cx, id, ai) {
-                Some(from) => (State::SpineMove { id, ai, from, start: p, began }, Some(SpaceResume::SpineConvert { id, ai })),
-                None => (st, None),
-            },
-            State::SpineHandle { id, ai, out, .. } => match Self::spine_pos(cx, id, ai) {
-                Some(from) => (State::SpineMove { id, ai, from, start: p, began }, Some(SpaceResume::SpineHandle { id, ai, out })),
-                None => (st, None),
-            },
-            other => (other, None),
+    /// Where the anchor whose handles are being shaped goes: where it was at the press, moved as far
+    /// as held Space has moved it. None when no handles are being shaped or the anchor is gone.
+    fn shaped_anchor(&self, cx: &ToolContext) -> Option<Point> {
+        let from = match self.state {
+            State::Convert { id, si, ai, .. } | State::Handle { id, si, ai, .. } => Self::began_anchor_pos(cx, id, si, ai),
+            State::SpineConvert { id, ai, .. } | State::SpineHandle { id, ai, .. } => Self::spine_pos(cx, id, ai),
+            _ => None,
+        }?;
+        Some(from + self.space.by)
+    }
+
+    /// `params` of a command that shapes the anchor's handles, with where the anchor goes first
+    /// when Space has moved it.
+    fn placed(&self, cx: &ToolContext, mut params: serde_json::Value) -> serde_json::Value {
+        if self.space.by != Vec2::ZERO
+            && let Some(at) = self.shaped_anchor(cx)
+        {
+            params["at"] = json!([at.x, at.y]);
+        }
+        params
+    }
+
+    /// Move the anchor whose handles are being shaped as far as the pointer went to `p` with Space
+    /// held.
+    fn space_move(&mut self, p: Point) {
+        if !self.space.held {
+            self.space.grab = self.space.snapped;
+        }
+        self.space.held = true;
+        self.space.by += p - self.space.last;
+        self.space.last = p;
+        self.measure = Some((p, self.space.by.x, self.space.by.y));
+        self.guides.clear();
+    }
+
+    /// The preview of the move held Space has made while the drag has not shaped the handles yet: the
+    /// anchor moves with the ones it has. Once it has, the shaping previews carry the move
+    /// ([`Self::placed`]).
+    fn space_preview(&self, cx: &ToolContext) -> Option<Action> {
+        let q = self.shaped_anchor(cx)?;
+        match self.state {
+            State::Convert { id, si, ai, .. } | State::Handle { id, si, ai, .. } => {
+                let params = json!({"id": id.0, "subpath": si, "anchor": ai, "x": q.x, "y": q.y});
+                Some(Action::Preview("path.moveAnchor".into(), drawn::on_canvas(cx, [id], params)))
+            }
+            State::SpineConvert { id, ai, .. } | State::SpineHandle { id, ai, .. } => {
+                Some(Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": id.0, "anchor": ai, "x": q.x, "y": q.y})))
+            }
+            _ => None,
         }
     }
 
-    fn resume_shape(p: Point, resume: SpaceResume, began: bool) -> State {
-        match resume {
-            SpaceResume::Convert { id, si, ai } => State::Convert { id, si, ai, start: p, began },
-            SpaceResume::Handle { id, si, ai, out } => State::Handle { id, si, ai, out, start: p, began },
-            SpaceResume::SpineConvert { id, ai } => State::SpineConvert { id, ai, start: p, began },
-            SpaceResume::SpineHandle { id, ai, out } => State::SpineHandle { id, ai, out, start: p, began },
+    /// Place the dragged path handle and update its snap guides.
+    fn drag_handle(&mut self, cx: &ToolContext, key: (NodeId, usize, usize), p: Point, shift: bool) -> Point {
+        self.guides.clear();
+        if shift {
+            self.space.grab = Vec2::ZERO;
+            self.space.snapped = Vec2::ZERO;
+            return Self::pulled_out(cx, p, true, || self.shaped_anchor(cx));
         }
+        let grab = self.space.grab;
+        if self.space.held || self.space.carried {
+            return p + grab;
+        }
+        let (q, guides) = self.snap.snap(cx, key, p + grab, false);
+        self.guides = guides;
+        self.space.snapped = q - p;
+        q
+    }
+
+    /// Track Space translation and return whether to preview handle shaping.
+    fn update_shape_drag(&mut self, cx: &ToolContext, p: Point, space: bool) -> bool {
+        if !matches!(self.state, State::Convert { .. } | State::Handle { .. } | State::SpineConvert { .. } | State::SpineHandle { .. }) {
+            return true;
+        }
+        if space {
+            self.space_move(p);
+            return self.space.shaped;
+        }
+        let still = self.space.last == p;
+        let carried = still && (self.space.held || self.space.carried);
+        if self.space.held {
+            let at = self.shaped_anchor(cx);
+            self.snap.reset_at(at);
+            self.measure = None;
+        }
+        let shaped = self.space.shaped || !still;
+        self.space = SpaceMove { last: p, held: false, carried, shaped, ..self.space };
+        shaped
+    }
+
+    /// Starts a move of an anchor or a spine point from where a command from outside the drag left it. Did one move it
+    /// since the last preview?
+    fn follow_moved_anchor(&mut self, cx: &ToolContext) -> bool {
+        let now = match self.state {
+            State::Move { id, si, ai, .. } => Self::began_anchor_pos(cx, id, si, ai),
+            State::SpineMove { id, ai, .. } => Self::spine_pos(cx, id, ai),
+            _ => None,
+        };
+        match (&mut self.state, now) {
+            (State::Move { from, began: true, .. } | State::SpineMove { from, began: true, .. }, Some(now)) => std::mem::replace(from, now) != now,
+            _ => false,
+        }
+    }
+
+    fn anchor_drag(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        let p = ev.pos;
+        let mut out = vec![];
+        let (began, far) = match self.state {
+            State::Idle => return out,
+            State::Convert { began, start, .. }
+            | State::Move { began, start, .. }
+            | State::SpineMove { began, start, .. }
+            | State::Handle { began, start, .. }
+            | State::SpineConvert { began, start, .. }
+            | State::SpineHandle { began, start, .. }
+            | State::Reshape { began, start, .. } => (began, p.distance(start) >= cx.tol(2.0)),
+        };
+        if !began {
+            if !far {
+                // Space pressed before the drag begins moves the anchor by the next move only.
+                self.space.last = p;
+                return out;
+            }
+            if let State::SpineConvert { id, .. } = self.state {
+                self.spine_pin = Self::spine_pin(cx, id);
+            }
+            out.push(Action::Begin(
+                match self.state {
+                    State::Convert { .. } | State::SpineConvert { .. } => "Convert Anchor Point",
+                    State::Move { .. } | State::SpineMove { .. } => "Move",
+                    _ => "Reshape",
+                }
+                .into(),
+            ));
+            if let State::Convert { began, .. }
+            | State::Move { began, .. }
+            | State::SpineMove { began, .. }
+            | State::Handle { began, .. }
+            | State::SpineConvert { began, .. }
+            | State::SpineHandle { began, .. }
+            | State::Reshape { began, .. } = &mut self.state
+            {
+                *began = true;
+            }
+        }
+        if !self.update_shape_drag(cx, p, ev.mods.space) {
+            out.extend(self.space_preview(cx));
+            return out;
+        }
+        self.follow_moved_anchor(cx);
+        let preview = match self.state {
+            State::Idle => return out,
+            State::Convert { id, si, ai, .. } => {
+                // Shift pressed once the drag is under way keeps the pulled-out handles at
+                // 45° steps; Shift at the press moved the anchor instead (`moving`).
+                let q = Self::pulled_out(cx, p, ev.mods.shift, || self.shaped_anchor(cx));
+                let params = json!({"id": id.0, "subpath": si, "anchor": ai, "to": "smooth", "x": q.x, "y": q.y});
+                Action::Preview("path.convertAnchor".into(), drawn::on_canvas(cx, [id], self.placed(cx, params)))
+            }
+            State::Move { id, si, ai, from, start, .. } => {
+                let d = Self::move_delta(cx, start, p, ev.mods.shift);
+                self.measure = Some((p, d.x, d.y));
+                let q = from + d;
+                let params = json!({"id": id.0, "subpath": si, "anchor": ai, "x": q.x, "y": q.y});
+                Action::Preview("path.moveAnchor".into(), drawn::on_canvas(cx, [id], params))
+            }
+            State::SpineMove { id, ai, from, start, .. } => {
+                let d = Self::move_delta(cx, start, p, ev.mods.shift);
+                self.measure = Some((p, d.x, d.y));
+                let q = from + d;
+                Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": id.0, "anchor": ai, "x": q.x, "y": q.y}))
+            }
+            State::SpineConvert { id, ai, .. } => {
+                let q = Self::pulled_out(cx, p, ev.mods.shift, || self.shaped_anchor(cx));
+                let params = json!({"id": id.0, "anchor": ai, "to": "smooth", "x": q.x, "y": q.y});
+                Action::Preview("object.blend.spine.convertAnchor".into(), self.placed(cx, params))
+            }
+            State::SpineHandle { id, ai, out, .. } => {
+                let q = Self::pulled_out(cx, p, ev.mods.shift, || self.shaped_anchor(cx));
+                let params = json!({"id": id.0, "anchor": ai, "handle": if out { "out" } else { "in" }, "x": q.x, "y": q.y});
+                Action::Preview("object.blend.spine.moveAnchor".into(), self.placed(cx, self.handle_mode(params, ev.mods.alt)))
+            }
+            State::Handle { id, si, ai, out, .. } => {
+                let q = self.drag_handle(cx, (id, si, ai), p, ev.mods.shift);
+                let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": if out { "out" } else { "in" }, "x": q.x, "y": q.y});
+                let params = self.placed(cx, self.handle_mode(params, ev.mods.alt));
+                Action::Preview("path.setHandle".into(), drawn::on_canvas(cx, [id], params))
+            }
+            State::Reshape { id, seg, t, start, spine: true, .. } => Action::Preview(
+                "object.blend.spine.reshapeSegment".into(),
+                json!({"id": id.0, "segment": seg, "t": t, "dx": p.x - start.x, "dy": p.y - start.y, "perpendicular": ev.mods.shift}),
+            ),
+            State::Reshape { id, si, seg, t, start, .. } => {
+                let d = p - start;
+                let params = json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": d.x, "dy": d.y, "perpendicular": ev.mods.shift});
+                Action::Preview("path.reshapeSegment".into(), drawn::on_canvas(cx, [id], params))
+            }
+        };
+        out.push(preview);
+        out
     }
 
     /// How far a Shift-dragged anchor has gone: Shift still held keeps it at 45° steps.
-    fn move_delta(cx: &ToolContext, start: Point, p: Point, shift: bool) -> craft_geom::Vec2 {
+    fn move_delta(cx: &ToolContext, start: Point, p: Point, shift: bool) -> Vec2 {
         if shift { constrain_angle_from(p - start, 45.0, cx.constrain_angle) } else { p - start }
     }
 
@@ -929,6 +1163,15 @@ impl Tool for AnchorTool {
     }
     fn busy(&self) -> bool {
         !matches!(self.state, State::Idle)
+    }
+    fn dragged_spine(&self) -> Option<NodeId> {
+        self.state.held().filter(|held| held.began && held.spine).map(|held| held.id)
+    }
+    fn dragged_paths(&self) -> Vec<NodeId> {
+        self.state.held().filter(|held| held.began && !held.spine).map(|held| held.id).into_iter().collect()
+    }
+    fn pressed_art(&self) -> Vec<NodeId> {
+        self.state.held().filter(|held| !held.began).map(|held| held.id).into_iter().collect()
     }
     /// Escape during an Anchor Point drag (an anchor pulled into a smooth point or moved, a
     /// handle, a segment, a blend spine's point, handle or segment) cancels it: what it moved goes
@@ -954,7 +1197,7 @@ impl Tool for AnchorTool {
         self.state = State::Idle;
         self.guides.clear();
         self.measure = None;
-        self.space_resume = None;
+        self.space = SpaceMove::default();
         if began { vec![Action::Cancel] } else { vec![] }
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
@@ -995,134 +1238,25 @@ impl Tool for AnchorTool {
                 vec![]
             }
             ("anchorPoint", PointerKind::Down) => {
-                self.space_resume = None;
+                self.space = SpaceMove { last: p, ..SpaceMove::default() };
                 self.state = Self::press_target(cx, p);
                 if ev.mods.shift {
                     self.state = Self::moving(cx, self.state);
                 }
+                self.spine_pin = None;
                 if matches!(self.state, State::Handle { .. }) {
                     self.snap = HandleSnap::default();
                 }
                 vec![]
             }
-            ("anchorPoint", PointerKind::Drag) => {
-                let mut out = vec![];
-                let (began, far) = match self.state {
-                    State::Idle => return out,
-                    State::Convert { began, start, .. }
-                    | State::Move { began, start, .. }
-                    | State::SpineMove { began, start, .. }
-                    | State::Handle { began, start, .. }
-                    | State::SpineConvert { began, start, .. }
-                    | State::SpineHandle { began, start, .. }
-                    | State::Reshape { began, start, .. } => (began, p.distance(start) >= cx.tol(2.0)),
-                };
-                if !began {
-                    if !far {
-                        return out;
-                    }
-                    out.push(Action::Begin(
-                        match self.state {
-                            State::Convert { .. } | State::SpineConvert { .. } => "Convert Anchor Point",
-                            State::Move { .. } | State::SpineMove { .. } => "Move",
-                            _ => "Reshape",
-                        }
-                        .into(),
-                    ));
-                    if let State::Convert { began, .. }
-                    | State::Move { began, .. }
-                    | State::SpineMove { began, .. }
-                    | State::Handle { began, .. }
-                    | State::SpineConvert { began, .. }
-                    | State::SpineHandle { began, .. }
-                    | State::Reshape { began, .. } = &mut self.state
-                    {
-                        *began = true;
-                    }
-                }
-                if ev.mods.space {
-                    if self.space_resume.is_none()
-                        && matches!(self.state, State::Convert { .. } | State::Handle { .. } | State::SpineConvert { .. } | State::SpineHandle { .. })
-                    {
-                        let was_began = match self.state {
-                            State::Convert { began, .. }
-                            | State::Handle { began, .. }
-                            | State::SpineConvert { began, .. }
-                            | State::SpineHandle { began, .. } => began,
-                            _ => false,
-                        };
-                        let (st, resume) = Self::space_move_from(cx, self.state, p, was_began);
-                        if let Some(r) = resume {
-                            self.state = st;
-                            self.space_resume = Some(r);
-                        }
-                    }
-                } else if let Some(resume) = self.space_resume.take() {
-                    let was_began = matches!(self.state, State::Move { began: true, .. } | State::SpineMove { began: true, .. });
-                    self.state = Self::resume_shape(p, resume, was_began);
-                }
-                let preview = match self.state {
-                    State::Idle => return out,
-                    State::Convert { id, si, ai, .. } => {
-                        // Shift pressed once the drag is under way keeps the pulled-out handles at
-                        // 45° steps; Shift at the press moved the anchor instead (`moving`).
-                        let q = Self::pulled_out(cx, p, ev.mods.shift, || Self::began_anchor_pos(cx, id, si, ai));
-                        let params = json!({"id": id.0, "subpath": si, "anchor": ai, "to": "smooth", "x": q.x, "y": q.y});
-                        Action::Preview("path.convertAnchor".into(), drawn::on_canvas(cx, [id], params))
-                    }
-                    State::Move { id, si, ai, from, start, .. } => {
-                        let d = Self::move_delta(cx, start, p, ev.mods.shift);
-                        self.measure = Some((p, d.x, d.y));
-                        let q = from + d;
-                        let params = json!({"id": id.0, "subpath": si, "anchor": ai, "x": q.x, "y": q.y});
-                        Action::Preview("path.moveAnchor".into(), drawn::on_canvas(cx, [id], params))
-                    }
-                    State::SpineMove { id, ai, from, start, .. } => {
-                        let d = Self::move_delta(cx, start, p, ev.mods.shift);
-                        self.measure = Some((p, d.x, d.y));
-                        let q = from + d;
-                        Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": id.0, "anchor": ai, "x": q.x, "y": q.y}))
-                    }
-                    State::SpineConvert { id, ai, .. } => {
-                        let q = Self::pulled_out(cx, p, ev.mods.shift, || Self::spine_pos(cx, id, ai));
-                        Action::Preview(
-                            "object.blend.spine.convertAnchor".into(),
-                            json!({"id": id.0, "anchor": ai, "to": "smooth", "x": q.x, "y": q.y}),
-                        )
-                    }
-                    State::SpineHandle { id, ai, out, .. } => {
-                        let q = Self::pulled_out(cx, p, ev.mods.shift, || Self::spine_pos(cx, id, ai));
-                        Action::Preview(
-                            "object.blend.spine.moveAnchor".into(),
-                            self.handle_mode(
-                                json!({"id": id.0, "anchor": ai, "handle": if out { "out" } else { "in" }, "x": q.x, "y": q.y}),
-                                ev.mods.alt,
-                            ),
-                        )
-                    }
-                    State::Handle { id, si, ai, out, .. } => {
-                        let (q, guides) = self.snap.snap(cx, (id, si, ai), p, ev.mods.shift);
-                        self.guides = guides;
-                        let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": if out { "out" } else { "in" }, "x": q.x, "y": q.y});
-                        Action::Preview("path.setHandle".into(), drawn::on_canvas(cx, [id], self.handle_mode(params, ev.mods.alt)))
-                    }
-                    State::Reshape { id, seg, t, start, spine: true, .. } => Action::Preview(
-                        "object.blend.spine.reshapeSegment".into(),
-                        json!({"id": id.0, "segment": seg, "t": t, "dx": p.x - start.x, "dy": p.y - start.y, "perpendicular": ev.mods.shift}),
-                    ),
-                    State::Reshape { id, si, seg, t, start, .. } => {
-                        let d = p - start;
-                        let params = json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": d.x, "dy": d.y, "perpendicular": ev.mods.shift});
-                        Action::Preview("path.reshapeSegment".into(), drawn::on_canvas(cx, [id], params))
-                    }
-                };
-                out.push(preview);
-                out
-            }
+            ("anchorPoint", PointerKind::Drag) => self.anchor_drag(cx, ev),
             ("anchorPoint", PointerKind::Up) => {
+                // The last preview put the anchor where it was before a command moved it.
+                let outdated = cx.interaction_doc.is_some() && self.follow_moved_anchor(cx);
+                let last = if outdated { self.anchor_drag(cx, ev) } else { vec![] };
                 self.guides.clear();
                 self.measure = None;
-                self.space_resume = None;
+                self.space = SpaceMove::default();
                 let st = std::mem::replace(&mut self.state, State::Idle);
                 match st {
                     State::Convert { began: true, .. }
@@ -1131,9 +1265,7 @@ impl Tool for AnchorTool {
                     | State::Handle { began: true, .. }
                     | State::SpineConvert { began: true, .. }
                     | State::SpineHandle { began: true, .. }
-                    | State::Reshape { began: true, .. } => {
-                        vec![Action::Commit]
-                    }
+                    | State::Reshape { began: true, .. } => last.into_iter().chain([Action::Commit]).collect(),
                     State::Convert { id, si, ai, began: false, .. } => {
                         let has_handles = cx
                             .doc
@@ -1196,6 +1328,7 @@ impl Tool for AnchorTool {
         self.handle_hover = None;
         self.clear_scissors_snap();
         self.measure = None;
+        self.space = SpaceMove::default();
         let st = std::mem::replace(&mut self.state, State::Idle);
         match st {
             State::Convert { began: true, .. }
@@ -1209,10 +1342,13 @@ impl Tool for AnchorTool {
         }
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
-        let mut out = if self.id == "anchorPoint" { Self::spine_overlays(cx) } else { vec![] };
+        let mut out = if self.id == "anchorPoint" { self.spine_overlays(cx) } else { vec![] };
         if self.id != "scissors" {
             // These tools edit selected type on a path's path, whose anchors the canvas leaves out.
             out.extend(crate::direct::type_path_overlays(cx));
+        }
+        if let State::Convert { id, si, ai, began: true, .. } = self.state {
+            crate::direct::show_shaped_handles(&mut out, cx, id, si, ai);
         }
         if matches!(self.state, State::Handle { .. }) {
             out.extend(self.guides.iter().cloned());
@@ -1287,6 +1423,7 @@ impl Tool for AnchorTool {
                 State::Move { began: true, .. } | State::SpineMove { began: true, .. } => Cursor::Arrow,
                 State::Move { .. } | State::SpineMove { .. } => Cursor::AnchorPoint,
                 State::Idle => press_cursor(cx, p),
+                _ if self.space.held => Cursor::Arrow,
                 State::Convert { .. } | State::Handle { .. } | State::SpineConvert { .. } | State::SpineHandle { .. } => Cursor::AnchorPoint,
             },
         }

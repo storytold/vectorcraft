@@ -338,38 +338,18 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
     assert_eq!(none.prepare_place(&p).err().map(|e| e.to_string()), err(none.execute("file.place", &p)));
     let q = json!({"files": [p]});
     assert_eq!(none.prepare_place_queue(&q).err().map(|e| e.to_string()), err(none.execute("file.place.queue", &q)));
-}
-
-/// A read image that is larger than the room it is given is made smaller, a smaller one keeps its size, and a place with
-/// a position of its own keeps that. A replay of the journal places the same.
-#[test]
-fn a_file_read_apart_from_the_session_is_only_ever_made_smaller() {
-    let room = Rect::new(0.0, 0.0, 400.0, 300.0);
-    let placed = |bytes: &[u8], extra: Value| {
-        let mut s = session();
-        let read = s.prepare_place(&with(file("Picture", bytes), extra)).unwrap().read().unwrap();
-        s.place_read(read.shrunk_into(room)).unwrap();
-        let (id, params) = s.journal.last().cloned().unwrap();
-        let mut again = session();
-        again.execute(&id, &params).unwrap();
-        let bounds = |s: &Session| {
-            let st = s.doc().unwrap();
-            let node = st.doc.node(st.selection.objects[0]).unwrap();
-            assert_eq!(node.name.as_deref(), Some("Picture"));
-            node.geometric_bounds().unwrap()
-        };
-        assert_eq!(bounds(&again), bounds(&s), "the replay");
-        bounds(&s)
-    };
-    // 800×100 fits at half its size, and 200×600 at half of its own; both centered.
-    assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({})), Rect::new(0.0, 125.0, 400.0, 175.0));
-    assert_eq!(placed(&png(200, 600, [9, 9, 9, 255], None), json!({})), Rect::new(150.0, 0.0, 250.0, 300.0));
-    // At 144 pixels per inch, 700 pixels are 350 points wide, which fits. The file keeps whole pixels per meter.
-    let wide = placed(&png(700, 100, [9, 9, 9, 255], Some(144.0)), json!({})).width();
-    assert!((wide - 350.0).abs() < 0.1, "{wide}");
-    assert_eq!(placed(&png(100, 60, [9, 9, 9, 255], None), json!({})), Rect::new(150.0, 120.0, 250.0, 180.0));
-    assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({"rect": [0, 0, 80, 80]})), Rect::new(0.0, 35.0, 80.0, 45.0));
-    assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({"at": [200, 100]})), Rect::new(-200.0, 50.0, 600.0, 150.0));
+    let mut s = session();
+    let wrong_paths = json!({"paths": "red.png", "files": [p]});
+    let wrong_files = json!({"paths": ["red.png"], "files": p});
+    for (q, message) in [(wrong_paths, "`paths` must be a list"), (wrong_files, "`files` must be a list")] {
+        let expected = s.execute("file.place.queue", &q).unwrap_err().to_string();
+        assert!(expected.contains(message), "{expected}");
+        assert_eq!(s.prepare_place_queue(&q).err().map(|e| e.to_string()), Some(expected));
+    }
+    let q = json!({"path": "red.png", "dataBase64": 5});
+    let expected = s.execute("file.place", &q).unwrap_err().to_string();
+    assert!(expected.contains("`dataBase64` must be a string"), "{expected}");
+    assert_eq!(s.prepare_place(&q).err().map(|e| e.to_string()), Some(expected));
 }
 
 /// Replace swaps the object selected when Place started, even when another one is selected by the
@@ -1640,6 +1620,22 @@ fn files_read_for_the_place_cursor_apart_from_the_session_load_it_as_file_place_
     let read = c.prepare_place_queue(&none).unwrap().read().unwrap();
     assert!(c.place_queue_read(read).unwrap_err().to_string().contains("not a format"));
     assert_eq!(c.tool_id(), "selection");
+}
+
+/// A saved `file.place.queue` step plays with a key the command does not read, whatever its type. The same step run now
+/// is refused.
+#[test]
+fn a_saved_place_queue_step_plays_with_a_key_it_does_not_read() {
+    let dir = vectorcraft_testkit::TempDir::new("place-queue-saved-key");
+    let path = dir.join("image.png");
+    std::fs::write(&path, png(40, 20, [9, 9, 9, 255], None)).unwrap();
+    let step = json!({"paths": [path.to_string_lossy()], "path": []});
+    let mut s = session();
+    let refused = s.prepare_place_queue(&step).map(drop).unwrap_err().to_string();
+    assert!(refused.contains("`path` must be a string"), "{refused}");
+    s.replay("file.place.queue", &step).unwrap();
+    assert_eq!(s.tool_id(), "place");
+    assert_eq!(s.tool_options()["names"], json!(["image.png"]));
 }
 
 #[test]

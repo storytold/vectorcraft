@@ -356,6 +356,23 @@ fn trap_without_overlays_keeps_one_path_for_the_run() {
     assert_eq!(path.path_data().unwrap(), normal.children().unwrap()[0].path_data().unwrap());
 }
 
+/// A Subtract that applies after the paint leaves the letters, so Trap beside it draws as Trap alone does.
+#[test]
+fn trap_beside_a_subtract_after_the_paint_keeps_the_run_paths() {
+    let mut plain = wedges(Affine::IDENTITY, 0.0);
+    let NodeKind::Text(t) = &mut plain.kind else { panic!("type") };
+    t.runs.truncate(1);
+    t.runs[0].text = "VV".into();
+    let trap = fx("pathfinder.trap", json!({"thickness": 1.0, "tintReduction": 100}));
+    let paths = |effects: &[Effect]| {
+        let art = outline_text(&with_effects(plain.clone(), effects)).unwrap();
+        art.children().unwrap().iter().map(|c| c.path_data().unwrap().clone()).collect::<Vec<_>>()
+    };
+    let alone = paths(std::slice::from_ref(&trap));
+    assert_eq!(alone.len(), 1);
+    assert_eq!(paths(&[trap, fx("pathfinder.subtract", json!({"afterPaint": true}))]), alone);
+}
+
 /// Subtract cuts away a preceding Trap strip along with the front letter. The operand and outline areas match the drawn result.
 #[test]
 fn subtract_takes_the_preceding_traps_as_operands() {
@@ -381,7 +398,7 @@ fn subtract_takes_the_preceding_traps_as_operands() {
 /// Moving gradient-filled type moves its Trap strips with it and preserves their bounds and area relative to the letters.
 #[test]
 fn moving_gradient_filled_type_keeps_its_trap_strips() {
-    use crate::trap::{TrapOptions, TrapSource, top_fill, traps};
+    use crate::trap::{TrapOptions, TrapSource, traps};
 
     let mut plain = wedges(Affine::IDENTITY, 0.0);
     let NodeKind::Text(t) = &mut plain.kind else { panic!("type") };
@@ -392,7 +409,7 @@ fn moving_gradient_filled_type_keeps_its_trap_strips() {
     let mut sources = vec![];
     outline_text(&plain).unwrap().walk(&mut |leaf| {
         if let Some((path, rule)) = crate::reshape::leaf_geometry(leaf) {
-            sources.push(TrapSource { path, rule, fill: top_fill(&leaf.appearance) });
+            sources.push(TrapSource::of(path, rule, leaf, &leaf.appearance, None));
         }
     });
     let expected = traps(&sources, &TrapOptions::from_params(&params));

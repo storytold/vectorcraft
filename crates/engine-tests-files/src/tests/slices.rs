@@ -249,6 +249,51 @@ fn releasing_a_layer_slice_keeps_the_selection_inside_the_isolated_group() {
     assert_eq!((sel.target, sel.objects.len()), (None, 0));
 }
 
+/// With a group isolated, Release takes the slices off the group itself and off an object outside it
+/// too, and selects only what lies in the group: an object there and the rectangle made from a user slice.
+#[test]
+fn releasing_object_slices_selects_only_what_lies_in_the_isolated_group() {
+    let mut s = session();
+    let outside = rect(&mut s, 100.0, 100.0, 20.0, 20.0);
+    let user = user_slice(&mut s, [200.0, 200.0, 20.0, 20.0]);
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 50.0, 10.0, 20.0, 20.0));
+    run(&mut s, "select.set", json!({"ids": [a, b]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    for id in [outside, group, a] {
+        assert_eq!(run(&mut s, "object.slice.make", json!({"ids": [id]}))["ids"], json!([id]));
+    }
+    run(&mut s, "object.isolate", json!({"id": group}));
+    assert_eq!(s.doc().unwrap().isolation, Some(NodeId(group)));
+
+    run(&mut s, "object.slice.select", json!({"slices": [group]}));
+    assert_eq!(run(&mut s, "object.slice.release", json!({}))["ids"], json!([group]));
+    assert_eq!((sliced(&s, group), s.doc().unwrap().selection.objects.clone()), (false, vec![]));
+
+    run(&mut s, "object.slice.select", json!({"slices": [outside, a, user]}));
+    let released = run(&mut s, "object.slice.release", json!({}))["ids"].clone();
+    let made = released[2].as_u64().unwrap();
+    assert_eq!(released, json!([outside, a, made]));
+    assert_eq!((sliced(&s, outside), sliced(&s, a)), (false, false));
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.parent_of(NodeId(made)), Some(NodeId(group)));
+    assert_eq!((st.isolation, st.selection.objects.clone()), (Some(NodeId(group)), vec![NodeId(a), NodeId(made)]));
+}
+
+/// Release leaves hidden and locked objects unselected, so the next command does not act on them.
+#[test]
+fn releasing_the_slices_of_hidden_and_locked_objects_leaves_them_unselected() {
+    let mut s = session();
+    let ids = [0.0, 30.0, 60.0].map(|x| rect(&mut s, x, 10.0, 20.0, 20.0));
+    let [hidden, locked, shown] = ids;
+    run(&mut s, "object.slice.make", json!({"ids": ids}));
+    run(&mut s, "object.setProps", json!({"ids": [hidden], "visible": false}));
+    run(&mut s, "object.setProps", json!({"ids": [locked], "locked": true}));
+    run(&mut s, "object.slice.select", json!({"slices": ids}));
+    assert_eq!(run(&mut s, "object.slice.release", json!({}))["ids"], json!(ids));
+    assert_eq!(ids.map(|id| sliced(&s, id)), [false; 3]);
+    assert_eq!(s.doc().unwrap().selection.objects, vec![NodeId(shown)]);
+}
+
 /// Combine Slices leaves the slice of a hidden layer alone, and needs two slices with an area.
 #[test]
 fn combining_keeps_a_hidden_layers_slice() {
@@ -776,6 +821,27 @@ fn slices_survive_a_native_round_trip() {
     run(&mut s, "select.set", json!({"ids": [a]}));
     run(&mut s, "edit.duplicate", json!({}));
     assert_eq!(s.doc().unwrap().doc.object_slices().len(), 2);
+}
+
+/// Both corners of a drawn slice land on locked ruler guides and follow the pointer with Allow
+/// Snapping off.
+#[test]
+fn a_drawn_slice_lands_on_a_locked_guide_until_allow_snapping_is_off() {
+    use vectorcraft_tools::{PointerEvent, PointerKind as K};
+    let mut s = session();
+    let view = ViewInfo { smart_guides: false, ..Default::default() };
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 17}));
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 113}));
+    run(&mut s, "view.guides.lock", json!({"locked": true}));
+    s.select_tool("slice", view).unwrap();
+    for (allowed, expected) in [(true, [17.0, 10.0, 96.0, 50.0]), (false, [20.0, 10.0, 90.0, 50.0])] {
+        run(&mut s, "prefs.set", json!({"key": "allowSnapping", "value": allowed}));
+        for (k, x, y) in [(K::Down, 20.0, 10.0), (K::Drag, 50.0, 30.0), (K::Drag, 110.0, 60.0), (K::Up, 110.0, 60.0)] {
+            s.pointer(&PointerEvent::new(k, x, y), view).unwrap();
+        }
+        let id = s.doc().unwrap().doc.slices.last().unwrap().id;
+        assert_eq!(rect_of(&mut s, id.0), expected, "Allow Snapping {allowed}");
+    }
 }
 
 #[test]

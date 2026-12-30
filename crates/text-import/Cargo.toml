@@ -40,6 +40,8 @@ flate2 = { workspace = true }
 [dev-dependencies]
 # Compound files for the reader tests.
 cfb = "0.15"
+# Files on disk for the reader tests.
+tempfile = "3"
 # The features the engine's tests turn on, so that this crate's test build is the workspace's (`cargo xtask shards`).
 vectorcraft-doc = { workspace = true, features = ["image-room"] }
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }

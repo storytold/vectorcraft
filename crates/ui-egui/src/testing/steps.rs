@@ -262,11 +262,19 @@ pub mod dialogs {
         }
     }
 
+    /// Inspect open messages and confirmation dialogs.
     pub mod confirm {
+        /// The message open now, if one is: its message and detail.
+        pub fn open_message(app: &crate::VectorcraftApp) -> Option<(String, String)> {
+            crate::dialogs::confirm::open_message(app)
+        }
+
+        /// The OK or Cancel confirmation open now, if one is: its message and detail as shown, and the command OK runs.
         pub fn open_question(app: &crate::VectorcraftApp) -> Option<(String, String, String)> {
             crate::dialogs::confirm::open_question(app)
         }
 
+        /// The files the question about replacing files names, while it is open.
         pub fn open_replace_files(app: &crate::VectorcraftApp) -> Option<Vec<String>> {
             crate::dialogs::confirm::open_replace_files(app)
         }
@@ -289,7 +297,7 @@ pub mod dialogs {
     }
 
     pub mod export_for_screens {
-        pub use crate::dialogs::export_for_screens::KIND;
+        pub use crate::dialogs::export_for_screens::{Exports, KIND, params};
     }
 
     pub mod host {
@@ -498,6 +506,11 @@ pub mod panels {
 
     pub fn current_stroke(app: &crate::VectorcraftApp) -> Option<vectorcraft_doc::StrokeLayer> {
         crate::panels::current_stroke(app)
+    }
+
+    /// A panel's live edit, let go.
+    pub fn released_live_run(app: &mut crate::VectorcraftApp, label: &str, cmd: &str, params: serde_json::Value) -> Result<(), String> {
+        crate::panels::try_live_run(app, label, cmd, params, crate::panels::Live::Released)
     }
 
     pub fn swatch_paint_params(p: &vectorcraft_color::Paint) -> serde_json::Value {

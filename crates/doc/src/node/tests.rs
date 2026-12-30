@@ -29,6 +29,7 @@ fn extras_are_written_flat_in_order() {
         e.envelope_edit_margin = Some([0.5, 0.5, 0.25, 0.25]);
         e.pixel_aligned = true;
         e.warp_piece = true;
+        e.warp_outline = Some([[-0.125, 0.0], [0.5, 0.0], [0.5, 0.75]]);
         e.clip_pieces = true;
     }
     /// The top-level keys of a JSON object, in the order written.
@@ -82,6 +83,7 @@ fn extras_are_written_flat_in_order() {
         "envelope_edit_margin",
         "pixel_aligned",
         "warp_piece",
+        "warp_outline",
         "clip_pieces",
     ];
     assert_eq!(keys, order);
@@ -104,6 +106,26 @@ fn extras_are_written_flat_in_order() {
     n.extras_mut().mask = None;
     assert!(n.extras_box().is_none());
     assert_eq!(n.extras(), &NodeExtras::default());
+}
+
+/// A copy of a node has the node's own value of every field, with each switch on by itself, and
+/// shares the appearance and the children.
+#[test]
+fn a_copied_node_keeps_every_field() {
+    let mut n = Node::group(NodeId(5), vec![Arc::new(Node::group(NodeId(6), vec![]))]);
+    n.name = Some("art".into());
+    n.opacity = 0.25;
+    n.blend = BlendMode::Multiply;
+    n.knockout = Knockout::On;
+    n.bbox_angle = 30.0;
+    n.extras_mut().series_index = Some(2);
+    for on in 0..4 {
+        (n.visible, n.locked, n.isolate, n.knockout_shape) = (on == 0, on == 1, on == 2, on == 3);
+        let copy = n.clone();
+        assert_eq!(copy, n);
+        assert!(crate::Shared::ptr_eq(&copy.appearance, &n.appearance));
+        assert!(Arc::ptr_eq(&copy.children().unwrap()[0], &n.children().unwrap()[0]));
+    }
 }
 
 /// An image that shows its inks through the profile its file embeds is saved and read back that
@@ -500,6 +522,7 @@ const KEEP_CORNERS: Scaling = Scaling {
     repeater_choice: None,
     stroke_scale: None,
     keep_box_angle: false,
+    start_corner_axes: false,
 };
 
 #[test]
@@ -1186,6 +1209,25 @@ fn objects_are_read_within_the_node_budget() {
     // A budget left by a read that failed doesn't carry over to the next one.
     assert!(with_node_budget(1, read).is_err());
     assert!(with_node_budget(3, read).is_ok());
+}
+
+/// A document read in chunks may hold the objects of one for each of them. Those past the first
+/// chunk's need free memory, and the error names what ran out.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn objects_past_the_first_chunk_need_free_memory() {
+    use crate::source::{Chunks, SPARE_MEMORY, SourceError, with_free};
+    let group = Node::group(NodeId(1), (2..=6).map(|id| Arc::new(Node::group(NodeId(id), vec![]))).collect());
+    let json = serde_json::to_string(&group).unwrap();
+    let read = |max, chunks, free| {
+        with_free(Some(free), None, || with_node_budget_in_chunks(max, Chunks::of(chunks, 1), || serde_json::from_str::<Node>(&json)))
+    };
+    assert_eq!(read(6, 1, 0).unwrap(), group, "one chunk's objects need no look at the memory");
+    assert_eq!(read(2, 3, SPARE_MEMORY + (1 << 20)).unwrap(), group);
+    let why = read(2, 2, SPARE_MEMORY + (1 << 20)).unwrap_err().to_string();
+    assert!(why.contains("more than 4 objects"), "{why}");
+    let why = read(2, 3, SPARE_MEMORY).unwrap_err().to_string();
+    assert!(why.contains(&SourceError::Memory.to_string()), "{why}");
 }
 
 /// An Intertwine member's areas of tier 2 and up are written and read back, and each one counts
@@ -2153,9 +2195,12 @@ fn a_marked_clipping_path_takes_the_text_wrap() {
         *clip = true;
     }
     assert_eq!(group.found_text_wrap(), Some(own));
+    let order = |group: &Node| group.members_with_text_wrap().iter().map(|n| n.id.0).collect::<Vec<_>>();
+    assert_eq!(order(&group), [10, 11], "the stacking order, without options to give");
     group.extras_mut().wrap = Some(wrap);
     let found: Vec<_> = group.members_with_text_wrap().iter().flat_map(|n| text_wraps(n)).collect();
     assert_eq!(found, [(11, wrap)]);
+    assert_eq!(order(&group), [10, 11], "the stacking order");
 }
 
 /// A clipping path that clips to where its members overlap has the text wrap options of the clip group
@@ -2346,6 +2391,69 @@ fn crop_marks_alone_make_a_type_frame_drawn() {
     }
 }
 
+/// Visible Crop Marks on a clipping path or on clipping type without a stroke give a part over the
+/// clipped art that draws the marks alone, with the effects that reshape the object and none that paint.
+#[test]
+fn crop_marks_alone_draw_over_the_art_that_an_object_clips() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let black = || Paint::solid(Color::BLACK);
+    let square = |fill| {
+        let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::basic(fill, Paint::None, 0.0));
+        n.set_clipping_path(true);
+        n
+    };
+    let style = crate::CharStyle { fill: black(), ..Default::default() };
+    let letters = Node::new(NodeId(4), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "H", style))));
+    let cases = [("an unpainted path", square(Paint::None)), ("a filled path", square(black())), ("filled letters", letters)];
+    for (what, mut n) in cases {
+        n.appearance.effects = vec![effect("distort.transform", true), effect("rasterize", true), effect(crate::marks::CROP_MARKS, false)];
+        n.appearance.set_contents_at(1);
+        let hidden = n.clip_paint();
+        assert!(hidden.stroke.is_none(), "{what}: hidden Crop Marks draw nothing");
+        n.appearance.effects[2].visible = true;
+        let paint = n.clip_paint();
+        let marks = paint.stroke.unwrap_or_else(|| panic!("{what}: the marks draw"));
+        let fill = hidden.fill.map(|mut part| {
+            part.appearance.effects.truncate(2);
+            part
+        });
+        assert_eq!(paint.fill, fill, "{what}: only the visible Crop Marks leave the fill");
+        if matches!(n.kind, NodeKind::Text(_)) {
+            let _frames = crate::marks::MarkedFramesLeftOut::enter();
+            let paint = n.clip_paint();
+            assert!(paint.stroke.is_none(), "{what}: the marks are left out");
+            assert_eq!(paint.fill, fill, "{what}: the fill still draws without marks");
+        }
+        assert!(matches!(marks.kind, NodeKind::Path { .. }), "{what}: no letters are drawn again");
+        assert_eq!(marks.geometric_bounds(), n.geometric_bounds(), "{what}");
+        assert!(marks.appearance.fill_paint().is_none(), "{what}: the fill stays in the clip");
+        let ids: Vec<&str> = marks.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["distort.transform", crate::marks::CROP_MARKS], "{what}");
+        assert!(!n.strokes_as_clip(), "{what}: no stroke paints");
+        assert_eq!(marks.is_clipping_path(), n.is_clipping_path(), "{what}");
+        // A piece of a clipping path keeps its own part in the group of the pieces.
+        let mut unmarked = square(black());
+        unmarked.id = NodeId(6);
+        unmarked.appearance.effects.push(crate::Effect { params: serde_json::json!({"background": "white"}), ..effect("rasterize", true) });
+        let mut pieces = Node::group(NodeId(5), vec![Arc::new(n.clone()), Arc::new(unmarked)]);
+        pieces.extras_mut().clip_pieces = true;
+        pieces.appearance.effects.push(effect(crate::marks::CROP_MARKS, true));
+        let paint = pieces.clip_paint();
+        let part = paint.stroke.unwrap_or_else(|| panic!("{what}: the marks draw in a group"));
+        let group = paint.fill.expect("the fill draws in a group");
+        assert!(group.appearance.has_crop_marks(), "{what}: the fill keeps the group's marks");
+        for child in group.children().unwrap() {
+            child.walk(&mut |piece| assert!(!piece.appearance.has_crop_marks(), "{what}: the fill pieces have no marks"));
+        }
+        assert!(!part.appearance.has_crop_marks(), "{what}: the stroke omits the group's marks");
+        let members = part.children().unwrap();
+        assert_eq!(members.len(), 1, "{what}: the stroke omits the unmarked piece");
+        assert!(members[0].appearance.has_crop_marks(), "{what}: the stroke keeps the marked piece");
+        assert_eq!(part.geometric_bounds(), n.geometric_bounds(), "{what}, in a group");
+        assert!(!pieces.strokes_as_clip(), "{what}, in a group: no stroke paints");
+    }
+}
+
 /// The fills of a clipping path or of clipping type hold its strokes as hidden strokes only when an
 /// Outline Stroke effect takes its settings from them.
 #[test]
@@ -2376,16 +2484,23 @@ fn the_fills_of_a_clipping_object_keep_the_strokes_that_outline_stroke_takes() {
         assert!(t.runs.iter().all(|r| r.style.stroke.is_none()), "the fills paint no stroke");
         t.runs.iter().map(|r| r.style.stroke_width).collect::<Vec<_>>()
     };
-    let mut text = Node::new(NodeId(2), NodeKind::Text(Box::new(t)));
-    assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes);
-    text.appearance.effects.push(outline());
-    let fill = text.clip_paint().fill.unwrap();
-    assert!(fill.extras().hidden_text_strokes);
-    assert_eq!(weights(&fill), [4.0, 0.0], "only the first run has a stroke");
-    assert_eq!(fill.clip_paint().fill.unwrap(), fill, "the fills of the fills");
-    let NodeKind::Text(t) = &mut text.kind else { panic!("expected text") };
-    t.xf = Affine::scale_non_uniform(1.0, 2.0);
-    assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes, "type placed unevenly");
+    let plain = Node::new(NodeId(2), NodeKind::Text(Box::new(t)));
+    assert!(!plain.clip_paint().fill.unwrap().extras().hidden_text_strokes);
+    let warp = |measured: bool| crate::Effect { id: "warp.arc".into(), params: serde_json::json!({"strokeBounds": measured}), visible: true };
+    let mut unmeasured = plain.clone();
+    unmeasured.appearance.effects.push(warp(false));
+    assert!(!unmeasured.clip_paint().fill.unwrap().extras().hidden_text_strokes, "a Warp without stroke bounds");
+    for (what, effect) in [("Outline Stroke", outline()), ("a Warp with stroke bounds", warp(true))] {
+        let mut text = plain.clone();
+        text.appearance.effects.push(effect);
+        let fill = text.clip_paint().fill.unwrap();
+        assert!(fill.extras().hidden_text_strokes, "{what}");
+        assert_eq!(weights(&fill), [4.0, 0.0], "{what}: only the first run has a stroke");
+        assert_eq!(fill.clip_paint().fill.unwrap(), fill, "{what}: the fills of the fills");
+        let NodeKind::Text(t) = &mut text.kind else { panic!("expected text") };
+        t.xf = Affine::scale_non_uniform(1.0, 2.0);
+        assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes, "{what}: type placed unevenly");
+    }
 }
 
 #[test]
@@ -2420,6 +2535,27 @@ fn clipping_type_parts_keep_only_their_own_source_paints() {
     assert_eq!(stroked.stroke_plate_source.as_deref(), Some(&stroke));
 }
 
+/// The fill and stroke of type that clips have none of its visible Pathfinder effects, whether the type is
+/// marked as a clipping path or clips as the first member: they would combine its letters once the paint is
+/// art of its own. The other effects and the mark stay.
+#[test]
+fn the_paint_of_clipping_type_leaves_out_its_pathfinder_effects() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let (fill, stroke) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
+    let style = crate::CharStyle { fill, stroke, stroke_width: 1.0, ..Default::default() };
+    let mut n = Node::new(NodeId(9), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "HO", style))));
+    let kept = [effect("pathfinder.divide", false), effect("stylize.dropShadow", true)];
+    n.appearance.effects = vec![effect("pathfinder.add", true), kept[0].clone(), kept[1].clone()];
+    for marked in [false, true] {
+        n.set_clipping_path(marked);
+        let paint = n.clip_paint();
+        for part in [paint.fill.unwrap(), paint.stroke.unwrap()] {
+            assert_eq!(part.appearance.effects, kept, "marked: {marked}");
+            assert_eq!(part.is_clipping_path(), marked);
+        }
+    }
+}
+
 /// The groups made of type's frame, as a clipping path's background and apart from the characters,
 /// carry the type's effects but for its visible Pathfinder effects, which would combine the frame with
 /// the characters. The characters keep those, and no other effect, so that they are combined, except in
@@ -2440,6 +2576,15 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     assert_eq!(n.separate_type_path().unwrap().appearance.effects, kept);
     assert_eq!(characters(&n), std::slice::from_ref(&add));
     assert_eq!(n.clip_paint().background.unwrap().appearance.effects, kept);
+
+    // After the paint, Subtract leaves the letters as they are, and no group carries it.
+    let mut subtract = effect("pathfinder.subtract", true);
+    subtract.params = serde_json::json!({"afterPaint": true});
+    n.appearance.effects = vec![subtract.clone()];
+    assert!(!n.combines_letters());
+    assert!(n.appearance.effects_on_art().is_empty());
+    n.appearance.effects = vec![subtract, add.clone()];
+    assert!(n.combines_letters());
 
     n.appearance.effects = vec![add.clone()];
     assert!(n.separate_type_path().unwrap().appearance.effects.is_empty());
@@ -2953,6 +3098,21 @@ fn automatic_layer_names_read_the_previous_wire_key() {
     let saved = serde_json::to_value(read).unwrap();
     assert_eq!(saved["auto_layer_name"], 1);
     assert!(saved.get("eps_page_layer").is_none());
+}
+
+/// A number too large for the stored type reads as infinity, which a saved file can't hold.
+#[test]
+fn extras_leave_out_numbers_that_are_not_finite() {
+    let group = serde_json::to_value(Node::group(NodeId(1), vec![])).unwrap();
+    for (key, value) in [
+        ("warp_outline", serde_json::json!([[0.0, 0.0], [1e39, 0.0], [0.5, 0.75]])),
+        ("envelope_edit_margin", serde_json::json!([0.5, 0.5, 1e39, 0.25])),
+    ] {
+        let mut wire = group.clone();
+        wire.as_object_mut().unwrap().insert(key.into(), value);
+        let read: Node = serde_json::from_value(wire).unwrap();
+        assert!(serde_json::to_value(read).unwrap().get(key).is_none(), "{key}");
+    }
 }
 
 /// Frame effects remain background artwork while character pieces omit the frame.

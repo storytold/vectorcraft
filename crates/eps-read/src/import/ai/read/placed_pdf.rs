@@ -14,6 +14,7 @@ use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::swatches::{map_node_paints, visit_node_paints, walk_with_masks};
 
 use super::super::plates;
+use super::profile::ForeignColors;
 use super::types::MAX_PATTERNS;
 use super::{Arc, Document, Global, Node, NodeId, NodeKind, Paint, PatternDef, ShownNames, Swatch, obj};
 
@@ -61,6 +62,8 @@ pub(super) struct PlacedParts {
     by_hash: HashMap<u64, Vec<usize>>,
     /// The names of `patterns`.
     names: HashSet<String>,
+    /// How the PDFs of `patterns` have their colors, by the patterns' names.
+    colors: HashMap<String, ForeignColors>,
     inks: Vec<PlacedInk>,
     /// The links of `inks`.
     links: HashSet<String>,
@@ -89,6 +92,8 @@ pub(super) struct Brought {
     patterns: HashMap<String, String>,
     links: HashMap<String, String>,
     added: Vec<(u64, PatternDef)>,
+    /// How the PDF has its colors.
+    colors: ForeignColors,
     inks: Vec<PlacedInk>,
     image_links: HashMap<String, Vec<PlateInk>>,
     /// Every spot ink of the PDF is kept.
@@ -147,12 +152,13 @@ impl PlacedParts {
         self.links.contains(link)
     }
 
-    /// The patterns and spot inks of `pdf`, the document a placed PDF was read as. A pattern with the
-    /// tile and art of one kept takes its name, and the others get names of `names`, up to
-    /// [`MAX_PATTERNS`] in one import. Nothing is kept until [`Self::keep`], so a PDF that is left out
-    /// takes none of the room for the patterns and inks of the others.
-    pub(super) fn read(&self, pdf: &Document, names: &mut ShownNames) -> Brought {
-        let mut brought = Brought { all_inks: true, ..Brought::default() };
+    /// The patterns and spot inks of `pdf`, the document a placed PDF was read as, whose colors are as
+    /// `colors` says. A pattern with the tile and art of one kept takes its name when the colors of
+    /// both PDFs are alike, since equal colors can be other ones in a color profile, and the others get
+    /// names of `names`, up to [`MAX_PATTERNS`] in one import. Nothing is kept until [`Self::keep`], so
+    /// a PDF that is left out takes none of the room for the patterns and inks of the others.
+    pub(super) fn read(&self, pdf: &Document, colors: &ForeignColors, names: &mut ShownNames) -> Brought {
+        let mut brought = Brought { all_inks: true, colors: colors.clone(), ..Brought::default() };
         let mut inks_left_out: HashMap<String, Color> = HashMap::new();
         for swatch in pdf.swatches.iter().filter(|s| s.spot) {
             let Paint::Solid { color, .. } = &swatch.paint else { continue };
@@ -192,7 +198,8 @@ impl PlacedParts {
                 brought.rename(n);
             }
             let hash = tile_hash(&def);
-            let kept = self.by_hash.get(&hash).into_iter().flatten().filter_map(|i| self.patterns.get(*i));
+            let same = self.by_hash.get(&hash).into_iter().flatten().filter_map(|i| self.patterns.get(*i));
+            let kept = same.filter(|p| self.colors_of(&p.name) == *colors);
             let added = brought.added.iter().filter(|(h, _)| *h == hash).map(|(_, p)| p);
             let known = kept.chain(added).find(|p| p.tile == def.tile && p.art == def.art).map(|p| p.name.clone());
             let name = match known {
@@ -224,8 +231,14 @@ impl PlacedParts {
         for (hash, def) in brought.added {
             self.by_hash.entry(hash).or_default().push(self.patterns.len());
             self.names.insert(def.name.clone());
+            self.colors.insert(def.name.clone(), brought.colors.clone());
             self.patterns.push(def);
         }
+    }
+
+    /// How the PDF of the pattern `name`, one of those kept, has its colors.
+    pub(super) fn colors_of(&self, name: &str) -> ForeignColors {
+        self.colors.get(name).cloned().flatten()
     }
 
     /// The warning when a placed PDF read has a spot ink past [`MAX_INKS`]. The PDF can be in a symbol
@@ -404,14 +417,14 @@ mod tests {
     fn a_tile_is_kept_once_under_a_name_of_its_own() {
         let (mut parts, mut names) = (PlacedParts::default(), ShownNames::default());
         let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
-        let first = parts.read(&pdf(vec![pattern("Pattern 1", 2.0, red()), pattern("Pattern 2", 4.0, paint_of("Pattern 1"))]), &mut names);
+        let first = parts.read(&pdf(vec![pattern("Pattern 1", 2.0, red()), pattern("Pattern 2", 4.0, paint_of("Pattern 1"))]), &None, &mut names);
         assert_eq!(first.objects(), 2);
         assert_eq!(renamed(&first, "Pattern 1"), HashSet::from(["Placed Pattern".to_string()]));
         assert_eq!(renamed(&first, "Pattern 2"), HashSet::from(["Placed Pattern 2".to_string()]));
         parts.keep(first);
 
         let again = vec![pattern("Pattern 1", 3.0, red()), pattern("Pattern 2", 2.0, red()), pattern("Pattern 3", 4.0, paint_of("Pattern 2"))];
-        let second = parts.read(&pdf(again), &mut names);
+        let second = parts.read(&pdf(again), &None, &mut names);
         assert_eq!(second.objects(), 1, "only the tile of another size is new");
         assert_eq!(renamed(&second, "Pattern 1"), HashSet::from(["Placed Pattern 3".to_string()]));
         assert_eq!(renamed(&second, "Pattern 2"), HashSet::from(["Placed Pattern".to_string()]));
@@ -437,14 +450,14 @@ mod tests {
         let gray = |i: usize| Paint::solid(Color::gray(i as f32 / MAX_PATTERNS as f32));
         let (mut parts, mut names) = (PlacedParts::default(), ShownNames::default());
         let most: Vec<PatternDef> = (0..MAX_PATTERNS).map(|i| pattern(&format!("Pattern {i}"), 1.0 + i as f64, gray(i))).collect();
-        let brought = parts.read(&pdf(most), &mut names);
+        let brought = parts.read(&pdf(most), &None, &mut names);
         assert!(!brought.patterns_left_out);
         parts.keep(brought);
         assert_eq!(parts.patterns.len(), MAX_PATTERNS);
-        let more = parts.read(&pdf(vec![pattern("Other", 0.5, gray(0)), pattern("Known", 1.0, gray(0))]), &mut names);
+        let more = parts.read(&pdf(vec![pattern("Other", 0.5, gray(0)), pattern("Known", 1.0, gray(0))]), &None, &mut names);
         assert!(more.patterns_left_out, "one more");
         assert_eq!((more.objects(), renamed(&more, "Other").len(), renamed(&more, "Known").len()), (0, 0, 1));
-        let known = parts.read(&pdf(vec![pattern("Known", 1.0, gray(0))]), &mut names);
+        let known = parts.read(&pdf(vec![pattern("Known", 1.0, gray(0))]), &None, &mut names);
         assert!(!known.patterns_left_out, "a tile kept before");
         assert_eq!((known.objects(), renamed(&known, "Known").len()), (0, 1));
         assert_eq!(parts.patterns.len(), MAX_PATTERNS);
@@ -457,7 +470,7 @@ mod tests {
         let mut doc = Document::new(10.0, 10.0);
         doc.swatches = vec![Swatch { name: long.clone(), paint: Paint::solid(Color::BLACK), global: true, spot: true }].into();
         let mut parts = PlacedParts::default();
-        let brought = parts.read(&doc, &mut ShownNames::default());
+        let brought = parts.read(&doc, &None, &mut ShownNames::default());
         parts.keep(brought);
         let names: Vec<Option<String>> = parts.inks.iter().map(|ink| Some(ink.name.clone())).collect();
         assert_eq!(names, [obj::short_swatch_name(&long)]);
@@ -486,24 +499,24 @@ mod tests {
         let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
         let (mut parts, mut names) = (PlacedParts::default(), ShownNames::default());
         let most: Vec<_> = (0..MAX_INKS - 1).map(|i| (format!("Ink {i}"), cyan)).collect();
-        let brought = parts.read(&inks(&most), &mut names);
+        let brought = parts.read(&inks(&most), &None, &mut names);
         assert!(brought.all_inks);
         let own = link(&brought, "Ink 0");
         assert!(own.is_some());
         parts.keep(brought);
 
-        let left_out = parts.read(&inks(&[("Left out".into(), cyan)]), &mut names);
+        let left_out = parts.read(&inks(&[("Left out".into(), cyan)]), &None, &mut names);
         assert!(left_out.all_inks && link(&left_out, "Left out").is_some());
         drop(left_out);
         assert_eq!(parts.inks.len(), MAX_INKS - 1, "the ink of a PDF that isn't kept");
 
-        let other = parts.read(&inks(&[("Ink 0".into(), magenta)]), &mut names);
+        let other = parts.read(&inks(&[("Ink 0".into(), magenta)]), &None, &mut names);
         let another = link(&other, "Ink 0");
         assert!(another.is_some() && another != own, "{another:?} is not {own:?}");
         parts.keep(other);
         assert_eq!((parts.inks.len(), parts.inks_warning()), (MAX_INKS, None));
 
-        let past = parts.read(&inks(&[("Ink 0".into(), cyan), ("Late".into(), cyan)]), &mut names);
+        let past = parts.read(&inks(&[("Ink 0".into(), cyan), ("Late".into(), cyan)]), &None, &mut names);
         assert!(!past.all_inks);
         assert_eq!((link(&past, "Ink 0"), link(&past, "Late")), (own, None));
         assert_eq!(parts.inks_warning(), None, "the PDF isn't kept yet");
@@ -526,7 +539,7 @@ mod tests {
         };
         let (mut parts, mut names) = (PlacedParts::default(), ShownNames::default());
         let most = with_inks((0..MAX_INKS).map(|i| spot(&format!("Ink {i}"))).collect());
-        let brought = parts.read(&most, &mut names);
+        let brought = parts.read(&most, &None, &mut names);
         parts.keep(brought);
 
         let inks = ["Ink 0", "Late", "Late 2"];
@@ -535,7 +548,7 @@ mod tests {
         let key = image.content_key();
         let mut past = with_inks(inks.map(spot).to_vec());
         past.images.insert(key.clone(), image);
-        let brought = parts.read(&past, &mut names);
+        let brought = parts.read(&past, &None, &mut names);
         assert!(!brought.all_inks);
         parts.keep(brought);
 

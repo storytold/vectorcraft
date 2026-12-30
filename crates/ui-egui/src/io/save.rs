@@ -20,7 +20,7 @@ use sha2::{Digest as _, Sha256};
 use vectorcraft_engine::READ_ONLY_LOCATION;
 use vectorcraft_engine::file_access::ScopeHandle;
 
-use super::export::file_url;
+use super::export::{file_url, open_in_app_for_person};
 use super::open::{HOST_FILE_NAME_LIMIT, cleaned_host_file_name, host_file_name, host_name_taken, note_recent, other_host_names};
 use super::{
     EngineError, Format, Progress, SAVE_FORMATS, SaveMode, SavePlan, SavedView, Services, TEMPLATE_FORMATS, Value, VectorcraftApp, Writer,
@@ -832,8 +832,8 @@ type Wrote = (FileStamp, Option<[u8; 32]>);
 #[cfg(not(target_arch = "wasm32"))]
 fn holds(path: &Path, digest: [u8; 32]) -> bool {
     let read = || {
-        let before = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
         vectorcraft_engine::file_access::check_read(&path.to_string_lossy()).ok()?;
+        let before = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
         let mut file = std::fs::File::open(path).ok()?;
         if FileStamp::of(&file.metadata().ok()?) != FileStamp::of(&before) {
             return None;
@@ -2165,6 +2165,7 @@ pub(crate) const FILE_TYPES: &[(&str, &[&str])] = &[
     ("Action sets", &[crate::panels::actions::ACTIONS_EXT]),
     ("Export presets", fileio::SCREEN_EXPORT_PRESET_EXTS),
     ("Composite fonts", vectorcraft_engine::cmd::compositefonts::EXTS),
+    ("Mojikumi Set", vectorcraft_engine::cmd::mojikumi_sets::EXTS),
     ("CSS", &["css"]),
     ("PostScript", &["ps"]),
     ("Preferences", &["json"]),
@@ -3196,22 +3197,17 @@ pub(super) fn ask_before_losing_with(
     Some(json!({ "pending": dialogs::confirm::KIND }))
 }
 
-/// [`ask_before_losing`] for bytes already made from the document `uid`, which need not be the
-/// active one or still be open: `source` is its [`fileio::lossy_source`], taken when the bytes were
-/// made. OK runs `then`, which writes them → `{pending}` while it asks, `None` when nothing is lost.
+/// [`ask_before_losing`] for an export, whose document need not be the active one or still be open:
+/// `source` is its [`fileio::lossy_source`], taken when the bytes were made. OK runs `then`, which
+/// writes them → `{pending}` while it asks, `None` when nothing is lost. An export holds no save
+/// flow, so a save of a document that is being written goes on.
 pub(crate) fn ask_before_losing_then(
     app: &mut VectorcraftApp,
-    uid: u64,
     source: Option<&fileio::LossySource>,
     path: &str,
     then: dialogs::confirm::Then,
 ) -> Option<Value> {
     let what = fileio::losses_summary(fileio::source_overwrite_losses(source?, path)?);
-    #[cfg(not(target_arch = "wasm32"))]
-    app.saves.release(uid);
-    // The web build runs no save flows, so it has no hold on `uid` to free.
-    #[cfg(target_arch = "wasm32")]
-    let _ = uid;
     let (message, detail) = losing_question(path, &what);
     dialogs::confirm::ask_then(app, &message, &detail, then);
     Some(json!({ "pending": dialogs::confirm::KIND }))
@@ -3337,7 +3333,7 @@ pub(crate) fn view_written(app: &mut VectorcraftApp, r: &Value) {
                     && let Some(path) = r["path"].as_str()
                     && !is_web(app)
                 {
-                    app.open_url(&file_url(path));
+                    open_written_pdf(app, path);
                 }
             });
         }
@@ -3354,8 +3350,22 @@ pub(super) fn view_file(app: &mut VectorcraftApp, path: &str) {
     // The viewer is another app: an export automation asked for is written but not opened, also
     // when it goes on from a save panel automation opened.
     if !is_web(app) && !app.automation_asked() {
-        app.open_url(&file_url(path));
+        open_written_pdf(app, path);
     }
+}
+
+/// A written PDF opens in the system's app for PDF files, not the browser (which is still used for
+/// Show in Browser). Fall back to the browser if the host's file opener is absent or fails, or
+/// when the caller gave the output an extension other than PDF: do not invoke other file associations.
+fn open_written_pdf(app: &mut VectorcraftApp, path: &str) {
+    if Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) {
+        let result = std::path::absolute(path).map_err(|e| e.to_string()).and_then(|path| open_in_app_for_person(app, &path.to_string_lossy()));
+        match result {
+            Ok(()) => return,
+            Err(error) => log::warn!("could not open {path:?}: {error}"),
+        }
+    }
+    app.open_url(&file_url(path));
 }
 
 /// "Saved <path>", with the first of the result's warnings and how many there are; hovering the
@@ -3410,11 +3420,11 @@ pub(crate) fn saved_status(path: &str, r: &Value) -> String {
     }
 }
 
-/// A string writer's error during a save: [`EngineError::Cancelled`] when the save was canceled and
+/// A string writer's error during a save or an export: [`EngineError::Cancelled`] when it was canceled and
 /// the writer stopped on that Cancel (its message is the Cancel's own, alone or after the path), so
 /// the file was not put in place. Any other message, such as one naming the copies a failed
 /// replacement kept, stays [`EngineError::Other`].
-fn writer_error(e: String) -> EngineError {
+pub(super) fn writer_error(e: String) -> EngineError {
     use vectorcraft_engine::cancel;
     let stopped = [EngineError::Cancelled.to_string(), cancel::Cancelled.to_string()]
         .iter()
@@ -3487,6 +3497,30 @@ fn write_queued(
 #[cfg(not(target_arch = "wasm32"))]
 fn writes(app: &VectorcraftApp, uid: u64) -> bool {
     app.saves.flows.get(&uid).and_then(SaveFlow::running_write).is_some()
+}
+
+/// The running write of document `uid`'s save flow.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn running_write(app: &VectorcraftApp, uid: u64) -> Option<WriteId> {
+    app.saves.flows.get(&uid).and_then(SaveFlow::running_write)
+}
+
+/// Starts a save of document `uid` to `path` whose write never finishes, for tests of what else happens meanwhile.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn start_unfinished_write(app: &mut VectorcraftApp, uid: u64, path: &Path) {
+    let document = SaveDocument {
+        key: save_key(uid),
+        name: "Drawing".into(),
+        path: Some(path.to_path_buf()),
+        extension: "vcraft".into(),
+        filters: Vec::new(),
+        purpose: "document".into(),
+        saved: None,
+        directory: None,
+    };
+    let flow = app.saves.flows.entry(uid).or_default();
+    let step = flow.start_comparing(app.host.files(), &app.saves.watch, document, SaveTarget::InPlace, Compare::StampOnly);
+    assert!(matches!(step, SaveStep::Write { .. }), "the save writes at once: {step:?}");
 }
 
 /// Whether document `uid`'s save flow is in progress and writes nothing yet: it picks a file, compares

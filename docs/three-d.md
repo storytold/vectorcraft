@@ -85,7 +85,8 @@ pages describe it.
   draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern
   nested more than four deep shows one color instead of its tiles, so no 3D effect in it is drawn. A placed
   file kept only as its saved preview that cannot be read, or that is nested too deeply to draw, shows that preview,
-  which keeps the 3D at the quality it was saved with. Before the
+  which keeps the 3D at the quality it was saved with. One whose file is no longer in memory shows its preview until
+  the file has been read in the background. Before the
   value changes, and after it returns to its starting value, the canvas draws each effect's own quality. From the frame after the drag ends, by release, Escape or the control
   going away, each draws at its own quality again. Exports, printing and saved files always use the effect's own
   quality, and a drag of a mapped graphic's handle on the canvas keeps it.
@@ -844,8 +845,8 @@ front and back.
 
 - The panel's **Materials** tab shows the document's graphics as thumbnails. A graphic is a document symbol, as
   the public page allows existing symbols to be used. **Add as Single Graphic** keeps the selected art as a new
-  symbol (`threeD.addGraphic`) and leaves the art as it is; art dragged from the artboard onto the thumbnails is
-  added the same way. The thumbnails and Add as Single Graphic show without a selected 3D object too.
+  symbol (`threeD.addGraphic`) and leaves the art as it is; art dragged from the artboard onto the thumbnails,
+  beside them or onto the hint of an empty list is added the same way. The thumbnails and Add as Single Graphic show without a selected 3D object too.
 - Clicking a thumbnail maps that graphic onto the front of the 3D effect of each selected object
   (`threeD.mapGraphic`), in one undo step. A graphic larger than the object starts scaled down to fit inside it.
 - **Delete Graphic**, below the thumbnails and in a thumbnail's context menu, deletes the graphic's symbol from the

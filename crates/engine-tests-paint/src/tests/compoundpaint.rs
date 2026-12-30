@@ -2132,6 +2132,81 @@ fn live_paint_isolation_adds_a_converted_drawn_path_on_exit() {
     assert_eq!(st.doc.parent_of(drawn), Some(outer_sources.id));
 }
 
+/// The Shape Builder commands given a path of a compound path by id take the whole compound path, as for
+/// the selected path: the regions are those of the compound path, and the merged shape has its fill and
+/// goes beside it. It is one undo step.
+#[test]
+fn shape_builder_commands_take_the_compound_path_of_a_path_given_by_id() {
+    let points = json!([[5, 20], [120, 20]]);
+    let start = || {
+        let (mut s, compound, members, loose) = compound();
+        run(&mut s, "paint.setFill", json!({"ids": [compound.0], "color": "#ff0000"}));
+        (s, compound, [members[0].0, loose.0])
+    };
+    let (mut selected, _, ids) = start();
+    run(&mut selected, "select.set", json!({"ids": ids}));
+    run(&mut selected, "shapeBuilder.merge", json!({"points": points}));
+    let expected = layers_and_tile(&selected);
+
+    let (mut s, compound, ids) = start();
+    run(&mut s, "select.none", json!({}));
+    let regions = run(&mut s, "shapeBuilder.regions", json!({"ids": ids}));
+    let whole = run(&mut s, "shapeBuilder.regions", json!({"ids": [compound.0, ids[1]]}));
+    assert_eq!(regions, whole);
+    let steps = s.doc().unwrap().history.undo.len();
+    let made = run(&mut s, "shapeBuilder.merge", json!({"ids": ids, "points": points}));
+    assert_eq!(layers_and_tile(&s), expected);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    let merged = NodeId(made["merged"].as_u64().unwrap());
+    assert_eq!(paint(&s, merged, true), solid("#ff0000"));
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(d.parent_of(merged).unwrap()).unwrap().is_layer(), "the merged shape is not a path of the compound path");
+
+    // x = 45 is in the other path of the compound path only.
+    let (mut s, compound, ids) = start();
+    let copy = run(&mut s, "shapeBuilder.copyRegion", json!({"ids": [ids[0]], "point": [45, 20]}));
+    assert_eq!(copy["above"], json!(compound.0));
+}
+
+/// A hidden or locked member keeps Shape Builder Merge from taking the compound path by a member's id.
+#[test]
+fn shape_builder_merge_leaves_the_compound_path_of_a_locked_path_alone() {
+    for locked in [true, false] {
+        for named in [&[0][..], &[1], &[0, 1]] {
+            let (mut s, compound, members, loose) = compound();
+            let n = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(members[0]).unwrap();
+            (n.locked, n.visible) = (locked, locked);
+            let before = s.doc().unwrap().doc.node(compound).unwrap().clone();
+            let ids: Vec<_> = named.iter().map(|&i| members[i].0).chain([loose.0]).collect();
+            run(&mut s, "shapeBuilder.merge", json!({"ids": ids, "points": [[45, 20], [120, 20]], "fill": "#ff0000"}));
+            assert_eq!(s.doc().unwrap().doc.node(compound), Some(&before), "locked: {locked}, named: {named:?}");
+        }
+    }
+}
+
+/// The Shape Builder tool reads a selected path of a compound path as the compound path: a click in an
+/// area that only another path of it covers makes a shape there with the current fill.
+#[test]
+fn the_shape_builder_tool_takes_the_compound_path_of_a_selected_path() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let (mut s, _, members, loose) = compound();
+    run(&mut s, "select.set", json!({"ids": [members[0].0, loose.0]}));
+    let v = ViewInfo::default();
+    s.select_tool("shapeBuilder", v).unwrap();
+    s.paint.fill = Paint::solid(Color::from_hex("#00ff00").unwrap());
+    let steps = s.doc().unwrap().history.undo.len();
+    // x = 45 is in the second path only.
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 45.0, 20.0), v).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    let green: Vec<NodeId> = s.doc().unwrap().selection.objects.iter().copied().filter(|id| paint(&s, *id, true) == solid("#00ff00")).collect();
+    let [made] = green[..] else { panic!("one shape has the current fill: {green:?}") };
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(d.parent_of(made).unwrap()).unwrap().is_layer(), "the shape is not a path of the compound path");
+}
+
 /// With a layer and a rectangle in it selected, a click of the Live Paint Bucket makes the
 /// rectangle live and fills it.
 #[test]
@@ -2320,14 +2395,14 @@ fn expanding_keeps_hidden_sources_hidden_and_can_show_the_base() {
                 if transformed && make == "object.compoundShape.make" {
                     run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 90}, "ids": [shape.0], "item": null}));
                 }
-                s.edit("Visibility", |d, _| {
-                    d.node_mut(shape).unwrap().visible = visible;
-                    d.node_mut(loose).unwrap().visible = visible;
-                    Ok(())
-                })
-                .unwrap();
+                // Hidden objects named by id are refused, so the selection holds them.
+                run(&mut s, "select.set", json!({"ids": [shape.0, loose.0]}));
+                let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                for id in [shape, loose] {
+                    d.node_mut(id).unwrap().visible = visible;
+                }
                 let before = s.doc().unwrap().doc.clone();
-                let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0, loose.0]}));
+                let out = run(&mut s, "object.expandBrush", json!({}));
                 assert_eq!(out["ids"].as_array().unwrap().len(), 2, "both brushed targets expand");
                 for id in out["ids"].as_array().unwrap() {
                     let n = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();

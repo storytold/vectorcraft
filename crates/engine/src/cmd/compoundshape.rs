@@ -82,8 +82,9 @@ fn shape_of(d: &Document, id: NodeId) -> Option<NodeId> {
 fn selected_shapes(s: &Session) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     let mut shapes: Vec<NodeId> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for id in st.selection.in_paint_order(&st.doc) {
-        if let Some(shape) = shape_of(&st.doc, id).filter(|shape| !shapes.contains(shape)) {
+        if let Some(shape) = shape_of(&st.doc, id).filter(|shape| seen.insert(*shape)) {
             shapes.push(shape);
         }
     }

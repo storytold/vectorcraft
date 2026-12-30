@@ -934,7 +934,9 @@ const AUTO: [CornerSource; 4] = [CornerSource::AutoCentered, CornerSource::AutoB
 fn covers(n: &Node, q: Point) -> bool {
     let inside = |n: &Node| n.path_data().is_some_and(|p| kurbo::Shape::winding(&p.to_bezpath(), q) != 0);
     match &n.kind {
-        NodeKind::Group { children, clip: true } => children.first().is_some_and(|m| inside(m)) && children.iter().skip(1).any(|c| covers(c, q)),
+        NodeKind::Group { children, clip: true } => {
+            vectorcraft_doc::split_clipping_path(children).is_some_and(|(m, mut rest)| inside(m) && rest.any(|c| covers(c, q)))
+        }
         NodeKind::Path { .. } => inside(n),
         _ => n.children().is_some_and(|c| c.iter().any(|c| covers(c, q))),
     }
@@ -1018,7 +1020,7 @@ fn pattern_auto_corners_of_a_tall_tile_meet_on_the_diagonal() {
 }
 
 /// The masks that cut sliced corner tiles at the diagonal clip a tile made of a clipping path,
-/// which keeps its own mark.
+/// whose own mark comes off. Each mask, which paints nothing, is on top of its tile.
 #[test]
 fn sliced_corner_masks_clip_a_tile_that_carries_a_clipping_mark() {
     let sq = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
@@ -1028,10 +1030,14 @@ fn sliced_corner_masks_clip_a_tile_that_carries_a_clipping_mark() {
     }
     let mut clips = vec![];
     for n in &stroke_pieces(&Document::new(1.0, 1.0), &b, &sq, &stroke(1.0)) {
-        n.walk(&mut |n| clips.extend(n.clips().then(|| n.clipping_path_index())));
+        n.walk(&mut |n| {
+            if n.clips() {
+                clips.push((n.clipping_path_index(), n.clipping_path().is_some_and(|c| c.appearance.items.is_empty())));
+            }
+        });
     }
     assert!(clips.len() >= 4, "each corner has a masked tile: {clips:?}");
-    assert!(clips.iter().all(|at| *at == Some(0)), "the mask clips, not the tile: {clips:?}");
+    assert!(clips.iter().all(|c| *c == (Some(1), true)), "the mask clips, not the tile: {clips:?}");
 }
 
 /// A brush read from JSON clips by the first member of each clip in its art, whatever marks other
@@ -1304,9 +1310,12 @@ fn pattern_auto_sliced_masks_stroked_tiles_at_the_diagonal() {
     for g in clips {
         let kids = g.children().unwrap();
         assert_eq!(kids.len(), 2);
-        assert!(kids[0].appearance.items.is_empty(), "the mask paints nothing");
-        let mask = kids[0].path_data().unwrap().to_bezpath();
-        let tile = kids[1].path_data().unwrap();
+        // The mask by its mark, on top as in a document; the tile it clips.
+        let (mask, mut tile) = vectorcraft_doc::split_clipping_path(kids).unwrap();
+        let tile = tile.next().unwrap();
+        assert!(mask.is_clipping_path() && mask.appearance.items.is_empty(), "the mask paints nothing");
+        let mask = mask.path_data().unwrap().to_bezpath();
+        let tile = tile.path_data().unwrap();
         assert!(
             tile.anchors().any(|(_, _, a)| kurbo::Shape::winding(&mask, a.p) == 0),
             "the tile keeps its outline past the diagonal, where the mask hides it"
@@ -1328,11 +1337,12 @@ fn pattern_auto_sliced_masks_keep_the_stroke_of_a_squeezed_tile() {
     assert_eq!(clips.len(), 8, "two masked tiles at each corner");
     let center = Point::new(4.0, 4.0);
     for g in clips {
-        let kids = g.children().unwrap();
-        let mask = kids[0].path_data().unwrap().to_bezpath();
-        let half = kids[1].appearance.stroke_width() / 2.0;
+        let (mask, mut tile) = vectorcraft_doc::split_clipping_path(g.children().unwrap()).unwrap();
+        let tile = tile.next().unwrap();
+        let mask = mask.path_data().unwrap().to_bezpath();
+        let half = tile.appearance.stroke_width() / 2.0;
         assert!(half > 0.0);
-        let tile = kids[1].path_data().unwrap();
+        let tile = tile.path_data().unwrap();
         let anchors: Vec<Point> = tile.anchors().map(|(_, _, a)| a.p).collect();
         let mid = anchors.iter().fold(Point::ZERO, |m, a| m + a.to_vec2() / anchors.len() as f64);
         // The tile's corner, and its diagonal through the square's center; each mask keeps one
@@ -3270,7 +3280,8 @@ fn an_auto_sliced_corner_shows_the_wider_end_of_a_kept_stroke() {
     let mut slices = 0;
     for piece in stroke_pieces(&Document::new(100.0, 100.0), &brush, &track, &stroke) {
         let NodeKind::Group { children, clip: true } = &piece.kind else { continue };
-        let [mask, art] = children.as_slice() else { panic!("a mask and the art it shows") };
+        let [art, mask] = children.as_slice() else { panic!("the art and the mask that shows it") };
+        assert!(mask.is_clipping_path(), "the mask is on top");
         let shown = mask.geometric_bounds().expect("the mask has a box");
         for (path, st) in kept_strokes(&[(**art).clone()]) {
             slices += 1;
@@ -5471,6 +5482,44 @@ fn a_calligraphic_stroke_is_counted_before_it_is_drawn() {
     assert!(draw_count(&pen, &many, &stroke(1.0), 100_000).is_ok());
 }
 
+#[test]
+fn an_art_brush_uses_its_first_width_with_an_active_profile_and_its_midpoint_without_one() {
+    let mut art = ArtBrush { width: 50.0, width_mode: Some(Variation::Pressure), width_max: Some(200.0), ..Default::default() };
+    let mut st = stroke(1.0);
+    assert_eq!(art.unrecorded_width(&st), 125.0);
+    st.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 1.5), (1.0, 1.5, 1.5)] });
+    st.brush_uses_width_profile = false;
+    assert_eq!(art.unrecorded_width(&st), 125.0);
+    st.brush_uses_width_profile = true;
+    assert_eq!(art.unrecorded_width(&st), 50.0);
+    art.width_mode = None;
+    st.profile = None;
+    assert_eq!(art.unrecorded_width(&st), 50.0);
+}
+
+/// A pen recording changes the width of an Art brush whose width follows what it records, unless it is
+/// half way or the two widths are the same.
+#[test]
+fn a_recording_half_way_leaves_the_art_as_wide_as_it_is() {
+    let level = |v: f64| Some(vectorcraft_doc::PressureProfile { points: vec![(0.0, 0.5), (1.0, v)] });
+    let recorded = |v: f64| StrokeLayer { pressure: level(v), ..stroke(1.0) };
+    let art = |mode, max| ArtBrush { width: 50.0, width_mode: mode, width_max: Some(max), ..Default::default() };
+    let pressed = art(Some(Variation::Pressure), 200.0);
+    assert!(pressed.moved_by_recording(&recorded(0.9)));
+    assert!(!pressed.moved_by_recording(&recorded(0.5)));
+    assert!(!pressed.moved_by_recording(&stroke(1.0)), "without a recording");
+    // Heavier strokes may be the narrower ones.
+    assert!(art(Some(Variation::Pressure), 10.0).moved_by_recording(&recorded(0.1)));
+    assert!(!art(Some(Variation::Pressure), 50.0).moved_by_recording(&recorded(0.9)), "one width");
+    assert!(!art(Some(Variation::Tilt), 200.0).moved_by_recording(&recorded(0.9)), "another channel");
+    assert!(!art(None, 200.0).moved_by_recording(&recorded(0.9)), "a fixed width");
+    let profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    for follows in [true, false] {
+        let profiled = StrokeLayer { profile: profile.clone(), brush_uses_width_profile: follows, ..recorded(0.9) };
+        assert_eq!(pressed.moved_by_recording(&profiled), !follows, "the brush follows the profile: {follows}");
+    }
+}
+
 /// A pen recording changes the drawn nib when it moves a value that affects the outline.
 #[test]
 fn a_recording_half_way_leaves_the_nib_as_it_is() {
@@ -7148,5 +7197,49 @@ fn an_end_tile_without_a_width_is_not_among_the_drawn_art() {
         let drawn: Vec<usize> = brush.drawn_art(&n, &stroke(1.0), || Some(path.clone())).into_iter().map(|(i, _)| i).collect();
         assert_eq!(drawn, want, "{what}");
         assert_eq!(art_colors(&stroke_pieces(&doc, &brush, &path, &stroke(1.0))).len(), want.len(), "{what}: the tiles that are drawn");
+    }
+}
+
+/// The tiles that a pattern brush can draw along a path hold the art that the stroke draws from them: no
+/// start and end tiles on a closed path, also when its stroke has dashes, and no type.
+#[test]
+fn the_tiles_along_a_path_are_those_that_its_stroke_draws() {
+    let gray = |gray: u8| Color::rgb8(gray, gray, gray);
+    let tile = |shade: u8| {
+        let look = Appearance::basic(Paint::solid(gray(shade)), Paint::None, 0.0);
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, -2.0, 4.0, 2.0)), look)
+    };
+    let label = type_art(Paint::solid(gray(200)), Paint::None);
+    let tiles = PatternBrush {
+        side: Node::group(NodeId(0), vec![Arc::new(tile(10)), Arc::new(label)]),
+        start: Some(tile(110)),
+        end: Some(tile(160)),
+        colorization: Colorization::None,
+        ..Default::default()
+    };
+    let mut doc = Document::new(1.0, 1.0);
+    store(&mut doc, &[Brush { name: "Tiles".into(), kind: BrushKind::Pattern(tiles) }]);
+    let closed = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
+    let shades = |art: &[Node]| {
+        let shade = |color: Color| match color {
+            Color::Rgb { r, .. } => (r * 255.0).round() as u8,
+            other => panic!("not one of the grays: {other:?}"),
+        };
+        let mut shades: Vec<u8> = art_colors(art).into_iter().map(shade).collect();
+        shades.sort_unstable();
+        shades
+    };
+    for (what, path, dashed, want) in [
+        ("open", line(0.0, 0.0, 100.0, 0.0), false, vec![10, 110, 160]),
+        ("closed", closed.clone(), false, vec![10]),
+        ("closed with dashes", closed, true, vec![10]),
+    ] {
+        let mut stroke = stroke(1.0);
+        stroke.brush = Some("Tiles".into());
+        stroke.dash = dashed.then(|| vectorcraft_doc::Dash { pattern: vec![30.0, 10.0], offset: 0.0, align_corners: false });
+        let lookup = BrushLookup::default();
+        assert_eq!(shades(&lookup.tiles_along(&doc, &path, &stroke).unwrap()), want, "{what}: the tiles");
+        let drawn = lookup.pieces_along(&doc, &path, &stroke, &mut 10_000).unwrap();
+        assert_eq!(shades(&drawn), want, "{what}: the art that is drawn");
     }
 }

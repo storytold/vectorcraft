@@ -24,8 +24,8 @@ use super::edit::selected_roots;
 use super::fileio::{absolute_path, read_file_head, write_file};
 use super::textedit::set_story_text;
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_or_selection, checked_ids_param, cmd, has_doc, has_selection, links,
-    str_param,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, checked_ids_param, cmd, has_doc, has_selection, links,
+    recorded_switch_or, str_param,
 };
 
 mod csv;
@@ -129,10 +129,7 @@ fn named(v: Option<&str>, key: &str, cmd: &str) -> Result<String> {
 
 /// `key`'s value as a name, or `None` when it is missing or empty.
 fn optional_name(p: &Value, key: &str, cmd: &str) -> Result<Option<String>> {
-    match str_param(p, key).map(str::trim).filter(|v| !v.is_empty()) {
-        Some(v) => named(Some(v), key, cmd).map(Some),
-        None => Ok(None),
-    }
+    super::trimmed_param(p, key, cmd)?.map(|v| named(Some(v), key, cmd)).transpose()
 }
 
 /// The `names` of a delete, or without them `fallback` (what the panel acts on) as the one name.
@@ -409,7 +406,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 /// does not edit the document or add an undo step.
 fn lock(s: &mut Session, p: &Value) -> Result<Value> {
     let was = s.doc()?.doc.variables.locked;
-    let locked = bool_or(p, "locked", !was);
+    let locked = recorded_switch_or(p, "locked", !was, "variable.lock")?;
     if locked != was {
         s.edit(if locked { "Lock Variables" } else { "Unlock Variables" }, |d, _| {
             d.variables.locked = locked;
@@ -769,7 +766,7 @@ fn dataset_capture(s: &mut Session, p: &Value) -> Result<Value> {
 /// writes no value adds no undo step.
 fn dataset_update(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "dataset.update";
-    let all = bool_or(p, "all", false);
+    let all = recorded_switch_or(p, "all", false, C)?;
     let given = match p.get("name") {
         None => None,
         Some(v) => Some(named(v.as_str(), "name", C)?),
@@ -1177,7 +1174,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Data Sets…",
             ["Window", "Variables"],
             None,
-            "{path? | data? | dataBase64? | csv?, base?: folder} replace every dataset with the rows of a CSV, comma- or tab-separated, in UTF-16 (with a byte-order mark, or without one when at least half of its two-byte units hold a NUL byte and only one byte order reads a line break; any other file with NUL bytes is refused), UTF-8 or else Windows-1252 (header: one variable name per column, whatever its case; one row per dataset, named Data Set 1, 2… in file order). The document's variables and their bindings stay. A header that names no variable defines one, unbound: `#Name` defines a visibility variable, `@Name` defines an image variable, `%Name` defines a graph variable, and a header without a prefix defines a text variable. A `%Name` column's cells are paths of graph data files, each read as Graph Data's Import Data reads one (at most 1 MB; tab-separated when a line holds a tab, else comma-separated; UTF-16 by dataset.import's rule, else UTF-8, with bytes that aren't UTF-8 read as replacement characters; the first row holds the series labels and the first column the category labels) and kept as the data set's graph value, which applies as graph.setData applies it. The files are read at import. A relative path is taken from `base`, else from the folder of the CSV file at `path`; with neither, it is refused (an `@Name` column's relative paths are kept as they are and taken from the document's folder when a data set is selected). A path on another computer, or on a network share other than the one `base` or the CSV is on, a device and a URL other than a `file:` URL without a host are refused, as image variables' paths are, before anything is read. A file that is missing, can't be read or is larger than 1 MB, a file that gives a graph value longer than 256 KB, and `%` columns whose files and graph values hold more than 256 MB in all (each file counted once, each cell's value every time) refuse the import, naming the line and the column. A prefixed header whose name is a variable of another kind is refused, and so are two headers that name one variable and a header that would define a variable while the variables are locked. An import that leaves the variables and data sets as they were adds no undo step → {imported, names, defined, deletedDataSets}",
+            "{path? | data? | dataBase64? | csv?, base?: folder} replace every dataset with the rows of a CSV, in UTF-16 (with a byte-order mark, or without one when at least half of its two-byte units hold a NUL byte and only one byte order reads a line break; any other file with NUL bytes is refused), UTF-8 or else Windows-1252 (header: one variable name per column, whatever its case; one row per dataset, named Data Set 1, 2… in file order). The cells are separated as a first line `sep=;` says (a tab or an ASCII punctuation character other than a straight quote after `sep=`; the line is not a row); else by tabs when the header has a tab and no comma outside quotes, by semicolons when the header has a semicolon and no comma or tab outside quotes and one of the ten rows after it has a semicolon too, or there are no rows, and else by commas. A file whose lines each read as one comma-separated cell without a straight quote inside an unquoted one, the first naming an existing variable under the usual prefix rules, takes precedence over the semicolon guess and over a line such as `sep=;`, but not over `sep=` and a tab. A quote that never closes is an error. A decimal comma in a semicolon-separated file stays in its cell. The document's variables and their bindings stay. A header that names no variable defines one, unbound: `#Name` defines a visibility variable, `@Name` defines an image variable, `%Name` defines a graph variable, and a header without a prefix defines a text variable. A `%Name` column's cells are paths of graph data files, each read as Graph Data's Import Data reads one (at most 1 MB; separated as a first line `sep=;` says, else by semicolons when the first nonblank line and one of the next ten rows have semicolons outside quotes, or there are no data rows after such a first line, provided the first line has no comma outside quotes and no line has a tab outside quotes in the semicolon reading; a line of only semicolons counts as a header for unnamed series, and a value with a decimal comma is read with a decimal point. Otherwise, by tabs when a tab is outside quoted cells in both the tab and comma readings, else by commas; UTF-16 by dataset.import's rule, else UTF-8, with bytes that aren't UTF-8 read as replacement characters; the first row holds the series labels and the first column the category labels) and kept as the data set's graph value, which applies as graph.setData applies it. The files are read at import. A relative path is taken from `base`, else from the folder of the CSV file at `path`; with neither, it is refused (an `@Name` column's relative paths are kept as they are and taken from the document's folder when a data set is selected). A path on another computer, or on a network share other than the one `base` or the CSV is on, a device and a URL other than a `file:` URL without a host are refused, as image variables' paths are, before anything is read. A file that is missing, can't be read or is larger than 1 MB, a file that gives a graph value longer than 256 KB, and `%` columns whose files and graph values hold more than 256 MB in all (each file counted once, each cell's value every time) refuse the import, naming the line and the column. A prefixed header whose name is a variable of another kind is refused, and so are two headers that name one variable and a header that would define a variable while the variables are locked. An import that leaves the variables and data sets as they were adds no undo step → {imported, names, separator (the character between the cells), defined, deletedDataSets}",
             has_doc,
             dataset_import
         ),

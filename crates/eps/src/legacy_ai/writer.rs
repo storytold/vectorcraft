@@ -15,7 +15,7 @@ use super::{
     PERCEPTUAL_STOPS, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
-use crate::gradient_midpoints::{rounds_midpoints, written_midpoints};
+use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_run_colors};
 use crate::scene::{PATTERN_TILES, colorized_coverage, joined_page_pieces};
 use vectorcraft_doc::PatternDef;
 use vectorcraft_doc::open_fills::fills_only_closed;
@@ -42,6 +42,11 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
     #[cfg(test)]
     GRADIENT_COMPARISONS.with(|c| c.set(c.get() + 1));
     a == b
+}
+
+/// Whether `n` is a symbol instance, a live object or a distorted image, which is written as its art.
+fn written_as_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n) || n.is_distorted_image()
 }
 
 /// Whether `n` has opacity, a blending mode or an enabled opacity mask of its own.
@@ -100,6 +105,20 @@ fn scaled_stroke(st: &StrokeLayer, k: f64) -> StrokeLayer {
     s
 }
 
+/// Channel value `c` at opacity `a` over white.
+fn over(c: u8, a: u8) -> u8 {
+    ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a)) + 127) / 255) as u8
+}
+
+/// Color `c` at opacity `alpha` over the paper as `doc` shows it: a CMYK document puts down that much
+/// of the inks the color separates into, and an RGB one mixes the color with white.
+fn over_paper(doc: &Document, c: &Color, alpha: u8) -> [u8; 3] {
+    if doc.color_mode == ColorMode::Cmyk && (1..255).contains(&alpha) {
+        return vectorcraft_doc::inks::shown_rgb8(doc, &c.separated().tinted(f32::from(alpha) / 255.0));
+    }
+    vectorcraft_doc::inks::shown_rgb8(doc, c).map(|v| over(v, alpha))
+}
+
 /// A colorized image's coverage and alpha ([`colorized_coverage`]).
 type Coverage = Arc<vectorcraft_doc::DarknessAndAlpha>;
 
@@ -131,7 +150,7 @@ pub(super) struct Writer<'a> {
     /// The lock state the last `A` set.
     locked: bool,
     /// Symbols and live objects being written inside one another.
-    nest: u32,
+    pub(super) nest: u32,
     /// Pattern tiles being written inside one another ([`Self::tiles`]).
     pattern_depth: u32,
     /// What to do with hidden objects.
@@ -146,8 +165,9 @@ pub(super) struct Writer<'a> {
     in_hidden: bool,
     /// The fonts type is set in.
     pub(super) fonts: Vec<Font>,
-    /// The Standard Vertical Roman Alignment the last `Tv` set (it lasts into later text objects).
-    roman: bool,
+    /// The Standard Vertical Roman Alignment set by the last `TV`. It lasts into later text objects.
+    /// `None` means no `TV` has been written yet.
+    roman: Option<bool>,
     /// The operand of the last `Tg` ([`bind_repeat`]), 0 before one (it lasts into later text objects).
     bound: u8,
     /// The paragraph settings the last operators set (they last into later text objects).
@@ -222,7 +242,7 @@ impl<'a> Writer<'a> {
             hidden_art: vec![],
             in_hidden: false,
             fonts: vec![],
-            roman: false,
+            roman: None,
             bound: 0,
             settings: ParaSettings::default(),
             language: 0,
@@ -328,7 +348,10 @@ impl<'a> Writer<'a> {
 
     /// A top-level layer. False when it isn't a layer.
     pub(super) fn layer(&mut self, n: &Node) -> bool {
-        let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images } = &n.kind else { return false };
+        let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images, dim_all_art } = &n.kind else { return false };
+        if *template && *dim_all_art {
+            self.warn("A template layer's Dim All Art setting isn't saved in this older .ai format.");
+        }
         let (index, [r, g, b]) = ai_ops::layer_color(*color);
         let flag = |b: bool| u8::from(b);
         let name = self.layer_name(n.name.as_deref().unwrap_or("Layer"));
@@ -812,8 +835,9 @@ impl<'a> Writer<'a> {
     }
 
     /// Stroke `s` of `path` as a group of the art its brush draws. False, with nothing written, when
-    /// its library has no such brush, inside too many symbols and live objects, and when the art has more
-    /// than the file has room for ([`Self::brush_room`]).
+    /// its library has no such brush, inside too many symbols and live objects for all of the art, and when
+    /// the art has more than the file has room for ([`Self::brush_room`]). The symbols and live objects in it
+    /// count as the art they are written as.
     fn brush_art(&mut self, path: &PathData, s: &StrokeLayer) -> bool {
         if self.brush_room == 0 || s.brush.is_none() || self.nest >= MAX_NEST {
             return false;
@@ -834,15 +858,57 @@ impl<'a> Writer<'a> {
         if left == 0 {
             return false;
         }
-        self.brush_room = left - 1;
         if s.overprint && s.blend == BlendMode::Normal {
             pieces.iter_mut().for_each(vectorcraft_brush::mark_brush_overprints);
         }
         let pieces: Vec<Arc<Node>> = pieces.into_iter().map(Arc::new).collect();
+        let Some(room) = self.room_after_expanding(&pieces, left - 1) else { return false };
+        self.brush_room = room;
         self.nest += 1;
         self.group(&pieces, false, self.locked);
         self.nest -= 1;
         true
+    }
+
+    /// What [`Self::brush_room`] is once a stroke's `pieces` are written, with `left` after the pieces as
+    /// they are: less where they hold symbols or live objects, which are written as their art. `None` when
+    /// that art has more than there is room for, or when some of it would be left out for being too deep.
+    fn room_after_expanding(&self, pieces: &[Arc<Node>], left: usize) -> Option<usize> {
+        let mut expands = false;
+        pieces.iter().for_each(|piece| piece.walk(&mut |n| expands |= written_as_art(n)));
+        if !expands {
+            return Some(left);
+        }
+        let mut seen = std::collections::HashSet::new();
+        if !pieces.iter().all(|piece| self.nests_whole(piece, (self.nest + 1, false), &mut seen)) {
+            return None;
+        }
+        // One tile of the pieces has the size of their art.
+        let def = PatternDef::new("Brush art", pieces.to_vec());
+        let mut work = TileWork::with_limit(self.brush_room);
+        self.reserve_tiles(&mut work, &def, self.to_art, 1).then(|| work.left().min(left))
+    }
+
+    /// Whether all of the art that [`Self::node`] writes of `n`, inside `nest` symbols and live objects, is
+    /// within [`MAX_NEST`]. In a live object (`live`), the live objects are written with it, no deeper.
+    /// `seen` holds the symbols looked at, by name, each with how deep its art is.
+    fn nests_whole<'d>(&'d self, n: &'d Node, (nest, live): (u32, bool), seen: &mut std::collections::HashSet<(&'d str, u32)>) -> bool {
+        if n.opacity.is_nan() || n.opacity <= 0.0 {
+            return true;
+        }
+        let instance = if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol) } else { None };
+        let expands = instance.is_some() || (!live && written_as_art(n));
+        if expands && nest >= MAX_NEST {
+            return false;
+        }
+        let inside = nest + u32::from(expands);
+        if let Some(symbol) = instance {
+            let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol) else { return true };
+            // Art seen at this depth already was within the limit, or the search would have ended.
+            return !seen.insert((sym.name.as_str(), inside)) || self.nests_whole(&sym.art, (inside, false), seen);
+        }
+        let hidden = self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit);
+        n.children().into_iter().flatten().filter(|c| hidden || c.visible).all(|c| self.nests_whole(c, (inside, live || expands), seen))
     }
 
     /// One fill or stroke of a path as an object of its own, a brushed stroke as its brush's art
@@ -946,7 +1012,15 @@ impl<'a> Writer<'a> {
     /// that a text object can't hold ([`Self::text`]), with its characters' strokes made for the size
     /// they are drawn at ([`Self::run_art`]).
     fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
-        let placed = self.to_art * paint_xf;
+        let mut work = std::mem::take(&mut self.tile_work);
+        let fits = self.reserve_tiles(&mut work, def, self.to_art * paint_xf, count);
+        self.tile_work = work;
+        fits
+    }
+
+    /// Whether `work` has room for `count` tiles of `def` drawn under `placed` ([`Self::tiles_fit`]), which
+    /// are then taken off it.
+    fn reserve_tiles(&self, work: &mut TileWork, def: &PatternDef, placed: Affine, count: usize) -> bool {
         let writer = TileWriter {
             guides: true,
             stroke_outlines: stroke::placed_width_scale(placed).is_none(),
@@ -965,7 +1039,7 @@ impl<'a> Writer<'a> {
             let ((brush, st), path) = (brushes.resolved_stroke(doc, st)?, path?);
             Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, &st, left))
         };
-        self.tile_work.reserve_typed(doc, def, count, writer, &mut brush_art, &mut |n, t| {
+        work.reserve_typed(doc, def, count, writer, &mut brush_art, &mut |n, t| {
             if writable(doc, t) { n.type_path_shape().map(TypePieces::from) } else { type_as_outlines(n, t, writer.type_strokes) }
         })
     }
@@ -1237,13 +1311,14 @@ impl<'a> Writer<'a> {
             return self.gradient(&p, bounds);
         }
         // Midpoints off center drawn with straight mixes: stops of their own.
-        if let std::borrow::Cow::Owned(gradient) = written_midpoints(&g.gradient, self.doc) {
+        if let std::borrow::Cow::Owned(gradient) = written_midpoints(&g.gradient, self.doc, false) {
             return self.gradient(&GradientPaint { gradient, ..g.clone() }, bounds);
         }
         // A gradient that repeats or reflects (the format's gradients pad past their ends): its
         // stops repeated as many times as `bounds` needs, in a definition of its own, no more
         // stops than the reader reads.
-        if let Some(padded) = g.gradient.padded_within(&g.resolve(bounds), bounds, crate::import::MAX_GRADIENT_STOPS) {
+        if let Some(padded) = g.gradient.padded_in(&g.resolve(bounds), bounds, crate::import::MAX_GRADIENT_STOPS, written_run_colors(self.doc, false))
+        {
             self.warn(if padded.capped { SPREAD_CAPPED } else { SPREAD });
             let geom = padded.geom;
             let p = GradientPaint { gradient: padded.gradient, geom: Some(geom), angle: geom.angle_deg(), swatch: None, ..g.clone() };
@@ -1253,7 +1328,11 @@ impl<'a> Writer<'a> {
         // repeated along the vector, padding past it.
         if g.gradient.is_spread() {
             self.warn(SPREAD_CAPPED);
-            let p = GradientPaint { gradient: g.gradient.unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned(), swatch: None, ..g.clone() };
+            let p = GradientPaint {
+                gradient: g.gradient.unrolled_in(crate::import::MAX_GRADIENT_STOPS, written_run_colors(self.doc, false)).into_owned(),
+                swatch: None,
+                ..g.clone()
+            };
             return self.gradient(&p, bounds);
         }
         // One with stops that mix a spot ink with process inks: those stops in process colors, which
@@ -1449,6 +1528,8 @@ impl<'a> Writer<'a> {
             self.line(&if sp.closed { op.to_string() } else { op.to_ascii_uppercase() });
         }
         self.line("TP");
+        // Empty runs never reach char_style. A run with a paragraph break does.
+        let needs_initial_roman = self.roman.is_none() && t.runs.iter().any(|run| run.style.standard_vertical_roman && !run.text.is_empty());
         let mut para = 0usize;
         let mut para_start = true;
         // The attributes of the paragraph written last: paragraphs may share them.
@@ -1470,7 +1551,7 @@ impl<'a> Writer<'a> {
                     self.paragraph(p, last.replace(p));
                     para_start = false;
                 }
-                self.char_style(&run.style, t.para_at(para), &font, run_japanese);
+                self.char_style(&run.style, t.para_at(para), &font, run_japanese, needs_initial_roman);
                 // Whether the font the last `Tf` set is the Japanese form.
                 let mut japanese = run_japanese;
                 // The space before a line's first character, kerning before it (§15.4.6.1).
@@ -1527,7 +1608,7 @@ impl<'a> Writer<'a> {
         {
             let p = t.para_at(para);
             self.paragraph(p, last);
-            self.char_style(&run.style, p, &font_of(&run.style), in_japanese(&shown_text(run)));
+            self.char_style(&run.style, p, &font_of(&run.style), in_japanese(&shown_text(run)), needs_initial_roman);
         }
         if self.kumi {
             self.line("0 TY");
@@ -1618,11 +1699,12 @@ impl<'a> Writer<'a> {
     }
 
     /// A run's character attributes and paint style: `Tr`, its fill and stroke, `Tf`, `Ts`, `Tz`,
-    /// `Tt`, `TA`, and the leading with the space before its paragraph, `Tl`; then `Tv`, `TY` and
+    /// `Tt`, `TA`, and the leading with the space before its paragraph, `Tl`; then `TV`, `TY` and
     /// `XL` where Standard Vertical Roman Alignment, Tate-chu-yoko or the language changes (a language
-    /// without a number is written as the default one). `japanese`: the font `font` ([`font_of`]) is
-    /// set in its Japanese form.
-    fn char_style(&mut self, st: &CharStyle, p: &ParaStyle, font: &(String, bool, f64, f64), japanese: bool) {
+    /// without a number is written as the default one). A text object with the alignment mark on
+    /// some characters also writes `1 TV` before characters without it that come first.
+    /// When `japanese` is true, `font` ([`font_of`]) is set in its Japanese form.
+    fn char_style(&mut self, st: &CharStyle, p: &ParaStyle, font: &(String, bool, f64, f64), japanese: bool, needs_initial_roman: bool) {
         let fill = !st.fill.is_none();
         let stroke = st.has_stroke();
         let render = match (fill, stroke) {
@@ -1653,9 +1735,10 @@ impl<'a> Writer<'a> {
         let leading = st.leading.unwrap_or_else(|| p.justification.auto_leading_for(st.size));
         ps::push_nums(&mut self.body, &[finite(leading, size * 1.2), finite(p.space_before, 0.0)]);
         self.line("Tl");
-        if st.standard_vertical_roman != self.roman {
-            self.roman = st.standard_vertical_roman;
-            self.line(if self.roman { "1 Tv" } else { "0 Tv" });
+        let roman = st.standard_vertical_roman;
+        if self.roman != Some(roman) && (roman || self.roman.is_some() || needs_initial_roman) {
+            self.roman = Some(roman);
+            self.line(if roman { "0 TV" } else { "1 TV" });
         }
         if st.tate_chu_yoko != self.kumi {
             self.kumi = st.tate_chu_yoko;
@@ -1851,8 +1934,6 @@ impl<'a> Writer<'a> {
         let [x0, y0, x1, y1] = window;
         let m = self.to_art * xf * fit * Affine::translate((f64::from(x0), f64::from(y0))) * flip;
         let (w, h) = (x1 - x0, y1 - y0);
-        // Over white.
-        let over = |c: u8, a: u8| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a)) + 127) / 255) as u8;
         if let Some((paint, overprint, opaque, coverage)) = coverage {
             let alpha = coverage.3.as_ref().map(|alpha| ai_ops::window_samples(alpha, img.width(), 1, window));
             let coverage = ai_ops::window_samples(&coverage.2, img.width(), 1, window);
@@ -1874,25 +1955,18 @@ impl<'a> Writer<'a> {
             if overprint || matches!(self.ink(paint), Ink::Spot { .. }) {
                 self.warn(IMAGE_INK);
             }
-            let rgb = paint.color().map_or([0; 3], |c| c.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
-            let mut tints = [None; 256];
+            let color = paint.color().unwrap_or(Color::gray(1.0));
+            // The color each pair of a tint and an alpha shows, worked out once.
+            let mut shown = vec![None; 1 << 16];
             let samples: Vec<u8> = coverage
                 .iter()
                 .enumerate()
                 .flat_map(|(i, &a)| {
-                    if opaque {
-                        // `a` is how dark the stored pixel is. Scale the source inks before
-                        // converting, once per darkness level, then flatten the color over paper.
-                        let tinted = *tints[usize::from(a)].get_or_insert_with(|| {
-                            paint
-                                .color()
-                                .map_or([0; 3], |c| c.tinted(f32::from(a) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
-                        });
-                        let alpha = alpha.as_ref().and_then(|alpha| alpha.get(i)).copied().unwrap_or(255);
-                        tinted.map(|c| over(c, alpha))
-                    } else {
-                        rgb.map(|c| over(c, a))
-                    }
+                    // `a` of an opaque image is how dark the stored pixel is: the source inks are
+                    // scaled by it before they are converted.
+                    let (tint, alpha) = if opaque { (a, alpha.as_ref().and_then(|alpha| alpha.get(i)).copied().unwrap_or(255)) } else { (255, a) };
+                    *shown[usize::from(tint) * 256 + usize::from(alpha)]
+                        .get_or_insert_with(|| over_paper(self.doc, &color.tinted(f32::from(tint) / 255.0), alpha))
                 })
                 .collect();
             // An opaque image loses only the alpha of its own pixels, if they have any.

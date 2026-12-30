@@ -172,7 +172,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui, options: bool, 
         Row::new().fit_rank(rank::DETAIL).show(ui, |ui, _| {
             Divider::vertical().show(ui);
             if icon_button(ui, "dc-artboard-options", tl!("Artboard Options"), true) {
-                app.run("tool.options", json!({"tool": "artboard"})).ok();
+                super::run_or_report(app, "tool.options", json!({"tool": "artboard"}));
             }
             if icon_button(ui, "dc-rearrange", tl!("Rearrange All Artboards"), n > 1) {
                 open_rearrange(app);
@@ -218,7 +218,7 @@ pub(crate) fn move_art(app: &VectorcraftApp) -> bool {
 
 /// The Fill list of an artboard (Properties › Artboards › Fill, Artboard Options): no background
 /// color, White and Black.
-pub(crate) const FILLS: [&str; 3] = ["None", "White", "Black"];
+pub(crate) const FILLS: [&str; 3] = [tl_later!("None"), tl_later!("White"), tl_later!("Black")];
 
 /// The background colors [`FILLS`] stand for in the active document.
 pub(crate) fn fill_colors(app: &VectorcraftApp) -> [Option<Color>; 3] {
@@ -277,8 +277,8 @@ pub(crate) fn deletable(app: &VectorcraftApp, n: usize) -> Vec<usize> {
     picked(app, n).into_iter().filter(|i| !locked(i)).collect()
 }
 
-/// The artboards a name typed in artboard `i`'s row's name field goes to: the selected artboards
-/// ([`picked`]) when `i` is one of them, else `i` alone. Locked artboards are renamed too.
+/// The artboards a change to artboard `i` goes to where a dialog or Properties changes several at once: the selected
+/// artboards ([`picked`]) when `i` is one of them, else `i` alone, locked artboards included.
 pub(crate) fn renamed_with(app: &VectorcraftApp, i: usize) -> Vec<usize> {
     let all = picked(app, app.session.active().map_or(0, |d| d.doc.artboards.len()));
     if all.contains(&i) { all } else { vec![i] }
@@ -477,6 +477,20 @@ fn select_several(app: &mut VectorcraftApp, mut keys: Vec<usize>, n: usize) {
     }
     keys.insert(0, active);
     app.session.set_tool_option("selected", &json!(keys));
+}
+
+/// The list went to the row of artboard `i` (of `n`): it becomes the active artboard. When it is one of several the
+/// Artboard tool has selected, they all stay selected: a press on such a row, its menu and its name field act on all
+/// of them, and a click that ends there reports the row as the only one picked.
+fn go_to(app: &mut VectorcraftApp, i: usize, n: usize) {
+    let mut all = tool_selection(app, n);
+    if all.len() > 1 && all.contains(&i) {
+        all.retain(|j| *j != i);
+        all.push(i);
+        select_several(app, all, n);
+    } else {
+        select(app, i);
+    }
 }
 
 /// Choose the Artboard tool when another is in use.
@@ -738,7 +752,7 @@ pub(crate) fn apply(app: &mut VectorcraftApp, events: Vec<PageListEvent>) {
         .collect();
     for event in events {
         match event {
-            PageListEvent::Go(row) if !chosen.contains(&row) => select(app, row),
+            PageListEvent::Go(row) if !chosen.contains(&row) => go_to(app, row, n),
             PageListEvent::Selection(SelectionChange::Set(keys)) if keys.len() > 1 => select_several(app, keys, n),
             PageListEvent::Selection(SelectionChange::Set(keys)) => {
                 if let Some(&row) = keys.first() {
@@ -749,10 +763,11 @@ pub(crate) fn apply(app: &mut VectorcraftApp, events: Vec<PageListEvent>) {
                 use_artboard_tool(app);
                 toggle(app, row, n);
             }
-            PageListEvent::Rename { row, text, .. } => {
+            // The rows selected when the field opened: a click on another row that ends the rename selects that row first.
+            PageListEvent::Rename { rows, text, .. } => {
                 let text = text.trim();
                 if !text.is_empty() {
-                    rename(app, &renamed_with(app, row), text).ok();
+                    rename(app, &rows, text).ok();
                 }
             }
             PageListEvent::Reorder(edit) => reorder(app, &edit),
@@ -761,13 +776,13 @@ pub(crate) fn apply(app: &mut VectorcraftApp, events: Vec<PageListEvent>) {
             }
             PageListEvent::New { duplicate: Some(row), .. } => duplicate(app, row),
             PageListEvent::New { options: true, .. } => {
-                app.run("ui.newArtboard", json!({})).ok();
+                super::run_or_report(app, "ui.newArtboard", json!({}));
             }
             PageListEvent::New { .. } => add_new(app),
             PageListEvent::Delete(_) => delete_selected(app),
             PageListEvent::Options(row) => {
                 select(app, row);
-                app.run("tool.options", json!({"tool": "artboard"})).ok();
+                super::run_or_report(app, "tool.options", json!({"tool": "artboard"}));
             }
             PageListEvent::Fit(row) => {
                 app.run("view.goToArtboard", json!({"index": row})).ok();
@@ -790,7 +805,7 @@ fn reorder(app: &mut VectorcraftApp, edit: &EditEvent<craft::ui::contract::Reord
 
 /// Open Rearrange All Artboards (#681).
 pub(crate) fn open_rearrange(app: &mut VectorcraftApp) {
-    app.run("ui.menuDialog", json!({ "command": "artboard.rearrange" })).ok();
+    super::run_or_report(app, "ui.menuDialog", json!({ "command": "artboard.rearrange" }));
 }
 
 /// Open Rearrange for the selected artboards ([`picked`]), whose OK waits for a click on the
