@@ -47,6 +47,7 @@ use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc};
 
 mod hidden;
 mod inline;
+mod instance_images;
 mod lost;
 mod masks;
 mod members;
@@ -326,7 +327,7 @@ pub(crate) fn contour_warnings(before: (usize, usize)) -> impl Iterator<Item = &
 }
 
 /// What baking has left out on this thread so far, for [`left_out_warnings`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct LeftOut {
     /// [`effects::group_effects_left_out`].
     group_effects: u64,
@@ -2175,13 +2176,8 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     if !imaged(n, which) {
         return Some(walk_members(out, n, report));
     }
-    if let Some(mut g) = placed_symbol(out, n, report.clips) {
-        // The canvas draws an instance with effects as one element, whose parts do not take the knockout
-        // of the group around it.
-        if g.knocks_out(report.knocked_out) {
-            g.knockout = Knockout::Off;
-        }
-        return Some(report.in_instance(n.id, |report| walk(out, &g, report)).unwrap_or(g));
+    if let Some(prepared) = instance_images::prepared(out, n, report) {
+        return Some(prepared);
     }
     let settled = with_taken_knockout(n, report.knocked_out);
     let n = &*settled;
@@ -2211,7 +2207,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     let mut v = n.clone();
     strip_raster(&mut v, false);
     let mut m = if below {
-        let images = below_images(out, n, report.stored, report.shadow_cache.as_mut())?;
+        let images = instance_images::shared(out, report, |out, report| below_images(out, n, report.stored, report.shadow_cache.as_mut()))?;
         report.record_lost(n, undecoded);
         if report.svg_previews.is_some() {
             report.record_svg_previews(out, &effect_source(n), &images);
@@ -2223,7 +2219,10 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         lay_below(out, &mut m, images, report.knocked_out);
         m
     } else {
-        let image = raster_image_as(out, n, false, false, report.stored, None, Some(report))?;
+        let make = |out: &mut Document, report: &mut FlattenReport| {
+            raster_image_as(out, n, false, false, report.stored, None, Some(report)).map(|image| vec![image])
+        };
+        let image = instance_images::shared(out, report, make)?.pop()?;
         report.record_lost(n, undecoded);
         report.record(out, n, &image);
         // An image with a blend mode of its own keeps it ([`replace_with_image`]).
