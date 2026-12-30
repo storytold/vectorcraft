@@ -26,7 +26,7 @@ use crate::GeomContext;
 use crate::distort::TransformOptions;
 use crate::geometry::Budget;
 use crate::reshape::{
-    ReshapedInstances, applied_own_effects, art_cost, art_stage_maps_within, as_art, copied_container_raster_at, has_own_effects_art,
+    ReshapedInstances, applied_own_effects, art_cost, art_stage_maps_within, as_art, copied_container_raster_at, flag_pieces, has_own_effects_art,
     has_painted_type_frame, has_transform_art, image_alone, images_copies, keep_outlined_stroke, later_effects_of, leaf_geometry, only_path,
     own_image_group, places_art_images, places_no_image, places_own_image, reshape_path_alone, with_attributes,
 };
@@ -603,6 +603,7 @@ pub(crate) fn reshaped_images_art(doc: Option<&Document>, n: &Node, member: &Mem
         let [image] = group.children()?.as_slice() else { return None };
         let images = reshaped_images_of(doc, image, left, member)?;
         *group.children_mut()? = images;
+        flag_pieces(&mut group);
         Some(group)
     })
 }
@@ -922,6 +923,7 @@ fn images_in(doc: Option<&Document>, n: &Node, left: &mut Room) -> Option<Node> 
         }
     }
     *group.children_mut()? = made;
+    flag_pieces(&mut group);
     keep_outlined_stroke(&n.appearance, &mut group);
     Some(group)
 }

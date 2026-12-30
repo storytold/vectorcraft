@@ -1250,6 +1250,26 @@ fn a_placed_image_is_told_from_the_members_of_a_blend_step() {
     assert_eq!(told, [false, false]);
 }
 
+/// The images that an effect of a group reshapes, and what else their object paints, are still pieces of that
+/// object, with an id and with the id 0 that all objects of a blend step have.
+#[test]
+fn the_reshaped_images_of_a_blend_step_are_pieces_of_their_object() {
+    let mut doc = Document::new(400.0, 400.0);
+    doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(square(900, vec![])) });
+    let turned = [fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))];
+    let grown = fx("path.offsetPath", json!({"offset": 2}));
+    for (around, id) in [(6, 5), (0, 0)] {
+        let on_fills = Node { id: NodeId(id), ..filled(vec![vec![grown.clone()], turned.to_vec()], vec![]) };
+        let instance = Node { id: NodeId(id), ..instance_of("Mark", &turned) };
+        for (what, n, pieces) in [("two fills", on_fills, 2), ("an instance", instance, 1)] {
+            let art = crate::drawn_container(Some(&doc), &group(around, vec![n], vec![grown.clone()])).unwrap();
+            let [drawn] = &art.children().unwrap()[..] else { panic!("{what} with the id {id}: one group") };
+            let told: Vec<bool> = drawn.children().unwrap().iter().map(|c| crate::is_piece_of(drawn, c)).collect();
+            assert_eq!(told, vec![true; pieces], "{what} with the id {id}");
+        }
+    }
+}
+
 /// A Warp with `strokeBounds` after a Transform effect that makes copies measures the lines of the crop
 /// marks of each copy, for a symbol instance and for a group, with an id and with the id 0. It leaves out
 /// the strokes of what the symbol and the group hold.

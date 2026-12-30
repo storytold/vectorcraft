@@ -8141,6 +8141,13 @@ fn flag_piece(piece: &mut Node) {
     }
 }
 
+/// [`flag_piece`] for each member of `group`, which holds the art of one object.
+pub(crate) fn flag_pieces(group: &mut Node) {
+    if group.id == NodeId(0) {
+        group.children_mut().into_iter().flatten().for_each(|piece| flag_piece(Arc::make_mut(piece)));
+    }
+}
+
 /// Is `c`, a member of `group`, a piece of the one object that `group` holds the art of, such as an image
 /// in a [`placed_image_group`]? A piece has the id of the object, and so has `group`. The members of a
 /// group with the id 0 can have that id too, so there a flag tells the piece.
@@ -8609,11 +8616,8 @@ fn draws_item(n: &Node, item: &AppearanceItem) -> bool {
 /// the object's own Transform effect copies, which each copy paints together.
 pub fn item_image_group(n: &Node) -> Option<Node> {
     let (around, pieces) = item_image_pieces(n)?;
-    let mut members = pieces.finish()?;
-    if n.id == NodeId(0) {
-        members.iter_mut().for_each(|piece| flag_piece(Arc::make_mut(piece)));
-    }
-    let mut group = Node::group(n.id, members);
+    let mut group = Node::group(n.id, pieces.finish()?);
+    flag_pieces(&mut group);
     group.appearance.effects = around;
     Some(with_attributes(dressed_keeping_effects(group, n), n))
 }
