@@ -1327,12 +1327,9 @@ pub(crate) fn active_paint(app: &VectorcraftApp) -> Paint {
     if app.session.fill_active { f } else { s }
 }
 
-/// A command's label and its current shortcut in this window, as a tool's tip names its key.
+/// A command's label and its current shortcuts in this window, as a tool's tip names its keys.
 fn with_key(ctx: &egui::Context, label: &str, id: &str) -> String {
-    match craft::ui::runtime::commands::chord(ctx, &crate::keymap::command_of(id)) {
-        Some(chord) => format!("{label} ({})", chord.display(crate::keymap::platform())),
-        None => label.to_owned(),
-    }
+    crate::keymap::with_keys(label, &craft::ui::runtime::commands::chords(ctx, &crate::keymap::command_of(id)))
 }
 
 /// The two wells and the Swap and Default buttons, with their current keys and the wells' double-click action.
