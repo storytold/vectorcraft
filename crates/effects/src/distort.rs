@@ -384,7 +384,7 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
     if !TransformOptions::of(p).objects {
         return (Affine::IDENTITY, 0);
     }
-    (transform_affine(b, p, seed), num(p, "copies", 0.0).clamp(0.0, 1000.0) as usize)
+    (transform_affine(b, p, seed), vectorcraft_doc::random_transform::copies(p))
 }
 
 /// The one transformation of the Transform effect with params `p` on an object of bounds `b`
@@ -524,7 +524,7 @@ pub fn transform_growth(effects: &[vectorcraft_doc::Effect], seed: Option<u64>) 
         };
         // Each copy applies the map once more to the last, and the object stays. The copies stop before
         // one grows more than `most` times.
-        let copies = if options.objects { num(&p, "copies", 0.0).clamp(0.0, 1000.0) as i32 } else { 0 };
+        let copies = vectorcraft_doc::random_transform::copies(&p) as i32;
         let grown = |by: f64, most: f64| if copies > 0 { by.max(1.0).powi(copies).min(most) } else { by };
         // With Transform Objects off, a map that flattens leaves the strokes as they are.
         let scaled = options.strokes && (options.objects || strokes > 0.0);

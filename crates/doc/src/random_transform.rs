@@ -52,6 +52,12 @@ pub fn flag(p: &Value, key: &str, default: bool) -> bool {
     }
 }
 
+/// How many copies the Transform effect with params `p` makes, at most 1,000. It makes none with its
+/// Transform Objects option off.
+pub fn copies(p: &Value) -> usize {
+    if flag(p, "objects", true) { num(p, "copies", 0.0).clamp(0.0, 1000.0) as usize } else { 0 }
+}
+
 /// Deterministic hash noise in [-1, 1] for (seed, a, b, c).
 pub fn noise(seed: u64, a: u64, b: u64, c: u64) -> f64 {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ a.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ b.wrapping_mul(0x94D0_49BB_1331_11EB) ^ c;
@@ -389,6 +395,22 @@ mod tests {
         let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
         n.appearance.effects = effects;
         n
+    }
+
+    /// Text counts as the number it holds, and part of a copy is none.
+    #[test]
+    fn a_transform_makes_its_whole_copies_with_objects_on() {
+        for (params, want) in [
+            (json!({"copies": 3}), 3),
+            (json!({"copies": "3"}), 3),
+            (json!({"copies": 0.5}), 0),
+            (json!({"copies": -2}), 0),
+            (json!({"copies": 1e9}), 1000),
+            (json!({"copies": 3, "objects": false}), 0),
+            (json!({}), 0),
+        ] {
+            assert_eq!(copies(&params), want, "{params}");
+        }
     }
 
     /// Each value becomes the object's share of it, the scales' shares changed over where the effect

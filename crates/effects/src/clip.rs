@@ -753,8 +753,8 @@ fn reads_strokes(e: &vectorcraft_doc::Effect) -> bool {
 /// its geometry as it was. A Transform effect that makes copies leaves those of the original as they
 /// are.
 fn restyle(shape: &mut Node, mut effects: Vec<vectorcraft_doc::Effect>) {
-    let copies = |e: &vectorcraft_doc::Effect| e.params.get("copies").and_then(serde_json::Value::as_f64).is_some_and(|c| c > 0.0);
-    effects.retain(|e| e.visible && crate::is_geometry(&e.id) && !(e.id == "distort.transform" && copies(e)));
+    let copies = |e: &vectorcraft_doc::Effect| e.id == "distort.transform" && vectorcraft_doc::random_transform::copies(&e.params) > 0;
+    effects.retain(|e| e.visible && crate::is_geometry(&e.id) && !copies(e));
     let mut around = Node::group(shape.id, vec![std::sync::Arc::new(shape.clone())]);
     around.appearance.effects = effects;
     let art = crate::group::evaluate_container(None, &around);
@@ -2341,6 +2341,32 @@ pub fn intersect(regions: &[(BezPath, FillRule)]) -> BezPath {
     }
     let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
     craft_pathops::boolean_n(&refs, |inside| inside.len() == refs.len()).to_bezpath()
+}
+
+#[cfg(test)]
+mod restyle_tests {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Effect, NodeId};
+
+    use super::*;
+
+    /// A shape keeps the stroke of the original when a Transform effect with Scale Strokes & Effects on makes
+    /// copies, whether the effect holds their number as a number or as text. Without copies, or with only a
+    /// part of one, the stroke is scaled.
+    #[test]
+    fn a_transform_scales_the_stroke_unless_it_makes_copies() {
+        let width = |copies: serde_json::Value| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 2.0);
+            let mut shape = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look);
+            let params = serde_json::json!({"scaleH": 200, "scaleV": 200, "strokes": true, "copies": copies});
+            restyle(&mut shape, vec![Effect { id: "distort.transform".into(), params, visible: true }]);
+            shape.appearance.stroke().unwrap().width
+        };
+        for (copies, want) in [(serde_json::json!(1), 2.0), ("1".into(), 2.0), (serde_json::json!(0), 4.0), (serde_json::json!(0.5), 4.0)] {
+            let found = width(copies.clone());
+            assert!((found - want).abs() < 1e-6, "{copies}: {found}");
+        }
+    }
 }
 
 #[cfg(test)]

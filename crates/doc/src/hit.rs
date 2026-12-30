@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -921,15 +922,87 @@ const DRAWN_KEPT: usize = 4096;
 /// with the document until either changes.
 const DRAWN_SOURCES_KEPT: usize = 8 * LIVE_KEPT_SIZE;
 
+/// An object whose drawn art is kept ([`drawn_key`]): the placement it is tested in ([`Placement`]) and its
+/// id. The art of a symbol has the same ids in every instance.
+type DrawnKey = (u64, NodeId);
+
+thread_local! {
+    /// The placement of the art being tested: 0 in the document itself ([`Placement`]).
+    static PLACEMENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The objects without an id of their own in the copy being tested ([`Placement::copy`]), by their
+    /// address, with their position in it.
+    static COPY_PARTS: RefCell<HashMap<*const Node, usize>> = RefCell::default();
+}
+
+/// The key that the drawn art of `n` is kept under. The objects that a live object draws all have the id 0,
+/// so in a copy the key also holds the position of the object in it.
+fn drawn_key(n: &Node) -> DrawnKey {
+    let part = if n.id == NodeId(0) { COPY_PARTS.with_borrow(|parts| parts.get(&std::ptr::from_ref(n)).copied()) } else { None };
+    (part.map_or_else(|| PLACEMENT.get(), Placement::key), n.id)
+}
+
+/// While a guard lives, the art tested is that of one instance of a symbol or one copy of a live object,
+/// inside the placement around it, and the drawn art of its objects is kept apart from that of the same
+/// objects placed elsewhere ([`DrawnKey`]). The key comes from the ids and the positions of what places the
+/// art, so an instance keeps it while it moves.
+struct Placement {
+    was: u64,
+    parts: HashMap<*const Node, usize>,
+}
+
+impl Placement {
+    /// The key of the placement that `part` makes inside the one being tested.
+    fn key(part: impl Hash) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (PLACEMENT.get(), part).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn enter(key: u64) -> Self {
+        Self::enter_copy(key, HashMap::new())
+    }
+
+    fn enter_copy(key: u64, parts: HashMap<*const Node, usize>) -> Self {
+        Self { was: PLACEMENT.replace(key), parts: COPY_PARTS.replace(parts) }
+    }
+
+    /// The guard for `copy`, the one at `index` of the copies that live object `source` draws.
+    fn copy(source: &Node, index: usize, copy: &Node) -> Self {
+        let mut parts = HashMap::new();
+        if holds_keyed(copy) {
+            copy.walk(&mut |c| {
+                if c.id == NodeId(0) {
+                    let position = parts.len();
+                    parts.insert(std::ptr::from_ref(c), position);
+                }
+            });
+        }
+        Self::enter_copy(Self::key((drawn_key(source), index)), parts)
+    }
+
+    /// The guard for the painted path of type `n` ([`Node::type_path_shape`]), which has the id of `n`,
+    /// when that does not tell it from the paths of other type.
+    fn type_path(n: &Node) -> Option<Self> {
+        (n.id == NodeId(0)).then(|| Self::enter(Self::key(drawn_key(n))))
+    }
+}
+
+impl Drop for Placement {
+    fn drop(&mut self) {
+        PLACEMENT.set(self.was);
+        COPY_PARTS.set(std::mem::take(&mut self.parts));
+    }
+}
+
 /// The boxes of the drawn art of the objects measured on a thread, and the latest of that art. Art is
 /// let go before its box is: an object away from the pointer needs only the box.
 #[derive(Default)]
 struct DrawnStore {
-    boxes: HashMap<NodeId, KeptBox>,
+    boxes: HashMap<DrawnKey, KeptBox>,
     /// The sum of the sizes of the objects in `boxes`.
     sources: usize,
     /// The art of objects in `boxes` (none, or one object each) and its size ([`art_size`]).
-    art: HashMap<NodeId, (Rc<Vec<Node>>, usize)>,
+    art: HashMap<DrawnKey, (Rc<Vec<Node>>, usize)>,
     /// The sum of the sizes in `art`. Without the last art kept, it is [`LIVE_KEPT_SIZE`] at most.
     size: usize,
 }
@@ -937,15 +1010,16 @@ struct DrawnStore {
 impl DrawnStore {
     /// Keep `kept` as the box of object `id`, and `art` as its art. Other boxes and other art make
     /// room for them first. The art of an object that alone is larger than [`LIVE_KEPT_SIZE`] stays
-    /// until the next art is kept.
-    fn keep(&mut self, id: NodeId, kept: KeptBox, art: Rc<Vec<Node>>) {
+    /// until the next art is kept. The art of instances and copies ([`Placement`]) goes before that of the
+    /// document's own objects, which a repeat with many copies would push out otherwise.
+    fn keep(&mut self, id: DrawnKey, kept: KeptBox, art: Rc<Vec<Node>>) {
         self.remove(id);
         while self.boxes.len() >= DRAWN_KEPT || self.sources > DRAWN_SOURCES_KEPT {
-            let Some(other) = self.boxes.keys().next().copied() else { break };
+            let Some(other) = Self::to_drop(&self.boxes) else { break };
             self.remove(other);
         }
         while self.size > LIVE_KEPT_SIZE {
-            let Some(other) = self.art.keys().next().copied() else { break };
+            let Some(other) = Self::to_drop(&self.art) else { break };
             self.let_art_go(other);
         }
         let size = art_size(&art);
@@ -955,8 +1029,13 @@ impl DrawnStore {
         self.boxes.insert(id, kept);
     }
 
+    /// The entry of `kept` that makes room for another one: one of an instance or a copy if there is one.
+    fn to_drop<T>(kept: &HashMap<DrawnKey, T>) -> Option<DrawnKey> {
+        kept.keys().find(|(placement, _)| *placement != 0).or_else(|| kept.keys().next()).copied()
+    }
+
     /// Let the box and the art of object `id` go.
-    fn remove(&mut self, id: NodeId) {
+    fn remove(&mut self, id: DrawnKey) {
         self.let_art_go(id);
         if let Some(old) = self.boxes.remove(&id) {
             self.sources = self.sources.saturating_sub(old.of.size);
@@ -964,7 +1043,7 @@ impl DrawnStore {
     }
 
     /// Let the art of object `id` go. Its box stays.
-    fn let_art_go(&mut self, id: NodeId) {
+    fn let_art_go(&mut self, id: DrawnKey) {
         if let Some((_, size)) = self.art.remove(&id) {
             self.size = self.size.saturating_sub(size);
         }
@@ -1104,6 +1183,20 @@ fn may_be_reshaped(symbols: &SymbolBoxes, n: &Node) -> bool {
     DRAWN_ART.get().is_some() && !DRAWN_OFF.get() && evaluates(n) && draws_effects(symbols, n)
 }
 
+/// Can `n` be or hold an object whose drawn art is kept under a key ([`drawn_key`]), or whose key those of
+/// other objects are made from: one with a visible effect, a compound shape, a symbol instance, or type with
+/// a painted path?
+fn holds_keyed(n: &Node) -> bool {
+    let keyed = |c: &Node| match &c.kind {
+        NodeKind::SymbolInstance { .. } => true,
+        NodeKind::Text(t) if t.type_path_paint.is_some() => true,
+        _ => c.is_compound_shape() || has_own_effects(c),
+    };
+    DRAWN_ART.get().is_some()
+        && !DRAWN_OFF.get()
+        && n.try_walk(&mut |c| if keyed(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+}
+
 /// The box of the art object `n` draws with the geometry effects in it applied ([`set_drawn_art`]),
 /// `None` when they can't change what it draws ([`may_be_reshaped`]). The box is kept, also once the
 /// art is let go ([`DrawnStore`]). The art is evaluated again when `n`, a symbol of the document or its
@@ -1138,13 +1231,13 @@ fn compound_area(symbols: &SymbolBoxes, n: &Node, opt: HitOptions) -> Option<Rc<
 /// What is kept of the art `n` draws, while it is as it was: its box, and the art itself unless it was
 /// let go.
 fn kept_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Option<Rc<Vec<Node>>>, DrawnBox)> {
-    let doc = symbols.document();
+    let (doc, key) = (symbols.document(), drawn_key(n));
     DRAWN.with_borrow(|store| {
-        let kept = store.boxes.get(&n.id)?;
+        let kept = store.boxes.get(&key)?;
         let same_caller = || kept.scope.as_ref().is_none_or(|scope| scope.same_here());
         let same_files = kept.placed.is_none() || (kept.placed == crate::placed_document::art_state(doc) && same_caller());
         let current = same_files && kept.of.is_of(doc, n, live_inputs());
-        current.then(|| (store.art.get(&n.id).map(|(art, _)| art.clone()), *kept.of.art))
+        current.then(|| (store.art.get(&key).map(|(art, _)| art.clone()), *kept.of.art))
     })
 }
 
@@ -1169,7 +1262,7 @@ fn evaluate_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Dra
         let placed = state.filter(|_| holds_placed);
         let scope = placed.and_then(|_| crate::placed_document::caller_scope());
         let of = Evaluated::new(doc, n, inputs, &Rc::new(found), art_size(std::slice::from_ref(n)));
-        DRAWN.with_borrow_mut(|store| store.keep(n.id, KeptBox { of, placed, scope }, art.clone()));
+        DRAWN.with_borrow_mut(|store| store.keep(drawn_key(n), KeptBox { of, placed, scope }, art.clone()));
     }
     Some((art, found))
 }
@@ -1397,11 +1490,7 @@ fn moved_keys(symbols: &SymbolBoxes, n: &Node, opt: HitOptions) -> Option<Rc<Nod
 /// off? The box round the art `n` then draws takes in the empty space between the copies, so clicks and
 /// marquees test the art itself.
 fn draws_copies(n: &Node) -> bool {
-    let copies = |e: &crate::Effect| {
-        crate::random_transform::flag(&e.params, "objects", true)
-            && e.params.get("copies").and_then(serde_json::Value::as_f64).is_some_and(|count| count >= 1.0)
-    };
-    n.appearance.effects.iter().any(|e| e.visible && e.id == "distort.transform" && copies(e))
+    n.appearance.effects.iter().any(|e| e.visible && e.id == "distort.transform" && crate::random_transform::copies(&e.params) > 0)
 }
 
 /// Does `art`, the drawn art of clip group or layer `n`, hold any of the objects `n` clips (its
@@ -1453,6 +1542,7 @@ fn effects_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         }
     }
     if let Some(shape) = n.type_path_shape() {
+        let _placed = Placement::type_path(n);
         return effects_reach(symbols, &shape);
     }
     match &n.kind {
@@ -3970,6 +4060,7 @@ fn click_reach(c: &Node, symbols: &SymbolBoxes, opt: HitOptions) -> Option<Rect>
                         return None;
                     }
                     let art = InstanceArt::of(symbols.document(), c)?;
+                    let _placed = Placement::enter(art.placement);
                     let reach = click_reach(&art.place(&art.art, None)?, symbols, opt);
                     (!ArtWalk::used_up()).then_some(reach)
                 })
@@ -5309,6 +5400,7 @@ fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &Sy
         && (shape.appearance.has_visible_fill() || shape.appearance.painted_strokes().next().is_some())
     {
         // The type path uses the same effect-aware tests as other painted paths.
+        let _placed = Placement::type_path(n);
         if let Some(hit) = hit_leaf(&shape, p, HitOptions { unfilled_interiors: false, ..opt }, symbols) {
             return Some(hit);
         }
@@ -5796,7 +5888,10 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
 /// ids tell which glyph outlines keep their clip boxes.
 fn hit_live_art(source: &Node, art: &[Node], p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     let _type_ids = opt.outline.then(|| OutlineTypeIds::enter(source, symbols));
-    art.iter().find_map(|g| hit_any(g, p, opt, symbols))
+    art.iter().enumerate().find_map(|(i, g)| {
+        let _placed = Placement::copy(source, i, g);
+        hit_any(g, p, opt, symbols)
+    })
 }
 
 /// The art of a symbol instance with its own appearance changes, in the symbol's coordinates, and
@@ -5808,6 +5903,8 @@ struct InstanceArt<'a> {
     xf: craft_geom::Affine,
     /// Quick boxes, which measure the instances in the art as it is placed through the guides.
     boxes: SymbolBoxes<'a>,
+    /// The key its objects are tested under ([`Placement`]).
+    placement: u64,
 }
 
 impl<'a> InstanceArt<'a> {
@@ -5822,7 +5919,7 @@ impl<'a> InstanceArt<'a> {
         if map.as_ref().is_some_and(|m| m.most_placed_with(&art, &boxes) > crate::MAX_SYMBOL_NODES) {
             return None;
         }
-        Some(Self { art, map, xf: *xf, boxes })
+        Some(Self { art, map, xf: *xf, boxes, placement: Placement::key(drawn_key(inst)) })
     }
 
     /// [`Self::of`] with the effects of the instance's active fill and stroke added to the fills and
@@ -6022,6 +6119,7 @@ impl FindPart<'_> {
         if !self.opt.reaches_visible(n, !self.whole_instance) || self.skips_guide(n) || ArtWalk::used_up() {
             return None;
         }
+        let _placed = Placement::enter(self.art.placement);
         let opt = HitOptions { outline, ..self.opt }.inside(n);
         let outline = opt.outline;
         let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return self.hit(n, whole, opt, clips) };
@@ -6428,6 +6526,7 @@ pub fn symbol_part_outline_in_view(doc: &Document, inst: &Node, path: &[u32], op
     }
     // A clipping path is picked by its own geometry ([`FindPart::find`]), and outlined so.
     let placed = art.place_part(part, whole, clips)?;
+    let _placed = Placement::enter(art.placement);
     plain(mask, || outline_within(&placed, &symbols, limit, outline, &mut out));
     Some(out)
 }
@@ -6483,6 +6582,7 @@ fn outline_within(n: &Node, symbols: &SymbolBoxes, limit: Option<Rect>, outline:
             && let Some(art) = InstanceArt::nested(symbols.document(), n)
             && let Some(placed) = art.place(&art.art, None)
         {
+            let _placed = Placement::enter(art.placement);
             outline_within(&placed, symbols, limit, outline, out);
         }
         return;
@@ -7153,6 +7253,7 @@ fn path_touches_bezpath(bp: &BezPath, fill: Option<FillRule>, stroke: StrokeTest
 /// Does a marquee touch the visible fill or stroke of a type path, using the path paint tests?
 fn type_path_touches(n: &Node, symbols: &SymbolBoxes, probe: &Probe, ignore_fills: bool) -> bool {
     let Some(shape) = n.type_path_shape() else { return false };
+    let _placed = Placement::type_path(n);
     painted_path_touches(&shape, symbols, probe, ignore_fills)
 }
 
@@ -7976,7 +8077,10 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                     let _ids = OutlineTypeIds::enter(n, s);
                     art.iter().any(|copy| touches(copy, s, probe, scope, rules, true))
                 } else {
-                    spec.expand(Some(s.document())).iter().any(|copy| touches(copy, s, probe, scope, rules, false))
+                    spec.expand(Some(s.document())).iter().enumerate().any(|(i, copy)| {
+                        let _placed = Placement::copy(n, i, copy);
+                        touches(copy, s, probe, scope, rules, false)
+                    })
                 }
             }
             // A symbol instance is touched by its box, and outside it where the live geometry
@@ -8067,7 +8171,10 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                         && {
                             let art = live_art(s.document(), n, outline);
                             let _ids = outline.then(|| OutlineTypeIds::enter(n, s));
-                            art.iter().any(|a| a.visible && touches(a, s, probe, None, rules, outline))
+                            art.iter().enumerate().filter(|(_, a)| a.visible).any(|(i, a)| {
+                                let _placed = Placement::copy(n, i, a);
+                                touches(a, s, probe, None, rules, outline)
+                            })
                         }
                     || !mask_outline(outline) && outlined_touches(n, s, probe, rules)
                     || mask_outline(outline) && holds_mask(n, s) && {
@@ -8139,6 +8246,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
         #[cfg(test)]
         ARTS_WALKED.with(|c| c.set(c.get() + 1));
         let Some(placed) = art.place(&art.art, None).filter(|placed| placed.visible) else { return false };
+        let _placed = Placement::enter(art.placement);
         if !whole {
             return outlined_touches(&placed, s, probe, rules);
         }
