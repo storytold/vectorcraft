@@ -185,6 +185,18 @@ fn separations_warn_about_a_mesh_on_the_artboards_that_print() {
             assert_eq!(ink_warnings(d, &set), expected, "{what}, range {}, bleed {:?}", set.range, set.bleed);
         }
     }
+    // An artboard that is skipped as blank prints no bleed either.
+    let mut third = direct.artboards[0].clone();
+    third.id += 2;
+    third.rect = Rect::new(1000.0, 0.0, 1200.0, 100.0);
+    direct.artboards.push(third);
+    let look = Appearance::basic(Paint::solid(CYAN), Paint::None, 0.0);
+    let square = Node::path(NodeId(902), shapes::rectangle(Rect::new(1010.0, 10.0, 1050.0, 50.0)), look);
+    direct.insert(direct.default_layer(), 0, square).unwrap();
+    for (skip_blank, expected) in [(false, 1), (true, 0)] {
+        let set = PrintSettings { skip_blank, ..range("2-3", 72.0) };
+        assert_eq!(ink_warnings(&direct, &set), expected, "skip blank artboards: {skip_blank}");
+    }
 }
 
 /// A file whose mesh lost its ink gives the warning when a brush on the printed artboard shows it, itself or in a symbol,
@@ -201,10 +213,11 @@ fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
         Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look)
     };
     for (key, stroke, in_symbol, beside, expected) in [
-        ("mesh-in-brush", Some(20.0), false, false, 1),
-        ("mesh-in-brush-and-beside", Some(20.0), false, true, 1),
-        ("mesh-in-symbol-in-brush", Some(20.0), true, false, 1),
-        ("mesh-in-brush-elsewhere", Some(1020.0), false, false, 0),
+        ("mesh-in-brush", Some((20.0, 1.0)), false, false, 1),
+        ("mesh-in-brush-and-beside", Some((20.0, 1.0)), false, true, 1),
+        ("mesh-in-symbol-in-brush", Some((20.0, 1.0)), true, false, 1),
+        ("mesh-in-brush-elsewhere", Some((1020.0, 1.0)), false, false, 0),
+        ("mesh-in-clear-brush", Some((20.0, 0.0)), false, false, 0),
         ("mesh-beside", None, false, true, 0),
     ] {
         let mut d = mesh_doc(&Paint::solid(CYAN), &Paint::solid(CYAN), &[("Gold", ORANGE)], None);
@@ -236,9 +249,10 @@ fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
             art = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "File".into(), xf: craft_geom::Affine::IDENTITY });
         }
         store(&mut d, &[Brush { name: "Files".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
-        if let Some(x) = stroke {
+        if let Some((x, opacity)) = stroke {
             let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
-            look.stroke_mut().unwrap().brush = Some("Files".into());
+            let brushed = look.stroke_mut().unwrap();
+            (brushed.brush, brushed.opacity) = (Some("Files".into()), opacity);
             let line = Node::path(NodeId(902), shapes::line((x, 50.0).into(), (x + 160.0, 50.0).into()), look);
             d.insert(d.default_layer(), 0, line).unwrap();
         }

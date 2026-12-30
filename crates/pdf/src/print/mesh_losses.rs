@@ -148,7 +148,7 @@ impl<'a> Losses<'a> {
             }
             _ => {}
         }
-        for stroke in brushed_strokes(n).filter(|stroke| stroke.visible && !stroke.paint.is_none()) {
+        for stroke in brushed_strokes(n).filter(|stroke| stroke.visible && stroke.opacity > 0.0 && !stroke.paint.is_none()) {
             let file = stroke.brush_placement.as_deref();
             uses.extend(stroke.brush.as_deref().map(|name| (Definition::Brush, self.brushes.key(file, name))));
         }
