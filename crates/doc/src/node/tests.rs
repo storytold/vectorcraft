@@ -1,5 +1,18 @@
 use super::*;
 
+/// Only art with the id 0 is told by a flag, so an object that gets an id of its own loses the flags.
+#[test]
+fn an_object_with_a_fresh_id_has_no_flag_of_art_with_the_id_0() {
+    let mut n = Node::group(NodeId(0), vec![]);
+    {
+        let mut extras = n.extras_mut();
+        (extras.clip_apart, extras.solid_art) = (true, true);
+    }
+    crate::Document::new(100.0, 100.0).set_fresh_id(&mut n);
+    assert_ne!(n.id, NodeId(0));
+    assert_eq!((n.extras().clip_apart, n.extras().solid_art), (false, false));
+}
+
 /// A node writes its rarely set parts among the others, in the file's field order, and reads
 /// them back into its extras; a node without any keeps none.
 #[test]

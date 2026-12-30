@@ -168,6 +168,10 @@ pub struct NodeExtras {
     ///
     /// An object with an id of its own does not use the flag. Copies keep it. Documents do not save it.
     pub clip_apart: bool,
+    /// While art is evaluated: this group with the id 0 holds what the 3D effects of one object draw, its
+    /// faces and shadows. They are pieces of that object and not members of a group. An object with an id
+    /// of its own does not use the flag. Copies keep it. Documents do not save it.
+    pub solid_art: bool,
     /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
     /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
     /// Copies keep them. Documents do not save them.
@@ -483,6 +487,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     untold_marks: false,
     told_pieces: false,
     clip_apart: false,
+    solid_art: false,
     inside_symbols: None,
     kept_shape: false,
     flat_of: None,

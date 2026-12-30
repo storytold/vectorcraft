@@ -8,17 +8,17 @@
 //!
 //! In the code of `crates/effects` and `crates/render/src/fx` that ships, the rule reports a closure that a
 //! method such as `filter`, `find`, `any` or `all` runs on the members of an object, when the closure
-//! compares the id of a member with an id from outside it. The members are what is called on: an
-//! expression with `children`, `children_mut` or `members` in it.
+//! compares the field `id` of a member with an id from outside it, whatever the name of that one is. The
+//! members are what is called on: an expression with `children`, `children_mut` or `members` in it.
 //!
-//! It does not report a function that has `NodeId(0)` in it, which looks at that id, nor a comparison with
-//! an id that is written out.
+//! It does not report a function that has `NodeId(0)` in it, which looks at that id, or a closure in such a
+//! function. Nor does it report a comparison with an id that is written out.
 
 use std::cell::OnceCell;
 
-use super::flow::{Span, arguments, callables, holder, receiver};
+use super::flow::{Callable, Span, arguments, binding, callables, locals, place_end, receiver};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, find_all, is_ident, norm, skip_ws, words};
+use super::{File, Hit, Rule, calls_at, contains, find_all, is_ident, matching, norm, skip_ws, words};
 
 /// The methods that run a closure on each member.
 const METHODS: [&str; 10] = ["filter", "find", "any", "all", "position", "rposition", "retain", "retain_mut", "partition", "skip_while"];
@@ -36,11 +36,10 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         if !method || !METHODS.contains(&name.as_str()) || !has_members(m, receiver(m, at)) {
             continue;
         }
-        let compared = arguments(m, at).into_iter().find_map(|argument| compared_id(m, argument));
-        let Some((id_at, other)) = compared else { continue };
         let all = all.get_or_init(|| callables(m));
-        let around = holder(all, at).map(|own| all[own].span);
-        if around.is_some_and(|(from, to)| norm(&m[from..to]).contains("NodeId(0)")) {
+        let compared = arguments(m, at).into_iter().find_map(|argument| compared_id(m, all, argument));
+        let Some((id_at, other)) = compared else { continue };
+        if function_around(m, all, at).is_some_and(|text| text.contains("NodeId(0)")) {
             continue;
         }
         let note = format!("tells a member by its id, `{other}`, which is 0 for every object that a live object makes");
@@ -54,49 +53,67 @@ fn has_members(m: &[u8], (from, to): Span) -> bool {
     [&b"children"[..], b"children_mut", b"members"].iter().any(|word| !words(m, word, from, to).is_empty())
 }
 
-/// Where the closure `argument` compares the id of its parameter with an id from outside, and that id.
-fn compared_id(m: &[u8], (from, to): Span) -> Option<(usize, String)> {
+/// The text of the innermost function around `at`, with the closures in it.
+fn function_around(m: &[u8], all: &[Callable], at: usize) -> Option<String> {
+    let around = all.iter().filter(|c| c.scope.is_none() && c.body.0 <= at && at <= c.body.1);
+    around.max_by_key(|c| c.body.0).map(|c| norm(&m[c.span.0..c.span.1]))
+}
+
+/// Where the closure `argument` compares the `id` field of its parameter with an id from outside, and that id.
+fn compared_id(m: &[u8], all: &[Callable], (from, to): Span) -> Option<(usize, String)> {
     let start = skip_ws(m, from);
     let start = if m[start.min(to)..to].starts_with(b"move") { skip_ws(m, start + "move".len()) } else { start };
     if start >= to || m[start] != b'|' {
         return None;
     }
     let close = start + 1 + m[start + 1..to].iter().position(|&c| c == b'|')?;
-    let own = |path: &str| {
-        let name = path.split('.').next().unwrap_or_default();
-        !name.is_empty() && !words(m, name.as_bytes(), start, close).is_empty()
+    // Where the name at `at` gets its value. A closure in this one can have a parameter of the same name.
+    let bound = |name: &str, at: usize| binding(m, all, name, at).map(|(from, _)| from);
+    let is_own = |span: Span| {
+        let text = norm(&m[span.0..span.1]);
+        let path = text.strip_suffix(".id").filter(|path| path.bytes().all(|c| is_ident(c) || c == b'.'));
+        let name = path.and_then(|path| path.split('.').next());
+        name.and_then(|name| bound(name, span.0)).is_some_and(|from| start <= from && from <= close)
     };
-    let is_id = |path: &str| path.rsplit('.').next() == Some("id");
+    // An id that is written out has no local in it and is no field of a constant (`ROOT.id`).
+    let is_outer = |span: Span| {
+        let names = locals(m, span);
+        let read = !names.is_empty() || m[span.0..span.1].ends_with(b".id");
+        read && names.iter().all(|(at, name)| bound(name, *at).is_none_or(|from| from < start))
+    };
     let signs = [&b"=="[..], &b"!="[..]].into_iter().flat_map(|sign| find_all(&m[close + 1..to], sign));
     signs.map(|at| close + 1 + at).find_map(|at| {
-        let (left, right) = (path_before(m, close + 1, at), path_after(m, at + 2, to));
-        if !is_id(&left) || !is_id(&right) {
-            return None;
-        }
-        match (own(&left), own(&right)) {
-            (true, false) => Some((at, right)),
-            (false, true) => Some((at, left)),
-            _ => None,
-        }
+        let (left, right) = (receiver(m, m[..at].trim_ascii_end().len()), operand_after(m, at + 2, to));
+        let other = if is_own(left) { right } else { left };
+        let member = is_own(left) || is_own(right);
+        (member && is_outer(other)).then(|| (at, norm(&m[other.0..other.1])))
     })
 }
 
-/// The path that ends before the operator at `at`: `c.id` in `(c.id == id)`.
-fn path_before(m: &[u8], from: usize, at: usize) -> String {
-    let front = m[from..at].trim_ascii_end();
-    let path = front.iter().rev().take_while(|&&c| is_ident(c) || c == b'.').count();
-    String::from_utf8_lossy(&front[front.len() - path..]).into_owned()
-}
-
-/// The path after an operator that ends at `at`, without the `*` and `&` in front of it.
-fn path_after(m: &[u8], at: usize, to: usize) -> String {
+/// The operand after an operator that ends at `at`, without the `*` and `&` in front of it: a name with its
+/// fields, entries and calls, as [`receiver`] gives the one before an operator.
+fn operand_after(m: &[u8], at: usize, to: usize) -> Span {
     let mut start = skip_ws(m, at);
     while start < to && matches!(m[start], b'*' | b'&') {
         start = skip_ws(m, start + 1);
     }
+    let name_end = |from: usize| from + m[from..].iter().take_while(|&&c| is_ident(c)).count();
     let start = start.min(to);
-    let path = m[start..to].iter().take_while(|&&c| is_ident(c) || c == b'.').count();
-    String::from_utf8_lossy(&m[start..start + path]).into_owned()
+    let mut end = name_end(start);
+    loop {
+        end = place_end(m, end);
+        let next = skip_ws(m, end);
+        end = match m.get(next) {
+            Some(b'(') => match matching(m, next) {
+                Some(close) => close + 1,
+                None => break,
+            },
+            Some(b'?') => next + 1,
+            Some(b':') if m[next..].starts_with(b"::") => name_end(skip_ws(m, next + 2)),
+            _ => break,
+        };
+    }
+    (start, end)
 }
 
 #[cfg(test)]
@@ -132,6 +149,41 @@ mod tests {
     }
 
     #[test]
+    fn an_id_from_outside_counts_by_any_name_on_either_side() {
+        for other in ["parent_id", "group.owner", "self.id", "ids[0]", "group.owner().id", "owner_of(group)", "ROOT.id"] {
+            for compared in [format!("c.id == {other}"), format!("{other} == c.id")] {
+                let body = format!("members.iter().filter(|c| {compared}).count();");
+                assert_eq!(lines(&body), [2], "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_that_the_closure_binds_again_is_no_member_and_no_id_from_outside() {
+        const NONE: [usize; 0] = [];
+        for (body, want) in [
+            ("members.iter().filter(|c| c.visible && rules.iter().any(|c| c.id == id)).count();", &NONE[..]),
+            ("members.iter().filter(|c| rules.iter().any(|r| r.id == c.id)).count();", &NONE),
+            ("members.iter().filter(|c| {\nlet first = c.clip_id();\nc.id == first\n}).count();", &NONE),
+            ("members.iter().filter(|c| rules.iter().any(|c| c.on) && c.id == id).count();", &[2]),
+            ("members.iter().filter(|c| shown.is_some_and(|s| s && c.id == id)).count();", &[2]),
+        ] {
+            assert_eq!(lines(body), want, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_function_that_looks_at_the_id_0_exempts_its_closures_and_no_function_in_it() {
+        const NONE: [usize; 0] = [];
+        let guard = "if id == NodeId(0) {\nreturn;\n}\n";
+        let closure = "let count = || members.iter().filter(|c| c.id == id).count();\ncount();";
+        assert_eq!(lines(closure), [2]);
+        assert_eq!(lines(&format!("{guard}{closure}")), NONE);
+        let inner = "fn own(id: NodeId, members: &[Arc<Node>]) -> usize {\nmembers.iter().filter(|c| c.id == id).count()\n}";
+        assert_eq!(lines(&format!("{guard}{inner}")), [6]);
+    }
+
+    #[test]
     fn other_ids_and_code_that_looks_at_the_id_0_pass() {
         const NONE: [usize; 0] = [];
         for body in [
@@ -140,6 +192,9 @@ mod tests {
             "members.iter().filter(|c| c.name == group.name).count();",
             "members.iter().zip(others).all(|(a, b)| a.id == b.id);",
             "members.iter().filter(|c| c.appearance.id() == id).count();",
+            "members.iter().filter(|c| id == c.appearance.id()).count();",
+            "members.iter().filter(|c| NodeId(4) == c.id).count();",
+            "members.iter().filter(|c| c.id == LAYER_ID).count();",
             "if id != NodeId(0) {\nmembers.iter().filter(|c| c.id == id).count();\n}",
         ] {
             assert_eq!(lines(body), NONE, "{body}");

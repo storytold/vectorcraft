@@ -3922,7 +3922,7 @@ fn fresh_ids_in(
     if let Some(extras) = n.extras_if_any() {
         (extras.drawn_object, extras.drawn_instance) = (false, false);
         if own_id {
-            extras.clip_apart = false;
+            (extras.clip_apart, extras.solid_art) = (false, false);
         }
         if let Some(mask) = extras.mask.as_mut() {
             rename_mask_pieces(d, mask, renamed);

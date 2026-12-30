@@ -1550,10 +1550,10 @@ impl Renderer {
         if !effects::draws_art_again(rfx) {
             return None;
         }
-        // The member of the group of a placed image has the id of the instance.
+        // The group of a placed image has the id of the instance, which is a piece of it.
         let staged = || {
-            let instance = self.fx_stage_instance?;
-            a.children()?.iter().find(|n| n.id == instance)
+            let members = a.children().filter(|_| self.fx_stage_instance == Some(a.id))?;
+            members.iter().find(|n| effects::is_piece_of(a, n))
         };
         Some(self.repeats_of(fx_instance_objects(symbols, a).or_else(|| fx_instance_objects(symbols, staged()?)).unwrap_or(0)))
     }

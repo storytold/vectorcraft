@@ -1652,6 +1652,30 @@ fn a_warp_measures_the_strokes_that_transforms_before_it_scaled() {
     }
 }
 
+/// A Warp with `strokeBounds` after a 3D effect measures the seam strokes of the faces of an object or
+/// group with the id 0 as those of the same one with an id, also in copies that carry a shadow.
+#[test]
+fn a_warp_measures_the_seams_of_a_solid_with_the_id_0() {
+    let copies = [("stylize.dropShadow", json!({})), ("distort.transform", json!({"moveV": 300, "copies": 1}))];
+    for id in [EXTRUDE, crate::REVOLVE] {
+        for (what, grouped, copied) in [("a path", false, false), ("a group", true, false), ("copies", false, true), ("group copies", true, true)] {
+            let warped = |own: u64, member: u64, measured: bool| {
+                let shape = rect(if grouped { member } else { own }, 0.0, 0.0, 100.0, 60.0, 0.0);
+                let mut n = with(if grouped { plain_group(own, vec![shape]) } else { shape }, id, json!({}));
+                for (effect, params) in copies.iter().filter(|_| copied) {
+                    n = with(n, effect, params.clone());
+                }
+                let n = with(n, "warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": measured}));
+                let solids = art(&document(), &n, id).unwrap();
+                crate::evaluate_container(None, &solids).unwrap().geometric_bounds().unwrap()
+            };
+            let with_seams = warped(7, 8, true);
+            assert_eq!(warped(0, 0, true), with_seams, "{id}: {what}");
+            assert_ne!(warped(7, 8, false), with_seams, "{id}: {what}, without the seams");
+        }
+    }
+}
+
 /// The type path that a gradient fits counts its anchors when an effect reshapes it, those read and those
 /// made, and once for the shape itself and each copy that a Transform effect makes of it.
 #[test]

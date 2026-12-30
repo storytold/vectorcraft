@@ -10015,7 +10015,7 @@ fn unmark_masks_copied_whole(n: &mut Node) {
 /// of a group.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArtOf {
-    /// The pieces of a path, a compound path or an image.
+    /// The pieces of a path, a compound path or an image, or what the 3D effects of an object draw.
     Object,
     /// The outlines of type and its inline graphics.
     Type,
@@ -10037,10 +10037,20 @@ impl ArtOf {
         }
     }
 
+    /// What `n` is made of, a group or layer or the art of the 3D effects of an object
+    /// ([`vectorcraft_doc::NodeExtras::solid_art`]).
+    pub(crate) fn group(n: &Node) -> Self {
+        if n.extras().solid_art { Self::Object } else { Self::MEMBERS }
+    }
+
     /// What the copies are made of that a Transform effect makes of the art of `source`, the group or
     /// layer with the effects before it ([`copied_container_art`]). Each earlier Transform effect whose
-    /// copies carry raster effects made a level too.
+    /// copies carry raster effects made a level too. The copies of the art of 3D effects ([`Self::group`])
+    /// are pieces of one object at every level.
     fn copies(source: &Node) -> Self {
+        if Self::group(source) == Self::Object {
+            return Self::Object;
+        }
         let (mut before, mut levels) = (source.clone(), 1);
         while let Some(t) = copied_container_raster_at(&before) {
             before.appearance.effects.truncate(t);

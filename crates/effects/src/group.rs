@@ -1730,7 +1730,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             // The members' own effects run first, as on the canvas.
             three_d::keeping_three_d_members(|| counted_in(nodes, || members_as_drawn(doc, &mut m)));
             drop(later);
-            let carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, ArtOf::MEMBERS, doc);
+            let carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, ArtOf::group(n), doc);
             // The group's own fills and strokes follow the effects as its members do.
             if carry.moves(&m.appearance) {
                 carry.apply(&mut m.appearance);
@@ -4252,7 +4252,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
         if n.appearance.items.iter().any(open_fills::fills_only_closed) && fx.iter().any(|e| !open_fills::keeps_ends(&e.id)) {
             before_effects = Some((m.clone(), generation_refusals()));
         }
-        carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, ArtOf::MEMBERS, doc);
+        carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, ArtOf::group(n), doc);
         // The group's own fills and strokes paint the members as a whole: their gradients follow
         // the effects as the members' do.
         if paint && carry.moves(&m.appearance) {
