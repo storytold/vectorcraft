@@ -3783,7 +3783,7 @@ impl Writer<'_> {
         // ([`sole_member`]).
         let kept = paints_nothing(n).then_some(self.wrapped);
         let (hidden, lowest) = (self.hidden, self.lowest);
-        self.hidden |= !n.visible || n.is_guide();
+        self.hidden |= !n.visible || n.is_guide() || n.opacity <= 0.0;
         let layer = usize::from(n.is_layer());
         self.layer_nest += layer;
         // A link of the object's own wins over the one passed on by the group or layer around it.

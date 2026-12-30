@@ -803,7 +803,7 @@ struct Writer<'a> {
     /// Whether a group that SVG isolates, such as a `<g mask>`, was opened only for the object
     /// written next, which then has nothing below it. [`Writer::node_body`] takes it.
     wrapped: bool,
-    /// Whether the object being written is hidden or a guide, or in one that is. The art of a shared
+    /// Whether the object being written is hidden, a guide or at 0% opacity, or in one that is. The art of a shared
     /// definition starts as visible ([`Writer::shared_art`]).
     hidden: bool,
     /// While the art of a shared definition is written: whether the definition paints nothing below
