@@ -4516,6 +4516,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     let moved = |n: &Node| {
         // The members' raster effects then follow the Transform effects of `n` as well.
         let later = crate::raster::LaterGroups::enter(n);
+        let _painted = crate::reshape::PaintedType::enter(n);
         // What the live members draw and the other members share one total of placed art.
         let total = crate::group::PlacedTotal::enter();
         let before = nested_counts();

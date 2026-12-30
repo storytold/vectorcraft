@@ -29,6 +29,22 @@ pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     clip_outline_reserving(clip, None)
 }
 
+/// [`clip_outline`] as a stroke of a group or layer goes along it: around the outside of the letters of
+/// clipping type whose contours overlap ([`crate::type_outline`]). Under an effect or a projection it
+/// goes along the region, which has those letters where they cover the same area.
+pub(crate) fn clip_stroke_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
+    let _stroked = crate::TypeOnOnePath::stroked();
+    let plain = !crate::has_geometry(&clip.appearance.effects) && !clip.combines_letters() && clip.projection().is_none();
+    let NodeKind::Text(t) = &clip.kind else { return clip_outline(clip) };
+    if !plain {
+        return clip_outline(clip);
+    }
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let mut letters = crate::reshape::outline_of_all(&layout, &[], true).into_stroke();
+    letters.apply_affine(t.xf);
+    (!letters.elements().is_empty()).then_some((letters, FillRule::NonZero))
+}
+
 /// [`clip_outline`] with the live art it generates charged to `reserve`: `None` after a refusal.
 pub(crate) fn clip_outline_reserving(clip: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<(BezPath, FillRule)> {
     reshaped_clip_outline_reserving(clip, reserve)
@@ -2290,7 +2306,12 @@ pub fn outline_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Op
 fn flat_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let t = inline_bounds.map_or(std::borrow::Cow::Borrowed(t.as_ref()), |bounds| bounds.resolve(t));
-    let mut bp = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).to_bezpath();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let mut bp = if crate::TypeOnOnePath::is_stroked() {
+        crate::reshape::outline_of_all(&layout, &[], true).into_region().into_stroke()
+    } else {
+        layout.to_bezpath()
+    };
     bp.apply_affine(t.xf);
     Some(Node::path(n.id, PathData::from_bezpath(&bp), Appearance::default()))
 }

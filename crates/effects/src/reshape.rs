@@ -39,7 +39,7 @@ use vectorcraft_three_d::spend_geometry_work;
 
 use crate::solids::placing_work;
 use crate::type_combine::{CombinedLetters, combined_letters};
-use crate::type_paths::{TypeOnOnePath, TypePaths, effects_take_paths, reads_sibling_rows, takes_member_paths};
+use crate::type_paths::{TypeOnOnePath, TypePaths, reads_sibling_rows, take_paths, takes_member_paths};
 use crate::{Budget, GeomContext, OutlineHook, RasterFx, apply_counted, is_geometry, merged_params, painted_run_needs_document, spend_painted_run};
 
 /// Can object-level effects apply to `n` only through [`outline_art`] / an offscreen layer (it is
@@ -1437,10 +1437,10 @@ thread_local! {
 
 /// Until it is dropped, the members drawn with their own effects are those of a group, layer or live
 /// object with an Outline Stroke effect, or lie at any depth in one: the pieces that a path's fill
-/// becomes keep the path's stroke for that effect ([`keep_outlined_stroke`]). In one with any
-/// geometry effect, type keeps its fill and stroke on one path. The outlines of type under effects of
-/// its own count too, where a Transform effect that makes no copies leaves them on two paths
-/// ([`effects_take_paths`]).
+/// becomes keep the path's stroke for that effect ([`keep_outlined_stroke`]). In one with a
+/// geometry effect, type keeps its fill and stroke on one path, except that a Transform effect that
+/// makes no copies leaves them on two paths ([`take_paths`]). The outlines of type under effects of
+/// its own count too.
 pub(crate) struct OutlinedMembers {
     /// What [`Self::on`] was before.
     was: bool,
@@ -1450,12 +1450,13 @@ pub(crate) struct OutlinedMembers {
 impl OutlinedMembers {
     /// Draw the members of an object with `effects`, in the ones that already count.
     pub(crate) fn enter(effects: &[Effect]) -> Self {
-        Self::when(outlines_stroke(effects), crate::has_geometry(effects))
+        Self::when(outlines_stroke(effects), take_paths(effects))
     }
 
     /// Draw the members of `owner`, or the outlines of type `owner`, in the ones that already count.
     pub(crate) fn enter_node(owner: &Node) -> Self {
-        Self::when(outlines_stroke(&owner.appearance.effects), effects_take_paths(owner))
+        let outlined = OUTLINED_MEMBERS.get() || outlines_stroke(&owner.appearance.effects);
+        Self { was: OUTLINED_MEMBERS.replace(outlined), _shapes: TypeOnOnePath::under_effects_of(owner) }
     }
 
     /// Draw the members of a group whose own geometry effects take the overlap of those members as one
@@ -1540,11 +1541,11 @@ enum PaintedOutlines {
 
 /// Until it is dropped, the outlines of some type only paint it, so that its fills and strokes can
 /// take paths of their own ([`OutlineUse::Paint`]).
-struct PaintedType(PaintedOutlines);
+pub(crate) struct PaintedType(PaintedOutlines);
 
 impl PaintedType {
     /// Use paint outlines for type in `n` when its paths only paint.
-    fn enter(n: &Node) -> Self {
+    pub(crate) fn enter(n: &Node) -> Self {
         let painted = match n.kind {
             NodeKind::Text(_) => PaintedOutlines::Only(n.id),
             _ if !takes_member_paths(n) && !has_item_geometry(n) => PaintedOutlines::Members,
@@ -2184,13 +2185,25 @@ pub(crate) fn glyph_outlines(t: &vectorcraft_doc::TextObject) -> kurbo::BezPath 
     whole_type_outline(&layout, &vectorcraft_text::decorations(&layout, db, t), &[]).into_fill()
 }
 
-/// [`glyph_outlines`] as one path for each run.
-pub(crate) fn glyph_outlines_by_run(t: &vectorcraft_doc::TextObject) -> Vec<kurbo::BezPath> {
+/// [`glyph_outlines`] for group paint. An own stroke of the type follows the outside when `stroked`.
+/// A shared group stroke uses that outside when it preserves the fill region.
+pub(crate) fn group_glyph_outlines(t: &vectorcraft_doc::TextObject, stroked: bool) -> kurbo::BezPath {
     let db = vectorcraft_text::FontDb::global();
     let layout = vectorcraft_text::layout(db, t);
-    let unstroked = (|_: &vectorcraft_doc::CharStyle| false, false);
-    let (runs, _) = collect_glyph_outlines(t, db, &layout, unstroked, true, &|_| Ok::<_, Infallible>(())).unwrap_or_else(|never| match never {});
-    runs.into_iter().map(TypePaths::into_fill).collect()
+    let paths = outline_of_all(&layout, &vectorcraft_text::decorations(&layout, db, t), stroked || TypeOnOnePath::is_stroked());
+    TypeOnOnePath::shared_paths(paths, stroked).into_stroke()
+}
+
+/// [`group_glyph_outlines`] as one path for each run, as [`LetterOutlines`] has them: a stroke of the run
+/// follows the outside of its letters too. `hidden`: the type keeps hidden strokes on its characters.
+pub(crate) fn glyph_outlines_by_run(t: &vectorcraft_doc::TextObject, hidden: bool) -> Vec<kurbo::BezPath> {
+    let db = vectorcraft_text::FontDb::global();
+    let layout = vectorcraft_text::layout(db, t);
+    let around = TypeOnOnePath::is_stroked();
+    let own_stroke = |style: &vectorcraft_doc::CharStyle| style.has_stroke() || (hidden && style.stroke_width > 0.0);
+    let stroked = (|style: &vectorcraft_doc::CharStyle| around || own_stroke(style), false);
+    let (runs, _) = collect_glyph_outlines(t, db, &layout, stroked, true, &|_| Ok::<_, Infallible>(())).unwrap_or_else(|never| match never {});
+    runs.into_iter().zip(&t.runs).map(|(paths, run)| TypeOnOnePath::shared_paths(paths, own_stroke(&run.style)).into_stroke()).collect()
 }
 
 /// Same-direction contours can overlap inside the ink. Ignore ordinary counters and separated
@@ -2289,7 +2302,8 @@ pub fn whole_type_outline(layout: &vectorcraft_text::TextLayout, bars: &[(usize,
 
 /// [`whole_type_outline`] for `items`, those of type with `appearance` below or above its characters,
 /// that the effects of the type and those around it go on to reshape. An Outline Stroke effect among
-/// them ([`OutlinedMembers`]) takes the strokes of the type that show nothing too.
+/// them ([`OutlinedMembers`]) takes the strokes of the type that show nothing too, and a stroke of a
+/// group or layer around it goes along the same path ([`TypeOnOnePath::is_stroked`]).
 pub fn whole_type_outline_of(
     layout: &vectorcraft_text::TextLayout,
     bars: &[(usize, kurbo::BezPath)],
@@ -2297,11 +2311,13 @@ pub fn whole_type_outline_of(
     appearance: &Appearance,
 ) -> TypePaths {
     let outlines = outlines_stroke(&appearance.effects) || OutlinedMembers::on();
-    outline_of_all(layout, bars, follows_a_stroke(if outlines { &appearance.items } else { items }, outlines))
+    let own_stroke = follows_a_stroke(if outlines { &appearance.items } else { items }, outlines);
+    let paths = outline_of_all(layout, bars, own_stroke || TypeOnOnePath::is_stroked());
+    TypeOnOnePath::shared_paths(paths, own_stroke)
 }
 
 /// The glyphs, ruby glyphs and `bars` of `layout`, with a stroke on them when `stroked`.
-fn outline_of_all(layout: &vectorcraft_text::TextLayout, bars: &[(usize, kurbo::BezPath)], stroked: bool) -> TypePaths {
+pub(crate) fn outline_of_all(layout: &vectorcraft_text::TextLayout, bars: &[(usize, kurbo::BezPath)], stroked: bool) -> TypePaths {
     let mut all = TypePaths::default();
     for outline in layout.glyphs.iter().chain(&layout.ruby).map(|g| &g.outline).chain(bars.iter().map(|(_, bar)| bar)) {
         all.push(outline, stroked);
@@ -2312,7 +2328,7 @@ fn outline_of_all(layout: &vectorcraft_text::TextLayout, bars: &[(usize, kurbo::
 /// Does a stroke among `items` show, or does an Outline Stroke effect take the settings of the top one,
 /// hidden or at 0% opacity as it can be? The effect is on the object or around it (`outlines`), or on a
 /// fill that shows.
-fn follows_a_stroke(items: &[AppearanceItem], outlines: bool) -> bool {
+pub(crate) fn follows_a_stroke(items: &[AppearanceItem], outlines: bool) -> bool {
     let shows = |i: &AppearanceItem| crate::paints(i) && i.opacity() > 0.0;
     let outlined = || outlines || items.iter().any(|i| i.is_fill() && shows(i) && outlines_stroke(i.effects()));
     let taken = || items.iter().rfind(|i| !i.is_fill()).is_some_and(crate::paints_when_shown);
@@ -3394,8 +3410,9 @@ struct LetterOutlines {
     runs: Vec<TypePaths>,
     /// The paths of all runs together, in text space.
     all: TypePaths,
-    /// Does an Outline Stroke effect of the type or around it take the paths?
-    outlines: bool,
+    /// Does an Outline Stroke effect of the type or around it take the paths, or does a stroke of a
+    /// group or layer go along them ([`TypeOnOnePath::is_stroked`])?
+    followed: bool,
     /// What the type's Pathfinder effects make of the letters.
     combined: Option<CombinedLetters>,
 }
@@ -3412,20 +3429,29 @@ impl LetterOutlines {
     ) -> Result<Self, E> {
         let combined = if drawn { combined_letters(n, t, layout, db) } else { None };
         let outlines = outlines_stroke(&n.appearance.effects) || OutlinedMembers::on();
+        let around = TypeOnOnePath::is_stroked();
+        let followed = outlines || around;
         // The combined shapes have no contours that overlap inside them.
         if combined.as_ref().is_some_and(|letters| letters.outline.is_some()) {
-            return Ok(Self { runs: vec![], all: TypePaths::default(), outlines, combined });
+            return Ok(Self { runs: vec![], all: TypePaths::default(), followed, combined });
         }
         // Hidden strokes keep the weights that an Outline Stroke effect takes ([`try_paint_run_piece`]).
         let hidden = n.extras().hidden_text_strokes;
-        // Type clips by the contours of its fonts. An Outline Stroke effect takes the outside of its letters.
+        // The type's own strokes follow the outside of the letters when they paint or an Outline
+        // Stroke effect reads them.
         let outside = drawn || outlines;
-        let stroked = |style: &vectorcraft_doc::CharStyle| outside && (style.has_stroke() || (hidden && style.stroke_width > 0.0));
+        let own_run_stroke = |style: &vectorcraft_doc::CharStyle| outside && (style.has_stroke() || (hidden && style.stroke_width > 0.0));
         let (below, above) = n.appearance.split_contents();
-        let own_stroked =
+        let own_stroke =
             if outlines { follows_a_stroke(&n.appearance.items, true) } else { follows_a_stroke(below, false) || follows_a_stroke(above, false) };
-        let (runs, all) = collect_glyph_outlines(t, db, layout, (stroked, outside && own_stroked), drawn, reserve)?;
-        Ok(Self { runs, all, outlines, combined })
+        let own_stroke = outside && own_stroke;
+        let stroked = (|style: &vectorcraft_doc::CharStyle| around || own_run_stroke(style), around || own_stroke);
+        let (mut runs, all) = collect_glyph_outlines(t, db, layout, stroked, drawn, reserve)?;
+        if around && !TypeOnOnePath::is_stroke_only() {
+            runs = runs.into_iter().zip(&t.runs).map(|(paths, run)| TypeOnOnePath::shared_paths(paths, own_run_stroke(&run.style))).collect();
+        }
+        let all = TypeOnOnePath::shared_paths(all, own_stroke);
+        Ok(Self { runs, all, followed, combined })
     }
 
     /// The paths of run `i`, when it has any.
@@ -3450,7 +3476,7 @@ impl LetterOutlines {
             return Ok(vec![]);
         }
         reserve(1)?;
-        let stroked = self.outlines || follows_a_stroke(items, false);
+        let stroked = self.followed || follows_a_stroke(items, false);
         let all = if stroked { self.all.stroke() } else { self.all.fill() };
         let path = combined.cloned().unwrap_or_else(|| PathData::from_bezpath(all).transformed(xf));
         let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
@@ -3503,8 +3529,25 @@ fn take_outline_copies(copied: usize) -> bool {
 /// [`OutlineUse::Region`] let the Pathfinder effects of the type combine its letters and bars
 /// ([`combined_letters`]), above the art of the color glyphs. A [`MarkedStrokes`] held marks the
 /// character strokes that became filled paths, as [`OutlineUse::Print`] does. While a
-/// [`ShapeSources`] is held, every piece is marked with its type object.
+/// [`ShapeSources`] is held, every piece is marked with its type object. For the own fills of a group or
+/// layer alone, the letters are one shape ([`letters_to_fill`]).
 fn outline_text_art<E>(
+    symbols: Option<&SymbolBoxes>,
+    n: &Node,
+    t: &TextObject,
+    (made, paint): (OutlineUse, OutlinePaint),
+    rows: &InstanceRowEffects,
+    reserve: impl Fn(usize) -> Result<(), E>,
+    place_inline: impl FnMut(&vectorcraft_doc::Symbol, InlinePlacement) -> Result<Option<Arc<Node>>, E>,
+) -> Result<Option<Node>, E> {
+    if made != OutlineUse::Region && fills_letters(n, t) {
+        return letters_to_fill(n, t, &reserve);
+    }
+    outline_text_pieces(symbols, n, t, (made, paint), rows, reserve, place_inline)
+}
+
+/// [`outline_text_art`] with each run and the object's own fills and strokes as pieces.
+fn outline_text_pieces<E>(
     symbols: Option<&SymbolBoxes>,
     n: &Node,
     t: &TextObject,
@@ -3599,6 +3642,54 @@ fn outline_text_art<E>(
         }
     }
     Ok(Some(g))
+}
+
+/// Is type `n`, laid out as `t`, outlined as [`letters_to_fill`]? Not with a painted frame or inline
+/// graphics, which are shapes too, where a Pathfinder effect of the type makes the shapes, or where an
+/// Outline Stroke effect takes the type's strokes.
+fn fills_letters(n: &Node, t: &TextObject) -> bool {
+    TypeOnOnePath::only_fills(n)
+        && !OutlinedMembers::on()
+        && !n.combines_letters()
+        && !has_painted_type_frame(n)
+        && t.runs.iter().all(|run| run.inline.is_none())
+}
+
+/// Type `n`, laid out as `t`, as what the own fills of a group or layer around it paint: the art of its
+/// color glyphs and one path of the contours of its fonts, underlines and strikethroughs. The character
+/// strokes that the type draws as filled paths under a nonuniform placement are hidden: they are no
+/// shape of a fill, but the Transform effects around them measure the type with them.
+fn letters_to_fill<E>(n: &Node, t: &TextObject, reserve: &impl Fn(usize) -> Result<(), E>) -> Result<Option<Node>, E> {
+    use vectorcraft_doc::color::{Color, Paint};
+
+    reserve(1)?;
+    let db = vectorcraft_text::FontDb::global();
+    let layout = vectorcraft_text::layout(db, t);
+    let mut children: Vec<Arc<Node>> = vec![];
+    for mut piece in outline_colour_glyphs(&layout, t.xf, reserve)?.into_values().flatten() {
+        set_outline_id(&mut piece, n.id);
+        children.push(Arc::new(piece));
+    }
+    let letters = whole_type_outline(&layout, &vectorcraft_text::decorations(&layout, db, t), &[]).into_fill();
+    if !letters.elements().is_empty() {
+        reserve(1)?;
+        let path = PathData::from_bezpath(&letters).transformed(t.xf);
+        children.push(Arc::new(Node::path(n.id, path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))));
+    }
+    if !is_similarity(t.xf) && t.runs.iter().any(|run| run.style.has_stroke()) {
+        let outlines = LetterOutlines::new(n, t, (db, &layout), true, reserve)?;
+        for (i, run) in t.runs.iter().enumerate() {
+            let Some(paths) = outlines.run(i) else { continue };
+            let (_, stroke) = outlined_run(n, paths, &run.style, (layout.bounds, t.xf), reserve)?;
+            children.extend(stroke.map(|mut stroke| {
+                stroke.visible = false;
+                Arc::new(stroke)
+            }));
+        }
+    }
+    let mut art = Node::group(n.id, children);
+    art.extras_mut().type_outlines = true;
+    Ok(Some(art))
 }
 
 /// The run `outlines` of type `n` on the path of its stroke, painted with `style`, and its stroke as a
