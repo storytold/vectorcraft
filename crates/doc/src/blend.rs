@@ -2693,7 +2693,9 @@ fn refine_stations(a: &SubPath, b: &SubPath, mut stations: Vec<f64>) -> Vec<f64>
             let near = kept.get(after).is_some_and(|&n| n - m <= REFINE_DEDUP)
                 || after.checked_sub(1).and_then(|i| kept.get(i)).is_some_and(|&p| m - p <= REFINE_DEDUP);
             if !near {
-                kept.push(m);
+                // Insert, not push: `partition_point` needs `kept` sorted, and a pushed midpoint
+                // would leave the tail ascending behind the stations and hide a later neighbour.
+                kept.insert(after, m);
             }
         }
         if kept.len() == stations.len() || kept.len() > limit {
