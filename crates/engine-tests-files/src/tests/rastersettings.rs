@@ -1463,6 +1463,37 @@ fn a_repeat_past_the_staged_image_limit_has_no_images_in_pdf() {
     }
 }
 
+/// A repeat at 0% opacity takes none of the images that an export can make for live objects from a visible
+/// repeat above it: 800 places of a square in one spot ink each, which count three images each.
+#[test]
+fn a_clear_repeat_leaves_the_staged_images_to_a_visible_one() {
+    use vectorcraft_doc::{Node, NodeKind, RepeatKind, RepeatSpec};
+
+    let (mut s, square) = inked("rgb", 100);
+    let raster = json!({"useDocumentResolution": false, "resolution": 72});
+    for (effect, params) in [("rasterize", raster), ("distort.transform", json!({"moveH": 1}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [square.0]})).unwrap();
+    }
+    s.execute(C, &json!({"preserveSpotColors": true})).unwrap();
+    for (opacity, has_images) in [(0.0, true), (0.5, false)] {
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let layer = d.layers[0].id;
+        let mut source = d.children_mut(Some(layer)).unwrap().remove(0);
+        std::sync::Arc::make_mut(&mut source).transform(craft_geom::Affine::scale(0.1), false);
+        for (at, opacity) in [(0, opacity), (1, 1.0)] {
+            let mut repeat = RepeatSpec::grid(vec![source.clone()], 0.0, 0.0);
+            let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid repeat") };
+            (*rows, *cols) = (20, 40);
+            let live = Node { opacity, ..Node::new(d.alloc_id(), NodeKind::Repeat(repeat)) };
+            d.insert(Some(layer), at, live).unwrap();
+        }
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let mut images = 0;
+        flat.layers[0].children().unwrap()[1].walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image { .. })));
+        assert_eq!(images > 0, has_images, "{images} images of the visible repeat over one at {opacity}");
+    }
+}
+
 /// A repeat that would expand to more than 8,009 objects has no image in PDF export, although it would
 /// make only 200 images: 200 copies of a letter with 43 squares. Without the squares the images are made.
 #[test]
