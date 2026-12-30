@@ -1381,16 +1381,18 @@ fn join(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, b: &mut Block) 
     Some((count, point_type(head, texts, b)?))
 }
 
-/// Tells of each line after `head` in turn whether it may be joined with those before it. It may not where it
-/// is of another text object and it or one before it goes in a knockout group with others of its text object
-/// (`knocked_out`), which lines of more than one text object can't.
+/// Tells of each line after `head` in turn whether it may be joined with those before it. It may not where the
+/// lines would then be of more than one text object and one of them goes in a knockout group with others of its
+/// text object (`knocked_out`), which such lines can't.
 fn joinable<'a>(head: &Node, lines: &'a HashMap<NodeId, LineFacts>, knocked_out: &'a HashSet<NodeId>) -> impl FnMut(&Node) -> bool + use<'a> {
     let object = |id: NodeId| lines.get(&id).and_then(|line| line.knockout_object);
     let first = object(head.id);
     let mut knocks_out = knocked_out.contains(&head.id);
+    let mut mixed = false;
     move |n| {
         knocks_out |= knocked_out.contains(&n.id);
-        !knocks_out || object(n.id) == first
+        mixed |= object(n.id) != first;
+        !(knocks_out && mixed)
     }
 }
 
