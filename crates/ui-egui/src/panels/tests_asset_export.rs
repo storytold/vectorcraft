@@ -1146,28 +1146,34 @@ fn thumbnail_uploads(
     uploads
 }
 
-/// An Asset Export panel shown from its recording keeps the thumbnails of its tiles when the cache is emptied, as closing
-/// another document does.
+/// An Asset Export panel shown from its recording keeps the thumbnails of its tiles when another document closes.
 #[test]
-fn a_replayed_panel_keeps_thumbnails_the_cache_dropped() {
+fn a_replayed_panel_keeps_its_thumbnails_when_another_document_closes() {
     use crate::tests::panel_harness::drawn_pictures;
-    use vectorcraft_ui_dialogs::panels::asset_export::{forget_thumbs, testing::thumb_count};
+    use vectorcraft_ui_dialogs::panels::asset_export::{forget_closed_thumbs, testing::thumb_count};
     let _steady = crate::testing::steady_inputs();
     let (mut app, _, ids) = app(false);
     app.run("assets.add", json!({"ids": ids})).unwrap();
+    let uid = app.session.active().unwrap().uid;
     let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, "assetExport"));
     let mut draw = || drawn_pictures(&mut panel, "asset-thumb-");
     for _ in 0..12 {
         draw();
     }
-    let (runs, shown) = (crate::dock::counts::runs(), draw());
-    assert!(shown.0 > 0 && thumb_count() > 0, "the panel shows its assets");
-    forget_thumbs();
+    let (runs, shown, kept) = (crate::dock::counts::runs(), draw(), thumb_count());
+    assert!(shown.0 > 0 && kept > 0, "the panel shows its assets");
+    forget_closed_thumbs(&[uid]);
     for _ in 0..3 {
         assert_eq!(draw(), shown);
     }
-    assert_eq!((shown.1, thumb_count()), (0, 0), "nothing is freed or made again");
+    assert_eq!((shown.1, thumb_count()), (0, kept), "nothing is freed or made again");
     assert_eq!(crate::dock::counts::runs(), runs, "every frame came from the recording");
+
+    // As after the document closed and reopened, with the same uid and revision.
+    forget_closed_thumbs(&[]);
+    draw();
+    assert_eq!((draw().0, thumb_count()), (shown.0, kept), "the panel makes its thumbnails again");
+    assert!(crate::dock::counts::runs() > runs);
 }
 
 /// Profile changes upload a fresh asset texture; idle frames reuse it and missing art stays blank.

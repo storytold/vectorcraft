@@ -247,7 +247,7 @@ pub(crate) struct RearrangeArtboardsDialog {
 }
 
 /// The range of each number whose last entry was outside it, shown under the field until another value lands.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RangeNotes {
     columns: Option<String>,
     spacing: Option<String>,
@@ -385,10 +385,10 @@ impl StackDialog for RearrangeArtboardsDialog {
     // Puts every setting and the Preview check box back when a field is refused: `json_fields` leaves
     // out the settings the layout does not use.
     fn set_json_fields(&mut self, ctx: &egui::Context, fields: &[(String, Value)]) -> Result<(), String> {
-        let before = (self.values.clone(), self.preview);
+        let before = (self.values.clone(), self.preview, self.notes.clone());
         for (field, value) in fields {
             if let Err(refusal) = self.set_json_field(ctx, field, value.clone()) {
-                (self.values, self.preview) = before;
+                (self.values, self.preview, self.notes) = before;
                 return Err(refusal);
             }
         }
@@ -410,8 +410,12 @@ impl StackDialog for RearrangeArtboardsDialog {
                     return Err(inactive());
                 }
                 v.columns = count_in(field, &value, (1, self.artboards.max(1) as i64))? as f64;
+                self.notes.columns = None;
             }
-            "spacing" => v.spacing = value.as_f64().filter(|s| s.abs() <= MAX_SPACING).ok_or_else(rejects)?,
+            "spacing" => {
+                v.spacing = value.as_f64().filter(|s| s.abs() <= MAX_SPACING).ok_or_else(rejects)?;
+                self.notes.spacing = None;
+            }
             "moveArtwork" => v.move_artwork = value.as_bool().ok_or_else(rejects)?,
             "preview" if self.preview.is_some() => self.preview = Some(value.as_bool().ok_or_else(rejects)?),
             _ => return Err(FieldRefusal::Unknown.message(field)),

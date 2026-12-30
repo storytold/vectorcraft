@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use craft::ui::runtime::{RecordShift, Shift, journal};
 
@@ -64,6 +64,8 @@ pub fn begin_frame() {
 /// [`ShownPictures::retain`] drops leaves the recordings too.
 pub struct ShownPictures<K, V, const MOST: usize> {
     pictures: HashMap<K, (V, Arc<Shown<V>>)>,
+    /// The pictures the limit dropped or another replaced that a recording may still hold.
+    left: Vec<Weak<Shown<V>>>,
     /// The last frame that looked for pictures to drop.
     swept: u64,
 }
@@ -117,7 +119,7 @@ impl<V> Shift for Recorded<V> {
 
 impl<K, V, const MOST: usize> Default for ShownPictures<K, V, MOST> {
     fn default() -> Self {
-        Self { pictures: HashMap::new(), swept: 0 }
+        Self { pictures: HashMap::new(), left: Vec::new(), swept: 0 }
     }
 }
 
@@ -138,7 +140,10 @@ impl<K: Eq + Hash, V: Clone + Send + Sync + 'static, const MOST: usize> ShownPic
         self.sweep();
         let shown = Arc::new(Shown { picture: Mutex::new(Some(picture.clone())), frame: AtomicU64::default() });
         Recorded::show(ctx, &shown);
-        self.pictures.insert(key, (picture, shown));
+        if let Some((_, replaced)) = self.pictures.insert(key, (picture, shown)) {
+            self.left.retain(|shown| shown.strong_count() > 0);
+            self.left.push(Arc::downgrade(&replaced));
+        }
     }
 
     /// Drops the pictures no longer shown when there are too many, looked for once in a frame.
@@ -146,17 +151,34 @@ impl<K: Eq + Hash, V: Clone + Send + Sync + 'static, const MOST: usize> ShownPic
         let now = FRAME.with(Cell::get);
         if self.pictures.len() > MOST && self.swept != now {
             self.swept = now;
-            self.pictures.retain(|_, (_, shown)| now.wrapping_sub(shown.frame.load(Ordering::Relaxed)) <= 1);
+            let left = &mut self.left;
+            self.pictures.retain(|_, (_, shown)| {
+                let kept = now.wrapping_sub(shown.frame.load(Ordering::Relaxed)) <= 1;
+                if !kept {
+                    left.push(Arc::downgrade(shown));
+                }
+                kept
+            });
+            left.retain(|shown| shown.strong_count() > 0);
         }
     }
 
-    /// Keeps the pictures that `keep` accepts, and drops the others from the recordings too: no view may show one again.
-    /// Called before a frame draws.
+    /// Keeps the pictures that `keep` accepts, and drops the others from the recordings too, also those that only a
+    /// recording still holds: no view may show one again. Called before a frame draws.
     pub fn retain(&mut self, mut keep: impl FnMut(&V) -> bool) {
         self.pictures.retain(|_, (picture, shown)| {
             let kept = keep(picture);
             if !kept {
-                drop(shown.picture.lock().unwrap_or_else(PoisonError::into_inner).take());
+                shown.picture.lock().unwrap_or_else(PoisonError::into_inner).take();
+            }
+            kept
+        });
+        self.left.retain(|shown| {
+            let Some(shown) = shown.upgrade() else { return false };
+            let mut picture = shown.picture.lock().unwrap_or_else(PoisonError::into_inner);
+            let kept = picture.as_ref().is_some_and(&mut keep);
+            if !kept {
+                picture.take();
             }
             kept
         });
@@ -240,6 +262,36 @@ mod tests {
         begin_frame();
         assert_eq!(c.get(&ctx, &8, any), None);
         assert!(c.is_empty(), "a miss drops pictures no longer shown");
+    }
+
+    /// A picture that only a recording holds, because another replaced it or the limit dropped it, goes when it is not
+    /// kept.
+    #[test]
+    fn a_picture_only_a_recording_holds_is_dropped() {
+        let ctx = egui::Context::default();
+        let mut c = ShownPictures::<i32, Arc<i32>, 1>::default();
+        begin_frame();
+        let mut held = Vec::new();
+        let mut show = |c: &mut ShownPictures<i32, Arc<i32>, 1>, key: i32, picture: i32| {
+            let picture = Arc::new(picture);
+            let weak = Arc::downgrade(&picture);
+            c.insert(&ctx, key, picture);
+            held.push(Recorded(Arc::clone(&c.pictures[&key].1)));
+            weak
+        };
+        let replaced = show(&mut c, 1, 10);
+        let limited = show(&mut c, 1, 11);
+        show(&mut c, 2, 20);
+        begin_frame();
+        begin_frame();
+        assert!(c.get(&ctx, &3, |_| true).is_none());
+        assert!(c.is_empty());
+        assert_eq!([&replaced, &limited].map(Weak::strong_count), [1, 1], "the recordings hold them");
+        c.retain(|picture| **picture == 11);
+        assert_eq!([&replaced, &limited].map(Weak::strong_count), [0, 1]);
+        c.retain(|_| false);
+        assert_eq!(limited.strong_count(), 0);
+        assert_eq!(held.len(), 3);
     }
 
     /// A picture the caller refuses is not given and does not count as shown.

@@ -305,9 +305,9 @@ fn a_background_write_keeps_the_closed_documents_save_records() {
     assert!(!app.saves.has_records(uid) && !app.closed_memory.keeps_records());
 }
 
-/// Closing a document clears the asset thumbnails. The open document draws its thumbnail again.
+/// Closing a document drops its asset thumbnails and keeps those of the open document.
 #[test]
-fn closing_a_document_clears_asset_thumbnails() {
+fn closing_a_document_drops_its_asset_thumbnails() {
     use vectorcraft_ui_dialogs::panels::asset_export::{paint_thumb, testing::thumb_count};
 
     let mut app = app();
@@ -342,9 +342,10 @@ fn closing_a_document_clears_asset_thumbnails() {
     close(&mut app, 1);
     app.tick(&ctx);
     assert_eq!(titles(&app), ["A"]);
-    assert_eq!(thumb_count(), 0);
-    draw(&app);
     assert_eq!(thumb_count(), 1);
+    close(&mut app, 0);
+    app.tick(&ctx);
+    assert_eq!(thumb_count(), 0);
 }
 
 /// A document made from the file as a template while the closed one's file is read is a new one: the closed document

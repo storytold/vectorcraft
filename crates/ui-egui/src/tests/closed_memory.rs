@@ -86,6 +86,25 @@ fn closing_the_only_document_frees_its_objects_and_pattern_pictures() {
     assert_eq!(textures(&ctx, "pattern-swatch-Dots"), 0);
 }
 
+/// The asset thumbnails go with their document, also from the recording of an Asset Export panel that is hidden.
+#[test]
+fn a_close_frees_the_asset_thumbnails_of_a_hidden_panel() {
+    for hidden in [false, true] {
+        let (mut app, ctx, square) = app_with_a_square();
+        app.run("assets.add", json!({"ids": [square]})).unwrap();
+        show_panel(&mut app, &ctx, "assetExport");
+        assert!(textures(&ctx, "asset-thumb-") > 0, "the panel shows the asset");
+        if hidden {
+            app.run("window.panel.close", json!({"panel": "assetExport"})).unwrap();
+            frames(&mut app, &ctx, 2);
+        }
+
+        close(&mut app);
+        frames(&mut app, &ctx, 1);
+        assert_eq!(textures(&ctx, "asset-thumb-"), 0, "hidden: {hidden}");
+    }
+}
+
 /// The Flattener Preview's snapshot and its picture go with their document.
 #[test]
 fn a_close_frees_the_flattener_previews_snapshot() {
