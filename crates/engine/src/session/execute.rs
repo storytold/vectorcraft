@@ -961,7 +961,10 @@ impl Session {
         let selecting = (self.drawn_by_hand && !unselected && !self.prefs.select_newly_drawn_objects)
             .then(|| crate::cmd::actionstudio::selecting_new_art(id, params.clone()));
         let (id, params) = selecting.as_ref().map_or((id, params), |(id, params)| (*id, params));
-        let (rec_id, recorded_params) = if id == "object.transform"
+        let (rec_id, recorded_params) = if self.updating_changed_links && id == "links.update" {
+            // Played back, it looks for what has changed then.
+            ("links.updateChanged", serde_json::json!({}))
+        } else if id == "object.transform"
             && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(params, rotate_rel)
         {
             ("object.rotate", rotated)

@@ -721,7 +721,10 @@ impl Session {
         if ids.is_empty() {
             return Ok(no_changes());
         }
-        let r = changed.within(|| self.execute("links.update", &json!({ "ids": ids })))?;
+        self.updating_changed_links = changed.asked;
+        let r = changed.within(|| self.execute("links.update", &json!({ "ids": ids })));
+        self.updating_changed_links = false;
+        let r = r?;
         // Not readable yet (still being written): the next look tries again.
         let unread: BTreeSet<u64> = r["missing"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
         for change in changed.changed.iter().filter(|change| change.ids.iter().any(|i| unread.contains(i))) {

@@ -246,6 +246,9 @@ pub struct Session {
     replaying: bool,
     /// Set while a tool or its dialog draws ([`Session::set_drawn_by_hand`]).
     drawn_by_hand: bool,
+    /// Set while the `links.update` runs that a requested look at the linked files ends with
+    /// ([`Session::ask_link_update`]), which Action Studio records as `links.updateChanged`.
+    updating_changed_links: bool,
     /// Set when a command that draws a shape was journaled outside saved steps
     /// ([`Session::take_shape_drawn`]).
     shape_drawn: bool,

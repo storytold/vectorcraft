@@ -613,6 +613,29 @@ fn a_look_that_was_asked_for_updates_links_that_are_updated_manually() {
     assert_eq!(colour(&s), RED);
 }
 
+/// Action Studio records a requested update as the command that looks for changed links, so playing it back
+/// updates links that changed later. An automatic update is recorded with the links that it read.
+#[test]
+fn action_studio_records_a_requested_update_as_update_changed_links() {
+    for (update_links, command) in [("manually", "links.updateChanged"), ("automatically", "links.update")] {
+        let dir = Folder::new("watch-asked-recorded");
+        let (mut s, id, _) = changed_link(&dir, update_links);
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        if update_links == "manually" {
+            s.ask_link_update();
+        }
+        assert_eq!(look(&mut s)["updated"], json!([id.0]), "{update_links}");
+        // An update by name after it is recorded as it was given.
+        s.execute("links.update", &json!({"ids": [id.0]})).unwrap();
+        let list = s.execute("actionStudio.list", &json!({})).unwrap();
+        let entries = list["actionStudio"]["nodes"].as_array().unwrap();
+        let recorded: Vec<_> = entries.iter().map(|e| (e["command"].clone(), e["params"].clone())).collect();
+        let by_id = json!({"ids": [id.0]});
+        let first = if command == "links.update" { by_id.clone() } else { json!({}) };
+        assert_eq!(recorded, [(json!(command), first), (json!("links.update"), by_id)], "{update_links}");
+    }
+}
+
 #[test]
 fn a_requested_look_waits_for_the_drag_to_end() {
     let dir = Folder::new("watch-asked-drag");
