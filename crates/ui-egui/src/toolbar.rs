@@ -17,8 +17,8 @@ use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, Tran
 use craft::ui::buttons::{Button, ControlPlace, IconButton, PopupMark, RibbonLook, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, PanelRules, PopupKind, Props as _, Show as _, ShowContainer as _, Tracked,
-    Trigger,
+    Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, PanelRules, PopupKind, Props as _, Show as _, ShowContainer as _, TooltipSpec,
+    Tracked, Trigger,
 };
 use craft::ui::display::Divider;
 use craft::ui::docking::{DockGrid, DockSizes, GroupAt};
@@ -1752,6 +1752,9 @@ struct DrawModes<'a> {
     draw_mode: bool,
     /// `view.drawMode` can run: with no document open, the drawing mode buttons are dimmed.
     draw_mode_enabled: bool,
+    /// One path, compound path or text is selected, so Draw Inside can start; without it the Draw Inside button is
+    /// dimmed, unless Draw Inside is the current mode.
+    inside_target: bool,
     /// The All Tools drawer shows Change Screen Mode.
     screen_mode: bool,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
@@ -1769,6 +1772,7 @@ impl<'a> DrawModes<'a> {
             current: DRAW_MODES.iter().position(|m| m.0 == app.session.draw_mode),
             draw_mode: show.draw_mode,
             draw_mode_enabled: crate::menus::enabled(app, "view.drawMode"),
+            inside_target: app.session.active().and_then(vectorcraft_engine::draw_inside_target).is_some(),
             screen_mode: show.screen_mode,
             lang: crate::i18n::current(),
             picked: Outbox::new(run),
@@ -1780,11 +1784,16 @@ impl<'a> DrawModes<'a> {
 fn show_draw_modes(p: &mut DrawModes<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::MODE_RUNS.with(|n| n.set(n.get() + 1));
-    // `on` is the pressed state of one of the three two-column buttons; the single one-column button has none.
+    // `on` is the pressed state of one of the three two-column buttons; the single one-column button has none. `reason`
+    // dims the button and shows in its tip.
     let enabled = p.draw_mode_enabled;
-    let mode_button = |ui: &mut Ui, icon: &'static str, name: &str, on: Option<bool>| {
+    let mode_button = |ui: &mut Ui, icon: &'static str, name: &str, on: Option<bool>, reason: Option<String>| {
         let tip = format!("{} (Shift+D)", tl!(name));
-        let button = IconButton::new(IconId::new(icon)).label(tip.clone()).tooltip(tip).enabled(enabled);
+        let button = IconButton::new(IconId::new(icon)).label(tip.clone()).enabled(enabled && reason.is_none());
+        let button = match reason {
+            Some(reason) => button.tooltip(TooltipSpec::new(tip.clone()).disabled_text(format!("{tip}\n{reason}"))),
+            None => button.tooltip(tip),
+        };
         let button = match on {
             Some(on) => button.selected(on),
             None => button,
@@ -1797,13 +1806,17 @@ fn show_draw_modes(p: &mut DrawModes<'_>, ui: &mut Ui) {
         if p.draw_mode {
             if p.two {
                 // Each mode one click away.
-                for (i, (_, icon, name, id)) in DRAW_MODES.into_iter().enumerate() {
-                    if mode_button(ui, icon, name, Some(p.current == Some(i))) {
+                for (i, (mode, icon, name, id)) in DRAW_MODES.into_iter().enumerate() {
+                    let on = p.current == Some(i);
+                    let can_start = mode != vectorcraft_engine::DrawMode::Inside || p.inside_target;
+                    let reason = (enabled && !on && !can_start).then(|| crate::i18n::msg(vectorcraft_engine::DRAW_INSIDE_NEEDS_TARGET));
+                    // A click on the pressed Draw Inside button with nothing to draw into keeps the mode.
+                    if mode_button(ui, icon, name, Some(on), reason) && can_start {
                         p.picked.send(("view.drawMode", json!({ "mode": id })));
                     }
                 }
             } else if let Some((_, icon, name, _)) = p.current.and_then(|i| DRAW_MODES.get(i))
-                && mode_button(ui, icon, name, None)
+                && mode_button(ui, icon, name, None, None)
             {
                 // One column: the current mode's button, named for it, which cycles them; it is always the
                 // current mode, so it has no pressed state.

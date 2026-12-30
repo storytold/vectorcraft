@@ -52,7 +52,7 @@ use vectorcraft_tools::{PaintDefaults, Tool};
 
 pub use cmd::FONT_REFLOW_SELECTION_WARNING;
 pub use cmd::clipboard::{Clipboard, SourceLayer};
-pub use cmd::create::{constrain_click, ease_arc_ends};
+pub use cmd::create::{DRAW_INSIDE_NEEDS_TARGET, constrain_click, draw_inside_target, ease_arc_ends};
 pub use cmd::distortcmds::{perspective_click, width_point_pair};
 pub use cmd::flare::flare_settings;
 pub use cmd::gradient::{GradientEditPaints, GradientSelections, StopOwner};
