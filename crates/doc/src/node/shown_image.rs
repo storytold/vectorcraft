@@ -1,6 +1,7 @@
 //! Whether an object shows art that no 3D effect builds faces from: an image or a missing symbol, at any
 //! depth, in the art of its symbols and placed documents too.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
@@ -134,6 +135,15 @@ fn paints(i: &AppearanceItem) -> bool {
     i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
 }
 
+/// The members of `n` that it draws: of a Repeat the art that it repeats, without the boundary of a Repeater,
+/// which only clips the copies.
+fn shown_members<'a>(n: &'a Node, place: Option<Place<'_>>) -> Cow<'a, [Arc<Node>]> {
+    match &n.kind {
+        NodeKind::Repeat(repeat) => repeat.drawn_art(place.map(|place| place.symbols)),
+        _ => Cow::Borrowed(n.editing_children()),
+    }
+}
+
 fn has_visible_effects(n: &Node) -> bool {
     n.appearance.effects.iter().any(|e| e.visible)
 }
@@ -176,7 +186,7 @@ impl Search {
                 let inside = |clip: Rect| n.geometric_bounds().is_none_or(|b| xf.transform_rect_bbox(b).intersect(clip).area() > 0.0);
                 n.appearance.items.iter().any(|i| i.visible()) || shown.is_none_or(inside)
             }
-            NodeKind::SymbolInstance { symbol, xf } => place.is_some_and(|place| self.symbol_shows((symbol.as_str(), *xf), place, shown, depth)),
+            NodeKind::SymbolInstance { symbol, xf } => place.is_some_and(|place| self.symbol_shows(n, (symbol.as_str(), *xf), place, shown, depth)),
             NodeKind::PlacedDocument(p) => place.is_some_and(|place| self.file_shows(p, place, shown, depth)),
             _ if builds_area(n) => place.is_some_and(|place| self.misses_symbol(n, place, depth)),
             _ => self.members_show(n, place, shown, depth),
@@ -203,7 +213,7 @@ impl Search {
         }
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol, place).is_none(),
-            _ => n.editing_children().iter().any(|c| if c.visible { self.misses_symbol(c, place, depth + 1) } else { self.passes_limit() }),
+            _ => shown_members(n, Some(place)).iter().any(|c| if c.visible { self.misses_symbol(c, place, depth + 1) } else { self.passes_limit() }),
         }
     }
 
@@ -213,13 +223,24 @@ impl Search {
         self.objects > MAX_OBJECTS
     }
 
-    /// [`Self::shows`] of the instance with matrix `xf` of the symbol `name`, at `place`.
-    fn symbol_shows(&mut self, (name, xf): (&str, Affine), place: Place<'_>, shown: Option<Rect>, depth: usize) -> bool {
+    /// [`Self::shows`] of `n`, the instance with matrix `xf` of the symbol `name`, at `place`. Its own paints
+    /// decide which compound shapes in the art are built from their area ([`builds_area`]). The copy that
+    /// has them counts toward the limit.
+    fn symbol_shows(&mut self, n: &Node, (name, xf): (&str, Affine), place: Place<'_>, shown: Option<Rect>, depth: usize) -> bool {
         let Some(def) = self.symbol(name, place) else { return true };
         // 9-slice guides place the parts of the art apart.
         let shown = shown.filter(|_| place.symbols.symbol_nine_slice(name).is_none());
+        let own = if crate::symbol_overrides::repaints(n) {
+            self.objects = self.objects.saturating_add(def.art.count());
+            if self.objects > MAX_OBJECTS {
+                return true;
+            }
+            Some(crate::symbol_overrides::instance_art(&def.art, n))
+        } else {
+            None
+        };
         // An instance draws the root of the art even when that is hidden.
-        self.shows(&def.art, Some(Place { xf: place.xf * xf, ..place }), shown, depth + 1)
+        self.shows(own.as_ref().unwrap_or(&*def.art), Some(Place { xf: place.xf * xf, ..place }), shown, depth + 1)
     }
 
     /// [`Self::shows`] of the art of `p`, a placed document at `place`.
@@ -258,7 +279,7 @@ impl Search {
         if self.objects > MAX_OBJECTS {
             return true;
         }
-        n.editing_children()
+        shown_members(n, place)
             .iter()
             .enumerate()
             .any(|(i, c)| if c.visible && !c.is_guide() && index != Some(i) { self.shows(c, place, shown, depth + 1) } else { self.passes_limit() })

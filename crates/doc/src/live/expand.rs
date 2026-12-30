@@ -3191,9 +3191,11 @@ impl TileWork {
 /// Run `attempt`, whose result is dropped when it is `Err`: the placement work, the generated objects,
 /// the work of distorted Repeaters ([`with_distorted_repeater_work`]) and the room for copies
 /// ([`super::with_copy_room`]) it used, and the refusals it met, are then taken back, so another
-/// evaluation has what it had.
+/// evaluation has what it had. The copies made in paths ([`reserve_copy_work`]) stay counted: that room is
+/// for the work of making them. Only their refusal is taken back.
 pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let before = (PLACEMENT_BUDGET.get(), GENERATED_LEFT.get(), GENERATION_REFUSALS.get(), REPEATER_WORK.get(), LEFT_OUT.get());
+    let copy_refused = COPY_WORK_LEFT.get().is_some_and(|work| work.refused);
     let copies = super::copies::CopyRoom::now();
     let out = attempt();
     if out.is_err() {
@@ -3203,6 +3205,7 @@ pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Resu
         GENERATION_REFUSALS.set(before.2);
         REPEATER_WORK.set(before.3);
         LEFT_OUT.set(before.4);
+        COPY_WORK_LEFT.set(COPY_WORK_LEFT.get().map(|work| CopyWork { refused: copy_refused, ..work }));
         copies.put_back();
     }
     out
@@ -3819,6 +3822,31 @@ mod placement_tests {
         assert!(with_placement_work_limiting_copies(&mut left, || (assert!(!fits_copied_path(11)), 0)).is_none());
         assert_eq!(left, 10, "nothing is taken");
         assert_eq!(with_placement_work(&mut left, || (fits_copied_path(11), 0)), Some((true, 0)), "another limit");
+    }
+
+    /// A discarded attempt whose path had too many copies does not refuse the art made in its place. The
+    /// copies it made stay counted.
+    #[test]
+    fn a_discarded_attempt_takes_back_the_refusal_of_its_copies() {
+        for discarded in [false, true] {
+            let mut left = 10;
+            let whole = with_placement_work_limiting_copies(&mut left, || {
+                let room = within_placement_room(5, || {
+                    if discarded {
+                        assert_eq!(undoing_failed_work(|| if fits_copied_path(11) { Ok(()) } else { Err(()) }), Err(()));
+                    }
+                    reserve_placement_work(|| 4)
+                });
+                (room, 0)
+            });
+            assert_eq!(whole.map(|(room, _)| room), Some(Some(true)), "discarded: {discarded}");
+        }
+        let mut left = 10;
+        let whole = with_placement_work_limiting_copies(&mut left, || {
+            let failed = undoing_failed_work(|| if reserve_copy_work(38) { Err::<(), ()>(()) } else { Ok(()) });
+            ((failed, reserve_copy_work(2), reserve_copy_work(1)), 0)
+        });
+        assert!(whole.is_none(), "41 copies are more than four times ten");
     }
 
     #[test]
