@@ -848,7 +848,7 @@ fn outlining_type_in_perspective_keeps_the_image_of_a_rendered_member() {
             let steps = undo_len(&s);
             s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
 
-            s.execute(command, &json!({})).unwrap();
+            s.execute(command, &json!({})).unwrap_or_else(|e| panic!("{command}, {what}: {e}"));
 
             assert_eq!(undo_len(&s), steps + 1, "{command}, {what}: one undo step");
             let out = node(&s, s.doc().unwrap().selection.objects[0]);

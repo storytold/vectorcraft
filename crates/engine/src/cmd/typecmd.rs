@@ -1042,11 +1042,7 @@ fn bent_graphics_add_shapes(d: &Document, n: &Node) -> bool {
     let art = super::flatten::with_three_d_art(faces, || effects::reshape_type_with_inline_art_checked(d, &n));
     let mut shapes = false;
     if let Some(art) = art {
-        art.walk(&mut |g| {
-            if g.extras().inline_art {
-                g.walk(&mut |c| shapes |= matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_)));
-            }
-        });
+        art.walk(&mut |g| shapes |= g.extras().inline_art && effects::holds_shapes(g));
     }
     shapes
 }

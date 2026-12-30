@@ -436,6 +436,16 @@ fn is_bare_warp_piece(n: &Node) -> bool {
     }
 }
 
+/// Is `n` a path, a compound path or type, or does it hold one? The clipping paths of the pieces of an
+/// image that a Warp effect or an envelope bends ([`is_bare_warp_piece`]) and guides are none.
+pub fn holds_shapes(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { guide, .. } => !guide,
+        NodeKind::Compound { .. } | NodeKind::Text(_) => true,
+        _ => !is_bare_warp_piece(n) && n.children().is_some_and(|members| members.iter().any(|c| holds_shapes(c))),
+    }
+}
+
 /// Is `n` one of what `is` finds, or a group of nothing else without fills and strokes that draw, such as
 /// the group that holds the copies of one that a Transform effect makes? A group without members is one,
 /// such as the group for the pieces of an image where the limit on generated objects leaves room for none.
