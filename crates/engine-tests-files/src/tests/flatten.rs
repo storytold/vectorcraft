@@ -3177,6 +3177,38 @@ fn objects_in_and_above_a_group_rasterize_with_the_knockout_of_each() {
     }
 }
 
+/// An object of a knockout group in another one rasterizes as part of its group: the art below shows through
+/// the group as much as through the object, also when both groups knock out their members.
+#[test]
+fn a_rasterized_object_removes_what_the_knockout_group_it_is_in_removes() {
+    use vectorcraft_doc::Knockout;
+
+    let _settings = settings_lock();
+    for (group_shape, own_shape) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut ids = vec![];
+        let mut s = session_with(|d| {
+            let red = solid_art(d, Rect::new(20.0, 40.0, 120.0, 100.0), "#ff0000", 1.0);
+            let mut green = solid_art(d, Rect::new(80.0, 60.0, 180.0, 140.0), "#00ff00", 0.5);
+            green.knockout_shape = own_shape;
+            ids = vec![red.id.0, green.id.0];
+            let mut inner = Node::group(d.alloc_id(), vec![Arc::new(green)]);
+            (inner.knockout, inner.knockout_shape) = (Knockout::On, group_shape);
+            let mut outer = Node::group(d.alloc_id(), vec![Arc::new(red), Arc::new(inner)]);
+            outer.knockout = Knockout::On;
+            vec![Arc::new(outer)]
+        });
+        // The red art alone, the green art over it, and the green art alone.
+        let points = [(40.0, 60.0), (100.0, 80.0), (150.0, 120.0)];
+        let before = colors_at(&s, &points);
+        run(&mut s, "object.rasterize", json!({"ids": ids, "ppi": 72, "background": "transparent"}));
+        let after = colors_at(&s, &points);
+        let case = format!("shape of the group {group_shape}, of the object {own_shape}");
+        assert!(before.iter().zip(&after).all(|(a, b)| color_distance(*a, *b) <= 8), "{case}: {before:?} became {after:?}");
+        // On its own in the outer group the object would remove all of the red art.
+        assert!(color_distance(before[1], before[2]) > 50, "{case}: the red art shows through: {before:?}");
+    }
+}
+
 /// Vector Halftone reads objects with the knockout of the group they are in: nearly clear white art over
 /// black art leaves nothing dark in a knockout group, also with a white object outside the group.
 #[test]
