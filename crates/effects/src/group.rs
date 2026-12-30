@@ -4022,7 +4022,8 @@ fn closed_member_shapes(doc: Option<&Document>, n: &Node, owner: &Node, keep: fn
         let _later = crate::raster::LaterGroups::enter(owner);
         // What the live members draw and the other members share one total of placed art.
         let _total = PlacedTotal::enter();
-        let _fills = (!crate::type_paths::reshapes_member_paths(owner)).then(crate::TypeOnOnePath::filled);
+        let _fills = (!crate::type_paths::reshapes_member_paths(owner))
+            .then(|| (crate::TypeOnOnePath::filled(), crate::type_paths::LettersAlone::enter(&art)));
         // The effects of the live members can close a subpath too, so they apply after the cut.
         art = crate::reshape::outlined_members_keeping_effects(doc, &art);
         keep_closed_parts(doc, &mut art);
@@ -4390,11 +4391,68 @@ fn draw_container_members(doc: Option<&Document>, owner: &Node, m: &mut Node, pa
     let _painted = crate::reshape::PaintedType::enter(owner);
     let _total = PlacedTotal::enter();
     if !pathfinder {
+        if crate::type_paths::members_only_paint(owner) {
+            paint_groups_of_type(doc, m);
+        }
         crate::member_images::place_type_members(doc, m);
     }
     *m = crate::member_images::without_places(|| crate::reshape::outlined_members(doc, m));
     crate::reshape::restore_clip_appearance(m);
     members_as_drawn(doc, m);
+}
+
+/// Draw the groups and layers in `n` that hold type and have fills and strokes of their own, at any depth
+/// of its groups and layers, before the type in `n` is outlined. Their type then has its fill and its stroke
+/// on paths of their own, as it has in one without own paint. Those with an effect on an own fill or stroke
+/// that draws keep theirs, and so do those that take their members as shapes and those in a group or layer
+/// with a Transform effect that changes strokes or patterns too, which own fills and strokes do not follow.
+/// Art taken for its shapes alone stays as it is: own fills and strokes would add shapes to it. `false` when
+/// a limit refuses some of the art: the groups and layers left stay as they are.
+pub(crate) fn paint_groups_of_type(doc: Option<&Document>, n: &mut Node) -> bool {
+    let reaches_paint = |e: &&Effect| e.id == "distort.transform" && crate::distort::TransformOptions::of(&e.params).reach_appearance();
+    if takes_shapes_alone() || crate::reshape::geometry_effects(n).iter().any(reaches_paint) {
+        return true;
+    }
+    let has_effect = |i: &AppearanceItem| draws(i) && i.effects().iter().any(|e| e.visible);
+    let clip = n.clipping_path_index();
+    let Some(members) = n.children_mut() else { return true };
+    for (i, c) in members.iter_mut().enumerate() {
+        let drawn = is_container(c) && Some(i) != clip && !c.draws_nothing();
+        if !drawn || crate::type_paths::reshapes_member_paths(c) || !crate::bake::holds_type(c) {
+            continue;
+        }
+        if !has_own_paint(c) {
+            let _later = crate::reshape::later_effects_of(c);
+            if !paint_groups_of_type(doc, Arc::make_mut(c)) {
+                return false;
+            }
+        } else if !c.appearance.items.iter().any(has_effect) {
+            let Some(art) = own_paint_art(doc, c) else { return false };
+            *c = Arc::new(art);
+        }
+    }
+    true
+}
+
+/// The art of the group or layer `n`, which holds type: its members drawn with their own effects and its
+/// Transform effects, and its own fills and strokes as paths ([`draw_container_paint_members`]). `None`
+/// when a limit refuses some of the art, which then takes nothing from the limits.
+fn own_paint_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let keep: fn(&AppearanceItem) -> bool = |i| paints_when_shown(i) || draws(i);
+    let refusals = generation_refusals();
+    let art = || {
+        let mut placed = std::borrow::Cow::Borrowed(n);
+        if crate::reshape::geometry_effects(n).is_empty() {
+            // A Transform effect that leaves everything where it is draws the members and takes the shapes
+            // of the own fills and strokes from them, as the effects around `n` have them. It comes first,
+            // so that no raster effect of `n` goes through it.
+            let still = Effect { id: "distort.transform".into(), params: Value::Object(serde_json::Map::new()), visible: true };
+            placed.to_mut().appearance.effects.insert(0, still);
+        }
+        evaluate_container_rows(doc, &placed, keep)
+    };
+    let whole = |_: &Node| generation_refusals() == refusals && vectorcraft_doc::live::reserve_placement_work(|| 0);
+    crate::member_images::undoing_places(|| crate::live::undoing(|| replaced(n, art).filter(whole).ok_or(()))).ok()
 }
 
 /// Draw the members and, when the container's effects only place them, outline them separately
@@ -4411,7 +4469,7 @@ fn draw_container_paint_members(
     keep: fn(&AppearanceItem) -> bool,
 ) -> ReshapedShapes {
     use crate::TypeOnOnePath;
-    use crate::type_paths::{OwnPaintApart, effects_take_paths, reshapes_member_paths};
+    use crate::type_paths::{LettersAlone, OwnPaintApart, effects_take_paths, reshapes_member_paths};
 
     let kept = |pick: fn(&AppearanceItem) -> bool| owner.appearance.items.iter().any(|i| keep(i) && pick(i));
     let separate = !TypeOnOnePath::is_for_one_paint() && kept(|_| true) && !effects_take_paths(owner);
@@ -4427,17 +4485,18 @@ fn draw_container_paint_members(
     }
     let Some((source, before)) = source else { return ReshapedShapes::default() };
     let drawn: &Node = m;
-    let reshaped = |stroked: bool| {
-        before.again(|| {
-            let mut art = source.clone();
-            {
-                let _paths = if stroked { TypeOnOnePath::stroked() } else { TypeOnOnePath::filled() };
-                draw_container_members(doc, owner, &mut art, pathfinder);
-            }
-            crate::reshape::reshape_leaves_as(&mut art, drawn.clone(), fx, &owner.appearance.effects, doc);
-            if stroked { (member_stroke_shapes(doc, &art), vec![]) } else { shapes_for_container_paint(doc, &[&art]) }
-        })
+    // Only the art that is drawn counts the images it places.
+    let shapes = |stroked: bool| {
+        let mut art = source.clone();
+        {
+            let _paths = if stroked { TypeOnOnePath::stroked() } else { TypeOnOnePath::filled() };
+            let _letters = apart.then(|| LettersAlone::enter(&art));
+            draw_container_members(doc, owner, &mut art, pathfinder);
+        }
+        crate::reshape::reshape_leaves_as(&mut art, drawn.clone(), fx, &owner.appearance.effects, doc);
+        if stroked { (member_stroke_shapes(doc, &art), vec![]) } else { shapes_for_container_paint(doc, &[&art]) }
     };
+    let reshaped = |stroked: bool| before.again(|| without_places(|| shapes(stroked)));
     ReshapedShapes { fills: fills.then(|| reshaped(false)), strokes: strokes.then(|| reshaped(true).0) }
 }
 
@@ -4551,14 +4610,18 @@ pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&Appea
     keeping_refused(n, || evaluate_container_carrying(doc, n, None, keep, false).map(|(art, _)| art))
 }
 
+/// Is the art evaluated now taken for its shapes alone: an operand, or part of a clipping path?
+fn takes_shapes_alone() -> bool {
+    OPERAND_ART.get() || IN_REGION.get() || crate::reshape::PathShapes::on()
+}
+
 /// The art that `evaluate` makes of group or layer `n`. A live object in `n` that the generation budget
 /// refuses stays live and draws without the effects around it ([`put_back_refused`]), except in art of
 /// which the shapes alone are taken: an operand or part of a clipping path.
 pub(crate) fn keeping_refused(n: &Node, evaluate: impl FnOnce() -> Option<Node>) -> Option<Node> {
     let refusals = generation_refusals();
     let art = evaluate()?;
-    let shapes_only = OPERAND_ART.get() || IN_REGION.get() || crate::reshape::PathShapes::on();
-    if generation_refusals() == refusals || shapes_only {
+    if generation_refusals() == refusals || takes_shapes_alone() {
         return Some(art);
     }
     let Some(whole) = put_back_refused(n, &art) else { return Some(art) };

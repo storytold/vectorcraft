@@ -833,6 +833,90 @@ fn the_own_fill_of_a_moved_group_follows_type_that_a_group_in_it_scales() {
     assert!(apart < 1e-6, "{own:?} and {letters:?}");
 }
 
+/// The own fill and stroke of a group go along the letters of type with a painted frame or an inline graphic
+/// alone, in place and when a Transform effect moves the group.
+#[test]
+fn the_own_paint_of_a_moved_group_leaves_out_the_frame_and_the_graphics_of_type() {
+    use vectorcraft_doc::{Document, InlineArt, Symbol, TextKind, TextRun};
+
+    let mut doc = Document::new(400.0, 400.0);
+    let dot = Node::path(doc.alloc_id(), shapes::rectangle(BOX), Appearance::default_art());
+    doc.symbols.push(Symbol { name: "Dot".into(), art: std::sync::Arc::new(dot), dynamic: false });
+    let crossed = || vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, CharStyle { size: 100.0, ..style(4.0) }).unwrap();
+    let mut framed = crossed();
+    framed.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)) };
+    framed.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(red()), Paint::None, 0.0)));
+    let mut with_graphic = crossed();
+    with_graphic.runs.push(TextRun::inline(InlineArt::new("Dot"), CharStyle::default()));
+
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0));
+    let effect = |params: serde_json::Value| vec![Effect { id: "distort.transform".into(), params, visible: true }];
+    let moved = effect(serde_json::json!({"moveH": 20.0}));
+    for (what, text) in [("a frame", &framed), ("a graphic", &with_graphic)] {
+        for effects in [vec![], moved.clone()] {
+            let art = evaluate_container(Some(&doc), &grouped(text.clone(), vec![fill.clone(), stroke.clone()], effects)).unwrap();
+            let own: Painted = art.children().unwrap().iter().filter(|c| c.id == NodeId(8)).flat_map(|c| painted_leaves(c)).collect();
+            assert_eq!(own, [(4, vec![true]), (2, vec![false])], "{what}");
+        }
+    }
+
+    // A group between them that scales about a corner of its box measures the type with its frame.
+    let mut scaled = grouped(framed, vec![], effect(serde_json::json!({"scaleH": 50.0, "reference": 0})));
+    scaled.id = NodeId(9);
+    let mut group = Node::group(NodeId(8), vec![std::sync::Arc::new(scaled)]);
+    group.appearance.items = vec![fill];
+    group.appearance.effects = moved;
+    let art = evaluate_container(Some(&doc), &group).unwrap();
+    let (own, text): (Vec<_>, Vec<_>) = leaf_boxes(&art).into_iter().partition(|(id, _)| *id == NodeId(8));
+    let ([(_, own)], [_, (_, letters), _]) = (&own[..], &text[..]) else { panic!("the own fill, and the frame, the letters and their stroke") };
+    let apart = (own.x0 - letters.x0).abs().max((own.x1 - letters.x1).abs());
+    assert!(apart < 1e-6, "{own:?} and {letters:?}");
+}
+
+/// Stroked type in a group with a fill, a stroke or both of its own has its fill on the contours of the font
+/// and its stroke on the outside of the letters when a Transform effect moves a group around that one, and
+/// the own fill and stroke keep these shapes too. Under Scale Strokes & Effects, and in art taken
+/// for its shapes, the group keeps its own fill live.
+#[test]
+fn a_painted_group_in_a_moved_group_keeps_the_painted_contours_of_stroked_type() {
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0));
+    let moved = |params: serde_json::Value| vec![Effect { id: "distort.transform".into(), params, visible: true }];
+    let step = serde_json::json!({"moveH": 20.0});
+    let around = |inner: Node, params: serde_json::Value| {
+        let between = Node::group(NodeId(9), vec![std::sync::Arc::new(inner)]);
+        let mut outer = Node::group(NodeId(10), vec![std::sync::Arc::new(between)]);
+        outer.appearance.effects = moved(params);
+        evaluate_container(None, &outer).unwrap()
+    };
+    let text = || vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, CharStyle { size: 100.0, ..style(4.0) }).unwrap();
+    let (fills, strokes) = ((4, vec![true]), (2, vec![false]));
+    for (items, own) in [
+        (vec![fill.clone()], vec![fills.clone()]),
+        (vec![stroke.clone()], vec![strokes.clone()]),
+        (vec![fill.clone(), stroke], vec![fills.clone(), strokes.clone()]),
+    ] {
+        for effects in [vec![], moved(step.clone())] {
+            let art = around(grouped(text(), items.clone(), effects), step.clone());
+            assert_eq!(painted_leaves(&art), [vec![fills.clone(), strokes.clone()], own.clone()].concat());
+        }
+    }
+    // The number of own fills and strokes left on the inner group.
+    let kept = |params: serde_json::Value| {
+        let mut kept = vec![];
+        around(grouped(text(), vec![fill.clone()], vec![]), params).walk(&mut |n| {
+            if n.id == NodeId(8) {
+                kept.push(n.appearance.items.len());
+            }
+        });
+        kept
+    };
+    assert_eq!(kept(serde_json::json!({"scaleH": 200.0, "strokes": true})), [1]);
+    let _shapes = reshape::PathShapes::enter();
+    assert_eq!(kept(step), [1], "art taken for its shapes");
+}
+
 /// The type in a group that a Transform effect only moves keeps the contours of the font on a path for
 /// its fill. An effect that reshapes the group takes the fill and the stroke from one path.
 #[test]

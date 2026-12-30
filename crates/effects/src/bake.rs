@@ -4864,8 +4864,11 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         // What the live members draw and the other members share one total of placed art.
         let total = crate::group::PlacedTotal::enter();
         let before = nested_counts();
-        let keeps_type = crate::reshape::KeepsType::enter();
         let mut placed = n.clone();
+        if crate::type_paths::members_only_paint(n) {
+            crate::group::paint_groups_of_type(Some(d), &mut placed);
+        }
+        let keeps_type = crate::reshape::KeepsType::enter();
         crate::member_images::place_type_members(Some(d), &mut placed);
         // Live objects and the type left in `placed` place no images ([`crate::drawn_container`]).
         let mut m = without_places(|| crate::reshape::evaluated(Some(d), &placed));

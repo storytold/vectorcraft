@@ -39,7 +39,7 @@ use vectorcraft_three_d::spend_geometry_work;
 
 use crate::solids::placing_work;
 use crate::type_combine::{CombinedLetters, combined_letters};
-use crate::type_paths::{TypeOnOnePath, TypePaths, reads_sibling_rows, take_paths, takes_member_paths};
+use crate::type_paths::{LettersAlone, TypeOnOnePath, TypePaths, reads_sibling_rows, take_paths, takes_member_paths};
 use crate::{Budget, GeomContext, OutlineHook, RasterFx, apply_counted, is_geometry, merged_params, painted_run_needs_document, spend_painted_run};
 
 /// Can object-level effects apply to `n` only through [`outline_art`] / an offscreen layer (it is
@@ -3541,10 +3541,10 @@ fn outline_text_art<E>(
     (made, paint): (OutlineUse, OutlinePaint),
     rows: &InstanceRowEffects,
     reserve: impl Fn(usize) -> Result<(), E>,
-    place_inline: impl FnMut(&vectorcraft_doc::Symbol, InlinePlacement) -> Result<Option<Arc<Node>>, E>,
+    mut place_inline: impl FnMut(&vectorcraft_doc::Symbol, InlinePlacement) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
     if made != OutlineUse::Region && fills_letters(n, t) {
-        return letters_to_fill(n, t, &reserve);
+        return letters_to_fill(symbols, n, t, rows, &reserve, &mut place_inline);
     }
     outline_text_pieces(symbols, n, t, (made, paint), rows, reserve, place_inline)
 }
@@ -3606,30 +3606,17 @@ fn outline_text_pieces<E>(
     let below = glyphs(below)?;
     let below_count = below.len();
     children.splice(..0, below);
+    // For the own fills or strokes of a group or layer, the frame and the inline graphics are only measured.
+    let measured = drawn && LettersAlone::takes(n);
     if let Some(symbols) = symbols {
-        let doc = symbols.document();
-        let placements = layout.inlines.iter().filter_map(|inline| {
-            let art = t.runs.get(inline.run)?.inline.as_ref()?;
-            let symbol = symbols.symbol(&art.symbol)?;
-            Some((symbol, doc.inline_placement(&art.symbol, t.xf * inline.xf)))
-        });
-        for (symbol, placement) in placements {
-            children.extend(place_inline(symbol, placement)?);
-        }
+        let graphics = inline_pieces(symbols, t, &layout, &mut place_inline)?;
+        children.extend(graphics.into_iter().map(|graphic| if measured { hidden_piece(graphic) } else { graphic }));
     }
     children.extend(glyphs(above)?);
     let mut frame_count = 0;
-    // Vector shapes include the frame only when its fill or stroke paints.
-    let vector_frame = || type_frame_appearance(n).is_some_and(|appearance| appearance.items.iter().any(crate::paints));
-    if drawn && has_painted_type_frame(n) && (!PathShapes::on() || vector_frame()) {
-        reserve(1)?;
-        if let Some(mut frame) = n.type_path_shape() {
-            rows.apply_to_art(doc, &mut frame);
-            let stroke = !paints_a_fill(&frame.appearance.items);
-            keep_source(&mut frame, None, stroke);
-            children.insert(0, Arc::new(frame));
-            frame_count = 1;
-        }
+    if drawn && let Some(frame) = frame_piece(n, doc, rows, &reserve)? {
+        children.insert(0, if measured { hidden_frame(doc, frame) } else { Arc::new(frame) });
+        frame_count = 1;
     }
     if let Some(object) = object {
         for c in &mut children {
@@ -3647,22 +3634,73 @@ fn outline_text_pieces<E>(
     Ok(Some(g))
 }
 
-/// Is type `n`, laid out as `t`, outlined as [`letters_to_fill`]? Not with a painted frame or inline
-/// graphics, which are shapes too, where a Pathfinder effect of the type makes the shapes, or where an
-/// Outline Stroke effect takes the type's strokes.
+/// The art that `place_inline` makes of the inline graphics of type laid out as `t` in `layout`, whose
+/// symbols are looked up in `symbols`.
+fn inline_pieces<E>(
+    symbols: &SymbolBoxes,
+    t: &TextObject,
+    layout: &vectorcraft_text::TextLayout,
+    place_inline: &mut impl FnMut(&vectorcraft_doc::Symbol, InlinePlacement) -> Result<Option<Arc<Node>>, E>,
+) -> Result<Vec<Arc<Node>>, E> {
+    let doc = symbols.document();
+    let mut pieces = vec![];
+    for inline in &layout.inlines {
+        let Some(art) = t.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
+        let Some(symbol) = symbols.symbol(&art.symbol) else { continue };
+        pieces.extend(place_inline(symbol, doc.inline_placement(&art.symbol, t.xf * inline.xf))?);
+    }
+    Ok(pieces)
+}
+
+/// The painted frame of type `n` with the effects of `rows`. `None` when it paints nothing.
+fn frame_piece<E>(n: &Node, doc: Option<&Document>, rows: &InstanceRowEffects, reserve: &impl Fn(usize) -> Result<(), E>) -> Result<Option<Node>, E> {
+    // Vector shapes include the frame only when its fill or stroke paints.
+    let vector_frame = || type_frame_appearance(n).is_some_and(|appearance| appearance.items.iter().any(crate::paints));
+    if !has_painted_type_frame(n) || (PathShapes::on() && !vector_frame()) {
+        return Ok(None);
+    }
+    reserve(1)?;
+    let Some(mut frame) = n.type_path_shape() else { return Ok(None) };
+    rows.apply_to_art(doc, &mut frame);
+    let stroke = !paints_a_fill(&frame.appearance.items);
+    keep_source(&mut frame, None, stroke);
+    Ok(Some(frame))
+}
+
+/// `piece` hidden: it is no shape of the own fills and strokes around the type, but the Transform effects
+/// around it measure the type with it.
+fn hidden_piece(mut piece: Arc<Node>) -> Arc<Node> {
+    Arc::make_mut(&mut piece).visible = false;
+    piece
+}
+
+/// [`hidden_piece`] of the painted frame of type, with its own effects applied, which hidden art keeps.
+fn hidden_frame(doc: Option<&Document>, frame: Node) -> Arc<Node> {
+    hidden_piece(Arc::new(own_effects_art(doc, &frame).unwrap_or(frame)))
+}
+
+/// Is type `n`, laid out as `t`, outlined as [`letters_to_fill`]? Not where a painted frame or inline
+/// graphics are shapes too ([`LettersAlone`]), where a Pathfinder effect of the type makes the shapes, or
+/// where an Outline Stroke effect takes the type's strokes.
 fn fills_letters(n: &Node, t: &TextObject) -> bool {
     TypeOnOnePath::only_fills(n)
         && !OutlinedMembers::on()
         && !n.combines_letters()
-        && !has_painted_type_frame(n)
-        && t.runs.iter().all(|run| run.inline.is_none())
+        && (LettersAlone::takes(n) || (!has_painted_type_frame(n) && t.runs.iter().all(|run| run.inline.is_none())))
 }
 
 /// Type `n`, laid out as `t`, as what the own fills of a group or layer around it paint: the art of its
-/// color glyphs and one path of the contours of its fonts, underlines and strikethroughs. The character
-/// strokes that the type draws as filled paths under a nonuniform placement are hidden: they are no
-/// shape of a fill, but the Transform effects around them measure the type with them.
-fn letters_to_fill<E>(n: &Node, t: &TextObject, reserve: &impl Fn(usize) -> Result<(), E>) -> Result<Option<Node>, E> {
+/// color glyphs and one path of the contours of its fonts, underlines and strikethroughs. Its painted
+/// frame, its inline graphics from `place_inline`, and the character strokes that the type draws as filled
+/// paths under a nonuniform placement are hidden ([`hidden_piece`]).
+fn letters_to_fill<E>(
+    symbols: Option<&SymbolBoxes>,
+    n: &Node,
+    t: &TextObject,
+    rows: &InstanceRowEffects,
+    reserve: &impl Fn(usize) -> Result<(), E>,
+    place_inline: &mut impl FnMut(&vectorcraft_doc::Symbol, InlinePlacement) -> Result<Option<Arc<Node>>, E>,
+) -> Result<Option<Node>, E> {
     use vectorcraft_doc::color::{Color, Paint};
 
     reserve(1)?;
@@ -3684,12 +3722,14 @@ fn letters_to_fill<E>(n: &Node, t: &TextObject, reserve: &impl Fn(usize) -> Resu
         for (i, run) in t.runs.iter().enumerate() {
             let Some(paths) = outlines.run(i) else { continue };
             let (_, stroke) = outlined_run(n, paths, &run.style, (layout.bounds, t.xf), reserve)?;
-            children.extend(stroke.map(|mut stroke| {
-                stroke.visible = false;
-                Arc::new(stroke)
-            }));
+            children.extend(stroke.map(|stroke| hidden_piece(Arc::new(stroke))));
         }
     }
+    if let Some(symbols) = symbols {
+        children.extend(inline_pieces(symbols, t, &layout, place_inline)?.into_iter().map(hidden_piece));
+    }
+    let doc = symbols.map(SymbolBoxes::document);
+    children.extend(frame_piece(n, doc, rows, reserve)?.map(|frame| hidden_frame(doc, frame)));
     let mut art = Node::group(n.id, children);
     art.extras_mut().type_outlines = true;
     Ok(Some(art))

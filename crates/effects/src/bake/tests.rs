@@ -1649,6 +1649,38 @@ fn type_in_a_moved_group_with_a_fill_of_its_own_is_still_outlined() {
     assert!(type_origins(&bake_document(&doc_with(outer)).unwrap()).is_empty());
 }
 
+/// Stroked type in a group with a fill of its own, beside type that stays type in a moved group, has its
+/// fill and the own fill on the contours of the font and its stroke on the outside of the letters.
+#[test]
+fn a_painted_group_beside_type_that_stays_type_keeps_the_contours_of_its_type() {
+    fn contours(n: &Node, out: &mut Vec<usize>) {
+        match crate::reshape::leaf_geometry(n) {
+            Some((path, _)) => out.push(path.subpaths.len()),
+            None => n.children().into_iter().flatten().for_each(|c| contours(c, out)),
+        }
+    }
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let style = CharStyle {
+        size: 100.0,
+        fill: Paint::solid(Color::BLACK),
+        stroke: Paint::solid(Color::rgb(1.0, 0.0, 0.0)),
+        stroke_width: 4.0,
+        ..Default::default()
+    };
+    let crossed = vectorcraft_text::test_fonts::crossed_type(Point::new(100.0, 300.0), false, style).unwrap();
+    let mut painted = Node::group(NodeId(53), vec![Arc::new(Node::new(NodeId(54), NodeKind::Text(Box::new(crossed))))]);
+    painted.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+    let mut g = type_group(vec![fx("distort.transform", json!({"moveH": 30}))]);
+    g.children_mut().unwrap().push(Arc::new(painted));
+    let d = bake_document(&doc_with(g)).unwrap();
+    assert_eq!(type_origins(&d), [(50.0, 60.0)]);
+    let mut out = vec![];
+    contours(&d.layers[0], &mut out);
+    assert_eq!(out, [1, 4, 2, 4], "the square, the fill and the stroke of the type, and the own fill");
+}
+
 #[test]
 fn type_in_a_moved_group_inside_a_moved_group_is_still_outlined() {
     // The inner copy lands back on the original.
