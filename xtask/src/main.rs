@@ -8,6 +8,7 @@ mod assets;
 mod brands;
 mod bundle;
 mod cache_units;
+mod changed;
 mod cursors;
 mod doc_tests;
 mod font_folder;
@@ -76,6 +77,11 @@ commands:
                   `build` only builds the tests, and `tests` runs them after that; with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for the build to that file,
                   and `clean` deletes the integration test executables the cache does not keep
+  ci changed <commit> [list]
+                  build and run the tests and the doctests of the crates that own a file changed since
+                  the branch left <commit>, or that declare a read of one, without the crates that
+                  depend on them (xtask/src/changed.rs); a change too large for that runs nothing and
+                  says so; `list` only prints the crates
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
                   nextest archive in $NEXTEST_ARCHIVE_FILE when set, otherwise it builds them and
                   also runs the doctests of its crates
@@ -454,6 +460,7 @@ const TEST_STEPS: [&str; 3] = ["test", "doctests", "i18n-report"];
 fn ci_subcommand(args: &[&str]) -> Result<(), String> {
     match args {
         ["group", rest @ ..] => cmd_ci_group(rest),
+        ["changed", rest @ ..] => changed::run(rest),
         ["shard", ..] => cmd_ci_shard(),
         ["archive", ..] => cmd_ci_archive(),
         ["libraries", rest @ ..] => cmd_ci_libraries(rest),
