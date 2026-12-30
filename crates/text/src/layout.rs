@@ -41,14 +41,14 @@ pub(crate) use breaking::is_hanging_punctuation;
 use breaking::tab_advance;
 #[cfg(test)]
 use breaking::{break_line, candidates};
-#[cfg(test)]
-pub(crate) use driver::layout_with_ruby_work_limit;
 pub use driver::{
     decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
     take_source_composer,
 };
 #[cfg(test)]
 pub(crate) use driver::{fit_passes, layout_faces_per_call, line_pitch};
+#[cfg(test)]
+pub(crate) use driver::{layout_with_ruby_work_limit, with_ruby_work_limit};
 #[cfg(test)]
 pub(crate) use on_path::{layout_trying_each_start, path_arrangements};
 pub use region::uses_shaped_frame;
@@ -804,6 +804,7 @@ impl Ctx<'_> {
             bend: None,
             unturned,
             pivot,
+            pair_rise: g.pair_rise(),
             turn_center,
             // On a path its carets divide the cell its width runs along, with the Proportional
             // Metrics change to it.

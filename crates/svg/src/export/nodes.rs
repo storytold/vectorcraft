@@ -1133,17 +1133,18 @@ impl ClipRegions {
         has_region
     }
 
-    /// What `clip` writes of its own paint ([`Node::clip_paint`]), with the strokes that a group of a
-    /// clipping path's pieces writes over the clipped art ([`Node::strokes_over_clip`]).
-    fn paint_of(&self, clip: &Arc<Node>) -> ClipPaint {
-        let mut paint = clip.clip_paint();
+    /// What `clip` writes of its own paint ([`Node::clip_paint_kept`], with hidden art when `hidden`), with
+    /// the strokes that a group of a clipping path's pieces writes over the clipped art
+    /// ([`Node::strokes_over_clip`]).
+    fn paint_of(&self, clip: &Arc<Node>, hidden: bool) -> ClipPaint {
+        let mut paint = clip.clip_paint_kept(hidden);
         paint.stroke = clip.strokes_over_clip(paint.stroke.take(), || self.has(clip));
         paint
     }
 
     /// Whether `clip` writes any paint of its own ([`Self::paint_of`]).
-    pub(super) fn paints(&self, clip: &Arc<Node>) -> bool {
-        let paint = self.paint_of(clip);
+    pub(super) fn paints(&self, clip: &Arc<Node>, hidden: bool) -> bool {
+        let paint = self.paint_of(clip, hidden);
         paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
     }
 }
@@ -1163,7 +1164,7 @@ fn sole_member(n: &Node, regions: &ClipRegions) -> Option<usize> {
     if shown.next().is_some() {
         return None;
     }
-    if clip && regions.paints(n.clipping_path()?) {
+    if clip && regions.paints(n.clipping_path()?, false) {
         return None;
     }
     Some(sole)
@@ -1991,7 +1992,7 @@ impl Writer<'_> {
         };
         let paints = |(i, c): &(usize, &Arc<Node>)| {
             if clip == Some(*i) {
-                return self.clip_regions.paints(c);
+                return self.clip_regions.paints(c, self.opts.hidden_layers);
             }
             live || !paints_nothing(c)
         };
@@ -3917,7 +3918,7 @@ impl Writer<'_> {
         n.children().into_iter().flatten().enumerate().filter(|(_, c)| (c.visible || self.opts.hidden_layers) && !self.writes_nothing(c)).any(
             |(i, c)| {
                 let other = self.own_link(c).is_some_and(|u| u != url);
-                (other || self.holds_other_link(c, url)) && (clip_at != Some(i) || self.clip_regions.paints(c))
+                (other || self.holds_other_link(c, url)) && (clip_at != Some(i) || self.clip_regions.paints(c, self.opts.hidden_layers))
             },
         )
     }
@@ -4143,7 +4144,7 @@ impl Writer<'_> {
                 self.lowest &= sole_member(n, &self.clip_regions).is_some();
                 // The clipping path's fill paints behind the clipped art and its stroke over it,
                 // outside the clip (the group then wraps both).
-                let paint = clip.clip_paint();
+                let paint = clip.clip_paint_kept(self.opts.hidden_layers);
                 let stroke = clip.strokes_over_clip(paint.stroke, || has_region);
                 let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), stroke.map(Arc::new));
                 let grouped = matches!(clip.kind, NodeKind::Group { .. }) && clip.clips_as_type();
@@ -4825,9 +4826,11 @@ fn knockout_import(w: &Writer, n: &Node, min_extent: f64) -> (bool, bool) {
             }
             let keeps_group = if let Some(clip) = clipping {
                 // The imported clip group always contains its clipping path. If export adds an
-                // outer wrapper for paint outside the clip, that paint must also fold safely.
-                let paint = w.clip_regions.paint_of(clip);
-                [paint.background, paint.stroke].iter().flatten().all(|c| c.opacity >= 1.0 && knockout_import(w, c, min_extent).0)
+                // outer wrapper for paint outside the clip, that paint must also fold safely. Paint
+                // that is not displayed, such as the frame of hidden type, is in no knockout shape.
+                let paint = w.clip_regions.paint_of(clip, false);
+                let mut displayed = [&paint.background, &paint.stroke].into_iter().flatten().filter(|c| c.visible);
+                displayed.all(|c| c.opacity >= 1.0 && knockout_import(w, c, min_extent).0)
             } else {
                 // A group that keeps its members includes their opacity and masks in its shape.
                 survivors >= 2

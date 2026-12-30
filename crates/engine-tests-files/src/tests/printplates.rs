@@ -2,11 +2,12 @@
 //! in a spot ink stays on that ink's plate as it does in a PDF's separations. The spot inks of a
 //! composite page that is flattened first, and of the files whose transparency is flattened, too.
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::swatch::REGISTRATION;
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::separated::{InkPlate, Separated};
-use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
 use vectorcraft_render::{Rendered, Renderer};
 
 use crate::tests_links::{Folder, save};
@@ -84,6 +85,41 @@ fn check(s: &mut Session, points: &[((u32, u32), Inks<'_>)]) {
             let (ps, pdf) = (ink_at(&ps, *at), ink_at(&pdf, *at));
             assert!((ps - want).abs() <= 3, "{ink} at {at:?}: PostScript has {ps}%, not {want}%");
             assert!((ps - pdf).abs() <= 3, "{ink} at {at:?}: PostScript has {ps}% and PDF {pdf}%");
+        }
+    }
+}
+
+/// A written black plate shows the backdrop where an inkless overprint knocks out a group member.
+#[test]
+fn an_inkless_overprint_knocks_out_on_the_written_plates() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Knockout};
+
+    let mut s = session();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut rect = |width, color| {
+        Node::path(
+            doc.alloc_id(),
+            craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, width, 100.0)),
+            Appearance::basic(Paint::solid(color), Paint::None, 0.0),
+        )
+    };
+    let backdrop = rect(200.0, Color::cmyk(0.0, 0.0, 0.0, 0.5));
+    let member = rect(120.0, Color::cmyk(0.0, 0.0, 0.0, 0.8));
+    let mut overprint = rect(80.0, Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    overprint.appearance.fill_mut().unwrap().overprint = true;
+    overprint.opacity = 0.3;
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(member), Arc::new(overprint)]);
+    group.knockout = Knockout::On;
+    let layer = doc.default_layer();
+    doc.insert(layer, 0, backdrop).unwrap();
+    doc.insert(layer, 1, group).unwrap();
+
+    for format in ["postscript", "pdf"] {
+        let printed = plate(&mut s, format, "Black", "medium").0;
+        for (x, want) in [(40, 50), (100, 80)] {
+            let got = ink_at(&printed, (x, 50));
+            assert!((got - want).abs() <= 3, "{format} at {x}: got {got}%, expected {want}%");
         }
     }
 }
@@ -883,6 +919,232 @@ fn tints(d: &Document) -> Vec<(Option<String>, i32)> {
         }
     });
     found
+}
+
+/// Checks that page `page` of the job `pdf`, a plate 200 pt wide and high, prints `want` percent of its
+/// ink at `at`.
+fn assert_page_ink(pdf: &[u8], page: usize, at: (u32, u32), want: i32) {
+    let options = vectorcraft_pdf::ImportOptions { pages: Some(vec![page]), ..Default::default() };
+    let plate = vectorcraft_pdf::import_with_report(pdf, &options).unwrap().document;
+    let area = Rect::from_origin_size(plate.artboards[0].rect.origin(), (200.0, 200.0));
+    let got = ink_at(&Renderer::new().render_region(&plate, area, 1.0, true), at);
+    assert!((got - want).abs() <= 3, "plate {page}: {got}%, not {want}%");
+}
+
+/// Fills object `id` with `paint`.
+fn fill_with(s: &mut Session, id: u64, paint: Paint) {
+    s.edit("Fill", |d, _| {
+        d.node_mut(NodeId(id)).unwrap().appearance.set_fill(paint);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A selected square as [`square`] makes it, in Registration.
+fn marks(s: &mut Session, x: f64, size: f64) -> u64 {
+    let id = square(s, x, size, black());
+    fill_with(s, id, Paint::registration());
+    id
+}
+
+/// Registration in art that is flattened prints its amount on the plate of every ink, also of the
+/// spot inks that the art does not have: alone, and under see-through process art.
+#[test]
+fn a_flattened_page_prints_registration_on_every_plate() {
+    for mode in ["cmyk", "rgb"] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": mode}));
+        run(&mut s, "swatch.new", json!({"name": "Red Ink", "color": {"c": 0, "m": 90, "y": 80, "k": 0}, "spot": true}));
+        marks(&mut s, 20.0, 100.0);
+        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        check_composite(&mut s, &[((70, 70), &INKS.map(|ink| (ink, 50))), ((160, 160), &[])]);
+    }
+
+    let mut s = session();
+    marks(&mut s, 20.0, 100.0);
+    square(&mut s, 60.0, 100.0, json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}}));
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    let under = INKS.map(|ink| (ink, if ink == "Cyan" { 100 } else { 50 }));
+    check_composite(&mut s, &[((40, 40), &INKS.map(|ink| (ink, 100))), ((90, 90), &under), ((140, 140), &[("Cyan", 50)])]);
+}
+
+/// Where every spot ink prints as process, flattened Registration in an RGB document prints its amount
+/// on each process plate, and not the inks that its color converts to.
+#[test]
+fn a_flattened_rgb_page_prints_registration_on_every_process_plate_when_spots_convert() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "rgb"}));
+    run(&mut s, "swatch.new", json!({"name": "Red Ink", "color": {"c": 0, "m": 90, "y": 80, "k": 0}, "spot": true}));
+    marks(&mut s, 20.0, 100.0);
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    let settings = json!({
+        "media": "custom", "width": 200, "height": 200, "autoRotate": false,
+        "output": {"mode": "separations", "spotsToProcess": true}, "advanced": {"flattenerPreset": "medium"},
+    });
+    let v = run(&mut s, "file.print", json!({"format": "pdf", "settings": settings}));
+    assert_eq!(v["pages"], 4);
+    let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+    for page in 0..4 {
+        assert_page_ink(&bytes, page, (70, 70), 50);
+    }
+}
+
+/// A spot ink that only a placed file has, and that the job converts to process, gets no Registration
+/// of its own: the process plates have the amount of Registration once.
+#[test]
+fn flattened_registration_prints_once_where_a_placed_ink_converts_to_process() {
+    let dir = Folder::new("registration-beside-a-converted-placed-ink");
+    let file = dir.file("spot.vectorcraft");
+    let mut linked = session();
+    square(&mut linked, 160.0, 20.0, red_ink());
+    save(&mut linked, &file);
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+    run(&mut s, "file.place", json!({"path": file, "at": [100, 100]}));
+    marks(&mut s, 20.0, 100.0);
+    square(&mut s, 60.0, 100.0, json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}}));
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    let settings = json!({
+        "media": "custom", "width": 200, "height": 200, "autoRotate": false,
+        "output": {"mode": "separations", "inks": [{"name": "Red Ink", "convertToProcess": true}]},
+        "advanced": {"flattenerPreset": "medium"},
+    });
+    let v = run(&mut s, "file.print", json!({"format": "pdf", "settings": settings}));
+    assert_eq!(v["pages"], 4, "{v}");
+    let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+    for (page, want) in [100, 50, 50, 50].into_iter().enumerate() {
+        assert_page_ink(&bytes, page, (90, 90), want);
+    }
+}
+
+/// Registration mixed with another ink prints on the plate of a spot ink that only placed files have, also
+/// where two of them define that ink differently: the job has the plate of one of them, so it does not
+/// warn.
+#[test]
+fn flattened_registration_prints_on_the_spot_ink_that_placed_files_disagree_on() {
+    let dir = Folder::new("placed-conflicting-inks");
+    let write_placed = |file: &str, magenta| {
+        let mut linked = Session::new();
+        run(&mut linked, "file.new", json!({"width": 10, "height": 10, "colorMode": "cmyk"}));
+        run(&mut linked, "swatch.new", json!({"name": "Red Ink", "color": {"c": 0, "m": magenta, "y": 80, "k": 0}, "spot": true}));
+        square(&mut linked, 0.0, 10.0, red_ink());
+        save(&mut linked, file);
+    };
+    let first = dir.file("first.vectorcraft");
+    write_placed(&first, 90);
+    for (conflict, magenta) in [(false, 90), (true, 60)] {
+        let second = dir.file(if conflict { "conflict.vectorcraft" } else { "same.vectorcraft" });
+        write_placed(&second, magenta);
+
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+        run(&mut s, "file.place", json!({"path": first, "at": [10, 10]}));
+        run(&mut s, "file.place", json!({"path": second, "at": [180, 180]}));
+        marks(&mut s, 20.0, 100.0);
+        square(&mut s, 60.0, 100.0, json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}}));
+        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        run(&mut s, "flattener.presets.save", json!({"name": "Raster", "options": {"balance": 0}}));
+        for preset in ["medium", "Raster"] {
+            let settings = json!({
+                "media": "custom", "width": 200, "height": 200, "autoRotate": false,
+                "output": {"mode": "separations"}, "advanced": {"flattenerPreset": preset},
+            });
+            let v = run(&mut s, "file.print", json!({"format": "pdf", "settings": settings}));
+            assert!(!v["warnings"].to_string().contains(SPOTS_IN_PROCESS), "conflict {conflict}, {preset}: {}", v["warnings"]);
+            // The plate of the ink that only the placed files have follows the process plates.
+            assert_eq!(v["pages"], 5, "conflict {conflict}, {preset}");
+            let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+            assert_page_ink(&bytes, 4, (90, 90), 50);
+        }
+    }
+}
+
+/// Where see-through art mixes Registration with another color and the job has two spot plates, both
+/// get its amount.
+#[test]
+fn a_flattened_page_prints_mixed_registration_on_two_spot_plates() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Green Ink", "color": {"c": 80, "m": 0, "y": 90, "k": 0}, "spot": true}));
+    marks(&mut s, 20.0, 100.0);
+    square(&mut s, 60.0, 100.0, json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}}));
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    let settings = json!({
+        "media": "custom", "width": 200, "height": 200, "autoRotate": false,
+        "output": {"mode": "separations"}, "advanced": {"flattenerPreset": "medium"},
+    });
+    let v = run(&mut s, "file.print", json!({"format": "pdf", "settings": settings}));
+    let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+    // The process plates come first, cyan the first of them.
+    for (page, want) in [100, 50, 50, 50, 50, 50].into_iter().enumerate() {
+        assert_page_ink(&bytes, page, (90, 90), want);
+    }
+}
+
+/// An opaque overprinting spot square over see-through Registration leaves the Registration on every plate.
+/// A Level 2 In-RIP page can't print that with a second spot ink in the job, so it has the mix of the inks in
+/// process colors there and a warning, and not the spot ink alone.
+#[test]
+fn an_overprinting_spot_ink_over_registration_keeps_it_on_the_other_plates() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Green Ink", "color": {"c": 80, "m": 0, "y": 90, "k": 0}, "spot": true}));
+    square(&mut s, 170.0, 20.0, json!({"swatch": "Green Ink"}));
+    marks(&mut s, 20.0, 100.0);
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    let red = square(&mut s, 60.0, 100.0, red_ink());
+    run(&mut s, "object.setOverprint", json!({"ids": [red], "fill": true}));
+    let settings = json!({
+        "media": "custom", "width": 200, "height": 200, "autoRotate": false,
+        "output": {"mode": "inRipSeparations"}, "graphics": {"postscript": "2"},
+    });
+    let v = run(&mut s, "file.print", json!({"format": "postscript", "settings": settings}));
+    assert!(v["warnings"].to_string().contains(SPOTS_IN_PROCESS), "{}", v["warnings"]);
+    let page = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+    let page = vectorcraft_eps::import(&page).unwrap().document;
+    // The paint on top where the squares overlap, and where the red one is alone.
+    let top = |p: Point| {
+        let mut top = None;
+        page.walk(|n| {
+            if let NodeKind::Path { path, .. } = &n.kind
+                && craft_geom::Shape::contains(&path.to_bezpath(), p)
+                && let Some(fill) = n.appearance.fill()
+            {
+                top = Some(fill.paint.clone());
+            }
+        });
+        top
+    };
+    let Some(Paint::Solid { color: Color::Cmyk { c, .. }, swatch: None, .. }) = top(Point::new(90.0, 90.0)) else {
+        panic!("process ink over the Registration: {:?}", top(Point::new(90.0, 90.0)))
+    };
+    assert!((0.45..=0.55).contains(&c), "half of the Registration on the cyan plate: {c}");
+    assert!(matches!(top(Point::new(140.0, 140.0)), Some(Paint::Solid { swatch: Some(ink), .. }) if ink == "Red Ink"));
+}
+
+/// A fade of Registration to transparent prints on every plate of a flattened page as it does with
+/// live transparency.
+#[test]
+fn a_flattened_page_fades_registration_on_every_plate() {
+    let mut s = session();
+    let id = square(&mut s, 20.0, 160.0, black());
+    let stop =
+        |offset, opacity| GradientStop { swatch: Some(REGISTRATION.into()), opacity, ..GradientStop::new(offset, Color::cmyk(1.0, 1.0, 1.0, 1.0)) };
+    let fade = Gradient::new(GradientKind::Linear, vec![stop(0.0, 1.0), stop(1.0, 0.0)]);
+    fill_with(&mut s, id, Paint::Gradient(Box::new(GradientPaint::new(fade))));
+    let live = INKS.map(|ink| (ink, ink_at(&plate(&mut s, "pdf", ink, "").0, (100, 100))));
+    for (ink, percent) in live {
+        assert!((20..=80).contains(&percent), "{ink}: {percent}% with live transparency");
+    }
+    check_composite(&mut s, &[((100, 100), &live)]);
+}
+
+/// Flatten Transparency makes see-through Registration a tint of it.
+#[test]
+fn flatten_transparency_keeps_registration_in_its_swatch() {
+    let mut s = session();
+    let id = marks(&mut s, 20.0, 100.0);
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    run(&mut s, "object.flattenTransparency", json!({"ids": [id]}));
+    assert_eq!(tints(&s.doc().unwrap().doc), [(Some(REGISTRATION.to_owned()), 50)]);
 }
 
 /// A 50% square in a spot ink is a 50% tint of that ink in the files whose transparency is

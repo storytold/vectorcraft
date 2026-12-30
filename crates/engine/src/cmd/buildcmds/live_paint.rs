@@ -7,8 +7,10 @@ use super::{
 use vectorcraft_doc::hit::{AncestorClips, HitOptions};
 
 use crate::cmd::edit::{check_editable, check_named_editable};
+use crate::cmd::intertwine::fit_freed_wraps;
 use crate::cmd::shaper::editing_layer;
 use crate::cmd::textwrap::taken_to;
+use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
 
 /// `options` as stored on a Live Paint group named `name`: none for the defaults, unless the name
 /// doesn't mark the group as one ([`is_live_paint`]).
@@ -196,14 +198,31 @@ fn move_isolation_from_sources(s: &mut Session, group: NodeId) -> Result<()> {
     Ok(())
 }
 
+/// Runs `make` ([`make_live`] or [`merge_live`]) and fits the text wraps of the Live Paint group it
+/// returns to the work limit ([`fit_freed_wraps`]): the faces and edges of the group are more outline
+/// than its paths were, most of all for a path that leaves a blend or another live object.
+fn fitting_wraps(
+    d: &mut Document,
+    sel: &mut Selection,
+    make: impl FnOnce(&mut Document, &mut Selection) -> Result<(NodeId, usize, usize)>,
+) -> Result<(NodeId, usize, usize)> {
+    let before = d.clone();
+    let made = make(d, sel)?;
+    fit_freed_wraps(&before, d, [made.0])?;
+    Ok(made)
+}
+
 pub(super) fn lp_make(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = whole_root_ids(s, p, "livePaint.make")?;
     if let Some(reply) = lone_live_group(s, &roots)? {
         return Ok(reply);
     }
-    let (id, faces, edges) = s.edit("Make Live Paint", |d, sel| make_live(d, sel, &roots))?;
+    let ((id, faces, edges), wrap_dropped) =
+        with_dropped(|| s.edit("Make Live Paint", |d, sel| fitting_wraps(d, sel, |d, sel| make_live(d, sel, &roots))))?;
     move_isolation_from_sources(s, id)?;
-    Ok(json!({ "id": id.0, "faces": faces, "edges": edges }))
+    let mut reply = json!({ "id": id.0, "faces": faces, "edges": edges });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// How far, in points, the middle of an edge Merge makes may be from the old edge it lies on.
@@ -342,9 +361,12 @@ pub(super) fn lp_merge(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(reply) = lone_live_group(s, &roots)? {
         return Ok(reply);
     }
-    let (id, faces, edges) = s.edit("Merge Live Paint", |d, sel| merge_live(d, sel, &roots, false))?;
+    let ((id, faces, edges), wrap_dropped) =
+        with_dropped(|| s.edit("Merge Live Paint", |d, sel| fitting_wraps(d, sel, |d, sel| merge_live(d, sel, &roots, false))))?;
     move_isolation_from_sources(s, id)?;
-    Ok(json!({ "id": id.0, "faces": faces, "edges": edges }))
+    let mut reply = json!({ "id": id.0, "faces": faces, "edges": edges });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// The Live Paint groups whose drawn art can be added when isolation mode leaves `isolated`, innermost
@@ -371,14 +393,14 @@ fn drawn_in(g: &Node) -> Vec<NodeId> {
 /// `livePaint.merge` does, in one "Merge Live Paint" undo step; → whether any were added. Type,
 /// images, other objects Live Paint does not take, and hidden or locked objects stay where they
 /// are. With nothing to add, or when `g` is not a Live Paint group, nothing changes and no undo
-/// step is recorded.
+/// step is recorded. Text wrap options that the group loses are noted for [`with_dropped`].
 pub(crate) fn merge_drawn_in_isolation(s: &mut Session, g: NodeId) -> Result<bool> {
     let drawn = s.doc()?.doc.node(g).filter(|n| is_live_paint(n)).map(drawn_in).unwrap_or_default();
     if drawn.is_empty() {
         return Ok(false);
     }
     let roots: Vec<NodeId> = std::iter::once(g).chain(drawn).collect();
-    s.edit("Merge Live Paint", |d, sel| merge_live(d, sel, &roots, false))?;
+    s.edit("Merge Live Paint", |d, sel| fitting_wraps(d, sel, |d, sel| merge_live(d, sel, &roots, false)))?;
     Ok(true)
 }
 
@@ -612,7 +634,8 @@ fn live_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
 pub(super) fn lp_release(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = live_targets(s, p)?;
     check_named_editable(s, p, &targets, "livePaint.release")?;
-    let ids = s.edit_keeping_template_sources("Release Live Paint", &targets, |d, sel| {
+    let release = |d: &mut Document, sel: &mut Selection| {
+        let before = d.clone();
         let mut out = vec![];
         let mut released = Beside::replacing(d, &targets);
         for g in &targets {
@@ -624,10 +647,15 @@ pub(super) fn lp_release(s: &mut Session, p: &Value) -> Result<Value> {
             released.put(d, *g, srcs)?;
         }
         released.finish(d)?;
+        // The group hid its paths from the type below, with their outlines and their own options.
+        fit_freed_wraps(&before, d, out.iter().copied())?;
         sel.set(out.iter().copied());
         Ok(out)
-    })?;
-    Ok(json!({ "ids": ids_json(&ids) }))
+    };
+    let (ids, wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources("Release Live Paint", &targets, release))?;
+    let mut reply = json!({ "ids": ids_json(&ids) });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Does face or edge `n` draw on the canvas: it is shown, its opacity is above 0, and a fill or
@@ -761,7 +789,8 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
         select_only(s, &targets)?;
         return Ok(json!({ "ids": ids_json(&targets), "faces": faces, "gaps": gaps_json(&gaps), "gapsLimited": limited, "closed": 0 }));
     }
-    let (faces, gaps, limited, closed) = s.edit("Gap Options", |d, sel| {
+    let set_options = |d: &mut Document, sel: &mut Selection| -> Result<_> {
+        let before = d.clone();
         let (mut faces, mut gaps, mut limited, mut closed) = (0, vec![], false, 0);
         let mut changed = Beside::replacing(d, &targets);
         for g in &targets {
@@ -796,10 +825,15 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
             changed.put(d, *g, vec![n])?;
         }
         changed.finish(d)?;
+        // Closing a gap can add faces and edges to a group, which are more outline for the type below.
+        fit_freed_wraps(&before, d, targets.iter().copied())?;
         sel.set(targets.iter().copied());
         Ok((faces, gaps, limited, closed))
-    })?;
-    Ok(json!({ "ids": ids_json(&targets), "faces": faces, "gaps": gaps_json(&gaps), "gapsLimited": limited, "closed": closed }))
+    };
+    let ((faces, gaps, limited, closed), wrap_dropped) = with_dropped(|| s.edit("Gap Options", set_options))?;
+    let mut reply = json!({ "ids": ids_json(&targets), "faces": faces, "gaps": gaps_json(&gaps), "gapsLimited": limited, "closed": closed });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Which parts a Live Paint Bucket click paints besides the one under the pointer.
@@ -978,7 +1012,7 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     };
-    let (g, face, count) = match live {
+    let ((g, face, count), wrap_dropped) = match live {
         Some(gid) => {
             let d = &s.doc()?.doc;
             let (fid, mut targets) = targets_in(d, gid, &b::live_paint_masks(d, gid, isolation, outline))?;
@@ -990,26 +1024,31 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
             if painted.is_empty() {
                 return Ok(json!({ "group": gid.0, "face": fid.0, "count": count }));
             }
-            s.edit("Live Paint Bucket", |d, _| {
+            let made = s.edit("Live Paint Bucket", |d, _| {
                 set_painted(d, painted)?;
                 Ok((gid, fid, count))
-            })?
+            })?;
+            (made, false)
         }
-        None => s.edit("Live Paint Bucket", |d, sel| {
-            let gid = make_live(d, sel, &roots)?.0;
-            let masks = b::live_paint_masks(d, gid, isolation, outline);
-            let (fid, targets) = targets_in(d, gid, &masks)?;
-            let count = targets.len();
-            let painted = bucket.painted(d, targets)?;
-            set_painted(d, painted)?;
-            Ok((gid, fid, count))
+        None => with_dropped(|| {
+            s.edit("Live Paint Bucket", |d, sel| {
+                let gid = fitting_wraps(d, sel, |d, sel| make_live(d, sel, &roots))?.0;
+                let masks = b::live_paint_masks(d, gid, isolation, outline);
+                let (fid, targets) = targets_in(d, gid, &masks)?;
+                let count = targets.len();
+                let painted = bucket.painted(d, targets)?;
+                set_painted(d, painted)?;
+                Ok((gid, fid, count))
+            })
         })?,
     };
     if live.is_none() {
         move_isolation_from_sources(s, g)?;
     }
     s.remember_paint(&paint);
-    Ok(json!({ "group": g.0, "face": face.0, "count": count }))
+    let mut reply = json!({ "group": g.0, "face": face.0, "count": count });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {

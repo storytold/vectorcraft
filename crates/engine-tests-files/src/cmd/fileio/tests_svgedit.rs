@@ -51,6 +51,30 @@ fn save_keeps_hidden_layers_and_export_leaves_them_out() {
     assert_eq!(layers, [(Some("Layer 1"), true, 1), (Some("Notes"), false, 1)]);
 }
 
+/// SVG has no filter for a Radial Blur. A saved SVG holds an image of the object with one on a hidden
+/// layer, and the layer reopens hidden with that image. An export leaves both out.
+#[test]
+fn save_keeps_the_radial_blur_of_a_hidden_layer_as_an_image() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let notes = new_id(&s.execute("layer.new", &json!({"name": "Notes"})).unwrap());
+    let square = rect(&mut s, 50.0, 50.0);
+    s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [square], "params": {"amount": 4, "quality": "draft"}})).unwrap();
+    s.execute("layer.setProps", &json!({"id": notes, "visible": false})).unwrap();
+
+    assert!(!svg(&mut s, json!({})).contains("<image"));
+    let saved = s.execute("document.save", &json!({"format": "svg", "svg": {"preserveEditing": false}})).unwrap();
+    let saved = String::from_utf8(vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(saved.matches("<image").count(), 1, "{saved}");
+
+    open(&mut s, "saved.svg", &saved);
+    let d = &s.doc().unwrap().doc;
+    let layer = d.layers.iter().find(|l| l.name.as_deref() == Some("Notes")).unwrap();
+    let mut images = 0;
+    layer.walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+    assert_eq!((layer.visible, images), (false, 1));
+}
+
 #[test]
 fn link_mode_writes_no_data_uri() {
     let mut s = image_session();

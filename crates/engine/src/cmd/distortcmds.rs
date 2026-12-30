@@ -12,7 +12,7 @@ use vectorcraft_doc::{Document, EmptyInstances, Node, NodeId, NodeKind, PuppetPi
 use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Reshaped, Sample, reach_bounds};
 use vectorcraft_tools::distort::perspective::{self as persp, DrawnRun, PerspectiveGrid, Plane};
 use vectorcraft_tools::distort::{
-    PinSet, arap, bounds_in_perspective, closed_stroke, has_closed_subpath, mesh_for, points_by_member, project_node_with, runs_round,
+    PinSet, arap, bounds_in_perspective, check_pins_on, closed_stroke, has_closed_subpath, mesh_for, points_by_member, project_node_with, runs_round,
     smooth_closed_start, start_warp_corner_axes, stroke_owner, warp_from_rest, warp_node_with,
 };
 
@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Puppet Warp",
             [],
             None,
-            "{id?|ids? (default: selection; an object listed twice is warped once), pins: [[x,y]…] (current pin positions), moved: [[x,y]…] (targets, same length), angles?: [deg|null…] (same length: the turn the art takes around each pin, clockwise, as Alt-dragging around a pin does; null leaves it free), expand?: pt 0..1000 (3), rest?: bool, auto?: bool (as object.puppetWarp.pins reports; ignored)} as-rigid-as-possible mesh warp of anchors and handles. rest: true = the Puppet Warp tool's pins: `pins` are points on the shape the pins started from (object.puppetWarp.pins), each must be on its mesh, the warp replaces the previous one instead of adding to it, and the pins are kept with the document for Undo (an empty list removes them all, leaving the art as it is)",
+            "{id?|ids? (default: selection; an object listed twice is warped once), pins: [[x,y]…] (current pin positions), moved: [[x,y]…] (targets, same length), angles?: [deg|null…] (same length: the turn the art takes around each pin, clockwise, as Alt-dragging around a pin does; null leaves it free), expand?: pt 0..1000 (3), rest?: bool, auto?: bool (as object.puppetWarp.pins reports; ignored)} as-rigid-as-possible mesh warp of anchors and handles. The mesh covers the art and about `expand` points around it. The mesh uses whole cells, so its edge is approximate. A pin off the mesh is an error and nothing changes. rest: true = the Puppet Warp tool's pins: `pins` are points on the shape the pins started from (object.puppetWarp.pins), each on the mesh of that shape, the warp replaces the previous one instead of adding to it, and the pins are kept with the document for Undo (an empty list removes them all, leaving the art as it is). A symbol edit restarts the pins only if it changes the bounds of the art the objects draw in their rest or warped shape. A fill-only edit keeps the pins on their rest shape.",
             has_doc,
             puppet_warp
         ),
@@ -103,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Puppet Warp Pins",
             [],
             None,
-            "{id?|ids? (default: selection), expand?: pt 0..1000 (3)} → {ids, pins, moved, angles, expand, rest: true, auto} the Puppet Warp pins on the art: pins = where each sits on the shape they started from, moved = where it is now, angles = the turn it holds (deg clockwise, null = free); auto: none placed yet (the tool's automatic pins: the centre and the end of each limb). Change moved/angles (or add/remove pins) and pass it back to object.puppetWarp",
+            "{id?|ids? (default: selection), expand?: pt 0..1000 (3)} → {ids, pins, moved, angles, expand, rest: true, auto, leftOut?: number} the Puppet Warp pins on the art: pins = where each sits on the shape they started from, moved = where it is now, angles = the turn it holds (deg clockwise, null = free); auto: none placed yet (the tool's automatic pins: the center and the end of each limb). When no pin has moved or turned the art, leftOut counts placed pins omitted because the mesh does not cover them and appears only when positive. If a pin has moved or turned the art, the reply can include pins whose rest points are off the mesh at the requested expand. object.puppetWarp refuses those pins. Change moved/angles (or add/remove pins) and pass it back to object.puppetWarp",
             has_doc,
             puppet_pins
         ),
@@ -1128,11 +1128,19 @@ fn puppet_warp(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.doc()?.doc.clone();
         super::overprint::edit_counted(s, "Puppet Warp", |d| {
             warp_from_rest(d, &ids, pins, expand).map_err(|e| bad(C, e))?;
-            Ok(usize::from(d.puppet != before.puppet || ids.iter().any(|id| d.node(*id) != before.node(*id))))
+            let same = match (&d.puppet, &before.puppet) {
+                (Some(now), Some(then)) => now.same_warp(then),
+                (now, then) => now.is_none() && then.is_none(),
+            };
+            Ok(usize::from(!same || ids.iter().any(|id| d.node(*id) != before.node(*id))))
         })?;
         return Ok(ids_json);
     }
     let mesh = mesh_for(&s.doc()?.doc, &ids, expand).ok_or_else(|| EngineError::Other("nothing to warp".into()))?;
+    // A step saved by an earlier version can have a pin off the mesh and plays as it did.
+    if !s.replaying() {
+        check_pins_on(&mesh, pins.iter().copied()).map_err(|e| bad(C, e))?;
+    }
     // When every pin stays where it is and turns the art by 0° or is free, the document and its undo
     // history stay as they are.
     if pins == moved && angles.iter().all(|a| a.is_none_or(|a| a == 0.0)) {
@@ -1141,6 +1149,8 @@ fn puppet_warp(s: &mut Session, p: &Value) -> Result<Value> {
     let pins: Vec<arap::Pin> = pins.iter().zip(&moved).zip(angles).map(|((a, b), angle)| arap::Pin { angle, ..arap::Pin::new(*a, *b) }).collect();
     let deformed = arap::deform(&mesh, &pins);
     let f = |q: Point| mesh.map(&deformed, q);
+    let doc = s.doc()?.doc.clone();
+    let symbols = doc.symbol_boxes();
     s.edit("Puppet Warp", |d, _| {
         let placements = d.corner_placements(ids.iter().copied());
         for id in &ids {
@@ -1148,7 +1158,7 @@ fn puppet_warp(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(&placement) = placements.get(id) {
                 start_warp_corner_axes(n, placement, None);
             }
-            warp_node_with(n, &f);
+            warp_node_with(n, &f, &symbols);
         }
         Ok(())
     })?;
@@ -1172,5 +1182,8 @@ fn puppet_pins(s: &mut Session, p: &Value) -> Result<Value> {
     let set = PinSet::of(&s.doc()?.doc, &ids, expand).ok_or_else(|| EngineError::Other("nothing to warp".into()))?;
     let mut v = set.params(&set.pins, expand);
     v["auto"] = json!(set.auto);
+    if set.left_out > 0 {
+        v["leftOut"] = json!(set.left_out);
+    }
     Ok(v)
 }

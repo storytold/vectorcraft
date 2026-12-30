@@ -270,7 +270,7 @@ fn printing_recovers_raster_in_a_held_placement_without_a_cached_read() {
     let copy_id = place(&mut job, &copy);
     job.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
     let placement = placed(&job, id);
-    assert_eq!(placement.key, placed(&job, copy_id).key);
+    assert_eq!(placed(&job, copy_id).key, format!("{} 2", placement.key));
 
     let doc = Arc::make_mut(&mut job.doc_mut().unwrap().doc);
     let blob = doc.images.get_mut(&placement.key).unwrap();
@@ -444,7 +444,7 @@ fn printing_recovers_a_nested_image_beside_an_identical_outer_copy() {
     s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
     let duplicate = place(&mut s, &copy);
     s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
-    assert_eq!(placed(&s, id).key, placed(&s, duplicate).key);
+    assert_eq!(placed(&s, duplicate).key, format!("{} 2", placed(&s, id).key));
     save(&mut s, &saved);
     for path in [&card, &copy, &photo] {
         std::fs::remove_file(path).unwrap();
@@ -460,6 +460,84 @@ fn printing_recovers_a_nested_image_beside_an_identical_outer_copy() {
     write(&dir.file("moved/backup/photo.png"), &pixels);
     let (full_size, warnings) = print_image_resolution(&mut s);
     assert!(full_size && !warnings.contains("linked image output as its preview"), "{warnings}");
+}
+
+/// A placed file that is gone prints from an equal file in another folder, which has a key of its own.
+#[test]
+fn printing_reads_a_missing_placed_file_from_an_equal_one_in_another_folder() {
+    let dir = Folder::new("print-equal-file-elsewhere");
+    let card = dir.file("primary/card.vectorcraft");
+    let copy = dir.file("backup/card.vectorcraft");
+    let saved = dir.file("parent.vectorcraft");
+    let pixels = crate::tests_links::png(600, 300, RED);
+    for folder in ["primary", "backup"] {
+        write(&dir.file(&format!("{folder}/photo.png")), &pixels);
+    }
+    let mut s = session();
+    crate::tests_links::place(&mut s, &dir.file("primary/photo.png"));
+    save(&mut s, &card);
+    let card_bytes = std::fs::read(&card).unwrap();
+    write(&copy, &card_bytes);
+
+    let mut s = session();
+    let id = place(&mut s, &card);
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].clone();
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let duplicate = place(&mut s, &copy);
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+    assert_eq!(placed(&s, duplicate).key, format!("{} 2", placed(&s, id).key));
+    save(&mut s, &saved);
+    std::fs::remove_file(&card).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    open(&mut s, &saved);
+
+    let (_, warnings) = print_image_resolution(&mut s);
+    assert!(warnings.contains("placed document output as its preview"), "{warnings}");
+    write(&copy, &card_bytes);
+    let (full_size, warnings) = print_image_resolution(&mut s);
+    assert!(full_size && !warnings.contains("as its preview"), "{warnings}");
+}
+
+/// A placed file that is gone and prints from an equal file in another folder shows the image that only its own
+/// folder has, also after the project moved, and the one that only the folder of the equal file has.
+#[test]
+fn printing_from_an_equal_file_reads_the_image_in_the_folder_of_the_missing_one() {
+    let dir = Folder::new("print-equal-file-own-image");
+    let photo = dir.file("original/primary/photo.png");
+    let card = dir.file("original/primary/card.vectorcraft");
+    let copy = dir.file("original/backup/card.vectorcraft");
+    let pixels = crate::tests_links::png(600, 300, RED);
+    write(&photo, &pixels);
+    let mut s = session();
+    crate::tests_links::place(&mut s, &photo);
+    save(&mut s, &card);
+    let card_bytes = std::fs::read(&card).unwrap();
+    write(&copy, &card_bytes);
+
+    let mut s = session();
+    let id = place(&mut s, &card);
+    let hidden = s.execute("layer.new", &json!({"top": true})).unwrap()["id"].clone();
+    s.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
+    let duplicate = place(&mut s, &copy);
+    s.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+    assert_eq!(placed(&s, duplicate).key, format!("{} 2", placed(&s, id).key));
+    save(&mut s, &dir.file("original/parent.vectorcraft"));
+    for path in [&card, &copy, &photo] {
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::rename(dir.file("original"), dir.file("moved")).unwrap();
+    open(&mut s, &dir.file("moved/parent.vectorcraft"));
+    write(&dir.file("moved/backup/card.vectorcraft"), &card_bytes);
+
+    let (full_size, warnings) = print_image_resolution(&mut s);
+    assert!(!full_size && warnings.contains("linked image output as its preview"), "no image: {warnings}");
+    for folder in ["primary", "backup"] {
+        let image = dir.file(&format!("moved/{folder}/photo.png"));
+        write(&image, &pixels);
+        let (full_size, warnings) = print_image_resolution(&mut s);
+        assert!(full_size && !warnings.contains("as its preview"), "{folder}: {warnings}");
+        std::fs::remove_file(&image).unwrap();
+    }
 }
 
 #[cfg(windows)]
@@ -485,7 +563,7 @@ fn print_preview_recovers_a_nested_image_after_a_locked_copy_becomes_readable() 
     let hidden = job.execute("layer.new", &json!({"top": true})).unwrap()["id"].clone();
     job.execute("layer.setCurrent", &json!({"id": hidden})).unwrap();
     let duplicate = place(&mut job, &copy);
-    assert_eq!(placed(&job, id).key, placed(&job, duplicate).key);
+    assert_eq!(placed(&job, duplicate).key, format!("{} 2", placed(&job, id).key));
     job.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
     save(&mut job, &saved);
     std::fs::remove_file(&photo).unwrap();
@@ -995,6 +1073,106 @@ fn an_artboard_cuts_the_art_of_a_layer_with_a_look() {
     }
 }
 
+/// A layer with a shadow comes in with its objects beside the artboard. When one of them would lie
+/// outside the canvas where the artboard is placed, that one is left out with a warning, and the others stay.
+#[test]
+fn a_layer_with_a_look_is_placed_without_its_objects_past_the_canvas() {
+    let dir = Folder::new("placed-far-layer-look");
+    let src = dir.file("far.vectorcraft");
+    let mut d = layer_look_source(&src, Some("shadow"));
+    let far = Rect::new(vectorcraft_doc::MAX_COORD - 100.0, 10.0, vectorcraft_doc::MAX_COORD - 50.0, 30.0);
+    for r in [Rect::new(300.0, 10.0, 320.0, 30.0), far] {
+        let n = Node::path(d.alloc_id(), shapes::rectangle(r), look(RED));
+        std::sync::Arc::make_mut(&mut d.layers[1]).children_mut().unwrap().push(std::sync::Arc::new(n));
+    }
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    for (x, held, warnings) in
+        [(50.0, 4, json!([])), (1000.0, 3, json!(["1 object beside the artboard was left out: it would lie outside the canvas"]))]
+    {
+        let mut s = page_session();
+        let r = s.execute("file.place", &json!({"path": src, "link": false, "at": [x, 40]})).unwrap();
+        let kept: Vec<usize> = look_groups(&s, &r["ids"][0]).iter().map(|g| g.children().unwrap().len()).collect();
+        assert_eq!((kept, &r["warnings"]), (vec![held], &warnings), "at {x}");
+    }
+}
+
+/// Writes to `path` a document whose layer with a shadow holds only `objects`.
+fn shadow_layer_source(path: &str, objects: impl FnOnce(&mut Document) -> Vec<Node>) {
+    let mut d = layer_look_source(path, Some("shadow"));
+    let objects: Vec<_> = objects(&mut d).into_iter().map(std::sync::Arc::new).collect();
+    *std::sync::Arc::make_mut(&mut d.layers[1]).children_mut().unwrap() = objects;
+    write(path, &vectorcraft_format::save_file(&d));
+}
+
+/// Red squares of `d` whose left edges are at `lefts`.
+fn squares_at(d: &mut Document, lefts: &[f64]) -> Vec<Node> {
+    lefts.iter().map(|&x| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), look(RED))).collect()
+}
+
+/// An object past the canvas is also taken out of a group in the layer that reaches the artboard, with
+/// the one directly in the layer. A group with no object on the artboard, also one with a shadow and a Live
+/// Paint group, is left out whole when it reaches past the canvas.
+#[test]
+fn groups_in_a_layer_with_a_look_are_placed_without_their_objects_past_the_canvas() {
+    const FAR: f64 = vectorcraft_doc::MAX_COORD - 100.0;
+    let dir = Folder::new("placed-far-subgroup");
+    let src = dir.file("far.vectorcraft");
+    shadow_layer_source(&src, |d| {
+        let mut objects = squares_at(d, &[10.0, FAR]);
+        for lefts in [&[30.0, 300.0, FAR][..], &[400.0, FAR]] {
+            let members = squares_at(d, lefts).into_iter().map(std::sync::Arc::new).collect();
+            objects.push(Node::group(d.alloc_id(), members));
+        }
+        let [mut shaded, mut sources] = [(); 2].map(|()| {
+            let members = squares_at(d, &[400.0, FAR]).into_iter().map(std::sync::Arc::new).collect();
+            Node::group(d.alloc_id(), members)
+        });
+        shaded.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+        sources.name = Some(vectorcraft_doc::live_paint::SOURCES_NAME.into());
+        let mut live = Node::group(d.alloc_id(), vec![std::sync::Arc::new(sources)]);
+        live.name = Some(vectorcraft_doc::live_paint::LIVE_PAINT_NAME.into());
+        objects.extend([shaded, live]);
+        objects
+    });
+    let mut s = page_session();
+    let r = s.execute("file.place", &json!({"path": src, "link": false, "at": [1000, 40]})).unwrap();
+    assert_eq!(r["warnings"], json!(["5 objects beside the artboard were left out: they would lie outside the canvas"]));
+    let groups = look_groups(&s, &r["ids"][0]);
+    let held: Vec<Option<usize>> = groups.iter().flat_map(|g| g.children().unwrap()).map(|n| n.children().map(Vec::len)).collect();
+    assert_eq!(held, [None, Some(2)], "the square and the group with a square on the artboard");
+}
+
+/// The place is refused, and nothing is left out, for a layer whose objects all lie beside the artboard, on
+/// both sides of it, for a group in the layer whose own effect can draw an object past the canvas on the
+/// artboard, and for a Live Paint group in the layer, whose objects are the parts of one object.
+#[test]
+fn objects_past_the_canvas_that_the_artboard_can_show_are_not_left_out() {
+    const FAR: f64 = vectorcraft_doc::MAX_COORD - 100.0;
+    let dir = Folder::new("placed-far-kept");
+    for case in ["all beside", "group with an effect", "Live Paint group"] {
+        let src = dir.file(&format!("{case}.vectorcraft"));
+        shadow_layer_source(&src, |d| {
+            if case == "all beside" {
+                return squares_at(d, &[-100.0, FAR]);
+            }
+            let members = squares_at(d, &[10.0, FAR]).into_iter().map(std::sync::Arc::new).collect();
+            let mut group = Node::group(d.alloc_id(), members);
+            if case == "Live Paint group" {
+                group.name = Some(vectorcraft_doc::live_paint::SOURCES_NAME.into());
+                let mut live = Node::group(d.alloc_id(), vec![std::sync::Arc::new(group)]);
+                live.name = Some(vectorcraft_doc::live_paint::LIVE_PAINT_NAME.into());
+                return vec![live];
+            }
+            let params = json!({"moveH": -FAR, "copies": 1});
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            vec![group]
+        });
+        let e = page_session().execute("file.place", &json!({"path": src, "link": false, "at": [1000, 40]})).unwrap_err().to_string();
+        assert!(e.contains("outside the canvas"), "{case}: {e}");
+    }
+}
+
 /// A file placed at its art's bounds has the size of its objects: a shadow of their layer adds
 /// nothing, and the copy Break Link makes keeps the objects at their size.
 #[test]
@@ -1200,6 +1378,89 @@ fn a_native_save_warns_of_placed_documents_it_holds_only_as_previews() {
     }
 }
 
+/// The ids of the effects of each group with effects in the layers and the brushes' art of the native
+/// file `bytes`.
+fn effects_of_groups(bytes: &[u8]) -> Vec<Vec<String>> {
+    let d = vectorcraft_format::load(bytes).unwrap();
+    let brushes = vectorcraft_brush::library(&d).into_iter().filter_map(|b| match b.kind {
+        vectorcraft_brush::BrushKind::Art(brush) => Some(std::sync::Arc::new(brush.art)),
+        _ => None,
+    });
+    let mut found = Vec::new();
+    for root in d.layers.iter().cloned().chain(brushes) {
+        root.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Group { .. }) && !n.appearance.effects.is_empty() {
+                found.push(n.appearance.effects.iter().map(|e| e.id.clone()).collect());
+            }
+        });
+    }
+    found
+}
+
+/// In a file version without placed documents, the group that takes the place of a placed document with a
+/// 3D effect and a Pathfinder effect has both, in the layers, in the art of a stored brush and inside a
+/// placed file, also with rounded coordinates. The Pathfinder effect is left out where the 3D effect
+/// builds no faces: without one, and from art with an image. A clipping path is the frame alone.
+#[test]
+fn a_save_for_an_older_version_keeps_the_combined_3d_faces_of_placed_documents() {
+    let dir = Folder::new("placed-save-faces");
+    let shapes_only = dir.file("src.vectorcraft");
+    source(&shapes_only, 100.0, 50.0, RED, 1);
+    let with_image = dir.file("image.vectorcraft");
+    let photo = dir.file("photo.png");
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut s = session();
+    crate::tests_links::place(&mut s, &photo);
+    save(&mut s, &with_image);
+    let effect = |id: &str| vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true };
+    let older = vectorcraft_format::PLACED_SINCE - 1;
+    const EXTRUDE: &str = "threeD.extrude";
+    const ADD: &str = "pathfinder.add";
+    let cases: [(&String, &[&str], &str, &[&str]); _] = [
+        (&shapes_only, &[EXTRUDE, ADD], "layer", &[EXTRUDE, ADD]),
+        (&shapes_only, &[ADD, EXTRUDE], "layer", &[ADD, EXTRUDE]),
+        (&shapes_only, &[EXTRUDE, ADD], "brush", &[EXTRUDE, ADD]),
+        (&shapes_only, &[EXTRUDE, ADD], "placed file", &[EXTRUDE, ADD]),
+        (&shapes_only, &[EXTRUDE, ADD], "clipping path", &[]),
+        (&with_image, &[EXTRUDE, ADD], "layer", &[EXTRUDE]),
+        (&with_image, &[EXTRUDE, ADD], "placed file", &[EXTRUDE]),
+        (&shapes_only, &[EXTRUDE], "layer", &[EXTRUDE]),
+        (&shapes_only, &[ADD], "layer", &[]),
+    ];
+    for (i, (src, effects, stored, kept)) in cases.into_iter().enumerate() {
+        let mut s = session();
+        let id = place(&mut s, src);
+        s.edit("test", |d, _| {
+            d.node_mut(id).unwrap().appearance.effects = effects.iter().map(|id| effect(id)).collect();
+            if stored == "brush" {
+                let art = d.remove(id).unwrap();
+                let kind = vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art: Node::clone(&art), ..Default::default() });
+                vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Placed Art".into(), kind }]);
+            } else if stored == "clipping path" {
+                let clip = d.remove(id).unwrap();
+                let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::default());
+                let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip, std::sync::Arc::new(art)], clip: true });
+                d.insert(Some(d.layers[0].id), 0, group).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        if stored == "placed file" {
+            let holder = dir.file(&format!("holder-{i}.vectorcraft"));
+            save(&mut s, &holder);
+            s = session();
+            place(&mut s, &holder);
+        }
+        let want: Vec<Vec<&str>> = if kept.is_empty() { vec![] } else { vec![kept.to_vec()] };
+        for precision in [Value::Null, json!(2)] {
+            let p = json!({"format": "vectorcraft", "version": older, "precision": precision, "includeLinked": false});
+            let out = s.execute("document.serialize", &p).unwrap();
+            assert_eq!(out["warnings"], json!([]), "{src} with {effects:?}, in a {stored}");
+            assert_eq!(effects_of_groups(&decode(&out)), want, "{src} with {effects:?}, in a {stored}, precision {precision}");
+        }
+    }
+}
+
 /// The other ways to a native file give the warning too: a save written to a path as it is encoded
 /// and a template. The open document keeps its placed object.
 #[test]
@@ -1266,6 +1527,360 @@ fn a_native_save_warns_of_images_missing_in_a_placed_file_only_with_include_link
     }
 }
 
+/// The warning of a save with Include Linked Files for one placed document that links to files.
+const LINKS_NOT_INCLUDED: &str =
+    "1 placed document links to files that the saved file does not include: where they can't be found, their saved previews show";
+
+/// How many of the warnings of saving the document of `s` with `params` are `warning`.
+fn warned(s: &mut Session, params: &Value, warning: &str) -> usize {
+    let out = s.execute("document.serialize", params).unwrap();
+    out["warnings"].as_array().unwrap().iter().filter(|w| *w == warning).count()
+}
+
+/// With Include Linked Files, native, `.ai` and EPS files say that an image linked in a placed file is
+/// not in them, also while its file is there.
+#[test]
+fn a_save_with_linked_files_warns_of_a_placed_file_that_links_to_an_image() {
+    let dir = Folder::new("placed-save-nested-link");
+    let (photo, card) = (dir.file("photo.png"), dir.file("card.vectorcraft"));
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut inner = session();
+    crate::tests_links::place(&mut inner, &photo);
+    save(&mut inner, &card);
+    let mut s = session();
+    place(&mut s, &card);
+    for (format, option) in [("vectorcraft", "includeLinked"), ("ai", "includeLinked"), ("eps", "includeLinkedFiles")] {
+        let [without, with] = [false, true].map(|include| {
+            let mut p = json!({"format": format});
+            p[option] = json!(include);
+            warned(&mut s, &p, LINKS_NOT_INCLUDED)
+        });
+        assert_eq!([without, with], [0, 1], "{format}");
+    }
+}
+
+/// Saved with a file for each artboard too, the placed files that link to files are counted once, for the
+/// file of the whole document.
+#[test]
+fn artboard_files_repeat_no_warning_of_links_in_placed_files() {
+    let dir = Folder::new("placed-save-nested-link-boards");
+    let photo = dir.file("photo.png");
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut s = page_session();
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 100, "height": 80})).unwrap();
+    for (name, x, size) in [("one.vectorcraft", 50, 10), ("two.vectorcraft", 1050, 20)] {
+        let card = dir.file(name);
+        let mut inner = page_session();
+        crate::tests_links::place(&mut inner, &photo);
+        // Each file has a mark of its own size.
+        inner.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": size, "height": 10})).unwrap();
+        save(&mut inner, &card);
+        s.execute("file.place", &json!({"path": card, "at": [x, 40]})).unwrap();
+    }
+    let p = json!({"format": "vectorcraft", "includeLinked": true, "separateArtboards": true});
+    let warnings = s.execute("file.saveCopy", &p).unwrap()["warnings"].clone();
+    let told: Vec<&str> = warnings.as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("does not include")).collect();
+    assert_eq!(told, ["2 placed documents link to files that the saved file does not include: where they can't be found, their saved previews show"]);
+}
+
+/// A file linked in a template sublayer of a placed file is not drawn, so its missing file gives no
+/// warning in output, and a save with Include Linked Files says that it is not included, both for a sublayer
+/// of a group and for one of a layer. A sublayer of a layer that lies off the placed artboard, and a placed
+/// file without links, give no warning.
+#[test]
+fn a_save_with_linked_files_warns_of_a_link_in_a_template_sublayer_of_a_placed_file() {
+    use std::sync::Arc;
+
+    let dir = Folder::new("placed-save-template-link");
+    let (child, card, plain) = (dir.file("child.vectorcraft"), dir.file("card.vectorcraft"), dir.file("plain.vectorcraft"));
+    source(&child, 20.0, 20.0, BLUE, 0);
+    source(&plain, 30.0, 20.0, RED, 0);
+    let mut inner = session();
+    let id = place(&mut inner, &child);
+    save(&mut inner, &card);
+    std::fs::remove_file(&child).unwrap();
+    let mut d = vectorcraft_format::load(&std::fs::read(&card).unwrap()).unwrap();
+    let shown = d.remove(id).unwrap();
+    let mut notes = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+        *template = true;
+        children.push(shown);
+    }
+    let green = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look([0, 255, 0]));
+    let art = vec![Arc::new(green), Arc::new(notes)];
+    let in_layer = dir.file("in-layer.vectorcraft");
+    let mut direct = d.clone();
+    Arc::make_mut(&mut direct.layers[0]).children_mut().unwrap().extend(art.iter().cloned());
+    write(&in_layer, &vectorcraft_format::save_file(&direct));
+    let beside = dir.file("beside.vectorcraft");
+    let linked = Arc::make_mut(&mut direct.layers[0]).children_mut().unwrap().last_mut().unwrap();
+    let linked = Arc::make_mut(linked).children_mut().unwrap().last_mut().unwrap();
+    let NodeKind::PlacedDocument(p) = &mut Arc::make_mut(linked).kind else { panic!("expected a placed document") };
+    p.xf = craft_geom::Affine::translate((5000.0, 0.0));
+    write(&beside, &vectorcraft_format::save_file(&direct));
+    let mut group = Node::group(d.alloc_id(), art);
+    group.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, group).unwrap();
+    write(&card, &vectorcraft_format::save_file(&d));
+
+    let p = json!({"format": "vectorcraft", "includeLinked": true});
+    let left_out = json!([LINKS_NOT_INCLUDED]);
+    for (file, want) in [(&card, left_out.clone()), (&in_layer, left_out), (&beside, json!([])), (&plain, json!([]))] {
+        let mut s = session();
+        place(&mut s, file);
+        assert_eq!(s.execute("document.serialize", &p).unwrap()["warnings"], want, "{file}");
+    }
+}
+
+/// An EPS file without its editing data holds no placed document, so it gives no warning of the files
+/// that one links to.
+#[test]
+fn an_eps_file_without_editing_data_does_not_warn_of_links_in_placed_files() {
+    let dir = Folder::new("placed-eps-nested-link");
+    let (photo, card) = (dir.file("photo.png"), dir.file("card.vectorcraft"));
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut inner = session();
+    crate::tests_links::place(&mut inner, &photo);
+    save(&mut inner, &card);
+    let mut s = session();
+    place(&mut s, &card);
+    let p = json!({"format": "eps", "includeLinkedFiles": true, "previewFormat": "none", "thumbnails": false});
+    let without = vectorcraft_format::with_save_node_budget(0, || warned(&mut s, &p, LINKS_NOT_INCLUDED));
+    assert_eq!([without, warned(&mut s, &p, LINKS_NOT_INCLUDED)], [0, 1]);
+}
+
+/// Two placed files that each place a file that is gone: a save for an older version counts both in one
+/// warning.
+#[test]
+fn a_native_save_counts_the_previews_inside_all_placed_files_in_one_warning() {
+    let dir = Folder::new("placed-save-nested-previews");
+    let mut s = session();
+    for (name, size) in [("one", 20.0), ("two", 30.0)] {
+        let (child, card) = (dir.file(&format!("{name}-child.vectorcraft")), dir.file(&format!("{name}.vectorcraft")));
+        source(&child, size, 20.0, BLUE, 0);
+        let mut inner = session();
+        place(&mut inner, &child);
+        save(&mut inner, &card);
+        std::fs::remove_file(&child).unwrap();
+        place(&mut s, &card);
+    }
+    let p = json!({"format": "vectorcraft", "version": vectorcraft_format::PLACED_SINCE - 1});
+    assert_eq!(s.execute("document.serialize", &p).unwrap()["warnings"], json!([TWO_PLACED_AS_PREVIEWS]));
+}
+
+/// Places a file of `bytes`, stored whole under `key`, at the top of the first layer of `d`.
+fn hold_placed(d: &mut Document, key: String, bytes: &[u8]) {
+    use vectorcraft_doc::{ImageBlob, LinkInfo};
+
+    d.images.insert(key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
+    let placed = PlacedDocument {
+        key,
+        link: LinkInfo::new("/missing/placed-inside.vectorcraft"),
+        width: 20.0,
+        height: 20.0,
+        xf: craft_geom::Affine::IDENTITY,
+        bounding: false,
+        page_box: Default::default(),
+        placement: Default::default(),
+    };
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    let at = d.layers[0].children().unwrap().len();
+    d.insert(Some(layer), at, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+}
+
+/// `d` as a file that holds the files placed in it whole, which leaves out their previews.
+fn whole_file(d: &Document) -> Vec<u8> {
+    let options = vectorcraft_format::SaveOptions { include_linked: true, ..Default::default() };
+    vectorcraft_format::save_with(d, &options).unwrap()
+}
+
+/// The bytes of a document of one blue square, whose file is gone.
+fn leaf_file(dir: &Folder) -> Vec<u8> {
+    let leaf = dir.file("leaf.vectorcraft");
+    source(&leaf, 20.0, 20.0, BLUE, 0);
+    let bytes = std::fs::read(&leaf).unwrap();
+    std::fs::remove_file(&leaf).unwrap();
+    bytes
+}
+
+/// Writes to `path` a document that is placed with documents nested in it to one level more than drawing
+/// reads. Each has a red square of its own.
+fn too_deep_source(dir: &Folder, path: &str) {
+    use vectorcraft_doc::placed_document::MAX_DEPTH;
+
+    let mut bytes = leaf_file(dir);
+    for level in 0..MAX_DEPTH {
+        let mut d = Document::new(20.0, 20.0);
+        let (id, layer) = (d.alloc_id(), d.layers[0].id);
+        d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look(RED))).unwrap();
+        hold_placed(&mut d, format!("too-deep-{level}"), &bytes);
+        bytes = whole_file(&d);
+    }
+    write(path, &bytes);
+}
+
+/// The warning of output that leaves out one placed document because of the limits of drawing.
+const PAST_LIMIT: &str = "1 placed document output as its preview: the source search reached its read limit";
+
+/// A document nested one level deeper than drawing reads shows nothing without a preview. A save for an
+/// older version, vector exports and output drawn in pixels all say so. A save that holds the placed file
+/// itself says that it did not look for links in all of the documents.
+#[test]
+fn output_warns_of_a_document_nested_too_deep_inside_a_placed_file() {
+    let dir = Folder::new("placed-too-deep");
+    let deep = dir.file("deep.vectorcraft");
+    too_deep_source(&dir, &deep);
+    let mut s = session();
+    place(&mut s, &deep);
+    let older = vectorcraft_format::PLACED_SINCE - 1;
+    for (params, want) in [
+        (json!({"format": "vectorcraft", "version": older, "preview": false, "pdfCompatible": false}), 1),
+        (json!({"format": "pdf", "preserveEditing": false}), 1),
+        (json!({"format": "svg", "images": "embed"}), 1),
+        (json!({"format": "png", "ppi": 72}), 1),
+        (json!({"format": "vectorcraft", "includeLinked": true, "preview": false, "pdfCompatible": false}), 0),
+    ] {
+        assert_eq!(warned(&mut s, &params, PAST_LIMIT), want, "{params}");
+    }
+    let included = json!({"format": "vectorcraft", "includeLinked": true, "preview": false, "pdfCompatible": false});
+    let warnings = s.execute("document.serialize", &included).unwrap()["warnings"].to_string();
+    assert!(warnings.contains("1 placed document may link to files"), "{warnings}");
+}
+
+/// An SVG with linked images counts a document nested too deep once when the file that holds it is placed
+/// twice, drawn as an image by an effect and as vectors.
+#[test]
+fn an_svg_counts_a_document_nested_too_deep_in_an_effect_image_once() {
+    let dir = Folder::new("placed-too-deep-effect");
+    let deep = dir.file("deep.vectorcraft");
+    too_deep_source(&dir, &deep);
+    let mut s = session();
+    let id = place(&mut s, &deep);
+    radial_blur(&mut s, id);
+    place(&mut s, &deep);
+    assert_eq!(warned(&mut s, &json!({"format": "svg", "images": "link"}), PAST_LIMIT), 1);
+}
+
+/// A save with Include Linked Files looks for links in every file placed in the document, however many
+/// there are.
+#[test]
+fn a_save_with_linked_files_counts_every_placed_file_that_links_to_an_image() {
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+
+    let dir = Folder::new("placed-save-many-links");
+    let (photo, card) = (dir.file("photo.png"), dir.file("card.vectorcraft"));
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut inner = page_session();
+    crate::tests_links::place(&mut inner, &photo);
+    save(&mut inner, &card);
+    let bytes = std::fs::read(&card).unwrap();
+    let mut s = page_session();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let count = MAX_PLACED_READS + 1;
+    for i in 0..count {
+        hold_placed(doc, format!("many-links-{i}"), &bytes);
+    }
+    let p = json!({"format": "vectorcraft", "includeLinked": true, "preview": false, "pdfCompatible": false});
+    let warnings = s.execute("document.serialize", &p).unwrap()["warnings"].clone();
+    let told: Vec<&str> = warnings.as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("does not include")).collect();
+    assert_eq!(told.len(), 1, "{warnings}");
+    assert!(told[0].starts_with(&format!("{count} placed documents link to files")), "{warnings}");
+}
+
+/// The file of the whole document reads the most nested documents it can inside the placed file on the first
+/// artboard, so it does not look through the one on the second. The file of the second artboard does, and
+/// its warning of the link in there is given with the artboard's name, also when the whole document has
+/// another placed file with a link.
+#[test]
+fn an_artboard_file_warns_of_a_link_that_the_whole_file_did_not_look_for() {
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+
+    let dir = Folder::new("placed-save-unlooked-link-boards");
+    let (photo, card) = (dir.file("photo.png"), dir.file("card.vectorcraft"));
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut inner = page_session();
+    crate::tests_links::place(&mut inner, &photo);
+    save(&mut inner, &card);
+    let linking = std::fs::read(&card).unwrap();
+    let leaf = leaf_file(&dir);
+    let mut crowd = Document::new(100.0, 50.0);
+    for i in 0..MAX_PLACED_READS {
+        hold_placed(&mut crowd, format!("unlooked-leaf-{i}"), &leaf);
+    }
+    let mut outer = Document::new(100.0, 50.0);
+    hold_placed(&mut outer, "unlooked-card".into(), &linking);
+    let (crowd, outer) = (whole_file(&crowd), whole_file(&outer));
+
+    for another in [false, true] {
+        let mut s = page_session();
+        s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 100, "height": 80, "name": "Second"})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        // The keys are looked through in their order.
+        hold_placed(doc, "unlooked-a".into(), &crowd);
+        hold_placed(doc, "unlooked-b".into(), &outer);
+        let moved = std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().last_mut().unwrap();
+        let NodeKind::PlacedDocument(p) = &mut std::sync::Arc::make_mut(moved).kind else { panic!("expected a placed document") };
+        p.xf = craft_geom::Affine::translate((1010.0, 10.0));
+        if another {
+            hold_placed(doc, "unlooked-c".into(), &linking);
+        }
+        let p = json!({"format": "vectorcraft", "includeLinked": true, "separateArtboards": true, "preview": false, "pdfCompatible": false});
+        let warnings = s.execute("file.saveCopy", &p).unwrap()["warnings"].clone();
+        let told: Vec<&str> = warnings.as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("does not include")).collect();
+        let whole = told.iter().filter(|w| w.starts_with("1 placed document may link to files")).count();
+        let second = told.iter().filter(|w| w.contains("Second") && w.contains("1 placed document links to files")).count();
+        assert_eq!((whole, second), (1, 1), "another file with a link: {another}, {warnings}");
+    }
+}
+
+/// A save with Include Linked Files says that it could not look for links in a placed document whose
+/// stored file cannot be opened.
+#[test]
+fn a_save_with_linked_files_warns_of_a_placed_file_that_cannot_be_opened() {
+    let mut s = page_session();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    hold_placed(doc, "links-unreadable".into(), b"not a document");
+    let p = json!({"format": "vectorcraft", "includeLinked": true, "preview": false, "pdfCompatible": false});
+    let warnings = s.execute("document.serialize", &p).unwrap()["warnings"].to_string();
+    assert!(warnings.contains("1 placed document may link to files"), "{warnings}");
+}
+
+/// A placed file that holds one more placed document than drawing reads: a save for an older version
+/// and vector exports, which lack the art of one, say so. A save that holds the placed file itself and
+/// an export drawn in pixels do not. That save says that it did not look for links in all of them.
+#[test]
+fn output_warns_of_documents_past_the_read_limit_inside_a_placed_file() {
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+
+    let dir = Folder::new("placed-past-read-limit");
+    let crowd = dir.file("crowd.vectorcraft");
+    let bytes = leaf_file(&dir);
+    let mut d = Document::new(100.0, 50.0);
+    for i in 0..=MAX_PLACED_READS {
+        hold_placed(&mut d, format!("past-limit-leaf-{i}"), &bytes);
+    }
+    write(&crowd, &whole_file(&d));
+
+    let mut s = session();
+    place(&mut s, &crowd);
+    let included = json!({"format": "vectorcraft", "includeLinked": true, "preview": false, "pdfCompatible": false});
+    let warnings = s.execute("document.serialize", &included).unwrap()["warnings"].to_string();
+    assert!(warnings.contains("1 placed document may link to files"), "{warnings}");
+    let older = vectorcraft_format::PLACED_SINCE - 1;
+    for (params, want) in [
+        (json!({"format": "vectorcraft", "version": older, "preview": false, "pdfCompatible": false}), 1),
+        (json!({"format": "pdf", "preserveEditing": false}), 1),
+        (json!({"format": "svg", "images": "embed"}), 1),
+        (json!({"format": "svg", "images": "link"}), 1),
+        // Output drawn in pixels reads them all.
+        (json!({"format": "png", "ppi": 72}), 0),
+        (json!({"format": "vectorcraft", "includeLinked": true, "preview": false, "pdfCompatible": false}), 0),
+    ] {
+        assert_eq!(warned(&mut s, &params, PAST_LIMIT), want, "{params}");
+    }
+}
+
 /// A `.ai` file warns once of a placed document whose file is missing when its pages or its editing
 /// copy show the preview, and with Include Linked Files also when it holds only the native document.
 #[test]
@@ -1288,9 +1903,9 @@ fn an_ai_file_warns_once_of_a_placed_document_whose_file_is_missing() {
     }
 }
 
-/// A `.ai` file warns once for each placed document with a missing linked image.
+/// A `.ai` file counts the missing linked images of all placed documents in one warning.
 #[test]
-fn an_ai_file_warns_for_each_placed_document_with_a_missing_linked_image() {
+fn an_ai_file_counts_the_missing_linked_images_of_all_placed_documents_once() {
     let dir = Folder::new("placed-ai-two-missing-images");
     let wide = dir.file("missing-ai-wide.png");
     let tall = dir.file("missing-ai-tall.png");
@@ -1313,8 +1928,9 @@ fn an_ai_file_warns_for_each_placed_document_with_a_missing_linked_image() {
     for pdf_compatible in [false, true] {
         let p = json!({"format": "ai", "pdfCompatible": pdf_compatible, "editingData": false, "includeLinked": true});
         let out = s.execute("document.serialize", &p).unwrap();
-        let warned = out["warnings"].as_array().unwrap().iter().filter(|w| **w == IMAGE_AS_PREVIEW).count();
-        assert_eq!(warned, 2, "{p}: {}", out["warnings"]);
+        let warnings = out["warnings"].as_array().unwrap().iter().filter_map(Value::as_str);
+        let counted: Vec<&str> = warnings.filter(|w| w.contains("linked image")).filter_map(|w| w.split(" output as").next()).collect();
+        assert_eq!(counted, ["2 linked images"], "{p}: {}", out["warnings"]);
     }
 }
 
@@ -1477,6 +2093,70 @@ fn a_placed_document_is_vectors_in_every_output() {
     }
     let info = s.execute("document.info", &json!({})).unwrap();
     assert!(info.to_string().contains("\"placedDocuments\""), "{info}");
+}
+
+/// A DXF writes a hidden layer in a symbol, switched off, so its warnings count a linked image there of
+/// which only the preview is left.
+#[test]
+fn a_dxf_counts_the_preview_on_a_hidden_layer_in_a_symbol() {
+    let dir = Folder::new("symbol-dxf-hidden-layer");
+    let photo = dir.file("photo.png");
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut s = session();
+    let image = crate::tests_links::place(&mut s, &photo);
+    let saved = dir.file("art.vectorcraft");
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    s.edit("Move the image to a layer in a symbol", |d, _| {
+        let mut layer = Node::layer(d.alloc_id(), "Photo", vectorcraft_doc::LayerColor::Preset(1));
+        *layer.children_mut().unwrap() = vec![d.remove(image)?];
+        let art = Node::group(d.alloc_id(), vec![std::sync::Arc::new(layer)]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: std::sync::Arc::new(art) });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY });
+        d.insert(d.default_layer(), usize::MAX, instance)?;
+        Ok(())
+    })
+    .unwrap();
+    for visible in [true, false] {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let card = doc.symbols.iter_mut().find(|symbol| symbol.name == "Card").unwrap();
+        let layers = std::sync::Arc::make_mut(&mut card.art).children_mut().unwrap();
+        std::sync::Arc::make_mut(&mut layers[0]).visible = visible;
+        let out = s.execute("document.serialize", &json!({"format": "dxf"})).unwrap();
+        assert_eq!(out["linked"].as_array().map(Vec::len), Some(1), "visible layer: {visible}");
+        let warnings = out["warnings"].to_string();
+        assert!(warnings.contains("1 linked image output as its preview"), "visible layer: {visible}: {warnings}");
+    }
+}
+
+/// A placed file shows its art without its hidden layers, so a DXF neither writes a linked image there
+/// nor counts its preview.
+#[test]
+fn a_dxf_leaves_out_the_hidden_layers_of_a_placed_file() {
+    let dir = Folder::new("placed-dxf-hidden-layer");
+    let photo = dir.file("photo.png");
+    for visible in [true, false] {
+        write(&photo, &crate::tests_links::png(600, 300, RED));
+        let card = dir.file(&format!("card-{visible}.vectorcraft"));
+        let mut child = session();
+        crate::tests_links::place(&mut child, &photo);
+        let doc = std::sync::Arc::make_mut(&mut child.doc_mut().unwrap().doc);
+        std::sync::Arc::make_mut(&mut doc.layers[0]).visible = visible;
+        let mut shown = Node::layer(doc.alloc_id(), "Shown", vectorcraft_doc::LayerColor::Preset(1));
+        let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look(BLUE));
+        *shown.children_mut().unwrap() = vec![std::sync::Arc::new(square)];
+        doc.layers.push(std::sync::Arc::new(shown));
+        save(&mut child, &card);
+        std::fs::remove_file(&photo).unwrap();
+
+        let mut s = session();
+        place(&mut s, &card);
+        let out = s.execute("document.serialize", &json!({"format": "dxf"})).unwrap();
+        assert_eq!(out["linked"].as_array().map(Vec::len), visible.then_some(1), "visible layer: {visible}");
+        let warnings = out["warnings"].to_string();
+        assert_eq!(warnings.contains("linked image output as its preview"), visible, "visible layer: {visible}: {warnings}");
+    }
 }
 
 #[test]
@@ -1804,6 +2484,55 @@ fn vector_exports_draw_a_reshaped_placed_file_with_its_own_brushes() {
         let ink = ink(&back, art.inflate(art.width() * 0.05, art.width() * 0.05));
         let share = ink.height() / ink.width();
         assert!((share - 8.0 / 88.0).abs() < 0.03, "{case}: {ink:?}");
+    }
+}
+
+/// The canvas, an SVG export and Expand Appearance draw the brush art of a Repeat in a placed file alike:
+/// the flat nib is 10 pt wide on the upright copies, in the file as it is and in the file turned by 90°.
+#[test]
+fn exports_draw_the_copies_of_a_placed_files_repeat_as_the_canvas_does() {
+    use std::sync::Arc;
+
+    let dir = Folder::new("placed-nib-repeat");
+    let src = dir.file("repeat.vectorcraft");
+    let mut d = Document::new(200.0, 200.0);
+    let flat = vectorcraft_brush::Calligraphic { size: 10.0, roundness: 20.0, ..Default::default() };
+    let kind = vectorcraft_brush::BrushKind::Calligraphic(flat);
+    vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Nib".into(), kind }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Nib".into());
+    // Four lines 60 pt from the middle of the page.
+    let line = Node::path(d.alloc_id(), shapes::line((60.0, 40.0).into(), (140.0, 40.0).into()), look);
+    let repeat = vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(line)], 4, Some(60.0));
+    let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
+    d.insert(Some(d.layers[0].id), 0, repeat).unwrap();
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let size = |doc: &Document| {
+        let art = doc.art_bounds().unwrap();
+        let ink = ink(doc, art.inflate(10.0, 10.0));
+        (ink.width(), ink.height())
+    };
+    for (angle, (width, height)) in [(0, (130.0, 122.0)), (90, (122.0, 130.0))] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        if angle != 0 {
+            s.execute("object.rotate", &json!({"ids": [id.0], "angle": angle})).unwrap();
+        }
+        let canvas = size(&s.doc().unwrap().doc);
+        let out = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
+        let file = json!({"name": "art.svg", "dataBase64": vectorcraft_format::base64_encode(out["text"].as_str().unwrap().as_bytes())});
+        let mut opened = Session::new();
+        opened.execute("document.open", &file).unwrap();
+        let exported = size(&opened.doc().unwrap().doc);
+
+        let params = json!({"moveH": 10});
+        s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": "distort.transform", "params": params})).unwrap();
+        s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+        let expanded = size(&s.doc().unwrap().doc);
+        for (what, (w, h)) in [("canvas", canvas), ("SVG", exported), ("expanded", expanded)] {
+            assert!((w - width).abs() < 2.0 && (h - height).abs() < 2.0, "{what} at {angle}°: {w} by {h}");
+        }
     }
 }
 
@@ -2334,8 +3063,9 @@ fn with_link_a_pdf_page_places_linked() {
     assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
 }
 
-/// A Pathfinder effect on a placed document does nothing. Break Link and Expand leave it off the
-/// group of the art, which they make as they do without it, and keep a hidden one listed.
+/// A Pathfinder effect on a placed document without a 3D effect does nothing. Break Link and Expand
+/// leave it off the group of the art, which they make as they do without it, and keep a hidden one
+/// listed. Break Link keeps it for the faces that a visible 3D effect builds.
 #[test]
 fn an_editable_copy_leaves_out_the_placed_documents_pathfinder_effect() {
     let dir = Folder::new("placed-pathfinder-effect");
@@ -2360,6 +3090,10 @@ fn an_editable_copy_leaves_out_the_placed_documents_pathfinder_effect() {
         assert!(copy(command, vec![effect(true)]) == plain, "{command}: the art it gives without the effect");
     }
     assert_eq!(copy("links.embed", vec![effect(true), effect(false)]).appearance.effects, [effect(false)]);
+    let extrude = |visible| vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: json!({}), visible };
+    let solid = [extrude(true), effect(true)];
+    assert_eq!(copy("links.embed", solid.to_vec()).appearance.effects, solid);
+    assert_eq!(copy("links.embed", vec![extrude(false), effect(true)]).appearance.effects, [extrude(false)]);
 }
 
 /// The colour at the centre of `r` in `doc`.
@@ -2639,6 +3373,35 @@ fn a_linked_pdf_page_outputs_as_vectors_after_the_document_reopens() {
     // Include Linked Files keeps the PDF itself.
     let full = file_json(&decode(&s.execute("document.serialize", &json!({"format": "vectorcraft", "includeLinked": true})).unwrap()));
     assert_eq!((full["images"][&key]["proxy"].clone(), full["images"][&key]["mime"].as_str()), (Value::Null, Some("application/pdf")));
+}
+
+/// A data set gives a placed PDF the page and box it shows already when it names the same file, also by
+/// another name, and
+/// the first page in the crop box when it names another one.
+#[test]
+fn a_data_set_keeps_the_page_and_box_of_the_same_pdf_only() {
+    use vectorcraft_doc::PageBox;
+    let dir = Folder::new("data-set-pdf");
+    let (flyer, other) = (dir.file("flyer.pdf"), dir.file("other.pdf"));
+    pdf_source(&flyer, "pdf", &[RED, BLUE], 4);
+    pdf_source(&other, "pdf", &[RED], 4);
+    let alias = dir.file("alias.pdf");
+    std::fs::hard_link(&flyer, &alias).unwrap();
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"path": flyer, "page": 2, "crop": "media", "at": [200, 150]})).unwrap();
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    s.execute("variable.define", &json!({"name": "Page", "kind": "image"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Page", "ids": [id.0]})).unwrap();
+    for (name, path, page, page_box, color) in
+        [("Same", &flyer, 2, PageBox::Media, BLUE), ("Alias", &alias, 2, PageBox::Media, BLUE), ("Other", &other, 1, PageBox::Crop, RED)]
+    {
+        s.execute("dataset.new", &json!({"name": name, "values": {"Page": path}})).unwrap();
+        let r = s.execute("dataset.select", &json!({"name": name})).unwrap();
+        assert_eq!(r["applied"], json!(1), "{r}");
+        let p = placed(&s, id);
+        assert_eq!((&p.link.path, p.link.page, p.page_box, p.bounding), (path, Some(page), page_box, false), "{name}");
+        assert!(near(centre_colour(&s.doc().unwrap().doc), color), "{name}");
+    }
 }
 
 #[test]
@@ -4276,6 +5039,85 @@ fn expanding_a_placed_document_keeps_the_results_of_random_effects() {
     }
 }
 
+/// The art of a placed file is smaller than its page, which the envelope around it maps from. Selected in the
+/// envelope and replaced by its art, it keeps its place and size, and the envelope stays.
+#[test]
+fn replacing_a_placed_document_in_an_envelope_keeps_its_look() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-in-envelope");
+    let mut d = Document::new(100.0, 50.0);
+    d.insert(Some(d.layers[0].id), 0, rect(502, 40.0, 60.0, look(RED))).unwrap();
+    d.raise_next_id(1000);
+    let src = dir.file("bar.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&d));
+    for command in ["object.expand", "links.embed"] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        // The placement covers x from 150 to 250.
+        let red = |s: &Session| {
+            let shown = picture(s);
+            (0..400).filter(|x| near(picture_at(&shown, *x, 150), RED)).collect::<Vec<_>>()
+        };
+        let before = red(&s);
+        assert_eq!((before.first(), before.last()), (Some(&190), Some(&209)), "{command}");
+        s.execute(command, &json!({"ids": [id.0]})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let mut envelopes = 0;
+        doc.walk(|n| envelopes += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
+        assert_eq!((doc.has_placed(), envelopes), (false, 1), "{command}");
+        assert_eq!(red(&s), before, "{command}");
+    }
+}
+
+/// Break Link on a placed document in an envelope that is in the art of a symbol, a pattern or an opacity mask
+/// leaves the box that the envelope maps from: the frame of a file placed at the bounds of its art, which
+/// has the stroke of that art in it.
+#[test]
+fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelope() {
+    use std::sync::Arc;
+    use vectorcraft_doc::live::envelope_source;
+    let dir = Folder::new("placed-in-stored-envelope");
+    let mut d = Document::new(100.0, 50.0);
+    let paint = |c: [u8; 3]| Paint::solid(Color::rgb8(c[0], c[1], c[2]));
+    d.insert(Some(d.layers[0].id), 0, rect(502, 40.0, 60.0, Appearance::basic(paint(RED), paint(BLUE), 10.0))).unwrap();
+    d.raise_next_id(1000);
+    let src = dir.file("bar.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&d));
+    for stored in ["symbol", "pattern", "opacity mask"] {
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"path": src, "crop": "bounding", "at": [200, 150]})).unwrap();
+        let id = NodeId(r["ids"][0].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let envelope = d.parent_of(id).unwrap();
+        let art = d.node(envelope).unwrap().clone();
+        let before = envelope_source(&art).unwrap().bounds;
+        d.remove(envelope).unwrap();
+        match stored {
+            "symbol" => d.symbols.push(vectorcraft_doc::Symbol { name: "Stored".into(), art: Arc::new(art), dynamic: false }),
+            "pattern" => d.patterns.push(vectorcraft_doc::PatternDef::new("Stored", vec![Arc::new(art)])),
+            _ => {
+                let mut owner = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+                owner.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                d.insert(Some(d.layers[0].id), 0, owner).unwrap();
+            }
+        }
+        let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["embedded"], json!([id.0]), "{stored}: {r}");
+        let doc = &s.doc().unwrap().doc;
+        let art = doc.stored_node(id).unwrap().0.geometric_bounds().unwrap();
+        assert!(art.width() < before.width() - 5.0, "{stored}: the art without its stroke is narrower than the frame: {art:?}");
+        let after = envelope_source(doc.stored_node(envelope).unwrap().0).unwrap().bounds;
+        for (got, had) in [(after.x0, before.x0), (after.y0, before.y0), (after.x1, before.x1), (after.y1, before.y1)] {
+            assert!((got - had).abs() < 1e-6, "{stored}: {before:?} became {after:?}");
+        }
+    }
+}
+
 /// New values for a Transform effect whose random results an expansion kept make it a plain one, also
 /// when the values it had, `randomSettled` included, are given with them. Hiding it, or giving it the
 /// values it has, does not.
@@ -4529,6 +5371,43 @@ fn replacing_a_placed_graph_frees_the_name_of_the_design_it_lacks() {
     s.execute("file.place", &json!({"path": complete, "link": false, "replace": true})).unwrap();
     let designs: Vec<_> = s.doc().unwrap().doc.graph_designs.iter().map(|g| g.name.as_str()).collect();
     assert_eq!(designs, ["Coin"]);
+}
+
+/// The art of a pattern and of a graph design keeps the values that random Transform effects take in the
+/// file when the file is placed without a link.
+#[test]
+fn random_transforms_in_patterns_and_graph_designs_keep_their_values_as_objects() {
+    use vectorcraft_doc::random_transform::{flag, num, share};
+
+    let dir = Folder::new("placed-random-definitions");
+    let [_, complete] = coin_graphs(&dir);
+    let mut d = vectorcraft_format::load(&std::fs::read(&complete).unwrap()).unwrap();
+    d.title = "placed-random-definitions".into();
+    let random = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 40, "random": true}), visible: true };
+    let mut tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), look(BLUE));
+    tile.appearance.effects.push(random.clone());
+    let design = Arc::make_mut(&mut d.graph_designs[0].art);
+    design.appearance.effects.push(random);
+    let in_file = [design.id, tile.id].map(|id| 40.0 * share(id.0, 2));
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Random tile", vec![Arc::new(tile)]));
+    let paint = Appearance::basic(Paint::Pattern { pattern: "Random tile".into(), xf: Default::default() }, Paint::None, 0.0);
+    let tiled = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 40.0)), paint);
+    d.insert(Some(d.layers[0].id), 0, tiled).unwrap();
+    let path = dir.file("random.vectorcraft");
+    write(&path, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    s.execute("file.place", &json!({"path": path, "link": false})).unwrap();
+    let mut moves = vec![];
+    s.doc().unwrap().doc.visit_stored(|n, _| {
+        for e in n.appearance.effects.iter().filter(|e| e.id == "distort.transform") {
+            assert!(!flag(&e.params, "random", false), "{} is still random", e.params);
+            moves.push(num(&e.params, "moveH", 0.0));
+        }
+    });
+    for want in in_file {
+        assert!(moves.iter().any(|got| (got - want).abs() < 1e-6), "{want} is not in {moves:?}");
+    }
 }
 
 /// A graph in the art of a brush names a design that the document lacks. A save for an older
@@ -5182,6 +6061,84 @@ fn transform_moves_in_nested_placed_documents_follow_the_transforms_around_them(
     }
 }
 
+/// A stretched document that shows another one in a turned group becomes objects. The document in it still
+/// follows the turn, as before, and also once the objects are saved and read back.
+#[test]
+fn a_nested_placed_document_follows_the_transforms_around_it_after_the_outer_one_becomes_objects() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-nested-saved");
+    let effect = |params| vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+    let mut d = Document::new(100.0, 50.0);
+    d.title = "placed-nested-saved-badge".into();
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
+    art.appearance.effects.push(effect(json!({"moveH": 5, "moveV": 0})));
+    let badge = dir.file("badge.vectorcraft");
+    write_with_effect(&badge, d, art, "path");
+
+    let mut s = session();
+    let id = place(&mut s, &badge);
+    let mut d = Document::clone(&s.doc().unwrap().doc);
+    d.title = "placed-nested-saved-card".into();
+    let mut n = d.node(id).unwrap().clone();
+    let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+    p.xf = craft_geom::Affine::translate((60.0, 40.0));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+    group.appearance.effects.push(effect(json!({"rotate": 45})));
+    *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(group)];
+    let card = dir.file("card.vectorcraft");
+    write(&card, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let id = place(&mut s, &card);
+    s.edit("Stretch", |d, _| {
+        let NodeKind::PlacedDocument(p) = &mut d.node_mut(id).unwrap().kind else { panic!("a placed document") };
+        p.xf = craft_geom::Affine::scale_non_uniform(4.0, 1.0);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+    // The moves of the badge's art, and what the turn around the badge does.
+    let shown = |doc: &Document| {
+        let mut around = vec![];
+        doc.walk(|n| around.extend(matches!(n.kind, NodeKind::PlacedDocument(_)).then(|| n.extras().placed_around.as_deref().copied())));
+        let doc = doc.with_placed_art();
+        let mut moves: Vec<[f64; 2]> = vec![];
+        vectorcraft_render::effects::expand_live_deep(Some(&doc), doc.node(id).unwrap()).walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                moves.extend(n.appearance.effects.iter().map(|e| ["moveH", "moveV"].map(|k| e.params[k].as_f64().unwrap())));
+            }
+        });
+        (around, moves)
+    };
+    let objects = s.doc().unwrap().doc.clone();
+    let read = vectorcraft_format::load(&vectorcraft_format::save_file(&objects)).unwrap();
+    for (case, doc) in [("made", &*objects), ("read back", &read)] {
+        let (around, moves) = shown(doc);
+        assert!(matches!(around.as_slice(), [Some(_)]), "{case}: {around:?}");
+        let [[h, v]] = moves.as_slice() else { panic!("{case}: one move: {moves:?}") };
+        // The turn that stays on the group takes this move to where the file has it, stretched.
+        assert!((h - 12.5).abs() < 1e-6 && (v - 7.5).abs() < 1e-6, "{case}: {moves:?}");
+    }
+
+    // Without the turn around it, the badge is drawn as any placed document that is stretched.
+    let mut turned = None;
+    objects.walk(|n| {
+        let holds_badge = n.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::PlacedDocument(_)));
+        if holds_badge && !n.appearance.effects.is_empty() {
+            turned = Some(n.id);
+        }
+    });
+    s.edit("Remove the turn", |d, _| {
+        d.node_mut(turned.unwrap()).unwrap().appearance.effects.clear();
+        Ok(())
+    })
+    .unwrap();
+    let (around, moves) = shown(&s.doc().unwrap().doc);
+    assert!(matches!(around.as_slice(), [None]), "{around:?}");
+    let [[h, v]] = moves.as_slice() else { panic!("one move: {moves:?}") };
+    assert!((h - 20.0).abs() < 1e-6 && v.abs() < 1e-6, "{moves:?}");
+}
+
 /// Live evaluation gives a symbol of a placed document as its art when the art has a pattern fill
 /// or an unlinked opacity mask, or shows another symbol whose art has a shadow: at 160%, each
 /// takes the scale.
@@ -5233,6 +6190,40 @@ fn symbols_that_depend_on_the_placement_are_given_as_their_art_in_live_art() {
             _ => &[8.0],
         };
         assert!(found.len() == want.len() && found.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6), "{kind}: {found:?}");
+    }
+}
+
+/// Live art of a placed document that is stretched four times across has the corners the canvas draws:
+/// those of a live rectangle in the file, or in a symbol of it, are four times as wide as they are high.
+#[test]
+fn live_corners_of_a_placed_document_stretch_with_it() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::LiveShape;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-corners");
+    for kind in ["path", "symbol"] {
+        let mut d = Document::new(100.0, 50.0);
+        let xf = Affine::translate((50.0, 25.0));
+        let live = LiveShape::Rectangle { w: 80.0, h: 30.0, radii: [10.0; 4], kinds: Default::default(), radii_relative: false, xf };
+        let mut art = Node::path(d.alloc_id(), live.to_path(), look(RED));
+        let NodeKind::Path { live: slot, .. } = &mut art.kind else { panic!("a path") };
+        *slot = Some(Box::new(live));
+        let src = dir.file(&format!("{kind}.vectorcraft"));
+        write_with_effect(&src, d, art, kind);
+        let shown = live_art_placed_by(&src, Affine::scale_non_uniform(4.0, 1.0));
+        // The width and height of each of the four corner arcs, which follow every other anchor.
+        let mut corners = vec![];
+        shown.walk(&mut |n| {
+            assert!(!matches!(n.kind, NodeKind::SymbolInstance { .. }), "{kind}: an instance is left");
+            let NodeKind::Path { path, .. } = &n.kind else { return };
+            let at: Vec<_> = path.subpaths[0].anchors.iter().map(|a| a.p).collect();
+            if at.len() == 8 {
+                corners.extend([(1, 2), (3, 4), (5, 6), (7, 0)].map(|(i, j)| ((at[j].x - at[i].x).abs(), (at[j].y - at[i].y).abs())));
+            }
+        });
+        let stretched = |(w, h): &(f64, f64)| (w - 40.0).abs() < 1e-6 && (h - 10.0).abs() < 1e-6;
+        assert!(corners.len() == 4 && corners.iter().all(stretched), "{kind}: {corners:?}");
     }
 }
 

@@ -1440,14 +1440,17 @@ fn hpgl_cursor_click_reports_canvas_edge_warning() {
 
     entry["at"] = json!([10.0 + w / 2.0, 10.0 + h / 2.0]);
     let result = session().execute("file.place", &entry).unwrap();
-    let warnings = result["warnings"].as_array().unwrap();
-    assert!(!warnings.is_empty(), "{result}");
-    let expected = warnings.iter().map(|warning| warning.as_str().unwrap()).collect::<Vec<_>>().join("; ");
+    let warnings: Vec<String> = result["warnings"].as_array().unwrap().iter().map(|warning| warning.as_str().unwrap().to_string()).collect();
+    let expected = match &warnings[..] {
+        [] => panic!("no warnings: {result}"),
+        [one] => UiRequest::Status(one.clone()),
+        _ => UiRequest::Warnings(warnings),
+    };
 
     let view = ViewInfo::default();
     s.pointer(&PointerEvent::new(PointerKind::Down, 10.0, 10.0), view).unwrap();
     let requests = s.pointer(&PointerEvent::new(PointerKind::Up, 10.0, 10.0), view).unwrap();
-    assert!(requests.contains(&UiRequest::Status(expected)), "{requests:?}");
+    assert!(requests.contains(&expected), "{requests:?}");
 }
 
 /// A plot detected by content keeps native path sizes when clicked without a file extension.

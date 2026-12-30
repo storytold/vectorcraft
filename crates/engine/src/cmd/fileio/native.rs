@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_doc::Document;
 use vectorcraft_format::{PREVIEW_SIDE, SaveOptions};
+use vectorcraft_render::effects::settle_document_pieces;
 
 use super::super::links::LinkBase;
 use super::super::{EngineError, Result, bad};
@@ -183,6 +184,7 @@ pub(super) fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> 
         version: o.version.unwrap_or_else(|| vectorcraft_format::version_for(doc)),
         include_linked: o.include_linked,
         precision: o.precision.map(|v| precision(cmd, &v)).transpose()?,
+        settle_groups: Some(settle_document_pieces),
         ..SaveOptions::default()
     };
     if o.embed_profiles.unwrap_or(true) {
@@ -251,10 +253,11 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
     // Include Linked Files keeps placed documents' files; older versions get their art. Without it a
     // linked image is saved as a link with its preview whether or not its file is found.
+    let includes_files = so.include_linked && so.version >= vectorcraft_format::PLACED_SINCE;
     let (full, mut warnings) = if so.version < vectorcraft_format::PLACED_SINCE {
         crate::cmd::place::document::editable_documents(doc, base, so.include_linked)
-    } else if so.include_linked {
-        crate::cmd::place::document::full_documents(doc, base)
+    } else if includes_files {
+        crate::cmd::place::document::included_documents(doc, base)
     } else {
         (Cow::Borrowed(doc), Vec::new())
     };
@@ -275,12 +278,15 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
     }
     drop(drawn);
     let native = match full {
-        Cow::Owned(full) if so.include_linked && so.version >= vectorcraft_format::PLACED_SINCE => {
+        Cow::Owned(full) if includes_files => {
             // Include available bytes without replacing missing, relinkable placed objects.
             Cow::Owned(crate::cmd::place::document::with_files_of(doc, &full))
         }
         other => other,
     };
+    if includes_files {
+        crate::cmd::place::document::warn_links_not_included(&native, &mut warnings);
+    }
     // Without an Export for Screens folder outside the read roots.
     let native = super::access::for_native_file(&native, so.include_linked);
     so.pretty = so.pretty_fits(&native);
@@ -295,7 +301,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
 fn rounded(doc: &Document, version: u32, decimals: u8) -> Document {
     let mut d = doc.clone();
     if version < vectorcraft_format::PLACED_SINCE {
-        vectorcraft_format::placed_as_groups(&mut d);
+        vectorcraft_format::placed_as_groups_settled(&mut d, settle_document_pieces);
     }
     d.round_geometry(decimals.min(vectorcraft_format::MAX_PRECISION));
     d
@@ -372,14 +378,15 @@ pub(super) fn ai_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Re
 /// looked for from `base`.
 pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions, base: LinkBase<'_>) -> Result<(Vec<u8>, Vec<String>)> {
     let (native, warnings) = if so.include_linked {
-        match crate::cmd::place::document::full_documents(doc, base) {
-            (Cow::Borrowed(d), warnings) => (Cow::Borrowed(d), warnings),
-            (Cow::Owned(full), warnings) => {
-                // Include available files, retaining placed objects even when their files
-                // are missing. Only drawn output substitutes unlinked preview images.
-                (Cow::Owned(crate::cmd::place::document::with_files_of(doc, &full)), warnings)
-            }
-        }
+        let (full, mut warnings) = crate::cmd::place::document::included_documents(doc, base);
+        let native = match full {
+            Cow::Borrowed(d) => Cow::Borrowed(d),
+            // Include available files, retaining placed objects even when their files
+            // are missing. Only drawn output substitutes unlinked preview images.
+            Cow::Owned(full) => Cow::Owned(crate::cmd::place::document::with_files_of(doc, &full)),
+        };
+        crate::cmd::place::document::warn_links_not_included(&native, &mut warnings);
+        (native, warnings)
     } else {
         (Cow::Borrowed(doc), Vec::new())
     };

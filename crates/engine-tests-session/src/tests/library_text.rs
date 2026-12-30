@@ -94,6 +94,23 @@ fn a_text_item_is_placed_without_its_styles() {
     assert!((center.x - 150.0).abs() < 0.01 && (center.y - 120.0).abs() < 0.01, "{center:?}");
 }
 
+/// Placed without styles, the text takes the Normal styles and the black of the document it is placed
+/// in, and is centered at its size there.
+#[test]
+fn a_text_item_without_its_styles_takes_the_documents_normal_styles() {
+    let (mut s, _) = sale();
+    run(&mut s, "file.new", json!({"width": 300, "height": 300, "colorMode": "cmyk"}));
+    run(&mut s, "charStyle.setAttrs", json!({"name": "[Normal Character Style]", "attrs": {"size": 18.0}}));
+    run(&mut s, "paraStyle.setAttrs", json!({"name": "[Normal Paragraph Style]", "attrs": {"space_after": 6.0}}));
+    let r = run(&mut s, "library.use", json!({"kind": "text", "item": "Sale now", "place": "withoutStyles", "center": [150, 120]}));
+    let new = placed(&r);
+    let t = obj(&s, new);
+    assert_eq!(look(&t), [("Sale now".into(), 18.0, None)]);
+    assert_eq!(t.runs[0].style.fill, vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+    assert_eq!(t.para.space_after, 6.0);
+    assert_eq!(center(&s, new), (150.0, 120.0));
+}
+
 /// The center of what object `id` draws.
 fn center(s: &Session, id: NodeId) -> (f64, f64) {
     let c = s.doc().unwrap().doc.node(id).unwrap().visual_bounds().unwrap().center();

@@ -715,6 +715,65 @@ fn written_here<const N: usize>(ids: [&'static str; N]) -> Vec<&'static str> {
     ids.into_iter().filter(|id| *id != "dwg" || vectorcraft_cad::dwg::DECODES).collect()
 }
 
+/// The PDF, EPS and DXF export commands refuse a format they do not write, and write no file. A
+/// saved step with such a format writes the command's own, as it did when it was recorded.
+#[test]
+fn an_export_of_one_format_refuses_another() {
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("export-own-format");
+    for (command, own, others, head) in [
+        ("document.exportPdf", "pdf", "`format` must be pdf here", "%PDF"),
+        ("document.exportEps", "eps", "`format` must be eps here", "%!PS"),
+        ("document.exportDxf", "dxf", "`format` must be dxf or dwg here", "SECTION"),
+    ] {
+        let path = dir.join(format!("out.{own}"));
+        let params = |format: Value| {
+            let mut p = json!({"format": format, "path": path});
+            if own == "eps" {
+                p["previewFormat"] = json!("none");
+            }
+            p
+        };
+        for (format, want) in [
+            (json!("svg"), others),
+            (json!("nope"), "unknown format `nope`"),
+            (json!(""), "unknown format ``"),
+            (json!("dws"), dxf::read_only_hint("dws").unwrap()),
+            (json!(5), "`format` must be a string"),
+            (json!(null), "`format` must be a string"),
+        ] {
+            let e = s.execute(command, &params(format.clone())).unwrap_err().to_string();
+            assert!(e.contains(command) && e.contains(want), "{command} {format}: {e}");
+            assert!(!path.exists(), "{command} {format}");
+        }
+        for format in [json!("svg"), json!(5), json!(null)] {
+            s.replay(command, &params(format.clone())).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let start = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).into_owned();
+            assert!(start.contains(head), "{command} {format}: {start}");
+            std::fs::remove_file(&path).unwrap();
+        }
+        // Its own format passes in any case and with a leading dot, as every format does.
+        s.execute(command, &params(json!(format!(".{}", own.to_uppercase())))).unwrap();
+        assert!(path.exists(), "{command}");
+    }
+}
+
+/// `document.exportDxf` writes a DWG file for `dwg`, and in a saved step for `dws` too, which it
+/// took as `dwg` when the step was recorded.
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn a_dxf_export_writes_dwg_when_asked() {
+    vectorcraft_cad::dwg::allow_in_process();
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let made = s.execute("document.exportDxf", &json!({"format": ".DWG"})).unwrap();
+    assert!(vectorcraft_cad::is_dwg(&b64(&made)));
+    let replayed = s.replay("document.exportDxf", &json!({"format": "dws"})).unwrap();
+    assert!(vectorcraft_cad::is_dwg(&b64(&replayed)));
+}
+
 /// The extensions usage texts list for export: one per writable format, each picking that format
 /// (`.png` picks PNG; PNG-8 is asked for by `format`).
 #[test]

@@ -16,6 +16,7 @@
 // PLAN: assumed import paths for the framework facade (`craft_ui`) and the `HostedPrint` builders
 // (`layout`, `mode`, `header`, `check_name`, `held_ok`, `take_ok`, `answer_ok`, `take_setup`,
 // `set_presets`, `set_message`, `set_sheet(Option<_>)`, `set_field`, `sheet_index`); export-w7 writes them.
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock, mpsc};
 
 use craft::behavior::{ColumnWidth, EditEvent, EditEvents, IconId, Mixed};
@@ -1930,19 +1931,28 @@ fn art_key(
     Some((st.uid, st.revision, layers, area, ART_PX as u32, separated, simulate, order, copies, trim_key()))
 }
 
+/// The document that the pictures of sheets show: the art that the preview prepared, else that of `st`
+/// without the temporary layer of symbol or opacity mask editing, which does not print.
+fn printed_art<'a>(open: &'a Open, st: &'a vectorcraft_engine::DocState) -> Cow<'a, vectorcraft_doc::Document> {
+    let prepared = open.preview.as_ref().and_then(|(_, preview)| preview.as_ref().as_ref().ok());
+    prepared.map_or_else(|| st.doc.without_edit_modes(), |(_, art)| Cow::Borrowed(art.doc.as_ref()))
+}
+
 /// The art of `area` as it prints ([`art_image`]); kept until its pixel inputs change.
 fn art_texture(app: &VectorcraftApp, open: &mut Open, area: DRect, plate: Option<(PrintSettings, &str)>, key: ArtKey) -> Option<egui::TextureHandle> {
     let st = app.session.active()?;
-    let art = open.preview.as_ref().and_then(|(_, preview)| preview.as_ref().as_ref().ok()).map_or(st.doc.as_ref(), |(_, art)| art.doc.as_ref());
     if let Some((k, tex)) = &open.art
         && *k == key
     {
         return Some(tex.clone());
     }
-    let _reads = art.use_prepared_placed_reads();
     let (_, _, layers, _, _, _, simulate, order, copies, trim) = &key;
     let plate = plate.as_ref().map(|(set, ink)| (set, *ink));
-    let mut image = order.apply(with_trim_inner_lobes(trim & 1 != 0, || art_image(art, *layers, area, plate, *simulate)));
+    let mut image = {
+        let art = printed_art(open, st);
+        let _reads = art.use_prepared_placed_reads();
+        order.apply(with_trim_inner_lobes(trim & 1 != 0, || art_image(&art, *layers, area, plate, *simulate)))
+    };
     if let Some(copies) = copies {
         image = copies.paint(&image);
     }
@@ -2670,6 +2680,26 @@ mod plate_cache_tests {
         assert_eq!(vectorcraft_render::image_known_decodable(&cut), None, "Done decodes nothing");
         let preview = app.session.execute("print.preview", &json!({})).unwrap();
         assert!(names_undecoded(&preview), "the image prints: {preview}");
+    }
+
+    /// Without the art of a preview, the pictures of the sheets show the document without the layer of a symbol
+    /// that is being edited.
+    #[test]
+    fn a_sheet_without_a_preview_leaves_out_the_editing_layer() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.session.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        let dot = app.session.execute("shape.ellipse", &json!({"x": 40, "y": 20, "width": 20, "height": 20})).unwrap()["id"].clone();
+        app.session.execute("symbol.new", &json!({"name": "Dot", "ids": [dot], "keepArt": true})).unwrap();
+        app.session.execute("symbol.edit", &json!({"name": "Dot"})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        open.preview = None;
+        let st = app.session.active().unwrap();
+        let editing = st.doc.symbol_edit.as_ref().expect("the symbol is still being edited").layer;
+        let art = printed_art(&open, st);
+        assert!(st.doc.node(editing).is_some());
+        assert!(art.node(editing).is_none(), "the editing layer does not print");
+        assert_eq!(art.layers.len(), 1, "the layer of the page prints");
     }
 
     /// The dialog's preview decodes no images itself. Once the background check finds one that
