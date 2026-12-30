@@ -6768,9 +6768,10 @@ impl EffectStages<'_> {
 /// Turn the fills and strokes of the groups and layers in `n` into art ([`crate::evaluate_container`])
 /// where the pieces of an object are told by the ids they share ([`shares_ids`]). Those are no shapes that
 /// the fills and strokes paint, and new ids would make them shapes. The art of opacity masks gets new ids
-/// too, so the groups in it are painted as well. The added art is taken from `left`, how many objects
-/// may still be made, which also limits the work that makes it. Returns `false` when that is not enough
-/// or the work running here is canceled.
+/// too, so the groups in it are painted as well. An enabled mask draws its root also when that is hidden
+/// ([`vectorcraft_doc::OpacityMask::drawn_art`]); the root stays hidden. The added art is taken from
+/// `left`, how many objects may still be made, which also limits the work that makes it. Returns `false`
+/// when that is not enough or the work running here is canceled.
 pub fn paint_groups_of_shared_ids(doc: Option<&Document>, n: &mut Arc<Node>, left: &mut usize) -> bool {
     if vectorcraft_doc::cancel::is_cancelled() {
         return false;
@@ -6779,9 +6780,13 @@ pub fn paint_groups_of_shared_ids(doc: Option<&Document>, n: &mut Arc<Node>, lef
         return true;
     }
     if let Some(mask) = n.extras().mask.as_ref().filter(|mask| shares_ids(&mask.art)) {
-        let mut art = Arc::clone(&mask.art);
+        let visible = mask.art.visible;
+        let mut art = if mask.disabled { Arc::clone(&mask.art) } else { mask.drawn_art() };
         if !paint_groups_of_shared_ids(doc, &mut art, left) {
             return false;
+        }
+        if art.visible != visible {
+            Arc::make_mut(&mut art).visible = visible;
         }
         if let Some(mask) = Arc::make_mut(n).extras_mut().mask.as_mut() {
             mask.art = art;
@@ -17500,7 +17505,8 @@ mod row_effect_transfer_tests {
     }
 
     /// The art that a group's fill makes counts toward the print limit, for a group in mask art too, and a
-    /// refusal leaves the group as it is.
+    /// refusal leaves the group as it is. A hidden root of an enabled mask is painted and stays hidden, and
+    /// that of a disabled mask is left alone.
     #[test]
     fn painting_a_group_of_marked_type_is_charged() {
         let framed = framed_type_group(None, &crop_marked_type("H"), MarkedFrames::Carried).expect("only Crop Marks draw the frame");
@@ -17508,14 +17514,27 @@ mod row_effect_transfer_tests {
         let black = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
         filled.appearance = Appearance::basic(black, vectorcraft_doc::color::Paint::None, 0.0).into();
         let square = Node::path(NodeId(7), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default_art());
-        let masked = square.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(filled.clone(), true))));
-        for (what, source) in [("a group", filled), ("a group in mask art", masked)] {
+        let masked = |art: Node, disabled: bool| {
+            let mask = vectorcraft_doc::OpacityMask { disabled, ..vectorcraft_doc::OpacityMask::new(art, true) };
+            square.clone().with_mask(Some(Box::new(mask)))
+        };
+        let hidden = Node { visible: false, ..filled.clone() };
+
+        let source = Arc::new(masked(hidden.clone(), true));
+        let (mut left, mut kept) = (1000, Arc::clone(&source));
+        assert!(paint_groups_of_shared_ids(None, &mut kept, &mut left));
+        assert_eq!((left, kept == source), (1000, true), "the hidden root of a disabled mask draws nothing");
+
+        let (shown, hidden) = (masked(filled.clone(), false), masked(hidden, false));
+        for (what, source) in [("a group", filled), ("a group in mask art", shown), ("a hidden root of mask art", hidden)] {
             let source = Arc::new(source);
             let mut left = 1000;
             let mut painted = Arc::clone(&source);
             assert!(paint_groups_of_shared_ids(None, &mut painted, &mut left), "{what}: print takes the art");
             let group = painted.extras().mask.as_ref().map_or(&*painted, |mask| &*mask.art);
             assert!(group.appearance.items.is_empty(), "{what}: the fill is art");
+            let root = source.extras().mask.as_ref().map_or(&*source, |mask| &*mask.art);
+            assert_eq!(group.visible, root.visible, "{what}: the root is as visible as before");
             let charged = 1000 - left;
             assert!(charged > 0, "{what}: the art of the fill is charged");
             assert_eq!(painted.count_with_masks(), source.count_with_masks() + charged, "{what}: the charge is what the fill adds");

@@ -507,19 +507,20 @@ struct Surroundings {
 struct ClearArt {
     /// The objects are in a knockout group, where their shapes remove what is below.
     knockout: bool,
-    /// An object around them uses their shapes or bounds: an envelope, a compound path or shape, a blend, or
-    /// a group with a fill or stroke of its own or with an effect that is not a raster effect.
+    /// An object around them uses their shapes or bounds: a live object, a compound path or shape, a clipping
+    /// path, or a group with a fill, stroke or effect of its own.
     shapes: bool,
 }
 
 impl ClearArt {
     /// That of the members of `node`, which is in art with this one.
     fn in_members_of(self, node: &Node) -> Self {
-        let made_of_shapes = matches!(node.kind, NodeKind::Envelope { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. })
+        let made_of_shapes = matches!(node.kind, NodeKind::Compound { .. })
             || node.is_compound_shape()
+            || live::is_live(node)
             || node.extras().shaper.is_some()
             || effects::has_own_paint(node)
-            || node.appearance.effects.iter().any(|e| e.visible && !effects::is_raster(&e.id));
+            || node.appearance.effects.iter().any(|e| e.visible);
         Self { knockout: node.members_knock_out(self.knockout), shapes: self.shapes || made_of_shapes }
     }
 
@@ -911,7 +912,8 @@ impl<'a> CharacterOutlines<'a> {
     /// repeat and the masks in it all draw with id 0. Hidden objects and disabled masks are left as they
     /// are, except a hidden part of a compound path or a hidden clipping path, which gives a shape, and the
     /// hidden objects in the keys of a blend, whose steps show them. Objects and masks at 0% opacity that
-    /// print nothing are left as they are too ([`ClearArt::shows`]). `clear` is that of the art around `node`.
+    /// print nothing are left as they are too ([`ClearArt::shows`]): the steps of such a blend would take
+    /// room for objects that do not print. `clear` is that of the art around `node`.
     fn settled(&self, node: &Node, renewed: Renewed<'_>, own_ids: bool, clear: ClearArt) -> Result<Option<Node>> {
         let mut out = (own_ids && takes_other_shares(node, renewed)).then(|| {
             let mut own = node.clone();
@@ -930,7 +932,9 @@ impl<'a> CharacterOutlines<'a> {
         let mut own_ids = own_ids;
         if let NodeKind::Blend { children, .. } = &node.kind {
             own_ids &= children.iter().any(|key| key_takes_other_shares(key, renewed));
-            if own_ids && let Some(group) = self.blend_as_group(out.as_ref().unwrap_or(node))? {
+            if own_ids
+                && let Some(group) = self.blend_as_group(out.as_ref().unwrap_or(node))?
+            {
                 out = Some(group);
             }
         }
@@ -940,6 +944,7 @@ impl<'a> CharacterOutlines<'a> {
         let clear = clear.in_members_of(source);
         let mut members = vec![];
         for (i, child) in source.children().into_iter().flatten().enumerate() {
+            let clear = ClearArt { shapes: clear.shapes || clip == Some(i), ..clear };
             if (shapes || !own_ids || clear.shows(child) || clip == Some(i))
                 && let Some(child) = self.settled(child, renewed, own_ids, clear)?
             {

@@ -152,4 +152,5 @@ pub mod testing {
     pub use super::files::{Files, Holds, places_files};
     pub use super::placed::live_art::with_placed_art;
     pub use super::repeats::finish_copies;
+    pub use super::spots::repainted::with_copied_objects;
 }

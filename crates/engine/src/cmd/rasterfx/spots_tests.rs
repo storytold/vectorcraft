@@ -320,9 +320,8 @@ fn a_stained_instance_is_in_the_image_of_the_ink_it_prints_in() {
     }
 }
 
-/// The key of a blend draws its symbol as the document has it, so its stain reaches a half stain in that
-/// symbol. An instance and an inline graphic of the symbol in the same art draw a copy with the mix of
-/// that half stain.
+/// The stain of a blend's key reaches a half stain in its symbol. An instance and an inline graphic of the
+/// symbol in the same art draw a copy with the mix of that half stain in its own color.
 #[test]
 fn a_blend_key_stains_the_half_stain_in_a_symbol_that_other_art_shows_too() {
     let mut d = document();
@@ -396,12 +395,59 @@ fn instances_that_do_not_show_their_own_paints_keep_their_symbol() {
     assert!(source(&members[4]), "a Repeater that samples colors");
 }
 
-/// The images of art mix a partial stain by the amounts of each ink when a live blend, or the limit on
-/// copied symbols, keeps the symbol of the stained instance and the stain and the art are in two inks.
+/// The keys and steps of a blend print in the ink that they show: a stain in the ink covers black art, and
+/// the mix of the two prints in process colors, also where a symbol holds the blend.
+#[test]
+fn the_steps_of_a_stained_blend_are_in_the_image_of_the_ink_they_print_in() {
+    let separate = BTreeSet::from(["Ink".to_owned()]);
+    let tile = |id, x: f64, paint: Paint| {
+        let shape = shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0));
+        Node::path(NodeId(id), shape, Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(paint))], ..Default::default() })
+    };
+    let black = || Paint::solid(Color::BLACK);
+    // The step is at the origin, between keys that are 60 pt to its sides.
+    let key = |id, x: f64, stain: Option<f32>| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((x, 0.0)) });
+        n.appearance.items.extend(stain.map(|opacity| AppearanceItem::Fill(FillLayer { opacity, ..FillLayer::new(ink()) })));
+        n
+    };
+    for (what, keys, covered) in [
+        ("half stains", [key(101, -60.0, Some(0.5)), key(102, 60.0, Some(0.5))], false),
+        ("no stain and a full one", [key(101, -60.0, Some(0.0)), key(102, 60.0, Some(1.0))], false),
+        ("full stains", [key(101, -60.0, Some(1.0)), key(102, 60.0, Some(1.0))], true),
+        ("a half filled path and an instance", [faint(tile(101, -60.0, ink())), key(102, 60.0, None)], false),
+    ] {
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+        let blend = Node::new(NodeId(103), NodeKind::Blend { children: keys.map(Arc::new).to_vec(), spec: Box::new(spec) });
+        for in_symbol in [false, true] {
+            let mut d = document();
+            d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(square(black())), dynamic: false }];
+            let mut shown = blend.clone();
+            if in_symbol {
+                d.symbols.push(Symbol { name: "Card".into(), art: Arc::new(shown), dynamic: false });
+                shown = Node::new(NodeId(104), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+            }
+            // Art in the ink, away from the step, keeps its image in every case.
+            let art = Node::group(NodeId(105), vec![Arc::new(tile(106, 200.0, ink())), Arc::new(shown)]);
+            let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+            let (plate, plate_art) = found.plate(&d, &art, "Ink");
+            let coverage = coverage_at(&plate, plate_art);
+            assert!(if covered { coverage > 250 } else { coverage < 5 }, "{what}, in a symbol: {in_symbol}: the ink covers {coverage}");
+            let (process, process_art) = found.process(&d, &art);
+            let dark = coverage_at(&process, process_art);
+            assert_eq!(dark > 100, !covered, "{what}, in a symbol: {in_symbol}: the process image is {dark} dark");
+        }
+    }
+}
+
+/// The images of art mix a partial stain by the amounts of each ink when the limit on copied objects keeps
+/// the symbol of the stained instance, or the blend that it is in, and the stain and the art are in two
+/// inks. Within the limit they do not.
 #[test]
 fn stains_of_instances_that_keep_their_symbol_mix_the_amounts_of_two_inks() {
     use vectorcraft_doc::repeater::{BackdropMode, RepeaterGrid};
     use vectorcraft_doc::{RepeatKind, RepeatSpec};
+    use vectorcraft_flatten::testing::with_copied_objects;
 
     let separate = BTreeSet::from(["Ink".to_owned()]);
     let instance = |id, symbol: &str, stain: Option<(Paint, f32)>| {
@@ -411,12 +457,15 @@ fn stains_of_instances_that_keep_their_symbol_mix_the_amounts_of_two_inks() {
         }
         n
     };
+    // Whether the images mix two inks without room for copies, and with it.
     let mixes = |mark: Node, card: Option<Node>, art: Node, converted: &BTreeSet<String>| {
         let mut d = document();
         d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(mark), dynamic: false }];
         d.symbols.extend(card.map(|art| Symbol { name: "Card".into(), art: Arc::new(art), dynamic: false }));
         let art = Node::group(NodeId(107), vec![Arc::new(square(ink())), Arc::new(art)]);
-        Spots::for_plates(&d, &art, Some(&separate)).unwrap().mixes_ink_amounts(&d, &art, converted)
+        let spots = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+        let found = || spots.mixes_ink_amounts(&d, &art, converted);
+        (with_copied_objects(0, found), found())
     };
     let blended = |a: Node, b: Node| {
         let spec = BlendSpec { spacing: BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
@@ -435,7 +484,7 @@ fn stains_of_instances_that_keep_their_symbol_mix_the_amounts_of_two_inks() {
     };
     for (what, mark, art, mixed) in [
         ("a blend in a compound path", &black, compound(keys(&ink(), 0.5, 0.5)), false),
-        ("an instance alone", &black, instance(102, "Mark", Some((ink(), 0.5))), false),
+        ("an instance alone", &black, instance(102, "Mark", Some((ink(), 0.5))), true),
         ("half stains", &black, keys(&ink(), 0.5, 0.5), true),
         ("a process stain on the ink", &ink(), keys(&black, 0.5, 0.5), true),
         ("a step between no stain and a full one", &black, keys(&ink(), 0.0, 1.0), true),
@@ -445,22 +494,24 @@ fn stains_of_instances_that_keep_their_symbol_mix_the_amounts_of_two_inks() {
         ("process colors", &black, keys(&blue, 0.5, 0.5), false),
         ("a step of a half filled path", &black, blended(faint(square(ink())), instance(103, "Mark", None)), true),
     ] {
-        assert_eq!(mixes(square(mark.clone()), None, art, &BTreeSet::new()), mixed, "{what}");
+        assert_eq!(mixes(square(mark.clone()), None, art, &BTreeSet::new()), (mixed, false), "{what}");
     }
-    assert!(!mixes(square(black.clone()), None, keys(&ink(), 0.5, 0.5), &separate), "a job that prints the ink in process colors");
+    let converted = mixes(square(black.clone()), None, keys(&ink(), 0.5, 0.5), &separate);
+    assert_eq!(converted, (false, false), "a job that prints the ink in process colors");
 
     // The steps near the shown fill have a part of its opacity.
     let mut hidden = instance(103, "Mark", Some((ink(), 0.0)));
     hidden.appearance.fill_mut().unwrap().visible = false;
     let faded = blended(instance(102, "Mark", Some((ink(), 1.0))), hidden);
-    assert!(mixes(square(black.clone()), None, faded, &BTreeSet::new()), "a hidden fill");
+    assert_eq!(mixes(square(black.clone()), None, faded, &BTreeSet::new()), (true, false), "a hidden fill");
 
     // The members of groups blend in pairs.
     let key = |id| {
         let members = vec![Arc::new(faint(square(blue.clone()))), Arc::new(instance(id, "Mark", Some((ink(), 1.0))))];
         Node::group(NodeId(id + 10), members)
     };
-    assert!(!mixes(square(black.clone()), None, blended(key(102), key(103)), &BTreeSet::new()), "a faint path beside full stains");
+    let beside_faint = mixes(square(black.clone()), None, blended(key(102), key(103)), &BTreeSet::new());
+    assert_eq!(beside_faint, (false, false), "a faint path beside full stains");
 
     // A stain reaches the paints that the art of the symbol draws, and the stain of an instance in it but
     // not the art of that instance.
@@ -477,7 +528,30 @@ fn stains_of_instances_that_keep_their_symbol_mix_the_amounts_of_two_inks() {
         ("an unstained instance beside art in the ink", beside, cards(0.5), false),
         ("a blend in the symbol of a plain instance", blended(faint(square(ink())), instance(101, "Mark", None)), instance(102, "Card", None), true),
     ] {
-        assert_eq!(mixes(square(black.clone()), Some(card), art, &BTreeSet::new()), mixed, "{what}");
+        assert_eq!(mixes(square(black.clone()), Some(card), art, &BTreeSet::new()), (mixed, false), "{what}");
+    }
+
+    // A tint of the whole art mixes with the paints that no other change of the instance replaces, in the
+    // objects without a tint of their own.
+    let change = |path: &[u32], paint: Paint| SymbolOverride { path: path.to_vec(), fill: Some(paint), ..Default::default() };
+    let tint = |path: &[u32], amount: f32| SymbolOverride { tint: Some(amount), ..change(path, ink()) };
+    let stroke = SymbolOverride { path: vec![0], stroke: Some(ink()), ..Default::default() };
+    let mut stroked = square(ink());
+    stroked.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(black.clone(), 1.0)));
+    for (what, member, changes, mixed) in [
+        ("a tint alone", square(black.clone()), vec![tint(&[], 0.5)], true),
+        ("a fill in the ink of the tint", square(black.clone()), vec![tint(&[], 0.5), change(&[0], ink())], false),
+        ("a fill given before the tint", square(black.clone()), vec![change(&[0], ink()), tint(&[], 0.5)], false),
+        ("a fill beside a black stroke", stroked.clone(), vec![tint(&[], 0.5), change(&[0], ink())], true),
+        ("a stroke in the ink of the tint", stroked, vec![tint(&[], 0.5), stroke], false),
+        ("an object kept out of the tint", square(black.clone()), vec![tint(&[], 0.5), tint(&[0], 0.0)], false),
+        ("an object with a full tint", square(black.clone()), vec![tint(&[], 0.5), tint(&[0], 1.0)], false),
+        ("an object with a half tint", square(black.clone()), vec![tint(&[], 0.5), tint(&[0], 0.5)], true),
+    ] {
+        let mut changed = instance(102, "Mark", None);
+        changed.extras_mut().symbol_overrides = changes;
+        let mark = Node::group(NodeId(108), vec![Arc::new(member)]);
+        assert_eq!(mixes(mark, None, changed, &BTreeSet::new()), (mixed, false), "{what}");
     }
 
     // The color that each copy samples replaces the stain.
@@ -485,12 +559,13 @@ fn stains_of_instances_that_keep_their_symbol_mix_the_amounts_of_two_inks() {
     grid.backdrop.colorizer = BackdropMode::BackdropContent;
     let source = vec![Arc::new(instance(102, "Mark", Some((ink(), 0.5)))), Arc::new(square(Paint::None))];
     let sampled = Node::new(NodeId(105), NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source }));
-    assert!(!mixes(square(black.clone()), None, sampled, &BTreeSet::new()), "a Repeater that samples colors");
+    assert_eq!(mixes(square(black.clone()), None, sampled, &BTreeSet::new()), (false, false), "a Repeater that samples colors");
 
     // A symbol with more objects than all copies hold.
     let member = Arc::new(square(black));
     let large = Node::group(NodeId(106), vec![member; 200_000]);
-    assert!(mixes(large, None, instance(102, "Mark", Some((ink(), 0.5))), &BTreeSet::new()), "a symbol past the limit");
+    let past_limit = mixes(large, None, instance(102, "Mark", Some((ink(), 0.5))), &BTreeSet::new());
+    assert_eq!(past_limit, (true, true), "a symbol past the limit");
 }
 
 /// `n` with half of the opacity of its fill.

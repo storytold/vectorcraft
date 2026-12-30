@@ -13,9 +13,11 @@ pub(super) enum Question {
     /// Art whose plates depend on the paints that an instance gives it, in a job that shows overprints:
     /// [`Self::Overprints`], or any instance, as its art can overprint.
     OverprintsOrInstances,
-    /// An instance whose stain or tint mixes with its art ([`symbol_overrides::mixes_paints`]).
+    /// An instance whose stain or tint mixes with its art ([`symbol_overrides::mixes_paints`]), or a blend
+    /// whose steps can be such instances ([`symbol_overrides::blends_a_stain`]).
     MixedPaints,
-    /// An instance that repaints its symbol ([`symbol_overrides::repaints`]).
+    /// An instance that repaints its symbol ([`symbol_overrides::repaints`]), or a blend whose steps can be
+    /// such instances.
     Repaints,
 }
 
@@ -108,6 +110,9 @@ impl<'a> Definition<'a> {
                 found.mixed_paints |= symbol_overrides::mixes_paints(n);
                 found.repaints |= symbol_overrides::repaints(n);
                 found.shown.insert(symbol.as_str());
+            }
+            NodeKind::Blend { .. } if symbol_overrides::blends_a_stain(n) => {
+                (found.mixed_paints, found.repaints) = (true, true);
             }
             _ => {}
         });
