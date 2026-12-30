@@ -19,22 +19,22 @@ pub static APP_ICONS: AppIcons = AppIcons::new("vectorcraft", Some(1.5), ICONS).
 /// The icons after Lucide's that the catalog lacks, redrawn with the stroke width of the app's own.
 pub static LUCIDE_APP_ICONS: AppIcons = AppIcons::new("vectorcraft-lucide", Some(1.5), LUCIDE_ICONS);
 
-/// Registers both of the app's icon sets beside the framework's catalog.
+/// Registers the app's icon sets beside the framework's catalog.
 pub fn register() {
     craft::ui::primitives::register_app_icons(&APP_ICONS);
     craft::ui::primitives::register_app_icons(&LUCIDE_APP_ICONS);
+    craft::ui::primitives::register_app_icons(&CLASSIC_ICONS);
 }
 
-/// The Classic tool icons under names of their own: the framework's catalog has a `star` too and would draw it in
-/// place of the app's file. The Enclosing Lasso and Slice Selection tools have Classic
-/// drawings of their own.
+/// Tool icons under names of their own: the framework's catalog has a `star` too and would draw it in place of the
+/// app's file, which both sets show. The Enclosing Lasso and Slice Selection tools have Classic drawings of their own.
 const CLASSIC: &[(&str, &[u8])] = &[
     ("classic-lasso-enclosing", include_bytes!("../../../assets/icons/lasso-enclosing.svg")),
     ("classic-slice-select", include_bytes!("../../../assets/icons/slice-select.svg")),
     ("classic-star", include_bytes!("../../../assets/icons/star.svg")),
 ];
 
-/// The Classic tool icons the app's set does not hold, for `register_app_icons`.
+/// The tool icons the app's set does not hold, for `register_app_icons`.
 pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(1.5), CLASSIC);
 
 /// The pictures the tools are shown with (Preferences › User Interface › Tool Icons, `uiToolIcons`).
@@ -42,8 +42,8 @@ pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(1
 pub enum ToolIcons {
     /// The tool icons of this version.
     Current,
-    /// Version 0.24's choice of tool icons, most of them redrawn with more detail. Tools whose redrawn icon serves both
-    /// sets, such as Rectangle, Warp and Artboard, show it here too. Every tool shows an icon no other tool shows: the
+    /// Version 0.24's choice of tool icons, redrawn with more detail. Tools whose redrawn icon serves both sets, such as
+    /// Rectangle, Zoom and Artboard, show it here too. Every tool shows an icon no other tool shows: the
     /// tools that showed another tool's icon in 0.24 (the Symbolism tools other than the Symbol Sprayer, the Graph tools
     /// other than the Column Graph, the Perspective Selection tool and the Path Precision Tools add-on's Corner, Slide
     /// Anchor and Shared Edge tools) show their current icons.
@@ -77,24 +77,15 @@ impl ToolIcons {
 /// Sprayer's) or the Bar Graph's (the Column Graph's), so that each tool shows an icon of its own.
 fn classic_tool_icon(name: &str) -> Option<&'static str> {
     Some(match name {
-        "tool-magic-wand" => "dc-magic-wand",
         "tool-lasso" => "dc-lasso-tool",
         "tool-lasso-enclosing" => "classic-lasso-enclosing",
-        "tool-curvature" => "dc-curvature",
-        "tool-star" => "classic-star",
         "tool-blob-brush" => "dc-blob-brush-tool",
-        "tool-pencil" => "dc-pencil",
-        "tool-eraser" => "dc-eraser",
-        "tool-scissors" => "dc-scissors",
         "tool-rotate" => "dc-rotate-tool",
         "tool-scale" => "dc-scale-tool",
-        "tool-eyedropper" => "pipette",
         "tool-graph" => "dc-graph-column-tool",
         "tool-slice" => "dc-slice-tool",
         "tool-slice-select" => "classic-slice-select",
-        "tool-hand" => "dc-hand",
         "tool-print-tiling" => "dc-print-tiling-tool",
-        "tool-zoom" => "dc-zoom",
         "tool-path-eraser" => "dc-path-eraser-classic",
         "tool-mirror-cut" => "dc-mirror-cut-classic",
         "tool-rect-cut" => "dc-rect-cut-classic",
@@ -120,7 +111,7 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-direct" => "dc-direct",
         "tool-group-select" => "dc-group-select",
         "tool-shared-points" => "dc-shared-points",
-        "tool-magic-wand" => "wand_sparkles",
+        "tool-magic-wand" => "dc-magic-wand",
         "tool-lasso" => "dc-lasso",
         "tool-lasso-enclosing" => "dc-lasso-enclosing",
         "tool-pen" => "dc-pen",
@@ -128,7 +119,7 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-pen-delete" => "dc-pen-delete",
         "tool-anchor" => "dc-anchor",
         "tool-quick-pen" => "dc-quick-pen",
-        "tool-curvature" => "spline",
+        "tool-curvature" => "dc-curvature",
         "tool-type" => "dc-type",
         "tool-type-area" => "dc-type-area",
         "tool-type-path" => "dc-type-path",
@@ -149,17 +140,17 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-circle" => "dc-circle-points",
         "tool-curvature-circle" => "dc-curvature-circle",
         "tool-polygon" => "dc-polygon",
-        "tool-star" => "star",
+        "tool-star" => "classic-star",
         "tool-flare" => "dc-flare",
         "tool-brush" => "dc-paintbrush",
         "tool-blob-brush" => "dc-blob-brush",
         "tool-shaper" => "dc-shaper",
-        "tool-pencil" => "pencil",
+        "tool-pencil" => "dc-pencil",
         "tool-smooth" => "dc-smooth",
         "tool-path-eraser" => "dc-path-eraser",
         "tool-join" => "dc-join",
-        "tool-eraser" => "eraser",
-        "tool-scissors" => "scissors",
+        "tool-eraser" => "dc-eraser",
+        "tool-scissors" => "dc-scissors",
         "tool-knife" => "dc-knife",
         "tool-mirror-cut" => "dc-mirror-cut",
         "tool-line-cut" => "dc-line-cut",
@@ -187,7 +178,7 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-perspective-select" => "dc-perspective-select",
         "tool-mesh" => "dc-mesh",
         "tool-gradient" => "dc-gradient",
-        "tool-eyedropper" => "eyedropper",
+        "tool-eyedropper" => "pipette",
         "tool-measure" => "dc-measure",
         "tool-dimension" => "dc-dimension",
         "tool-contour" => "dc-contour",
@@ -213,10 +204,10 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-artboard" => "dc-artboard",
         "tool-slice" => "dc-slice",
         "tool-slice-select" => "dc-slice-select",
-        "tool-hand" => "hand",
+        "tool-hand" => "dc-hand",
         "tool-rotate-view" => "dc-rotate-view",
         "tool-print-tiling" => "dc-print-tiling",
-        "tool-zoom" => "zoom_in",
+        "tool-zoom" => "dc-zoom",
         // The icon a plug-in's tool draws itself goes by the tool's id (`crate::plugin_icons`).
         own if vectorcraft_tools::plugin_tool::plugin_id(own).is_some() => vectorcraft_plugins::registry::intern(own),
         // A name that is already an icon maps to itself, as the `'static` name of the set that has it.
@@ -534,7 +525,6 @@ mod tests {
     #[test]
     fn every_tool_has_an_icon_no_other_tool_uses() {
         register();
-        craft::ui::primitives::register_app_icons(&CLASSIC_ICONS);
         for set in [ToolIcons::Current, ToolIcons::Classic] {
             let mut users: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
             for tool in vectorcraft_tools::catalog::all_tools() {
@@ -544,6 +534,20 @@ mod tests {
             }
             let shared: Vec<_> = users.iter().filter(|(_, tools)| tools.len() > 1).collect();
             assert!(shared.is_empty(), "{set:?}: tools that share an icon: {shared:?}");
+        }
+    }
+
+    /// Both sets draw every tool from the app's own files. A name the framework's catalog holds would draw the
+    /// framework's picture instead.
+    #[test]
+    fn both_sets_draw_every_tool_from_the_apps_own_icons() {
+        let own = |name: &str| APP_ICONS.icons.iter().chain(LUCIDE_APP_ICONS.icons).chain(CLASSIC_ICONS.icons).any(|(n, _)| *n == name);
+        let catalog = icon_names();
+        for set in [ToolIcons::Current, ToolIcons::Classic] {
+            for tool in vectorcraft_tools::catalog::all_tools() {
+                let name = set.tool_icon(tool.icon);
+                assert!(own(name) && !catalog.contains(&name), "{set:?}: {} shows {name}, which isn't the app's own drawing", tool.id);
+            }
         }
     }
 
@@ -582,7 +586,6 @@ mod tests {
     #[test]
     fn the_classic_set_has_an_icon_for_every_tool() {
         register();
-        craft::ui::primitives::register_app_icons(&CLASSIC_ICONS);
         for tool in vectorcraft_tools::catalog::all_tools() {
             let name = ToolIcons::Classic.tool_icon(tool.icon);
             assert!(resolves(name) && name != "rect_dashed" && name != "square-dashed", "{} has no Classic icon: {name}", tool.id);
@@ -593,8 +596,8 @@ mod tests {
         }
     }
 
-    /// Classic is the default and has drawings of its own for tools such as Zoom and Rotate; Current keeps this
-    /// version's icons. Tools such as Rectangle, Warp and Spiral, and the tools added since 0.24, show the same icon in
+    /// Classic is the default and has drawings of its own for tools such as Lasso and Rotate; Current keeps this
+    /// version's icons. Tools such as Rectangle, Zoom and Spiral, and the tools added since 0.24, show the same icon in
     /// both sets.
     #[test]
     fn classic_has_drawings_of_its_own_and_is_the_default() {
@@ -603,15 +606,7 @@ mod tests {
         let current = vectorcraft_engine::Prefs { ui_tool_icons: "current".into(), ..Default::default() };
         assert_eq!(ToolIcons::of(&current), ToolIcons::Current);
         let icon = |set: ToolIcons, id: &str| set.tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);
-        let classic = [
-            ("magicWand", "dc-magic-wand"),
-            ("zoom", "dc-zoom"),
-            ("eyedropper", "pipette"),
-            ("hand", "dc-hand"),
-            ("rotate", "dc-rotate-tool"),
-            ("star", "classic-star"),
-            ("columnGraph", "dc-graph-column-tool"),
-        ];
+        let classic = [("lasso", "dc-lasso-tool"), ("rotate", "dc-rotate-tool"), ("columnGraph", "dc-graph-column-tool")];
         for (id, own) in classic {
             assert_eq!(icon(ToolIcons::Classic, id), own, "{id}");
             assert_ne!(icon(ToolIcons::Current, id), own, "{id}");
@@ -619,6 +614,11 @@ mod tests {
         for id in [
             "selection",
             "pen",
+            "magicWand",
+            "zoom",
+            "eyedropper",
+            "hand",
+            "star",
             "rectangle",
             "warp",
             "measureInspect",
@@ -646,7 +646,6 @@ mod tests {
     #[test]
     fn classic_enclosing_lasso_and_slice_selection_have_their_own_icons() {
         register();
-        craft::ui::primitives::register_app_icons(&CLASSIC_ICONS);
         let icon = |id: &str| ToolIcons::Classic.tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);
         for (tool, shared) in [("enclosingLasso", "lasso"), ("sliceSelection", "slice")] {
             assert_ne!(icon(tool), icon(shared), "{tool} borrows {shared}'s Classic icon");

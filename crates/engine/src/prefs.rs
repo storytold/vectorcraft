@@ -553,7 +553,7 @@ pub struct Prefs {
     /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu beside Add Command and Add Menu Item.
     /// The menu lists the tools directly by default.
     pub add_tool_submenus: bool,
-    /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
+    /// User Interface › Tool Icons: "classic" (the default), pictures based on the tools' icons in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
     /// User Interface › Tool Icon Size: "regular" (the default), "large" or "extraLarge". The tool buttons of every
