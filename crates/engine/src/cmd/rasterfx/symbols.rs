@@ -1,0 +1,243 @@
+//! Symbols whose art holds a Rasterize image that Transform effects move ([`holds_stage`]).
+//!
+//! Staging puts such images in the art of a symbol once, for all its instances. Two kinds of objects need
+//! more than that image:
+//!
+//! - An object that builds its art from the outlines of its members ([`super::builds_from_outlines`]) shows
+//!   its instances with the live art of their symbols, under names that only the export uses.
+//! - Groups with effects, fills or strokes of their own stay live in a symbol, so that each instance applies
+//!   them. They would reshape the images and not the art the images are made of. An instance of such a symbol
+//!   is staged as the group of its placed art, and so is one of a symbol whose adjusted and live objects stay
+//!   as they are because other instances change parts of it.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
+
+use vectorcraft_doc::{Document, Node, NodeKind, Symbol};
+use vectorcraft_render::effects;
+
+use super::report::FlattenReport;
+use super::{builds_from_outlines, holds_shown_stage, holds_stage, is_container, moves_live_images, staged_masks};
+
+/// Starts the export's name for a symbol with live art, before a number that no symbol has after it.
+const LIVE: &str = "\0live art ";
+
+/// What [`super::staged_document`] knows of the symbols of its document.
+#[derive(Default)]
+pub(super) struct StagedSymbols {
+    /// The symbols whose art holds an image that moves, also through the instances in it.
+    moving: BTreeSet<String>,
+    /// Those of `moving` with groups that staging leaves live in the symbol, also through its instances.
+    groups: BTreeSet<String>,
+    /// Those of `moving` with adjusted and live objects that staging leaves as they are
+    /// ([`FlattenReport::keeps_parts`]), also through its instances.
+    parts: BTreeSet<String>,
+    /// Starts the names of the symbols with live art. Empty before the document is looked at.
+    prefix: String,
+    /// The symbols whose live art objects show, still to be added to the document.
+    wanted: BTreeSet<String>,
+}
+
+impl StagedSymbols {
+    /// Those of `d`, in which instances change parts of the symbols `overridden`.
+    pub fn of(d: &Document, overridden: &BTreeSet<String>) -> Self {
+        let mut shown_by: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for s in &d.symbols {
+            let mut shown = vec![];
+            shown_symbols(&s.art, true, &mut shown);
+            for symbol in shown {
+                shown_by.entry(symbol).or_default().insert(&s.name);
+            }
+        }
+        let named = |holds: &dyn Fn(&Symbol) -> bool| -> BTreeSet<String> { d.symbols.iter().filter(|s| holds(s)).map(|s| s.name.clone()).collect() };
+        let mut found = Self { moving: with_symbols_around(&shown_by, named(&|s| holds_stage(&s.art))), ..Default::default() };
+        if found.moving.is_empty() {
+            return found;
+        }
+        let used: HashSet<usize> = d.symbols.iter().filter_map(|s| s.name.strip_prefix(LIVE)?.split(':').next()?.parse::<usize>().ok()).collect();
+        let free = (0..=used.len()).find(|i| !used.contains(i)).unwrap_or_default();
+        found.prefix = format!("{LIVE}{free}:");
+        let moving = |s: &Symbol| found.moving.contains(&s.name);
+        let groups = named(&|s| moving(s) && found.keeps_groups(d, &s.art, true));
+        let parts = named(&|s| moving(s) && overridden.contains(&s.name) && found.keeps_parts(&s.art, true));
+        found.groups = with_symbols_around(&shown_by, groups);
+        found.parts = with_symbols_around(&shown_by, parts);
+        found
+    }
+
+    /// Does the art of `symbol` hold an image that moves, also through the instances in it?
+    pub fn moves(&self, symbol: &str) -> bool {
+        self.moving.contains(symbol)
+    }
+
+    /// Does the art of `n` hold an image that moves, its own members' or that of the symbols it shows?
+    pub fn holds(&self, n: &Node) -> bool {
+        holds_stage(n) || self.shows_moving(n)
+    }
+
+    /// Is `n`, or an object inside it, an instance of a symbol whose art holds an image that moves?
+    fn shows_moving(&self, n: &Node) -> bool {
+        !self.moving.is_empty()
+            && (matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.moves(symbol))
+                || n.children().is_some_and(|ch| ch.iter().any(|c| self.shows_moving(c))))
+    }
+
+    /// Are the instances of `symbol` staged as groups of its art? With `groups_live`
+    /// ([`FlattenReport::groups_live`]) its groups stay live there too, and do not count.
+    pub fn placed_apart(&self, symbol: &str, groups_live: bool) -> bool {
+        self.parts.contains(symbol) || (!groups_live && self.groups.contains(symbol))
+    }
+
+    /// Does `n`, art of a symbol, show a group or layer that staging leaves live there, with an image that
+    /// moves in it: one whose own effects, fills or strokes change more than the place of the image, or an
+    /// object with crop marks around it? Or an object that builds from the outlines of live art, which only
+    /// the layers keep until its effects are evaluated? `root`: `n` is the whole art, drawn also when it is hidden.
+    fn keeps_groups(&self, d: &Document, n: &Node, root: bool) -> bool {
+        if !drawn(n, root) {
+            return false;
+        }
+        let members = || n.children().into_iter().flatten();
+        (reshapes_members(n) && members().any(|c| holds_shown_stage(c)))
+            || (effects::has_outer_crop_marks(n) && super::holds_moved_members(self, n))
+            || builds_from_outlines(d, n, self)
+            || members().any(|c| self.keeps_groups(d, c, false))
+    }
+
+    /// Does `n`, art of a symbol with changed parts, show an adjusted or live object that staging leaves as it
+    /// is there, with an image that moves in it?
+    fn keeps_parts(&self, n: &Node, root: bool) -> bool {
+        if !drawn(n, root) {
+            return false;
+        }
+        let kept = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => effects::has_adjustment(n) && self.moves(symbol),
+            _ => (is_container(n) && effects::has_adjustment(n) && holds_stage(n)) || moves_live_images(n),
+        };
+        kept || n.children().is_some_and(|ch| ch.iter().any(|c| self.keeps_parts(c, false)))
+    }
+
+    /// Give the instances in `n`, itself included, whose symbols hold images that move the names of those
+    /// symbols with live art ([`add_live_art`]). Those in opacity masks keep theirs. `true` when any changed.
+    pub fn show_live_art(&mut self, n: &mut Node) -> bool {
+        if !self.shows_moving(n) {
+            return false;
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind
+            && self.moves(symbol.as_str())
+        {
+            self.wanted.insert(symbol.clone());
+            symbol.insert_str(0, &self.prefix);
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            if self.shows_moving(c) {
+                self.show_live_art(Arc::make_mut(c));
+            }
+        }
+        true
+    }
+
+    /// Is `name` one that [`add_live_art`] gives?
+    pub fn is_live_art(&self, name: &str) -> bool {
+        !self.prefix.is_empty() && name.starts_with(&self.prefix)
+    }
+
+    /// Take the symbols that [`add_live_art`] added out of `out`. The instances of them that no effect made
+    /// into other art show the symbols they had.
+    pub fn drop_live_art(&self, out: &mut Document) {
+        if !out.symbols.iter().any(|s| self.is_live_art(&s.name)) {
+            return;
+        }
+        out.symbols.retain(|s| !self.is_live_art(&s.name));
+        let is_live = |n: &Node| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.is_live_art(symbol));
+        out.edit_nodes_where(is_live, |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
+                symbol.drain(..self.prefix.len());
+            }
+        });
+    }
+}
+
+/// `names` and the symbols whose art shows one of them at any depth, `shown_by` naming the symbols whose art
+/// holds an instance of each.
+fn with_symbols_around(shown_by: &BTreeMap<&str, BTreeSet<&str>>, names: BTreeSet<String>) -> BTreeSet<String> {
+    let mut left: Vec<String> = names.iter().cloned().collect();
+    let mut found = names;
+    while let Some(name) = left.pop() {
+        for around in shown_by.get(name.as_str()).into_iter().flatten() {
+            if found.insert((*around).to_string()) {
+                left.push((*around).to_string());
+            }
+        }
+    }
+    found
+}
+
+/// Add to `found` the symbols that `n`, art of a symbol, shows. A blend can show its hidden members, so all
+/// objects in live art count. `root`: `n` is the whole art.
+fn shown_symbols<'a>(n: &'a Node, root: bool, found: &mut Vec<&'a str>) {
+    if !drawn(n, root) {
+        return;
+    }
+    if vectorcraft_doc::live::is_live(n) {
+        n.walk(&mut |c| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
+                found.push(symbol);
+            }
+        });
+        return;
+    }
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+        found.push(symbol);
+    }
+    n.children().into_iter().flatten().for_each(|c| shown_symbols(c, false, found));
+}
+
+/// Does staging look at `n`, or at what it draws? `root`: it is the whole art of a symbol.
+fn drawn(n: &Node, root: bool) -> bool {
+    (root || n.visible) && n.opacity > 0.0 && !matches!(n.kind, NodeKind::Layer { template: true, .. })
+}
+
+/// Do the own effects, fills or strokes of group or layer `n` change more of an image in it than its place,
+/// as a Transform effect does?
+fn reshapes_members(n: &Node) -> bool {
+    effects::draws_members(n)
+        && (effects::has_pathfinder(n)
+            || n.appearance.items.iter().any(effects::paints)
+            || n.appearance.effects.iter().any(|e| e.id != "distort.transform" && effects::has_geometry(std::slice::from_ref(e))))
+}
+
+/// The symbols, with the names they had, whose live art the objects that staging has looked at show
+/// ([`StagedSymbols::show_live_art`]), and those that this art shows in turn. The opacity masks in the art are
+/// staged. `out` still has the definitions as they were.
+pub(super) fn live_art(out: &mut Document, report: &mut FlattenReport) -> Vec<(String, Symbol)> {
+    let mut made = vec![];
+    let mut done = HashSet::new();
+    while let Some(name) = report.symbols.wanted.pop_first() {
+        let Some(mut symbol) = out.symbols.iter().find(|s| s.name == name).cloned() else { continue };
+        if !done.insert(name.clone()) {
+            continue;
+        }
+        report.in_definition(false, &name, |report| {
+            let live = std::mem::replace(&mut report.groups_live, true);
+            let art = Arc::make_mut(&mut symbol.art);
+            staged_masks(out, art, report);
+            report.symbols.show_live_art(art);
+            report.groups_live = live;
+        });
+        symbol.name.insert_str(0, &report.symbols.prefix);
+        made.push((name, symbol));
+    }
+    made
+}
+
+/// Add the symbols that [`live_art`] made to `out`, each placed as the symbol it comes from.
+pub(super) fn add_live_art(out: &mut Document, made: Vec<(String, Symbol)>) {
+    if made.is_empty() {
+        return;
+    }
+    let source = out.clone();
+    for (name, symbol) in made {
+        out.copy_symbol_placement(&source, &name, &symbol.name);
+        out.symbols.push(symbol);
+    }
+}

@@ -1698,8 +1698,8 @@ fn a_repeated_clip_group_keeps_its_rasterized_clipping_path() {
     }
 }
 
-/// Five grid cells that each place one image 1,001 times exceed the placement budget and have no image, and
-/// the export warns of it.
+/// Five grid cells that each place one image 1,001 times exceed the placement budget and have no image. Each
+/// export and print job that writes them warns once.
 #[test]
 fn a_repeat_past_the_staged_placement_budget_has_no_images_in_pdf() {
     use std::sync::Arc;
@@ -1722,10 +1722,20 @@ fn a_repeat_past_the_staged_placement_budget_has_no_images_in_pdf() {
 
     let mut s = session();
     s.doc_mut().unwrap().doc = Arc::new(d);
-    let exported = s.execute("document.exportPdf", &json!({})).unwrap();
-    let mut warnings = exported["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("turned images"));
-    assert!(warnings.next().is_some_and(|w| w.starts_with("One object holds") && w.ends_with("its images are left out or stay unturned.")));
-    assert_eq!(warnings.next(), None);
+    for (command, params) in [
+        ("document.exportPdf", json!({})),
+        ("document.export", json!({"format": "svg"})),
+        ("document.export", json!({"format": "emf"})),
+        ("document.export", json!({"format": "wmf"})),
+        ("file.print", json!({"format": "pdf"})),
+        ("file.print", json!({"format": "postscript"})),
+    ] {
+        let exported = s.execute(command, &params).unwrap();
+        let warnings: Vec<&str> =
+            exported["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("turned images")).collect();
+        let [warning] = warnings.as_slice() else { panic!("{command} {params}: {warnings:?}") };
+        assert!(warning.starts_with("One object holds"), "{command} {params}: {warning}");
+    }
 }
 
 /// A repeat has no image when its high-resolution inner stages exceed the pixel budget, even though its final images would be small.

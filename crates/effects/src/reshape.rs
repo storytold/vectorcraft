@@ -116,7 +116,7 @@ pub fn geometry_makes_copies(effects: &[Effect]) -> bool {
 }
 
 /// How many times the visible Transforms in `effects` draw a path, the original included.
-pub(crate) fn geometry_copies(effects: &[Effect]) -> usize {
+pub fn geometry_copies(effects: &[Effect]) -> usize {
     copies_made(effects).fold(1, |all, copies| all.saturating_mul(copies + 1))
 }
 

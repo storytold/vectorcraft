@@ -1,6 +1,7 @@
 //! PDF export warns once per object when the 64 million pixel cap or the 32,768 pixel side limit
 //! reduces an image below the document's raster effects resolution or a Rasterize effect's finer resolution.
-//! It also warns about live objects and symbol instances that hold more turned images than the export can make.
+//! Exports and Print also warn about live objects and symbol instances that hold more turned images than they
+//! can make.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -10,6 +11,7 @@ use vectorcraft_doc::{Document, ImageBlob, ImageObject, MaskId, Node, NodeId, No
 use vectorcraft_render::DecodeFailures;
 
 use super::placed_rasters::PlacedRasters;
+use super::symbols::StagedSymbols;
 use super::{BlendLosses, ShadowCache, Stored, Which};
 
 /// The warning for [`FlattenReport::unsized_symbols`].
@@ -66,11 +68,13 @@ pub(super) struct FlattenReport {
     /// those of one of `live_groups` around it.
     pub reserved: bool,
     pub members_left: MembersLeft,
-    /// The symbols whose art takes the place of a recolored instance around the object that is staged now,
-    /// outermost first ([`super::recolored_instance`]).
-    pub recolored_symbols: Vec<String>,
+    /// The symbols whose art takes the place of an instance around the object that is staged now,
+    /// outermost first ([`super::placed_instance`]).
+    pub placed_symbols: Vec<String>,
     /// The symbols whose instances change or recolor their art ([`super::overridden_symbols`]).
     pub overridden_symbols: BTreeSet<String>,
+    /// The symbols whose art holds images that move.
+    pub symbols: StagedSymbols,
     /// Whether the art of a symbol or pattern is prepared ([`Self::in_definition`]).
     pub defining: bool,
     /// Whether that is the art of one of `overridden_symbols`, whose instances name its parts by their
@@ -283,8 +287,9 @@ impl FlattenReport {
             live_groups: Default::default(),
             reserved: false,
             members_left: Default::default(),
-            recolored_symbols: vec![],
+            placed_symbols: vec![],
             overridden_symbols: Default::default(),
+            symbols: Default::default(),
             defining: false,
             keeps_parts: false,
             placed_rasters: Default::default(),
@@ -366,10 +371,10 @@ impl FlattenReport {
 
     /// Reuse the result when several separated paint parts draw the same mask. Each pass uses
     /// fixed definitions. A result with new warnings or changed generation budget stays per use, as does
-    /// a mask in the art of a recolored instance, where instances of the same symbol stay instances.
+    /// a mask in the art of a placed instance, where instances of the same symbol stay instances.
     pub fn prepare_mask(&mut self, mask: &OpacityMask, make: impl FnOnce(&mut Self) -> Option<Node>) -> Option<Arc<Node>> {
         let with_visibility = |art| Arc::new(Node { visible: mask.art.visible, ..art });
-        if vectorcraft_doc::live::copy_room_limited() || !self.recolored_symbols.is_empty() {
+        if vectorcraft_doc::live::copy_room_limited() || !self.placed_symbols.is_empty() {
             return self.in_mask(make).map(with_visibility);
         }
         let work = super::effects::raster_staging_work();
@@ -542,8 +547,7 @@ impl FlattenReport {
     }
 
     /// A warning for each object with a reduced image, about the image that got the smallest share of
-    /// the resolution it was asked for, one when images lose a blend mode, and one for the live objects
-    /// whose images are not staged.
+    /// the resolution it was asked for, and one when images lose a blend mode.
     pub fn warnings(self) -> Vec<String> {
         let mut lowest: Vec<Reduction> = vec![];
         for reduction in self.reductions {
@@ -556,7 +560,7 @@ impl FlattenReport {
             }
         }
         let unsized_symbols = self.unsized_symbols.then(|| UNSIZED_SYMBOLS.to_owned());
-        let mut warnings: Vec<_> = lowest
+        lowest
             .into_iter()
             .map(|r| {
                 // The id and the name are one value of the message, so a catalog can match it.
@@ -569,21 +573,28 @@ impl FlattenReport {
             })
             .chain(unsized_symbols)
             .chain((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()))
-            .collect();
-        let count = self.staging_fallbacks.into_iter().collect::<BTreeSet<_>>().len();
-        match count {
-            0 => {}
-            1 => warnings.push(
-                "One object holds more turned images than the export can make, so its Transform effects move the art \
-                 and its images are left out or stay unturned."
-                    .into(),
-            ),
-            _ => warnings.push(format!(
-                "{count} objects hold more turned images than the export can make, so their Transform effects move the art \
-                 and their images are left out or stay unturned."
-            )),
-        }
-        warnings
+            .collect()
+    }
+
+    /// The objects with more turned images than staging makes ([`unturned_warning`]), for [`super::LostImages`] to warn about.
+    pub fn take_unturned(&mut self) -> BTreeSet<NodeId> {
+        std::mem::take(&mut self.staging_fallbacks).into_iter().collect()
+    }
+}
+
+/// The warning about `count` objects with more turned images than staging makes.
+pub(super) fn unturned_warning(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some(
+            "One object holds more turned images than the export can make, so its images can be left out or look \
+             different from those on the canvas."
+                .into(),
+        ),
+        _ => Some(format!(
+            "{count} objects hold more turned images than the export can make, so their images can be left out or look \
+             different from those on the canvas."
+        )),
     }
 }
 

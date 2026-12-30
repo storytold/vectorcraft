@@ -1,14 +1,16 @@
 //! The images that raster effects were drawn as images without, as they failed to decode or the
 //! document doesn't hold their pixels, and whether the art that a print job or an export writes
-//! misses one of them. Also the images of raster effects that lose a blend mode.
+//! misses one of them. Also the objects that hold more turned images than an export makes, and the
+//! images of raster effects that lose a blend mode.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, ImageBlob, NodeId};
 use vectorcraft_render::DecodeFailures;
 
 use super::report::{FlattenReport, MembersLeft, UNSIZED_SYMBOLS};
+use super::report::{FlattenReport, UNSIZED_SYMBOLS, unturned_warning};
 use super::{BlendLosses, Result, UNDECODED, Which, imaged};
 use crate::cmd::fileio::HiddenArtwork;
 use crate::cmd::fonts::{PrintedImage, exported_art};
@@ -27,6 +29,8 @@ pub(in crate::cmd) struct LostImages {
     by_object: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
     staged_images: Vec<ImageBlob>,
+    /// The objects with more turned images than staging makes, listed as those of `by_object` are.
+    unturned: BTreeSet<NodeId>,
     /// The images of effects that lose a blend mode.
     pub blends_lost: BlendLosses,
     /// The live objects, and the groups in place of some, whose members have raster effects that the export
@@ -52,9 +56,26 @@ impl LostImages {
             which: Some(report.which),
             by_object: std::mem::take(&mut report.lost),
             staged_images: std::mem::take(&mut report.staged_images),
+            unturned: report.take_unturned(),
             blends_lost: report.blends_lost.clone(),
             members_left: std::mem::take(&mut report.members_left),
             unsized_symbols: report.unsized_symbols,
+        }
+    }
+
+    /// The warning about the written `objects`, and pieces that belong to no object of `art`, that hold more
+    /// turned images than staging makes.
+    pub fn unturned_from(&self, art: &Document, objects: &HashSet<NodeId>) -> Option<String> {
+        let first_new_id = art.peek_next_id();
+        unturned_warning(self.unturned.iter().filter(|id| objects.contains(id) || id.0 >= first_new_id).count())
+    }
+
+    /// Add the warning of [`Self::unturned_from`] for an export of `doc` to `warnings`. The other arguments
+    /// are those of [`Self::note_over`].
+    pub fn note_unturned(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork, omit_masks: bool, warnings: &mut Vec<String>) {
+        if let Some(which) = self.which.filter(|_| !self.unturned.is_empty()) {
+            let written = exported_art(&doc.with_placed_art(), regions, hidden, omit_masks, &|n| imaged(n, which));
+            warnings.extend(self.unturned_from(doc, &written.objects));
         }
     }
 
@@ -147,6 +168,41 @@ mod tests {
 
     use super::*;
 
+    /// The losses of an export with the raster effects `which` in which object `id` lost an image.
+    fn lost_in(id: NodeId, which: Which) -> LostImages {
+        LostImages { any: true, which: Some(which), by_object: vec![(id, DecodeFailures::default())], ..Default::default() }
+    }
+
+    /// The warning about too many turned images counts the objects that an export writes: not one in the
+    /// art of a symbol that no instance shows, or one outside the exported area. SVG export and PDF export
+    /// count the same objects.
+    #[test]
+    fn unturned_images_are_noted_for_the_written_objects_alone() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let square = |x: f64| craft_geom::shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0));
+        let (shown, member) = (doc.alloc_id(), doc.alloc_id());
+        doc.insert(Some(layer), 0, Node::path(shown, square(10.0), black())).unwrap();
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(Node::path(member, square(10.0), black())) });
+
+        let noted = |doc: &Document, regions: Option<&[Rect]>| {
+            [Which::Pixel { cmyk: false, filters: true }, Which::All].map(|which| {
+                let lost = LostImages { which: Some(which), unturned: [shown, member].into(), ..Default::default() };
+                let mut warnings = vec![];
+                lost.note_unturned(doc, regions, HiddenArtwork::Omitted, false, &mut warnings);
+                warnings.iter().map(|w| w.split_whitespace().next().unwrap_or_default().to_owned()).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(noted(&doc, None), [["One"], ["One"]]);
+        assert_eq!(noted(&doc, Some(&[Rect::new(60.0, 60.0, 90.0, 90.0)])), [[""; 0]; 2]);
+
+        let kind = NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::translate((40.0, 0.0)) };
+        let instance = Node::new(doc.alloc_id(), kind);
+        doc.insert(Some(layer), 0, instance).unwrap();
+        assert_eq!(noted(&doc, None), [["2"], ["2"]]);
+    }
+
     /// An SVG draws a blur itself and names the linked file of the image under it, so a loss in a
     /// piece of another object doesn't put the note on an export of that image. A PDF draws the
     /// blur into an image, which misses the pixels.
@@ -167,7 +223,7 @@ mod tests {
         doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
         let piece = NodeId(doc.peek_next_id());
         for (which, count) in [(Which::Pixel { cmyk: false, filters: true }, 0), (Which::All, 1)] {
-            let lost = LostImages { any: true, which: Some(which), by_object: vec![(piece, DecodeFailures::default())], ..Default::default() };
+            let lost = lost_in(piece, which);
             let mut warnings = vec![];
             lost.note_over(&doc, None, HiddenArtwork::Omitted, false, &mut warnings);
             assert_eq!(warnings.len(), count, "{warnings:?}");
@@ -203,8 +259,7 @@ mod tests {
 
     /// The warnings of an export of `doc` that lost an image in a piece the flattening made.
     fn noted(doc: &Document, which: Which, omit_masks: bool) -> Vec<String> {
-        let piece = NodeId(doc.peek_next_id());
-        let lost = LostImages { any: true, which: Some(which), by_object: vec![(piece, DecodeFailures::default())], ..Default::default() };
+        let lost = lost_in(NodeId(doc.peek_next_id()), which);
         let mut warnings = vec![];
         lost.note_over(doc, None, HiddenArtwork::Omitted, omit_masks, &mut warnings);
         warnings
@@ -235,7 +290,7 @@ mod tests {
                     doc.node_mut(id).unwrap().appearance.effects.push(radial());
                 }
                 for which in [TINY, Which::Pixel { cmyk: false, filters: true }, Which::All] {
-                    let lost = LostImages { any: true, which: Some(which), by_object: vec![(id, DecodeFailures::default())], ..Default::default() };
+                    let lost = lost_in(id, which);
                     for board in 0..2 {
                         let mut warnings = vec![];
                         lost.note_over(&doc, Some(&[doc.artboards[board].rect]), HiddenArtwork::Omitted, false, &mut warnings);
