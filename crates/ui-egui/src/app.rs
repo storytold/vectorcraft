@@ -1147,7 +1147,8 @@ impl VectorcraftApp {
         panels::plugin_panel::tidy(self);
         chrome::note_status_before_work(self);
         let given = application_frame::shell_mode(self);
-        let mut control_bar_place = chrome::control_bar_place(&self.ui);
+        let control_bar_drawn = chrome::control_bar_place(&self.ui);
+        let mut control_bar_place = control_bar_drawn;
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
         let shell = AppShell::new(WindowKey::main())
@@ -1200,7 +1201,7 @@ impl VectorcraftApp {
         // had there.
         chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
-        chrome::set_control_bar_place(&mut self.ui, control_bar_place);
+        chrome::keep_control_bar_place(&mut self.ui, &ctx, control_bar_drawn, control_bar_place);
         chrome::close_hidden_bar_popovers(self);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);

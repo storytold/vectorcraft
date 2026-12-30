@@ -2802,16 +2802,21 @@ fn the_selection_options_menu_stays_on_a_narrow_bar_after_snapping() {
     }
 }
 
-/// The Selection Options menu takes no room from the controls of a selected rectangle or of selected type: every width
-/// that shows it shows them too, and some width shows them without it.
+/// The Selection Options menu takes no room from the controls of a selected rectangle, or from those of selected type
+/// other than its inline Transform fields: every width that shows it shows them too, and some width shows them without
+/// it.
 #[test]
 fn the_selection_options_menu_leaves_before_the_controls_of_the_selection() {
     let (mut bar, _language) = selection_tool_bar();
     let [x, y, w, h] = BAR_FIELDS;
-    let shared = ["Opacity:", "Recolor Artwork", "Horizontal Align Left", "Transform", "Reference point", x, y, w, h];
+    let shared = ["Opacity:", "Recolor Artwork", "Horizontal Align Left", "Transform"];
     let cases = [
-        ("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20}), ["Profile", "Global Edit Options"]),
-        ("text.create", json!({"x": 10, "y": 100, "text": "Hi"}), ["Character:", "Paragraph:"]),
+        (
+            "shape.rectangle",
+            json!({"x": 10, "y": 10, "width": 30, "height": 20}),
+            vec!["Profile", "Global Edit Options", "Reference point", x, y, w, h],
+        ),
+        ("text.create", json!({"x": 10, "y": 100, "text": "Hi"}), vec!["Character:", "Paragraph:"]),
     ];
     for (command, params, own) in cases {
         let id = bar.app().run(command, params).unwrap()["id"].clone();
@@ -2825,6 +2830,64 @@ fn the_selection_options_menu_leaves_before_the_controls_of_the_selection() {
         let without = seen.iter().any(|s| !s[0] && s[1..].iter().all(|shown| *shown));
         assert!(without, "{command}: some width shows {:?} without it", &names[1..]);
     }
+}
+
+/// With area type selected and Transform on, the Selection Options menu outlasts the inline Transform fields in a narrow
+/// bar (#16853): no width shows a field without it, and some width shows it with the Transform link alone.
+#[test]
+fn the_selection_options_menu_outlasts_the_transform_fields_of_selected_type() {
+    let (mut bar, _language) = selection_tool_bar();
+    let area = json!({"x": 10, "y": 10, "text": "Hi", "area": {"width": 100, "height": 120}});
+    let id = bar.app().run("text.create", area).unwrap()["id"].clone();
+    bar.app().run("select.set", json!({ "ids": [id] })).unwrap();
+    for group in ["snapping", "objectOptions", "imageOptions", "graphicStyle"] {
+        bar.app().run("window.control.options", json!({"group": group, "visible": false})).unwrap();
+    }
+    let [x, y, w, h] = BAR_FIELDS;
+    let seen = control_bar_widths(&mut bar, &["Selection Options", "Transform", "Reference point", x, y, w, h]);
+    assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows them all");
+    assert!(seen.iter().all(|s| s[0] || !s[2..].contains(&true)), "the fields leave before the menu: {seen:?}");
+    assert!(seen.iter().any(|s| s[0] && s[1] && !s[2..].contains(&true)), "some width shows the menu and the link without the fields");
+}
+
+/// With a Type tool in use and a rectangle selected, the New Type Options menu outlasts the rectangle's inline Transform
+/// fields in a narrow bar.
+#[test]
+fn the_new_type_options_menu_outlasts_the_transform_fields() {
+    let (mut bar, _language) = tool_menu_bar("type");
+    let id = bar.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    bar.app().run("select.set", json!({ "ids": [id] })).unwrap();
+    let [x, y, w, h] = BAR_FIELDS;
+    let seen = control_bar_widths_from(&mut bar, &["New Type Options", "Reference point", x, y, w, h], 3000);
+    assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows them all");
+    assert!(seen.iter().all(|s| s[0] || !s[1..].contains(&true)), "the fields leave before the menu: {seen:?}");
+    assert!(seen.iter().any(|s| s[0] && !s[1..].contains(&true)), "some width shows the menu without the fields");
+}
+
+/// With a shape tool in use and an object selected, a narrow bar leaves the object's inline Transform fields out before
+/// the tool's fields, the reference point first and Width and Height last (#16853). With the bar's Tool Options off, the
+/// Align buttons leave before Width and Height, as with other tools.
+#[test]
+fn the_transform_fields_leave_a_narrow_bar_before_a_shape_tool_s_fields() {
+    let (mut bar, _language) = tool_menu_bar("selection");
+    let id = bar.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    bar.app().run("select.set", json!({ "ids": [id] })).unwrap();
+    let [x, y, w, h] = BAR_FIELDS;
+    for (tool, field) in [("rectangle", "Radius"), ("polygon", "Sides")] {
+        bar.app().select_tool(tool);
+        let seen = control_bar_widths_from(&mut bar, &[field, "Transform", "Reference point", x, y, w, h], 3600);
+        assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "{tool}: a wide bar shows them all");
+        for s in &seen {
+            assert!(s[0] || !s[2..].contains(&true), "{tool}: the Transform fields show only with {field}: {s:?}");
+            assert!(!s[2] || s[3] && s[4], "{tool}: the reference point leaves before X and Y: {s:?}");
+            assert!(!s[3] || s[5] && s[6], "{tool}: X and Y leave before the size: {s:?}");
+        }
+        assert!(seen.iter().any(|s| s[0] && s[1] && !s[2..].contains(&true)), "{tool}: some width shows {field} and the link without the fields");
+    }
+    bar.app().run("window.control.options", json!({"group": "toolOptions", "visible": false})).unwrap();
+    let seen = control_bar_widths(&mut bar, &["Horizontal Align Left", w, h]);
+    assert!(seen.iter().any(|s| s[1] && s[2] && !s[0]), "without Tool Options some width shows the size without the Align buttons");
+    assert!(seen.iter().all(|s| !s[0] || s[1] && s[2]), "without Tool Options the Align buttons leave first");
 }
 
 /// Each row of the New Type Options menu turns its preference the other way, which `prefs.get` and the saved preferences

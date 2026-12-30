@@ -89,12 +89,17 @@ pub fn menu() -> Vec<Node> {
     vec![cp("3D Box Tool", "tool.select", json!({"tool": box3d::ID}))]
 }
 
+/// Whether `tool` is a shape tool, whose fields [`control_bar`] shows.
+pub(crate) fn has_tool_fields(tool: &str) -> bool {
+    matches!(tool, "rectangle" | "roundedRectangle" | "ellipse" | "polygon" | "star" | "spiral" | "box3d")
+}
+
 /// Draw context-sensitive shape customization controls in the top Control bar when a shape tool is
 /// active. Returns `true` when a shape tool is active. Every member is a ranked row, so a narrow bar
 /// leaves members out from the reading end, last first.
 pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     let tool = app.session.tool_id().to_string();
-    if !matches!(tool.as_str(), "rectangle" | "roundedRectangle" | "ellipse" | "polygon" | "star" | "spiral" | "box3d") {
+    if !has_tool_fields(&tool) {
         return false;
     }
     let opts = app.session.tool_options();

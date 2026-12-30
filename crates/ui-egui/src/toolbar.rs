@@ -1339,7 +1339,7 @@ fn new_type_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// The active tool's options menu in the Control bar: a small button named `name` with the tool's icon, and the menu
 /// `rows` draws, which returns the command of the row that ran. A narrow bar leaves the menu out after Snapping, and
-/// before the controls of the selection.
+/// before the controls of the selection ([`crate::chrome::rank::TOOL_MENU`]).
 fn options_menu(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str, mut rows: impl FnMut(&mut Ui) -> Option<&'static str>) {
     let icons = crate::icons::ToolIcons::of(&app.session.prefs);
     let icon = tool_info(app.session.tool_id()).map_or("square-dashed", |tool| icons.tool_icon(tool.icon));
