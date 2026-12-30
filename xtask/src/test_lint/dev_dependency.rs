@@ -12,8 +12,9 @@
 //! - A crate that a `[dependencies]` table for some target has too, also as an optional one.
 //! - The package itself, which its programs use by its name and its tests can list with more features.
 //! - A path without a `::` in front, when a `use` or a `mod` in its module gives its first name to something
-//!   else, as `use eframe::wgpu;` does. In a block with a `*` import from the package, a name that any of
-//!   its files gives to something else.
+//!   else, as `use eframe::wgpu;` does. An `extern crate eframe as wgpu;` in the root of a library or a program
+//!   does that for all of its modules, and also for `::wgpu`. In a block with a `*` import from the package, a
+//!   name that any of its files gives to something else.
 //! - The code of a build script, an example and a fuzz target, and of a package in the folder of another one.
 //!
 //! The rule goes by the name that the manifest has for a dependency. It misses a crate whose library has
@@ -47,7 +48,7 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     let names = names(packages, &read);
     let own: Vec<String> = files.iter().filter(|path| names.contains_key(&crate_of(path)) && !is_test_file(path)).cloned().collect();
     let mut sources = read_all(root, &own)?;
-    sources.retain(|(path, src)| has_a_name(&names, path, src));
+    sources.retain(|(path, src)| has_a_name(&names, path, src) || is_named_root(&names, path));
     let paths: Vec<String> = sources.iter().map(|(path, _)| path.clone()).collect();
     let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read), files));
     Ok(hits(&sources, &names, &cfgs, &read))
@@ -92,6 +93,12 @@ fn has_a_name(names: &Names, path: &str, src: &str) -> bool {
     names.get(&crate_of(path)).is_some_and(|names| names.iter().any(|name| src.contains(name.as_str())))
 }
 
+/// Whether the file is the root of a library or a program of a package with names.
+fn is_named_root(names: &Names, path: &str) -> bool {
+    let package = crate_of(path);
+    names.contains_key(&package) && in_src(&package, path).is_some_and(is_root)
+}
+
 /// Whether a folder between the package and the file has a manifest of its own, as `crates/plugins/example` does.
 fn is_of_inner_package(path: &str, read: &dyn Fn(&str) -> Option<String>) -> bool {
     let package = crate_of(path).len();
@@ -102,24 +109,69 @@ fn hits(sources: &[(String, String)], names: &Names, cfgs: &Cfgs, read: &dyn Fn(
     let files: Vec<(&str, &str)> = sources
         .iter()
         .map(|(path, src)| (path.as_str(), src.as_str()))
-        .filter(|(path, src)| has_a_name(names, path, src) && !is_of_inner_package(path, read))
+        .filter(|(path, src)| has_a_name(names, path, src) || is_named_root(names, path))
+        .filter(|(path, _)| !is_of_inner_package(path, read))
         .collect();
     let code = parallel::map(&files, |&(path, src)| Code::of(path, src, cfgs.get(path).map(Vec::as_slice).unwrap_or_default()));
     let code: Vec<Code> = code.into_iter().flatten().collect();
     let bound: HashSet<(&str, &str)> =
         code.iter().flat_map(|file| file.bound.iter().map(|(name, _)| (file.package.as_str(), name.as_str()))).collect();
+    let roots: Vec<&Code> = code.iter().filter(|file| is_named_root(names, file.path)).collect();
     let mut found = vec![];
     for file in &code {
-        let of_package = |name: &str| bound.contains(&(file.package.as_str(), name));
-        found.extend(names[&file.package].iter().filter_map(|name| file.hit(name, of_package(name))));
+        // The library and a program can both have the module.
+        let own: Vec<&Code> = roots.iter().copied().filter(|root| is_in_crate(root, file.path)).collect();
+        let elsewhere = |name: &str| Elsewhere {
+            binds: bound.contains(&(file.package.as_str(), name)),
+            renames: !own.is_empty() && own.iter().all(|root| root.renamed.contains(name)),
+        };
+        found.extend(names[&file.package].iter().filter_map(|name| file.hit(name, &elsewhere(name))));
     }
     found
 }
 
-/// A `use`, with the first name of each path and whether it starts with `::`. An `extern crate` counts as a
-/// `use` of `::name`.
+/// The path of a file of the package under its `src`.
+fn in_src<'a>(package: &str, path: &'a str) -> Option<&'a str> {
+    path.strip_prefix(package)?.strip_prefix("/src/")
+}
+
+/// Whether the file in `src` is the root of a library or a program, where Cargo looks for one.
+fn is_root(file: &str) -> bool {
+    let of_program = |program: &str| match program.split_once('/') {
+        Some((_, file)) => file == "main.rs",
+        None => program.ends_with(".rs"),
+    };
+    matches!(file, "lib.rs" | "main.rs") || file.strip_prefix("bin/").is_some_and(of_program)
+}
+
+/// Whether the file at `path` is `root`, the root of a crate, or in a module that `root` has a `mod` for. A module
+/// that both the `lib.rs` and the `main.rs` of a package have is in both.
+fn is_in_crate(root: &Code, path: &str) -> bool {
+    let (Some(of_root), Some(file)) = (in_src(&root.package, root.path), in_src(&root.package, path)) else { return false };
+    // The modules of `src/bin/tool/main.rs` are in `src/bin/tool`.
+    let folder = of_root.rsplit_once('/').map_or("", |(folder, _)| &of_root[..=folder.len()]);
+    let has_module = || {
+        let module = file.strip_prefix(folder)?.split('/').next()?;
+        let module = module.strip_suffix(".rs").unwrap_or(module);
+        Some(root.bound.iter().any(|(name, _)| name == module))
+    };
+    root.path == path || !is_root(file) && has_module() == Some(true)
+}
+
+/// What the files of the package tell about a name.
+struct Elsewhere {
+    /// One of them gives it to something else than the crate, which a `*` import can bring to another file.
+    binds: bool,
+    /// The root of the file's crate gives it to another crate with an `extern crate … as`, which reaches every
+    /// module, and `::name` too.
+    renames: bool,
+}
+
+/// A `use` or an `extern crate`, with the first name of each path and whether it starts with `::`.
 struct Import {
     span: Span,
+    /// Whether it is an `extern crate`, which goes by the names in the manifest alone.
+    loads: bool,
     firsts: Vec<(String, bool)>,
 }
 
@@ -134,6 +186,8 @@ struct Code<'a> {
     /// The names that a `use` or a `mod` gives to something else than the crate of that name, each with the
     /// block that has the statement.
     bound: Vec<(String, Span)>,
+    /// The names that an `extern crate … as` in the root of a crate gives to other crates, outside every module.
+    renamed: BTreeSet<String>,
     /// The first name and the block of each `use` that ends with `*`.
     globs: Vec<(String, Span)>,
     /// The braces of each `mod name { … }`, which the names around it do not reach into.
@@ -144,7 +198,8 @@ impl<'a> Code<'a> {
     /// `None` for a file that does not ship.
     fn of(path: &'a str, src: &'a str, cfgs: &[String]) -> Option<Code<'a>> {
         let m = shipped(&File::new(path, src), cfgs)?;
-        let mut code = Code { path, src, package: crate_of(path), m, imports: vec![], bound: vec![], globs: vec![], modules: vec![] };
+        let package = crate_of(path);
+        let mut code = Code { path, src, package, m, imports: vec![], bound: vec![], renamed: BTreeSet::new(), globs: vec![], modules: vec![] };
         for at in words(&code.m, b"use", 0, code.m.len()) {
             let from = at + "use".len();
             // `impl Fn() + use<'a>` imports nothing.
@@ -179,8 +234,11 @@ impl<'a> Code<'a> {
         if alias != name {
             let block = self.block(at);
             self.bound.push((alias.to_owned(), block));
+            if enclosing_block(&self.m, at).is_none() && in_src(&self.package, self.path).is_some_and(is_root) {
+                self.renamed.insert(alias.to_owned());
+            }
         }
-        self.imports.push(Import { span: (at, end), firsts: vec![(name.to_owned(), true)] });
+        self.imports.push(Import { span: (at, end), loads: true, firsts: vec![(name.to_owned(), true)] });
     }
 
     /// The block around `at`, or the whole file.
@@ -209,12 +267,11 @@ impl<'a> Code<'a> {
             }
             firsts.push((first.to_owned(), absolute));
         }
-        self.imports.push(Import { span, firsts });
+        self.imports.push(Import { span, loads: false, firsts });
     }
 
-    /// The first use of the crate `name` that no comment allows. `in_package` tells whether a file of the package
-    /// gives the name to something else, which a `*` import can bring here.
-    fn hit(&self, name: &str, in_package: bool) -> Option<Hit> {
+    /// The first use of the crate `name` that no comment allows.
+    fn hit(&self, name: &str, elsewhere: &Elsewhere) -> Option<Hit> {
         let m = &self.m;
         let has = |&(from, to): &Span, at: usize| from <= at && at < to;
         // `use serde::prelude::*;` brings nothing that the package has.
@@ -222,19 +279,20 @@ impl<'a> Code<'a> {
         let reaches = |block: &Span, at: usize| has(block, at) && !self.modules.iter().any(|module| block.0 < module.0 && has(module, at));
         let is_other = |at: usize| {
             self.bound.iter().any(|(bound, block)| bound == name && reaches(block, at))
-                || in_package && self.globs.iter().any(|(first, block)| reaches(block, at) && is_own(first))
+                || elsewhere.binds && self.globs.iter().any(|(first, block)| reaches(block, at) && is_own(first))
         };
         let in_import = |at: usize| self.imports.iter().any(|import| has(&import.span, at));
-        let mut places: Vec<usize> = self
-            .imports
-            .iter()
-            .filter(|import| import.firsts.iter().any(|(first, absolute)| first == name && (*absolute || !is_other(import.span.0))))
-            .map(|import| import.span.0)
-            .collect();
+        // Whether the name at `at` is the crate, after a `::` or without one.
+        let is_crate = |at: usize, absolute: bool| !elsewhere.renames && (absolute || !is_other(at));
+        let imports = |import: &&Import| {
+            let is_crate = |absolute: bool| import.loads || is_crate(import.span.0, absolute);
+            import.firsts.iter().any(|(first, absolute)| first == name && is_crate(*absolute))
+        };
+        let mut places: Vec<usize> = self.imports.iter().filter(imports).map(|import| import.span.0).collect();
         places.extend(
             words(m, name.as_bytes(), 0, m.len())
                 .into_iter()
-                .filter(|&at| starts_path(m, at, name.len()) && !in_import(at) && (m[..at].trim_ascii_end().ends_with(b"::") || !is_other(at))),
+                .filter(|&at| starts_path(m, at, name.len()) && !in_import(at) && is_crate(at, m[..at].trim_ascii_end().ends_with(b"::"))),
         );
         places.sort_unstable();
         if places.is_empty() {
@@ -348,6 +406,42 @@ mod tests {
         ] {
             assert_eq!(lines_in(src).len(), 0, "{src}");
         }
+    }
+
+    /// An `extern crate … as` in the root gives its name in every module of that library or program.
+    #[test]
+    fn a_crate_that_the_root_renames_reaches_its_modules() {
+        const RENAMES: &str = "extern crate vectorcraft_doc as vectorcraft_color;\n";
+        let uses = "\nfn f(c: vectorcraft_color::Color) {}\n";
+        for used in ["fn f(c: vectorcraft_color::Color) {}", "use vectorcraft_color::Color;", "use ::vectorcraft_color::Color;"] {
+            assert_eq!(lines_in(&format!("{RENAMES}mod inner {{\n    {used}\n}}\n")).len(), 0, "{used}");
+        }
+        let renames = format!("{RENAMES}mod child;\n");
+        for (root, file, hits) in [
+            ("src/lib.rs", "src/child/part.rs", 0),
+            ("src/main.rs", "src/child.rs", 0),
+            ("src/bin/tool/main.rs", "src/bin/tool/child.rs", 0),
+            // A module of another crate, another program, and a file that is no root.
+            ("src/lib.rs", "src/cli.rs", 1),
+            ("src/lib.rs", "src/main.rs", 1),
+            ("src/lib.rs", "src/bin/tool.rs", 1),
+            ("src/bin/tool/main.rs", "src/child.rs", 1),
+            ("src/bin/tool/main.rs", "src/bin/other/child.rs", 1),
+            ("src/other.rs", "src/child.rs", 1),
+        ] {
+            let found = hits_in(&[(root, renames.as_str()), (file, uses)]);
+            assert_eq!(found, vec![(file.to_owned(), 2); hits], "{root}: {file}");
+        }
+        // The library and the program have the module, and one of them does not rename the crate.
+        for (program, hits) in [("mod child;\n", 1), (renames.as_str(), 0)] {
+            let found = hits_in(&[("src/lib.rs", renames.as_str()), ("src/main.rs", program), ("src/child.rs", uses)]);
+            assert_eq!(found, vec![("src/child.rs".to_owned(), 2); hits], "{program}");
+        }
+        // In a module or a function the name reaches that far.
+        let within = format!("mod inner {{\n{RENAMES}}}\nfn f(c: vectorcraft_color::Color) {{}}\n");
+        assert_eq!(lines_in(&within), [4]);
+        // The crate of the tests under its own name is still loaded.
+        assert_eq!(lines_in(&format!("{RENAMES}extern crate vectorcraft_color as other;\n")), [2]);
     }
 
     #[test]

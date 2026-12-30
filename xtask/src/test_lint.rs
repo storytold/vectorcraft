@@ -268,13 +268,17 @@
 //! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
 //!   result ([`paired_search`]).
 //!
-//! Three read code that ships for a wrong answer:
+//! Five read code that ships for a wrong answer:
 //! - `refused-boolean`: the area of a boolean operation that gives an empty path when it refuses its
 //!   input, so shapes too complex to combine count as shapes that do not overlap ([`refused_boolean`]).
 //! - `uncut-outline`: a tool or a command that takes the outline of a path without the clipping masks
 //!   around it ([`uncut_outline`]).
 //! - `clip-by-place`: the clipping path of a clip group taken as the first member, though an open
 //!   document keeps it on top ([`clip_by_place`]).
+//! - `settled-copies`: code that settles the random values of every object in some art, also of the keys and
+//!   the sources that a blend or a repeat draws again ([`settled_copies`]).
+//! - `nested-mask`: art that takes the place of an object without its opacity mask when one object in the art
+//!   has a mask ([`nested_mask`]).
 //!
 //! `clamped-param` also reads code that ships: a command param outside its range that is moved into it,
 //! so the command does something other than it was asked and gives no error ([`clamped_param`]).
@@ -443,6 +447,7 @@ mod moved_code;
 mod moved_frame;
 mod name_scan;
 mod name_scopes;
+mod nested_mask;
 mod os_paths;
 mod paired_search;
 mod panel_dialog;
@@ -460,6 +465,7 @@ mod repeat_scan;
 mod section_name;
 mod session_fonts;
 mod set_compare;
+mod settled_copies;
 mod shared_method;
 mod shared_process;
 mod shared_state;
@@ -613,6 +619,8 @@ pub enum Rule {
     RefusedBoolean,
     UncutOutline,
     ClipByPlace,
+    SettledCopies,
+    NestedMask,
     UnseededRandom,
     CopiedFile,
     KeptRenderer,
@@ -724,6 +732,8 @@ impl Rule {
         Rule::RefusedBoolean,
         Rule::UncutOutline,
         Rule::ClipByPlace,
+        Rule::SettledCopies,
+        Rule::NestedMask,
         Rule::UnseededRandom,
         Rule::CopiedFile,
         Rule::KeptRenderer,
@@ -835,6 +845,8 @@ impl Rule {
             Rule::RefusedBoolean => "refused-boolean",
             Rule::UncutOutline => "uncut-outline",
             Rule::ClipByPlace => "clip-by-place",
+            Rule::SettledCopies => "settled-copies",
+            Rule::NestedMask => "nested-mask",
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
             Rule::KeptRenderer => "kept-renderer",
@@ -1051,6 +1063,12 @@ impl Rule {
             Rule::RepeatScanInLoop => {
                 "keep the entries in a `HashSet` next to the list and add one when `seen.insert(…)` is true: each pass reads all earlier entries, so the loop takes the square of their number. If the list stays short, say what limits it in an allow comment"
             }
+            Rule::SettledCopies => {
+                "call `random_transform::settle_for_new_ids` when the objects get other ids, or leave out what is in a blend or a repeat, as `effects::settle_random` in crates/effects/src/placed.rs does: the steps and the copies are drawn with id 0, so they move when their keys and sources get the values of their own ids. If the art can hold neither, say so in an allow comment"
+            }
+            Rule::NestedMask => {
+                "take the mask from the function that the importer has for drawn looks, or check that the masks in the art cover all of its pieces: the mask of one object in the art hides only that object. If the art is always one object, say so in an allow comment"
+            }
             Rule::UncutOutline => {
                 "take the path from `shape_builder_shapes` in crates/tools/src/builder, which cuts it to every clipping mask around it, or give the outermost clip group to `shown_paths`, which cuts to the masks inside that group: a click must not find a part that a clip group hides. If no mask can be around the path, or the tool changes hidden parts on purpose, say so in an allow comment"
             }
@@ -1237,11 +1255,11 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `clip-by-place`, `kept-renderer`, `random-source`, `path-slash`, `lost-setting`,
-/// `param-in-edit`, `dropped-notes`, `foreign-href` and `english-label`, and of `cleared-cache` when the
-/// function starts to make textures, which read the code that ships too, of `hex-alpha`, whose check or
-/// caller can be on another line, and of `unchecked-row` and `dropped-range`, whose hit is on the row or the
-/// field while a later call or statement can lead to it.
+/// `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `kept-renderer`, `random-source`,
+/// `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes`, `foreign-href` and `english-label`, and
+/// of `cleared-cache` when the function starts to make textures, which read the code that ships too, of
+/// `hex-alpha`, whose check or caller can be on another line, and of `unchecked-row` and `dropped-range`,
+/// whose hit is on the row or the field while a later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1252,6 +1270,8 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::RefusedBoolean
             | Rule::UncutOutline
             | Rule::ClipByPlace
+            | Rule::SettledCopies
+            | Rule::NestedMask
             | Rule::CopiedFile
             | Rule::KeptRenderer
             | Rule::ThreadSpawn
@@ -4012,6 +4032,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(refused_boolean::hits(&file, inherited_cfgs));
     hits.extend(uncut_outline::hits(&file, inherited_cfgs));
     hits.extend(clip_by_place::hits(&file, inherited_cfgs));
+    hits.extend(settled_copies::hits(&file, inherited_cfgs));
+    hits.extend(nested_mask::hits(&file, inherited_cfgs));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(kept_renderer::hits(&file, inherited_cfgs));
@@ -6058,13 +6080,11 @@ fn closure_call_sites(b: &[u8], name: &str, bound: usize, after: usize, to: usiz
 
 fn closure_mentions(b: &[u8], name: &str, bound: usize, after: usize, to: usize) -> Vec<usize> {
     let to = to.min(block_close(b, bound));
+    let binders = name_scopes::binders(b);
     let rebinds = |l: usize, at: usize| {
-        let head = b[..l].trim_ascii_end();
-        if [b"if".as_slice(), b"while"]
-            .iter()
-            .any(|word| head.ends_with(word) && !head[..head.len() - word.len()].last().copied().is_some_and(is_ident))
-        {
-            return let_body(b, l + 3).is_some_and(|(eq, open, close)| {
+        if conditional_let(b, l) {
+            let eq = let_pattern_end(b, l + 3);
+            return binders.condition_scope(l).is_some_and(|(open, close)| {
                 (at < eq || open < at && at < close) && pattern_names(&String::from_utf8_lossy(&b[l + 3..eq])).any(|n| n == name)
             });
         }
@@ -15727,18 +15747,19 @@ fn conditional_let(body: &[u8], at: usize) -> bool {
 /// [`reaching_init`] over `let` bindings alone, with the position of the binding that decides it.
 fn let_init(body: &[u8], name: &str, before: usize) -> Option<(Option<(String, usize)>, usize)> {
     let mut found = None;
+    let binders = name_scopes::binders(body);
     for at in words(body, b"let", 0, before) {
         let start = skip_ws(body, at + 3);
         let is_mut = body[start..].starts_with(b"mut") && body.get(start + 3).is_some_and(u8::is_ascii_whitespace);
         let n0 = if is_mut { skip_ws(body, start + 3) } else { start };
         let n1 = n0 + body[n0..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
         if conditional_let(body, at) {
-            // `if let` and `while let` bind the pattern's names inside their body only.
-            if let Some((eq, open, close)) = let_body(body, n0) {
-                let pattern = norm_words(&body[n0..eq]);
-                if open < before && before < close && !words(pattern.as_bytes(), name.as_bytes(), 0, pattern.len()).is_empty() {
-                    found = Some((None, at));
-                }
+            // `if let` and `while let` bind the pattern's names inside their body only, and a `let` in
+            // the guard of a match arm inside the body of the arm.
+            if binders.condition_scope(at).is_some_and(|(open, close)| open < before && before < close)
+                && !words(body, name.as_bytes(), n0, let_pattern_end(body, n0)).is_empty()
+            {
+                found = Some((None, at));
             }
             continue;
         }
