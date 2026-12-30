@@ -164,7 +164,7 @@ fn may_create_pixels(effect: &Effect) -> bool {
     if effect.id != Appearance::SVG_FILTER {
         return true;
     }
-    let Some(xml) = effect.params.get("xml").and_then(serde_json::Value::as_str).filter(|xml| xml.len() <= crate::SvgFilter::MAX_XML) else {
+    let Some(xml) = effect.params.get("xml").and_then(serde_json::Value::as_str).filter(|xml| crate::SvgFilter::is_short_enough(xml)) else {
         return false;
     };
     let tags = || {

@@ -10,6 +10,8 @@ use std::collections::hash_map::Entry;
 mod id_styles;
 mod shown_links;
 pub(super) use id_styles::{root_style, styles_room, styles_room_after};
+mod zero_size;
+use zero_size::{Room, ZeroSize};
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
@@ -307,7 +309,9 @@ pub(super) fn prepass<'s>(
     let foreign_attrs = markers.contains("xmlns:") && has_foreign_attributes(xml);
     let attribute_selectors = has_attribute_selectors(xml);
     let ellipses = !attribute_selectors && ["<circle", ":circle", "<ellipse", ":ellipse"].iter().any(|t| markers.contains(t));
-    if !css_transform
+    let zero_size = ZeroSize::find(xml);
+    if zero_size.is_empty()
+        && !css_transform
         && !not
         && !server_transforms
         && !events
@@ -344,7 +348,8 @@ pub(super) fn prepass<'s>(
         found.mixing = mixing(svg, xml, &mut edits);
     }
     let _ = outlined::reopen(svg, xml, &mut edits, false);
-    let room = room.saturating_sub(shown_links::mark(svg, xml, &mut edits, &mut found, room));
+    let link_depth = shown_links::mark(svg, xml, &mut edits, &mut found, room);
+    let room = room.saturating_sub(link_depth);
     if foreign_attrs {
         found.foreign = foreign_attributes(svg, xml, &mut edits, &mut found.warnings);
     }
@@ -383,6 +388,7 @@ pub(super) fn prepass<'s>(
         found.shared_images = shared_images(xml);
     }
     let (display, non_scaling) = (markers.contains("display"), markers.contains(vector_effect::NON_SCALING));
+    let mut hidden_depth = 0;
     if display || non_scaling || not {
         let css = css::Styles::new(xml);
         // First: an undisplayed object shown for usvg is shown after these.
@@ -391,12 +397,18 @@ pub(super) fn prepass<'s>(
             not_rules(svg, xml, &css, &mut edits, &mut unlimited);
         }
         if display {
-            hidden_objects(svg, xml, &css, &mut edits, &mut found, room);
+            hidden_depth = hidden_objects(svg, xml, &css, &zero_size.svg_ids(), &mut edits, &mut found, room);
         }
         if non_scaling {
             vector_effect::find(svg, xml, &css, &mut edits, &mut found);
         }
     }
+    let room = Room {
+        depth: room.saturating_sub(hidden_depth),
+        limit: super::MAX_ELEMENT_DEPTH.saturating_sub(link_depth + hidden_depth),
+        styles: styles_room(),
+    };
+    found.moves_rules |= zero_size.leave_out(svg, xml, room, &mut edits, &mut found.warnings);
     found.files = files::Files::read(svg, xml, opts, read, &mut edits, &mut found.warnings);
     if !symbols.is_empty() && markers.contains('%') {
         edits.list.extend(symbol_units::rewrites(xml));
@@ -557,15 +569,23 @@ fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<St
     ids
 }
 
-/// [`mixing`] in an SVG image, `svg`, which has no prepass of its own: its style sheets keep matching what
-/// they matched. The text that takes comes out of `room`, in bytes; `None`, with none left, when it is
-/// more.
-pub(super) fn mixing_in_image(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, room: &mut usize) -> Option<HashSet<String>> {
-    if !svg.contains(crate::export::MIXES) {
-        return Some(HashSet::new());
-    }
-    let ids = mixing(svg, xml, edits);
-    if rules_reach_marks(xml, &ids) {
+/// [`mixing`] and [`ZeroSize`] in an SVG image, `svg`, which has no prepass of its own: its style sheets keep
+/// matching what they matched. The text that takes comes out of `room`, in bytes; `None`, with none left,
+/// when [`mixing`] needs more. When [`ZeroSize`] does, the sheets stay, with a warning about what that can
+/// change. There is room for `depth` more elements around those that nest the deepest, up to `limit`
+/// elements.
+pub(super) fn mixing_in_image(
+    svg: &str,
+    xml: &roxmltree::Document,
+    depth: usize,
+    limit: usize,
+    edits: &mut Edits,
+    room: &mut usize,
+    warnings: &mut Vec<String>,
+) -> Option<HashSet<String>> {
+    let ids = if svg.contains(crate::export::MIXES) { mixing(svg, xml, edits) } else { HashSet::new() };
+    let moves_rules = ZeroSize::find(xml).leave_out(svg, xml, Room { depth, limit, styles: *room }, edits, warnings);
+    if moves_rules || rules_reach_marks(xml, &ids) {
         id_styles::preserve_within(svg, xml, edits, &mut vec![], room).ok()?;
     }
     Some(ids)
@@ -631,17 +651,27 @@ fn is_drawn(n: XNode) -> bool {
 /// objects in a `<switch>` count too (some apps wrap all their layers in one), and so do those in a
 /// nested `<svg>`. An undisplayed `<svg>` or `<switch>` with objects in it is put in a hidden `<g>`
 /// ([`Showing::wrap`]): at most `room` in one another, which is how much deeper the elements may nest.
-fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits, found: &mut Found, room: usize) {
-    let linked: HashSet<&str> = xml.descendants().filter_map(href).filter_map(|h| h.strip_prefix('#')).collect();
+/// Gives how many are in one another. What is in the `<svg>`s `empty` stays as it is: they show nothing.
+fn hidden_objects(
+    svg: &str,
+    xml: &roxmltree::Document,
+    css: &css::Styles,
+    empty: &HashSet<roxmltree::NodeId>,
+    edits: &mut Edits,
+    found: &mut Found,
+    room: usize,
+) -> usize {
+    let linked: HashSet<&str> = xml.descendants().filter_map(href).filter_map(|h| h.trim().strip_prefix('#')).collect();
     let root = xml.root_element();
     let texts = (!css.has_not_rules() && css.of_rules(sets_hidden_properties).1.contains(&true)).then(|| id_styles::style_texts(xml));
     let resolver = texts.as_deref().and_then(|texts| id_styles::Resolver::new(xml, texts));
     let mut showing = Showing::new(svg, xml, css, resolver);
     // With each element, the room left for the `<g>`s in it, and whether it is in a nested `<svg>`.
     let mut todo: Vec<(XNode, usize, bool)> = root.children().filter(XNode::is_element).map(|n| (n, room, false)).collect();
+    let mut least = room;
     while let Some((n, mut room, nested)) = todo.pop() {
         let tag = n.tag_name().name();
-        if !is_drawn(n) || n.attribute("id").is_some_and(|id| linked.contains(id)) {
+        if !is_drawn(n) || empty.contains(&n.id()) || n.attribute("id").is_some_and(|id| linked.contains(id)) {
             continue;
         }
         // In an entity's value, where an element is written once for every place that shows it, and what
@@ -656,6 +686,7 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
             }
             let Some(inner) = showing.wrap(n, room, edits, found) else { continue };
             room = inner;
+            least = least.min(room);
         }
         if is_holder(n) {
             todo.extend(n.children().filter(XNode::is_element).map(|c| (c, room, nested || tag == "svg")));
@@ -679,6 +710,7 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
     let wraps = showing.wraps;
     edits.id_edits.extend(wraps.iter().map(|w| (w.range.end..w.range.end, w.close.clone())));
     edits.id_edits.extend(wraps.into_iter().map(|w| (w.range.start..w.range.start, w.open)));
+    room.saturating_sub(least)
 }
 
 /// How [`hidden_objects`] shows undisplayed elements.

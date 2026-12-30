@@ -18,7 +18,7 @@ use craft_svg::tree::usvg::filter::{
 use craft_svg::tree::usvg::roxmltree;
 use serde_json::json;
 use vectorcraft_color::Color;
-use vectorcraft_doc::{Document, Effect};
+use vectorcraft_doc::{Document, Effect, SvgFilter};
 
 use super::filter_budget::{Held, Past};
 
@@ -150,7 +150,8 @@ pub(crate) struct Source {
     primitives: Vec<String>,
     order: usize,
     styled: bool,
-    /// The bytes of its XML that are the data URLs of files it links to.
+    /// The bytes of its XML that are the data URLs of files it links to, or of all its pictures when it is
+    /// longer than [`SvgFilter::MAX_XML`].
     held: usize,
     /// The names of those files.
     files: Vec<Arc<str>>,
@@ -222,7 +223,7 @@ fn sources_matching(
                 .filter(|tag| tag.namespace() == Some(super::SVG_NS) && tag.name().starts_with("fe"))
                 .map(|tag| tag.name().to_string())
                 .collect();
-            let (mut xml, held, files) = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
+            let (mut xml, mut held, files) = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
             // A filter of another file is under an id made up for it, with its own as its label.
             // That may be longer than the name of an effect.
             let name: String = n.attribute("data-name").unwrap_or_default().trim().chars().take(vectorcraft_effects::svg_filter::MAX_NAME).collect();
@@ -231,6 +232,9 @@ fn sources_matching(
                 && let Some(named) = vectorcraft_effects::svg_filter::with_id(&xml, &name)
             {
                 xml = named;
+            }
+            if xml.len() > SvgFilter::MAX_XML {
+                held = held.max(SvgFilter::pictures(&xml));
             }
             let styled = vectorcraft_effects::svg_filter::depends_on_styles(n, &styles);
             Some((id, Source { xml, primitives, order, styled, held, files, ..Default::default() }))
@@ -699,7 +703,7 @@ pub(super) fn fallback_effects(
     let Some(sources) = sources_kept(filters, ts, sources) else {
         return Ok(effects(filters, ts, metadata, Blurs::Nearest).map(|fx| (fx, true)));
     };
-    let held = sources.iter().map(|(source, _)| Held { xml: source.xml.len(), files: source.held });
+    let held = sources.iter().map(|(source, _)| Held { xml: source.xml.len(), pictures: source.held, has_files: !source.files.is_empty() });
     take(held.fold(Held::default(), Held::and))?;
     Ok(kept(&sources, ts).map(|fx| (fx, false)))
 }

@@ -2504,6 +2504,7 @@ fn hidden_svgs_that_are_not_imported_stay_out() {
         ("symbols", beside_art(&format!(r#"<svg display="none" width="9" height="9"><symbol id="s">{rect}</symbol><defs>{rect}</defs></svg>"#))),
         ("definitions", beside_art(&format!(r#"<defs>{hidden}</defs><symbol id="s">{hidden}</symbol><clipPath id="c">{hidden}</clipPath>"#))),
         ("a template", beside_art(&format!(r##"<svg id="s" display="none">{rect}</svg><use href="#s"/>"##))),
+        ("a template after a space", beside_art(&format!(r##"<svg id="s" display="none">{rect}</svg><use href=" #s"/>"##))),
         ("an entity", entity(&hidden.replace('"', "'"), "&u;&u;")),
         ("a switch in an entity", entity("<switch display='none'><rect width='9' height='9'/></switch>", "&u;&u;")),
         ("an entity in a nested svg", entity("<g display='none'><rect width='9' height='9'/></g>", "<svg>&u;&u;</svg>")),
