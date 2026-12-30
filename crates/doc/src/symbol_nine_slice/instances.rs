@@ -41,7 +41,8 @@ impl Collected {
 }
 
 /// An object of symbol art that holds instances (or shapes, [`Collected`]), as [`NineSliceMap::place`]
-/// and [`NineSliceMap::place_unclipped`] place it. The boxes are geometric, in symbol space.
+/// and [`NineSliceMap::place_unclipped`] place it. The boxes are those that choose the cells
+/// ([`SymbolBoxes::slicing_box`]), in symbol space.
 enum Piece {
     /// The path of a shape itself, which the guides cut when it crosses one.
     Shape,
@@ -112,7 +113,7 @@ impl Piece {
             collect(n, outer, true, what, &mut instances);
             return (!instances.is_empty()).then(|| {
                 let cell_copies = shapes && !at.clips && !boxes.draws_symbol_art(n);
-                Self::Whole { bounds: n.geometric(Some(boxes)), instances, cell_copies }
+                Self::Whole { bounds: boxes.slicing_box(n), instances, cell_copies }
             });
         }
         let scope = outer.at(n);
@@ -137,7 +138,7 @@ impl Piece {
         // Without symbol art, a map that clips draws the object in the cells it reaches, so a shape in one
         // cell shows as that cell places it.
         let whole_when_clipped = path && !at.clips && !plain_paint(n) && !parts.is_empty() && (!shapes || boxes.draws_symbol_art(n));
-        (!parts.is_empty()).then(|| Self::Split { bounds: n.geometric(Some(boxes)), parts, whole_when_clipped })
+        (!parts.is_empty()).then(|| Self::Split { bounds: boxes.slicing_box(n), parts, whole_when_clipped })
     }
 
     fn len(&self) -> usize {
@@ -404,6 +405,19 @@ mod tests {
             assert_eq!(map.shape_cells(&pieces), want, "{xf:?}");
         }
         assert!(!pieces.is_empty() && pieces.len() <= 2 * art.count_with_masks());
+
+        // The box that chooses the cells can be larger than what shows: one across the guides, of an object
+        // in the first cell, places the object and its mask apart.
+        let (mut bar, mask) = (path(&mut d, Rect::new(5.0, 45.0, 15.0, 55.0), plain.clone()), card(&mut d, 80.0, 45.0, 10.0, &plain));
+        bar.extras_mut().slicing_box = Some(Rect::new(5.0, 45.0, 95.0, 55.0));
+        let frame = path(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Paint::None);
+        let bar = masked(bar, mask, true);
+        let art = Arc::new(group(&mut d, vec![frame, bar]));
+        d.symbols.push(Symbol { dynamic: false, name: "Framed".into(), art: art.clone() });
+        d.set_symbol_nine_slice("Framed", Some(SymbolNineSlice::default()));
+        let boxes = d.symbol_boxes().quick();
+        let map = boxes.slice_map("Framed", Affine::scale_non_uniform(2.0, 1.5)).unwrap();
+        assert_eq!(map.shape_cells(&CornerPieces::of(&art, &boxes)), [Some((2, 1))], "the cell of the mask");
         assert!(CornerPieces::of(&path(&mut Document::new(10.0, 10.0), Rect::new(0.0, 0.0, 5.0, 5.0), Paint::None), &boxes).is_empty());
     }
 }

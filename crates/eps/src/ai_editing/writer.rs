@@ -80,7 +80,7 @@ pub(super) use styles::{
     LARGE_CANVAS_STYLES, StyledMap, UnbakedType, WARPED_PATHS, WarpedArt, applied_groups, baked_copies_lose_warp, defined_groups, style_links,
     styled_definitions, styled_objects, unbaked_type, unstyled_warps, warped_patterns,
 };
-pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, wraps_held};
+pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, with_own_strokes, wraps_held};
 pub(super) use variables::marked_objects;
 
 #[cfg(test)]
@@ -130,7 +130,7 @@ pub(super) const LIVE: &str =
 pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort nested 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
 pub(super) const GRAPHS: &str = "graphs are written as their art, without their data or settings, in the editing data for other apps";
 pub(super) const SERIES_PAINT: &str = "some fills or strokes kept for graph series, gradients among them, are left out of the graph's records in the editing data for other apps, where the drawn art keeps those it shows";
-pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, gradients, patterns, arrowheads, and dashes fitted to corners on objects that an art style doesn't hold with them) are written as filled outlines (dashes fitted to corners in lists of five or more than six lengths, on strokes that are arrowed, overprinted, inside or outside the path or painted with a gradient or a pattern, beside such strokes, brushed strokes, pattern fills, several gradients or fills and strokes with effects of their own, on objects with a shadow, glow, feather, Warp, Distort & Transform or Blur effect or with a knockout shape, on clipping paths, in graphs, live objects, symbols' and pattern tiles' own art, groups with effects and art cut to a clipping object, on a large canvas, in version 14 data, where the object would not draw as its outlines, past 256 objects with such dashes, type among them, and after 512 of them were compared with their outlines), and brushed strokes as their brush's art, in the editing data for other apps";
+pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, gradients, patterns, arrowheads, and dashes fitted to corners on objects that an art style doesn't hold with them) are written as filled outlines (dashes fitted to corners in lists of five or more than six lengths, on strokes that are arrowed, overprinted or painted with a gradient or a pattern, beside such strokes, brushed strokes, pattern fills, several gradients or fills and strokes with effects of their own, on objects with a shadow, glow, feather, Warp, Distort & Transform or Blur effect or with a knockout shape, on clipping paths, in graphs, live objects, symbols' and pattern tiles' own art, groups with effects and art cut to a clipping object, on a large canvas, in version 14 data, where the object would not draw as its outlines, past 256 objects with such dashes, type among them, and after 512 of them were compared with their outlines), and brushed strokes as their brush's art, hidden ones left out, in the editing data for other apps";
 pub(super) const MASKED_SUBLAYERS: &str = "sublayers of layers with opacity masks are written as groups, without the color and the Template, Preview, Print and Dim Images settings that only layers have, in the editing data for other apps";
 pub(super) const DEEP_MASKS: &str =
     "opacity masks more than 8 deep in opacity masks, symbols, live objects and pattern tiles are left out of the editing data for other apps";
@@ -736,6 +736,8 @@ pub(super) struct Writer<'a> {
     pub(super) texts: texts::TextDoc,
     /// The area type with wrap shapes that may be written as type ([`texts::wraps_held`]).
     pub(super) wraps_held: HashSet<NodeId>,
+    /// The type whose characters' stroke is a stroke of its own here ([`texts::with_own_strokes`]).
+    pub(super) own_strokes: HashSet<NodeId>,
     /// The containers whose hidden members are kept without the geometry effects of the others, or
     /// left out of a definition ([`super::moved_from_hidden`]).
     pub(super) hidden_moved: HashSet<NodeId>,
@@ -1146,6 +1148,7 @@ impl<'a> Writer<'a> {
             asset_refused: HashSet::new(),
             texts: texts::TextDoc::for_document(doc),
             wraps_held: HashSet::new(),
+            own_strokes: HashSet::new(),
             hidden_moved: HashSet::new(),
             wrapped_typed: false,
             cms: vectorcraft_color::cms::active(),
@@ -3907,11 +3910,16 @@ impl<'a> Writer<'a> {
     /// threaded area type names the story of its thread, which its first frame holds
     /// ([`Self::placed_in_thread`]); one with an art style is written by [`Self::with_style`]. In a
     /// drawn look, type is its outlines: the type itself follows the look ([`Self::styled_object`]).
+    /// Type of [`Self::own_strokes`] without an art style is written with that stroke on its characters.
     fn text(&mut self, n: &Node, xy: Xy) {
-        let NodeKind::Text(t) = &n.kind else { return };
         if self.in_look {
             return self.outlined_text(n, xy);
         }
+        // Without an art style for the stroke of its characters, the type keeps it on them.
+        let own = self.drawn == 0 && !self.in_symbol && self.defining.is_empty() && self.own_strokes.contains(&n.id);
+        let on_characters = if own { texts::with_character_stroke(n) } else { None };
+        let n = on_characters.as_ref().unwrap_or(n);
+        let NodeKind::Text(t) = &n.kind else { return };
         // Dynamic Text is written as the sizes its layout draws the type at, and area type's as its
         // word spacing too (the text document's `block_spaced`). It is laid out below, once it is known
         // that the text document can hold it but for those sizes, and that there is room for it.

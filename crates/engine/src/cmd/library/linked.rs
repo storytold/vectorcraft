@@ -228,6 +228,17 @@ impl Libraries {
         (named, unread)
     }
 
+    /// The library folder when it is not there. [`Self::files_named`] takes such a folder for one without files.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn missing_dir(&self) -> Option<String> {
+        self.dir.clone().filter(|dir| !std::path::Path::new(dir).is_dir())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn missing_dir(&self) -> Option<String> {
+        None
+    }
+
     /// Bring [`Self::other_claims`] up to date for the library files beside that of library `id`, when `lib`, which its file
     /// holds, has linked files. A file is read again when its stamp has changed, when it was too new to tell, or when
     /// it could not be read.
@@ -325,13 +336,14 @@ impl Libraries {
     }
 
     /// Record a count above every claim to each file being moved, including unfinished moves. It is an error while a
-    /// library file can't be read, since a higher count in it would win once the file can be read again.
+    /// library file can't be read, since a higher count in it would win once the file can be read again, and while the
+    /// folder is missing, for the files in it.
     pub(super) fn next_link_moves(&self, from: &str, source: &Library, files: &[String]) -> Result<BTreeMap<String, LinkMove>> {
         if files.is_empty() {
             return Ok(BTreeMap::new());
         }
         let (named, unread) = self.files_named(None);
-        if let Some(path) = unread {
+        if let Some(path) = unread.or_else(|| self.missing_dir()) {
             return Err(EngineError::Other(format!(
                 "a graphic that is placed linked can't be moved to another library while `{path}` can't be read"
             )));

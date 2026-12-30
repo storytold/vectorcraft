@@ -100,7 +100,7 @@ const FOOTER: &[(&str, &str)] = &[
     ("type", "variable.makeTextDynamic"),
     ("eye", "variable.makeVisibilityDynamic"),
     ("image", "variable.makeImageDynamic"),
-    ("chart-column", "variable.makeGraphDynamic"),
+    ("dc-variable-graph", "variable.makeGraphDynamic"),
     ("plus", "variable.define"),
     ("link-2-off", UNBIND),
     // The bin deletes the highlighted variable only.
@@ -123,7 +123,7 @@ fn kind_icon(kind: VariableKind) -> &'static str {
         VariableKind::Text => "type",
         VariableKind::Visibility => "eye",
         VariableKind::Image => "image",
-        VariableKind::Graph => "chart-column",
+        VariableKind::Graph => "dc-variable-graph",
         VariableKind::Unknown => "square-dashed",
     }
 }

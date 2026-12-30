@@ -181,9 +181,6 @@ pub struct ViewInfo {
     /// The ticks of the rulers while they do not count the General unit from the ruler origin (View →
     /// Rulers → Show Video Rulers): a ruler guide dragged with Shift lands on them.
     pub ruler_ticks: Option<vectorcraft_tools::RulerTicks>,
-    /// Precise cursors in this call: the canvas's `CanvasSpace::precise`, the preference toggled by
-    /// Caps Lock. The one source for the tools' crosshair and for hiding the brush tip.
-    pub precise: bool,
     /// The theme's standard handle side (screen points, `size.handle.md`) the canvas draws the
     /// bounding box's handles from ([`vectorcraft_tools::box_handle_side`]); without a window,
     /// [`vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE`].
@@ -211,7 +208,6 @@ impl Default for ViewInfo {
             screen: None,
             artboard: 0,
             ruler_ticks: None,
-            precise: false,
             theme_handle_side: vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE,
         }
     }
@@ -354,6 +350,25 @@ impl UiRequest {
 pub(crate) enum HeldInput {
     Pointer(PointerEvent),
     Key(ToolKey, Mods),
+}
+
+/// Where the pointer went with the button up after the input held for an edit
+/// ([`Session::pointer`], [`Session::tool_hover_ended`]). The tool was told at once, and is told
+/// again when the held input is made.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeldHover {
+    /// The last move and its view, or `None` when the pointer left the canvas.
+    moved: Option<(PointerEvent, ViewInfo)>,
+    /// The number of the first event after it ([`Session::input_count`]).
+    next: u64,
+}
+
+impl HeldHover {
+    /// Whether a later pointer event ends the held hover: Down after a leave, or Down, Drag or Up
+    /// after a move.
+    fn ends_at(&self, n: u64, kind: PointerKind) -> bool {
+        n >= self.next && (kind == PointerKind::Down || (self.moved.is_some() && matches!(kind, PointerKind::Drag | PointerKind::Up)))
+    }
 }
 
 /// Whether the tool `id` can hold a text selection: a type tool or the Eyedropper.
@@ -1274,7 +1289,6 @@ impl Session {
             screen: view.screen,
             plane_widget: self.prefs.perspective_widget.show.then_some(self.prefs.perspective_widget.position),
             plane_targets: self.prefs.perspective_widget.targets(),
-            precise_cursors: view.precise,
             global_edit: st.global_edit.as_ref().map_or(&[], |g| g.members.as_slice()),
             interaction_doc: st.interaction.as_ref().map(|it| &*it.doc),
             interaction_base: st.interaction.as_ref().map(|it| (&*it.selection, it.revision)),
@@ -1410,6 +1424,9 @@ impl Session {
         if ev.kind != PointerKind::Move && (!self.held_input.is_empty() || self.tool_edit_pending()) {
             self.held_input.push_back((n, HeldInput::Pointer(*ev), view));
             return Ok(vec![]);
+        }
+        if ev.kind == PointerKind::Move {
+            self.held_hover = (!self.held_input.is_empty()).then_some(HeldHover { moved: Some((*ev, view)), next: self.input_count });
         }
         let r = self.pointer_now(ev, view);
         self.note_edit_start(n);
@@ -1568,14 +1585,21 @@ impl Session {
         self.tool.editing() || self.lender.as_ref().is_some_and(|t| t.editing())
     }
 
-    /// Makes the input held while the tool computed an edit, in order, until a held gesture starts
-    /// another such edit.
+    /// Replays held input in order until another edit starts. If the pointer left, clears the
+    /// hover after each event with the button up. If it moved, repeats its last move after the
+    /// replayed events, unless they leave the button held. A later Down ends a held leave, and a
+    /// later Down, Drag or Up ends a held move ([`HeldHover::ends_at`]).
     fn replay_held_input(&mut self) -> Result<Vec<UiRequest>> {
         let mut ui = vec![];
         let mut failed = None;
         while !self.tool_edit_pending()
             && let Some((n, input, view)) = self.held_input.pop_front()
         {
+            if let HeldInput::Pointer(ev) = &input
+                && self.held_hover.is_some_and(|hover| hover.ends_at(n, ev.kind))
+            {
+                self.held_hover = None;
+            }
             let r = match input {
                 HeldInput::Pointer(ev) => self.pointer_now(&ev, view).map(|mut r| {
                     if ev.kind == PointerKind::Down {
@@ -1586,11 +1610,25 @@ impl Session {
                 HeldInput::Key(key, mods) => self.tool_key_now(key, mods, view),
             };
             self.note_edit_start(n);
+            if self.held_hover.is_some_and(|hover| hover.moved.is_none()) && !self.pointer_held {
+                self.clear_tool_hover(view);
+            }
             match r {
                 Ok(r) => ui.extend(r),
                 // The input after it is still made, as it was when each event came on its own.
                 Err(e) => failed = failed.or(Some(e)),
             }
+        }
+        if let Some(HeldHover { moved: Some((ev, view)), .. }) = self.held_hover
+            && !self.pointer_held
+        {
+            match self.pointer_now(&ev, view) {
+                Ok(r) => ui.extend(r),
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        }
+        if self.held_input.is_empty() {
+            self.held_hover = None;
         }
         failed.map_or(Ok(ui), Err)
     }
@@ -1708,6 +1746,9 @@ impl Session {
             .collect();
         let mut keep = keep.into_iter();
         self.held_input.retain(|_| keep.next().unwrap_or(true));
+        if self.held_input.is_empty() {
+            self.held_hover = None;
+        }
         if held {
             return Ok(());
         }
@@ -2255,20 +2296,25 @@ impl Session {
         r
     }
 
+    /// Reports whether the last queued press or release is a press.
+    fn queued_pointer_held(&self) -> bool {
+        self.held_input.iter().rev().find_map(|(_, input, _)| match input {
+            HeldInput::Pointer(ev) if matches!(ev.kind, PointerKind::Down | PointerKind::Up) => Some(ev.kind),
+            _ => None,
+        }) == Some(PointerKind::Down)
+    }
+
     /// Drops the edit the active tool, or the tool Cmd lent the selection tool's drag away from,
     /// computes on another thread, with the input held for it. False when there is none, and while
     /// a press held for the edit is not released: Escape cancels that gesture once it is made.
     fn cancel_pending_edit(&mut self) -> bool {
-        let button = |input: &HeldInput| match input {
-            HeldInput::Pointer(ev) if matches!(ev.kind, PointerKind::Down | PointerKind::Up) => Some(ev.kind),
-            _ => None,
-        };
-        if self.held_input.iter().rev().find_map(|(_, input, _)| button(input)) == Some(PointerKind::Down) {
+        if self.queued_pointer_held() {
             return false;
         }
         let canceled = self.tool.cancel_edit() || self.lender.as_mut().is_some_and(|t| t.cancel_edit());
         if canceled {
             self.held_input.clear();
+            self.held_hover = None;
             self.edit_started_by = None;
         }
         canceled
@@ -2497,10 +2543,23 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.ime_caret(cx))
     }
 
-    /// The pointer stopped hovering for the active tool ([`vectorcraft_tools::Tool::hover_ended`]).
+    /// Ends the active tool's hover. Keeps it cleared on replay when held input has no unreleased press.
     pub fn tool_hover_ended(&mut self, view: ViewInfo) {
+        let kept = !self.held_input.is_empty() && !self.queued_pointer_held();
+        self.held_hover = kept.then_some(HeldHover { moved: None, next: self.input_count });
+        self.clear_tool_hover(view);
+    }
+
+    fn clear_tool_hover(&mut self, view: ViewInfo) {
         self.borrowed_handle_hover = None;
         self.with_tool_cx(view, |t, cx| t.hover_ended(cx));
+    }
+
+    /// Ends the hover on an automation `leave` when the button is up and no queued press is unreleased.
+    pub fn pointer_left(&mut self, view: ViewInfo) {
+        if !self.pointer_held && !self.queued_pointer_held() {
+            self.tool_hover_ended(view);
+        }
     }
 
     /// A press on the canvas went elsewhere ([`vectorcraft_tools::Tool::press_elsewhere`]).
@@ -2693,6 +2752,12 @@ impl Session {
     /// `Tool::pointer_ring`).
     pub fn tool_pointer_ring(&mut self, view: ViewInfo) -> Option<vectorcraft_tools::TipRing> {
         self.with_tool_cx(view, |t, cx| t.pointer_ring(cx))
+    }
+
+    /// The circle of the active tool's brush, drawn round the tool's own cursor (see
+    /// `Tool::pointer_circle`).
+    pub fn tool_pointer_circle(&mut self, view: ViewInfo) -> Option<vectorcraft_tools::BrushCircle> {
+        self.with_tool_cx(view, |t, cx| t.pointer_circle(cx))
     }
 
     /// The perspective grid's overlays: the grid, and the Plane Switching Widget with its Hide Grid

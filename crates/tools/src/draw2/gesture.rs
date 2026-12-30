@@ -1221,10 +1221,10 @@ impl GestureTool {
 
     /// The Blob Brush's or the Eraser's tip before and while painting, and where its center is: its
     /// outline `size` across at its angle and roundness (as the pen varies them while it erases or
-    /// paints, [`Self::tip_now`]), and the Paintbrush's Bristle tip under a pen that turns. Precise
-    /// cursors show only the crosshair, and smoothing and the Eraser's marquee show no tip.
+    /// paints, [`Self::tip_now`]), and the Paintbrush's Bristle tip under a pen that turns.
+    /// Smoothing and the Eraser's marquee show no tip.
     fn tip(&self, cx: &ToolContext) -> Option<(Point, TipRing)> {
-        let at = self.tip_at.filter(|_| !self.smoothing && !cx.precise_cursors)?;
+        let at = self.tip_at.filter(|_| !self.smoothing)?;
         if self.active && self.points.len() >= 2 && self.marquee_rect().is_some() {
             return None;
         }

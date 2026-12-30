@@ -57,7 +57,7 @@ const THUMBS: [(&str, ThumbSize, &str); 4] = [
 const FOOTER: [(Act, &str, &str); 5] = [
     (Act::Edit, "pencil", "Edit Original"),
     (Act::Update, "rotate-cw", "Update Link"),
-    (Act::GoTo, "zoom-in", "Go To Link"),
+    (Act::GoTo, "dc-go-to-link", "Go To Link"),
     (Act::Relink, "link", "Relink…"),
     (Act::BreakLink, "link-2-off", "Break Link"),
 ];

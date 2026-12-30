@@ -1,6 +1,6 @@
 use super::*;
 use craft_geom::{Point, Rect, Shape, shapes};
-use serde_json::json;
+use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, NodeId, SliceKind, SliceOptions, TextObject};
 
@@ -822,6 +822,52 @@ fn an_adjustment_recolors_the_fallback_faces_of_rendered_revolve() {
             }
         }
     }
+}
+
+/// Where the effects around an object give a Rendered solid its shaded faces, its adjustment recolors those
+/// faces, as it does for a solid that is shaded itself.
+#[test]
+fn an_adjustment_recolors_the_faces_that_effects_around_an_object_force() {
+    let solid = |params: Value, inverted: bool| {
+        let mut n = with_effects(blue_square(52, 100.0), &[(crate::EXTRUDE, params)]);
+        if inverted {
+            n.appearance.effects.push(fx(crate::addons::color::INVERT, json!({})));
+        }
+        n
+    };
+    let faces = |params: Value, inverted: bool| {
+        let baked = bake_isolated_document(&doc_with(solid(params, inverted)), &[true]).unwrap();
+        fill_and_stop_colors(&baked).iter().map(Color::to_hex).collect::<Vec<_>>()
+    };
+    let rendered = || json!({"depth": 10, "rotateY": 30, "render": {"mode": "rendered", "quality": "low"}});
+    let shaded = || json!({"depth": 10, "rotateY": 30});
+    let plain = faces(rendered(), false);
+    assert!(plain.len() > 1, "{plain:?}");
+    assert_eq!(plain, faces(shaded(), false), "the same faces");
+    let inverted = faces(rendered(), true);
+    assert_eq!(inverted, faces(shaded(), true));
+    assert_ne!(inverted, plain);
+}
+
+/// The copies of an instance's image are counted as they are made: doubled in size each time, 64 of them
+/// stop where they are out of reach, so the group keeps the instance. Without the art or with copies that
+/// all stay in reach there are too many.
+#[test]
+fn copies_out_of_reach_do_not_count_as_images_of_an_instance() {
+    let mark = Node::new(NodeId(52), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
+    let group = |params: Value| {
+        let member = with_effects(mark.clone(), &[(crate::RASTERIZE, json!({})), ("distort.transform", params)]);
+        let effects = [("distort.transform", json!({"moveH": 30.0})), (crate::addons::color::INVERT, json!({}))];
+        with_effects(Node::group(NodeId(50), vec![Arc::new(member)]), &effects)
+    };
+    let (growing, moving) = (group(json!({"copies": 64, "scaleH": 200, "scaleV": 200})), group(json!({"copies": 64, "moveH": 1.0})));
+    let mut d = doc_with(growing.clone());
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art: Arc::new(blue_square(60, 10.0)), dynamic: false });
+    let answers = [&growing, &moving].map(|n| [Some(&d), None].map(|d| adjusts_evaluated_art(d, n)));
+    assert_eq!(answers, [[false, true], [true, true]]);
+    assert!(crate::adjust::moves_placed_instances(Some(&d), &growing));
+    let drawn = crate::drawn_container(Some(&d), &growing).unwrap();
+    assert!(matches!(drawn.children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }), "the canvas keeps the instance");
 }
 
 /// An image makes no solids and no bevel facets, so its 3D effect or Vector Bevel leaves it to be recolored
@@ -3999,6 +4045,65 @@ fn in_groups(id: u64, levels: u64, leaf: Node) -> Node {
     (0..levels).fold(leaf, |n, i| Node::group(NodeId(id + i), vec![Arc::new(n)]))
 }
 
+/// Run `f` on a thread with a stack of `bytes`, and give what it returns.
+fn with_stack<T: Send>(bytes: usize, f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let thread = std::thread::Builder::new().stack_size(bytes).spawn_scoped(s, f).unwrap();
+        thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// `d`'s objects of kind `is`, in its layers and the opacity masks there.
+fn count_drawn(d: &Document, is: fn(&NodeKind) -> bool) -> usize {
+    fn count(n: &Node, is: fn(&NodeKind) -> bool) -> usize {
+        let mask = n.extras().mask.as_ref().map_or(0, |m| count(&m.art, is));
+        usize::from(is(&n.kind)) + mask + n.children().into_iter().flatten().map(|c| count(c, is)).sum::<usize>()
+    }
+    d.layers.iter().map(|l| count(l, is)).sum()
+}
+
+/// The deepest document that can be drawn is baked in the 1 MB of stack that the main thread has on Windows,
+/// half of what a test's thread has: each object around another one keeps its frames on the stack.
+#[test]
+fn placing_symbols_down_to_the_drawn_depth_fits_a_small_stack() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::depth::{DrawnHeights, MAX_DRAWN_DEPTH};
+    let plain = |id: u64, n: Node| in_groups(id, 1, n);
+    let painted = |id: u64, n: Node| {
+        let mut group = in_groups(id, 1, n);
+        group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        group
+    };
+    let masked = |id: u64, n: Node| masked_square(id, n, false);
+    let as_it_is = |_: u64, n: Node| n;
+    let reshaped = |_: u64, mut n: Node| {
+        n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+        n
+    };
+    type Around<'a> = &'a dyn Fn(u64, Node) -> Node;
+    // What is around each object in the symbols, and what becomes of each instance there.
+    let cases: [(&str, Around, Around); 4] = [
+        ("groups", &plain, &as_it_is),
+        ("groups with a fill of their own", &painted, &as_it_is),
+        ("opacity masks", &masked, &as_it_is),
+        ("groups and reshaped instances", &plain, &reshaped),
+    ];
+    for (what, around, placed) in cases {
+        // The instance on the layer is 2 deep, A to D each hold the next 31 objects down, and E holds 2:
+        // 2 + 4 × 31 + 2 = MAX_DRAWN_DEPTH.
+        let mut d = doc_with(placed(900, instance(900, "A", Affine::IDENTITY)));
+        for (i, (name, next)) in [("A", "B"), ("B", "C"), ("C", "D"), ("D", "E")].into_iter().enumerate() {
+            let base = 1000 * (i as u64 + 1);
+            let art = (0..30).fold(placed(base + 100, instance(base + 100, next, Affine::IDENTITY)), |n, i| around(base + i, n));
+            add_symbol(&mut d, name, art);
+        }
+        add_symbol(&mut d, "E", in_groups(5000, 1, moved_square(5100)));
+        assert_eq!(DrawnHeights::of(&d).deepest(&d.layers[0], 1), MAX_DRAWN_DEPTH, "{what}");
+        let out = with_stack(1 << 20, || bake_document_placing_symbols(&d, true, ALL).unwrap());
+        assert_eq!(count_drawn(&out, |kind| matches!(kind, NodeKind::SymbolInstance { .. })), 0, "{what}: every instance is placed");
+    }
+}
+
 /// Placed art is drawn no deeper than the document may draw: an instance whose art's effects add
 /// a level past it stays an instance, and the instances around it are placed.
 #[test]
@@ -7035,6 +7140,51 @@ fn blend_steps_past_the_copy_limit_give_way_to_the_copies_of_the_keys() {
     assert_eq!(baked(own - 1), (Some(false), 1, 0, true), "room for no copy");
     let (first, lost, _, left_out) = baked(usize::MAX);
     assert_eq!((first, lost, left_out), (None, 0, false), "room for everything");
+}
+
+/// A bake that runs again because an effect was left incomplete starts from the copies counted before it: a
+/// copy that just fits stays. So it is in two bakes one after another, and what an earlier object holds stays.
+#[test]
+fn a_bake_that_runs_again_counts_its_copies_once() {
+    let object = |id: u64| {
+        let mut n = with_effects(blue_square(id, 10.0), &[("distort.transform", json!({"moveV": 60, "copies": 1}))]);
+        n.appearance.effects.insert(0, fx("plugin.test.effects.absent", json!({})));
+        n
+    };
+    let own = vectorcraft_doc::live::own_anchors(&object(820));
+    let mut d = doc_with(object(820));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, object(830)).unwrap();
+    let copied = |limit: usize| {
+        let bake = || crate::counting_incomplete_bakes(|| bake(&d, None).unwrap());
+        let (out, copies) = with_copied_anchor_limit(limit, bake);
+        let tall = [820, 830].map(|id| out.node(NodeId(id)).unwrap().geometric_bounds().unwrap().height() > 60.0);
+        (tall, copies.anchors, copies.left_out)
+    };
+    assert_eq!(copied(2 * own), ([true; 2], 2 * own, false), "room for both copies");
+    assert_eq!(copied(own), ([true, false], own, true), "room for one");
+    let ((), copies) = with_copied_anchor_limit(2 * own, || {
+        let first = doc_with(object(840));
+        drop(bake(&first, None));
+        crate::counting_incomplete_bakes(|| drop(bake(&doc_with(object(820)), None)));
+    });
+    assert_eq!((copies.anchors, copies.left_out), (2 * own, false), "beside an object baked before");
+}
+
+/// An incomplete effect in an opacity mask is reported by an export that writes masks, and not by one that
+/// leaves them out. On the page both report it. The effect is in the art of a symbol.
+#[test]
+fn an_incomplete_effect_in_a_mask_counts_for_exports_with_masks() {
+    let lost = with_effects(blue_square(910, 10.0), &[("plugin.test.effects.absent", json!({}))]);
+    let instance = Node::new(NodeId(920), NodeKind::SymbolInstance { symbol: "Lost".into(), xf: Default::default() });
+    let mask = vectorcraft_doc::OpacityMask::new(instance.clone(), true);
+    let masked = blue_square(900, 10.0).with_mask(Some(Box::new(mask)));
+    let reports = [masked, instance].map(|n| {
+        let mut d = doc_with(n);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Lost".into(), art: Arc::new(lost.clone()), dynamic: false });
+        [true, false].map(|masks| leaves_effect_incomplete(&d, WrittenLayers { masks, ..Default::default() }))
+    });
+    assert_eq!(reports, [[true, false], [true, true]], "in the mask, on the page");
 }
 
 /// Blends whose steps give way to the copies of their keys leave later objects the rest of the limit:

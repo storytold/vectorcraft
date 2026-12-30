@@ -379,6 +379,8 @@ struct App {
     explorer_icons: windows_explorer_icons::Mirror,
     /// When this frame's input hook started, for the hang report's frame times (`hang_watch`).
     frame_start: Option<std::time::Instant>,
+    /// Times the drawing after a frame with input, for the hang report (`hang_watch`).
+    drawing: vectorcraft_ui_egui::hang_beacon::Drawing,
     /// The shortest time between the starts of two frames, while the window presents without vsync
     /// ([`presentation::min_frame_interval`]).
     min_frame: Option<std::time::Duration>,
@@ -1220,6 +1222,7 @@ fn main() -> std::process::ExitCode {
                 let mut session = Session::new();
                 // Copy offers other apps an EMF where the system clipboard carries one.
                 session.clipboard_metafile = clipboard::CARRIES_METAFILES;
+                session.use_print_region(&craft::i18n::Region::system());
                 // The profiles loaded before come back before the preferences name any of them.
                 prefs_dir::attach_profile_store(&mut session);
                 // Then Edit › Color Settings, which may name one of those profiles.
@@ -1461,6 +1464,7 @@ fn main() -> std::process::ExitCode {
                     #[cfg(windows)]
                     explorer_icons: Default::default(),
                     frame_start: None,
+                    drawing: Default::default(),
                     min_frame,
                     last_frame_began: None,
                     wayland_pen,

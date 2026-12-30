@@ -143,6 +143,15 @@ fn is_four(n: &u32) -> bool {
     *n == 4
 }
 
+/// The start and end angles, in degrees, of the cut a shape gets when its own angles leave no gap.
+pub const DEFAULT_CUT: (f64, f64) = (0.0, 270.0);
+
+/// Returns whether the angles in degrees point in the same direction within tolerance.
+pub fn spans_full_turn((start, end): (f64, f64)) -> bool {
+    let gap = (end.rem_euclid(360.0) - start.rem_euclid(360.0)).abs();
+    gap.min(360.0 - gap) < 1e-9
+}
+
 /// Parse an [`EllipseMode`] from a command or tool option string (`"slice"`/`"pie"`, `"arc"`/`"open"`,
 /// `"chord"`, `"whole"`/`"full"`/`"closed"`).
 pub fn parse_arc_mode(s: &str) -> Option<EllipseMode> {
@@ -629,6 +638,13 @@ impl CustomShape {
         Self::read_shape(n, false)
     }
 
+    /// Forget the cut that the whole ellipse stored on `n` keeps, after the pie angles of its live shape are edited.
+    pub fn forget_kept_cut(n: &mut Node) {
+        if matches!(Self::stored(n), Some(Stored { shape: CustomShape::Ellipse { arc_mode: EllipseMode::Whole, .. }, .. })) {
+            n.edit_attrs(|a| a.data.retain(|(k, _)| k != KEY));
+        }
+    }
+
     /// Note that the anchors of `n` are edited, before its live shape goes, so that its stored or
     /// live shape is not read any more. An edit can be as small as a snap to the pixel grid, or
     /// turn a triangle into its mirror image, which the outline alone does not show
@@ -911,6 +927,7 @@ impl Default for Box3dTool {
 }
 
 impl Box3dTool {
+    /// Builds the drawing command and its parameters from the drag and the current tool options.
     pub fn command_at(&self, start: Point, p: Point, m: Mods, base: f64) -> (String, Value) {
         let mut out = match self.shape {
             "rectangle" => {
@@ -984,13 +1001,12 @@ impl Box3dTool {
                 return ("addon.shapes.box3d".into(), v);
             }
         };
-        if matches!(self.shape, "rectangle" | "ellipse" | "polygon" | "star") {
-            let span = (self.arc_end - self.arc_start).rem_euclid(360.0);
-            if self.arc_mode != "whole" || (span > 1e-4 && (span - 360.0).abs() > 1e-4) {
-                out.1["startAngle"] = json!(self.arc_start);
-                out.1["endAngle"] = json!(self.arc_end);
-                out.1["arcMode"] = json!(self.arc_mode);
-            }
+        if matches!(self.shape, "rectangle" | "ellipse" | "polygon" | "star")
+            && (self.arc_mode != "whole" || !spans_full_turn((self.arc_start, self.arc_end)))
+        {
+            out.1["startAngle"] = json!(self.arc_start);
+            out.1["endAngle"] = json!(self.arc_end);
+            out.1["arcMode"] = json!(self.arc_mode);
         }
         out
     }
@@ -1270,6 +1286,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_turn_compares_angles_modulo_360() {
+        assert!(spans_full_turn((1e20, 280.0)));
+        assert!(spans_full_turn((-90.0, 630.0)));
+        assert!(!spans_full_turn((1e20, 281.0)));
+    }
+
+    #[test]
     fn a_recognizable_star_with_invalid_metadata_is_not_live() {
         let path = shapes::star(Point::new(50.0, 50.0), 40.0, 20.0, 5, 0.0);
         let mut node = Node::path(vectorcraft_doc::NodeId(1), path, Default::default());
@@ -1297,6 +1320,23 @@ mod tests {
         assert!(tool.overlays(&context).is_empty());
         tool.pointer(&context, &hover);
         assert!(!tool.overlays(&context).is_empty());
+    }
+
+    /// A whole shape is drawn with the angles the tool keeps for the next cut, and without any when they leave no gap.
+    #[test]
+    fn a_whole_shape_is_drawn_with_the_angles_of_the_tools_cut() {
+        for (start, end, mode, kept) in
+            [(0.0, 359.99995, "whole", true), (0.0, 200.0, "whole", true), (0.0, 360.0, "whole", false), (40.0, 40.0, "arc", true)]
+        {
+            let mut tool = Box3dTool::default();
+            for (key, value) in [("shape", json!("ellipse")), ("arcStart", json!(start)), ("arcEnd", json!(end)), ("arcMode", json!(mode))] {
+                tool.set_option(key, &value);
+            }
+            let (_, params) = tool.command_at(Point::ZERO, Point::new(80.0, 60.0), Mods::default(), 0.0);
+            let drawn = kept.then(|| (json!(start), json!(end), json!(mode)));
+            let got = params.get("arcMode").map(|mode| (params["startAngle"].clone(), params["endAngle"].clone(), mode.clone()));
+            assert_eq!(got, drawn, "{mode} ({start}, {end})");
+        }
     }
 
     #[test]

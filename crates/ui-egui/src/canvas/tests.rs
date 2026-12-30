@@ -5868,6 +5868,7 @@ fn the_render_worker_waits_for_a_frame_only_as_long_as_asked() {
 
     w.pending = Some(job.key.clone());
     done_tx.send(finished(&job)).unwrap();
+    // test-lint: allow short-limit the frame is in the channel before the wait starts, so the wait takes it at once
     assert_eq!(w.wait(super::raster::FIRST_FRAME_GRACE).map(|d| d.key), Some(job.key.clone()), "finished before the wait");
     assert!(w.pending.is_none());
 

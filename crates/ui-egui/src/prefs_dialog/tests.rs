@@ -2727,13 +2727,6 @@ fn preferences_footer_steps_through_the_categories() {
 
 /// The texts one frame of the whole app paints.
 fn painted_texts(a: &mut VectorcraftApp) -> Vec<String> {
-    fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
-        match shape {
-            egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
-            _ => {}
-        }
-    }
     let ctx = a.ui_ctx.clone().expect("a window context");
     let raw = egui::RawInput {
         time: Some(ctx.input(|i| i.time) + 0.1),
@@ -2742,9 +2735,7 @@ fn painted_texts(a: &mut VectorcraftApp) -> Vec<String> {
         ..Default::default()
     };
     let out = crate::testing::app_frame(a, &ctx, raw);
-    let mut texts = Vec::new();
-    out.shapes.iter().for_each(|s| collect(&s.shape, &mut texts));
-    texts
+    crate::testing::labels::text_shapes(&out).into_iter().map(|(text, _)| text.galley.text().to_string()).collect()
 }
 
 /// The four folder rows, each with its page and its label.

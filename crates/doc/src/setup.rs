@@ -110,11 +110,13 @@ pub struct QuoteContext {
     pub opens: bool,
     /// Has an opening single quote of this paragraph no closing one yet?
     pub in_single: bool,
+    /// Has an opening double quote inside that single quotation no closing one yet?
+    pub double_inside: bool,
 }
 
 impl Default for QuoteContext {
     fn default() -> Self {
-        Self { chars: [None; 4], opens: true, in_single: false }
+        Self { chars: [None; 4], opens: true, in_single: false, double_inside: false }
     }
 }
 
@@ -158,12 +160,23 @@ impl Quotes {
 
     /// Add `c`, the next character of the text, to `before`. A quote opens after whitespace, an
     /// opening bracket, a dash and another opening quote. A character that is both an opening and a
-    /// closing quote is an opening one where a quote opens.
+    /// closing quote is an opening one where a quote opens. One that both kinds of quotes use closes the
+    /// double quotation inside a single one first.
     pub fn read(&self, c: char, before: &mut QuoteContext) {
         let text_starts = c.is_whitespace() || matches!(c, '(' | '[' | '{' | '—' | '–');
         let opening = c == self.double[0] || c == self.single[0];
         let closing = c == self.double[1] || c == self.single[1];
-        before.in_single = c != '\n' && if c == self.single[0] { before.opens } else { before.in_single && c != self.single[1] };
+        if c == '\n' {
+            (before.in_single, before.double_inside) = (false, false);
+        } else if before.opens && before.in_single && c == self.double[0] {
+            before.double_inside = true;
+        } else if !before.opens && before.double_inside && c == self.double[1] {
+            before.double_inside = false;
+        } else if c == self.single[0] {
+            (before.in_single, before.double_inside) = (before.opens, false);
+        } else if c == self.single[1] {
+            (before.in_single, before.double_inside) = (false, false);
+        }
         before.opens = text_starts || (opening && (!closing || before.opens));
         before.push(c);
     }
@@ -648,7 +661,7 @@ mod tests {
         let german = language_quotes("german").unwrap();
         let mut before = context(german, "(");
         assert_eq!(german.apply("\"a\"", &mut before, None), "„a“");
-        assert_eq!(before, QuoteContext { chars: ['(', '„', 'a', '“'].map(Some), opens: false, in_single: false });
+        assert_eq!(before, QuoteContext { chars: ['(', '„', 'a', '“'].map(Some), opens: false, ..QuoteContext::default() });
         // Serbian closes high (”), with ’ on both sides of an inner quote; Croatian as German.
         for name in ["Serbian: Cyrillic", "Serbian: Latin"] {
             assert_eq!(quoted(language_quotes(name).unwrap(), "\"a 'b' c\""), "„a ’b’ c”", "{name}");
@@ -792,6 +805,25 @@ mod tests {
         }
         // Straight single quotes stay straight.
         assert_eq!(quoted(Quotes { single: ['\'', '\''], ..greek }, "απ' όλα"), "απ' όλα");
+    }
+
+    /// A double quotation inside a single one ends with a character that can also be a single quote. The
+    /// single quotation goes on after it, so a letter at its end is not a word that lost its vowel.
+    #[test]
+    fn a_double_quotation_inside_a_single_one_leaves_it_open() {
+        for (double, single, expected) in [
+            (['„', '“'], ['“', '”'], "“a „b“ σ”"),
+            (['„', '”'], ['“', '”'], "“a „b” σ”"),
+            (['«', '»'], ['«', '»'], "«a «b» σ»"),
+            (['»', '«'], ['«', '»'], "«a »b« σ»"),
+            (['«', '»'], ['“', '”'], "“a «b» σ”"),
+        ] {
+            assert_eq!(quoted(Quotes { double, single }, "'a \"b\" σ'"), expected);
+        }
+        // The single quotation ends with its line, and a word after it keeps its apostrophe.
+        let quotes = Quotes { double: ['„', '“'], single: ['“', '”'] };
+        assert_eq!(quoted(quotes, "'a \"b\nσ' αυτό"), "“a „b\nσ’ αυτό");
+        assert_eq!(quoted(quotes, "'a \"b\" c' σ' αυτό"), "“a „b“ c” σ’ αυτό");
     }
 
     /// Document Setup's quote menus offer the quotes of a language, also single quotes that other

@@ -1462,18 +1462,21 @@ impl StrokeLayer {
             Some(true) => {}
         }
         let Some(inside) = self.open_side(bp) else { return true };
-        let on_side = fill_contains(bp, rule, p) == inside;
         // The edges of the fill near `p` cut off what the caps paint past them.
-        let edges = edges_near(bp, p, tol);
-        if edges.is_empty() {
+        let side = SideNear::new(bp, rule, (p, tol), inside);
+        let on_side = side.in_fill == inside;
+        if side.edges.is_empty() {
             return on_side;
         }
-        if edges.len() > MOST_EDGES_BESIDE || tol <= crate::stroke_geometry::PROBE_TOL || on_side && painted(0.0) == Some(true) {
+        if side.edges.len() > MOST_EDGES_BESIDE || tol <= crate::stroke_geometry::PROBE_TOL {
+            return side.near_side(bp, rule, tol);
+        }
+        if on_side && painted(0.0) == Some(true) {
             return true;
         }
         let corner = |k: u32| p + Vec2::from_angle(std::f64::consts::TAU * f64::from(k) / f64::from(SIDES)) * tol;
         let mut around =
-            (0..SIDES).map(|k| Line::new(corner(k), corner(k + 1))).chain(edges.iter().filter_map(|(edge, t)| line_beside(edge, *t, p, tol)));
+            (0..SIDES).map(|k| Line::new(corner(k), corner(k + 1))).chain(side.edges.iter().filter_map(|(edge, t)| line_beside(edge, *t, p, tol)));
         around.any(|line| self.dash_cap_hits_segment(bp, rule, line))
     }
 
@@ -3834,6 +3837,28 @@ mod tests {
         });
         for (x, painted) in [(8.0, true), (5.0, true), (-0.5, true), (-2.0, false), (-8.0, false)] {
             assert_eq!(st.hits(&bp, FillRule::NonZero, Point::new(x, 44.0), 1.0), painted, "at {x}");
+        }
+    }
+
+    /// Past the limit on edges tested one by one, the cap of a dash needs a nearby side of the fill that the
+    /// stroke is kept on: open lines without an area have none for an inside stroke, and are all outside for
+    /// an outside one.
+    #[test]
+    fn dash_caps_near_many_edges_show_on_the_painted_side_only() {
+        let mut bp = BezPath::new();
+        for k in 0..9 {
+            let y = f64::from(k) / 10.0;
+            bp.extend(polyline(&[(0.0, y), (100.0, y)]).elements().iter().copied());
+        }
+        bp.extend(closed_polyline(&[(200.0, 200.0)]).elements().iter().copied());
+        let (p, tol) = (Point::new(-5.0, 1.0), 6.0);
+        assert!(edges_near(&bp, p, tol).len() > MOST_EDGES_BESIDE);
+        for (align, painted) in [(StrokeAlign::Inside, false), (StrokeAlign::Outside, true)] {
+            let st = stroke(10.0, |s| {
+                (s.cap, s.align) = (LineCap::Square, align);
+                s.dash = Some(Dash { pattern: vec![10.0, 10.0], offset: 0.0, align_corners: false });
+            });
+            assert_eq!(st.hits(&bp, FillRule::NonZero, p, tol), painted, "{align:?}");
         }
     }
 

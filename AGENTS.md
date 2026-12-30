@@ -77,7 +77,7 @@ VectorCraft is an open-source, Rust-native vector illustration app (Illustrator-
 ### Checks
 For the crates you changed: `cargo fmt`, `cargo clippy -p <crate> --all-targets`, `cargo xtask test` or `cargo nextest run -p <crate>`. Repository-wide steps when they apply: `cargo xtask assets`, `cargo xtask brands`, `cargo xtask layers`, `cargo xtask wasm`. `cargo xtask ci` runs all of them. Workspace lints (`unsafe_code = "deny"`, no `unwrap`/`expect`/`panic!` outside tests) are in `Cargo.toml`.
 
-A push to a pull request starts only the lint and other short checks. The builds and tests start when a person with triage access adds the label `run-ci` (or `full-ci`, for every crate), after every review thread is resolved ([When CI runs](docs/development.md#when-ci-runs)). So resolve each thread you have answered, and do not wait for tests that nobody has started.
+A push to a pull request starts the lint, the [light tests](docs/development.md#light-tests) of the crates it changes and other short checks. Fix a light test that fails. The other builds and the full tests start when a person with triage access adds the label `run-ci` (or `full-ci`, for every crate), after every review thread is resolved ([When CI runs](docs/development.md#when-ci-runs)). So resolve each thread you have answered, and do not wait for tests that nobody has started.
 
 ### Paths and conventions
 - Finder previews: macOS API bindings in `apps/vectorcraft-ql/src/mac/` and the local `apps/vectorcraft-ql/examples/ql_probe.rs` client may allow `unsafe_code` within their macOS modules. The shared preview reader forbids unsafe code.

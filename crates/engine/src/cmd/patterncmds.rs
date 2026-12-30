@@ -1890,7 +1890,7 @@ mod expansion_tests {
         let options = vectorcraft_flatten::FlattenOptions { text_to_outlines: true, ..Default::default() };
         let mut placed = HashSet::new();
         let mut work = RepeatExpansion::new(&mut placed);
-        let copies = vectorcraft_flatten::place_selected_repeat_sources(&mut doc, vec![text_id], &options, &mut work).unwrap();
+        let copies = vectorcraft_flatten::place_selected_repeat_sources(&mut doc, vec![text_id], &mut vec![], &options, &mut work).unwrap();
         let mut instances = vec![];
         let envelope = doc.node(envelope_id).unwrap();
         envelope.walk(&mut |n| {

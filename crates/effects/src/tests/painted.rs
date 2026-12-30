@@ -719,6 +719,23 @@ fn a_compound_shapes_refused_painted_effect_is_deferred_at_its_place() {
     vectorcraft_plugins::registry::remove(id);
 }
 
+/// A 3D effect on a group builds from the recolored colors of its members, and an effect after the color
+/// adjustment of a member keeps its place in the list of that member.
+#[test]
+fn a_solid_of_an_adjusted_member_lists_a_deferred_effect_at_its_place() {
+    let id = "test.effects.soliddeferred";
+    install_painting(id, &json!({"objects": "none"}));
+    let mut member = Node::path(NodeId(2), square_at(0.0), green());
+    member.appearance.effects = vec![visible(crate::addons::color::INVERT, json!({})), visible(&format!("plugin.{id}"), json!({}))];
+    let group = grouped(vec![member], visible(crate::EXTRUDE, json!({"depth": 10})));
+    let deferrals = vectorcraft_plugins::deferred::Deferrals::new();
+    assert!(deferrals.view(|| crate::solid_art(&group)).is_some());
+    let mut stages: Vec<_> = deferrals.list().into_iter().map(|d| d.stage).collect();
+    stages.dedup();
+    assert_eq!(stages, [vectorcraft_plugins::deferred::Stage { object: 2, effect: 1, item: None }]);
+    vectorcraft_plugins::registry::remove(id);
+}
+
 /// A group's painting plug-in leaves an image with an effect of its own, the frame it is drawn in and
 /// the shape its fill paints as they are, and paints the paths beside it.
 #[test]

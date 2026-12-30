@@ -1159,6 +1159,32 @@ fn a_blend_mode_that_stays_in_an_object_that_svg_isolates_is_reported() {
     }
 }
 
+/// A half-opaque path whose fill has Multiply and is fully transparent loses nothing under its stroke. The
+/// stroke's own blend mode, the only one that shows, goes on the path, and the file draws as the canvas does.
+#[test]
+fn a_blend_mode_on_fully_transparent_paint_is_not_reported() {
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for (stroke_blend, want) in [(BlendMode::Normal, [128, 255, 128]), (BlendMode::Multiply, [128, 255, 0])] {
+        let mut d = Document::new(20.0, 20.0);
+        let (yellow, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]));
+        multiply_fills(&mut top);
+        top.appearance.fill_mut().unwrap().opacity = 0.0;
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb8(0, 255, 255)), 40.0);
+        stroke.blend = stroke_blend;
+        top.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        top.opacity = 0.5;
+        add(&mut d, yellow);
+        add(&mut d, top);
+        let (warnings, svg) = lost_blends(&d);
+        assert_eq!(warnings, Vec::<String>::new(), "stroke {stroke_blend:?}: {svg}");
+        let back = vectorcraft_svg::import(&svg).unwrap();
+        for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 20, 20)), ("reopened", render_artboard(&back))] {
+            let got = image.over_white(10, 10);
+            assert!(within(got, want, 3), "stroke {stroke_blend:?}, {what}: {got:?}, want {want:?}\n{svg}");
+        }
+    }
+}
+
 /// `n` with Multiply and `effects` on its lowest fill or stroke.
 fn multiply_with_effects(mut n: Node, effects: &[vectorcraft_doc::Effect]) -> Node {
     let item = &mut n.appearance.items[0];
@@ -1270,6 +1296,13 @@ fn shadowed_object(d: &mut Document, case: &str, effect: Effect) -> Node {
             let NodeKind::Text(t) = &mut object.kind else { panic!("type") };
             t.runs.iter_mut().for_each(|run| run.style.fill = Paint::None);
         }
+        "empty type" | "empty type in a painted frame" => {
+            let mut t = type_painted_as(d, r, &yellow, case != "empty type");
+            t.appearance = object.appearance.clone();
+            object = t;
+            let NodeKind::Text(t) = &mut object.kind else { panic!("type") };
+            t.runs.iter_mut().for_each(|run| run.text.clear());
+        }
         "only member of an isolated group" => object = Node::group(d.alloc_id(), vec![object.into()]),
         "member of an isolated knockout group" => {
             object = Node::group(d.alloc_id(), vec![yellow.into(), object.into()]);
@@ -1304,6 +1337,8 @@ fn a_blending_fill_with_a_shadow_of_its_own_is_reported() {
         ("isolated instance of a type frame", drop_shadow(), false),
         ("member of an isolated knockout group", drop_shadow(), false),
         ("path without points", drop_shadow(), false),
+        ("empty type", drop_shadow(), false),
+        ("empty type in a painted frame", drop_shadow(), true),
         ("fill", drop_shadow(), true),
         ("fill", effect("stylize.outerGlow"), true),
         ("fill", effect("stylize.innerGlow"), true),

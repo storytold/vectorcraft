@@ -2968,12 +2968,15 @@ mod tests {
             assert_eq!(load_info(bytes).unwrap().1.version, 5);
         }
         assert_eq!(load_info(&save_with(&d, &SaveOptions { version: 6, ..SaveOptions::default() }).unwrap()).unwrap().1.version, 6);
-        assert!(matches!(save_with(&d, &SaveOptions { version: 7, ..SaveOptions::default() }), Err(FormatError::BadVersion(7))));
+        let next = VERSION + 1;
+        let too_new = |found: Option<FormatError>| matches!(found, Some(FormatError::TooNew(version)) if version == next);
+        let refused = save_with(&d, &SaveOptions { version: next, ..SaveOptions::default() });
+        assert!(matches!(refused, Err(FormatError::BadVersion(version)) if version == next));
 
         let mut v: serde_json::Value = serde_json::from_slice(&compact).unwrap();
         let array = |version: u32| serde_json::to_vec(&serde_json::json!(["vectorcraft", version, v["document"]])).unwrap();
         assert!(load(&array(5)).is_ok());
-        assert!(matches!(load(&array(7)), Err(FormatError::TooNew(7))));
+        assert!(too_new(load(&array(next)).err()));
         let infinite_array = array(6);
         v["version"] = 6.into();
         let infinite = serde_json::to_vec(&v).unwrap();
@@ -2984,10 +2987,10 @@ mod tests {
             assert_eq!(load_info(bytes).unwrap().1.version, 6);
             assert!(preview_checked(bytes).is_ok());
         }
-        v["version"] = 7.into();
+        v["version"] = next.into();
         let newer = serde_json::to_vec(&v).unwrap();
-        assert!(matches!(load(&newer), Err(FormatError::TooNew(7))));
-        assert!(matches!(preview_checked(&newer), Err(FormatError::TooNew(7))));
+        assert!(too_new(load(&newer).err()));
+        assert!(too_new(preview_checked(&newer).err()));
     }
 
     #[test]

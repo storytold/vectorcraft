@@ -39,6 +39,9 @@ fn add_warning(fields: &mut serde_json::Map<String, Value>, warning: &str) -> bo
     true
 }
 
+/// The keys whose noted value replaces the one the params give ([`Session::note_journal`]).
+const NOTE_WINS: [&str; 9] = ["defaultsOnly", "editing", "commands", "with", "follow", "meshPoints", "kerning", "kerningBefore", "story"];
+
 /// A command's result `r` with the warnings of the edits it made and of the previews that settling
 /// an interaction applied before it ran: `previewWarning` holds them joined. When the command gives no warning of its own,
 /// `warning` holds them too and `warningDetails` lists each one, so the status bar shows the command's own warning when
@@ -622,6 +625,9 @@ impl Session {
             })
             .map(|d| (d.selection.clone(), self.paint.clone()));
         let run = |s: &mut Session| {
+            // A step of an action takes the text that is selected now.
+            let on_selection = cmd::type_selection::resolved(s, id, run_params)?;
+            let run_params = on_selection.as_ref().unwrap_or(run_params);
             if let Some(ids) = &select_first {
                 s.execute("select.set", &serde_json::json!({ "ids": ids }))?;
             }
@@ -735,7 +741,7 @@ impl Session {
                 self.note_entry_art(&art_before, art_from);
                 // The Action Studio list records what the journal records, into the document
                 // the command leaves in front, bound to this exact journal entry slot.
-                let live = self.record_action_studio_after(id, &p, stroke_before, cmd::actionstudio::stroke_art(id, &r));
+                let live = self.record_action_studio_after(id, &p, stroke_before, cmd::actionstudio::stroke_art(id, &r), &art_before, Vec::new());
                 self.keep_take_back(live);
             }
         }
@@ -778,7 +784,7 @@ impl Session {
 
     /// Record `key: value` in the running top-level command's journal entry (or its interaction's
     /// preview, or its step in a batch) unless its params give `key`. A null gives nothing, and
-    /// noted `defaultsOnly`, `editing`, `commands` and `with` replace the params' own values.
+    /// a noted key of [`NOTE_WINS`] replaces the params' own value.
     pub fn note_journal(&mut self, key: &str, value: Value) {
         if self.depth == self.note_depth {
             self.journal_note.insert(key.to_string(), value);
@@ -922,7 +928,7 @@ impl Session {
     /// commands, which are not journaled anyway. Returns the take-back target bound to the
     /// journal slot.
     pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
-        self.record_action_studio_after(id, params, self.action_studio_stroke_selection(id), None)
+        self.record_action_studio_after(id, params, self.action_studio_stroke_selection(id), None, &[], Vec::new())
     }
 
     /// Capture the newest stroke's selection before the top-level command `id` runs.
@@ -934,13 +940,17 @@ impl Session {
         StrokeSelectionSnapshot::capture(st, &st.doc, &st.selection, id)
     }
 
-    /// Record a command with its starting stroke selection and any art it drew.
+    /// Record a command with its starting stroke selection and any art it drew. `art_before` holds the
+    /// next object ids from before it ran, and is empty when they are not known. `steps_made` is the
+    /// type that the steps of a `command.batch` made, for [`Session::made_with_type`].
     pub(crate) fn record_action_studio_after(
         &mut self,
         id: &str,
         params: &Value,
         stroke_before: Option<StrokeSelectionSnapshot>,
         stroke_art: Option<NodeId>,
+        art_before: &[crate::action_art::NextId],
+        steps_made: Vec<vectorcraft_doc::MadeArt>,
     ) -> Option<crate::journal::LiveTakeBack> {
         let is_xform = matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform" | "command.batch");
         if !self.action_studio_recording() || id.starts_with("actionStudio.") || Self::action_studio_silent(id) {
@@ -1058,9 +1068,10 @@ impl Session {
             prev_tb.undo(st);
         }
         let label = crate::cmd::find_command(rec_id).map(|spec| spec.label)?;
+        let made = self.made_with_type(id, params, art_before, steps_made);
         let st = self.active_mut()?;
         let ran_on_stroke = replaced_link.or_else(|| stroke_before.and_then(|snapshot| snapshot.entry_for(st, rec_id, &recorded_params)));
-        st.record_live_entry(label, rec_id, recorded_params, ran_on_stroke, stroke_art.filter(|_| unselected))
+        st.record_live_entry(label, rec_id, recorded_params, ran_on_stroke, stroke_art.filter(|_| unselected), made)
     }
 
     /// Whether `params` hold a non-empty PDF password anywhere in them (`openPassword`,
@@ -1145,6 +1156,7 @@ impl Session {
     /// The journal from entry `start` on, as an action records it: without the params that only
     /// pin a replay to the original run ([`REPLAY_ONLY`]) or skip file output already written before a save.
     /// Omit preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
+    /// A step on the Type tool's selection leaves its text out ([`cmd::type_selection`]).
     /// A step that names only art that earlier steps made while the journal was held
     /// ([`crate::Journal::hold`]) says which steps made it, next to the ids ([`crate::action_art`]).
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
@@ -1162,6 +1174,10 @@ impl Session {
             })
             .collect();
         crate::action_art::link(&self.journal, &mut steps);
+        // After the references: text that an earlier step made stays named.
+        for (_, (id, p)) in &mut steps {
+            cmd::type_selection::leave_out_step_targets(id, p);
+        }
         steps.into_iter().map(|(_, step)| step).collect()
     }
 
@@ -1254,7 +1270,9 @@ impl Session {
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
             // So do a noted `editing` (the text frame Select All selected) and `commands`
             // (the steps a batch preview or shape trail ran, with their resolved params), and `with`
-            // or `follow` (the paths a drag took along, without those locked or hidden during it).
+            // or `follow` (the paths a drag took along, without those locked or hidden during it),
+            // `kerning` and `kerningBefore` (the one that the caret's place takes), and `story`
+            // (the Type tool selected the whole story).
             // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
             // the drag changed.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
@@ -1272,9 +1290,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with" | "follow" | "meshPoints"))
-                        || !note.contains_key(k)
-                    {
+                    if (!v.is_null() && !NOTE_WINS.contains(&k.as_str())) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }

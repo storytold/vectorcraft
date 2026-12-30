@@ -1815,6 +1815,7 @@ impl Importer {
             std::mem::take(&mut self.filter_sources),
             std::mem::take(&mut self.mask_flags),
             std::mem::take(&mut self.knockouts),
+            std::mem::take(&mut self.empty_layer_clip),
         );
         super::files::Groups {
             mixing: self.mixing,
@@ -1841,6 +1842,7 @@ impl Importer {
             self.filter_sources,
             self.mask_flags,
             self.knockouts,
+            self.empty_layer_clip,
         ) = outer;
         art
     }

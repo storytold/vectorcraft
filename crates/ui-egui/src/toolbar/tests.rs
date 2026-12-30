@@ -732,13 +732,6 @@ fn review_8758_unchanged_content(app: &VectorcraftApp) -> Value {
 
 /// Paint the native tooltip over whole app frames, keeping the same window and dock measurements.
 fn review_8758_hovered_texts(app: &mut VectorcraftApp, ctx: &egui::Context, t0: f64, at: Pos2) -> Vec<String> {
-    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
-        match shape {
-            egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
-            _ => {}
-        }
-    }
     let mut shown = vec![];
     for i in 0..20 {
         let events = match i {
@@ -756,7 +749,7 @@ fn review_8758_hovered_texts(app: &mut VectorcraftApp, ctx: &egui::Context, t0: 
                 ..Default::default()
             },
         );
-        out.shapes.iter().for_each(|shape| texts(&shape.shape, &mut shown));
+        shown.extend(crate::testing::labels::text_shapes(&out).into_iter().map(|(text, _)| text.galley.text().to_string()));
     }
     shown
 }

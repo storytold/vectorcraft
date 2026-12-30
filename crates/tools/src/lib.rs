@@ -89,7 +89,7 @@ pub use context::{
     DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, RulerTicks, ScreenFrame, ToolContext, anchor_size_delta,
     box_handle_side, in_isolation, nudge_step, ordinary_isolation,
 };
-pub use cursor::{Cursor, TipRing};
+pub use cursor::{BrushCircle, Cursor, TipRing};
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
@@ -348,6 +348,14 @@ pub trait Tool: Send {
     /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it
     /// as part of the pointer, so the tool does not also draw it in [`Self::overlays`].
     fn pointer_ring(&self, _cx: &ToolContext) -> Option<TipRing> {
+        None
+    }
+    /// The circle of the tool's brush while the tool shows one about the pointer. The canvas shows
+    /// it round the tool's own cursor as part of the pointer, and draws it itself for a finger or
+    /// a window with no painted pointer, so the tool does not also draw it in [`Self::overlays`].
+    /// Only the cursors the canvas knows as those of a tool with a brush take it (`takes_circle` in
+    /// the egui app).
+    fn pointer_circle(&self, _cx: &ToolContext) -> Option<BrushCircle> {
         None
     }
     /// Does the tool want typed text (Type tool editing)? Single-key shortcuts are suppressed.
@@ -1253,7 +1261,6 @@ pub(crate) mod testutil {
             screen: None,
             plane_widget: Some(Default::default()),
             plane_targets: distort::perspective::widget::PlaneTargets::ALL,
-            precise_cursors: false,
             global_edit: &[],
             interaction_doc: None,
             interaction_base: None,

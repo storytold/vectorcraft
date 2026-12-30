@@ -160,6 +160,7 @@ pub use textwrap::{KEPT_SHAPES, NOT_WRAPPED_AGAIN};
 mod textwrap_results;
 pub(crate) mod threads;
 pub mod toast;
+pub mod type_selection;
 pub(crate) mod typecmd;
 pub(crate) mod typemenu;
 pub(crate) mod typepath;
@@ -1145,6 +1146,9 @@ pub use pathops::{OperandTaker, operand_count};
 /// The tile counts Create Object Mosaic would use (the dialog's Use Ratio button sets them).
 pub use menucmds::mosaic_counts;
 pub use menucmds::transform_each_move_limit;
+/// The Pathfinder and Expand Compound Shape warning for an incomplete geometry effect, for integration tests.
+#[doc(hidden)]
+pub use pathops::INCOMPLETE_EFFECT_WARNING;
 /// The Shape Mode commands' warning when a selected open path encloses no area.
 pub use pathops::SHAPE_MODE_OPEN_PATH_NO_AREA;
 

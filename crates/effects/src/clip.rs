@@ -808,7 +808,7 @@ pub(crate) fn live_clip_shape(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>)
 
 /// Is `e` a visible effect whose result depends on the strokes of the object it is on: Outline Stroke, a
 /// Warp or Twist measured with them, or a live-effect plug-in?
-fn reads_strokes(e: &vectorcraft_doc::Effect) -> bool {
+pub fn reads_strokes(e: &vectorcraft_doc::Effect) -> bool {
     e.visible
         && (e.id == "path.outlineStroke"
             || crate::geometry::measures_strokes(&e.id, &e.params)

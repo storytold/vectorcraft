@@ -3863,7 +3863,12 @@ fn expanded_effects(
     // Wrapped in `try_complete` so unavailable preceding plug-in effects leave the object untouched.
     let bevel = raster.try_complete(|raster| {
         let art = counted_art(&n, || effects::vector_bevel_art(d, &n));
-        art.map(|m| recolored_art(d, &n, m, raster, recolors)).transpose()
+        // The facets of a member keep its adjustment, also when the object has none.
+        art.map(|m| {
+            let recolors = recolors || effects::holds_adjustment(&m);
+            recolored_art(d, &n, m, raster, recolors)
+        })
+        .transpose()
     });
     let Some(Ok(bevel)) = bevel else {
         leave(d, out, raster);

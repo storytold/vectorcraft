@@ -690,6 +690,7 @@ fn tab_at_the_start_of_a_list_paragraph_changes_its_level() {
     let level = |acts: &[Action]| match acts {
         [Action::Exec(cmd, p)] if cmd == "text.setFormat" => {
             assert_eq!((p["id"].as_u64(), p["end"].as_u64()), (Some(id.0), p["start"].as_u64()));
+            assert_eq!(p["typeSelection"], true);
             (p["start"].as_u64(), p["listLevel"].as_i64())
         }
         other => panic!("not a level change: {other:?}"),
@@ -1624,6 +1625,7 @@ fn spacing_arrows_follow_each_text_objects_orientation() {
                     "kind {kind}, selected {selected}"
                 );
                 assert_eq!(step["by"], by);
+                assert_eq!(step["typeSelection"], true);
                 assert_eq!((tool.anchor, tool.caret), before);
             }
         }

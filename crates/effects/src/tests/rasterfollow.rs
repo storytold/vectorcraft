@@ -54,6 +54,33 @@ fn square(id: u64, effects: Vec<Effect>) -> Node {
     n
 }
 
+/// In a skewed frame the shadow of a stroke keeps the corners of the stroke, also when a larger object beside
+/// it, or the symbol that shows it, hides how far the stroke goes past its path.
+#[test]
+fn a_skewed_frame_keeps_the_shadow_of_a_stroke_beside_a_larger_object() {
+    let line = |id: u64| {
+        let mut path = BezPath::new();
+        path.move_to((150.0, 150.0));
+        path.line_to((250.0, 150.0));
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+        let mut n = Node::path(NodeId(id), PathData::from_bezpath(&path), look);
+        n.appearance.effects = vec![shadow(0.0, 300.0, 0.0)];
+        n
+    };
+    let mut large = square(2, vec![]);
+    large.transform(Affine::scale(8.0), false);
+    let mut d = Document::new(500.0, 500.0);
+    d.symbols.push(Symbol { name: "Line".into(), art: Arc::new(line(3)), dynamic: false });
+    let shown = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY });
+    let with_large = |n: Node| Node::group(NodeId(9), vec![Arc::new(large.clone()), Arc::new(n)]);
+    for (what, n) in [("alone", line(1)), ("beside a square", with_large(line(1))), ("in a symbol", with_large(shown))] {
+        let b = crate::preview::raster_paint_in(&d.symbol_boxes(), &n, Affine::new([1.0, 0.0, 1.0, 1.0, 0.0, 0.0])).unwrap();
+        // The shadow runs from (150, 445) to (250, 455), and the frame adds y to x.
+        assert!(b.x1 >= 705.0 - 1e-6 && b.y1 >= 455.0 - 1e-6, "{what}: {b:?}");
+        assert!(b.x1 <= 720.0, "{what}: no more than the margin of the stroke: {b:?}");
+    }
+}
+
 /// A white Rasterize background and an SVG flood draw on clear input. Blur and SVG Offset need
 /// painted input, including when the effect is on a fill at 0% opacity.
 #[test]

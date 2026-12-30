@@ -2082,10 +2082,12 @@ fn source_changes_repeat(d: &Document, id: NodeId, o: &FlattenOptions) -> bool {
 /// Place Repeats holding selected source roots before planning any geometry changes. Selected
 /// roots follow their corresponding copies, including roots that do not need type outlines.
 /// Unselected siblings stay editable. Nested placements use the same generation budget as
-/// the rest of Flatten Transparency.
+/// the rest of Flatten Transparency. `opened`, the groups of [`open_knockout_groups`], become their
+/// copies too.
 pub fn place_selected_repeat_sources(
     d: &mut Document,
     mut roots: Vec<NodeId>,
+    opened: &mut Vec<NodeId>,
     o: &FlattenOptions,
     expansion: &mut crate::repeats::RepeatExpansion<'_>,
 ) -> Result<Vec<NodeId>> {
@@ -2120,8 +2122,10 @@ pub fn place_selected_repeat_sources(
         let ids: Vec<_> = by_repeat.keys().copied().collect();
         d.keep_envelope_sources_each(&ids, |d, repeat| -> Result<()> {
             let group = by_repeat.remove(&repeat).unwrap_or_default();
-            let mut tracked: HashMap<NodeId, Vec<NodeId>> = group.iter().map(|id| (*id, vec![])).collect();
+            let held = opened.iter().filter(|id| source_repeat(d, **id) == Some(repeat));
+            let mut tracked: HashMap<NodeId, Vec<NodeId>> = group.iter().chain(held).map(|id| (*id, vec![])).collect();
             expansion.replace_tracking(d, repeat, false, &mut tracked)?;
+            *opened = opened.iter().flat_map(|id| tracked.remove(id).unwrap_or_else(|| vec![*id])).collect();
             for id in group {
                 remaining.extend(tracked.remove(&id).unwrap_or_default());
             }
@@ -2597,6 +2601,13 @@ fn elements_of(n: &Node) -> Vec<&Node> {
     }
 }
 
+/// Whether every element that `n` is in a knockout group hides the art below it only as far as it paints
+/// ([`hides_as_it_paints`]).
+fn elements_hide_as_they_paint(n: &Node) -> bool {
+    let elements = elements_of(n);
+    !elements.is_empty() && elements.into_iter().all(hides_as_it_paints)
+}
+
 /// Whether object `id` of `src`, drawn as `art`, hides the art below it only as far as it paints
 /// ([`hides_as_it_paints`]) among the elements of the knockout group that holds the `depth` outermost
 /// layers and groups around it. A layer or group below those that is one element hides what is below it as
@@ -2604,10 +2615,7 @@ fn elements_of(n: &Node) -> Vec<&Node> {
 fn hides_by_alpha(src: &Document, id: NodeId, depth: usize, art: &Node) -> bool {
     match own_layers(src, id, None).into_iter().skip(depth).find(|a| !a.passes_knockout_through()) {
         Some(a) => a.knockout_shape || (a.opacity >= 1.0 && a.blend == BlendMode::Normal && !masked(a) && !reads_backdrop(art)),
-        None => {
-            let elements = elements_of(art);
-            !elements.is_empty() && elements.into_iter().all(hides_as_it_paints)
-        }
+        None => elements_hide_as_they_paint(art),
     }
 }
 
@@ -2783,6 +2791,83 @@ fn runs_by_knockout_shape(
         }
     }
     (runs.len() > 1).then(|| runs.into_iter().map(|(run, _)| run).collect())
+}
+
+/// `roots` of `src`, with the objects in a plain group of a knockout layer or group in the place of the
+/// group when some see-through ones hide the art below them whole and others only as far as they paint.
+/// One piece of flat art hides art in one way, so the plan has to tell those objects apart
+/// (`runs_by_knockout_shape`). → the objects to flatten, and the groups that were opened and hold one of
+/// them, each before those inside it. A group stays around what replaces its objects, and
+/// [`remove_emptied_groups`] removes one that has nothing left. A group that type runs around, or that
+/// holds hidden or locked objects, stays one object: the flat art takes its wrap, and the options of the
+/// flattening reach the hidden objects.
+/// Fails where planning the objects fails.
+pub fn open_knockout_groups(src: &Document, roots: Vec<NodeId>, o: &FlattenOptions) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
+    // A group whose members are elements of the knockout group around it, and separate objects.
+    fn is_plain_group(n: &Node) -> bool {
+        matches!(n.kind, NodeKind::Group { .. }) && n.passes_knockout_through() && !is_live_group(n) && !is_wrap_object(n)
+    }
+    // Whether group `n` can be opened, with its objects and the groups that hold them, itself included.
+    fn open<'a>(n: &'a Node, editable: &dyn Fn(NodeId) -> bool, objects: &mut Vec<&'a Node>, groups: &mut Vec<NodeId>) -> bool {
+        let (found, place) = (objects.len(), groups.len());
+        groups.push(n.id);
+        let opens = n.children().into_iter().flatten().filter(|c| !c.is_guide()).all(|c| {
+            if !c.visible || !editable(c.id) {
+                return false;
+            }
+            if is_plain_group(c) {
+                return open(c, editable, objects, groups);
+            }
+            objects.push(c);
+            true
+        });
+        if objects.len() == found {
+            groups.truncate(place);
+        }
+        opens
+    }
+    let editable = src.editable();
+    let mut groups = vec![];
+    let mut out = Vec::with_capacity(roots.len());
+    for id in roots {
+        let Some(n) = src.node(id).filter(|n| o.balance > 0.0 && is_plain_group(n)) else {
+            out.push(id);
+            continue;
+        };
+        let around = own_layers(src, id, None);
+        let knockout = around.iter().fold(src.in_knockout_page(id), |knockout, a| a.knocks_out(knockout));
+        let on_page = around.iter().all(|a| a.passes_knockout_through());
+        let (mut objects, mut opened) = (vec![], vec![]);
+        // Objects of a knockout page flatten apart only where the flat art keeps its opacity.
+        let opens = knockout && (o.preserve_alpha || !on_page) && open(n, &editable, &mut objects, &mut opened);
+        let in_both_ways = |ids: &HashSet<NodeId>| {
+            let ways: HashSet<bool> = objects.iter().filter(|n| ids.contains(&n.id)).map(|n| elements_hide_as_they_paint(n)).collect();
+            ways.len() == 2
+        };
+        let members: Vec<NodeId> = objects.iter().map(|n| n.id).collect();
+        // The plan of the objects finds the see-through ones, also by the art of symbols, patterns and brushes.
+        let splits = opens
+            && in_both_ways(&members.iter().copied().collect())
+            && in_both_ways(&plan(src, &members, o, false, None)?.transparent.into_iter().collect());
+        if splits {
+            out.extend(members);
+            groups.append(&mut opened);
+        } else {
+            out.push(id);
+        }
+    }
+    Ok((out, groups))
+}
+
+/// Removes those of `groups` ([`open_knockout_groups`]) from `d` that hold nothing after flattening, when
+/// the flat art of their objects went elsewhere.
+pub fn remove_emptied_groups(d: &mut Document, groups: &[NodeId]) -> Result<()> {
+    for id in groups.iter().rev() {
+        if d.node(*id).is_some_and(|n| n.children().is_some_and(|children| children.is_empty())) {
+            d.remove(*id)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether flattening can make an image of plain art `n`: it has art other than solid fills and strokes.
@@ -7033,7 +7118,7 @@ fn with_placed_sources(d: &Document, roots: &[NodeId], o: &FlattenOptions) -> Re
     let mut art = d.clone();
     let mut linked = HashSet::new();
     let mut expansion = crate::repeats::RepeatExpansion::new(&mut linked);
-    let copies = effects::stroke::without_lobe_fallback(|| place_selected_repeat_sources(&mut art, roots.to_vec(), o, &mut expansion));
+    let copies = effects::stroke::without_lobe_fallback(|| place_selected_repeat_sources(&mut art, roots.to_vec(), &mut vec![], o, &mut expansion));
     vectorcraft_doc::cancel::check()?;
     Ok(copies.ok().map(|copies| (art, copies)))
 }
