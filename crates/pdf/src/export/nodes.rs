@@ -4988,7 +4988,8 @@ mod tests {
         let cell = |ex: &Exporter| ex.period_cell(&surface, doc.pattern("Wide").unwrap(), Affine::IDENTITY, (1.0, BlendMode::Normal));
         let plain = cell(&exporter);
         assert_eq!(plain, cell(&exporter));
-        let changes: [(&str, fn(&mut Exporter)); 4] = [
+        type Change = fn(&mut Exporter);
+        let changes: [(&str, Change); 4] = [
             ("a blend mode around the paint", |ex| ex.overprint_blends ^= true),
             ("brush art", |ex| ex.brush_overprints ^= true),
             ("art that covers without ink", |ex| ex.inkless_covers ^= true),
