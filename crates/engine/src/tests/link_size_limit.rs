@@ -168,7 +168,8 @@ fn the_status_of_a_file_that_was_never_read_does_not_read_it() {
 }
 
 /// A drawing fitted to the artboard is read again when the artboard changes before it is placed. An image
-/// that the first read had comes back from it, so only the one that no read had is left unread.
+/// that the first read had comes back from it, so only the one that no read had is left unread. A missing
+/// image of the same name in another folder still has its warning.
 #[test]
 fn a_drawing_read_again_without_room_names_only_the_images_that_no_read_had() {
     let dir = Folder::new("link-limit-drawing");
@@ -179,13 +180,16 @@ fn a_drawing_read_again_without_room_names_only_the_images_that_no_read_had() {
     let mut pairs = vec![(0, "SECTION"), (2, "HEADER"), (9, "$ACADVER"), (1, "AC1015"), (0, "ENDSEC"), (0, "SECTION"), (2, "ENTITIES")];
     pairs.extend(image("1F", "0"));
     pairs.extend(image("2A", "100"));
+    pairs.extend(image("3B", "200"));
     pairs.extend([(0, "ENDSEC"), (0, "SECTION"), (2, "OBJECTS")]);
-    pairs.extend([(0, "IMAGEDEF"), (5, "1F"), (1, "red.png"), (10, "30"), (20, "20")]);
+    pairs.extend([(0, "IMAGEDEF"), (5, "1F"), (1, "here/red.png"), (10, "30"), (20, "20")]);
+    pairs.extend([(0, "IMAGEDEF"), (5, "3B"), (1, "gone/red.png"), (10, "30"), (20, "20")]);
     pairs.extend([(0, "IMAGEDEF"), (5, "2A"), (1, "blue.png"), (10, "30"), (20, "20")]);
     pairs.extend([(0, "ENDSEC"), (0, "EOF")]);
     let text: String = pairs.iter().map(|(code, value)| format!("{code:>3}\n{value}\n")).collect();
     write(&drawing, text.as_bytes());
-    write(&dir.file("red.png"), &png(30, 20, RED));
+    std::fs::create_dir_all(dir.file("here")).unwrap();
+    write(&dir.file("here/red.png"), &png(30, 20, RED));
 
     let mut s = session();
     let read = s.prepare_place(&json!({"path": drawing, "dxf": {"fit": true}})).unwrap().read().unwrap();
@@ -193,9 +197,12 @@ fn a_drawing_read_again_without_room_names_only_the_images_that_no_read_had() {
     s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
     let r = with_limit(0, || s.place_read(read).unwrap());
     let shown = linked_images(&s.doc().unwrap().doc);
-    let shown: Vec<_> = shown.iter().map(|(path, preview)| (path.file_name().unwrap().to_str().unwrap(), *preview)).collect();
-    assert_eq!(shown, [("blue.png", true), ("red.png", false)], "{r}");
-    assert_eq!(["red.png", "blue.png"].map(|name| warnings_naming(&r, name).len()), [0, 1], "{r}");
+    let mut shown: Vec<_> = shown.iter().map(|(path, preview)| (path.file_name().unwrap().to_str().unwrap(), *preview)).collect();
+    shown.sort_unstable();
+    assert_eq!(shown, [("blue.png", true), ("red.png", false), ("red.png", true)], "{r}");
+    let named = ["red.png", "blue.png"].map(|name| warnings_naming(&r, name));
+    assert!(matches!(&named[0][..], [w] if w.contains("'red.png' wasn't found")), "{r}");
+    assert_eq!(named[1].len(), 1, "{r}");
 }
 
 /// The placed art's link names the file where it was found, beside the placed document.

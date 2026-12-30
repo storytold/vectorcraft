@@ -251,7 +251,15 @@ fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&
     src.layers = std::mem::take(nodes).into_iter().map(Arc::new).collect();
     was.layers = shown.into_iter().map(Arc::new).collect();
     let mut links = super::links::unread(src);
-    let notes = fileio::dxfimport::missing_image_notes(&links.missing);
+    // An image left unread past the size limit has no missing-image note of its own.
+    let mut unread = BTreeSet::new();
+    src.visit_images(|n, im| unread.extend(im.link.as_ref().filter(|link| board.left.contains(&link.path)).map(|_| n.id.0)));
+    let missing_notes = |rows: &[Value]| {
+        let is_unread = |row: &Value| row["ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).any(|id| unread.contains(&id));
+        let missing: Vec<Value> = rows.iter().filter(|row| !is_unread(row)).cloned().collect();
+        fileio::dxfimport::missing_image_notes(&missing)
+    };
+    let notes = missing_notes(&links.missing);
     let source = |id: NodeId| paths.get(&id).and_then(|path| named.get(path)).into_iter().flatten().copied();
     let restored = super::links::give_back(src, &was, source, &mut links, true, path);
     if !restored.is_empty() {
@@ -271,7 +279,7 @@ fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&
     for note in notes {
         *dropped.entry(note).or_default() += 1;
     }
-    for left in fileio::dxfimport::missing_image_notes(&links.missing) {
+    for left in missing_notes(&links.missing) {
         dropped.entry(left).and_modify(|n| *n = n.saturating_sub(1));
     }
     loaded.warnings.retain(|w| match dropped.get_mut(w) {
