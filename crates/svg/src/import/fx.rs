@@ -20,6 +20,8 @@ use serde_json::json;
 use vectorcraft_color::Color;
 use vectorcraft_doc::{Document, Effect};
 
+use super::filter_budget::{Held, Past};
+
 /// Attribute our export writes on the filter of a shadow or glow whose blend mode isn't normal
 /// (filters composite normally; the mode comes back on import).
 pub(crate) const BLEND: &str = "data-vc-blend";
@@ -45,19 +47,70 @@ pub(crate) fn feather_table(shown: &[f32; 21]) -> impl Iterator<Item = f32> {
     std::iter::repeat_n(0.0, shown.len() - 1).chain(shown.iter().copied())
 }
 
+/// The wide Feather clips the source to a fade at its outline and then to a softer fade.
+/// Each step blurs the solid silhouette with a standard deviation equal to the radius times the
+/// first number. It then multiplies the blurred alpha by the second number and adds the third.
+pub(crate) const WIDE_FEATHER_STEPS: [(f64, f64, f64); 2] = {
+    use vectorcraft_effects::pixel::{WIDE_FEATHER_BLUR, WIDE_FEATHER_CLEAR, WIDE_FEATHER_RANGE};
+    [(0.4, 2.0, -1.0), (WIDE_FEATHER_BLUR, 1.0 / WIDE_FEATHER_RANGE, -WIDE_FEATHER_CLEAR / WIDE_FEATHER_RANGE)]
+};
+
 /// Editor metadata recorded on an exported filter for reopening it as a live effect.
+#[derive(PartialEq)]
 pub(super) struct FilterMetadata {
     blend: Option<String>,
     glow_gain: Option<f32>,
 }
 
-/// The blend modes and silhouette gains our export recorded, by filter id. `markers` is the text
-/// with its data URLs left out ([`super::depth::prescan`]).
-pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> HashMap<String, FilterMetadata> {
-    if !markers.contains(BLEND) && !markers.contains(GLOW_GAIN) {
-        return HashMap::new();
+/// What our export recorded on the filters of a document ([`filter_metadata`]).
+#[derive(Default)]
+pub(super) struct RecordedFilters {
+    by_id: HashMap<String, FilterMetadata>,
+    /// The filters without an `<feImage>`, those without a record included. Empty when nothing is
+    /// recorded.
+    sources: HashMap<String, Source>,
+    /// The id of a filter in `sources` by its primitives as usvg reads them, `None` where filters with
+    /// the same primitives record different values. Made when first asked for.
+    by_forms: std::sync::OnceLock<HashMap<Vec<String>, Option<String>>>,
+}
+
+impl RecordedFilters {
+    /// What is recorded on the `<filter>` element that `filter` was read from. usvg gives each further
+    /// element that uses a filter in box units a copy with an id of its own: that one is found by its
+    /// primitives.
+    fn of(&self, filter: &Filter) -> Option<&FilterMetadata> {
+        if self.by_id.is_empty() {
+            return None;
+        }
+        let id = filter.id();
+        if self.by_id.contains_key(id) || self.sources.contains_key(id) {
+            return self.by_id.get(id);
+        }
+        let forms: Vec<String> = filter.primitives().iter().map(|p| format!("{:?}", p.kind())).collect();
+        self.by_id.get(self.by_forms.get_or_init(|| self.ids_by_forms()).get(&forms)?.as_ref()?)
     }
-    xml.descendants()
+
+    fn ids_by_forms(&self) -> HashMap<Vec<String>, Option<String>> {
+        let mut ids: HashMap<Vec<String>, Option<String>> = HashMap::new();
+        for (id, source) in &self.sources {
+            let Some(forms) = source.forms() else { continue };
+            let known = ids.entry(forms.clone()).or_insert_with(|| Some(id.clone()));
+            if known.as_ref().is_some_and(|known| self.by_id.get(known) != self.by_id.get(id)) {
+                *known = None;
+            }
+        }
+        ids
+    }
+}
+
+/// The blend modes and silhouette gains our export recorded on the filters of `xml`. `markers` is its
+/// text, which can have its data URLs left out ([`super::depth::prescan`]).
+pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> RecordedFilters {
+    if !markers.contains(BLEND) && !markers.contains(GLOW_GAIN) {
+        return RecordedFilters::default();
+    }
+    let by_id: HashMap<_, _> = xml
+        .descendants()
         .filter(|n| n.tag_name().name() == "filter")
         .filter_map(|n| {
             let id = n.attribute("id")?;
@@ -66,7 +119,14 @@ pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> HashM
             let glow_gain = n.attribute(GLOW_GAIN).and_then(|v| v.parse::<f64>().ok()).map(|v| v as f32);
             (blend.is_some() || glow_gain.is_some()).then(|| (id.to_owned(), FilterMetadata { blend, glow_gain }))
         })
-        .collect()
+        .collect();
+    if by_id.is_empty() {
+        return RecordedFilters::default();
+    }
+    let mut sources = sources(xml, markers, |_| None);
+    // No live effect has an image, and the text of one can be long.
+    sources.retain(|_, s| s.primitives.iter().all(|p| p != "feImage"));
+    RecordedFilters { by_id, sources, ..Default::default() }
 }
 
 /// A `<filter>` element as written ([`sources`]): its XML, its primitives' element names and its
@@ -83,8 +143,8 @@ pub(crate) struct Source {
     held: usize,
     /// The names of those files.
     files: Vec<Arc<str>>,
-    name: std::cell::OnceCell<Option<String>>,
-    forms: std::cell::OnceCell<Option<Vec<String>>>,
+    name: std::sync::OnceLock<Option<String>>,
+    forms: std::sync::OnceLock<Option<Vec<String>>>,
 }
 
 impl Source {
@@ -120,7 +180,13 @@ pub(super) fn sources(
         .enumerate()
         .filter_map(|(order, n)| {
             let id = n.attribute("id")?.to_string();
-            let primitives = n.children().filter(roxmltree::Node::is_element).map(|p| p.tag_name().name().to_string()).collect();
+            // usvg skips the other elements, such as a `<desc>`.
+            let primitives = n
+                .children()
+                .map(|p| p.tag_name())
+                .filter(|tag| tag.namespace() == Some(super::SVG_NS) && tag.name().starts_with("fe"))
+                .map(|tag| tag.name().to_string())
+                .collect();
             let (mut xml, held, files) = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
             // A filter of another file is under an id made up for it, with its own as its label.
             // That may be longer than the name of an effect.
@@ -205,30 +271,25 @@ fn source_of<'a>(filter: &Filter, sources: &'a HashMap<String, Source>) -> Optio
     read_alike.iter().all(|s| unnamed(s) == unnamed(first)).then_some(first)
 }
 
-/// `filters` (in the order they apply) as Effect › SVG Filters effects, each holding its filter's
-/// XML from `sources` ([`sources`]), in user space mapped to the document by `ts`. `None` when one
-/// isn't there, looks different outside the document, or isn't a filter the effect draws
-/// ([`vectorcraft_effects::svg_filter::check`]), or
-/// when `ts` scales the user space past what the effect measures (0.001 to 1000 points to a unit,
+/// The filters with `sources` ([`sources_kept`]), in the order they apply, as Effect › SVG Filters
+/// effects, each holding its filter's XML, in user space mapped to the document by `ts`.
+/// `None` when `ts` scales the user space past what the effect measures (0.001 to 1000 points to a unit,
 /// as the square root of its area scale) or stretches its axes past what the effect's `axes` hold.
 /// Where `ts` moves the user space is the effect's `origin`; a user space that `ts` turns, skews
 /// or scales unevenly keeps those directions in the effect's `axes`, so the filter runs in the
 /// element's own user space as SVG 1.1 defines it (<https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion>).
-pub(super) fn kept(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String, Source>) -> Option<Vec<Effect>> {
+fn kept(sources: &[(&Source, &String)], ts: Affine) -> Option<Vec<Effect>> {
     let space = vectorcraft_effects::svg_filter::user_space(ts)?;
-    filters
-        .iter()
-        .map(|filter| {
-            let (source, name) = source_kept(filter, sources)?;
-            #[cfg(test)]
-            COPIED.set(COPIED.get() + 1);
-            let mut params = json!({ "name": name, "xml": source.xml, "scale": space.scale, "origin": space.origin });
-            if let Some(axes) = space.axes {
-                params["axes"] = json!(axes);
-            }
-            Some(Effect { id: vectorcraft_effects::SVG_FILTER.into(), params, visible: true })
-        })
-        .collect()
+    let effect = |(source, name): &(&Source, &String)| {
+        #[cfg(test)]
+        COPIED.set(COPIED.get() + 1);
+        let mut params = json!({ "name": name, "xml": source.xml, "scale": space.scale, "origin": space.origin });
+        if let Some(axes) = space.axes {
+            params["axes"] = json!(axes);
+        }
+        Effect { id: vectorcraft_effects::SVG_FILTER.into(), params, visible: true }
+    };
+    Some(sources.iter().map(effect).collect())
 }
 
 #[cfg(test)]
@@ -244,14 +305,12 @@ fn source_kept<'a>(filter: &Filter, sources: &'a HashMap<String, Source>) -> Opt
     Some((source, source.name()?))
 }
 
-/// Does [`kept`] take `filters`? Nothing is copied to find out.
-fn keeps(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String, Source>) -> bool {
-    vectorcraft_effects::svg_filter::user_space(ts).is_some() && filters.iter().all(|filter| source_kept(filter, sources).is_some())
-}
-
-/// The bytes of the data URLs of files that the effects [`kept`] makes of `filters` hold.
-pub(super) fn held(filters: &[Arc<Filter>], sources: &HashMap<String, Source>) -> usize {
-    filters.iter().filter_map(|filter| source_of(filter, sources)).map(|source| source.held).fold(0, usize::saturating_add)
+/// The sources of `filters` in `sources` and their names, when [`kept`] takes them all. `None` when one
+/// isn't there, looks different outside the document, or isn't a filter the effect draws
+/// ([`vectorcraft_effects::svg_filter::check`]), or when [`kept`] doesn't take `ts`. No XML is copied.
+fn sources_kept<'a>(filters: &[Arc<Filter>], ts: Affine, sources: &'a HashMap<String, Source>) -> Option<Vec<(&'a Source, &'a String)>> {
+    vectorcraft_effects::svg_filter::user_space(ts)?;
+    filters.iter().map(|filter| source_kept(filter, sources)).collect()
 }
 
 /// The names of the files that the effects [`kept`] made from `sources` hold in `doc`, the art of its
@@ -342,6 +401,12 @@ enum V {
     Fade(f64, usize),
     /// The combined feather fade clipped to the solid, unblurred silhouette.
     ClippedFade(f64),
+    /// This is the solid silhouette blurred by the given standard deviation and mapped by the given step.
+    WideFade(f64, usize),
+    /// This is the source clipped to the first wide Feather step, at the given standard deviation.
+    WideEdge(f64),
+    /// This is a wide Feather with the given radius.
+    WideFeathered(f64),
     /// The source blurred (σ `sd`, on linear RGB values when `linear`), moved, its colors
     /// scaled by `keep` with `subtract` removed before blur, and alpha times `opacity`.
     /// Only fixed subtraction and the black endpoint map to live Darkness.
@@ -361,6 +426,9 @@ enum V {
 /// The most layers a filter result may stack: a result combined with itself again and again
 /// would otherwise double each time. A filter past it is left as it is (not editable).
 const MAX_LAYERS: usize = 64;
+
+/// A flood at or below this opacity paints nothing.
+const CLEAR: f32 = 1e-6;
 
 impl V {
     /// `layers` stacked, `None` past [`MAX_LAYERS`].
@@ -449,6 +517,8 @@ impl V {
             (V::Graphic, V::ClippedFade(0.0)) => V::Feathered(0.0),
             // A Feather blurs the sRGB values of its source by the σ of its fade.
             (V::Blurred(blur, false), V::ClippedFade(sd)) if (blur - sd).abs() < 1e-6 => V::Feathered(sd),
+            (V::Graphic, V::WideFade(sd, 0)) => V::WideEdge(sd),
+            (V::WideEdge(edge), V::WideFade(soft, 1)) => V::WideFeathered(wide_feather_radius(edge, soft)?),
             _ => return None,
         })
     }
@@ -477,12 +547,53 @@ impl V {
     }
 }
 
-/// The σ of the feather whose [`FEATHER_STEPS`] `layers` are, each step's σ being its share of it as
-/// rounded in the file.
+/// This checks whether `s` equals `share` times `sd`, allowing for export rounding to three decimals.
+fn is_share(s: f64, share: f64, sd: f64) -> bool {
+    // usvg reads them in single precision.
+    let slack = |v: f64| 1e-9 + 1e-6 * v;
+    let rounded = |v: f64| (v - (v * 1000.0).round() / 1000.0).abs() <= slack(v);
+    let off = (s - share * sd).abs();
+    // Rounding moves the step by up to half a thousandth, and the whole σ by as much.
+    off <= slack(sd) || rounded(s) && rounded(sd) && off <= 5e-4 * (1.0 + share) + slack(sd)
+}
+
+/// This returns the standard deviation if each layer is its expected share from [`FEATHER_STEPS`].
 fn feather_sd(layers: &[V]) -> Option<f64> {
-    let Some(V::Fade(sd, _)) = layers.last() else { return None };
-    let step = |(at, (v, (share, _))): (usize, (&V, &(f64, _)))| matches!(v, V::Fade(s, step) if *step == at && (s - share * sd).abs() < 1.1e-3);
-    (layers.len() == FEATHER_STEPS.len() && layers.iter().zip(&FEATHER_STEPS).enumerate().all(step)).then_some(*sd)
+    let Some(&V::Fade(sd, _)) = layers.last() else { return None };
+    let step = |(at, (v, (share, _))): (usize, (&V, &(f64, _)))| matches!(v, V::Fade(s, step) if *step == at && is_share(*s, *share, sd));
+    (layers.len() == FEATHER_STEPS.len() && layers.iter().zip(&FEATHER_STEPS).enumerate().all(step)).then_some(sd)
+}
+
+/// This returns the wide Feather radius if both standard deviations match [`WIDE_FEATHER_STEPS`].
+fn wide_feather_radius(edge: f64, soft: f64) -> Option<f64> {
+    let [(edge_share, ..), (soft_share, ..)] = WIDE_FEATHER_STEPS;
+    is_share(edge, edge_share / soft_share, soft).then_some(soft / soft_share)
+}
+
+/// This finds the step whose alpha transfer matches exactly or after export rounding to four decimals.
+fn wide_feather_step(alpha: &TransferFunction) -> Option<usize> {
+    let TransferFunction::Linear { slope, intercept } = alpha else { return None };
+    // usvg reads them in single precision.
+    let is = |read: f32, v: f64| [v, (v * 1e4).round() / 1e4].iter().any(|v| *v as f32 == read);
+    WIDE_FEATHER_STEPS.iter().position(|(_, s, i)| is(*slope, *s) && is(*intercept, *i))
+}
+
+/// A primitive cuts the filter's region if its own region leaves part of the filter's region out.
+/// A clear flood cuts nothing.
+fn cuts(f: &Filter) -> bool {
+    let region = f.rect();
+    // usvg works the sides out from the size again, in single precision.
+    let slack = 1e-6 * [region.left(), region.top(), region.right(), region.bottom()].into_iter().fold(0.0_f32, |most, v| most.max(v.abs()));
+    f.primitives().iter().any(|p| {
+        if matches!(p.kind(), Kind::Flood(flood) if flood.opacity().get() <= CLEAR) {
+            return false;
+        }
+        let r = p.rect();
+        r.left() > region.left() + slack
+            || r.top() > region.top() + slack
+            || r.right() < region.right() - slack
+            || r.bottom() < region.bottom() - slack
+    })
 }
 
 /// Is `f` a color matrix that makes everything white and keeps its alpha? The cairo graphics library
@@ -515,12 +626,12 @@ fn sd(x: f32, y: f32, even: bool, blurs: Blurs) -> Option<f64> {
 }
 
 /// How [`effects`] reads a blur that differs by direction in the document, which the effects
-/// draw the same in every direction.
+/// draw the same in every direction, and a primitive that cuts its result ([`cuts`]), which they don't.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Blurs {
     /// Not as an effect: the filter is left for an SVG Filters effect ([`kept`]), which draws it.
     Exact,
-    /// As the even blur of the mean standard deviation.
+    /// As the even blur of the mean standard deviation, and as an effect that isn't cut.
     Nearest,
 }
 
@@ -535,30 +646,34 @@ fn even_space(ts: Affine) -> bool {
 
 /// The live effects for `filters` in order, mapped to the document by `ts`.
 /// Returns `None` if any filter cannot be represented as a live effect.
-pub(super) fn exact_effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, FilterMetadata>) -> Option<Vec<Effect>> {
+pub(super) fn exact_effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters) -> Option<Vec<Effect>> {
     effects(filters, ts, metadata, Blurs::Exact)
 }
 
 /// `filters` that [`exact_effects`] doesn't take, as SVG Filters effects that keep their XML ([`kept`]),
-/// else as the live effects nearest them (a blur that differs by direction drawn as an even one). With
-/// whether they are live effects. `None` when neither takes them.
+/// else as the live effects nearest them ([`Blurs::Nearest`]). With
+/// whether they are live effects. `None` when neither takes them. `take` counts what effects that keep
+/// the filters will hold before any XML is copied; what it refuses is the error.
 pub(super) fn fallback_effects(
     filters: &[Arc<Filter>],
     ts: Affine,
-    metadata: &HashMap<String, FilterMetadata>,
+    metadata: &RecordedFilters,
     sources: &HashMap<String, Source>,
-) -> Option<(Vec<Effect>, bool)> {
-    if let Some(fx) = kept(filters, ts, sources) {
-        return Some((fx, false));
-    }
-    effects(filters, ts, metadata, Blurs::Nearest).map(|fx| (fx, true))
+    take: impl FnOnce(Held) -> Result<(), Past>,
+) -> Result<Option<(Vec<Effect>, bool)>, Past> {
+    let Some(sources) = sources_kept(filters, ts, sources) else {
+        return Ok(effects(filters, ts, metadata, Blurs::Nearest).map(|fx| (fx, true)));
+    };
+    let held = sources.iter().map(|(source, _)| Held { xml: source.xml.len(), files: source.held });
+    take(held.fold(Held::default(), Held::and))?;
+    Ok(kept(&sources, ts).map(|fx| (fx, false)))
 }
 
 /// Does the import make live effects of `filters` ([`exact_effects`], [`fallback_effects`])? No filter's
 /// XML is copied to find out.
-pub(super) fn live(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, FilterMetadata>, sources: &HashMap<String, Source>) -> bool {
+pub(super) fn live(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, sources: &HashMap<String, Source>) -> bool {
     let draws = |blurs| effects(filters, ts, metadata, blurs).is_some();
-    draws(Blurs::Exact) || draws(Blurs::Nearest) && !keeps(filters, ts, sources)
+    draws(Blurs::Exact) || draws(Blurs::Nearest) && sources_kept(filters, ts, sources).is_none()
 }
 
 fn color(c: usvg::Color) -> Color {
@@ -609,6 +724,11 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool, glow_gain
     {
         return Some(V::Fade(s.sd, step));
     }
+    if let (V::Alpha(s), Some(step), true) = (&v, wide_feather_step(a), identity)
+        && *s == (Shape { sd: s.sd, solid: true, ..Shape::default() })
+    {
+        return Some(V::WideFade(s.sd, step));
+    }
     match (v, keep, opacity) {
         (V::Alpha(s), _, _) if identity && invert && s.sd == 0.0 => Some(V::Alpha(Shape { inverted: !s.inverted, ..s })),
         (V::Alpha(s), _, _) if identity && solid && s.plain() && !s.normalized => Some(V::Alpha(Shape { solid: true, ..s })),
@@ -642,7 +762,7 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, glow_gain: Option<f32>) ->
             Kind::Flood(fl) => V::Flood(color(fl.color()), fl.opacity().get()),
             Kind::Blend(b) => {
                 let (a, b_in) = (input(b.input1())?, input(b.input2())?);
-                let transparent = |v: &V| matches!(v, V::Flood(_, o) if *o <= 1e-6);
+                let transparent = |v: &V| matches!(v, V::Flood(_, o) if *o <= CLEAR);
                 if transparent(&b_in) {
                     a
                 } else if transparent(&a) {
@@ -655,7 +775,7 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, glow_gain: Option<f32>) ->
             }
             Kind::Composite(c) => {
                 let (a, b) = (input(c.input1())?, input(c.input2())?);
-                let transparent = |v: &V| matches!(v, V::Flood(_, o) if *o <= 1e-6);
+                let transparent = |v: &V| matches!(v, V::Flood(_, o) if *o <= CLEAR);
                 match c.operator() {
                     CompositeOperator::In => a.inside(b)?,
                     CompositeOperator::Over => {
@@ -678,7 +798,7 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, glow_gain: Option<f32>) ->
                     .collect::<Option<Vec<_>>>()?
                     .into_iter()
                     .flat_map(V::layers)
-                    .filter(|v| !matches!(v, V::Flood(_, o) if *o <= 1e-6))
+                    .filter(|v| !matches!(v, V::Flood(_, o) if *o <= CLEAR))
                     .collect();
                 match layers.len() {
                     0 => return None,
@@ -721,8 +841,9 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, glow_gain: Option<f32>) ->
 
 /// The live effects for `filters` in the order they apply, mapped to the document by `ts`.
 /// `metadata` holds the values recorded by [`filter_metadata`], and `blurs` controls how to read
-/// a blur that differs by direction. Returns `None` when the canvas cannot draw one of the effects.
-fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, FilterMetadata>, blurs: Blurs) -> Option<Vec<Effect>> {
+/// a blur that differs by direction and a primitive that cuts its result. Returns `None` when the canvas
+/// cannot draw one of the effects.
+fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, blurs: Blurs) -> Option<Vec<Effect>> {
     let k = ts.determinant().abs().sqrt();
     let even = even_space(ts);
     let [a, b, c, d, _, _] = ts.as_coeffs();
@@ -736,7 +857,11 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, Filte
         (blurs == Blurs::Nearest || (0.0..=vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS).contains(&r)).then_some(r)
     };
     for f in filters {
-        let recorded = metadata.get(f.id());
+        let cut = cuts(f);
+        if cut && blurs == Blurs::Exact {
+            return None;
+        }
+        let recorded = metadata.of(f);
         let mode = recorded.and_then(|m| m.blend.as_deref()).unwrap_or("normal");
         let glow_gain = recorded.and_then(|m| m.glow_gain);
         let paint = |c: Color, o: f32| (c.to_hex(), num(o as f64 * 100.0));
@@ -746,8 +871,9 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &HashMap<String, Filte
             V::Blurred(sd, true) => ("blur.gaussian", json!({ "radius": radius(sd)?, "linear": true })),
             V::Blurred(sd, false) => ("blur.gaussian", json!({ "radius": radius(sd)? })),
             // A step with a region of its own can cut the art, which a Feather doesn't.
-            V::Feathered(_) | V::RawFeather(_) if f.primitives().iter().any(|p| p.rect() != f.rect()) => return None,
+            V::Feathered(_) | V::RawFeather(_) | V::WideFeathered(_) if cut => return None,
             V::Feathered(sd) | V::RawFeather(sd) => ("stylize.feather", json!({ "radius": radius(sd)? })),
+            V::WideFeathered(r) => ("stylize.feather", json!({ "radius": radius(r / 2.0)?, "wide": true })),
             V::Stack(layers) => match layers.as_slice() {
                 [V::Paint { shape, color, opacity, clipped: false }, V::Graphic]
                     if !shape.inverted && !shape.normalized && !(blurs == Blurs::Exact && shape.moved && shape.dilated) =>

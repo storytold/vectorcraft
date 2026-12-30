@@ -22,8 +22,8 @@ use vectorcraft_doc::repeater_template::template_name_in;
 use vectorcraft_doc::separated::{InkPlate, PlatesStopped, Separated};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{
-    AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, MeshCorner, Node, NodeKind, PatternDef, PlacedDocument, SYMBOL_EXPORT_TYPE,
-    SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
+    Appearance, AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, MeshCorner, Node, NodeKind, PatternDef, PlacedDocument,
+    SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
 };
 
 use super::depth::{drawn_inline_symbols, drawn_nodes};
@@ -363,8 +363,14 @@ impl PlateColors {
     }
 
     /// Recolor the artwork to the CMYK amounts its colors separate into, except the colors that
-    /// print a spot ink of `doc` or Registration ([`in_rip_document`]).
+    /// print a spot ink of `doc` or Registration ([`in_rip_document`]). The meshes that the artwork's
+    /// pieces come from are recolored with them.
     fn composite(&self, doc: &Document, n: &mut Node) {
+        vectorcraft_doc::recolor_with_mesh_sources(n, |n| self.composite_colors(doc, n));
+    }
+
+    /// [`Self::composite`] of the colors in `n` alone.
+    fn composite_colors(&self, doc: &Document, n: &mut Node) {
         visit_node_colors(n, &mut |c, swatch, tint, plates| {
             if swatch.as_deref() == Some(REGISTRATION) {
                 // Art that is written without its link prints the tint on the process plates.
@@ -704,6 +710,9 @@ pub(super) struct Separator<'a> {
     pub image_warning: std::cell::Cell<Option<&'static str>>,
     /// The plates are written as PostScript, which has no blending modes.
     postscript: bool,
+    /// The patterns that only overprinting fills and strokes use, on PostScript plates
+    /// ([`super::tiles::overprinting_tiles`]).
+    pub overprinting_tiles: BTreeSet<String>,
 }
 
 /// Finds the colorized images that separations hide on every plate they print.
@@ -784,6 +793,7 @@ impl<'a> Separator<'a> {
             cmyk_images,
             image_warning: Default::default(),
             postscript,
+            overprinting_tiles: BTreeSet::new(),
         }
     }
 
@@ -987,6 +997,60 @@ impl<'a> Separator<'a> {
         }
     }
 
+    /// Mark to overprint the solid fills, strokes and characters of `n`, art in the tiles of an
+    /// overprinting pattern on a PostScript plate, that put none of ink `plate` down
+    /// ([`Self::no_ink`]) and that `discard_white` doesn't knock out. They become paper white, and
+    /// one marked so is cut out of the tile, not painted. So is a gradient mesh none of whose points
+    /// has the ink. The parts of gradients without the ink
+    /// become paper white, which the writer leaves out in these tiles. A stroke whose art a brush makes
+    /// (`defer_stroke`) isn't marked: the writer overprints its art only where it leaves the art of the
+    /// tiles out, so that it covers the art below it where the tiles knock out or are flattened.
+    fn mark_inkless_tile_art(&self, plate: &str, n: &mut Node, discard_white: &DiscardWhite, defer_stroke: &impl Fn(&StrokeLayer) -> bool) {
+        // Exactly paper white: a black can carry a trace of another ink that counts as none.
+        let paper = || Paint::solid(Color::Gray { k: 0.0 });
+        let leaves = |p: &Paint| matches!(p, Paint::Solid { .. }) && !discard_white.discards(p) && self.no_ink(plate, p);
+        let mark = |p: &mut Paint, overprint: &mut bool| {
+            if leaves(p) {
+                (*p, *overprint) = (paper(), true);
+            }
+            self.clear_inkless_stops(plate, p);
+        };
+        // An opaque mesh covers the plates of all its points' inks, and is cut out of the others.
+        let outline = match &n.kind {
+            NodeKind::Mesh(m) if m.is_valid() => m.points.iter().all(|p| p.opacity >= 1.0 && leaves(&p.paint())).then(|| m.outline()),
+            _ => None,
+        };
+        if let Some(outline) = outline {
+            let mut look = Appearance::basic(paper(), Paint::None, 0.0);
+            look.items.iter_mut().for_each(|i| *i.overprint_mut() = true);
+            look.effects = std::mem::take(&mut n.appearance.effects);
+            n.kind = Node::path(n.id, outline, Appearance::default()).kind;
+            n.appearance = look.into();
+            return;
+        }
+        let frame = match &mut n.kind {
+            NodeKind::Text(t) => {
+                for r in &mut t.runs {
+                    mark(&mut r.style.fill, &mut r.style.overprint_fill);
+                    mark(&mut r.style.stroke, &mut r.style.overprint_stroke);
+                }
+                t.type_path_paint.as_deref_mut()
+            }
+            _ => None,
+        };
+        for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
+            match it {
+                AppearanceItem::Stroke(st) if defer_stroke(st) => {}
+                AppearanceItem::Stroke(st) if st.blend == BlendMode::Normal => mark(&mut st.paint, &mut st.overprint),
+                AppearanceItem::Fill(fl) if fl.blend == BlendMode::Normal => mark(&mut fl.paint, &mut fl.overprint),
+                _ => {}
+            }
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            self.mark_inkless_tile_art(plate, Arc::make_mut(c), discard_white, defer_stroke);
+        }
+    }
+
     /// Process components of PSDs for a CMYK print destination, mixed and converted once
     /// per image. The named ink planes are still extracted directly when their plates are drawn.
     pub fn psd_process_images<'ink>(&self, print_inks: impl IntoIterator<Item = &'ink str>) -> Result<ProcessImages<'_>, cancel::Cancelled> {
@@ -1168,18 +1232,20 @@ impl<'a> Separator<'a> {
         }
         // The definitions after those of the source are the copies that isolating objects draw.
         let (symbol_count, pattern_count) = (source.symbols.len(), source.patterns.len());
-        // The symbol the art is of, the art, whether it is a pattern's, and whether an object that
+        // The symbol the art is of, the art, the pattern it is of, and whether an object that
         // isolates blending draws it.
+        let overprinted: BTreeSet<usize> =
+            (0..).zip(d.patterns.iter()).filter(|(_, p)| self.overprinting_tiles.contains(&p.name)).map(|(i, _)| i).collect();
         let nodes = d
             .layers
             .iter_mut()
-            .map(|n| (None, n, false, false))
-            .chain(d.symbols.iter_mut().enumerate().map(|(i, s)| (Some(s.name.as_str()), &mut s.art, false, i >= symbol_count)))
+            .map(|n| (None, n, None, false))
+            .chain(d.symbols.iter_mut().enumerate().map(|(i, s)| (Some(s.name.as_str()), &mut s.art, None, i >= symbol_count)))
             .chain(d.patterns.iter_mut().enumerate().flat_map(|(i, p)| {
                 let copy = i >= pattern_count;
-                p.art.iter_mut().map(move |n| (None, n, true, copy))
+                p.art.iter_mut().map(move |n| (None, n, Some(i), copy))
             }))
-            .chain(placed.iter_mut().enumerate().map(|(i, (_, n))| (None, n, false, i >= placed_count)));
+            .chain(placed.iter_mut().enumerate().map(|(i, (_, n))| (None, n, None, i >= placed_count)));
         for (symbol, n, tile, inside) in nodes {
             keep_mask_pixels(n, &mut masks);
             if keep_stamp_symbols && let Some(name) = symbol {
@@ -1191,7 +1257,10 @@ impl<'a> Separator<'a> {
             }
             keep_brush_paints(Arc::make_mut(n), false);
             self.colors.mesh_pieces(source, plate, Arc::make_mut(n), &mut None);
-            self.clear_inkless_overprints(plate, Arc::make_mut(n), &discard_white, &defer_stroke, tile, inside);
+            self.clear_inkless_overprints(plate, Arc::make_mut(n), &discard_white, &defer_stroke, tile.is_some(), inside);
+            if tile.is_some_and(|i| overprinted.contains(&i)) {
+                self.mark_inkless_tile_art(plate, Arc::make_mut(n), &discard_white, &defer_stroke);
+            }
             if !self.postscript {
                 darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
             }
@@ -1973,7 +2042,7 @@ fn patch_value(raw: &mut Value, before: &Value, after: Value) {
     }
 }
 
-fn reserve_node_names(node: &Node, taken: &mut BTreeSet<String>) {
+pub(super) fn reserve_node_names(node: &Node, taken: &mut BTreeSet<String>) {
     if let NodeKind::Image(image) = &node.kind {
         taken.insert(image.key.clone());
     }
@@ -3782,6 +3851,191 @@ mod mask_tests {
         let late = composite[3].appearance.fill().unwrap();
         assert_eq!(late.paint, magenta);
         assert!(!late.overprint);
+    }
+
+    /// The cyan and magenta of overprinting keys go over into each other on their plates, as on the
+    /// plates of keys that knock out (#15088), and the keys themselves stay clear of the other ink.
+    #[test]
+    fn overprinting_blend_steps_print_the_tints_of_both_inks() {
+        use craft_geom::{Point, Rect, shapes};
+        use vectorcraft_color::{Gradient, GradientPaint};
+        use vectorcraft_doc::blend::blend_expand;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, CharStyle, FillLayer, NodeId, TextObject};
+
+        type Key<'a> = &'a dyn Fn(Paint, f64, bool) -> Node;
+        let mut d = Document::new(200.0, 200.0);
+        let spot = Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1));
+        d.swatches.push(vectorcraft_color::Swatch { name: "Gold".into(), paint: spot, global: true, spot: true });
+        let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let gold = Paint::Solid { color: Color::cmyk(0.0, 0.2, 0.8, 0.1), swatch: Some("Gold".into()), tint: 1.0 };
+        let square = |appearance, x: f64| Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), appearance);
+        let fill = |p: Paint, x: f64, on: bool| {
+            let mut a = Appearance::basic(p, Paint::None, 0.0);
+            a.fill_mut().unwrap().overprint = on;
+            square(a, x)
+        };
+        // One key has another row, so the stacks don't match.
+        let unmatched = |p: Paint, x: f64, on: bool| {
+            let mut n = fill(p, x, on);
+            if x > 0.0 {
+                n.appearance.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::None)));
+            }
+            n
+        };
+        let stroke = |p: Paint, x: f64, on: bool| {
+            let mut a = Appearance::basic(Paint::None, p, 2.0);
+            a.stroke_mut().unwrap().overprint = on;
+            square(a, x)
+        };
+        let unmatched_stroke = |p: Paint, x: f64, on: bool| {
+            let mut n = stroke(p, x, on);
+            if x > 0.0 {
+                n.appearance.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::None)));
+                n.appearance.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::None)));
+                n.appearance.stroke_mut().unwrap().width = 4.0;
+            }
+            n
+        };
+        let text = |p: Paint, x: f64, on: bool| {
+            let style = CharStyle { fill: p, overprint_fill: on, ..Default::default() };
+            Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 0.0), "A", style))))
+        };
+        let text_stroke = |p: Paint, x: f64, on: bool| {
+            let style = CharStyle { fill: Paint::None, stroke: p, stroke_width: 1.0, overprint_stroke: on, ..Default::default() };
+            Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 0.0), "A", style))))
+        };
+        // A filled key and a stroked one, blended with Fill to Stroke as Rings.
+        let ring = |p: Paint, x: f64, on: bool| if x > 0.0 { stroke(p, x, on) } else { fill(p, x, on) };
+        let gradient = |c: Color| {
+            let stops = vec![GradientStop::new(0.0, c), GradientStop::new(1.0, c.tinted(0.5))];
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+        };
+        let solid = (Paint::solid(cyan), Paint::solid(magenta));
+        let kinds: [(&str, Key, (Paint, Paint)); _] = [
+            ("fills", &fill, solid.clone()),
+            ("fills of other stacks", &unmatched, solid.clone()),
+            ("strokes", &stroke, solid.clone()),
+            ("strokes of other stacks", &unmatched_stroke, solid.clone()),
+            ("rings", &ring, solid.clone()),
+            ("characters", &text, solid.clone()),
+            ("character strokes", &text_stroke, solid),
+            ("a gradient and a solid", &fill, (gradient(cyan), Paint::solid(magenta))),
+            ("gradients", &fill, (gradient(cyan), gradient(magenta))),
+            ("a spot ink", &fill, (gold, Paint::solid(magenta))),
+        ];
+        let paint = |n: &Node| match &n.kind {
+            NodeKind::Text(t) if t.runs[0].style.stroke_width > 0.0 => t.runs[0].style.stroke.clone(),
+            NodeKind::Text(t) => t.runs[0].style.fill.clone(),
+            _ => n.appearance.items.iter().rev().map(|i| i.paint().clone()).find(|p| !p.is_none()).unwrap_or(Paint::None),
+        };
+        let width = |n: &Node| match &n.kind {
+            NodeKind::Text(t) => Some(t.runs[0].style.stroke_width),
+            _ => n.appearance.stroke().map(|s| s.width),
+        };
+        let ink = |p: &Paint| match p {
+            Paint::None => vec![0.0],
+            Paint::Solid { color: Color::Gray { k }, .. } => vec![*k],
+            Paint::Gradient(g) => g.gradient.stops.iter().map(|s| if let Color::Gray { k } = s.color { k } else { panic!("{s:?}") }).collect(),
+            _ => panic!("{p:?}"),
+        };
+        for (what, key, (a, b)) in kinds {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(3), no_spine: true, rings: what == "rings", ..Default::default() };
+            let ids = [false, true].map(|on| {
+                let children = [(&a, 0.0), (&b, 50.0)].map(|(p, x)| {
+                    let mut n = key(p.clone(), x, on);
+                    n.id = d.alloc_id();
+                    Arc::new(n)
+                });
+                let id = d.alloc_id();
+                d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children: children.into(), spec: Box::new(spec.clone()) })).unwrap();
+                id
+            });
+            let first = if what == "a spot ink" { "Gold" } else { "Cyan" };
+            for (name, full) in [(first, [1.0, 0.75, 0.5, 0.25, 0.0]), ("Magenta", [0.0, 0.25, 0.5, 0.75, 1.0])] {
+                for postscript in [false, true] {
+                    let set = process_plate(name);
+                    let plate = Separator::new(&d, &set, postscript).plate(name);
+                    let [knockout, overprint] = ids.map(|id| {
+                        let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+                        let steps = blend_expand(children, spec);
+                        let widths: Vec<_> = steps.iter().map(width).collect();
+                        (steps.iter().map(&paint).collect::<Vec<_>>(), widths)
+                    });
+                    let case = format!("{what}, {name}, PostScript: {postscript}");
+                    let ((knockout, widths), (overprint, overprint_widths)) = (knockout, overprint);
+                    assert_eq!(overprint_widths, widths, "{case}: the strokes are as wide");
+                    if what == "strokes of other stacks" {
+                        assert_eq!(widths, [2.0, 2.5, 3.0, 3.5, 4.0].map(Some), "{case}");
+                    }
+                    for ((k, o), full) in knockout.iter().zip(&overprint).zip(full) {
+                        assert!((ink(o)[0] - full).abs() < 1e-5, "{case}: {full} of the ink, got {o:?}");
+                        assert!(o.is_none() == (full == 0.0), "{case}: only a key without the ink is clear");
+                        assert!(o.is_none() || ink(k) == ink(o), "{case}: {k:?} and {o:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A cleared gradient with other stops than the other key's, or of another kind, stays exactly 0% of the
+    /// ink: where the other key is blank too, a PostScript plate leaves out only a stretch without any ink.
+    #[test]
+    fn blank_stretches_of_overprinting_blend_steps_stay_exactly_blank() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::{Gradient, GradientMethod, GradientPaint};
+        use vectorcraft_doc::blend::blend_expand;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec};
+
+        let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let blank = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+        let two = vec![GradientStop::new(0.0, cyan), GradientStop::new(1.0, cyan.tinted(0.5))];
+        let half = |blank_first: bool| {
+            let ends = if blank_first { [blank, magenta] } else { [magenta, blank] };
+            vec![GradientStop::new(0.0, ends[0]), GradientStop::new(0.5, blank), GradientStop::new(1.0, ends[1])]
+        };
+        let kinds = [
+            (GradientKind::Linear, GradientKind::Linear),
+            (GradientKind::Linear, GradientKind::Freeform),
+            (GradientKind::Freeform, GradientKind::Linear),
+        ];
+        for ((cleared, other), blank_first) in kinds.into_iter().flat_map(|k| [(k, true), (k, false)]) {
+            let mut d = Document::new(200.0, 200.0);
+            let children = [(cleared, two.clone(), 0.0), (other, half(blank_first), 50.0)].map(|(kind, stops, x)| {
+                let mut g = Gradient::new(kind, stops);
+                if kind == GradientKind::Linear {
+                    g.method = GradientMethod::Perceptual;
+                }
+                let mut a = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0);
+                a.fill_mut().unwrap().overprint = true;
+                Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), a))
+            });
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(3), no_spine: true, ..Default::default() };
+            let id = d.alloc_id();
+            d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children: children.into(), spec: Box::new(spec) })).unwrap();
+            let set = process_plate("Magenta");
+            let plate = Separator::new(&d, &set, true).plate("Magenta");
+            let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+            let steps = blend_expand(children, spec);
+            assert_eq!(steps.len(), 5);
+            for step in &steps[1..4] {
+                let case = format!("{cleared:?} against {other:?}, blank first: {blank_first}");
+                let Some(Paint::Gradient(g)) = step.appearance.fill().map(|f| &f.paint) else { panic!("{case}: {:?}", step.appearance.items) };
+                let points = g.freeform.iter().flat_map(|f| &f.points).map(|p| p.color);
+                let colors: Vec<Color> = if cleared == other { g.gradient.stops.iter().map(|s| s.color).collect() } else { points.collect() };
+                assert!(!colors.is_empty(), "{case}: {g:?}");
+                // Rounding would leave a trace of ink.
+                let traces = colors.iter().filter(|c| c.to_rgb().iter().any(|v| (0.9999..1.0).contains(v)));
+                assert_eq!(traces.count(), 0, "{case}: {colors:?}");
+                if other == GradientKind::Linear {
+                    // The freeform gradient has two of its four points in each half.
+                    assert_eq!(colors.iter().filter(|c| **c == Color::gray(0.0)).count(), 2, "{case}: {colors:?}");
+                }
+                if cleared == other {
+                    let halves = g.gradient.stops.iter().filter(|s| if blank_first { s.offset <= 0.5 } else { s.offset >= 0.5 });
+                    assert_eq!(halves.map(|s| s.color).collect::<Vec<_>>(), [Color::gray(0.0); 2], "{case}: {colors:?}");
+                }
+            }
+        }
     }
 
     #[test]

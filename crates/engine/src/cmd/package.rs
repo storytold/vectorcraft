@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Package",
         [],
         None,
-        "{folder?, name?: (default: \"<document> Folder\"), copyLinks?: true, linksFolder?: true (the linked files go in Links/, else next to the document), relink?: true (the packaged document links to the copies), copyFonts?: true (the fonts its type uses go in Fonts/; fonts whose licence doesn't allow embedding are left out, and so is a font used from a document's own Fonts folder when its file is outside the automation read roots), report?: true (<document> Report.txt)} copy the saved document as it is now into folder/name as <document>.vectorcraft with its linked files and fonts; the open document doesn't change → {folder, files: [paths relative to folder/name], links, fonts (counts copied), missingLinks: [file names not found], skippedFonts: [{font, reason}], warnings: [nested files copied unchanged or cycles/depth stopped]}; no folder → the same with {name: \"<name>.zip\", dataBase64} (a zip of the files in <name>/) instead of folder. The warnings and the report name a file outside the automation read roots by its file name. Under automation read roots, the package is refused, before any file is written, while the document, or a linked native document or a linked PDF, .ai or EPS file's native document, links a JavaScript file outside them (svgInteractivity; a URL is not checked), or while a linked native document, or a linked PDF, .ai or EPS file that carries one, can't be read to check it (a damaged file, or a PDF that needs a password to open); a PDF or EPS file without editing data is copied. \
+        "{folder?, name?: (default: \"<document> Folder\"), copyLinks?: true, linksFolder?: true (the linked files go in Links/, else next to the document), relink?: true (the packaged document links to the copies), copyFonts?: true (the fonts its type uses go in Fonts/; fonts whose licence doesn't allow embedding are left out, and so is a font used from a document's own Fonts folder when its file is outside the automation read roots), report?: true (<document> Report.txt)} copy the saved document as it is now into folder/name as <document>.vectorcraft with its linked files and fonts; the open document doesn't change → {folder, files: [paths relative to folder/name], links, fonts (counts copied), missingLinks: [file names not found], skippedFonts: [{font, reason}], warnings: [nested files copied unchanged, nested files that lost something when their links were relinked, or cycles/depth stopped]}; no folder → the same with {name: \"<name>.zip\", dataBase64} (a zip of the files in <name>/) instead of folder. The warnings and the report name a file outside the automation read roots by its file name. Under automation read roots, the package is refused, before any file is written, while the document, or a linked native document or a linked PDF, .ai or EPS file's native document, links a JavaScript file outside them (svgInteractivity; a URL is not checked), or while a linked native document, or a linked PDF, .ai or EPS file that carries one, can't be read to check it (a damaged file, or a PDF that needs a password to open); a PDF or EPS file without editing data is copied. \
         A package holds up to 10000 copies of linked files, including placed documents and their linked files. \
         Links to one file share a copy, but of a file that is missing or can't be read, each different version the documents hold is a copy of its own and counts as one. Files listed in missingLinks, fonts and the packaged document do not count. The command refuses packages over this limit before writing anything.",
         has_doc,
@@ -178,6 +178,7 @@ enum Carried {
 /// The native document that the linked file `name` (`bytes`) is, or carries as the editing data of
 /// a PDF, `.ai` or EPS file.
 fn carried_document(name: &str, bytes: &Arc<Vec<u8>>) -> Carried {
+    // test-lint: allow dropped-notes the document is only checked, and the file is copied as it is
     let read = |data: &[u8]| vectorcraft_format::load(data).map_or(Carried::Unreadable, |d| Carried::Readable(Box::new(d)));
     if super::place::document::is_native(name, bytes) {
         return vectorcraft_format::load_file(bytes).map_or(Carried::Unreadable, |f| Carried::Readable(Box::new(f.doc)));
@@ -329,6 +330,7 @@ fn editing_data(name: &str, bytes: &Arc<Vec<u8>>) -> Result<Option<Document>> {
     if doc.is_some() || !super::place::document::is_postscript(bytes) {
         return Ok(doc);
     }
+    // test-lint: allow dropped-notes only the links are read, and the file is copied as it is
     let doc = vectorcraft_eps::native(bytes).and_then(|data| vectorcraft_format::load(&data).ok());
     crate::cancel::check()?;
     Ok(doc)
@@ -388,6 +390,14 @@ impl<'a> Collector<'a> {
     fn warn(&mut self, lines: &mut Vec<String>, message: String) {
         lines.push(format!("WARNING: {message}"));
         self.warnings.push(message);
+    }
+
+    /// Warns about `notes`, what reading the linked document at `path` changed in it: the copy, which
+    /// is written again with its links relinked, has the changes too.
+    fn warn_changed(&mut self, lines: &mut Vec<String>, path: &str, notes: Vec<String>) {
+        for note in notes {
+            self.warn(lines, format!("{path}: {note}"));
+        }
     }
 
     /// Warns when a file that placed `.ai` or EPS file `source` links (`name`) was copied as `copy`: the
@@ -585,7 +595,10 @@ impl<'a> Collector<'a> {
                                     options.include_linked = include_linked;
                                     let nested = super::fileio::with_readable_settings_folder(&nested);
                                     match vectorcraft_format::save_with(&nested, &options) {
-                                        Ok(rewritten) => bytes = share_file(rewritten),
+                                        Ok(rewritten) => {
+                                            bytes = share_file(rewritten);
+                                            self.warn_changed(&mut lines, &shown, saved.depth_notes);
+                                        }
                                         Err(e) => self.warn(
                                             &mut lines,
                                             format!(
@@ -895,6 +908,7 @@ fn collect_and_write(
         doc = d;
     }
     let mut entries = std::mem::take(&mut collector.entries);
+    let doc = super::links::with_previews_apart(&doc);
     let bytes = vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
     entries.insert(0, (doc_name.clone(), share_file(bytes)));
     let mut taken = std::mem::take(&mut collector.taken);

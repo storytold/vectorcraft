@@ -4,7 +4,7 @@ use super::freehand::{blob, freehand};
 use super::quickpen::{quick_pen, quick_pen_length};
 use super::smooth::{join_scrub, smooth_region};
 use super::{CommandSpec, cmd, has_anchors, has_doc, has_selection};
-use crate::cmd::oncanvas::{holding, keeping_turn, on_canvas};
+use crate::cmd::oncanvas::{holding, on_canvas};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -58,9 +58,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Anchor Point",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, anchor, curvature?} remove one anchor, re-fitting the curve (with curvature: true, the curve where it was follows the remaining anchors, as the Curvature tool curves its points); type on a path keeps two anchors on its path at least; on a path with rounded Live Corners, the corner the anchor belongs to is removed and the other corners stay live",
+            "{id (a path, or type on a path), subpath?, anchor, curvature?, with?: [{id, anchors: [[subpath, anchor], ...]}, ...] (anchors of paths that are removed too in the same undo step, each once, as the Shared Points tool sends; a locked or hidden path is refused)} remove one anchor, re-fitting the curve (with curvature: true, the curve where it was follows the remaining anchors, as the Curvature tool curves its points) → {removedObject} (whether the path `id` went with its last anchors); type on a path keeps two anchors on its path at least; on a path with rounded Live Corners, the corner the anchor belongs to is removed and the other corners stay live",
             has_doc,
-            |s, p| keeping_turn(s, p, "path.removeAnchor", remove_anchor)
+            remove_anchor
         ),
         cmd!(
             "path.removeAnchors",
@@ -88,7 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reshape Segment",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, segment, t, dx, dy, perpendicular?: bool, keepAngles?: bool (Keep Handle Angles: both handles keep their directions and only change length; default: prefs reshapeKeepsHandleAngles), nearPointer?: bool (the handle nearer the point at t moves more, instead of both alike; keepAngles wins over it; default: prefs reshapeBendsNearPointer), with?: [{id, subpath?, segment, reversed?: bool (false; true: that segment runs the other way, so it bends at 1 - t)}, ...] (other segments bent the same way in the same undo step, as the Shared Points tool sends; one listed twice, or the segment itself, bends once), drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} bend a segment so the point at t moves by (dx, dy); with perpendicular (Shift, which wins over keepAngles), both handles stand at right angles to the line between its anchors at one length, and the point at t lies as far from that line as the moved point does; with keepAngles, the point lands within a fraction of a percent of the drag (handles that are nearly parallel let it lag across them instead of growing without bound), and a straight segment bends as without it, as it does with nearPointer",
+            "{id (a path, or type on a path), subpath?, segment, t, dx, dy, perpendicular?: bool, keepAngles?: bool (Keep Handle Angles: both handles keep their directions and only change length; default: prefs reshapeKeepsHandleAngles), nearPointer?: bool (the handle nearer the point at t moves more, instead of both alike; keepAngles wins over it; default: prefs reshapeBendsNearPointer), with?: [{id, subpath?, segment, reversed?: bool (false; true: that segment runs the other way, so it bends at 1 - t)}, ...] (other segments bent the same way in the same undo step, as the Shared Points tool sends; one listed twice, or the segment itself, bends once; when the bend turns a handle at a smooth end, a handle of another bent segment's path that ended with it follows), follow?: [{id, anchors: [[subpath, anchor], ...]}, ...] (anchors of other paths at the segment's ends: each handle that ended where a bent or turned one did still does, and a smooth anchor turns its other handle; a locked or hidden path is refused), drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} bend a segment so the point at t moves by (dx, dy); with perpendicular (Shift, which wins over keepAngles), both handles stand at right angles to the line between its anchors at one length, and the point at t lies as far from that line as the moved point does; with keepAngles, the point lands within a fraction of a percent of the drag (handles that are nearly parallel let it lag across them instead of growing without bound), and a straight segment bends as without it, as it does with nearPointer",
             has_doc,
             reshape_segment
         ),
@@ -142,7 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Join",
             [],
             None,
-            "{points: [[x,y]…] (pen values after x and y are checked as path.freehand checks them and do not change the join), tolerance?: pt (12; from 0.001 to 1000)} trim two crossing open paths whose overhanging ends are scrubbed and join them at the crossing, or without such a crossing join the open-path endpoints scrubbed over → {id}, null when nothing is joined. A clipping path is not joined on to a path outside it. A tolerance outside 0.001 to 1000 is refused with an error, and nothing changes",
+            "{points: [[x,y]…] (pen values after x and y are checked as path.freehand checks them and do not change the join), tolerance?: pt (12; from 0.001 to 1000)} trim two crossing open paths whose overhanging ends are scrubbed and join them at the crossing, or without such a crossing join the open-path endpoints scrubbed over → {id}, null when nothing is joined. With more than 64 open subpaths among the paths it works on, it looks for no crossing and only joins endpoints. A clipping path is not joined on to a path outside it. A tolerance outside 0.001 to 1000 is refused with an error, and nothing changes",
             has_doc,
             join_scrub
         ),

@@ -342,7 +342,7 @@ const FILES_OR_LINKS: &[(&str, &str)] = &[("svgInteractivity.addFile", "file"), 
 /// of the commands its `…` entries name does ([`super::params::accepted_keys`]), or its schema has
 /// it? When the description doesn't say which keys it takes, any `key:` in its text counts
 /// ([`names_key`]). A word in its prose, in a nested object or in its result isn't a param.
-fn takes_param(spec: &CommandSpec, key: &str) -> bool {
+pub(crate) fn takes_param(spec: &CommandSpec, key: &str) -> bool {
     spec.schema.is_some_and(|s| s.params.iter().any(|p| p.name == key)) || described_param(spec.params, key)
 }
 

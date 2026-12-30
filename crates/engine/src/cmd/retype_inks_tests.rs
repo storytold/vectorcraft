@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, NodeId};
 use vectorcraft_text::FontDb;
-use vectorcraft_text::retype::{MAX_NEAR_KEYS, NearKey, RetypeIndex, near_key};
+use vectorcraft_text::retype::{MAX_FACES, MAX_NEAR_KEYS, NearKey, RetypeIndex, near_key};
 use vectorcraft_trace::Raster;
 
 use super::super::image::{DEFAULT_TOLERANCE, Ink, MAX_ANCHORS, MAX_PARTS, ink_parts, other_parts, outlines};
@@ -269,6 +269,26 @@ fn an_area_over_a_dark_and_a_light_badge_reads_the_lettering_of_both() {
     }
 }
 
+#[test]
+fn an_area_over_a_badge_and_a_free_standing_word_of_its_letters_color_reads_both() {
+    for (letters, badge) in [(WHITE, BLACK), (BLACK, WHITE)] {
+        let mut s = session();
+        let clear = [letters[0], letters[1], letters[2], 0];
+        let mut page = Raster::from_fn(500, 420, |_, _| clear);
+        paint(&mut page, badge, within(60..440, 30..190));
+        write(&mut s, &mut page, "type", (110, 62), letters);
+        write(&mut s, &mut page, "Type", (110, 262), letters);
+        let (img, xf) = placed_image(&mut s, &page.encode_png());
+        let all = xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(page.width), f64::from(page.height)));
+        let (pieces, ..) = retype_pieces_in(&s.doc().unwrap().doc, &[NodeId(img)], Some(128), Some(all)).unwrap();
+        let on_badge = xf.transform_rect_bbox(Rect::new(60.0, 30.0, 440.0, 190.0));
+        let on = pieces.iter().filter(|pc| on_badge.contains(pc.path.bounding_box().center())).count();
+        assert_eq!((on, pieces.len()), (4, 8), "letters of {letters:?}");
+        let r = s.execute("type.retypeScan", &json!({"count": 96, "installed": false, "area": [all.x0, all.y0, all.x1, all.y1]})).unwrap();
+        assert!(sans_matched(&r["groups"][0]["fonts"]) > 4, "letters of both words: {r}");
+    }
+}
+
 /// The numbers a scan of an area gives are those the search for similar fonts takes with that area, and
 /// the letters in the image's other ink are among them.
 #[test]
@@ -289,6 +309,125 @@ fn a_similar_search_of_an_area_takes_the_letters_its_scan_numbered() {
     let scanned: Vec<BezPath> = members.iter().map(|i| pieces[*i].path.clone()).collect();
     assert_eq!(compared(&members), scanned);
     assert_eq!(compared(&[]), scanned, "without the numbers the light letters that the fonts match are compared too");
+}
+
+/// An I shows no lettering by itself. The T beside it does, also from outside the area, and is not listed.
+#[test]
+fn an_area_over_a_straight_letter_in_the_other_ink_reads_it_by_its_neighbor() {
+    let mut s = session();
+    let mut page = Raster::from_fn(500, 420, |_, _| WHITE);
+    paint(&mut page, BLACK, within(60..440, 230..390));
+    write(&mut s, &mut page, "TI", (110, 262), WHITE);
+    let (img, xf) = placed_image(&mut s, &page.encode_png());
+    let image = xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(page.width), f64::from(page.height)));
+    let d = &s.doc().unwrap().doc;
+    let light = |area: Rect| -> Vec<(usize, Rect)> {
+        let (pieces, ..) = retype_pieces_in(d, &[NodeId(img)], Some(128), Some(area)).unwrap();
+        let numbered = pieces.into_iter().enumerate().filter(|(_, pc)| pc.other.is_some());
+        let mut boxes: Vec<_> = numbered.map(|(i, pc)| (i, pc.path.bounding_box())).collect();
+        boxes.sort_by(|a, b| a.1.x0.total_cmp(&b.1.x0));
+        boxes
+    };
+    let word = light(image);
+    assert_eq!(word.len(), 2, "the T and the I");
+    let straight = word[1].1;
+    let strip = Rect::new(straight.x0 - 1.0, image.y0, straight.x1 + 1.0, image.y1);
+    assert!(!strip.contains(word[0].1.center()));
+    let taken = light(strip);
+    assert_eq!(taken.len(), 2, "the T comes along to tell that the I is a letter");
+    let listed = super::super::fonts::listed_pieces(d, &[NodeId(img)], Some(strip)).unwrap();
+    let read = super::super::fonts::rank_pieces(FontDb::global(), d, listed, None, false, None, Some(strip)).unwrap();
+    let from: Vec<usize> = read.pieces.iter().zip(&read.from).filter(|(pc, _)| pc.other.is_some()).map(|(_, from)| *from).collect();
+    assert_eq!(from, [taken[1].0], "the I alone is listed, by its number");
+}
+
+/// The letters around an area leave when the command has no room for all, and `places` counts what is left.
+#[test]
+fn letters_around_an_area_take_no_slot_from_the_letters_in_it() {
+    let mut s = session();
+    let (img, _) = placed_image(&mut s, &Raster::from_fn(16, 16, |_, _| WHITE).encode_png());
+    let n = s.doc().unwrap().doc.node(NodeId(img)).unwrap();
+    let area = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let at = |x: f64| Rect::new(x, 2.0, x + 2.0, 8.0).to_path(0.1);
+    let pieces = |xs: &[f64]| inks::pieces_of(n, None, 0, xs.iter().map(|x| at(*x)), &Appearance::default());
+    for (first, area, left, removed) in
+        [(MAX_PIECES - 4, Some(area), 2, false), (MAX_PIECES - 3, Some(area), 1, true), (MAX_PIECES - 3, None, 2, false)]
+    {
+        let (mut others, mut places) = (pieces(&[2.0, 20.0]), [(0, 2)]);
+        let (next, did_remove) = inks::with_room(pieces(&[30.0, 4.0]), first, &mut others, &mut places, area);
+        assert_eq!((others.len(), places, next.len(), did_remove), (left, [(0, left)], left, removed), "{first} first");
+        assert_eq!(next[left - 1].path, at(4.0), "the letter in the area stays");
+    }
+}
+
+#[test]
+fn reading_gives_letters_in_the_area_room_before_earlier_context() {
+    let mut s = session();
+    let straight = letter_at(&mut s, "I", 36.0, (300.0, 300.0));
+    let context = letter_at(&mut s, "T", 36.0, (200.0, 300.0));
+    let extra = letter_at(&mut s, "R", 36.0, (100.0, 300.0));
+    let later = letter_at(&mut s, "O", 36.0, (500.0, 300.0));
+    let (img, _) = placed_image(&mut s, &Raster::from_fn(16, 16, |_, _| WHITE).encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let mut others = inks::pieces_of(n, None, 0, [straight.clone(), context, extra].into_iter(), &Appearance::default());
+    others.extend(inks::pieces_of(n, None, 1, [later.clone()].into_iter(), &Appearance::default()));
+    let db = FontDb::global();
+    let area = Some(Rect::new(250.0, 250.0, 550.0, 350.0));
+    let search = inks::Search { db, d, first: &[], read: &[], script: None, tolerance: 0.0, area };
+    let faces = || vec![db.face("Source Sans 3", "Regular").unwrap()];
+    let read = inks::read(&search, others, inks::Near::left(&[], &[]), touching::Room::new(MAX_PIECES - 3), faces).unwrap();
+    assert!(read.limited);
+    assert_eq!(read.from, [0, 3]);
+    assert_eq!(read.pieces.iter().map(|pc| &pc.path).collect::<Vec<_>>(), [&straight, &later]);
+}
+
+/// The middle of the part that the d and the o join in lies outside the area. They tell that the I is a letter
+/// and are not listed, also when the area reaches past the middle of the d.
+#[test]
+fn touching_letters_outside_an_area_tell_that_a_straight_letter_in_it_is_lettering() {
+    let mut s = session();
+    let straight = touching::tests::touching("I", 36.0);
+    let joined = touching::tests::touching("do", 36.0);
+    assert!(inks::is_solid_shape(&straight));
+    let off = straight.bounding_box().x1 + 4.0 - joined.bounding_box().x0;
+    let joined = Affine::translate((off, 0.0)) * joined;
+    let around = joined.bounding_box();
+    let narrow = straight.bounding_box().inflate(2.0, 2.0);
+    // The middle of the d is about a quarter of the way through the part.
+    let past_the_d = Rect { x1: around.x0 + 0.4 * around.width(), ..narrow };
+    let (img, _) = placed_image(&mut s, &Raster::from_fn(16, 16, |_, _| WHITE).encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let db = FontDb::global();
+    let faces = || vec![db.face("Source Sans 3", "Regular").unwrap()];
+    let read = |area: Rect, paths: Vec<BezPath>| {
+        let search = inks::Search { db, d, first: &[], read: &[], script: None, tolerance: DEFAULT_TOLERANCE, area: Some(area) };
+        let pieces = inks::pieces_of(n, None, 0, paths.into_iter(), &Appearance::default());
+        inks::read(&search, pieces, inks::Near::left(&[], &[]), touching::Room::new(0), faces).unwrap()
+    };
+    assert_eq!(read(narrow, vec![straight.clone()]).from.len(), 0, "an I alone shows no lettering");
+    for area in [narrow, past_the_d] {
+        assert!(!area.contains(around.center()));
+        let both = read(area, vec![straight.clone(), joined.clone()]);
+        assert_eq!(both.from, [0], "{area:?}");
+        assert_eq!(both.pieces[0].path, straight);
+    }
+}
+
+/// The letters in the area come first, so that a limit drops those around them before it drops any of them.
+#[test]
+fn a_long_row_around_a_straight_letter_brings_its_closest_letters_along() {
+    let bent = |x: f64| Affine::translate((x, 0.0)) * BezPath::from_svg("M0 0H8V32H24V40H0Z").unwrap();
+    let straight = Rect::new(3000.0, 0.0, 3008.0, 40.0).to_path(0.1);
+    let mut group: Vec<BezPath> = (0..60).map(|i| bent(f64::from(i) * 40.0)).collect();
+    group.push(straight.clone());
+    let read = inks::in_area(group.clone(), Rect::new(2990.0, -10.0, 3020.0, 50.0));
+    assert!(read.len() > 1 && read.len() < group.len(), "{} of {}", read.len(), group.len());
+    assert_eq!(read[..2], [straight, bent(59.0 * 40.0)]);
+    // With a letter that is more than a solid shape in the area, only what is in the area is read.
+    let read = inks::in_area(group, Rect::new(2350.0, -10.0, 3020.0, 50.0));
+    assert_eq!(read.len(), 2);
 }
 
 #[test]
@@ -756,6 +895,39 @@ fn a_letter_keeps_its_earlier_matches_after_those_of_other_fonts() {
         assert!(has(&found, 0), "the matches of the first font stay, spent: {spent}");
         assert!(has(&found, 1), "the other font matches too, spent: {spent}");
     }
+}
+
+/// A list of fonts credits each font that has the letter, also one compared after a set of fonts that
+/// all match. `type.retype` needs one match and stops there.
+#[test]
+fn a_list_compares_a_matched_letter_with_the_fonts_after_the_first_set() {
+    let mut s = session();
+    let letter = letter_at(&mut s, "T", 36.0, (300.0, 300.0));
+    let (img, _) = placed_image(&mut s, &Raster::from_fn(16, 16, |_, _| WHITE).encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let db = FontDb::with_font_dirs(vec![]);
+    let names = ("Retype Late Copy", "Regular", "Version 1.000", "RetypeLateCopy-Regular");
+    assert_eq!(db.add_font(vectorcraft_text::test_fonts::named_copy(false, names).unwrap()), 1);
+    let [first, late] = ["Source Sans 3", "Retype Late Copy"].map(|family| db.face(family, "Regular").unwrap());
+    let faces = || {
+        let mut faces = vec![first.clone(); MAX_FACES];
+        faces.push(late.clone());
+        faces
+    };
+    let search = inks::Search { db: &db, d, first: &[], read: &[], script: None, tolerance: DEFAULT_TOLERANCE, area: None };
+    let pieces = || inks::pieces_of(n, None, 0, std::iter::once(letter.clone()), &Appearance::default());
+    let near = || inks::Near::left(&[], &[]);
+    let one = inks::read(&search, pieces(), near(), touching::Room::new(0), faces).unwrap();
+    let list = inks::read_for_list(&search, pieces(), near(), touching::Room::new(0), faces).unwrap();
+    let families = |read: &inks::OtherInk| -> Vec<bool> {
+        let matches = read.matches[0].as_deref().unwrap_or_default();
+        [&first, &late].map(|face| matches.iter().any(|m| m.face.id() == face.id() && m.ch == 'T')).to_vec()
+    };
+    assert_eq!(families(&one), [true, false]);
+    assert_eq!(families(&list), [true, true]);
+    assert_eq!(list.votes.len(), 2, "both fonts have a vote");
+    assert!(!list.limited);
 }
 
 #[test]

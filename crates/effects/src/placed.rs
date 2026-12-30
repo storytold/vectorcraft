@@ -356,8 +356,11 @@ impl<'a> LiveInstances<'a> {
         // The group around the art counts too.
         let fits = |most: u64| most < self.nodes.left() || refuse();
         let fits = self.tile.is_some().then_some(&fits as &dyn Fn(u64) -> bool);
+        let placement = vectorcraft_doc::live::PlacementCharges::now();
         let art = crate::live::outline_object_within(Some(self.doc), n, fits).filter(|art| self.nodes.charge_with_masks(art));
         let Some(art) = art else {
+            // Art that `nodes` refuses once it is placed is dropped, so it takes no placement work.
+            placement.take_back_unrefused();
             let mut refused = self.refused.borrow_mut();
             if let Some(n) = in_tile.filter(|_| self.nodes.spent() && refused.len() < MAX_REFUSED) {
                 refused.push((n, left));
@@ -630,6 +633,60 @@ pub(crate) fn follow_effects(effects: &mut [Effect], a: Affine, outer: Later, se
     }
 }
 
+/// Whether `e` is a Transform effect with Random on, or stores one that is shown
+/// ([`crate::raster::stores_random`]).
+fn is_random(e: &Effect) -> bool {
+    e.id == TRANSFORM && (crate::util::flag(&e.params, "random", false) || crate::raster::stores_random(e))
+}
+
+/// Whether the art `n`, its opacity masks included, has a Transform effect with Random on, shown or
+/// hidden.
+pub fn has_random(n: &Node) -> bool {
+    let random = |look: &Appearance| look.effects.iter().chain(look.items.iter().flat_map(|item| item.effects())).any(is_random);
+    let mut found = false;
+    n.walk(&mut |n| {
+        found = found
+            || random(&n.appearance)
+            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(random))
+            || n.extras().mask.as_ref().is_some_and(|m| has_random(&m.art));
+    });
+    found
+}
+
+/// Gives the Transform effects with Random on in the art `n`, its opacity masks included, the
+/// values that the ids of their objects give them, with Random off, so that they stay when the
+/// objects get other ids. Effects that objects without an id of their own take too are left alone:
+/// those in blends, repeats and Intertwine groups, and those on a fill or stroke of a symbol
+/// instance.
+pub fn settle_random(n: &mut Node) {
+    if !has_random(n) {
+        return;
+    }
+    let id = n.id.0;
+    let settle = |effects: &mut [Effect]| {
+        for e in effects.iter_mut().filter(|e| is_random(e)) {
+            crate::distort::settle_random(&mut e.params, id);
+        }
+    };
+    let settle_in = |look: &mut Appearance, items: bool| {
+        settle(&mut look.effects);
+        look.items.iter_mut().filter(|_| items).for_each(|item| settle(item.effects_mut()));
+    };
+    settle_in(&mut n.appearance, !matches!(n.kind, NodeKind::SymbolInstance { .. }));
+    // The type path of type is drawn as a path with the id of the type.
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(path) = t.type_path_paint.as_deref_mut()
+    {
+        settle_in(path, true);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        settle_random(Arc::make_mut(&mut mask.art));
+    }
+    if !matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. }) {
+        n.children_mut().into_iter().flatten().for_each(|c| settle_random(Arc::make_mut(c)));
+    }
+}
+
 /// Sets the finite numbers of `values` in the parameters of `e`.
 fn set_params<const N: usize>(e: &mut Effect, values: [(&str, f64); N]) {
     if !e.params.is_object() {
@@ -646,7 +703,8 @@ fn set_params<const N: usize>(e: &mut Effect, values: [(&str, f64); N]) {
 /// placed art do not have that point), and its move takes `moves`. A random move that turns, and one
 /// longer than the effect takes once placed, keep the file's values and take `moves` as their
 /// [`crate::distort::MOVE_MAP`]. A move that the file's own map takes past the largest reach
-/// follows as the file draws it, except a random one, whose limit then applies once placed.
+/// follows as the file draws it, except one that Random took ([`crate::distort::is_random`]), whose
+/// limit then applies once placed.
 fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
     let p = crate::merged_params(&e.id, &e.params);
     let num = |key, default| crate::util::num(&p, key, default);
@@ -657,7 +715,7 @@ fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
     // Art placed in a file that is itself placed can have a map already.
     if let Some(inner) = crate::distort::move_map(&p) {
         let drawn = crate::distort::mapped_move(inner, offset);
-        if random || drawn.to_point() == inner * offset.to_point() {
+        if crate::distort::is_random(&p) || drawn.to_point() == inner * offset.to_point() {
             map = moves * inner;
         } else {
             // The file draws the move at the largest reach: the placement takes that move.
@@ -690,7 +748,7 @@ fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
         scale: [num("scaleH", 100.0).clamp(-limit, limit), num("scaleV", 100.0).clamp(-limit, limit)],
         reflect: [flag("reflectX"), flag("reflectY")],
     };
-    let placed = turn.placed(a, random);
+    let placed = turn.placed(a, crate::distort::is_random(&p));
     if placed != turn {
         set_params(e, [("rotate", placed.rotate), ("scaleH", placed.scale[0]), ("scaleV", placed.scale[1])]);
         e.params["reflectX"] = serde_json::json!(placed.reflect[0]);
@@ -1647,6 +1705,23 @@ mod mask_tests {
             assert_eq!((made, left), (Some(([true; 2], 0)), MAX_SYMBOL_NODES as usize), "{name}");
             let measured = slices.0.as_ref().unwrap().refused.borrow().len();
             assert_eq!(measured, 1, "the next tile does not measure {name} again");
+        }
+    }
+
+    /// Art that the object count refuses only once it is placed gives its placement work back.
+    #[test]
+    fn placed_symbol_art_that_the_count_refuses_takes_no_placement_work() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(square(1)), dynamic: false });
+        let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        // The square and the group around it are two objects.
+        for (room, placed) in [(2, true), (1, false)] {
+            let live = LiveInstances::new(&doc, HashSet::from(["S".to_owned()]));
+            live.nodes.restart_with(room);
+            let mut left = 1_000;
+            let made = vectorcraft_doc::live::with_placement_work(&mut left, || (live.art_of(&instance).is_some(), 0));
+            assert_eq!(made, Some((placed, 0)), "room for {room}");
+            assert_eq!(left == 1_000, !placed, "room for {room}: {left} left");
         }
     }
 

@@ -51,6 +51,7 @@ mod excerpt;
 mod export;
 mod file_info;
 mod forms;
+mod gray_images;
 mod images;
 mod import;
 mod import_color;
@@ -105,7 +106,7 @@ pub use import_shading::function_evaluation_limit;
 pub use import_shading::radial_area;
 pub use import_text::style_split;
 pub use marks::{leaves_out_bleed, page_bleed, printer_marks};
-pub use output::{ActiveProfiles, CmykImages, keeps_process_numbers, keeps_spot_plates};
+pub use output::{ActiveProfiles, CmykImages, converts_profiled_images, keeps_process_numbers, keeps_spot_plates, separates_images_as_shown};
 pub use page_widths::{FontWidths, PageWidths};
 pub use pages::{
     IllustratorData, Opened, PageInfo, PdfInfo, TrimPages, has_illustrator_data, illustrator_data, illustrator_data_without_pdf_part, info,

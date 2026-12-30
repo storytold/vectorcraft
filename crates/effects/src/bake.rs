@@ -19,6 +19,7 @@
 //! the caller).
 
 mod copies;
+mod left_clips;
 mod made;
 pub(crate) use copies::Spent;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
@@ -1242,6 +1243,7 @@ pub(crate) fn charged_to_repeaters(
     }
     let baked = baked.ok_or(RepeaterRefused).and(attempt);
     if baked.is_err() {
+        left_clips::note_left();
         crate::note_incomplete_effect();
     }
     baked
@@ -1250,12 +1252,12 @@ pub(crate) fn charged_to_repeaters(
 /// Is member `i` of live object `n`, `c`, one that has no part in what `n` draws? It then stays as it
 /// is, as baking it could change the box an envelope or Repeat measures, and takes nothing from the
 /// limits. That is what an envelope, a Repeat or a blend without steps holds that draws nothing
-/// ([`undrawn`]), and the boundary of a Repeater that is neither a path nor a compound path, which
-/// places no copies.
+/// ([`undrawn`]), and the boundary of a Repeater that is not a path, compound path, type or image,
+/// whose own art draws nothing.
 fn unused_content(n: &Node, i: usize, c: &Node) -> bool {
     match &n.kind {
         NodeKind::Repeat(r) if r.boundary().is_some() && n.children().is_some_and(|ch| ch.len() == i + 1) => {
-            !r.distorted() && !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            !r.distorted() && !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_))
         }
         NodeKind::Envelope { .. } | NodeKind::Repeat(_) => undrawn(c),
         // The same inside [`for_members`] of `n` as around it.
@@ -1434,6 +1436,9 @@ fn with_repeaters_charged(
     let art = vectorcraft_doc::live::with_distorted_repeater_work(&mut left, undrawn, in_blend, evaluate);
     if !matches!(art, Some(None)) {
         REPEATER_LEFT.with(|c| c.set(Some(left)));
+    }
+    if art.is_none() {
+        left_clips::note_left();
     }
     art.ok_or(RepeaterRefused)
 }
@@ -1746,6 +1751,7 @@ fn draws_within_depth(d: &Document, baked: &Node) -> bool {
 
 /// Counts one more instance, or a blend whose steps draw too deep, in [`LEFT_OUT`].
 fn note_left_out() {
+    left_clips::note_left();
     LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
 }
 
@@ -2444,6 +2450,12 @@ pub fn drawn_patterns(d: &Document, masks: bool) -> HashSet<String> {
     drawn_levels(d, masks).into_keys().filter(|(pattern, _)| *pattern).map(|(_, name)| name.to_owned()).collect()
 }
 
+/// The symbols (`false`) and patterns (`true`) that the art of `d` draws, by name, as
+/// [`drawn_patterns`] finds the patterns.
+pub fn drawn_definitions(d: &Document, masks: bool) -> HashSet<(bool, String)> {
+    drawn_levels(d, masks).into_keys().map(|(pattern, name)| (pattern, name.to_owned())).collect()
+}
+
 /// Symbol instance `n`, while [`bake_document_placing_symbols`] bakes and its symbol is one it
 /// places, as the art it draws: the symbol's art with the instance's own appearance changes and
 /// its stain ([`vectorcraft_doc::symbol_overrides::instance_art`]), placed by the instance as the exporters
@@ -3038,6 +3050,7 @@ fn bake_kept_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
     if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_)) {
         let drawn = drawn_objects(d, &m);
         if drawn > made::limit() && drawn > drawn_objects(d, n) {
+            left_clips::note_left();
             crate::note_incomplete_effect();
             count_left_out_art();
             return None;
@@ -3657,7 +3670,7 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     // Keep guides at the outer level after frame artwork, the glyph clip and character strokes.
     let guides = members.split_off(Node::guide_run_start(&members));
     let mut inner = Node::new(d.alloc_id(), NodeKind::Group { children: members, clip: true });
-    move_clip_appearance(n, &mut m, &mut inner);
+    move_clip_appearance(n.extras().clip_wrapper, &mut m, &mut inner);
     match &mut m.kind {
         NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
             *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
@@ -4209,11 +4222,13 @@ fn may_keep_type(n: &Node, moves: &[serde_json::Value]) -> bool {
 /// Type in a clipping path, other type that [`moved_type`] doesn't copy, and type inside live
 /// objects or inside groups with Pathfinder or geometry effects or fills and strokes that paint, is
 /// outlined as [`evaluate_container`] outlines it, and the other members become what it makes of
-/// them. The crop marks that the copies carry go above them ([`crate::marks::marks_apart`]). `None`
-/// when no type stays type, and for a group or layer whose copies each carry the raster effects
-/// listed before their Transform effect ([`crate::outer_effects`]) or marks that the other copies'
-/// marks or something in it that paints past its marks can reach, and a clip group or clipping layer
-/// whose copies carry marks, which are baked as the canvas draws them ([`evaluate_container`]).
+/// them. A live object that the generation budget refuses stays as it does there
+/// ([`crate::group::keeping_refused`]). The crop marks that the copies carry go above them
+/// ([`crate::marks::marks_apart`]). `None` when no type stays type, and for a group or layer whose
+/// copies each carry the raster effects listed before their Transform effect
+/// ([`crate::outer_effects`]) or marks that the other copies' marks or something in it that paints
+/// past its marks can reach, and a clip group or clipping layer whose copies carry marks, which are
+/// baked as the canvas draws them ([`evaluate_container`]).
 fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     fn keep(d: &Document, n: &mut Node, moves: &[serde_json::Value], clipping: bool, kept: &mut bool) {
         if !clipping {
@@ -4272,7 +4287,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         Some(t) => crate::marks::marks_apart(d, n, t, || evaluate_container(Some(d), n))?,
         None => vec![],
     };
-    crate::group::with_three_d_members_drawn(Some(d), n, |n| {
+    let moved = |n: &Node| {
         // The members' raster effects then follow the Transform effects of `n` as well.
         let later = crate::raster::LaterGroups::enter(n);
         // What the live members draw and the other members share one total of placed art.
@@ -4305,7 +4320,8 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
             ch.splice(at..at, marks.iter().cloned());
         }
         Some(m)
-    })
+    };
+    crate::group::keeping_refused(n, || crate::group::with_three_d_members_drawn(Some(d), n, moved))
 }
 
 /// A new path of `n`'s (its geometry `path`, filled under `rule`) painted by `item` alone, with
@@ -5015,6 +5031,15 @@ pub fn bake_art_within(doc: &mut Document, n: &Node, left: &mut ArtAllowance) ->
     left.spend(|| bake_art(doc, n))
 }
 
+/// Bakes art for export and drops live copies from its clipping paths after a refusal.
+pub fn bake_art_for_export_within(doc: &mut Document, n: &Node, left: &mut ArtAllowance) -> Option<Node> {
+    let (baked, refused) = left_clips::noting_left(|| bake_art_within(doc, n, left));
+    if refused && let Some(cleaned) = left_clips::drop_art_clip_copies(baked.as_ref().unwrap_or(n)) {
+        return Some(cleaned);
+    }
+    baked
+}
+
 /// [`bake_document_leaving_files`] for one of many documents that share the limits on what baking makes,
 /// as [`bake_art_within`] does for art.
 pub fn bake_document_leaving_files_within(doc: &Document, left: &mut ArtAllowance) -> Option<Document> {
@@ -5151,8 +5176,26 @@ type LayersOf<'a> = &'a dyn Fn(&Node) -> WrittenLayers;
 /// [`bake`] with the `faces` of [`bake_isolated_document`], and with [`Placing::layers`] by top-level
 /// layer. `files`: whether the export draws opacity masks, when the art of the placed files is baked
 /// too ([`PlacedFiles::of`]), as an export that writes the same in every layer does. `incomplete` gets
-/// a value for each object that `faces` has one for ([`incomplete_in_isolated_document`]).
+/// a value for each object that `faces` has one for ([`incomplete_in_isolated_document`]). When a limit
+/// leaves art as it is, its clipping paths lose the effects that make copies
+/// ([`left_clips::drop_clip_copies`]).
 fn bake_with(
+    doc: &Document,
+    placing: Option<(bool, u64, LayersOf<'_>)>,
+    files: Option<bool>,
+    faces: &[bool],
+    incomplete: Option<&mut Vec<bool>>,
+) -> Option<Document> {
+    let (baked, left) = left_clips::noting_left(|| bake_all(doc, placing, files, faces, incomplete));
+    let mut baked = baked?;
+    if left {
+        left_clips::drop_clip_copies(&mut baked, placing.is_some());
+    }
+    Some(baked)
+}
+
+/// [`bake_with`] with the art that the limits leave as it is.
+fn bake_all(
     doc: &Document,
     placing: Option<(bool, u64, LayersOf<'_>)>,
     files: Option<bool>,

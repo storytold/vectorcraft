@@ -15,6 +15,7 @@ use craft::ui::primitives::{AppIcons, register_app_icons};
 /// menu of its family. An icon is listed only where it stands for what the command does and no
 /// other button here shows it.
 pub(crate) const ICONS: &[(&str, &str)] = &[
+    ("art.replace", "dc-find-replace-art"),
     // File
     ("file.newDialog", "file-plus"),
     ("file.newFromTemplate", "dc-new-from-template"),
@@ -428,6 +429,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("type.findFont", "dc-find-font"),
     ("type.compareFonts", "dc-compare-fonts"),
     ("type.addSessionFonts", "dc-add-font-files"),
+    ("type.addedFonts", "dc-added-fonts"),
     ("type.compositeFonts.set", "dc-composite-fonts"),
     ("type.kinsokuSets.set", "dc-kinsoku"),
     ("type.mojikumiSets.set", "dc-mojikumi"),
@@ -1199,6 +1201,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-add-font-files", include_bytes!("../../../../assets/icons/dc-add-font-files.svg")),
     ("dc-add-points-crossings", include_bytes!("../../../../assets/icons/dc-add-points-crossings.svg")),
     ("dc-add-selection-as-characters", include_bytes!("../../../../assets/icons/dc-add-selection-as-characters.svg")),
+    ("dc-added-fonts", include_bytes!("../../../../assets/icons/dc-added-fonts.svg")),
     ("dc-align-in-place-center", include_bytes!("../../../../assets/icons/dc-align-in-place-center.svg")),
     ("dc-align-in-place-left", include_bytes!("../../../../assets/icons/dc-align-in-place-left.svg")),
     ("dc-align-in-place-right", include_bytes!("../../../../assets/icons/dc-align-in-place-right.svg")),

@@ -4218,7 +4218,7 @@ impl Writer<'_> {
         made
     }
 
-    /// The art of symbol `symbol`, `art`, that instance `n`, which is written as its art, places, with the
+    /// The art of symbol `symbol`, `art`, that instance `n`, which is written as its art, places by `xf`, with the
     /// instance's own changes and stain, and how many more objects its type may be written as. On the
     /// layers ([`Self::on_live_layers`]) it is the art before baking changed its type
     /// ([`Self::unbaked_art`]): that type is baked where the instance puts it ([`Self::placed_type`]), as
@@ -4227,10 +4227,10 @@ impl Writer<'_> {
     /// ([`Self::unbaked_instance_art`]) and zero for the second value. The writer charges the objects
     /// that [`Self::baked_where_placed`] adds after baking. The art has short names for the long ones
     /// ([`Self::art_to_copy`]).
-    pub(super) fn instance_source(&mut self, n: &Node, symbol: &str, art: &Arc<Node>, sliced: bool) -> (Node, u64, bool) {
+    pub(super) fn instance_source(&mut self, n: &Node, symbol: &str, art: &Arc<Node>, xf: Affine, sliced: bool) -> (Node, u64, bool) {
         let cells = if sliced { 9 } else { 1 };
         let (art, baked) = if self.on_live_layers() { self.unbaked_art(symbol, art) } else { (art.clone(), 0) };
-        let made = match self.unbaked_instance_art(n, symbol, &art, sliced) {
+        let made = match self.unbaked_instance_art(n, symbol, &art, xf, sliced) {
             Some(live) => (live, 0, true),
             None => (vectorcraft_brush::instance_art(&self.art_to_copy(&art), n), baked.saturating_mul(cells), false),
         };
@@ -5579,8 +5579,10 @@ fn name_listed(name: &str) -> bool {
 }
 
 /// `ap` with the colors its style text holds in `doc`'s color model ([`ai_ops::in_mode`]): its solid
-/// colors that name no swatch the text names, and the colors of its shadows and glows. An RGB
-/// document's appearance is unchanged. Gradients are left as they are: the reader takes the object's own.
+/// colors that name no swatch the text names, and the colors of its shadows and glows. A full spot ink
+/// with an RGB color for its tints ([`ai_ops::rgb_ink`]) has that color, as the style text alone is read
+/// without the document's color model. An RGB document's appearance is unchanged. Gradients are left as
+/// they are: the reader takes the object's own.
 fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appearance> {
     if doc.color_mode == ColorMode::Rgb {
         return Cow::Borrowed(ap);
@@ -5591,10 +5593,11 @@ fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appeara
             AppearanceItem::Fill(f) => &mut f.paint,
             AppearanceItem::Stroke(s) => &mut s.paint,
         };
-        if let Paint::Solid { color, swatch, .. } = paint
-            && !swatch.as_deref().is_some_and(|name| name == REGISTRATION || ai_ops::full_color(doc, name).is_some())
-        {
-            *color = ai_ops::in_mode(*color, doc.color_mode);
+        let Paint::Solid { color, swatch, tint } = paint else { continue };
+        match swatch.as_deref().filter(|name| *name == REGISTRATION || ai_ops::full_color(doc, name).is_some()) {
+            Some(name) if *tint >= 1.0 => *color = ai_ops::rgb_ink(doc, name).unwrap_or(*color),
+            Some(_) => {}
+            None => *color = ai_ops::in_mode(*color, doc.color_mode),
         }
     }
     let effects = out.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut());

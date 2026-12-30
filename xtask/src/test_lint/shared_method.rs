@@ -155,6 +155,7 @@ const ROWS: &[Row] = &[
                 why: "the copy is searched for the names of symbols and patterns",
             },
             Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_band_fallback", why: "the copy is searched for images" },
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_blend_loss", why: "the copy is searched for images" },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
                 function: "art_over_regions",
@@ -174,6 +175,11 @@ const ROWS: &[Row] = &[
                 file: "crates/engine/src/cmd/fileio/export.rs",
                 function: "all_crops",
                 why: "the copy is searched for placed files and not written, which the next row checks",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "shown_art",
+                why: "the copy is searched for the objects and definitions that the pages draw",
             },
             Keep { file: "crates/engine/src/cmd/fileio/importer.rs", function: "build", why: "it fills a new document with the objects it reads" },
             Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "flattened", why: "the copy is drawn into an image" },
@@ -245,6 +251,11 @@ const ROWS: &[Row] = &[
                 function: "OutputCrops::measure",
                 why: "it reads the placed files that the copy shows",
             },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/screens.rs",
+                function: "empty_rows",
+                why: "it checks whether a format draws anything of the copy, which is not written",
+            },
         ],
         older: &[],
     },
@@ -263,11 +274,18 @@ const ROWS: &[Row] = &[
         tests: false,
         instead: "`Field::new(caption)` around the control (`FieldLayout::Above` places the caption over it), in a `FieldGroup` with the fields beside it, or in a `Grid` for fields side by side",
         reason: "a caption that is placed by hand does not line up with the captions and controls of the other fields",
-        keeps: &[Keep {
-            file: "crates/ui-egui/src/panels/doc_info.rs",
-            function: "row",
-            why: "it is the shared row for a value to read, which stands at the end of the row or wraps under its label",
-        }],
+        keeps: &[
+            Keep {
+                file: "crates/ui-egui/src/panels/doc_info.rs",
+                function: "row",
+                why: "it is the shared row for a value to read, which stands at the end of the row or wraps under its label",
+            },
+            Keep {
+                file: "crates/ui-egui/src/dialogs/graph_data.rs",
+                function: "column_width",
+                why: "the caption and its field move to the next line together and stay side by side in a narrow window, where a `Field` cuts the caption",
+            },
+        ],
         older: OLDER_CAPTIONS,
     },
     Row {
@@ -313,7 +331,11 @@ const ROWS: &[Row] = &[
                 function: "show_in_file_manager",
                 why: "`reveal_path` calls it after the check, and an export that a person asked for calls it when it ends",
             },
-            Keep { file: "crates/ui-egui/src/io/export.rs", function: "open_in_app", why: "it is a shared method" },
+            Keep {
+                file: "crates/ui-egui/src/io/export.rs",
+                function: "open_in_app_for_person",
+                why: "`open_in_app` calls it after the check, and a PDF save that a person asked for calls it when it ends",
+            },
             Keep { file: "crates/ui-egui/src/io/export.rs", function: "open_original", why: "it is a shared method" },
             Keep { file: "crates/ui-egui/src/original_editor.rs", function: "launch", why: "`open_original` calls it after the check" },
             Keep {
@@ -336,11 +358,10 @@ const ROWS: &[Row] = &[
         instead: "`io::save::view_written(app, reply)` in `ui-egui`, which a dialog's reply goes to",
         reason: "it opens the written file only for a person, and once the file is there",
         keeps: &[
-            Keep { file: "crates/ui-egui/src/io/save.rs", function: "view_written", why: "it is the shared method" },
             Keep {
                 file: "crates/ui-egui/src/io/save.rs",
-                function: "view_file",
-                why: "the shared method calls it, and it opens nothing for automation",
+                function: "open_written_pdf",
+                why: "`view_written` and `view_file` call it only for a person, once the file is written",
             },
             Keep {
                 file: "crates/ui-egui/src/dialogs/save_for_web.rs",

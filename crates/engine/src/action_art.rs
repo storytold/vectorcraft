@@ -30,6 +30,8 @@ const ID_KEYS: [&str; 2] = ["id", "member"];
 const ID_LIST_KEYS: [&str; 4] = ["ids", "range", "slices", crate::cmd::select::RESTORED_NEW_ART];
 /// The params that hold a list of objects with an `id` each: the points, handles and paths a step acts on.
 const ITEM_LIST_KEYS: [&str; 5] = ["items", "handles", "with", "points", "meshPoints"];
+/// The param that lists neighbors of the edited paths by `id`: art that earlier steps need not have made.
+const NEIGHBOR_LIST_KEY: &str = "follow";
 const OPERAND_KEYS: [&str; 7] = ["target", "group", "layer", "path", "parent", "source", "boundary"];
 /// The operands that are an object holding one id, and that id's key: the paths a drawing tool
 /// continues, joins or redraws, the type a paste goes into, and the shapes a connector binds to.
@@ -117,7 +119,7 @@ fn moves_history(command: &str) -> bool {
 }
 
 /// Whether another document can be the active one after `command`.
-fn changes_document(command: &str) -> bool {
+pub(crate) fn changes_document(command: &str) -> bool {
     can_switch_document(command) || command == "file.recovery.restore"
 }
 
@@ -173,6 +175,7 @@ impl Session {
         let Some(st) = self.active() else { return };
         let (doc, art) = (document_of(st), NewArt::made_in(st, &step.before, &HashSet::new()));
         if !art.is_empty()
+            && has_room_for_mark(command, params)
             && let Some(mark) = self.journal.mark((self.journal.len(), at), command, params)
         {
             add_mark(params, mark.clone());
@@ -256,6 +259,15 @@ pub(crate) fn next_ids(docs: &[DocState]) -> Vec<NextId> {
 /// The marks in the [`MADE_ART`] of a step with `params`.
 fn marks_of(params: &Value) -> impl Iterator<Item = &str> {
     params.get(MADE_ART).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+}
+
+/// Whether the recorded step `(command, params)` still plays with one more mark. A batch shares its marks with
+/// its steps, which have marks of their own. Without a mark, later steps keep the recorded ids of its art.
+fn has_room_for_mark(command: &str, params: &Value) -> bool {
+    let most = if command == "command.batch" { MAX_ART_MARKS } else { MAX_STEP_MARKS };
+    let own = marks_of(params).count() + 1;
+    let inner = batch_commands(command, params).iter().map(|step| marks_of(&step["params"]).count()).max();
+    own <= most && own + inner.unwrap_or(0) <= MAX_STEP_MARKS
 }
 
 fn batch_commands<'a>(command: &str, params: &'a Value) -> &'a [Value] {
@@ -351,7 +363,7 @@ fn art_operand(command: &str, key: &str) -> bool {
     }
 }
 
-/// The JSON pointers and values of the step's single object and layer operands.
+/// The JSON pointers and values of the step's single object and layer operands, and of the neighbors it lists.
 fn operand_places<'a>(command: &'a str, params: &'a Value) -> impl Iterator<Item = (String, u64)> + 'a {
     let plain = OPERAND_KEYS
         .into_iter()
@@ -361,7 +373,10 @@ fn operand_places<'a>(command: &'a str, params: &'a Value) -> impl Iterator<Item
         .into_iter()
         .filter(move |_| names_document_art(command, params))
         .filter_map(move |(key, id)| Some((format!("/{key}/{id}"), params.get(key)?.get(id)?.as_u64()?)));
-    plain.chain(objects)
+    let neighbors = params.get(NEIGHBOR_LIST_KEY).filter(|_| names_document_art(command, params));
+    let neighbors = neighbors.and_then(Value::as_array).into_iter().flatten().enumerate();
+    let neighbors = neighbors.filter_map(|(i, item)| Some((format!("/{NEIGHBOR_LIST_KEY}/{i}/id"), item.get("id")?.as_u64()?)));
+    plain.chain(objects).chain(neighbors)
 }
 
 /// Marks each of `steps`, the entries of `journal` that an action records with their numbers, that
@@ -377,6 +392,7 @@ pub(crate) fn link(journal: &Journal, steps: &mut [(usize, (String, Value))]) {
         let Some(doc) = doc else { continue };
         origins.link_step(doc, step, art);
         if let Some(entry) = art.filter(|entry| !entry.art.is_empty())
+            && has_room_for_mark(&step.0, &step.1)
             && let Some(mark) = journal.mark((*n, 0), &step.0, &step.1)
         {
             origins.add(entry.doc, &entry.art, &mark);

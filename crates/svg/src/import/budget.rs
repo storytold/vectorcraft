@@ -52,6 +52,9 @@
 //! An SVG that nests too deep and is past another limit counts as too deep, as far as its elements and
 //! what its `<use>`s show tell ([`nests_past`]): an SVG image that is too deep is left out, and one past
 //! another limit refuses the SVG that shows it.
+//!
+//! All these limits but [`MAX_STYLE_PARTS`] hold for each chunk of the imported SVG
+//! ([`chunks`]): [`Cost::limits`] gives those of the whole SVG.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -61,35 +64,49 @@ use usvg::roxmltree;
 
 use super::circles::Listed;
 use super::{MAX_NODES, SVG_NS, XNode, css};
-use crate::{MAX_ELEMENT_DEPTH, SvgError};
+use crate::{MAX_ELEMENT_DEPTH, SvgError, chunks};
 
-/// Most elements usvg may make of an SVG: [`MAX_NODES`], and below the 1,000,000 elements past
-/// which usvg stops (its count includes a root of its own).
-pub(crate) const MAX_SVG_ELEMENTS: usize = if MAX_NODES < 999_999 { MAX_NODES } else { 999_999 };
+/// Most elements usvg may make of a chunk of an SVG: [`MAX_NODES`], and below the [`USVG_ELEMENTS`]
+/// past which usvg stops (its count includes a root of its own).
+pub(crate) const MAX_SVG_ELEMENTS: usize = if MAX_NODES < USVG_ELEMENTS { MAX_NODES } else { USVG_ELEMENTS - 1 };
+
+/// The elements of a chunk of an SVG past which usvg stops reading.
+const USVG_ELEMENTS: usize = 1_000_000;
+
+/// The elements past which usvg stops reading an SVG in the drawing being imported.
+pub(super) fn usvg_elements() -> usize {
+    chunks::count(USVG_ELEMENTS)
+}
 
 /// Memory an element takes, about, from reading the SVG to drawing what is made of it (bytes): a
 /// 400,000-path SVG converted to PNG peaked at about 4.4 KB a path (#10165), with room to spare.
 pub(super) const ELEMENT_BYTES: u64 = 8 << 10;
 
-/// Most elements usvg may make of an SVG on this machine: [`MAX_SVG_ELEMENTS`], fewer when the
-/// installed memory (or the process's cgroup limit) has room for fewer, so a large SVG is refused
-/// with an error instead of running out of memory.
+/// Most elements usvg may make of an SVG on this machine: [`MAX_SVG_ELEMENTS`] for each chunk of the
+/// drawing being imported, fewer when the installed memory (or the process's cgroup limit) has room for
+/// fewer, so a large SVG is refused with an error instead of running out of memory.
 pub(crate) fn max_elements() -> u64 {
-    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| elements_for(vectorcraft_render::installed_memory()))
+    elements_for(memory())
+}
+
+/// The installed memory in bytes, read once.
+fn memory() -> Option<u64> {
+    static MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MEMORY.get_or_init(vectorcraft_render::installed_memory)
 }
 
 /// [`max_elements`] with `memory` bytes installed (`None` or 0: not known).
 fn elements_for(memory: Option<u64>) -> u64 {
-    memory.filter(|&m| m > 0).map_or(MAX_SVG_ELEMENTS as u64, |m| (m / ELEMENT_BYTES).min(MAX_SVG_ELEMENTS as u64))
+    let most = chunks::most(MAX_SVG_ELEMENTS as u64);
+    memory.filter(|&m| m > 0).map_or(most, |m| (m / ELEMENT_BYTES).min(most))
 }
 
 /// The error for an SVG past [`max_elements`]: naming the memory when that is what limits it.
 fn too_many_elements() -> SvgError {
-    let most = max_elements();
-    match vectorcraft_render::installed_memory() {
-        Some(memory) if most < MAX_SVG_ELEMENTS as u64 => SvgError::TooLargeForMemory(most as usize, memory >> 20),
-        _ => SvgError::TooLarge(MAX_SVG_ELEMENTS),
+    let (most, of_chunks) = (max_elements(), chunks::count(MAX_SVG_ELEMENTS));
+    match memory() {
+        Some(memory) if most < of_chunks as u64 => SvgError::TooLargeForMemory(most as usize, memory >> 20),
+        _ => SvgError::TooLarge(of_chunks),
     }
 }
 
@@ -126,6 +143,10 @@ const MOVED_RULE_TESTS: u64 = 10;
 /// What usvg keeps for each value it copies besides its bytes (the count and length of a shared
 /// string).
 const COPY: u64 = 16;
+
+/// How many times the bytes counted for the copied styles they may take in memory: a short value is in a list of
+/// attributes that grows, beside a string of its own.
+pub(super) const STYLE_COPIES: u64 = 8;
 
 /// The longhands a `font` shorthand resets before setting the ones it gives, and the most bytes of
 /// each reset value (`normal`).
@@ -224,8 +245,8 @@ pub(super) fn value<'a>(n: XNode<'a, '_>, name: &str) -> Option<&'a str> {
     n.attributes().find(|a| a.name() == name && reads_namespace(a.namespace())).map(|a| a.value())
 }
 
-/// The attribute that holds the link of `n`, as usvg reads it: its `href`, else its `xlink:href`,
-/// whichever comes first.
+/// The attribute that holds the link of `n`, as usvg reads it: its `href`, else its `xlink:href`, in
+/// either order.
 pub(super) fn link<'a, 'i>(n: XNode<'a, 'i>) -> Option<roxmltree::Attribute<'a, 'i>> {
     let given = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);
     given(None).or_else(|| given(Some(XLINK_NS)))
@@ -239,6 +260,14 @@ pub(super) fn link_of<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
 /// The id the link of `n` refers to, as usvg reads it.
 pub(super) fn shown_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     Some(svgtypes::IRI::from_str(link_of(n)?).ok()?.0)
+}
+
+/// The id of the element whose text `<tref>` `n` shows. usvg reads this link in another way than
+/// [`link`]: an `xlink:href` wins, and without one an `href` in any namespace counts.
+pub(super) fn tref_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    // test-lint: allow foreign-href usvg reads the href of a <tref> in any namespace
+    let link = n.attribute((XLINK_NS, "href")).or_else(|| n.attribute("href"))?;
+    Some(svgtypes::IRI::from_str(link).ok()?.0)
 }
 
 /// The element `<use>` `u` refers to, as usvg resolves it: `ids` holds the first element of each id.
@@ -392,18 +421,28 @@ pub(crate) struct Cost {
 }
 
 impl Cost {
-    /// The most an SVG and the SVG images it shows may cost together.
+    /// The most the drawing being imported and the SVG images it shows may cost together.
     pub(crate) fn limits() -> Cost {
         Cost {
             elements: max_elements(),
-            bytes: MAX_COPIED_STYLES,
-            tests: MAX_SELECTOR_TESTS,
-            rule_tests: MAX_RULE_TESTS,
-            converted: MAX_CONVERTED,
-            walked: MAX_WALKED,
-            searched: MAX_WALKED,
+            bytes: chunks::most(MAX_COPIED_STYLES),
+            tests: chunks::most(MAX_SELECTOR_TESTS),
+            rule_tests: chunks::most(MAX_RULE_TESTS),
+            converted: chunks::most(MAX_CONVERTED),
+            walked: chunks::most(MAX_WALKED),
+            searched: chunks::most(MAX_WALKED),
             listed: Listed::MOST,
         }
+    }
+
+    /// `self`, when it is within what one chunk may take or there is the memory for its elements, those
+    /// that conversions make and its copied styles, without what `before`, a part of `self`, counts.
+    fn within_memory(self, before: Cost) -> Result<Cost, SvgError> {
+        let past = self.elements > MAX_SVG_ELEMENTS as u64 || self.converted > MAX_CONVERTED || self.bytes > MAX_COPIED_STYLES;
+        let new = self.less(before);
+        let elements = new.elements.saturating_add(new.converted);
+        chunks::need(past, elements.saturating_mul(ELEMENT_BYTES).saturating_add(new.bytes.saturating_mul(STYLE_COPIES)))?;
+        Ok(self)
     }
 
     pub(crate) fn add(self, other: Cost) -> Cost {
@@ -443,17 +482,24 @@ impl Cost {
     /// markers is within the limits, and `memory` bytes (`None` or 0: not known) have room for that
     /// with the elements.
     pub(super) fn conversions_within(self, memory: Option<u64>) -> Result<Cost, SvgError> {
-        if self.converted > MAX_CONVERTED {
-            return Err(SvgError::TooLarge(MAX_CONVERTED as usize));
+        self.conversions_after(Cost::default(), memory)
+    }
+
+    /// [`Cost::conversions_within`] when what `before`, a part of `self`, counts is in memory: the free
+    /// memory needs room for the rest.
+    pub(super) fn conversions_after(self, before: Cost, memory: Option<u64>) -> Result<Cost, SvgError> {
+        let most = Cost::limits();
+        if self.converted > most.converted {
+            return Err(SvgError::TooLarge(most.converted as usize));
         }
-        if self.walked.saturating_add(self.searched).saturating_add(self.listed.compared()) > MAX_WALKED {
-            return Err(SvgError::TooLarge(MAX_WALKED as usize));
+        if self.walked.saturating_add(self.searched).saturating_add(self.listed.compared()) > most.walked {
+            return Err(SvgError::TooLarge(most.walked as usize));
         }
         match memory.filter(|&m| m > 0) {
             Some(memory) if self.converted > 0 && self.elements.saturating_add(self.converted) > memory / ELEMENT_BYTES => {
                 Err(SvgError::TooLargeForMemory((memory / ELEMENT_BYTES) as usize, memory >> 20))
             }
-            _ => Ok(self),
+            _ => self.within_memory(before),
         }
     }
 
@@ -520,7 +566,7 @@ impl<'a, 'i> Measure<'a, 'i> {
             ids,
             rule_bytes: sheet.rules.iter().map(bytes).collect(),
             sheet,
-            tests: Tests { most_rules: MAX_RULE_TESTS, most_steps: MAX_SELECTOR_TESTS, ..Tests::default() },
+            tests: Tests { most_rules: chunks::most(MAX_RULE_TESTS), most_steps: chunks::most(MAX_SELECTOR_TESTS), ..Tests::default() },
             cascade_tests: Cell::new(0),
             cascade,
             holds_use_of_itself: HashSet::new(),
@@ -648,8 +694,7 @@ impl<'a, 'i> Measure<'a, 'i> {
 
     /// The bytes of text `<tref>` `r` shows.
     fn tref(&mut self, r: XNode<'a, 'i>) -> u64 {
-        let link = r.attribute((XLINK_NS, "href")).or_else(|| r.attribute("href"));
-        let Some(target) = link.and_then(|l| svgtypes::IRI::from_str(l).ok()).and_then(|iri| self.ids.get(iri.0).copied()) else { return 0 };
+        let Some(target) = tref_id(r).and_then(|id| self.ids.get(id).copied()) else { return 0 };
         *self.tref_text.entry(target.id()).or_insert_with(|| {
             target.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).map(|t| t.len() as u64).fold(0, u64::saturating_add)
         })
@@ -684,12 +729,12 @@ pub(super) fn check_spending(xml: &roxmltree::Document, left: Cost, depth: usize
     let (result, tests) = measure_spending(xml, left, depth);
     let result = result.map_err(|past| match past {
         Past::Elements => too_many_elements(),
-        Past::Bytes => SvgError::StylesTooLarge((MAX_COPIED_STYLES >> 20) as usize),
+        Past::Bytes => SvgError::StylesTooLarge((chunks::most(MAX_COPIED_STYLES) >> 20) as usize),
         Past::Tests => SvgError::StylesTooComplex,
         Past::Depth => SvgError::TooDeep(MAX_ELEMENT_DEPTH),
         Past::Parts => SvgError::TooManyStyles(MAX_STYLE_PARTS),
     });
-    (result, tests)
+    (result.and_then(|cost| cost.within_memory(Cost::default())), tests)
 }
 
 /// The limit [`measure`] stopped at.
@@ -706,7 +751,8 @@ enum Past {
 /// Most parts ([`sheet_parts`]) the style sheets of an SVG may have in all, most parts
 /// ([`attribute_parts`]) a `style` attribute may have, and most declarations the style sheets may have,
 /// each counted for every selector of its rule: VectorCraft's own limit. An SVG image is counted alone:
-/// what is kept for the styles of one goes before the next is read.
+/// what is kept for the styles of one goes before the next is read. It holds for a whole SVG, however many
+/// chunks it has: `simplecss` keeps no more in one table.
 pub(super) const MAX_STYLE_PARTS: usize = 4_000_000;
 
 /// The parts of style sheet `css`: a bound on the rules, selectors, pieces of a selector and
@@ -972,7 +1018,7 @@ fn moves_cost(moved: u64) -> Cost {
 /// What the rules that the style sheets of `xml` put in order again count as, for an SVG that passed
 /// [`check`], whose cost holds it.
 pub(super) fn moves(xml: &roxmltree::Document) -> Cost {
-    moves_cost(moved_in(xml, joined_texts(xml).as_deref(), MAX_RULE_TESTS / MOVED_RULE_TESTS).0)
+    moves_cost(moved_in(xml, joined_texts(xml).as_deref(), chunks::most(MAX_RULE_TESTS) / MOVED_RULE_TESTS).0)
 }
 
 /// The part of `moves`, those of an SVG as it was written, that the cost of `read`, its text after the

@@ -860,6 +860,35 @@ fn colours_map_to_the_index_palette_or_true_colour() {
     assert!(old.warnings.iter().any(|w| w.contains("true colour")));
 }
 
+/// A CMYK document draws a solid colour, a gradient's stops and the art of a pattern in the inks they
+/// separate into, and the drawing has the colours those show. An RGB document's have their own.
+#[test]
+fn colours_of_a_cmyk_document_are_those_its_inks_show() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let (gray, blue) = (Color::gray(0.5), Color::rgb(0.0, 0.0, 1.0));
+    for mode in [vectorcraft_doc::ColorMode::Cmyk, vectorcraft_doc::ColorMode::Rgb] {
+        let stops = vec![GradientStop::new(0.0, gray), GradientStop::new(1.0, blue)];
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let paints = [Paint::solid(gray), gradient, vectorcraft_doc::pattern::pattern_paint("tiles")];
+        let square = |x: f64| shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0));
+        let mut d = doc_with(|d| paints.into_iter().zip([10.0, 30.0, 50.0]).map(|(paint, x)| path(d, square(x), paint, Paint::None, 0.0)).collect());
+        let art = vec![Arc::new(path(&mut d, square(0.0), Paint::solid(blue), Paint::None, 0.0))];
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tiles", art));
+        d.color_mode = mode;
+        let shown = |c: Color| {
+            let c = if mode == vectorcraft_doc::ColorMode::Cmyk { c.separated() } else { c };
+            let [r, g, b, _] = c.to_rgba8(1.0);
+            [r, g, b]
+        };
+        let (gray, blue) = (shown(gray), shown(blue));
+        let mean = [0, 1, 2].map(|i| ((f64::from(gray[i]) + f64::from(blue[i])) / 2.0).round() as u8);
+        let want = [gray, mean, blue].map(|[r, g, b]| u32::from_be_bytes([0, r, g, b]).to_string());
+        let mut colours: Vec<String> = entities(&export(&d, &opts(&d)).unwrap()).iter().filter_map(|e| get(e, 420).map(str::to_string)).collect();
+        colours.dedup();
+        assert_eq!(colours, want, "{mode:?}");
+    }
+}
+
 #[test]
 fn units_scale_coordinates_and_set_insunits() {
     let d = shapes_doc();
@@ -1094,6 +1123,280 @@ fn fills_without_hatches_keep_their_outlines() {
     assert_eq!(off.bytes, on.bytes);
     assert_eq!(off.warnings, on.warnings);
     assert!(off.setting_notes.is_empty());
+}
+
+/// 800 diamonds, each around the one before, have more overlapping pairs of segments than one sweep
+/// takes. They are united a few at a time into the largest one.
+#[test]
+fn a_fill_with_very_many_overlaps_is_written_as_one_outline() {
+    use craft_geom::FillRule;
+
+    let mut bp = craft_geom::BezPath::new();
+    for i in 0..800 {
+        let r = 20.0 + 0.02 * f64::from(i);
+        bp.move_to((50.0 - r, 50.0));
+        bp.line_to((50.0, 50.0 - r));
+        bp.line_to((50.0 + r, 50.0));
+        bp.line_to((50.0, 50.0 + r));
+        bp.close_path();
+    }
+    let written = |bp: &craft_geom::BezPath, fill_rule| {
+        let d = filled_doc(bp, fill_rule);
+        let out = export(&d, &opts(&d)).unwrap();
+        let loops = entities(&out).iter().find(|e| kind(e) == "HATCH").and_then(|h| get(h, 91)?.trim().parse::<usize>().ok());
+        let outlines = kinds(&out).iter().filter(|k| *k == "LWPOLYLINE").count();
+        (outlines, loops, art_warnings(&out).contains(&crate::scene::UNRESOLVED_FILLS))
+    };
+    assert_eq!(written(&bp, FillRule::NonZero), (1, Some(1), false));
+    // The overlaps of an even-odd fill are part of its look: every outline stays, without a warning.
+    assert_eq!(written(&bp, FillRule::EvenOdd), (800, Some(800), false));
+    // A bar that turns the other way cancels the diamonds where it lies over them, so they can't be
+    // united in parts: every outline is written, with a warning.
+    for (i, p) in [(0.0, 45.0), (0.0, 55.0), (100.0, 55.0), (100.0, 45.0)].into_iter().enumerate() {
+        if i == 0 { bp.move_to(p) } else { bp.line_to(p) }
+    }
+    bp.close_path();
+    assert_eq!(written(&bp, FillRule::NonZero), (801, Some(801), true));
+    // Without hatches the warning is about the outlines alone.
+    let d = filled_doc(&bp, FillRule::NonZero);
+    for o in [DxfOptions { version: DxfVersion::R12, ..opts(&d) }, DxfOptions { include_hatches: false, ..opts(&d) }] {
+        let out = export(&d, &o).unwrap();
+        let warnings = art_warnings(&out);
+        assert!(warnings.contains(&crate::scene::UNRESOLVED_OUTLINES), "{:?}: {warnings:?}", o.version);
+        assert!(!warnings.contains(&crate::scene::UNRESOLVED_FILLS), "{:?}: {warnings:?}", o.version);
+    }
+}
+
+/// A black fill of `bp` by `fill_rule`, without a stroke.
+fn filled_doc(bp: &craft_geom::BezPath, fill_rule: craft_geom::FillRule) -> Document {
+    doc_with(|d| {
+        let mut n = path(d, PathData::from_bezpath(bp), Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let NodeKind::Path { rule, .. } = &mut n.kind else { panic!("a path") };
+        *rule = fill_rule;
+        vec![n]
+    })
+}
+
+/// The corners of each outline that a black fill of `bp` by `fill_rule` is written with in `version`,
+/// and of each loop of its hatch.
+fn outlines_and_loops(bp: &craft_geom::BezPath, fill_rule: craft_geom::FillRule, version: DxfVersion) -> (Vec<usize>, Vec<usize>) {
+    let d = filled_doc(bp, fill_rule);
+    let e = entities(&export(&d, &DxfOptions { version, ..opts(&d) }).unwrap());
+    let outlines = (0..e.len()).filter(|i| matches!(kind(&e[*i]), "LWPOLYLINE" | "POLYLINE")).map(|i| vertices(&e, i).len()).collect();
+    let loops = e.iter().filter(|o| kind(o) == "HATCH").flat_map(|h| all(h, 93)).map(|n| n as usize).collect();
+    (outlines, loops)
+}
+
+/// Two overlapping squares of one path are written as the outline of both, in R12 as in later
+/// versions. Those of an even-odd fill leave their overlap open, and each keeps its outline.
+#[test]
+fn overlapping_subpaths_of_a_non_zero_fill_have_one_outline_in_every_version() {
+    use craft_geom::FillRule::{EvenOdd, NonZero};
+    let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
+    bp.extend(shapes::rectangle(Rect::new(40.0, 40.0, 90.0, 90.0)).to_bezpath().elements().iter().copied());
+    assert_eq!(outlines_and_loops(&bp, NonZero, DxfVersion::R12), (vec![8], vec![]));
+    assert_eq!(outlines_and_loops(&bp, NonZero, DxfVersion::R2018), (vec![8], vec![8]));
+    assert_eq!(outlines_and_loops(&bp, EvenOdd, DxfVersion::R12), (vec![4, 4], vec![]));
+    assert_eq!(outlines_and_loops(&bp, EvenOdd, DxfVersion::R2018), (vec![4, 4], vec![4, 4]));
+}
+
+/// Two lines of one path enclose no area. R12, which has no fills, keeps both, also beside a square.
+#[test]
+fn r12_keeps_the_lines_of_a_fill_without_an_area() {
+    let mut bp = shapes::line(Point::new(10.0, 10.0), Point::new(60.0, 60.0)).to_bezpath();
+    bp.extend(shapes::line(Point::new(60.0, 10.0), Point::new(10.0, 60.0)).to_bezpath().elements().iter().copied());
+    let written = |bp: &craft_geom::BezPath| {
+        let d = filled_doc(bp, craft_geom::FillRule::NonZero);
+        kinds(&export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap())
+    };
+    assert_eq!(written(&bp), ["LINE", "LINE"]);
+    bp.extend(shapes::rectangle(Rect::new(70.0, 10.0, 90.0, 30.0)).to_bezpath().elements().iter().copied());
+    let square = ["POLYLINE", "VERTEX", "VERTEX", "VERTEX", "VERTEX", "SEQEND"];
+    assert_eq!(written(&bp), [&square[..], &["LINE", "LINE"]].concat());
+
+    // A corner drawn out and back, and a bar too thin to unite.
+    let mut thin = shapes::rectangle(Rect::new(70.0, 10.0, 90.0, 30.0)).to_bezpath();
+    thin.move_to((10.0, 10.0));
+    [(10.0, 60.0), (60.0, 60.0), (10.0, 60.0)].into_iter().for_each(|p| thin.line_to(p));
+    thin.close_path();
+    thin.extend(shapes::rectangle(Rect::new(20.0, 10.0, 20.005, 40.0)).to_bezpath().elements().iter().copied());
+    assert_eq!(written(&thin), [square, square, square].concat());
+
+    // Two alike squares that wind against each other cover nothing.
+    let mut canceled = shapes::rectangle(Rect::new(70.0, 10.0, 90.0, 30.0)).to_bezpath();
+    canceled.extend(canceled.reverse_subpaths());
+    assert_eq!(written(&canceled), Vec::<String>::new());
+}
+
+/// R12 writes the square's outline and the line outside it.
+#[test]
+fn r12_omits_a_thin_subpath_inside_the_united_fill() {
+    let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
+    bp.move_to((20.0, 30.0));
+    bp.line_to((40.0, 30.0));
+    bp.move_to((70.0, 30.0));
+    bp.line_to((90.0, 30.0));
+
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+    assert_eq!(kinds(&out), ["POLYLINE", "VERTEX", "VERTEX", "VERTEX", "VERTEX", "SEQEND", "LINE"]);
+    let e = entities(&out);
+    let line = e.last().unwrap();
+    assert_eq!(all(line, 10), [70.0]);
+    assert_eq!(all(line, 11), [90.0]);
+}
+
+/// R12 keeps the line in the hole and omits the line in the filled ring.
+#[test]
+fn r12_keeps_a_thin_subpath_in_a_hole() {
+    let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)).to_bezpath();
+    bp.extend(shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)).to_bezpath().reverse_subpaths());
+    bp.move_to((40.0, 50.0));
+    bp.line_to((60.0, 50.0));
+    bp.move_to((20.0, 20.0));
+    bp.line_to((20.0, 80.0));
+
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+    let e = entities(&out);
+    let lines: Vec<_> = e.iter().filter(|entity| kind(entity) == "LINE").collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(all(lines[0], 10), [40.0]);
+    assert_eq!(all(lines[0], 11), [60.0]);
+}
+
+/// `n` points around (50, 50), each `step` of a turn after the one before, at the distances
+/// `radii` in turn, as one closed subpath.
+fn around(n: u32, step: f64, radii: [f64; 2]) -> craft_geom::BezPath {
+    let mut bp = craft_geom::BezPath::new();
+    for (i, r) in (0..n).zip(radii.into_iter().cycle()) {
+        let p = Point::new(50.0, 50.0) + r * craft_geom::Vec2::from_angle(f64::from(i) * step * std::f64::consts::TAU + 0.2);
+        if i == 0 { bp.move_to(p) } else { bp.line_to(p) }
+    }
+    bp.close_path();
+    bp
+}
+
+/// A star drawn as one line of five strokes covers its middle twice. A non-zero fill of it is its
+/// outside with five tips and five inner corners; an even-odd fill keeps the line.
+#[test]
+fn a_non_zero_fill_that_crosses_itself_is_written_as_its_outside() {
+    use craft_geom::FillRule::{EvenOdd, NonZero};
+    let star = around(5, 0.4, [40.0, 40.0]);
+    assert_eq!(outlines_and_loops(&star, NonZero, DxfVersion::R2018), (vec![10], vec![10]));
+    assert_eq!(outlines_and_loops(&star, NonZero, DxfVersion::R12), (vec![10], vec![]));
+    assert_eq!(outlines_and_loops(&star, EvenOdd, DxfVersion::R2018), (vec![5], vec![5]));
+}
+
+/// An open spiral that turns twice has one outline and one hatch loop.
+#[test]
+fn a_non_zero_fill_of_an_open_spiral_has_one_outline() {
+    use std::f64::consts::FRAC_PI_2;
+
+    use craft_geom::Vec2;
+
+    let center = Point::new(50.0, 50.0);
+    let sample = |i: i32| {
+        let radius = 20.0 + 2.0 * f64::from(i);
+        let angle = f64::from(i) * FRAC_PI_2;
+        let point = center + radius * Vec2::from_angle(angle);
+        let handle = (0.5523 * radius) * Vec2::from_angle(angle + FRAC_PI_2);
+        (point, handle)
+    };
+    let mut spiral = craft_geom::BezPath::new();
+    spiral.move_to(sample(0).0);
+    for i in 0..8 {
+        let (start, start_handle) = sample(i);
+        let (end, end_handle) = sample(i + 1);
+        spiral.curve_to(start + start_handle, end - end_handle, end);
+    }
+
+    let d = filled_doc(&spiral, craft_geom::FillRule::NonZero);
+    let r2018 = export(&d, &DxfOptions { version: DxfVersion::R2018, ..opts(&d) }).unwrap();
+    let e = entities(&r2018);
+    assert_eq!(e.len(), 2, "one outline and its hatch: {:?}", kinds(&r2018));
+    assert_eq!((kind(&e[1]), get(&e[1], 91)), ("HATCH", Some("1")));
+
+    let r12 = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+    assert_eq!(kinds(&r12).iter().filter(|kind| !matches!(kind.as_str(), "VERTEX" | "SEQEND")).count(), 1);
+}
+
+/// One line that goes around a square three times fills it by either rule. A non-zero fill of it is
+/// written with the square once.
+#[test]
+fn a_non_zero_fill_that_goes_around_three_times_has_one_outline() {
+    use craft_geom::FillRule::{EvenOdd, NonZero};
+    let mut square = craft_geom::BezPath::new();
+    square.move_to((10.0, 10.0));
+    let corners = [(60.0, 10.0), (60.0, 60.0), (10.0, 60.0), (10.0, 10.0)];
+    corners.into_iter().cycle().take(11).for_each(|p| square.line_to(p));
+    square.close_path();
+    assert_eq!(outlines_and_loops(&square, NonZero, DxfVersion::R2018), (vec![4], vec![4]));
+    assert_eq!(outlines_and_loops(&square, NonZero, DxfVersion::R12), (vec![4], vec![]));
+    assert_eq!(outlines_and_loops(&square, EvenOdd, DxfVersion::R2018), (vec![12], vec![12]));
+
+    // Around one square three times, then around one at its corner three times the other way.
+    let mut squares = craft_geom::BezPath::new();
+    squares.move_to((50.0, 50.0));
+    let one = [(50.0, 10.0), (10.0, 10.0), (10.0, 50.0), (50.0, 50.0)];
+    let other = [(90.0, 50.0), (90.0, 90.0), (50.0, 90.0), (50.0, 50.0)];
+    [one, one, one, other, other, other].into_iter().flatten().for_each(|p| squares.line_to(p));
+    squares.close_path();
+    for version in [DxfVersion::R12, DxfVersion::R2018] {
+        // The corner that they share is one of each.
+        let (outlines, _) = outlines_and_loops(&squares, NonZero, version);
+        assert_eq!(outlines.iter().sum::<usize>(), 8, "{version:?}: {outlines:?}");
+    }
+}
+
+/// A single subpath that goes around a bar twice keeps its original outline with a warning
+/// when the union's cleanup drops the bar.
+#[test]
+fn a_non_zero_fill_too_thin_to_unite_keeps_its_outline_with_a_warning() {
+    let mut bp = craft_geom::BezPath::new();
+    bp.move_to((10.0, 10.0));
+    let corners = [(40.0, 10.0), (40.0, 10.005), (10.0, 10.005), (10.0, 10.0)];
+    corners.into_iter().cycle().take(7).for_each(|p| bp.line_to(p));
+    bp.close_path();
+
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    for (version, warning) in [(DxfVersion::R12, crate::scene::UNRESOLVED_OUTLINES), (DxfVersion::R2018, crate::scene::UNRESOLVED_FILLS)] {
+        let out = export(&d, &DxfOptions { version, ..opts(&d) }).unwrap();
+        assert!(art_warnings(&out).contains(&warning), "{version:?}: {:?}", out.warnings);
+        assert_eq!(vertices(&entities(&out), 0).len(), 8, "{version:?}");
+    }
+}
+
+/// A single subpath with about 4.5 million pairs of overlapping edge boxes exceeds the area
+/// probe's limit of 4,194,304 pairs. The fill keeps its original outline with a warning.
+#[test]
+fn a_non_zero_fill_too_complex_to_probe_keeps_its_outline_with_a_warning() {
+    let bp = around(3001, 1500.0 / 3001.0, [40.0, 40.0]);
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    let out = export(&d, &DxfOptions { version: DxfVersion::R2018, ..opts(&d) }).unwrap();
+    let e = entities(&out);
+    let outlines: Vec<_> = (0..e.len()).filter(|&i| kind(&e[i]) == "LWPOLYLINE").map(|i| vertices(&e, i).len()).collect();
+    assert_eq!(outlines, [3001]);
+    assert!(art_warnings(&out).contains(&crate::scene::UNRESOLVED_FILLS));
+}
+
+/// The outline of a star turns as often as a line that goes around twice, and has no overlap. Its
+/// corners are written as they were drawn, in their order.
+#[test]
+fn a_non_zero_fill_without_an_overlap_keeps_its_line() {
+    let star = around(10, 0.1, [15.0, 40.0]);
+    let drawn: Vec<Point> = star.elements().iter().filter_map(craft_geom::PathEl::end_point).collect();
+    assert_eq!(drawn.len(), 10);
+    let d = filled_doc(&star, craft_geom::FillRule::NonZero);
+    for version in [DxfVersion::R12, DxfVersion::R2018] {
+        let e = entities(&export(&d, &DxfOptions { version, ..opts(&d) }).unwrap());
+        let written = vertices(&e, 0);
+        assert_eq!(written.len(), drawn.len(), "{version:?}");
+        for (p, (x, y, _)) in drawn.iter().zip(written) {
+            // y runs up from the bottom of the artboard, which is 100 high.
+            assert!(p.distance(Point::new(x, 100.0 - y)) < 1e-4, "{version:?}: {p:?} is written at {x}, {y}");
+        }
+    }
 }
 
 #[test]
@@ -1808,6 +2111,12 @@ fn text_doc(text: &str, size: f64) -> Document {
     })
 }
 
+/// How high a capital of type of style `st` is drawn: the height of the outline of its `H`.
+pub(crate) fn capital_height(st: &CharStyle) -> f64 {
+    let n = Node::new(vectorcraft_doc::NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "H", st.clone()))));
+    vectorcraft_effects::outline_text(&n).and_then(|o| o.geometric_bounds()).expect("the outline of an H").height()
+}
+
 #[test]
 fn type_is_text_or_outlines() {
     let d = text_doc("Plan A", 20.0);
@@ -1815,7 +2124,8 @@ fn type_is_text_or_outlines() {
     let e = entities(&editable);
     assert_eq!(e.len(), 1);
     assert_eq!((kind(&e[0]), get(&e[0], 1)), ("TEXT", Some("Plan A")));
-    assert!((all(&e[0], 40)[0] - 14.0).abs() < 1e-6, "the cap height of 20 pt type");
+    let capitals = capital_height(&CharStyle { size: 20.0, ..CharStyle::default() });
+    assert!((all(&e[0], 40)[0] - capitals).abs() < 0.01 * 20.0, "the height of the capitals of 20 pt type, {capitals}: {:?}", all(&e[0], 40));
     assert_eq!((all(&e[0], 10)[0], all(&e[0], 20)[0]), (10.0, 50.0), "the baseline start, y up");
     let family = CharStyle::default().font_family;
     let style = table(&editable, "STYLE").into_iter().find(|o| get(o, 3) == Some(&*format!("{family}.ttf"))).unwrap();
@@ -1862,17 +2172,20 @@ fn the_hatch_of_stroked_type_follows_the_contours_of_its_font() {
     assert_eq!((shown(29.0), shown(35.0)), (true, false));
 }
 
-/// R12 writes a fill as lines. Those of stroked type go around the outside of each letter.
+/// R12 writes the fill of stroked type as the lines around the area that the hatch of later versions
+/// fills.
 #[test]
-fn r12_draws_the_fill_of_stroked_type_around_its_letters() {
-    let polylines = |fill: Paint| {
-        let d = crossed_type_doc(fill);
-        kinds(&export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap()).iter().filter(|k| *k == "POLYLINE").count()
-    };
-    let unfilled = polylines(Paint::None);
-    let filled = polylines(Paint::solid(Color::BLACK));
-    // The `H` and the bar.
-    assert_eq!(filled - unfilled, 2);
+fn r12_draws_the_fill_of_stroked_type_around_its_area() {
+    let filled = crossed_type_doc(Paint::solid(Color::BLACK));
+    // The fill is written before the stroke.
+    let e = entities(&export(&filled, &opts(&filled)).unwrap());
+    let fill = e.iter().position(|o| kind(o) == "HATCH").unwrap();
+    let later: Vec<_> = (0..fill).map(|i| vertices(&e, i)).collect();
+    let e = entities(&export(&filled, &DxfOptions { version: DxfVersion::R12, ..opts(&filled) }).unwrap());
+    let starts: Vec<usize> = (0..e.len()).filter(|i| kind(&e[*i]) == "POLYLINE").collect();
+    let r12: Vec<_> = starts.iter().take(later.len()).map(|i| vertices(&e, *i)).collect();
+    assert!(later.len() > 1, "the bar cuts the letter: {later:?}");
+    assert_eq!(r12, later);
 }
 
 /// Type written as outlines has the art of its inline graphics.
@@ -1987,8 +2300,9 @@ fn shrunk_area_type_is_text_at_the_size_it_draws_at() {
     let out = export(&d, &DxfOptions { preserve: Preserve::Editability, ..opts(&d) }).unwrap();
     let e = entities(&out);
     assert!(!e.is_empty() && e.iter().all(|e| kind(e) == "TEXT"), "{:?}", kinds(&out));
+    let capitals = 20.0 * fit * cap_height(&CharStyle::default());
     for e in &e {
-        assert!((all(e, 40)[0] - 14.0 * fit).abs() < 1e-6, "the cap height of {} pt type: {:?}", 20.0 * fit, all(e, 40));
+        assert!((all(e, 40)[0] - capitals).abs() < 1e-6, "the cap height of {} pt type, {capitals}: {:?}", 20.0 * fit, all(e, 40));
     }
 }
 
@@ -2018,6 +2332,76 @@ fn a_font_height_reference_is_written_as_the_size_drawn() {
     let editable = export(&d, &DxfOptions { preserve: Preserve::Editability, ..opts(&d) }).unwrap();
     let e = entities(&editable);
     assert!((all(&e[0], 40)[0] - 14.0).abs() < 1e-6, "{:?}", all(&e[0], 40));
+}
+
+/// A family that no computer has, for type whose font is missing.
+pub(crate) const MISSING_FAMILY: &str = "Missingcapstest Sans";
+
+/// A font that gives no cap height, or one that a font size can't measure (2.5 em), is written
+/// with capitals 0.7 of its size high. So is a font that is missing: the font that stands in for
+/// it, whose capitals are not 0.7 of its size high, is not measured.
+#[test]
+fn type_without_a_cap_height_to_measure_is_text_seven_tenths_of_its_size_high() {
+    use vectorcraft_text::test_fonts::{HEIGHT_OUTSIDE_FAMILY, HEIGHTLESS_FAMILY, height_font, height_outside_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(false).unwrap());
+    vectorcraft_text::FontDb::global().add_font(height_outside_font().unwrap());
+    let stand_in = capital_height(&CharStyle { size: 20.0, font_family: MISSING_FAMILY.into(), ..CharStyle::default() });
+    assert!((stand_in - 14.0).abs() > 0.1, "the stand-in's capitals at 20 pt: {stand_in}");
+    for family in [HEIGHTLESS_FAMILY, HEIGHT_OUTSIDE_FAMILY, MISSING_FAMILY] {
+        let mut d = text_doc("Plan A", 20.0);
+        let id = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id).unwrap();
+        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+            t.runs[0].style.font_family = family.into();
+        }
+        let editable = export(&d, &DxfOptions { preserve: Preserve::Editability, ..opts(&d) }).unwrap();
+        let e = entities(&editable);
+        assert!((all(&e[0], 40)[0] - 14.0).abs() < 1e-6, "{family}: {:?}", all(&e[0], 40));
+    }
+}
+
+/// `text` at 20 pt in the font `bytes` of family `family` and style `style`, which the document
+/// carries and nothing installs.
+fn carried_font_doc(text: &str, family: &str, style: &str, bytes: Vec<u8>) -> Document {
+    use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts};
+    let mut d = doc_with(|d| {
+        let st = CharStyle { size: 20.0, font_family: family.into(), font_style: style.into(), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(10.0, 50.0), text, st);
+        t.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: family.into(), style: style.into(), key: "carried".into() }], text)));
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+    });
+    d.images.insert("carried".into(), ImageBlob::new(FILE_FONT_MIME, bytes));
+    assert!(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d).is_empty());
+    d
+}
+
+/// Type in a font the document carries is as high as that font's capitals, not as those of the
+/// installed font its name would find: a carried font without a cap height, named as another style
+/// of an installed family, is written 0.7 of its size high; one with a cap height, at that height.
+#[test]
+fn type_in_a_carried_font_is_text_as_high_as_its_own_capitals() {
+    use vectorcraft_doc::FontHeightReference::CapHeight;
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+    let height = |d: &Document| {
+        let editable = export(d, &DxfOptions { preserve: Preserve::Editability, ..opts(d) }).unwrap();
+        let e = entities(&editable);
+        assert_eq!(kind(&e[0]), "TEXT");
+        all(&e[0], 40)[0]
+    };
+    let default = CharStyle::default();
+    let stand_in = 20.0 * cap_height(&default);
+    assert!((stand_in - 14.0).abs() > 0.1, "the installed family's capitals at 20 pt: {stand_in}");
+
+    let info = FileFontInfo { family: default.font_family.clone(), style: "Carried Poster".into(), ..Default::default() };
+    let glyph = FileGlyph { ch: 'H', outline: Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+    let heightless = carried_font_doc("H", &info.family, &info.style, build_file_font(&info, &[glyph]).unwrap());
+    assert!((height(&heightless) - 14.0).abs() < 1e-6, "no cap height: {}, the installed family's {stand_in}", height(&heightless));
+
+    let bytes = include_bytes!("../../../assets/fonts/Inter-Regular.ttf").to_vec();
+    let capped = carried_font_doc("Plan A", "Carried Capstest Sans", "Regular", bytes);
+    let blob = &capped.images["carried"];
+    let own = 20.0 * FontDb::global().keep_file_font(blob).and_then(|f| f.font_height(CapHeight, false)).unwrap();
+    assert!((own - 14.0).abs() > 0.1 && (own - stand_in).abs() > 0.1, "a cap height of its own: {own}");
+    assert!((height(&capped) - own).abs() < 1e-6, "{} for capitals {own} high", height(&capped));
 }
 
 #[test]

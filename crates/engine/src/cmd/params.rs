@@ -407,13 +407,18 @@ const MEMBER_KEYS: &[(&str, &str, &[&str])] = &[
     ("object.setLiveShape", "items", &["id", "corners"]),
     ("addon.pathtools.cornerSet", "items", &["id", "anchors"]),
     ("addon.pathtools.cornerRemove", "items", &["id", "anchors"]),
-    ("path.moveAnchors", "with", &["id", "anchors"]),
+    ("path.moveAnchors", "with", &["id", "anchors", "select", "outline"]),
     ("path.moveAnchors", "meshPoints", &["id", "index", "points"]),
-    ("object.nudge", "with", &["id", "anchors", "segments"]),
+    ("object.nudge", "with", &["id", "anchors", "segments", "select", "outline"]),
     ("object.nudge", "meshPoints", &["id", "index", "points"]),
-    ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed"]),
+    ("path.setHandle", "with", &["id", "subpath", "anchor", "which"]),
+    ("path.setHandle", "follow", &["id", "anchors"]),
+    ("path.moveHandles", "follow", &["id", "anchors"]),
+    ("path.removeAnchor", "with", &["id", "anchors"]),
+    ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed", "t"]),
     ("path.editSegment", "with", &["id", "subpath", "segment", "reversed"]),
     ("path.reshapeSegment", "with", &["id", "subpath", "segment", "reversed"]),
+    ("path.reshapeSegment", "follow", &["id", "anchors"]),
 ];
 
 /// Each object in the arrays [`MEMBER_KEYS`] names for command `id` has only the keys it lists, or
@@ -692,7 +697,7 @@ pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
         effects::STROKE_BOUNDS if effects::takes_stroke_bounds(effect) => Some(Value::Bool(false)),
         "onArt" if effects::takes_on_art(effect) => Some(Value::Bool(false)),
         "wide" if effect == "stylize.feather" => Some(Value::Bool(false)),
-        "scaleSharesSwapped" if effect == "distort.transform" => Some(Value::Bool(false)),
+        "scaleSharesSwapped" | "randomSettled" if effect == "distort.transform" => Some(Value::Bool(false)),
         "precision" if effects::takes_pathfinder_options(effect) => number(),
         "removeRedundantPoints" | "removeUnpainted" | effects::PATHFINDER_AFTER_PAINT if effects::takes_pathfinder_options(effect) => {
             Some(Value::Bool(false))
@@ -1223,7 +1228,8 @@ pub(crate) fn check_saved_scribble_angles(id: &str, params: &Value) -> Result<()
     Ok(())
 }
 
-/// Check each step of a top-level batch and each basic shape in a bounded drawing trail.
+/// Check each step of a top-level batch, those of an `action.batch` in it included, and each basic shape in a
+/// bounded drawing trail.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     let Some(spec) = find_command(id) else {
         return if in_batch && super::plugin::is_command_id(id) { check_object(&shown_key(id), params) } else { Ok(()) };
@@ -1288,7 +1294,8 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     }
     let steps = match id {
         "shape.drawTrail" => Some(super::fileio::checked_shape_trail_steps(params)?),
-        "command.batch" | "action.batch" if !in_batch => params.get("commands").and_then(Value::as_array).map(Vec::as_slice),
+        // A nested `action.batch` checks its steps only as it runs, after the steps before it wrote their files.
+        "command.batch" | "action.batch" if !in_batch || id == "action.batch" => params.get("commands").and_then(Value::as_array).map(Vec::as_slice),
         _ => None,
     };
     let empty = Value::Object(Default::default());

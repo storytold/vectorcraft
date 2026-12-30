@@ -63,6 +63,7 @@ impl Document {
             layers: _,
             swatches,
             swatch_groups,
+            tint_sources,
             graphic_styles,
             materials,
             char_styles,
@@ -127,6 +128,7 @@ impl Document {
             open_fills_hidden: _,
             inline_cycles: _,
             kept_inline_sizes: _,
+            kept_slice_boxes: _,
             mounted_art: _,
             clipping_replacements: _,
             clipping_copies: _,
@@ -157,6 +159,7 @@ impl Document {
             && *artboards == other.artboards
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
+            && *tint_sources == other.tint_sources
             && *graphic_styles == other.graphic_styles
             && *materials == other.materials
             && *char_styles == other.char_styles
@@ -361,6 +364,7 @@ impl Document {
             layers: vec![],
             swatches: swatches.into(),
             swatch_groups: swatch_groups.into(),
+            tint_sources: Default::default(),
             graphic_styles: default_graphic_styles(mode).into(),
             materials: Vec::new().into(),
             char_styles: Default::default(),
@@ -393,7 +397,7 @@ impl Document {
             metadata: DocMetadata::default(),
             raster_effects: RasterEffectsSettings::default(),
             last_view: None,
-            transparency_grid: false,
+            transparency_grid: None,
             layers_open: None,
             color_profiles: ColorProfiles::default(),
             profile_owners: Default::default(),
@@ -425,6 +429,7 @@ impl Document {
             open_fills_hidden: false,
             inline_cycles: Default::default(),
             kept_inline_sizes: Default::default(),
+            kept_slice_boxes: Default::default(),
             mounted_art: vec![],
             clipping_replacements: vec![],
             clipping_copies: vec![],
@@ -1302,13 +1307,9 @@ impl Document {
                 .sum()
         }
 
-        fn repeater_anchors(grid: &crate::repeater::RepeaterGrid) -> usize {
-            grid.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()).map_or(0, |(path, _)| path.anchor_count())
-        }
-
         let mut objects = self.saved_guides.len() + self.materials.len();
         let mut points = self.graphic_styles.iter().map(|style| appearance_anchors(&style.appearance)).sum::<usize>()
-            + self.repeater_styles.values().map(repeater_anchors).sum::<usize>();
+            + self.repeater_styles.values().map(|grid| grid.boundary_outline_anchors()).sum::<usize>();
         let mut count = |node: &Node| {
             let extras = node.extras();
             objects += 1
@@ -1343,7 +1344,7 @@ impl Document {
                     _ => 0,
                 },
                 NodeKind::Repeat(repeat) => match &repeat.kind {
-                    RepeatKind::Repeater(grid) => repeater_anchors(grid),
+                    RepeatKind::Repeater(grid) => grid.boundary_outline_anchors(),
                     _ => 0,
                 },
                 _ => 0,

@@ -1,3 +1,4 @@
+use super::clipped::{clip_inputs, is_masked, lines_of};
 use super::lookup::{Face, GAP_SEARCHES, MAPS_BUILT, MERGES_COMPUTED, faces_of, fill_closes, node_outline, outline_snap, shape_builder_shapes};
 use super::*;
 
@@ -35,12 +36,19 @@ pub struct BuilderMap {
     /// Pieces of the other inputs' outlines (cut wherever paths meet), keyed by input index, with
     /// their bounds: the edges erasing deletes. Only in a map made `with_edges`.
     pub edges: Vec<(po::Shape, Rect)>,
+    /// Input indices of clip groups whose edges are excluded, in paint order.
+    pub clip_inputs: Vec<usize>,
     /// The Gap Detection distance the map closes gaps up to (0: off).
     pub gap: f64,
     /// Whether the gap search over `shapes` with `gap` passes its work limit.
     pub gaps_limited: std::sync::OnceLock<bool>,
     /// The exact gap bridges used to build this arrangement, when made by its constructors.
     pub gap_report: Option<po::GapSearchReport>,
+    /// The sweep of the filled areas that the map's constructors made it from, which the merges of
+    /// its regions reuse. It can take more memory than the rest of the map. It is empty when the
+    /// map was made without one that fits `shapes` (as with open paths or closed gaps) or has let
+    /// go of it to save memory, and a merge then makes the sweep it needs itself.
+    pub filled_sweep: po::FilledSweep,
 }
 
 /// Does the gap search that [`po::shape_builder_with_gap`] runs over `shapes` with `gap` pass its
@@ -90,7 +98,7 @@ impl BuilderMap {
     /// The same arrangement with Gap Detection, using the shared Live Paint gap finder.
     pub fn with_gap<'a>(doc: &'a Document, roots: &[NodeId], with_edges: bool, open_filled_as_closed: bool, gap: f64) -> (Self, Vec<&'a Node>) {
         let (shapes, leaves) = shape_builder_shapes(doc, roots, open_filled_as_closed);
-        (Self::of_shapes(shapes, with_edges, gap), leaves)
+        (Self::of_shapes(shapes, with_edges, gap).without_clip_edges(clip_inputs(doc, &leaves)), leaves)
     }
 
     /// The map of `shapes` (the inputs, back → front, as [`shape_builder_shapes`] gives them), with
@@ -99,11 +107,15 @@ impl BuilderMap {
         if shapes.is_empty() {
             return Self::default();
         }
-        let (arr, report) = po::shape_builder_with_mixed_lines(&shapes, with_edges, gap);
-        Self::from_arrangement(shapes, gap, arr, report)
+        let made = po::shape_builder_with_sweep(&shapes, with_edges, gap);
+        Self::from_arrangement(shapes, gap, made)
     }
 
-    fn from_arrangement(shapes: Vec<po::Shape>, gap: f64, arr: po::BuilderArrangement, report: po::GapSearchReport) -> Self {
+    fn from_arrangement(
+        shapes: Vec<po::Shape>,
+        gap: f64,
+        (arr, report, filled_sweep): (po::BuilderArrangement, po::GapSearchReport, po::FilledSweep),
+    ) -> Self {
         MAPS_BUILT.with(|n| n.set(n.get() + 1));
         if report.searched {
             GAP_SEARCHES.with(|n| n.set(n.get() + 1));
@@ -126,9 +138,11 @@ impl BuilderMap {
             regions: faces_of(arr.regions),
             lines: bounded(lines),
             edges: bounded(arr.edges),
+            clip_inputs: vec![],
             gap,
             gaps_limited: std::sync::OnceLock::from(report.is_limited()),
             gap_report: Some(report),
+            filled_sweep,
         }
     }
 
@@ -139,13 +153,22 @@ impl BuilderMap {
         if shapes.is_empty() {
             return Self::default();
         }
-        match po::try_shape_builder_with_mixed_lines(&shapes, with_edges, gap) {
-            Ok((arr, report)) => Self::from_arrangement(shapes, gap, arr, report),
+        match po::try_shape_builder_with_sweep(&shapes, with_edges, gap) {
+            Ok(made) => Self::from_arrangement(shapes, gap, made),
             Err(_) => {
                 GAP_SEARCHES.with(|n| n.set(n.get() + 1));
                 Self { shapes, gap, gaps_limited: std::sync::OnceLock::from(true), ..Default::default() }
             }
         }
+    }
+
+    /// Keep clip group outlines in the regions and exclude them from edge hits by sorted input index.
+    pub fn without_clip_edges(mut self, clip_inputs: Vec<usize>) -> Self {
+        if !clip_inputs.is_empty() {
+            self.edges.retain(|(edge, _)| clip_inputs.binary_search(&(edge.key as usize)).is_err());
+        }
+        self.clip_inputs = clip_inputs;
+        self
     }
 
     /// Whether either search that built this map exceeded its work budget. A manually
@@ -154,13 +177,25 @@ impl BuilderMap {
         *self.gaps_limited.get_or_init(|| gap_search_limited(&self.shapes, self.gap))
     }
 
-    /// Reuse the same bridges for faces from this map. A caller asking for a different gap
-    /// length retains the independent search behavior.
+    /// Reuse the same bridges and the same sweep for faces from this map. A caller asking for a
+    /// different gap length retains the independent search behavior.
     pub(super) fn face_merger(&self, gap: f64) -> po::FaceMerger {
         match &self.gap_report {
-            Some(report) if gap == self.gap => po::FaceMerger::with_gap_report(&self.shapes, report),
+            Some(report) if gap == self.gap => po::FaceMerger::with_sweep(&self.shapes, report, &self.filled_sweep),
             _ => po::FaceMerger::with_gap(&self.shapes, gap),
         }
+    }
+
+    /// Drops the sweep kept for the face merger. The merges stay the same, and each
+    /// [`Self::face_merger`] made after this sweeps the shapes again.
+    pub(super) fn release_sweep(&mut self) {
+        self.filled_sweep = po::FilledSweep::default();
+    }
+
+    /// Whether the map holds a sweep for its face merger. The sweep shows it only in its debug text.
+    #[cfg(test)]
+    pub(super) fn holds_sweep(&self) -> bool {
+        format!("{:?}", self.filled_sweep) != format!("{:?}", po::FilledSweep::default())
     }
 
     /// The region containing `p`.
@@ -381,8 +416,7 @@ impl BuilderMap {
                     ts.extend(seg.intersect_line(line).iter().map(|x| x.line_t).filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0));
                 }
             }
-            let n = ((len / (tol / 2.0).max(1e-3)).ceil() as usize).min(4000);
-            ts.extend((1..n).map(|k| k as f64 / n as f64));
+            ts.extend(tolerance_steps(len, tol));
             ts.sort_by(f64::total_cmp);
         }
         ts.into_iter().map(|t| a.lerp(b, t)).collect()
@@ -432,7 +466,7 @@ impl BuilderMap {
     }
 }
 
-/// What a merge needs of each input besides the map: its outline as drawn ([`node_outline`]) and
+/// What a merge needs of each input besides the map: its outline as drawn ([`merge_inputs`]) and
 /// whether its fill closes its open subpaths (Consider Open Filled Paths as Closed, and a fill row
 /// that draws there, [`fill_closes`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -441,9 +475,23 @@ pub struct MergeInput {
     pub fill_closes: bool,
 }
 
-/// The [`MergeInput`] of each of `leaves`, objects of `doc`.
-pub fn merge_inputs(doc: &Document, leaves: &[&Node], open_filled_as_closed: bool) -> Vec<MergeInput> {
-    leaves.iter().map(|l| MergeInput { outline: node_outline(l).map(|o| o.0), fill_closes: open_filled_as_closed && fill_closes(doc, l) }).collect()
+/// The [`MergeInput`] of each of `leaves`, the objects of `doc` that `shapes` came from
+/// ([`shape_builder_shapes`]). A clip group, and an object that a clipping mask around it cuts, has
+/// the outline of its shape: what the masks show of it.
+pub fn merge_inputs(doc: &Document, leaves: &[&Node], shapes: &[po::Shape], open_filled_as_closed: bool) -> Vec<MergeInput> {
+    // Closing an open subpath keeps its anchors, and cutting it to a mask does not.
+    let same =
+        |a: &PathData, b: &PathData| a.subpaths.len() == b.subpaths.len() && a.subpaths.iter().zip(&b.subpaths).all(|(a, b)| a.anchors == b.anchors);
+    let lines = lines_of(doc, leaves);
+    leaves
+        .iter()
+        .zip(shapes)
+        .zip(&lines)
+        .map(|((l, s), line)| MergeInput {
+            outline: node_outline(l).map(|o| o.0).filter(|o| !is_masked(doc, line) || same(o, &s.path)).or_else(|| Some(s.path.clone())),
+            fill_closes: open_filled_as_closed && !is_clip_input(doc, l) && fill_closes(doc, l),
+        })
+        .collect()
 }
 
 /// What is left of an input a merge or a delete changes: its faces not touched, united except
@@ -489,6 +537,7 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
         .map(|(i, sh)| {
             let input = inputs.get(i)?;
             let in_union = picked.iter().any(|r| r.sources.contains(&i));
+            let cuts = if map.clip_inputs.binary_search(&i).is_ok() { &[][..] } else { cuts.as_slice() };
             let has_line_pieces = map.lines.iter().any(|(line, _)| line.key == i as u64);
             if (has_line_pieces && !sh.path.subpaths.iter().any(|sp| sp.closed)) || (!in_union && cuts.is_empty()) {
                 return None;
@@ -541,7 +590,7 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
             let mut cut = false;
             // An edge can be on the outline of several unions, and is cut out of each.
             for part in parts.iter_mut().chain(std::iter::once(&mut fallback_open)) {
-                for piece in &cuts {
+                for piece in cuts {
                     if let Some(r) = po::cut_out(part, piece, input.fill_closes, cut_tol) {
                         *part = r;
                         cut = true;
@@ -679,18 +728,6 @@ fn turned(mut path: PathData, count: i32) -> PathData {
     path
 }
 
-/// A merge computed on another thread for a Shape Builder click or drag
-/// ([`Tool::shape_builder_merge`]): the map, what the gesture touched and the inputs it was
-/// computed from, and the result. `shapeBuilder.merge` takes the result when it would compute the
-/// same.
-pub struct PreparedMerge {
-    pub map: Arc<BuilderMap>,
-    pub touched: Touched,
-    pub gap: f64,
-    pub inputs: Vec<MergeInput>,
-    pub geometry: MergeGeometry,
-}
-
 /// The regions, line pieces and edges a Shape Builder gesture has touched, in the order touched.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Touched {
@@ -733,9 +770,30 @@ pub fn sorted_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     v.into_iter().map(|(_, id)| id).collect()
 }
 
-/// The objects `livePaint.fill` makes a Live Paint group from when it gets `ids`, back → front.
-/// Layers are left out, a path of a compound path stands for the compound path, and an object
-/// inside another one of them is left out.
+/// [`whole_roots`] for the Shape Builder, which replaces the objects: a path of a compound path in
+/// which any path is hidden, locked, or on a locked artboard is left out, as `shapeBuilder.merge` and
+/// `shapeBuilder.regions` leave it out.
+pub(super) fn builder_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let editable = std::cell::LazyCell::new(|| doc.editable());
+    let paths = doc.index_paths(ids.iter().copied());
+    let mut whole: std::collections::HashMap<&[usize], bool> = std::collections::HashMap::new();
+    let taken: Vec<NodeId> = paths
+        .iter()
+        .filter(|(_, path)| {
+            let Some((_, up)) = path.split_last() else { return true };
+            *whole.entry(up).or_insert_with(|| match doc.node_at(up).map(|n| &n.kind) {
+                Some(NodeKind::Compound { children, .. }) => children.iter().all(|c| (*editable)(c.id)),
+                _ => true,
+            })
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    whole_roots(doc, &taken)
+}
+
+/// The objects `livePaint.fill` makes a Live Paint group from when it gets `ids`, back → front. Layers
+/// are left out, a path of a compound path stands for the compound path, and an object inside another
+/// one of them is left out.
 pub(super) fn whole_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let paths = doc.index_paths(ids.iter().copied());
     let mut placed: Vec<(&[usize], NodeId)> = paths
@@ -755,6 +813,13 @@ pub(super) fn whole_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
         }
     }
     roots.into_iter().map(|(_, id)| id).collect()
+}
+
+/// The places along a line `len` long, as fractions of it, that divide it into steps of `piece_tol / 2` or
+/// less, at most 4,000 of them, without its ends: where [`BuilderMap::hits_along`] tests for pieces close by.
+pub fn tolerance_steps(len: f64, piece_tol: f64) -> impl Iterator<Item = f64> {
+    let n = ((len / (piece_tol / 2.0).max(1e-3)).ceil() as usize).min(4000);
+    (1..n).map(move |k| k as f64 / n as f64)
 }
 
 /// Sample points along a polyline every `step` units (always including the vertices).

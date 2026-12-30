@@ -31,6 +31,8 @@
 //!   CMYK destination (see [`crate::pdfx`]). In PDF/X-3 and PDF/X-4, CMYK colors in the profile
 //!   of a CMYK output intent are DeviceCMYK, and so are all CMYK colors with `none`, unless
 //!   colors are converted to a CMYK destination of another profile ([`ColorOut::device_cmyk`]).
+//!   Beside them, grays are black ink in DeviceCMYK, not tagged, and gray images without a profile
+//!   of their own are DeviceGray ([`crate::gray_images`]).
 //!   A CMYK image that keeps
 //!   its numbers is tagged with the CMYK profile it carries, if any, with `all` and
 //!   `taggedSource`, and in PDF/A, PDF/X-3 and PDF/X-4 unless `profiles` is `destination`
@@ -327,6 +329,31 @@ pub fn keeps_process_numbers(doc: &Document, set: &PdfSettings) -> bool {
     ColorOut::new(doc, set).is_ok_and(|o| (!o.tagged || o.device_cmyk()) && o.dest.as_ref().is_none_or(|d| d.model == Model::Cmyk && d.keep))
 }
 
+/// Whether `set` writes the RGB images of `doc`, in either color mode, in the inks that the color
+/// settings give them: a CMYK destination in the document's own CMYK profile, with the same rendering
+/// intent and black point compensation.
+pub fn separates_images_as_shown(doc: &Document, set: &PdfSettings) -> bool {
+    let own = |out: &ColorOut, dest: &Cms| {
+        let profiles = out.source.cmyk_icc_bytes().ok().zip(dest.cmyk_icc_bytes().ok());
+        let same = profiles.is_some_and(|(a, b)| cms::same_cmyk_profile(&a, &b));
+        same && out.intent == out.source.settings().intent && dest.settings().bpc == out.source.settings().bpc
+    };
+    let separates = |out: &ColorOut| out.dest.as_ref().is_some_and(|d| d.model == Model::Cmyk && own(out, &d.cms));
+    ColorOut::new(doc, set).is_ok_and(|out| separates(&out))
+}
+
+/// Whether `set` converts the CMYK images of `doc` that carry the document's CMYK profile while the
+/// ones without a profile keep their ink amounts: the file keeps CMYK numbers in a CMYK destination
+/// of another profile ([`ColorOut::recode_cmyk_image`]).
+pub fn converts_profiled_images(doc: &Document, set: &PdfSettings) -> bool {
+    let another = |source: &Cms, dest: &Cms| {
+        let profiles = source.cmyk_icc_bytes().ok().zip(dest.cmyk_icc_bytes().ok());
+        profiles.is_some_and(|(a, b)| !cms::same_cmyk_profile(&a, &b))
+    };
+    let converts = |out: &ColorOut| out.dest.as_ref().is_some_and(|d| d.keep && d.model == Model::Cmyk && another(&out.source, &d.cms));
+    ColorOut::new(doc, set).is_ok_and(|out| converts(&out))
+}
+
 /// Whether `set` writes the images of `doc` with their spot plates: with process inks, so not when
 /// colors are converted to RGB, nor in a PDF/A file.
 pub fn keeps_spot_plates(doc: &Document, set: &PdfSettings) -> bool {
@@ -434,10 +461,16 @@ impl ColorOut {
 
     /// CMYK colors are written as DeviceCMYK although colors are tagged, in PDF/X-3 and PDF/X-4
     /// with a CMYK output intent: its profile is the one they are in, or `profiles` is `none` and
-    /// there is no CMYK destination of another profile. RGB and gray colors stay tagged, and
-    /// so does a CMYK image that carries another profile, except with `none`.
+    /// there is no CMYK destination of another profile. RGB colors stay tagged, and so does a CMYK
+    /// image that carries another profile, except with `none`. Grays are black ink alone.
     pub(crate) fn device_cmyk(&self) -> bool {
         self.device_icc.is_some()
+    }
+
+    /// Images of RGB colors stay RGB where every pixel is grey: beside DeviceCMYK colors, grey ones print
+    /// with black ink alone ([`crate::gray_images`]), and an RGB black beside them does not.
+    pub(crate) fn keeps_neutral_rgb(&self) -> bool {
+        self.device_cmyk()
     }
 
     /// Transparency blends in CMYK: converting to CMYK, or (without conversion) in a CMYK

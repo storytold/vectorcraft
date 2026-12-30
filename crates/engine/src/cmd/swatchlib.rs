@@ -11,20 +11,24 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use vectorcraft_color::cms::with_active;
+use vectorcraft_color::gradient::MAX_SPREAD_STOPS;
 use vectorcraft_color::libraries::{BuiltinLibrary, GRADIENT_LIBRARIES, SWATCH_LIBRARIES, builtin_library};
 use vectorcraft_color::palette_io::{self, PaletteFormat};
 use vectorcraft_color::recolor::Palette;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{Paint, Swatch, SwatchGroup, SwatchLibrary, default_swatches};
+use vectorcraft_color::{GradientStop, Paint, Swatch, SwatchGroup, SwatchLibrary, default_swatches};
+use vectorcraft_doc::inks;
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::source::Source;
 
 use super::clipboard::resources::{Imported, SwatchIndex, SwatchPlace, numbered_name};
+use super::colormgmt::doc_cms;
 use super::fileio::{self, create_dir, extension, read_file, write_file, write_new_file};
 use super::menucmds::squash;
 use super::package::free_name;
 use super::patternlib;
-use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, relink_ramp, relink_ramps, str_list, swatch_json};
+use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, relink_ramp, relink_ramps, swatch_json};
 use super::textwrap::AddedWrap;
 use super::{Color, CommandSpec, Result, Session, always, bad, cmd, has_doc, switch_or, text_param};
 
@@ -71,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Swatch Library…",
             ["Window", "Swatches"],
             None,
-            "{path?, format?: \"vcswatches\" (lossless JSON: colour models, global, spot, gradients, groups) | \"gpl\" (8-bit RGB palette; groups as `# Group:` comments) | \"ase\" (swatch exchange, binary: solid colors in their own model (RGB, CMYK, Lab, Gray) as global, spot or process colors, and color groups; gradients are left out, and a tint swatch is saved as the color it shows) | \"css\" (custom properties on :root) (default: the path's extension, else vcswatches), names?: [swatch or colour group names] (default: all; None and patterns are never saved), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's swatches as a library → {path, format, count: the swatches written (gpl and ase hold solid colors only, and css leaves freeform gradients out), library?: id when saved to the user folder}; without path or user → {data: the file's text, format, count}, or {dataBase64, format, count} for ase",
+            "{path?, format?: \"vcswatches\" (lossless JSON: color models, global, spot, gradients, groups) | \"gpl\" (8-bit RGB palette; groups as `# Group:` comments) | \"ase\" (swatch exchange, binary: solid colors in their own model (RGB, CMYK, Lab, Gray) as global, spot or process colors, and color groups; gradients are left out, and a tint swatch is saved as the color it shows) | \"css\" (custom properties on :root; adds stops where neighboring stops of a Classic gradient use two spot inks, showing them printed over each other. Perceptual and hue gradients keep their own mix); gpl and css hold the colors the document shows (a Lab spot color as its CMYK equivalent when Spot Colors uses CMYK values) (default: the path's extension, else vcswatches), names?: [swatch or color group names] (default: all; None and patterns are never saved), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's swatches as a library → {path, format, count: the swatches written (gpl and ase hold solid colors only, and css leaves freeform gradients out), library?: id when saved to the user folder}; without path or user → {data: the file's text, format, count}, or {dataBase64, format, count} for ase",
             has_doc,
             save
         ),
@@ -178,6 +182,9 @@ struct Extra<L> {
     /// The hash of the bytes parsed from a User Defined file.
     file_hash: Option<[u8; 32]>,
     lib: Arc<L>,
+    /// What a User Defined file lost while it was read, for the commands that use its art. The reply
+    /// of the command that loaded another library had them.
+    notes: Vec<String>,
 }
 
 /// Why the log says a User Defined library file is skipped that can be read but holds no library.
@@ -188,15 +195,15 @@ pub trait LibraryFile: Sized {
     /// The extensions of its files (lower case).
     const EXTS: &'static [&'static str];
     /// Read the bytes of a library file whose name without the extension is `stem` (an unnamed
-    /// library's name).
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String>;
+    /// library's name), with notes about what of the file could not be used.
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String>;
     fn name(&self) -> &str;
 }
 
 impl LibraryFile for SwatchLibrary {
     const EXTS: &'static [&'static str] = LIBRARY_EXTS;
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
-        palette_io::read_bytes(bytes, stem)
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String> {
+        palette_io::read_bytes(bytes, stem).map(|lib| (lib, vec![]))
     }
     fn name(&self) -> &str {
         &self.name
@@ -275,7 +282,7 @@ impl<L: LibraryFile> Libraries<L> {
     fn rescan_files(&mut self) -> Vec<(String, String)> {
         let mut skipped = vec![];
         let user_files = self.extra.extract_if(.., |entry| entry.info.category == "user");
-        let mut previous: HashMap<_, _> = user_files.filter_map(|entry| Some((entry.path?, (entry.file_hash?, entry.lib)))).collect();
+        let mut previous: HashMap<_, _> = user_files.filter_map(|entry| Some((entry.path?, (entry.file_hash?, entry.lib, entry.notes)))).collect();
         let Some(dir) = self.user_dir.clone() else { return skipped };
         for path in library_files(&dir, L::EXTS) {
             let file = file_name(&path);
@@ -283,7 +290,7 @@ impl<L: LibraryFile> Libraries<L> {
             // A file with a parsed library is held whole only when its bytes are no longer the same.
             let read = || {
                 crate::file_access::unconfined(|| {
-                    let same = known.as_ref().map(|(hash, _)| *hash).filter(|hash| fileio::file_sha256(&path) == Some(*hash));
+                    let same = known.as_ref().map(|(hash, ..)| *hash).filter(|hash| fileio::file_sha256(&path) == Some(*hash));
                     if let Some(hash) = same {
                         return Ok((hash, vec![]));
                     }
@@ -305,22 +312,28 @@ impl<L: LibraryFile> Libraries<L> {
             if self.saved_as.get(&id).is_some_and(|saved| saved.hash != hash) {
                 self.saved_as.remove(&id);
             }
-            let lib = match known {
-                Some((old_hash, lib)) if old_hash == hash => lib,
+            let (lib, notes) = match known {
+                Some((old_hash, lib, notes)) if old_hash == hash => (lib, notes),
                 _ => {
                     let parsed = || L::read(&bytes, stem(&file)).ok();
                     // The reader's own error can quote what the file holds.
-                    let Some(lib) = crate::guard::catch_panic(parsed).ok().flatten() else {
+                    let Some((lib, notes)) = crate::guard::catch_panic(parsed).ok().flatten() else {
                         skipped.push((file, DAMAGED_LIBRARY.into()));
                         continue;
                     };
-                    Arc::new(lib)
+                    (Arc::new(lib), notes)
                 }
             };
             let info = LibraryInfo { id: format!("user/{file}"), name: library_tab_name(&file, lib.name()), category: "user" };
-            self.extra.push(Extra { info, path: Some(path), file_hash: Some(hash), lib });
+            self.extra.push(Extra { info, path: Some(path), file_hash: Some(hash), lib, notes });
         }
         skipped
+    }
+
+    /// What the file of User Defined library `id` lost while it was read. The reply of the command
+    /// that adds art of the library warns with it.
+    pub(super) fn notes(&self, id: &str) -> &[String] {
+        self.extra.iter().find(|e| e.info.id == id).map_or(&[], |e| &e.notes)
     }
 
     /// The User Defined and loaded libraries, in menu order.
@@ -397,7 +410,7 @@ impl<L: LibraryFile> Libraries<L> {
             let fallback = |other: &str| library_file_name(other, ext).to_lowercase() != file.to_lowercase();
             // A format with no title reads its name from the file name, so a file a device name could
             // have made has no known owner until it is saved here.
-            let untitled = L::read(bytes, "\0").is_ok_and(|lib| lib.name() == "\0");
+            let untitled = L::read(bytes, "\0").is_ok_and(|(lib, _)| lib.name() == "\0");
             let owner = |e: &Extra<L>| match self.saved_as.get(&e.info.id.to_lowercase()) {
                 Some(saved) => Some(saved.name.clone()),
                 None if untitled && device_file_name(e.lib.name()) => None,
@@ -514,7 +527,7 @@ impl<L: LibraryFile> Libraries<L> {
         let info = LibraryInfo { id: format!("loaded/{}", path.unwrap_or(file)), name: library_tab_name(file, lib.name()), category: "loaded" };
         let lib = Arc::new(lib);
         self.extra.retain(|x| x.info.id != info.id);
-        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), file_hash: None, lib: lib.clone() });
+        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), file_hash: None, lib: lib.clone(), notes: vec![] });
         Ok((info, lib))
     }
 
@@ -845,14 +858,22 @@ pub(crate) fn limit_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<Pa
     Ok(Some(palette))
 }
 
-/// The `names` parameter ([`str_list`]): empty when it is left out; anything but a list of
-/// strings is an error.
+/// The `names` parameter: empty when it is left out; anything but a list of strings is an error.
 pub(super) fn names_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
-    match crate::cmd::given(p, "names") {
-        None => Ok(vec![]),
-        Some(Value::Array(a)) if a.iter().all(Value::is_string) => Ok(str_list(p, "names")),
-        Some(_) => Err(bad(cmd, "`names` must be a list of names")),
+    let names = match crate::cmd::given(p, "names") {
+        None => return Ok(vec![]),
+        Some(names) => names.as_array().and_then(|a| a.iter().map(|n| n.as_str().map(str::to_string)).collect()),
+    };
+    names.ok_or_else(|| bad(cmd, "`names` must be a list of names"))
+}
+
+/// [`names_param`] for names that older versions recorded without checking them: a saved step leaves out
+/// what is not a list of strings, and the entries of the list that are not strings.
+pub(super) fn recorded_names(p: &Value, cmd: &str) -> Result<Vec<String>> {
+    if !crate::cmd::is_reading_saved_step() {
+        return names_param(p, cmd);
     }
+    Ok(p["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect())
 }
 
 fn library_param(s: &Session, p: &Value, cmd: &str) -> Result<(LibraryInfo, Arc<SwatchLibrary>)> {
@@ -899,6 +920,34 @@ fn document_library(d: &vectorcraft_doc::Document, names: &[String], name: Strin
     Ok(SwatchLibrary { name, swatches, groups })
 }
 
+/// Give the swatches of `lib`, taken from document `d`, the colors `d` shows, for a file of a
+/// `format` that holds only the colors on screen: a gradient with two spot inks printed over each
+/// other ([`inks::shown_gradient`]), in at most [`MAX_SPREAD_STOPS`] stops or as many as it has of
+/// its own, and a spot color as its linked art shows it
+/// ([`vectorcraft_doc::Document::linked_color`]).
+fn show_colors(d: &vectorcraft_doc::Document, lib: &mut SwatchLibrary, format: PaletteFormat) {
+    let swatches = lib.swatches.iter_mut().chain(lib.groups.iter_mut().flat_map(|g| &mut g.swatches));
+    for w in swatches.filter(|w| format.holds(&w.paint)) {
+        match &mut w.paint {
+            Paint::Solid { color, swatch: None, .. } => *color = d.linked_color(*color, w.spot),
+            Paint::Gradient(g) => {
+                if let Some(mut shown) = inks::shown_gradient(d, &g.gradient) {
+                    // Fit the expanded stops in display RGB to match browser interpolation.
+                    let curve = shown.without_links().expanded_stops().into_iter();
+                    shown.stops = curve
+                        .map(|(offset, color, opacity)| GradientStop {
+                            opacity,
+                            ..GradientStop::new(offset, Color::from_display_rgb(color.to_rgb()))
+                        })
+                        .collect();
+                    g.gradient = shown.fitted(MAX_SPREAD_STOPS.max(g.gradient.stops.len())).into_owned();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.library.save";
     let path = text_param(p, "path", C)?;
@@ -909,8 +958,15 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let names = names_param(p, C)?;
     let st = s.doc()?;
     let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
-    let lib = document_library(&st.doc, &names, name, false, C)?;
-    let bytes = palette_io::write(&lib, format).map_err(|e| bad(C, e))?;
+    let mut lib = document_library(&st.doc, &names, name, false, C)?;
+    // The colors on screen are those of the document's own profiles.
+    let bytes = with_active(doc_cms(&st.doc), || {
+        if matches!(format, PaletteFormat::Gpl | PaletteFormat::Css) {
+            show_colors(&st.doc, &mut lib, format);
+        }
+        palette_io::write(&lib, format)
+    })
+    .map_err(|e| bad(C, e))?;
     let data = if format.binary() { FileData::Binary(bytes) } else { FileData::Text(String::from_utf8_lossy(&bytes).into_owned()) };
     let mut out = json!({"format": format.id(), "count": lib.iter().filter(|w| format.holds(&w.paint)).count()});
     s.swatch_libraries.write(p, &lib.name, format.id(), data, &mut out, C)?;

@@ -4,14 +4,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, Point, Rect};
-use serde_json::{Value, json};
-use vectorcraft_color::gradient::MAX_REPEATS;
+use serde_json::{Map, Value, json};
+use vectorcraft_color::gradient::{MAX_REPEATS, TintSource};
 use vectorcraft_color::{
     Color, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, MidpointCurve, Paint,
 };
 use vectorcraft_doc::appearance::stroke_paint_bounds;
 use vectorcraft_doc::node::flattens;
-use vectorcraft_doc::{Document, GraphicStyle, Node, NodeKind, StrokeGradientMode};
+use vectorcraft_doc::{Document, GraphicStyle, Node, NodeKind, StrokeGradientMode, TextObject};
 pub(crate) use vectorcraft_engine_art::unplaced;
 use vectorcraft_tools::SwatchPlace;
 use vectorcraft_tools::params::color_json;
@@ -500,6 +500,9 @@ impl Session {
         let model = super::paint::new_color_model(self, &Value::Null);
         let mut ramp = gradient_for_edit(&Paint::None, model.as_ref());
         ramp.gradient.stops.first_mut()?.set_color(*color, swatch.clone().map(|name| (name, *tint)));
+        if let Ok(st) = self.doc() {
+            st.doc.source_stops(&mut ramp.gradient);
+        }
         Some(ramp)
     }
 
@@ -824,14 +827,46 @@ fn spread_for(kind: GradientKind, p: &Value) -> Parsed<()> {
     }
 }
 
+/// The `tint` (a percentage) of stop `i` as 0..1 ([`super::paint::tint_percent`]).
+fn stop_tint(i: usize, percent: f64) -> Parsed<f32> {
+    super::paint::tint_percent(percent).ok_or_else(|| format!("stop {i}: `{k}` must be from 0 to 100, not {percent}", k = "tint"))
+}
+
+/// The field of a resolved stop that holds the RGB color its swatch's tints are mixed from
+/// ([`Document::own_ink`]). Only [`resolve_link`] sets it: one given in params is dropped or refused.
+const TINT_SOURCE: &str = "tintSource";
+
+/// Give the params `stop` the color, link, tint and [`TINT_SOURCE`] of the solid paint of a swatch
+/// (`color`, `swatch` and `tint`).
+fn resolve_link(d: &Document, stop: &mut Map<String, Value>, color: &Color, swatch: Option<String>, tint: f32) {
+    stop.insert("color".into(), color_json(color));
+    for key in ["swatch", "tint", TINT_SOURCE] {
+        stop.remove(key);
+    }
+    let Some(name) = swatch else { return };
+    if let Some(ink) = d.ink_color(&name).and_then(|ink| ink.tints) {
+        stop.insert(TINT_SOURCE.into(), color_json(&ink));
+    }
+    stop.insert("swatch".into(), json!(name));
+    stop.insert("tint".into(), json!(tint * 100.0));
+}
+
+/// The source of the tints of a stop of `color`, from the params `stop` that [`resolve_link`] resolved.
+fn tint_source(stop: &Value, color: Color) -> Option<TintSource> {
+    stop.get(TINT_SOURCE).and_then(color_value).map(|ink| TintSource { shown: color, ink })
+}
+
 /// `v` (params holding `stops`) with each stop that names a `swatch` resolved through `d`
 /// ([`swatch_solid`]): a global or spot colour or a tint swatch gives the stop its colour, link and
-/// tint, a process colour just its colour. A stop linked to a swatch that no longer exists keeps
-/// the colour it gives.
+/// tint, and the source of its tints, a process colour just its colour. A stop linked to a swatch that
+/// no longer exists keeps the colour it gives.
 pub(crate) fn link_stops(d: &Document, v: &Value) -> Parsed<Value> {
     let mut v = v.clone();
     let Some(stops) = v.get_mut("stops").and_then(Value::as_array_mut) else { return Ok(v) };
     for (i, st) in stops.iter_mut().enumerate() {
+        if let Some(o) = st.as_object_mut() {
+            o.remove(TINT_SOURCE);
+        }
         let Some(name) = swatch_name(st).map_err(|e| format!("stop {i}: {e}"))?.map(str::to_string) else { continue };
         if d.swatch(&name).is_none() && st.get("color").is_some() {
             continue;
@@ -841,22 +876,12 @@ pub(crate) fn link_stops(d: &Document, v: &Value) -> Parsed<Value> {
             .filter(|v| !v.is_null())
             .map(|v| v.as_f64().ok_or_else(|| format!("stop {i}: `{k}` must be a number", k = "tint")))
             .transpose()?;
-        let tint = tint.map(|t| (t / 100.0).clamp(0.0, 1.0) as f32);
+        let tint = tint.map(|t| stop_tint(i, t)).transpose()?;
         let Paint::Solid { color, swatch, tint } = swatch_solid(d, &name, tint).map_err(|e| format!("stop {i}: {e}"))? else {
             continue;
         };
         let Some(o) = st.as_object_mut() else { continue };
-        o.insert("color".into(), color_json(&color));
-        match swatch {
-            Some(n) => {
-                o.insert("swatch".into(), json!(n));
-                o.insert("tint".into(), json!(tint * 100.0));
-            }
-            None => {
-                o.remove("swatch");
-                o.remove("tint");
-            }
-        }
+        resolve_link(d, o, &color, swatch, tint);
     }
     Ok(v)
 }
@@ -921,7 +946,7 @@ pub(crate) fn parse_stops(v: &Value) -> Parsed<Vec<GradientStop>> {
             let color = st.get("color").and_then(color_value).ok_or_else(|| format!("stop {i} needs a valid `color`"))?;
             let opacity = num("opacity")?.map(|o| if o > 1.0 { o / 100.0 } else { o }).unwrap_or(1.0);
             let swatch = swatch_name(st).map_err(|e| format!("stop {i}: {e}"))?.map(str::to_string);
-            let tint = num("tint")?.filter(|_| swatch.is_some()).map_or(1.0, |t| (t / 100.0).clamp(0.0, 1.0) as f32);
+            let tint = num("tint")?.filter(|_| swatch.is_some()).map_or(Ok(1.0), |t| stop_tint(i, t))?;
             let plates = match st.get("plates").filter(|_| swatch.is_some()) {
                 None | Some(Value::Null) => None,
                 Some(p) => Some(plates_param(p).ok_or_else(|| format!("stop {i}: `plates` must be four numbers from 0 to 1 (C, M, Y, K)"))?),
@@ -934,6 +959,7 @@ pub(crate) fn parse_stops(v: &Value) -> Parsed<Vec<GradientStop>> {
                 swatch,
                 tint,
                 plates,
+                tints: tint_source(st, color),
             })
         })
         .collect::<Parsed<Vec<_>>>()?;
@@ -1292,7 +1318,7 @@ pub(super) fn convert_color_mode(c: Color, mode: &str) -> Color {
 fn edit_one_stop(paint: &Paint, patch: &Value, model: Option<&super::paint::StoreIn>, on_art: bool) -> Parsed<Paint> {
     let fields = patch.as_object().ok_or("`stop` must be an object")?;
     for key in fields.keys() {
-        if !["index", "color", "swatch", "tint", "colorMode", "opacity", "offset", "skipFreeform"].contains(&key.as_str()) {
+        if !["index", "color", "swatch", "tint", "colorMode", "opacity", "offset", "skipFreeform", TINT_SOURCE].contains(&key.as_str()) {
             return Err(format!("unknown stop field `{key}`"));
         }
     }
@@ -1342,6 +1368,7 @@ fn edit_one_stop(paint: &Paint, patch: &Value, model: Option<&super::paint::Stor
         let had = g.gradient.stops.iter().any(|stop| stop.color == color);
         let color = if swatch.is_some() || had { color } else { super::paint::stored_color(model, color) };
         next.set_color(color, swatch.map(|s| (s.to_owned(), (tint.unwrap_or(100.0) / 100.0).clamp(0.0, 1.0) as f32)));
+        next.tints = tint_source(patch, color);
     }
     if let Some(mode) = mode {
         let c = old.color;
@@ -1374,6 +1401,9 @@ fn edit_one_stop(paint: &Paint, patch: &Value, model: Option<&super::paint::Stor
 
 fn link_stop_edit(doc: &Document, mut params: Value) -> Parsed<Value> {
     let Some(mut stop) = params.get("stop").cloned() else { return Ok(params) };
+    if stop.get(TINT_SOURCE).is_some() {
+        return Err(format!("unknown stop field `{TINT_SOURCE}`"));
+    }
     edit_one_stop(&Paint::None, &stop, None, false)?;
     // The frame marker is validated and its selected target resolved by `edit_gradient` before
     // stop normalization. Preserve the stop allowlist for all other top-level keys.
@@ -1392,13 +1422,7 @@ fn link_stop_edit(doc: &Document, mut params: Value) -> Parsed<Value> {
         return Err("`stop.swatch` must name a color swatch".into());
     };
     let patch = stop.as_object_mut().ok_or("`stop` must be an object")?;
-    patch.insert("color".into(), color_json(&color));
-    patch.remove("swatch");
-    patch.remove("tint");
-    if let Some(swatch) = swatch {
-        patch.insert("swatch".into(), json!(swatch));
-        patch.insert("tint".into(), json!(tint * 100.0));
-    }
+    resolve_link(doc, patch, &color, swatch, tint);
     params["stop"] = stop;
     params["keepModel"] = json!(true);
     Ok(params)
@@ -1481,9 +1505,12 @@ pub(super) fn characters_edit_stroke(s: &Session, p: &Value, cmd: &str) -> Resul
 }
 
 /// Run `f` on the fill (or stroke, `stroke`) of the characters selected with the Type tool, in one
-/// undo step that is made only when something changes. The typing session ends first. `f` takes the
-/// paint, the box (text space) an unplaced gradient on it fits and the map from text space to the
-/// document, and returns false for characters that the edit leaves out, whose paint it must not change.
+/// undo step that is made only when something changes. The typing session ends first. When the
+/// document holds all that was typed, `f` runs on a copy before that, so that an edit it refuses
+/// leaves the typing in progress. `f` takes the paint, the box (text space) an unplaced gradient on it fits
+/// and the map from text space to the document. Its last argument is true for the document edit,
+/// when it can record results. It returns false for characters that the edit leaves out, whose paint
+/// it must not change.
 /// With `weigh`, for an edit that gives a whole gradient, a stroke without a weight gets 1 pt
 /// before `f` runs, and a graph keeps the gradient of a wholly selected label that already had it.
 /// Returns the type objects with characters that were not left out, and whether anything changed.
@@ -1491,8 +1518,19 @@ pub(super) fn edit_characters(
     s: &mut Session,
     stroke: bool,
     weigh: bool,
-    mut f: impl FnMut(&mut Paint, Rect, Affine) -> Result<bool>,
+    mut f: impl FnMut(&mut Paint, Rect, Affine, bool) -> Result<bool>,
 ) -> Result<(Vec<NodeId>, bool)> {
+    // The selected range counts typing that the document does not show yet, so it fits only a document that has it.
+    if super::edit::typing_in_progress(s) && s.interaction_preview_for_commit().is_none() {
+        let mut copy = (*s.doc()?.doc).clone();
+        for (id, start, end) in character_ranges(s) {
+            if !copy.is_graph_design_art(id)
+                && let Some(NodeKind::Text(t)) = copy.node_mut(id).map(|n| &mut n.kind)
+            {
+                restyle_gradient_range(t, start, end, stroke, weigh, |paint, b, xf| f(paint, b, xf, false))?;
+            }
+        }
+    }
     super::textedit::editing_range(s)?;
     let mut ranges = character_ranges(s);
     ranges.retain(|(id, _, _)| s.active().is_none_or(|st| !st.doc.is_graph_design_art(*id)));
@@ -1507,23 +1545,7 @@ pub(super) fn edit_characters(
     let edited = s.keeping_new_art_paints("Gradient", |d| {
         for &(id, start, end) in &ranges {
             let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
-            let (xf, lb) = (t.xf, t.local_bounds());
-            // Whether the edit takes any of the characters, or its error.
-            let mut done = Ok(false);
-            vectorcraft_text::edit::restyle_range(&mut t.runs, start, end, |style| {
-                let Ok(any) = done else { return };
-                let weight = style.stroke_width;
-                if stroke && weigh {
-                    run_stroke_weight(style);
-                }
-                let (paint, b) = style_paint_mut(style, stroke, lb);
-                let took = f(paint, b, xf);
-                if matches!(took, Ok(false)) {
-                    style.stroke_width = weight;
-                }
-                done = took.map(|took| any || took);
-            });
-            if done? {
+            if restyle_gradient_range(t, start, end, stroke, weigh, |paint, b, xf| f(paint, b, xf, true))? {
                 targets.push(id);
             }
             if matches!(before.node(id).map(|n| &n.kind), Some(NodeKind::Text(old)) if old.runs != t.runs) {
@@ -1542,6 +1564,33 @@ pub(super) fn edit_characters(
     s.suppress_step_subject = outer_suppression;
     let changed = edited? > 0;
     Ok((targets, changed))
+}
+
+/// Restyle the range and report whether the edit took any of its characters.
+fn restyle_gradient_range(
+    t: &mut TextObject,
+    start: usize,
+    end: usize,
+    stroke: bool,
+    weigh: bool,
+    mut f: impl FnMut(&mut Paint, Rect, Affine) -> Result<bool>,
+) -> Result<bool> {
+    let (xf, lb) = (t.xf, t.local_bounds());
+    let mut done = Ok(false);
+    vectorcraft_text::edit::restyle_range(&mut t.runs, start, end, |style| {
+        let Ok(any) = done else { return };
+        let weight = style.stroke_width;
+        if stroke && weigh {
+            run_stroke_weight(style);
+        }
+        let (paint, b) = style_paint_mut(style, stroke, lb);
+        let took = f(paint, b, xf);
+        if matches!(took, Ok(false)) {
+            style.stroke_width = weight;
+        }
+        done = took.map(|took| any || took);
+    });
+    done
 }
 
 /// The `strokeMode` param of `p`, if given: how the gradient lies on a stroke (the panel's Stroke
@@ -1800,13 +1849,13 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         // As with paint.setFill on characters, the defaults for new art stay as they are, so the params are
         // checked against the characters' own paints alone.
         let mut shown = None;
-        let (ids, changed) = edit_characters(s, stroke, !stop_edit, |cur, b, _| {
+        let (ids, changed) = edit_characters(s, stroke, !stop_edit, |cur, b, _, record| {
             if left_out(cur, Some(b))? {
                 return Ok(false);
             }
             let next = apply_gradient_edit_in_model(cur, &with_stored_stops(p, cur, &stored), Some(b), &|_| true, model.as_ref(), true)
                 .map_err(|e| bad(C, e))?;
-            if !stop_edit || next != *cur {
+            if record && (!stop_edit || next != *cur) {
                 shown.get_or_insert_with(|| next.clone());
             }
             *cur = next;
@@ -2298,7 +2347,7 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
     let stroke = gradient_edits_stroke_with_replay_targets(s, p, item, C, recorded.as_deref().unwrap_or_default())?;
     if recorded.is_none() && characters_edit_stroke(s, p, C)?.is_some() {
         let model = super::paint::new_color_model(s, &Value::Null);
-        let (ids, _) = edit_characters(s, stroke, true, |cur, b, xf| {
+        let (ids, _) = edit_characters(s, stroke, true, |cur, b, xf, _| {
             if let Some(placed) = vector_paint(cur, &edit, xf, Some(b), model.as_ref()).map_err(|e| bad(C, e))? {
                 *cur = placed;
             }

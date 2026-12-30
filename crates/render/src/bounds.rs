@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use vectorcraft_doc::placed_document::BrushOwners;
 
-use super::{BezPath, Document, FillRule, Node, NodeKind, Rect, SymbolBoxes, brush_fx, fx};
+use super::{AntiAlias, BezPath, Document, FillRule, Node, NodeKind, Rect, SymbolBoxes, brush_fx, fx};
 
 /// Bounds of everything `n` paints, as the renderer culls it: its members, strokes, brush art and
 /// geometry effects, and the shadows and glows of it and its members. Symbol instances are
@@ -70,7 +70,7 @@ enum PathBrushBounds {
     Drawn(Option<Rect>),
 }
 
-/// Check whether the brush art of paths would meet an area if shown. The callback takes a node,
+/// Check whether the brush art of paths and type would meet an area if shown. The callback takes a node,
 /// its clipping role, an area, and whether an exact result is required. For a clipping path, only
 /// its painted parts count. Each node and role shares its bounds across areas and passes.
 pub fn with_path_brush_hits<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node, bool, Rect, bool) -> bool) -> R) -> R {
@@ -81,9 +81,10 @@ pub fn with_path_brush_hits<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&No
         let meets = |b: Rect| b.x0 <= area.x1 && area.x0 <= b.x1 && b.y0 <= area.y1 && area.y0 <= b.y1;
         let mut kept = cache.borrow_mut();
         let bounds = kept.entry((n.id, as_clip)).or_insert_with(|| {
-            let path = matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
-            let mask = as_clip && (matches!(n.kind, NodeKind::Text(_)) || n.extras().clip_pieces);
-            if (path || mask) && brush_fx::holds_brushed(symbols, n) {
+            // The frame or path of type can have a brush, as a clipping path and as ordinary art.
+            let drawn = matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
+            let pieces = as_clip && n.extras().clip_pieces;
+            if (drawn || pieces) && brush_fx::holds_brushed(symbols, n) {
                 PathBrushBounds::Cull(fx::object_brush_cull_bounds(symbols, &brushes, &shown_for_brush(n, as_clip), as_clip))
             } else {
                 PathBrushBounds::Drawn(None)
@@ -580,9 +581,16 @@ pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<craft_geom
 
 /// The outline, with `n`'s geometry effects applied, that the canvas clips `n`'s Rasterize with
 /// Create Clipping Mask to: after a Rasterize effect on white, the box of its image in each place it
-/// is drawn. Object › Rasterize's clipping mask follows it.
+/// is drawn. Use [`drawn_outline_on_pixels`] for the clipping mask of Object › Rasterize.
 pub fn drawn_outline(doc: &Document, n: &Node) -> Option<(BezPath, FillRule)> {
     as_drawn(doc, n, fx::drawn_outline)
+}
+
+/// [`drawn_outline`] of `n` for an image drawn with `view` and `anti_alias`. Type anti-aliasing
+/// snaps live type to the output image's whole pixels. A Rasterize effect of its own places the
+/// letters according to that effect's grid and anti-aliasing.
+pub fn drawn_outline_on_pixels(doc: &Document, n: &Node, view: craft_geom::Affine, anti_alias: AntiAlias) -> Option<(BezPath, FillRule)> {
+    as_drawn(doc, n, |symbols, n| fx::drawn_outline_on_pixels(symbols, n, (view, anti_alias)))
 }
 
 /// The outlines a drag draws for `nodes` with Real-time Drawing off: one for each object in them,

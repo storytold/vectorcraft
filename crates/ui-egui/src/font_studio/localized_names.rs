@@ -54,14 +54,9 @@ fn name_fields(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang) 
     let fields = LocalizedField::ALL.map(|field| Entry::new(field, tr(field_label(field))));
     field_pair(ui, "localized-name", |ui| {
         wide_text(ui, tr("Language tag (for example fr-FR)"), 1, &mut state.language);
-        Stack::new().fill_width().show(ui, |ui, _| {
-            let caption = tr("Name to localize");
-            Text::new(caption).show(ui);
-            let select = Select::new(caption, Bind::given(state.field), &fields).sizing(Sizing::FillWidth);
-            if let Some(&field) = select.show(ui).events.committed() {
-                state.field = field;
-            }
-        });
+        if let Some(field) = wide_select(ui, tr("Name to localize"), &state.field, &fields) {
+            state.field = field;
+        }
     });
     let lines = if state.field.has_lines() { 2 } else { 1 };
     let (text, _) = wide_text(ui, tr("Localized text"), lines, &mut state.text);

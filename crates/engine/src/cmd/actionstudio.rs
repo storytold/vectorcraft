@@ -3,10 +3,10 @@
 //! not an undo step, and is not saved with the document. These commands are not journaled: an
 //! action or a replay naming entries by id would name another document's list.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, LiveEntry, Lock, NodeId, Selection};
+use vectorcraft_doc::{Document, LiveEntry, Lock, NodeId, SavedSelection, Selection};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, u64_req};
 
@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pause Recording a Command Type",
             [],
             None,
-            "{id: an entry's id, paused?: bool (default true)} tick or untick the entry's field that pauses recording commands of its type: while any entry of a type is ticked, new commands of that type are not recorded. The history limit does not remove a ticked entry. Unticking applies the history limit, which can remove the entry. An unknown id is an error → {id, paused}",
+            "{id: an entry's id, paused?: bool (default true), sameType?: bool (default false)} tick or untick the entry's field that pauses recording commands of its type: while any entry of a type is ticked, new commands of that type are not recorded. With paused false, sameType true unticks every entry of the type at once, so its recording resumes. The history limit does not remove a ticked entry. Unticking applies the history limit, which can remove the entries. An unknown id is an error, and so is sameType true while paused is true → {id, paused}",
             has_doc,
             set_pause_type
         ),
@@ -225,7 +225,13 @@ fn set_pause_type(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "actionStudio.setPauseType";
     let id = u64_req(p, "id", C)?;
     let paused = switch_or(p, "paused", true, C)?;
-    if !live(s, C)?.set_pause_type(id, paused) {
+    let same_type = switch_or(p, "sameType", false, C)?;
+    if same_type && paused {
+        return Err(bad(C, "`sameType` resumes a command type: give `paused` false with it"));
+    }
+    let live = live(s, C)?;
+    let found = if same_type { live.resume_type(id) } else { live.set_pause_type(id, paused) };
+    if !found {
         return Err(bad(C, format!("no Action Studio entry {id}")));
     }
     Ok(json!({ "id": id, "paused": paused }))
@@ -335,40 +341,106 @@ pub(crate) struct PendingStroke {
     pub(crate) art: NodeId,
 }
 
-/// How a selection holds a stroke's art.
-enum StrokeSelection {
-    Alone,
-    WithOthers,
-    Unselected,
+/// The objects a selection has, as far as the steps of a batch tell.
+#[derive(Clone, Default)]
+struct StrokeSelection {
+    objects: HashSet<NodeId>,
+    /// The objects with selected anchors or segments. While one is selected, `select.remove` does not open it.
+    partial: HashSet<NodeId>,
+    /// Whether it may have objects that `objects` leaves out.
+    unlisted: bool,
+}
+
+impl StrokeSelection {
+    /// A selection of the objects `ids` name, each as a whole.
+    fn of(ids: &[Value]) -> Self {
+        Self { objects: ids.iter().filter_map(Value::as_u64).map(NodeId).collect(), ..Self::default() }
+    }
+
+    /// Takes `id` out with its selected anchors and segments. Returns whether it was selected.
+    fn take(&mut self, id: NodeId) -> bool {
+        self.partial.remove(&id);
+        self.objects.remove(&id)
+    }
+
+    /// Whether it may have an object other than `art`.
+    fn has_others(&self, art: NodeId) -> bool {
+        self.unlisted || self.objects.iter().any(|id| *id != art)
+    }
 }
 
 /// The selection of the newest recorded stroke before a command ran.
 pub(crate) struct StrokeSelectionSnapshot {
     doc_uid: u64,
     entry: u64,
-    /// The stroke's art and the groups and layer it is in.
+    /// The stroke's art.
+    art: NodeId,
+    /// The layer and the groups the stroke's art is in, from the outermost, then the art.
     holders: Vec<NodeId>,
+    /// Before a batch, for each of `holders` but the art, the objects that take its place in the selection when
+    /// `select.remove` names one of them. None for a layer.
+    inside: Vec<HashSet<NodeId>>,
     selection: StrokeSelection,
+    /// What recalling each saved selection, by its name, selects.
+    saved: HashMap<String, StrokeSelection>,
+}
+
+/// What the steps of a batch so far left selected, and saved, of the stroke.
+struct StrokePick {
+    selection: StrokeSelection,
+    /// Whether no step replaced the selection the batch started with.
+    carried: bool,
+    /// Whether a step other than a selection command ran, which may have changed what is in the stroke's groups.
+    edited: bool,
+    /// [`StrokeSelectionSnapshot::saved`] now.
+    saved: HashMap<String, StrokeSelection>,
+}
+
+impl StrokePick {
+    /// Follows a step that replaces the selection with `selection`.
+    fn replace(&mut self, selection: StrokeSelection) {
+        self.selection = selection;
+        self.carried = false;
+    }
 }
 
 impl StrokeSelectionSnapshot {
-    /// Capture how the starting selection includes the pending stroke, if it is the newest entry.
-    pub(crate) fn capture(st: &crate::DocState, doc: &Document, selection: &Selection) -> Option<Self> {
+    /// Capture how the starting selection of `command` includes the pending stroke, if it is the newest entry.
+    pub(crate) fn capture(st: &crate::DocState, doc: &Document, selection: &Selection, command: &str) -> Option<Self> {
         let stroke = st.pending_stroke.as_ref().filter(|stroke| st.action_studio.is_newest_entry(stroke.entry))?;
         let holders = doc.ancestry(stroke.art)?;
-        let selection = if selection.objects == [stroke.art] {
-            StrokeSelection::Alone
-        } else if selection.contains_object(doc, stroke.art) {
-            StrokeSelection::WithOthers
-        } else {
-            StrokeSelection::Unselected
+        let selection = StrokeSelection {
+            objects: selection.objects.iter().copied().collect(),
+            partial: selection.anchors.keys().chain(selection.segments.keys()).copied().collect(),
+            unlisted: false,
         };
-        Some(Self { doc_uid: st.uid, entry: stroke.entry, holders, selection })
+        // Only the steps of a batch change the selection before others run on it.
+        let groups = if command == "command.batch" { &holders[..holders.len() - 1] } else { &[] };
+        let inside = groups.iter().map(|id| objects_inside(doc, *id)).collect();
+        let mut saved = HashMap::new();
+        if !doc.saved_selections.is_empty() {
+            // Recall leaves out locked and hidden objects, and finds the first selection of a name.
+            let locks = doc.locked_artboards();
+            let selectable = |id: NodeId| super::select::is_selectable(doc, st.isolation, &locks, id);
+            for set in doc.saved_selections.iter() {
+                saved.entry(set.name.clone()).or_insert_with(|| StrokeSelection {
+                    objects: set.objects.iter().copied().filter(|id| selectable(*id)).collect(),
+                    ..StrokeSelection::default()
+                });
+            }
+        }
+        Some(Self { doc_uid: st.uid, entry: stroke.entry, art: stroke.art, holders, inside, selection, saved })
+    }
+
+    /// Does `selection` hold the stroke, by itself or in a group?
+    fn is_held(&self, selection: &StrokeSelection) -> bool {
+        self.holders.iter().any(|id| selection.objects.contains(id))
     }
 
     /// Return the stroke's entry if the command ran on it and it is still the newest entry.
     pub(crate) fn entry_for(self, st: &crate::DocState, command: &str, params: &Value) -> Option<u64> {
-        let drops_target = matches!(self.selection, StrokeSelection::WithOthers) && merges_only_with_selection(command, params);
+        let with_others = self.is_held(&self.selection) && self.selection.has_others(self.art);
+        let drops_target = with_others && merges_only_with_selection(command, params);
         let ran_on = !drops_target && self.targeted_by(command, params);
         (ran_on && self.doc_uid == st.uid && st.action_studio.is_newest_entry(self.entry)).then_some(self.entry)
     }
@@ -377,42 +449,148 @@ impl StrokeSelectionSnapshot {
     /// `ids` or a numeric `id` ran on those objects, whatever was selected, and one with
     /// `defaultsOnly` ran on none.
     fn targeted_by(&self, command: &str, params: &Value) -> bool {
-        let mut selected = !matches!(self.selection, StrokeSelection::Unselected);
-        if command == "command.batch" { self.batch_runs_on(params, &mut selected) } else { self.runs_on(params, selected) }
+        if command == "command.batch" {
+            let mut pick = StrokePick { selection: self.selection.clone(), carried: true, edited: false, saved: self.saved.clone() };
+            self.batch_runs_on(params, &mut pick)
+        } else {
+            self.runs_on(params, self.is_held(&self.selection))
+        }
     }
 
     /// Does a command with `params` run on the stroke, which the selection holds when `selected`?
     fn runs_on(&self, params: &Value, selected: bool) -> bool {
-        !super::paint::asks_defaults_only(params) && self.names(params).unwrap_or(selected)
+        !super::paint::asks_defaults_only(params) && named_ids(params).map_or(selected, |ids| self.holders.iter().any(|id| names(ids, *id)))
     }
 
-    /// Whether the `ids` or the numeric `id` of `params` name the stroke. `None` without either.
-    fn names(&self, params: &Value) -> Option<bool> {
-        let holds = |id: &Value| id.as_u64().is_some_and(|id| self.holders.contains(&NodeId(id)));
-        match (&params["ids"], &params["id"]) {
-            (Value::Array(ids), _) => Some(ids.iter().any(holds)),
-            (_, id @ Value::Number(_)) => Some(holds(id)),
-            _ => None,
+    /// Takes `id` out of the selection of `pick` as `select.remove` does: a selected group around it gives way to the
+    /// objects in it ([`Selection::expand_to`]), unless some of its anchors or segments are selected. Only the groups
+    /// around the stroke are known here, as they were before the batch. An object in another group, or one after an
+    /// edit, may open a group too, so the selection may then have objects that are not listed.
+    fn remove(&self, pick: &mut StrokePick, id: NodeId) {
+        let selection = &mut pick.selection;
+        let around = if pick.edited { None } else { self.inside.iter().position(|inside| inside.contains(&id)) };
+        let outermost = around.and_then(|at| self.holders[..=at].iter().position(|holder| selection.objects.contains(holder)));
+        if let Some((top, at)) = outermost.zip(around)
+            && !selection.partial.contains(&self.holders[top])
+            && (top..at).all(|i| self.inside[i].contains(&self.holders[i + 1]))
+        {
+            // A group in the one that opened before it opens too.
+            for (holder, inside) in self.holders.iter().zip(&self.inside).take(at + 1).skip(top) {
+                selection.take(*holder);
+                selection.objects.extend(inside);
+            }
+        }
+        selection.take(id);
+        if let Some(at) = self.holders.iter().position(|holder| *holder == id) {
+            // A group that can't open, as around a locked stroke, does not count as the stroke's.
+            for holder in &self.holders[..at] {
+                selection.unlisted |= selection.objects.remove(holder);
+            }
+        } else if around.is_none() {
+            selection.unlisted |= selection.has_others(self.art);
         }
     }
 
     /// Does a step of the batch `params` run on the stroke? A step that picks objects runs on none: it only changes
-    /// `selected`, whether the selection holds the stroke, for the steps after it. A `select.all` or `select.none` needs
+    /// `pick`, what the steps so far left selected, for the steps after it. A `select.all` or `select.none` needs
     /// no stroke selected at playback, and neither do the steps that act on what it leaves selected.
-    fn batch_runs_on(&self, params: &Value, selected: &mut bool) -> bool {
+    fn batch_runs_on(&self, params: &Value, pick: &mut StrokePick) -> bool {
         steps_of(params).any(|(command, params)| {
-            let named = self.names(params);
-            match command {
-                "command.batch" => return self.batch_runs_on(params, selected),
-                "select.set" => *selected = named == Some(true),
-                "select.remove" if named.is_some() => {}
-                _ if replaces_selection(command, params) => *selected = false,
-                _ if command.starts_with("select.") && named.is_some() => *selected |= named == Some(true),
-                _ => return self.runs_on(params, *selected),
+            if command == "command.batch" {
+                return self.batch_runs_on(params, pick);
             }
-            false
+            if self.picks(command, params, pick) {
+                return false;
+            }
+            // A step that merges only with the selection may merge with the other objects a step before it picked.
+            let merges_with_others = !pick.carried && pick.selection.has_others(self.art) && merges_only_with_selection(command, params);
+            let runs_on_stroke = !merges_with_others && self.runs_on(params, self.is_held(&pick.selection));
+            if !command.starts_with("select.") {
+                // It may have selected what it made, such as a copy.
+                pick.edited = true;
+                pick.selection.unlisted = true;
+            }
+            runs_on_stroke
         })
     }
+
+    /// Changes `pick` as the step `command` with `params` changes the selection or a saved one. Returns whether the
+    /// step picks objects.
+    fn picks(&self, command: &str, params: &Value, pick: &mut StrokePick) -> bool {
+        match (command, named_ids(params)) {
+            ("select.set", ids) => pick.replace(StrokeSelection::of(ids.unwrap_or_default())),
+            ("select.recall", _) => {
+                let recalled = params["name"].as_str().and_then(|name| pick.saved.get(name)).cloned();
+                pick.replace(recalled.unwrap_or_default());
+            }
+            ("select.save", _) => {
+                if let Some(name) = params["name"].as_str().and_then(SavedSelection::clean_name) {
+                    // Only the objects are saved, not their selected anchors.
+                    pick.saved.insert(name, StrokeSelection { partial: HashSet::new(), ..pick.selection.clone() });
+                }
+                return false;
+            }
+            ("select.remove", Some(ids)) => {
+                for id in ids.iter().filter_map(Value::as_u64) {
+                    self.remove(pick, NodeId(id));
+                }
+            }
+            _ if replaces_selection(command, params) => {
+                pick.replace(StrokeSelection { unlisted: command == "select.all", ..StrokeSelection::default() });
+            }
+            ("select.toggle", Some(ids)) => {
+                // Each selected one leaves the selection, in the order given.
+                for id in ids.iter().filter_map(Value::as_u64).map(NodeId) {
+                    if !pick.selection.take(id) {
+                        pick.selection.objects.insert(id);
+                    }
+                }
+            }
+            ("select.anchors" | "select.segments", Some(ids)) => {
+                let named = StrokeSelection::of(ids).objects;
+                if !matches!(params["mode"].as_str(), Some("add" | "toggle")) {
+                    pick.replace(StrokeSelection::default());
+                }
+                pick.selection.partial.extend(&named);
+                pick.selection.objects.extend(named);
+            }
+            (_, Some(ids)) if command.starts_with("select.") => {
+                let named = StrokeSelection::of(ids).objects;
+                if command == "select.add" && params["whole"] == true {
+                    // The groups inside a named one are selected whole too.
+                    let outermost = self.holders.iter().position(|holder| named.contains(holder));
+                    let inner = outermost.map_or(&[][..], |at| &self.holders[at..]);
+                    pick.selection.partial.retain(|id| !named.contains(id) && !inner.contains(id));
+                }
+                pick.selection.objects.extend(named);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The objects of the group `id` that take its place in the selection when it opens ([`Selection::expand_to`]): those
+/// that can be edited, without a Shaper Group's original shapes. None for a layer.
+fn objects_inside(doc: &Document, id: NodeId) -> HashSet<NodeId> {
+    let Some(node) = doc.node(id).filter(|node| !node.is_layer()) else { return HashSet::new() };
+    let originals = usize::from(node.extras().shaper.is_some());
+    let editable = doc.editable();
+    node.children().into_iter().flatten().skip(originals).map(|child| child.id).filter(|id| editable(*id)).collect()
+}
+
+/// The objects that the `ids` or the numeric `id` of `params` name. `None` without either.
+fn named_ids(params: &Value) -> Option<&[Value]> {
+    match (&params["ids"], &params["id"]) {
+        (Value::Array(ids), _) => Some(ids),
+        (_, id @ Value::Number(_)) => Some(std::slice::from_ref(id)),
+        _ => None,
+    }
+}
+
+/// Whether `ids` name the object `id`.
+fn names(ids: &[Value], id: NodeId) -> bool {
+    ids.iter().any(|named| named.as_u64() == Some(id.0))
 }
 
 /// Merging only with the selection needs the stroke picked alone so playback preserves the merge target.
@@ -438,7 +616,7 @@ fn steps_of(params: &Value) -> impl Iterator<Item = (&str, &Value)> {
 fn replaces_selection(command: &str, params: &Value) -> bool {
     match command {
         "select.all" => params["editing"] != true,
-        _ => matches!(command, "select.none" | "select.set"),
+        _ => matches!(command, "select.none" | "select.set" | "select.recall"),
     }
 }
 
@@ -749,6 +927,10 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// The commands that are on in every document and, without `ids`, change only what is selected.
+const ON_THE_SELECTION: [&str; 6] =
+    ["object.transform", "object.setProps", "object.setOverprint", "object.distort", "object.puppetWarp", "object.tag.removeAll"];
+
 /// Why an entry or group whose recorded batches are empty does not play.
 const NOTHING_TO_PLAY: &str = "nothing to play";
 
@@ -775,7 +957,7 @@ pub fn play_off_reason(s: &Session, id: u64) -> Option<String> {
     if has_ids || s.names_its_target(command, params, false) {
         return None;
     }
-    if stripped_ids {
+    if stripped_ids || ON_THE_SELECTION.contains(&command) {
         let selection = match command {
             "object.transform" | "object.move" | "object.rotate" | "object.transformAgain" | "object.nudge" | "object.align" => {
                 super::has_selection_or_guides(s)

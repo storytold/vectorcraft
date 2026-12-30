@@ -1315,6 +1315,11 @@ pub(super) fn cache_key(
         smooth_images,
         isolated: st.isolation.map(|id| id.0),
         clipped_art: st.isolation.is_some() && app.session.prefs.show_clipped_art_in_isolation,
+        isolation_dim: if st.isolation.is_some() {
+            (app.ui.isolation_dim_drag.unwrap_or(app.session.prefs.isolation_dim_opacity).clamp(0.0, 100.0) * 10.0).round() as u16
+        } else {
+            0
+        },
         // Appearance of Black › On Screen: Display All Blacks as Rich Black.
         rich_black: app.session.prefs.black_on_screen == "rich",
         // A tool's drag on the canvas, during an interaction (not a dialog's preview).
@@ -1672,6 +1677,7 @@ pub(super) fn frame_options(
         // General › Show Clipped Art in Isolation Mode.
         clipped_art_in_isolation: key.clipped_art,
         clipped_art_outlines: key.clipped_art,
+        isolation_dim: (f32::from(key.isolation_dim) / 1000.0).clamp(0.0, 1.0),
         // Images far smaller on screen than they are sample their mip levels (#1244).
         image_mips: true,
         // An image whose pixels can't be decoded shows as a crossed box, and the status message
@@ -2101,7 +2107,7 @@ fn artwork_backdrop(app: &VectorcraftApp, st: &vectorcraft_engine::DocState) -> 
             // In Overprint Preview the canvas around the artboards is white paper.
             everywhere: vectorcraft_render::proof::overprint_preview_on().then_some([255; 3]),
             artboards: st.doc.artboards.iter().map(|ab| (ab.rect, rgb(artboard_paper(ab, paper)))).collect(),
-            grid: shows_transparency_grid(st).then(|| {
+            grid: shows_transparency_grid(st, app.session.prefs.transparency_grid_by_default).then(|| {
                 let (size, colors) = app.session.prefs.transparency_grid_appearance(setup);
                 (colors.map(|c| rgb(crate::panels::c32(&c))), size.cell())
             }),

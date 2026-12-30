@@ -8,6 +8,7 @@ use egui::Ui;
 
 pub(crate) mod inputs;
 
+use crate::color_fields::{self, AreaOf};
 use crate::state::DockTab;
 use crate::{VectorcraftApp, panels};
 
@@ -109,6 +110,7 @@ fn body_of(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 | "character"
                 | "color"
                 | "docInfo"
+                | crate::panels::find_replace_art::ID
                 | "magicWand"
                 | crate::panels::mockup::ID
                 | "openType"
@@ -218,6 +220,9 @@ fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyP
     if id == "appearance" {
         panels::appearance::put_popups_away_if_hidden(app, ui);
     }
+    if id == "swatches" {
+        color_fields::note_area(app, ui, AreaOf::Swatches, ui.available_rect_before_wrap().intersect(ui.clip_rect()));
+    }
     // A moving Properties panel must draw live geometry. Avoid recording a body it cannot replay in this pass.
     // Once the geometry stops, its changed generation keys the next recorded body.
     let properties_moving = memoized && id == "properties" && drag_moves_geometry(app, ui.ctx());
@@ -291,6 +296,10 @@ pub(crate) fn version_of(key: &MemoKey) -> u64 {
 /// holding it. Before a Recently Added font list is due to be read again, it asks for a pass at the time it is due.
 pub(crate) fn body_version(app: &VectorcraftApp, ctx: &egui::Context, id: &str) -> u64 {
     if id == "appearance" && (app.ui.appearance_panel.popup_row.is_some() || app.ui.appearance_panel.swatches_for.is_some()) {
+        return every_pass(ctx);
+    }
+    // The active color field takes this panel's swatches where the last frame noted the panel ([`memoized`]).
+    if id == "swatches" && color_fields::active(app).is_some() {
         return every_pass(ctx);
     }
     // A replayed body does not read the Recently Added fonts again: draw a pass when the list it last read may change.
@@ -1599,7 +1608,8 @@ pub(crate) mod tests {
     /// Accent Glow paints a glow.
     #[test]
     fn panel_dividers_change_the_lines_of_a_replayed_panel() {
-        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+        let fonts = vectorcraft_text::FontDb::global();
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
         let mut app = properties_app();
         app.run("select.none", json!({})).unwrap();
         let mut panel = Panel::showing(app, |app, ui| super::panel_body(app, ui, "properties"));

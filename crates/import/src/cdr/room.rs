@@ -126,11 +126,13 @@ impl Builder {
         !self.no_memory
     }
 
-    /// Whether `doc`, the document made, has more than the objects and anchors of `most`, with which a
-    /// saved document is read. Only a document that took more than one chunk may hold is counted.
-    pub(super) fn is_too_large_to_save(&self, doc: &Document, most: (usize, usize)) -> bool {
+    /// Whether `doc`, the document made, has more than the objects and anchors of `most`, the limits a
+    /// save has ([`SAVE_LIMITS`](vectorcraft_doc::node::SAVE_LIMITS)). A document that took less than half
+    /// of either is not counted.
+    pub(super) fn is_too_large_to_save(&self, doc: &Document, most: Option<(usize, usize)>) -> bool {
+        let Some(most) = most else { return false };
         let taken = self.taken();
-        if taken.anchors <= Room::FULL.anchors && taken.objects <= Room::FULL.objects {
+        if taken.objects < most.0 / 2 && taken.anchors < most.1 / 2 {
             return false;
         }
         let (objects, anchors) = doc.native_read_size();
@@ -146,7 +148,7 @@ pub(super) mod tests {
     use vectorcraft_doc::geom::path::with_anchor_budget;
     use vectorcraft_doc::node::with_node_budget;
 
-    use super::super::{cmx_opens_whole, cmx_opens_within, cmx_pages_open_whole};
+    use super::super::{CmxPages, cmx_opens_whole, cmx_opens_within, cmx_pages_opened};
     use super::*;
 
     fn outline(behind_fill: bool) -> cd::Outline {
@@ -265,7 +267,7 @@ pub(super) mod tests {
         for (pages, width, layers, whole) in
             [(2, 150_000.0, 1, true), (30, 150_000.0, 1, false), (1, 100.0, max_layers + 1, false), (2, 100.0, max_layers / 2 + 1, true)]
         {
-            assert_eq!(cmx_pages_open_whole(drawing_of(pages, width, layers)), whole, "{pages} pages of {width} pt, {layers} layers");
+            assert_eq!(cmx_pages_opened(drawing_of(pages, width, layers)).whole, whole, "{pages} pages of {width} pt, {layers} layers");
         }
     }
 
@@ -291,7 +293,7 @@ pub(super) mod tests {
             let mut b = Builder::new();
             b.document(&craft_cdr::read_cmx(&bytes, craft_cdr::Limits::default()).unwrap());
             assert_eq!(b.notes.contains(&Warning::TooDeep), !whole, "the import of {pages} pages of {width} pt, a line at {x}");
-            assert_eq!(cmx_pages_open_whole(d), whole, "{pages} pages of {width} pt, a line at {x}");
+            assert_eq!(cmx_pages_opened(d).whole, whole, "{pages} pages of {width} pt, a line at {x}");
         }
     }
 
@@ -305,7 +307,35 @@ pub(super) mod tests {
             let mut b = Builder::new();
             assert_eq!(b.document(&drawing_at(x, grouped)).artboards.len(), 25);
             assert_eq!(b.notes.contains(&Warning::TooDeep), !whole, "the import at {x}, grouped: {grouped}");
-            assert_eq!(cmx_pages_open_whole(drawing_at(x, grouped)), whole, "{x}, grouped: {grouped}");
+            assert_eq!(cmx_pages_opened(drawing_at(x, grouped)).whole, whole, "{x}, grouped: {grouped}");
+        }
+    }
+
+    /// A page side past the shortest or longest one opens at another length than the file gives, and is
+    /// found also when art is left out. A side that the file rounds to the shortest one is not.
+    #[test]
+    fn page_sides_past_the_limits_are_found_as_the_file_holds_them() {
+        for (pages, width, x, whole, resized) in [
+            (1, 1.0, 0.0, true, false),
+            // 3,527.5 units, which the file holds as 3,528, more than 1 pt.
+            (1, 0.9999212598425197, 0.0, true, false),
+            (1, 0.5, 0.0, true, true),
+            (1, 163_830.0, 0.0, true, false),
+            (1, 163_831.0, 0.0, true, true),
+            (24, 163_831.0, 160_000.0, false, true),
+        ] {
+            let d = pages_with_a_line(pages, width, x, false);
+            // Pages without a size of their own take the drawing's.
+            let mut inherited = d.clone();
+            inherited.page_size = Some((width, 100.0));
+            inherited.pages.iter_mut().for_each(|p| p.size = None);
+            for drawing in [d, inherited] {
+                let bytes = craft_cdr::write_cmx(&drawing, craft_cdr::Limits::default()).unwrap().bytes;
+                let mut b = Builder::new();
+                b.document(&craft_cdr::read_cmx(&bytes, craft_cdr::Limits::default()).unwrap());
+                assert_eq!(b.pages_cut || b.pages_enlarged, resized, "the import of {pages} pages of {width} pt");
+                assert_eq!(cmx_pages_opened(drawing), CmxPages { whole, resized }, "{pages} pages of {width} pt, a line at {x}");
+            }
         }
     }
 
@@ -448,17 +478,15 @@ pub(super) mod tests {
         assert!(!takes(2, many, SPARE_MEMORY - 1));
     }
 
-    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn a_drawing_past_what_a_saved_document_may_hold_is_too_large_to_save() {
-        let mut b = Builder::in_chunks(Chunks::of(2, 1));
+        let mut b = Builder::in_chunks(Chunks::default());
         let doc = b.document(&drawing(vec![curve(2), curve(3)], vec![]));
         let (objects, anchors) = doc.native_read_size();
-        assert!(!b.is_too_large_to_save(&doc, (0, 0)), "it took no more than one chunk may hold");
-        b.room.objects -= Room::FULL.objects;
-        assert!(!b.is_too_large_to_save(&doc, (objects, anchors)));
-        assert!(b.is_too_large_to_save(&doc, (objects - 1, anchors)));
-        assert!(b.is_too_large_to_save(&doc, (objects, anchors - 1)));
+        assert!(!b.is_too_large_to_save(&doc, Some((objects, anchors))));
+        assert!(b.is_too_large_to_save(&doc, Some((objects - 1, anchors))));
+        assert!(b.is_too_large_to_save(&doc, Some((objects, anchors - 1))));
+        assert!(!b.is_too_large_to_save(&doc, None), "a desktop save has no limit for the whole file");
     }
 
     /// Storing a bitmap needs free memory when the drawing has more than one chunk.

@@ -1886,7 +1886,7 @@ impl<'a> Reader<'a> {
         // An image's alpha channel is its opacity mask already: that mask's art takes this one,
         // so both cover the image.
         let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
-        let parts_take_mask = self.parts_take_mask(&value);
+        let parts_take_mask = self.parts_take_mask(&value) || self.mask_whole_again(&value)?;
         if let Some(n) = self.last_object().filter(|n| !parts_take_mask && !matches!(n.kind, NodeKind::Layer { .. })) {
             {
                 let mut extras = n.extras_mut();
@@ -2421,10 +2421,32 @@ impl<'a> Reader<'a> {
             .iter()
             .any(|name| !renamed.contains_key(name))
             .then(|| "some gradient meshes lose their spot inks because local process swatches have the same names".to_string());
+        // Before the links of placed inks join `renamed`: they aren't names of the file.
+        self.source_tints(doc, &renamed);
         place_inks(doc, placed, &mut renamed, |base| free_swatch_name(&mut taken, &mut next, base));
         // A process color like the ink can't be told from it.
         process.retain(|name, color| inks_apart.get(name) != Some(color));
         (NewNames { renamed, process }, warning)
+    }
+
+    /// Record in `doc` the RGB color that the tints of each spot swatch of the file are mixed from
+    /// ([`Document::tint_sources`]), for swatches with the CMYK color the file gives beside it.
+    /// `renamed` has the names swatches got for their names in the file.
+    fn source_tints(&self, doc: &mut Document, renamed: &HashMap<String, String>) {
+        if self.names.sources.is_empty() {
+            return;
+        }
+        let in_file: HashMap<&str, &str> = renamed.iter().map(|(from, to)| (to.as_str(), from.as_str())).collect();
+        let mut sources = std::collections::BTreeMap::new();
+        for w in doc.swatches_iter().filter(|w| w.spot) {
+            let name = in_file.get(w.name.as_str()).copied().unwrap_or(&w.name);
+            if let Some(source) = self.names.tint_source(name)
+                && w.paint.color() == Some(source.shown)
+            {
+                sources.entry(w.name.clone()).or_insert(source);
+            }
+        }
+        doc.tint_sources = sources.into();
     }
 
     /// The names that mesh corners are linked to, each with whether it is a spot ink of one.
@@ -2445,7 +2467,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         let drafts = std::mem::take(&mut self.brush_drafts);
-        let (settings_unread, folds_unread) = brush::settings_unread(&drafts, &self.brushes_kept.taken, &self.brush_art);
+        let settings_unread = brush::settings_unread(&drafts, &self.brushes_kept.taken, &self.brush_art);
         let (lib, left_out) = brush::finish_brushes(drafts, &self.brushes_kept.taken, &self.brush_art, self.brush_order.as_deref());
         let used: std::collections::HashSet<NodeId> = lib.iter().flat_map(|b| b.art()).map(|a| a.id).collect();
         let mut appearance_left_out = false;
@@ -2467,12 +2489,7 @@ impl<'a> Reader<'a> {
         if left_out > 0 {
             notes.push(brush::left_out_note(left_out));
         }
-        if settings_unread > 0 {
-            notes.push(brush::settings_unread_note(settings_unread));
-        }
-        if folds_unread > 0 {
-            notes.push(brush::folds_unread_note(folds_unread));
-        }
+        notes.extend(settings_unread);
         Some((lib, notes))
     }
 

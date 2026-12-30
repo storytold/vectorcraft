@@ -79,10 +79,10 @@ use std::rc::Rc;
 
 use usvg::roxmltree;
 
-use super::budget::{Cost, ELEMENT_BYTES, MAX_WALKED, Measure, Shows, XLINK_NS, is_part, link_of, rule_matches, shown_id, svg_name};
+use super::budget::{Cost, ELEMENT_BYTES, MAX_WALKED, Measure, Shows, XLINK_NS, is_part, link_of, rule_matches, shown_id, svg_name, tref_id};
 use super::scan::Names;
 use super::{MAX_NODES, SVG_NS, XNode};
-use crate::MAX_ELEMENT_DEPTH;
+use crate::{MAX_ELEMENT_DEPTH, chunks};
 use curves::Curves;
 use searches::Held;
 use values::Reads;
@@ -862,12 +862,6 @@ fn lines(value: &str) -> u64 {
     ["underline", "overline", "line-through"].into_iter().filter(|line| value.split(' ').any(|v| v == *line)).count() as u64
 }
 
-/// The id of the element whose text `<tref>` `n` shows.
-fn tref_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
-    let link = n.attribute((XLINK_NS, "href")).or_else(|| n.attribute("href"))?;
-    svgtypes::IRI::from_str(link).ok().map(|iri| iri.0)
-}
-
 /// The characters of all the text inside `n`.
 fn characters(n: XNode) -> u64 {
     n.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).map(|text| text.chars().count() as u64).sum()
@@ -1201,7 +1195,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
 
     /// Has the way along the `href`s so far few enough elements to go on?
     fn may_look(&self) -> bool {
-        self.looked.get() <= MAX_WALKED
+        self.looked.get() <= chunks::most(MAX_WALKED)
     }
 
     /// Notes one more element looked at along an `href`.
@@ -1966,7 +1960,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
         // The links followed in the circles of markers: usvg converts a marker for about each of them,
         // so an SVG with more is past the limit on conversions.
-        let mut left = MAX_NODES;
+        let mut left = chunks::count(MAX_NODES);
         // How many shapes take the fill, and the stroke, of what they are shown for.
         let mut borrowed = [0u64; PAINTS];
         // How many times usvg copies both of those besides.
@@ -2242,7 +2236,7 @@ impl Listed {
     /// pointers half as many times.
     const COMPARED: u128 = 4096;
 
-    /// More than any SVG has.
+    /// An unlimited count. Comparisons count toward the drawing's traversal limit.
     pub(super) const MOST: Listed = Listed([(u64::MAX, u64::MAX); Listed::KINDS.len()]);
 
     fn add(&mut self, kind: &str, read: u64, made: u64) {

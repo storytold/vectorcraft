@@ -9,6 +9,7 @@ use super::{
     TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
 use crate::cmd::actionstudio::StrokeSelectionSnapshot;
+use crate::command_sets::{find_selects, only_finds};
 use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
@@ -207,7 +208,7 @@ impl Session {
         // installed before a plug-in command, its own commands included, and before a command that
         // may edit, as they would have been before the window showed; a step of a batch waits for
         // the plug-ins an earlier step started loading.
-        if self.plugins_loading() && crate::waits_for_plugin_loads(id) {
+        if self.plugins_loading() && crate::waits_for_plugin_loads(id) && !only_finds(id, params) {
             self.finish_plugin_loads();
         }
         // Type laid out while the installed fonts were still being read is laid out in them, by the
@@ -375,13 +376,14 @@ impl Session {
         let spec = find_command(id).ok_or_else(|| cmd::params::unknown_command(id))?;
         // A clipboard import or a copy of Repeater geometry is a query that replaces what the end of a run sets too.
         let replaces_clipboard = crate::command_sets::query_replaces_clipboard(id);
-        if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || replaces_clipboard) {
+        let waits = waits_for_tool_edit(id) && !only_finds(id, params);
+        if self.depth == 0 && self.script_running() && (waits || replaces_clipboard) {
             return Err(EngineError::Busy);
         }
         // A command-calling plug-in run blocks external document, selection and preference changes.
         // Its completion command can still apply the output.
-        let find_selects = id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true);
-        let changes = (waits_for_tool_edit(id) && !JOURNALED_READS.contains(&id) && (id != "document.find" || find_selects)) || replaces_clipboard;
+        let find_selects = find_selects(id, params);
+        let changes = (waits && !JOURNALED_READS.contains(&id)) || replaces_clipboard;
         if self.depth == 0 && self.plugin_calls_open() && !self.plugin_calls_end_with(id) && changes {
             return Err(EngineError::PluginBusy);
         }
@@ -392,15 +394,15 @@ impl Session {
         // An edit the active tool is computing on another thread (a Shape Builder merge) is
         // applied before a command that may edit, select, save or give a document a new revision,
         // as the click came first. Queries that only read do not wait for it.
-        if self.depth == 0 && waits_for_tool_edit(id) {
+        if self.depth == 0 && waits {
             self.finish_tool_edit_later()?;
         }
         let gesture = if self.depth == 0 { self.unrecorded_gesture() } else { None };
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
-        // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
-        // journaled (`Session::journal_query`), so it is one too, and so is a font export that
-        // writes a file at `path`.
+        // own before the drag's ([`Session::outside_interaction`]). A find that selects
+        // ([`find_selects`]) is journaled (`Session::journal_query`), so it is one too, and so is a
+        // font export that writes a file at `path`.
         let writes_file = journaled_file_query(id, params);
         let outside = (spec.journal || find_selects || writes_file) && !self.previewing && !self.in_tool_actions;
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
@@ -637,7 +639,7 @@ impl Session {
         let (doc, mut journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let open = (self.depth == 0).then(|| self.docs.iter().map(|d| d.uid).collect::<Vec<_>>());
         let (art_before, art_from) = (self.next_art_ids(), journal);
-        let stroke_before = self.action_studio_stroke_selection();
+        let stroke_before = self.action_studio_stroke_selection(id);
         let r = if self.depth == 0 { self.run_guarded(id, run) } else { self.run_nested(run) };
         // Colors are drawn and converted through the profiles of the document in front now, also
         // after an undone or redone Assign Profile, a failed or panicked command's documents put
@@ -656,12 +658,8 @@ impl Session {
             cmd::compositefonts::sync(self);
         }
         let r = r?;
-        if id == "path.appendAnchor"
-            && self.in_tool_actions
-            && self.tool.id() == "pen"
-            && let Some(st) = self.active_mut()
-        {
-            st.selection.pen_endpoint.0 = st.selection.anchors.iter().next().and_then(|(&id, refs)| refs.first().map(|&anchor| (id, anchor)));
+        if self.in_tool_actions {
+            self.mark_pen_endpoint(id);
         }
         if self.depth == 0 {
             // A color-mode history step restores exact new-art colors; selection inheritance
@@ -848,8 +846,9 @@ impl Session {
     /// was recorded still plays (#1442). An explicit null for an optional value that the shared
     /// param readers read (a switch, a number, a string, an index, a color or the objects), or for
     /// `data` in `object.repeater.make`, reads as
-    /// omitted, as it did before those readers refused it. Everything else is checked as `execute`
-    /// checks it.
+    /// omitted, as it did before those readers refused it. So does a value of another type for a switch, a
+    /// text or a list of names that an older version recorded without checking it, such as `locked` in
+    /// `variable.lock`, and for some other params of older steps. Everything else is checked as `execute` checks it.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
         let outer = self.set_replaying(true);
         let r = self.execute(id, params);
@@ -902,16 +901,16 @@ impl Session {
     /// commands, which are not journaled anyway. Returns the take-back target bound to the
     /// journal slot.
     pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
-        self.record_action_studio_after(id, params, self.action_studio_stroke_selection(), None)
+        self.record_action_studio_after(id, params, self.action_studio_stroke_selection(id), None)
     }
 
-    /// Capture the newest stroke's selection before a top-level command runs.
-    fn action_studio_stroke_selection(&self) -> Option<StrokeSelectionSnapshot> {
+    /// Capture the newest stroke's selection before the top-level command `id` runs.
+    fn action_studio_stroke_selection(&self, id: &str) -> Option<StrokeSelectionSnapshot> {
         if self.depth != 0 || self.previewing || !self.action_studio_recording() {
             return None;
         }
         let st = self.active()?;
-        StrokeSelectionSnapshot::capture(st, &st.doc, &st.selection)
+        StrokeSelectionSnapshot::capture(st, &st.doc, &st.selection, id)
     }
 
     /// Record a command with its starting stroke selection and any art it drew.
@@ -1240,7 +1239,7 @@ impl Session {
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
             // So do a noted `editing` (the text frame Select All selected) and `commands`
             // (the steps a batch preview or shape trail ran, with their resolved params), and `with`
-            // (the paths a drag took along, without those locked or hidden during it).
+            // or `follow` (the paths a drag took along, without those locked or hidden during it).
             // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
             // the drag changed.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
@@ -1258,7 +1257,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with" | "meshPoints"))
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with" | "follow" | "meshPoints"))
                         || !note.contains_key(k)
                     {
                         note.insert(k.clone(), v.clone());

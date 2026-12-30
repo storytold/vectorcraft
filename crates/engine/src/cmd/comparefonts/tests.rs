@@ -516,14 +516,20 @@ fn missing_glyph_protection_checks_a_change_of_version_alone() {
     let _steady = steady_fonts(db);
     let [old, new] = TWIN_VERSIONS.map(|version| db.face_version(TWIN_FAMILY, "Regular", Some(version)).unwrap());
     assert_eq!([old.version.as_str(), new.version.as_str()], TWIN_VERSIONS);
-    let ch = old.mapped_chars().iter().map(|&(ch, _)| ch).find(|&ch| !ch.is_whitespace() && !ch.is_control() && !new.covers(ch)).unwrap();
-    let style = CharStyle { font_family: TWIN_FAMILY.into(), font_version: Some(TWIN_VERSIONS[0].into()), ..Default::default() };
-    let before = TextObject::point(craft_geom::Point::ZERO, &ch.to_string(), style);
-    let mut after = before.clone();
-    after.runs[0].style.font_version = Some(TWIN_VERSIONS[1].into());
+    let letter = old.mapped_chars().iter().map(|&(ch, _)| ch).find(|&ch| ch.is_alphabetic() && !new.covers(ch)).unwrap();
+    // The new version lacks the soft hyphen too, but a character that shows nothing needs no glyph.
+    let hidden = '\u{AD}';
+    assert_eq!([old.covers(hidden), new.covers(hidden)], [true, false]);
+    for (ch, kept) in [(letter, vec![(0, letter.len_utf8())]), (hidden, vec![])] {
+        let style = CharStyle { font_family: TWIN_FAMILY.into(), font_version: Some(TWIN_VERSIONS[0].into()), ..Default::default() };
+        let before = TextObject::point(craft_geom::Point::ZERO, &ch.to_string(), style);
+        let mut after = before.clone();
+        after.runs[0].style.font_version = Some(TWIN_VERSIONS[1].into());
+        let changed = after.runs.clone();
 
-    assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), [(0, ch.len_utf8())]);
-    assert_eq!(after.runs, before.runs);
+        assert_eq!(super::super::textedit::protect_missing_glyphs(&before, &mut after), kept, "{ch:?}");
+        assert_eq!(after.runs, if kept.is_empty() { changed } else { before.runs }, "{ch:?}");
+    }
 }
 
 /// The copy the canvas shows is what keeping its font makes: point type, area type through its

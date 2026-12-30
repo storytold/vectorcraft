@@ -64,6 +64,8 @@ pub(super) struct GuideObjects {
 type Copies<K> = HashMap<K, Vec<usize>>;
 type PointKey = ([u64; 2], Kind);
 type LineKey = (u64, [u64; 2], Kind);
+/// The anchors that a drag moved, by object, subpath and index, and the one place they are at.
+type MovedAnchors<'a> = (&'a HashSet<(NodeId, usize, usize)>, Point);
 
 /// Targets gathered for a gesture, with a copy without the guides made once they are hidden.
 pub(crate) struct ShownTargets {
@@ -797,7 +799,9 @@ impl Targets {
     fn moving(cx: &ToolContext, exclude: &[NodeId], gather: Gather) -> Self {
         let mut t = Self::collect_inner(cx.snap_art(), exclude, &[], None, gather).styled(cx);
         if cx.spacing_guides {
-            (t.boxes, t.boxes_without_guides) = spacing_boxes(cx, &cx.selection.objects);
+            // The neighbors that change with the move are in `exclude` too.
+            let moving: Vec<NodeId> = cx.selection.objects.iter().chain(exclude).copied().collect();
+            (t.boxes, t.boxes_without_guides) = spacing_boxes(cx, &moving);
         }
         t.last_location = cx.snap_to_last_location && !cx.snaps_to_pixel(crate::PixelOp::Moving) && !exclude.is_empty();
         t
@@ -842,7 +846,7 @@ impl Targets {
     pub fn for_drawing<'a>(art: impl Into<SnapArt<'a>>, exclude: &[NodeId], visible: Option<Rect>, glyphs: Option<GlyphSnap>) -> Self {
         let art = art.into();
         let mut t = Self::collect_inner(art, exclude, &[], visible, Gather::Drawing);
-        t.push_paths(art.doc, exclude, true, None);
+        t.push_paths(art.doc, exclude, true, None, |_| AncestorClips::default());
         if let Some(o) = glyphs {
             t.push_glyphs(art, exclude, visible, o);
         }
@@ -912,38 +916,47 @@ impl Targets {
     /// (its bounds and the segments through the handle move with it, so they would chase it).
     pub fn for_handle<'a>(art: impl Into<SnapArt<'a>>, id: NodeId) -> Self {
         let art = art.into();
-        Self::for_handle_at(art, art.doc, id, None)
+        Self::for_handle_at(art, art.doc, &[id], None)
     }
 
-    /// Handle targets with the dragged anchor at its current position.
-    pub(super) fn for_handle_at(art: SnapArt<'_>, path_doc: &Document, id: NodeId, moved: Option<((NodeId, usize, usize), Point)>) -> Self {
-        let mut t = Self::collect_inner(art, &[id], &[], None, Gather::Midpoints);
-        t.push_paths(path_doc, &[id], false, moved);
+    /// Handle targets with the dragged anchors at their current position. `ids` are the paths with a handle
+    /// that moves, the dragged one's first. An anchor of the others gives a target where its clipping masks show it.
+    pub(super) fn for_handle_at(art: SnapArt<'_>, path_doc: &Document, ids: &[NodeId], moved: Option<MovedAnchors<'_>>) -> Self {
+        let mut t = Self::collect_inner(art, ids, &[], None, Gather::Midpoints);
+        let masks = |id: NodeId| if ids.first() == Some(&id) { AncestorClips::default() } else { AncestorClips::as_drawn(path_doc, id, art.masks) };
+        t.push_paths(path_doc, ids, false, moved, masks);
         t.index()
     }
 
-    /// The anchors of the paths `ids` as targets, on them and in line, and their segments too
-    /// when `segments`. The moved anchor remains a target beyond the usual budget.
-    fn push_paths(&mut self, doc: &Document, ids: &[NodeId], segments: bool, mut moved: Option<((NodeId, usize, usize), Point)>) {
+    /// The anchors of the paths `ids` that `masks` show as targets, on them and in line, and their segments
+    /// too when `segments`. The moved anchors share one target even beyond the usual budget.
+    fn push_paths(
+        &mut self,
+        doc: &Document,
+        ids: &[NodeId],
+        segments: bool,
+        moved: Option<MovedAnchors<'_>>,
+        masks: impl Fn(NodeId) -> AncestorClips,
+    ) {
         let (mut anchors, mut segment_budget) = (BUDGET, if segments { BUDGET } else { 0 });
+        let mut moved_target = moved.map(|(_, at)| at);
         for (id, path) in ids.iter().filter_map(|&id| Some((id, crate::drawn::path(doc, id)?))) {
+            let masks = masks(id);
             for (si, sp) in path.subpaths.iter().enumerate() {
                 for (ai, a) in sp.anchors.iter().take(anchors).enumerate() {
-                    let p = if let Some((key, at)) = moved
-                        && key == (id, si, ai)
-                    {
-                        moved = None;
-                        at
-                    } else {
-                        a.p
-                    };
-                    self.push_anchor(p);
+                    if moved.is_some_and(|(keys, _)| keys.contains(&(id, si, ai))) {
+                        if let Some(at) = moved_target.take() {
+                            self.push_anchor(at);
+                        }
+                    } else if masks.contains_inclusive(a.p) {
+                        self.push_anchor(a.p);
+                    }
                     anchors -= 1;
                 }
                 self.push_segments(sp, |_| false, &mut segment_budget);
             }
         }
-        if let Some((_, at)) = moved {
+        if let Some(at) = moved_target {
             self.push_anchor(at);
         }
     }

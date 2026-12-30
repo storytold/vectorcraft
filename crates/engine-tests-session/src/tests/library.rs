@@ -72,6 +72,8 @@ fn a_graphic_goes_into_a_library_and_comes_out_in_another_document() {
     assert_eq!(run(&mut s, "library.add", json!({"kind": "graphic"}))["existing"], true);
     // Placed in another document, centred where asked, selected, one undo step.
     run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    let refused = s.execute("library.use", &json!({"library": lib, "kind": "graphic", "item": item, "center": [150, 100, 0]}));
+    assert!(refused.unwrap_err().to_string().contains("`center` must be [x, y]"));
     let placed = run(&mut s, "library.use", json!({"library": lib, "kind": "graphic", "item": item, "center": [150, 100]}));
     let new_id = placed["ids"][0].clone();
     let st = s.doc().unwrap();
@@ -2373,13 +2375,60 @@ fn a_graphic_places_a_mockups_photo_and_artwork_when_its_settings_cannot_be_used
 
     run(&mut s, "file.new", json!({"width": 200, "height": 200}));
     let r = run(&mut s, "library.use", json!({"library": lib, "kind": "graphic", "item": "g"}));
-    assert_eq!(r["warning"], vectorcraft_doc::mockup::unusable_note(1).unwrap());
+    assert_eq!(r["warning"], lost_mockup_note());
     let id = NodeId(r["ids"][0].as_u64().unwrap());
     let group = s.doc().unwrap().doc.node(id).unwrap();
     assert!(group.extras().mockup.is_none());
     let [photo, artwork] = group.children().unwrap().as_slice() else { panic!("expected the photo and artwork") };
     assert!(matches!(photo.kind, NodeKind::Image(_)));
     assert!(matches!(artwork.kind, NodeKind::Envelope { .. }));
+}
+
+/// The warning for one Mockup whose settings can't be used.
+fn lost_mockup_note() -> String {
+    vectorcraft_doc::lost::Lost { mockups: 1, ..Default::default() }.notes().concat()
+}
+
+/// A pattern, a text style and a text item warn when art of the pattern in their data lost settings
+/// that could not be used, as a graphic does.
+#[test]
+fn an_item_whose_pattern_art_lost_settings_warns_when_it_is_used() {
+    let mut s = session();
+    let lib = run(&mut s, "library.create", json!({}))["id"].as_str().unwrap().to_string();
+    let sq = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    make_pattern(&mut s, &sq, "Dots");
+    let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Dotted"}))["id"].clone();
+    run(&mut s, "paint.setFill", json!({"swatch": "Dots", "ids": [t]}));
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    run(&mut s, "library.add", json!({"library": lib, "kind": "fillPattern", "swatch": "Dots"}));
+    for kind in ["charStyle", "text"] {
+        run(&mut s, "library.add", json!({"library": lib, "kind": kind, "name": "Dotted"}));
+    }
+    let whole = run(&mut s, "library.export", json!({"library": lib}))["data"].as_str().unwrap().to_string();
+    let mut damaged: Value = serde_json::from_str(&whole).unwrap();
+    for list in ["patterns", "charStyles", "texts"] {
+        let data = &mut damaged[list][0]["data"];
+        let doc = vectorcraft_format::load(&vectorcraft_format::base64_decode(data.as_str().unwrap()).unwrap()).unwrap();
+        assert!(doc.pattern("Dots").is_some(), "{list}");
+        let mut file: Value = serde_json::from_slice(&vectorcraft_format::save(&doc, false)).unwrap();
+        for pattern in file["document"]["patterns"].as_array_mut().unwrap().iter_mut().filter(|p| p["name"] == "Dots") {
+            pattern["art"][0]["mockup"] = json!({});
+        }
+        *data = json!(vectorcraft_format::base64_encode(&serde_json::to_vec(&file).unwrap()));
+    }
+
+    let note = lost_mockup_note();
+    for (library, warns) in [(whole, false), (damaged.to_string(), true)] {
+        let lib = run(&mut s, "library.import", json!({"data": library}))["id"].as_str().unwrap().to_string();
+        for (kind, item) in [("fillPattern", "Dots"), ("charStyle", "Dotted"), ("text", "Dotted")] {
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Type"}))["id"].clone();
+            run(&mut s, "select.set", json!({"ids": [t]}));
+            let r = run(&mut s, "library.use", json!({"library": lib, "kind": kind, "item": item}));
+            assert!(s.doc().unwrap().doc.pattern("Dots").is_some(), "{kind}");
+            assert_eq!(r.to_string().contains(&note), warns, "{kind}: {r}");
+        }
+    }
 }
 
 /// A wrap object that reaches a frame of threaded type of its own layer keeps its text wrap options

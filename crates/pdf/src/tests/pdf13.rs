@@ -62,6 +62,126 @@ fn pdf_1_3_files_are_encrypted_with_40_bit_rc4() {
     assert_eq!(crate::encrypt::user_password(&r.bytes, "owner").as_deref(), Some("open"));
 }
 
+/// PDF 1.4 readers hold 4,095 entries in a dictionary. Objects with more gradients than that go in
+/// several forms, in their order, also inside a group. Fewer go in the page as they are.
+#[test]
+fn objects_with_more_gradients_than_a_dictionary_holds_go_in_several_forms() {
+    for (count, grouped, divided) in [(1200, false, false), (4500, false, true), (4500, true, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let dots = gradient_dots(&mut d, count, 1.5);
+        let layer = d.layers[0].id;
+        if grouped {
+            let group = Node::group(d.alloc_id(), dots);
+            d.insert(Some(layer), 0, group).unwrap();
+        } else {
+            *d.node_mut(layer).unwrap().children_mut().unwrap() = dots;
+        }
+
+        let bytes = export(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+
+        let what = format!("{count} gradients, grouped: {grouped}");
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches("/PatternType 2").count(), count as usize, "{what}");
+        assert_eq!(text.contains("/Subtype/Form"), divided, "{what}");
+        let mut places = vec![];
+        import(&bytes).unwrap().walk(|n| {
+            if let Some(r) = n.geometric_bounds().filter(|_| !n.is_container()) {
+                places.push(((r.x0 / 2.0).round() as i32, (r.y0 / 2.0).round() as i32));
+            }
+        });
+        let expected: Vec<_> = (0..count as i32).map(|i| (i % 90, i / 90)).collect();
+        assert_eq!(places, expected, "{what}: the objects in their order");
+    }
+}
+
+#[test]
+fn a_pattern_tile_with_more_gradients_than_a_dictionary_holds_goes_in_several_forms() {
+    let mut d = Document::new(200.0, 200.0);
+    let count = 4500;
+    let tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let mut pattern = vectorcraft_doc::PatternDef::new("Dots", gradient_dots(&mut d, count, 1.5));
+    pattern.tile = tile;
+    d.patterns.push(pattern);
+    let paint = vectorcraft_doc::pattern::pattern_paint("Dots");
+    let art = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0));
+    let id = d.insert(d.default_layer(), 0, art).unwrap();
+    let opts = options(json!({"compatibility": "1.4"}));
+
+    // A shift by whole tiles past PDF coordinates forces inline drawing.
+    for (shift, tiling) in [(0.0, true), (2e9, false)] {
+        let paint = &mut d.node_mut(id).unwrap().appearance.fill_mut().unwrap().paint;
+        let Paint::Pattern { xf, .. } = paint else { panic!("expected a pattern") };
+        *xf = craft_geom::Affine::translate((shift, 0.0));
+
+        let bytes = export(&d, &opts).unwrap();
+
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.contains("/PatternType 1"), tiling);
+        assert!(text.matches("/Subtype/Form").count() > 1);
+        assert_eq!(text.matches("/PatternType 2").count(), count as usize);
+    }
+}
+
+/// The tiles of a pattern drawn inline, with one gradient each, share forms.
+#[test]
+fn more_tiles_than_a_dictionary_holds_go_in_several_forms() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut pattern = vectorcraft_doc::PatternDef::new("Dot", gradient_dots(&mut d, 1, 1.5));
+    pattern.tile = Rect::new(0.0, 0.0, 2.0, 2.0);
+    d.patterns.push(pattern);
+    let mut paint = vectorcraft_doc::pattern::pattern_paint("Dot");
+    let Paint::Pattern { xf, .. } = &mut paint else { panic!("expected a pattern") };
+    *xf = craft_geom::Affine::translate((2e9, 0.0));
+    // 80 by 60 tiles.
+    let area = shapes::rectangle(Rect::new(0.5, 0.5, 159.5, 119.5));
+    let art = Node::path(d.alloc_id(), area, Appearance::basic(paint, Paint::None, 0.0));
+    let id = d.insert(d.default_layer(), 0, art).unwrap();
+    let opts = options(json!({"compatibility": "1.4"}));
+
+    let bytes = export(&d, &opts).unwrap();
+
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("/PatternType 1"), "the tiles are drawn inline");
+    let forms = text.matches("/Subtype/Form").count();
+    assert!((2..=100).contains(&forms), "{forms} forms");
+
+    // Tiles that blend with the page one after another stay in its stream.
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+    assert_eq!(export(&d, &opts).unwrap_err(), crate::export::too_many_resources(&opts.settings));
+}
+
+#[test]
+fn a_knockout_group_with_more_gradients_than_a_dictionary_holds_cannot_be_split() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut dots = gradient_dots(&mut d, 4500, 2.5);
+    std::sync::Arc::make_mut(&mut dots[1]).opacity = 0.5;
+    let mut group = Node::group(d.alloc_id(), dots.clone());
+    group.knockout = vectorcraft_doc::Knockout::On;
+    let id = d.insert(d.default_layer(), 0, group).unwrap();
+    let opts = options(json!({"compatibility": "1.4"}));
+
+    assert_eq!(export(&d, &opts).unwrap_err(), crate::export::too_many_resources(&opts.settings));
+
+    let group = d.node(id).unwrap();
+    assert_eq!(group.knockout, vectorcraft_doc::Knockout::On);
+    assert_eq!(group.children().unwrap().as_slice(), dots.as_slice());
+}
+
+/// Dots with distinct gradient placements in row order.
+fn gradient_dots(d: &mut Document, count: u32, side: f64) -> Vec<std::sync::Arc<Node>> {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    (0..count)
+        .map(|i| {
+            let (x, y) = (2.0 * f64::from(i % 90), 2.0 * f64::from(i / 90));
+            let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            let look = Appearance::basic(fill, Paint::None, 0.0);
+            std::sync::Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, y, x + side, y + side)), look))
+        })
+        .collect()
+}
+
 fn contour_art(d: &mut Document, count: u32, opacity: f32) -> Node {
     use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
     let mut shape = shapes::rectangle(Rect::new(10.0, 10.0, 12.0, 12.0));
@@ -77,17 +197,17 @@ fn contour_art(d: &mut Document, count: u32, opacity: f32) -> Node {
     Node::path(d.alloc_id(), shape, Appearance::basic(paint, Paint::None, 0.0))
 }
 
+/// The page image of a contour whose covered cells have a long outline is clipped to the outline of
+/// the shape, which is short, so it needs no coarser image.
 #[test]
-fn pdf13_contour_retries_with_the_whole_image_when_the_page_clip_is_too_complex() {
+fn pdf13_contour_keeps_the_page_image_where_the_outline_of_its_cells_is_long() {
     use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
     use vectorcraft_doc::NodeKind;
 
     let mut d = Document::new(126.0, 1000.0);
     d.raster_effects_ppi = 72.0;
-    // A clip takes five elements for each column on a row, and at most 65,000. The page image has
-    // 128 x 1002 samples and needs 14 * 1002 * 5 = 70,140. The 60 edges leave 133,333 samples to the
-    // whole image: its cells are about 4 points a side, narrower than a column, and its 258 rows
-    // need at most 15 * 258 * 5 = 19,350.
+    // A clip has at most 65,000 elements. The outline of the covered cells takes five for each column on
+    // a row, and the page image has 128 x 1002 samples: 14 * 1002 * 5 = 70,140.
     let mut shape = shapes::rectangle(Rect::new(2036.0, -12.0, 2044.0, 1012.0));
     for i in 0..14 {
         let x = 9.0 * f64::from(i) - 4.0;
@@ -106,21 +226,44 @@ fn pdf13_contour_retries_with_the_whole_image_when_the_page_clip_is_too_complex(
     };
     let tolerance = 3.0;
 
-    // PDF 1.4 has a soft mask and takes the page image.
-    let page = export(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
-    let bounds = image_bounds(&page);
-    assert!(
-        bounds.x0 <= tolerance && bounds.y0 <= tolerance && bounds.x1 >= 126.0 - tolerance && bounds.y1 >= 1000.0 - tolerance,
-        "PDF 1.4 image should cover the page: {bounds:?}"
-    );
-    assert!(bounds.x1 < 2036.0, "PDF 1.4 image should end before the far rectangle: {bounds:?}");
+    for compatibility in ["1.4", "1.3"] {
+        let result = export_with_report(&d, &options(json!({"compatibility": compatibility}))).unwrap();
+        let bounds = image_bounds(&result.bytes);
+        assert!(
+            bounds.x0 <= tolerance && bounds.y0 <= tolerance && bounds.x1 >= 126.0 - tolerance && bounds.y1 >= 1000.0 - tolerance,
+            "the PDF {compatibility} image should cover the page: {bounds:?}"
+        );
+        assert!(bounds.x1 < 2036.0, "the PDF {compatibility} image should end before the far rectangle: {bounds:?}");
+        assert!(!result.warnings.iter().any(|w| w.contains("could not be rasterized")), "{:?}", result.warnings);
+    }
+}
 
-    let result = export_with_report(&d, &options(json!({"compatibility": "1.3"}))).unwrap();
-    let text = String::from_utf8_lossy(&result.bytes);
-    assert!(text.contains("/Subtype/Image"), "{:?}", result.warnings);
-    let bounds = image_bounds(&result.bytes);
-    assert!(bounds.x0 <= tolerance && bounds.x1 >= 2036.0 - tolerance, "PDF 1.3 image should reach from the page to the far rectangle: {bounds:?}");
-    assert!(!result.warnings.iter().any(|w| w.contains("could not be rasterized")), "{:?}", result.warnings);
+/// A part of a contour that is narrower than half a cell of its image shows in a PDF 1.3 file, on
+/// the shape and past it.
+#[test]
+fn pdf13_contour_keeps_parts_narrower_than_half_a_cell() {
+    use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+
+    for direction in [ContourDirection::Inward, ContourDirection::Outward] {
+        let mut d = Document::new(100.0, 100.0);
+        d.raster_effects_ppi = 72.0;
+        // At a cell a point, the column takes 0.2 of a cell, and 0.4 with the outward ramp.
+        let mut shape = shapes::rectangle(Rect::new(10.2, 20.0, 10.4, 80.0));
+        shape.subpaths.extend(shapes::rectangle(Rect::new(40.0, 20.0, 80.0, 80.0)).subpaths);
+        // In red, a sample that the shape does not cover shows if it has another color.
+        let stops = [0.0, 1.0].map(|offset| GradientStop::new(offset, Color::rgb(1.0, 0.0, 0.0))).to_vec();
+        let mut paint = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+        paint.contour = Some(ContourGradient { direction, distance: 0.1, ..Default::default() });
+        let node = Node::path(d.alloc_id(), shape, Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0));
+        d.insert(d.default_layer(), 0, node).unwrap();
+
+        let result = export_with_report(&d, &options(json!({"compatibility": "1.3"}))).unwrap();
+        assert!(!result.warnings.iter().any(|w| w.contains("hard raster edges")), "{:?}", result.warnings);
+        let page = vectorcraft_testkit::raster::render_artboard(&import(&result.bytes).unwrap());
+        let [column, beside, square] = [10, 25, 60].map(|x| page.over_white(x, 50));
+        assert!(square[1] < 10 && beside == [255; 3], "{direction:?}: {square:?}, {beside:?}");
+        assert!(column[0] > 240 && column[1] < 230, "{direction:?}: the column shows as {column:?}");
+    }
 }
 
 #[test]
@@ -138,7 +281,7 @@ fn pdf13_contour_raster_refuses_stop_transparency() {
             assert!(export_with_report(&d, &options(json!({"compatibility": "1.4"}))).is_ok());
         } else {
             let result = result.unwrap();
-            assert!(result.warnings.iter().any(|w| w.contains("hard raster edges")));
+            assert!(!result.warnings.iter().any(|w| w.contains("hard raster edges")), "{:?}", result.warnings);
             assert!(String::from_utf8_lossy(&result.bytes).contains("/Subtype/Image"));
         }
     }
@@ -212,23 +355,34 @@ fn pdf13_invisible_contours_do_not_require_transparency() {
     }
 }
 
-/// A contour of many parts, whose clip at the full resolution would have too many path elements, is
-/// written with coarser cells and not as its first color.
+/// An inward contour of many parts is clipped to its shape at the full resolution. One that grows
+/// past a shape with too many path elements for that is clipped to its covered cells, and written with
+/// coarser cells where their outline has too many elements, not as its first color.
 #[test]
-fn pdf13_contour_of_many_parts_takes_a_coarser_image() {
-    let mut d = Document::new(100.0, 100.0);
-    d.raster_effects_ppi = 1200.0;
-    let art = contour_art(&mut d, 600, 1.0);
-    d.insert(d.default_layer(), 0, art).unwrap();
-    let width = |compatibility: &str| {
-        let result = export_with_report(&d, &options(json!({"compatibility": compatibility}))).unwrap();
-        assert!(!result.warnings.iter().any(|w| w.contains("could not be rasterized")), "{:?}", result.warnings);
-        assert_eq!(result.warnings.iter().any(|w| w.contains("lower resolution")), compatibility == "1.3", "{:?}", result.warnings);
-        let pdf = String::from_utf8_lossy(&result.bytes).into_owned();
-        pdf.split("/Width ").nth(1).and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok())
-    };
-    let (clipped, masked) = (width("1.3").expect("an image"), width("1.4").expect("an image"));
-    assert!(clipped < masked, "{clipped} cells of {masked}");
+fn pdf13_contour_of_many_parts_takes_a_coarser_image_only_without_an_outline() {
+    use vectorcraft_color::{ContourDirection, ContourGradient};
+
+    for direction in [ContourDirection::Inward, ContourDirection::Outward] {
+        let mut d = Document::new(100.0, 100.0);
+        d.raster_effects_ppi = 1200.0;
+        let mut art = contour_art(&mut d, 600, 1.0);
+        let Paint::Gradient(g) = &mut art.appearance.fill_mut().unwrap().paint else { panic!("expected a contour") };
+        // Far less than the half point between the parts.
+        g.contour = Some(ContourGradient { direction, distance: 0.02, ..Default::default() });
+        d.insert(d.default_layer(), 0, art).unwrap();
+        let width = |compatibility: &str| {
+            let result = export_with_report(&d, &options(json!({"compatibility": compatibility}))).unwrap();
+            assert!(!result.warnings.iter().any(|w| w.contains("could not be rasterized")), "{:?}", result.warnings);
+            let coarser = compatibility == "1.3" && direction == ContourDirection::Outward;
+            for warning in ["lower resolution", "hard raster edges"] {
+                assert_eq!(result.warnings.iter().any(|w| w.contains(warning)), coarser, "{compatibility} {direction:?}: {:?}", result.warnings);
+            }
+            let pdf = String::from_utf8_lossy(&result.bytes).into_owned();
+            pdf.split("/Width ").nth(1).and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok())
+        };
+        let (clipped, masked) = (width("1.3").expect("an image"), width("1.4").expect("an image"));
+        assert_eq!(clipped < masked, direction == ContourDirection::Outward, "{direction:?}: {clipped} cells of {masked}");
+    }
 }
 
 #[test]

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 
 use super::super::prefscmds::SavedPrefs;
-use super::super::{Result, Session, bad, str_param};
+use super::super::{Result, Session, bad};
 use crate::interaction::BatchStash;
 use crate::{BatchStepGroups, DocState, EngineError};
 
@@ -150,12 +150,12 @@ pub(super) fn has_standalone_paints(steps: &[Value]) -> bool {
 /// Keep a trail as one recorded action, rather than flattening it into individually selected shapes.
 pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
     let steps = checked_shape_trail_steps(p)?;
+    let label = crate::cmd::recorded_text(p, "label", "shape.drawTrail")?.unwrap_or("Draw Shape Trail");
     if s.batch_stash.is_none() {
         return batch_impl(s, p, true, |_| {});
     }
     // The enclosing batch's rollback and undo step cover the trail.
     let mut commands = steps.to_vec();
-    let label = str_param(p, "label").unwrap_or("Draw Shape Trail");
     let options = StepOptions { keep_shape_selection: true, ..StepOptions::default() };
     let results = run_steps(s, label, options, &mut commands, &mut vec![], None, |_| {})?;
     s.note_journal("commands", Value::Array(commands));
@@ -206,7 +206,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         return Err(bad("command.batch", "`preview` requires `discard: true`"));
     }
     let mut cmds = p.get("commands").and_then(Value::as_array).ok_or_else(|| bad("command.batch", "missing commands"))?.clone();
-    let label = str_param(p, "label").unwrap_or("Batch").to_string();
+    let label = crate::cmd::recorded_text(p, "label", "command.batch")?.unwrap_or("Batch").to_string();
     // The active artboard the app passes, for the steps that act on it.
     let artboard = p.get("artboard").and_then(Value::as_u64);
     // `fileAccess: false` runs the steps with no file access, as a panel plug-in's answer runs. The
@@ -447,10 +447,9 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             if let Some(o) = e.as_object_mut() {
                 o.insert("commands".into(), Value::Array(live_cmds));
             }
-            let stroke_before = s
-                .active()
-                .and_then(|st| start.iter().find(|before| before.uid == st.uid))
-                .and_then(|before| crate::cmd::actionstudio::StrokeSelectionSnapshot::capture(before, &before.doc, &before.selection));
+            let stroke_before = s.active().and_then(|st| start.iter().find(|before| before.uid == st.uid)).and_then(|before| {
+                crate::cmd::actionstudio::StrokeSelectionSnapshot::capture(before, &before.doc, &before.selection, "command.batch")
+            });
             s.record_action_studio_after("command.batch", &e, stroke_before, None)
         } else {
             None
@@ -521,7 +520,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("artboard").is_some_and(|v| !v.is_null()) {
         return Err(bad("command.batch", "`artboard` is not accepted with `discard: true`"));
     }
-    let label = str_param(p, "label").unwrap_or("Batch");
+    let label = crate::cmd::recorded_text(p, "label", "command.batch")?.unwrap_or("Batch");
     // The batch's `fileAccess` and `requireSavePath` apply to every step, a step's own to that step.
     let (no_files, require_save_path) = execution_options(p)?;
     for step in steps {
@@ -1005,7 +1004,8 @@ fn run_steps(
         {
             c.insert("params".into(), noted);
         }
-        if let Some(live) = live_cmds.as_deref_mut() {
+        // A restoration that was skipped left the selection alone, so Action Studio has nothing of it to play.
+        if step_succeeded && let Some(live) = live_cmds.as_deref_mut() {
             push_live_step(live, &id, &c, rotate_rel, pre_effect_rel);
         }
         resolved.push((c, groups));

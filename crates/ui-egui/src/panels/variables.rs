@@ -756,7 +756,7 @@ fn import_data_source(app: &mut VectorcraftApp) -> Value {
     ask_open(app, &[("Data sources", &["csv", "tsv", "txt", "xml"]), CSV, XML], "variable.import")
 }
 
-/// Import Data Sets…: a comma- or tab-separated file, and `dataset.import` on it.
+/// Import Data Sets…: a file separated by commas, tabs or semicolons, and `dataset.import` on it.
 fn import_datasets(app: &mut VectorcraftApp) -> Value {
     ask_open(app, &[CSV], "dataset.import")
 }

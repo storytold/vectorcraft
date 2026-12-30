@@ -26,6 +26,7 @@ use craft_svg::write::SvgWriter;
 
 use crate::css::{self, Props, blend_css, css_string};
 
+mod drawn;
 mod glow;
 mod images;
 mod nodes;
@@ -36,12 +37,12 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-use nodes::{BlendSearch, BlendsInside, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
+use nodes::{BlendSearch, BlendsInside, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
 pub use paint::SHARED_IMAGE_SIZE;
-pub(crate) use paint::{one_place, smooth_offset_decimals};
+pub(crate) use paint::{one_place, shown_gradient, smooth_offset_decimals};
 use text::{CarriedFace, FaceKey, FontPlace, FontUse};
 
 /// The space in which a stroke's weight and turns are measured.
@@ -264,7 +265,7 @@ fn write(
         changed_paths: Default::default(),
         symbol_blends: Default::default(),
         blend_search: Default::default(),
-        inline_runs: Default::default(),
+        type_runs: Default::default(),
         anonymous: false,
         suppress_identity: false,
         links: Links::default(),
@@ -467,8 +468,9 @@ fn write(
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the
 /// pixels, and whether the image is opaque. An opaque image also carries its color's model and
-/// component bits, since its midtones are tints in that model.
-type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
+/// component bits, since its midtones are tints in that model, and whether it is in an opacity mask,
+/// where a CMYK document shows those tints otherwise.
+type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<([u32; 5], bool)>);
 
 pub(crate) const GENERATED_CLASSES: &str = "data-vc-generated-classes";
 /// Attribute of the `<g>` elements of a knockout group that import can restore from its elements: a
@@ -567,7 +569,7 @@ struct WrittenPattern {
     fine_for: f64,
     /// The sizes its images were sampled for.
     sampled: SampledFor,
-    /// This records the tile's mask context if any images depend on it.
+    /// This records the tile's mask context if any gradients depend on it.
     in_mask: Option<bool>,
 }
 
@@ -712,12 +714,13 @@ struct ArtPlace {
 struct CanvasSpace {
     /// Where the art is drawn.
     place: ArtPlace,
-    /// Whether the art is an opacity mask's, which the canvas draws in screen colors also in a CMYK
-    /// document.
+    /// Whether the art uses screen colors, as in an opacity mask or its editing layer.
     in_mask: bool,
     /// Counts the images that depend on the size they are drawn at.
     images: SizedImages,
-    /// Counts images of all-Lab freeform gradients in CMYK documents and uses of definitions that contain them.
+    /// Counts what a CMYK document shows otherwise in a mask: images of all-Lab freeform gradients,
+    /// gradients whose inks mix ([`Writer::note_mask_mix`]), solid colors that show in their inks
+    /// ([`Writer::shown_solid`]), and uses of definitions that contain any of them.
     mask_images: usize,
 }
 
@@ -806,8 +809,8 @@ struct Writer<'a> {
     symbol_blends: std::cell::RefCell<HashMap<ShownArt, BlendsInside>>,
     /// The search of symbol, file and brush art under way ([`Writer::search_symbol_art`]).
     blend_search: std::cell::RefCell<Option<BlendSearch>>,
-    /// What [`Writer::drawn_inline_runs`] found in the type of each object it laid out, with that type.
-    inline_runs: std::cell::RefCell<HashMap<vectorcraft_doc::NodeId, (vectorcraft_doc::TextObject, Vec<usize>)>>,
+    /// What [`Writer::drawn_runs`] found in the type of each object it laid out, with that type.
+    type_runs: std::cell::RefCell<HashMap<vectorcraft_doc::NodeId, (vectorcraft_doc::TextObject, DrawnRuns)>>,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.

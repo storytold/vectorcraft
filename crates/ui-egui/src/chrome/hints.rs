@@ -77,13 +77,15 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Click", true),
             (" a point or edge to select it in every shape that shares it  |  ", false),
             ("Drag", true),
-            (" to move or bend them together  |  ", false),
+            (" to move or bend them together, or a fill to move the shape with its neighbors' points  |  ", false),
             ("Shift+Click", true),
             (" to add or remove  |  ", false),
+            ("Alt+Click", true),
+            (" to add a point  |  ", false),
+            ("Cmd+Click", true),
+            (" to delete one  |  ", false),
             ("Shift+Drag", true),
-            (" to constrain  |  ", false),
-            ("Alt+Drag", true),
-            (" to copy the shape alone", false),
+            (" to constrain", false),
         ],
         vectorcraft_tools::select_by_path::ID => &[
             ("Drag", true),
@@ -905,6 +907,10 @@ fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, 
             match text.rsplit_once('+') {
                 Some((_, key)) if !key.is_empty() => {
                     let mut pretty = crate::keymap::chord_text(text);
+                    // A click or a drag is no key, so its chord comes back as written.
+                    if pretty == text && !crate::keymap::platform().is_mac() {
+                        pretty = pretty.replace("Cmd+", "Ctrl+");
+                    }
                     if let Some(prefix_len) = pretty.strip_suffix(key).map(str::len) {
                         pretty.truncate(prefix_len);
                         pretty.push_str(tl!(key));

@@ -286,6 +286,28 @@ fn a_batch_checks_scribble_angle_before_saving() {
     assert!(!path.exists(), "the preview is checked before the save");
 }
 
+/// The steps of an `action.batch` inside a batch are checked before the outer batch saves a file.
+#[test]
+fn a_batch_checks_the_steps_of_an_action_batch_in_it_before_saving() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-nested-action");
+    let path = dir.join("nested.vectorcraft");
+    let (mut s, id) = session_with_rect();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.scribble", "ids": [id.0], "item": null}));
+    for (command, params, reason) in [
+        ("effect.setParams", json!({"index": 0, "params": {"angle": 45}, "scribbleAngle": "left"}), "`scribbleAngle` must be"),
+        ("effect.apply", json!({"effect": "path.outlineStroke", "params": {"width": "10 pt"}}), "`width` must be a number"),
+    ] {
+        let nested = json!({"source": "datasets", "commands": [{"command": command, "params": params}]});
+        let batch = json!({"commands": [
+            {"command": "file.saveAs", "params": {"path": path, "modified": 2_000_000_100}},
+            {"command": "action.batch", "params": nested}
+        ]});
+        let err = s.execute("command.batch", &batch).unwrap_err().to_string();
+        assert!(err.contains(&format!("action step 1 (`{command}`) failed")) && err.contains(reason), "{err}");
+        assert!(!path.exists(), "{command} is checked before the save");
+    }
+}
+
 /// A saved step with a known word plays with a key that its command does not read.
 #[test]
 fn a_saved_scribble_step_plays_with_a_key_no_command_reads() {

@@ -8,11 +8,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_dxf::model::EntityRecord;
-use craft_geom::path::MAX_READ_ANCHORS;
 use craft_geom::{Affine, FillRule, PathData, Point, Rect};
 use kurbo::{BezPath, PathEl};
 use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::node::MAX_READ_NODES;
+use vectorcraft_doc::node::SAVE_LIMITS;
 use vectorcraft_doc::source::{Chunks, need_memory};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, ImageBlob, ImageObject, LAYER_COLORS, LayerColor, LineCap, LinkInfo, Node, NodeKind,
@@ -26,7 +25,7 @@ use super::parts::{CANCELED, CHUNK_MEMORY, Parts};
 use super::reader::{self, Drawing, LayoutDef, block_name};
 use super::xref::not_drawn;
 use crate::dwg::NO_MEMORY;
-use crate::{CAP_HEIGHT, MAX_NEST};
+use crate::{CAP_HEIGHT, MAX_NEST, cap_height};
 
 /// Points per millimetre.
 const PT_PER_MM: f64 = 72.0 / 25.4;
@@ -86,9 +85,6 @@ const TOO_SMALL: &str = "block copies drawn too small to place are left out";
 const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names for each 64 MB of it: the rest are left out";
 const TOO_LARGE_TO_SAVE: &str =
     "the drawing has more objects or path points than VectorCraft reads back from its own files: save a copy in another format, or import less of it";
-/// The object and anchor limits for a saved document in the web app. Desktop saves stay within
-/// the file's per-chunk limits, and opening them requires enough free memory for the read.
-const SAVE_BUDGET: Option<(usize, usize)> = if cfg!(target_family = "wasm") { Some((MAX_READ_NODES, MAX_READ_ANCHORS)) } else { None };
 const UNWRAPPED: &str = "some multiline text comes in wider than the width its drawing wraps it to: only its own line breaks are kept";
 const UNCHECKED_COLUMNS: &str =
     "some multiline text is not compared with the width its drawing wraps it to: only 1 MB in all for each 64 MB of the drawing is";
@@ -549,6 +545,35 @@ impl<'d, 'a> Build<'d, 'a> {
         false
     }
 
+    /// Whether an object made of `nodes` others and `elements` path elements fits; false (with a warning) when
+    /// it doesn't. Nothing is charged.
+    fn has_room(&mut self, nodes: usize, elements: usize) -> bool {
+        if self.nodes.saturating_add(nodes) >= self.most.nodes {
+            self.warn(TOO_MANY);
+            return false;
+        }
+        if self.elements.saturating_add(elements) > self.most.elements {
+            self.warn(TOO_MANY_POINTS);
+            return false;
+        }
+        true
+    }
+
+    /// Charge an instance of the symbol `name` and its copy of the name; false (with a warning) when they
+    /// don't fit.
+    fn charge_instance(&mut self, name: &str) -> bool {
+        let before = self.text_bytes;
+        // The name can find the memory short, which leaves the limits of one chunk.
+        let named = self.nodes < self.most.nodes && self.charge_text(name.len());
+        if self.nodes < self.most.nodes {
+            self.nodes += usize::from(named);
+            return named;
+        }
+        self.text_bytes = before;
+        self.warn(TOO_MANY);
+        false
+    }
+
     /// Charge `elements` against the path point budget; false (with a warning) when they don't fit.
     fn charge_elements(&mut self, elements: usize) -> bool {
         let before = self.elements;
@@ -760,7 +785,7 @@ impl<'d, 'a> Build<'d, 'a> {
     /// `fit_on_refusal`, a drawing that can't come in at that scale is fitted instead, and the reason
     /// is returned with it.
     pub fn run(self, layout: &LayoutDef, parts: &Parts<'_>, scale: (f64, f64), fit_on_refusal: bool) -> Result<Built, String> {
-        self.run_with_save_budget(layout, parts, scale, fit_on_refusal, SAVE_BUDGET)
+        self.run_with_save_budget(layout, parts, scale, fit_on_refusal, SAVE_LIMITS)
     }
 
     /// Builds the layout and warns when the finished document has more objects or anchors than
@@ -1478,6 +1503,7 @@ impl<'d, 'a> Build<'d, 'a> {
             self.warn(TOO_MANY);
             return None;
         }
+        let before = self.cost();
         let mut node = match &it.geom {
             Geom::Path { bp, fill, width } => self.path(bp, if *fill { Look::Fill } else { Look::Line }, *width, &it.props, map, inh)?,
             Geom::Shaded { bp, shade: Shade::Gradient(g) } => self.path(bp, Look::Gradient(g), 0.0, &it.props, map, inh)?,
@@ -1487,6 +1513,12 @@ impl<'d, 'a> Build<'d, 'a> {
             Geom::Insert(ins) => return self.insert(ins, &it.props, map, inh, depth),
             Geom::Image(im) => self.image(im, map)?,
         };
+        // Its text, points or dashes can have found the memory short, which leaves the limits of one chunk.
+        if self.nodes >= self.most.nodes {
+            self.set_cost(before);
+            self.warn(TOO_MANY);
+            return None;
+        }
         node.opacity = self.opacity(&it.props, inh);
         self.nodes += 1;
         Some(node)
@@ -1711,13 +1743,8 @@ impl<'d, 'a> Build<'d, 'a> {
         // their own (`item` counts the group), and its points and the close are path elements: both
         // are checked against the limits before the points are read.
         let clip = im.clip.as_ref().filter(|c| !covers(c, w, h));
-        let elements = clip.map_or(0, |c| c.len().saturating_add(1));
-        if clip.is_some() && self.nodes.saturating_add(2) >= self.most.nodes {
-            self.warn(TOO_MANY);
-            return None;
-        }
-        if self.elements.saturating_add(elements) > self.most.elements {
-            self.warn(TOO_MANY_POINTS);
+        let (nodes, elements) = clip.map_or((0, 0), |c| (2, c.len().saturating_add(1)));
+        if !self.has_room(nodes, elements) {
             return None;
         }
         // In document space, or in a symbol's own space, where each instance places it.
@@ -1730,7 +1757,14 @@ impl<'d, 'a> Build<'d, 'a> {
             return None;
         }
         // Each image keeps its own copy of the path.
+        let before = self.text_bytes;
         if !self.charge_text(path.len()) {
+            return None;
+        }
+        // It can have found the memory short, which leaves the limits of one chunk. Nothing of the image is
+        // kept yet.
+        if !self.has_room(nodes, elements) {
+            self.text_bytes = before;
             return None;
         }
         let key = format!("{IMAGE_KEY}{}", vectorcraft_doc::links::hash_bytes(path.as_bytes()));
@@ -1843,18 +1877,13 @@ impl<'d, 'a> Build<'d, 'a> {
                     }
                     // Checked here, after the art drawn in its place: that art gets back the
                     // share of an unused symbol.
-                    if self.nodes >= self.most.nodes {
-                        self.warn(TOO_MANY);
-                        break;
-                    }
-                    if !self.charge_text(name.len()) {
+                    if !self.charge_instance(name) {
                         break;
                     }
                     if let Some(b) = inside {
                         self.clip_reach = Some(self.clip_reach.map_or(b, |r| r.union(b)));
                     }
                     *self.uses.entry(name.clone()).or_default() += 1;
-                    self.nodes += 1;
                     Some(Node::new(self.doc.alloc_id(), NodeKind::SymbolInstance { symbol: name.clone(), xf }))
                 }
                 None => None,
@@ -2312,16 +2341,18 @@ pub(super) fn family_of<'t>(t: &'t TextItem, styles: &'t HashMap<String, String>
 }
 
 /// The type `t` is set in, in the font `family`, at `s` points per drawing unit; its fill is the
-/// default.
+/// default. Its size is the one at which the capitals of the font the drawing names are as high as
+/// the drawing asks ([`cap_height`]); when that font is missing, the size the height is 0.7 of.
 fn char_style(t: &TextItem, family: Option<&str>, s: f64) -> CharStyle {
     let default = CharStyle::default();
-    CharStyle {
+    let mut style = CharStyle {
         font_family: family.map_or_else(|| default.font_family.clone(), str::to_string),
-        size: t.height / CAP_HEIGHT * s,
         h_scale: t.width * 100.0,
         leading: t.leading.map(|l| l * s),
         ..default
-    }
+    };
+    style.size = t.height / cap_height(&style) * s;
+    style
 }
 
 /// The length of `obj`'s longest line in its own space, laid out in its font.
@@ -2333,7 +2364,7 @@ fn longest_line(obj: &TextObject) -> f64 {
 /// The width in drawing units that `t`, set in the font `family`, comes in at; 0 for a height that
 /// is out of range.
 pub(super) fn text_width(t: &TextItem, family: Option<&str>) -> f64 {
-    // Measured at 10 pt, whatever the size of the drawing's units.
+    // Measured at about 10 pt, whatever the size of the drawing's units.
     let s = 10.0 * CAP_HEIGHT / t.height;
     if !(s > 0.0 && s.is_finite()) {
         return 0.0;
@@ -2467,6 +2498,9 @@ fn unique(base: &str, next: &mut HashMap<String, usize>, taken: &HashSet<String>
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::path::MAX_READ_ANCHORS;
+    use vectorcraft_doc::node::MAX_READ_NODES;
+
     use super::*;
 
     const EMPTY: &[u8] = b"  0\nSECTION\n  2\nENTITIES\n  0\nENDSEC\n  0\nEOF\n";
@@ -2531,6 +2565,73 @@ mod tests {
             assert!(loops.path(&two, Look::Line, 0.0, &props(), Affine::IDENTITY, &Inherit::default()).is_none());
             assert_eq!((loops.nodes, loops.warnings), (MAX_NODES - 1, vec![TOO_MANY.to_string()]));
         });
+    }
+
+    /// Text that finds the memory short isn't drawn, nor is an instance whose name does, when the drawing is
+    /// past the objects of one chunk by then. Neither takes anything from the limits.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn an_object_whose_text_finds_the_memory_short_is_past_the_objects_of_one_chunk() {
+        let tags = craft_dxf::parse(EMPTY).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        // As much text as asks for the memory again.
+        let text = "x".repeat(MAX_TEXT_BYTES / MEMORY_CHECKS);
+        let set = TextItem {
+            text: text.clone(),
+            height: 1.0,
+            xf: Affine::IDENTITY,
+            width: 1.0,
+            justify: vectorcraft_doc::Justify::Left,
+            style: "STANDARD".into(),
+            family: None,
+            leading: None,
+            span: None,
+            column: None,
+        };
+        let item = Item::new(&props(), Geom::Text(set));
+        // The memory is asked for only past the limits of one chunk, so the drawing has one object more. It was
+        // asked for with that object, and the next time is with the text.
+        let full = || {
+            let mut b = Build::new(&d, &o).in_chunks(Chunks::of(2, 1));
+            b.nodes = MAX_NODES + 1;
+            b.memory_checks = b.nodes / (MAX_NODES / MEMORY_CHECKS);
+            b
+        };
+        let made = |free: u64| {
+            vectorcraft_doc::source::with_free(Some(free), None, || {
+                let (mut texts, mut instances) = (full(), full());
+                let drawn = texts.item(&item, Affine::IDENTITY, &Inherit::default(), 0).is_some();
+                let placed = instances.charge_instance(&text);
+                [(drawn, texts), (placed, instances)].map(|(made, b)| (made, b.nodes, b.text_bytes / text.len(), b.warnings))
+            })
+        };
+        let refused = (false, MAX_NODES + 1, 0, vec![TOO_MANY.to_string()]);
+        assert_eq!(made(0), [refused.clone(), refused]);
+        let kept = (true, MAX_NODES + 2, 1, Vec::<String>::new());
+        assert_eq!(made(u64::MAX), [kept.clone(), kept]);
+
+        // A clipped image is a group of two objects. One that isn't drawn doesn't widen its symbol's clips.
+        let image = ImageItem {
+            def: None,
+            insert: Point::ORIGIN,
+            u: craft_geom::Vec2::new(1.0, 0.0),
+            v: craft_geom::Vec2::new(0.0, 1.0),
+            size: [4.0; 2],
+            clip: Some(vec![Point::ORIGIN, Point::new(4.0, 0.0), Point::new(0.0, 4.0)]),
+            file: Some(Rc::new(reader::ImageFile { path: text.clone(), size: [4.0; 2] })),
+        };
+        let item = Item::new(&props(), Geom::Image(image));
+        let clipped = |free: u64| {
+            let mut b = Build::new(&d, &o).in_chunks(Chunks::of(2, 1));
+            (b.nodes, b.dash_values, b.in_symbol) = (MAX_NODES - 2, MAX_DASH_VALUES + 1, 1);
+            b.memory_checks = (MAX_NODES - 1) / (MAX_NODES / MEMORY_CHECKS) + b.dash_values / (MAX_DASH_VALUES / MEMORY_CHECKS);
+            let draw = || b.item(&item, Affine::IDENTITY, &Inherit::default(), 0).is_some();
+            let drawn = vectorcraft_doc::source::with_free(Some(free), None, draw);
+            (drawn, b.nodes, b.text_bytes / text.len(), b.clip_reach.is_some(), b.warnings)
+        };
+        assert_eq!(clipped(0), (false, MAX_NODES - 2, 0, false, vec![TOO_MANY.to_string()]));
+        assert_eq!(clipped(u64::MAX), (true, MAX_NODES + 1, 1, true, vec![]));
     }
 
     /// A block stops keeping items once memory is short and it has more than the limits of one chunk leave
@@ -2612,7 +2713,7 @@ mod tests {
         assert!(built.document.native_read_size().1 > 1);
         assert!(built.warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
         // Desktop saves use the file's per-chunk limits.
-        assert_eq!(SAVE_BUDGET.is_none(), !cfg!(target_family = "wasm"));
+        assert_eq!(SAVE_LIMITS.is_none(), !cfg!(target_family = "wasm"));
         assert!(!run(None).warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
     }
 

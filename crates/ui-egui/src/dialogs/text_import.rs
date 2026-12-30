@@ -33,13 +33,13 @@ const CHARACTER_SETS: [(&str, &str); 11] = [
     ("ansi", "ANSI"),
     ("shiftJis", "Shift JIS"),
     ("gb2312", "GB2312"),
-    ("chineseBig5", "Chinese Big 5"),
-    ("cyrillic", "Cyrillic"),
+    ("chineseBig5", tl_later!("Chinese Big 5")),
+    ("cyrillic", tl_later!("Cyrillic")),
     ("gb18030", "GB18030"),
-    ("greek", "Greek"),
-    ("turkish", "Turkish"),
-    ("baltic", "Baltic"),
-    ("centralEuropean", "Central European"),
+    ("greek", tl_later!("Greek")),
+    ("turkish", tl_later!("Turkish")),
+    ("baltic", tl_later!("Baltic")),
+    ("centralEuropean", tl_later!("Central European")),
 ];
 
 /// The platforms a file can come from: `file.place`'s `text.platform` value and the menu label.
@@ -60,8 +60,9 @@ fn is_text_name(name: &str) -> bool {
 
 /// The rows of the dialog.
 fn params() -> Vec<Param> {
-    let choices =
-        |pairs: &[(&str, &'static str)]| -> Vec<(String, Label)> { pairs.iter().map(|(id, label)| ((*id).to_string(), (*label).into())).collect() };
+    let choices = |pairs: &[(&str, &'static str)]| -> Vec<(String, Label)> {
+        pairs.iter().map(|(id, label)| ((*id).to_string(), tl!(*label).into())).collect()
+    };
     vec![
         Param::section(tl!("Encoding")),
         Param::new("platform", tl!("Platform"), ParamKind::choice(choices(&PLATFORMS), None)),
@@ -160,7 +161,7 @@ pub(super) fn offer_open_on_disk(app: &mut VectorcraftApp, path: &str, file: &Ar
         if !crate::opening::available() {
             return crate::io::open_document_on_disk_then(app, &path, &file, &p, then).map(|_| ());
         }
-        let file = file.again().map_err(|e| e.to_string())?;
+        let file = file.again();
         crate::opening::start_with_then(app, &path, file.into(), p, false, then);
         Ok(())
     })
