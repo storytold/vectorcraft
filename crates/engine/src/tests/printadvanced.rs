@@ -40,6 +40,48 @@ fn a_flattener_preset_flattens_transparency_before_printing() {
     assert!(s.execute("print.preview", &bad).is_err() && s.execute("file.print", &bad).is_err());
 }
 
+/// In the document that PostScript separations flatten, the group for a placed document inside a placed
+/// file has its Pathfinder effect only with a 3D effect, whose faces it combines.
+#[test]
+fn separations_combine_the_3d_faces_of_a_document_in_a_placed_file() {
+    use crate::cmd::printadvanced::{PreparedNotes, separation_source};
+    use crate::tests_links::{Folder, place, save, session};
+
+    const EXTRUDE: &str = "threeD.extrude";
+    const ADD: &str = "pathfinder.add";
+    let dir = Folder::new("placed-separation-faces");
+    let inner = dir.file("inner.vectorcraft");
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    save(&mut s, &inner);
+    let cases: [(&[&str], &[&str]); _] = [(&[EXTRUDE, ADD], &[EXTRUDE, ADD]), (&[ADD], &[])];
+    for (i, (effects, kept)) in cases.into_iter().enumerate() {
+        let mut s = session();
+        let id = place(&mut s, &inner);
+        s.edit("test", |d, _| {
+            let effect = |id: &&str| vectorcraft_doc::Effect { id: (*id).into(), params: json!({}), visible: true };
+            d.node_mut(id).unwrap().appearance.effects = effects.iter().map(effect).collect();
+            Ok(())
+        })
+        .unwrap();
+        let outer = dir.file(&format!("outer-{i}.vectorcraft"));
+        save(&mut s, &outer);
+        let mut s = session();
+        place(&mut s, &outer);
+        let set = settings(json!({"output": {"mode": "separations"}}));
+        let source = separation_source(doc(&s), &set, &crate::cmd::flatten::FlattenOptions::default(), &mut PreparedNotes::default()).unwrap();
+        assert!(!source.has_placed(), "{effects:?}");
+        let mut found: Vec<Vec<String>> = vec![];
+        source.walk(|n| {
+            if !n.appearance.effects.is_empty() {
+                found.push(n.appearance.effects.iter().map(|e| e.id.clone()).collect());
+            }
+        });
+        let want: Vec<&[&str]> = if kept.is_empty() { vec![] } else { vec![kept] };
+        assert_eq!(found, want, "{effects:?}");
+    }
+}
+
 #[test]
 fn a_flattener_preset_flattens_an_opacity_mask_in_a_symbol_instance() {
     let mut s = Session::new();

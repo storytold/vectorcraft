@@ -104,9 +104,9 @@ pub use bake::{
     expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater,
     in_faces, incomplete_in_isolated_document, inline_placement_key, inline_symbols, is_undistorted_group, keep_knockout_element,
     keeping_failed_outlines, keeping_spot_blends, keeps_spot_blends, list_face_readers, needs_bake, needs_reshaping, preserving_shared_mask_ids,
-    raster_staging_losses, raster_staging_work, replay_raster_staging_losses, reserved_symbol_names, separate_type_path, settle_object_pieces,
-    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, with_own_inline_symbols,
-    without_slice_clips, written_anchors,
+    raster_staging_losses, raster_staging_work, replay_raster_staging_losses, reserved_symbol_names, separate_type_path, settle_document_pieces,
+    settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit,
+    with_own_inline_symbols, without_slice_clips, written_anchors,
 };
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{

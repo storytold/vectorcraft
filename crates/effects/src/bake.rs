@@ -2882,6 +2882,22 @@ pub fn settle_object_pieces_in(doc: &Document, art: &mut Node, clipping: bool, s
     settle(doc, art, clipping, Some(solid))
 }
 
+/// [`settle_object_pieces`] of all the art of `d`: its layers, the art of its symbols, patterns and graph
+/// designs, and the art mounted on it. The groups that
+/// [`Document::placed_as_groups_awaiting_faces`] leaves marked are settled this way.
+pub fn settle_document_pieces(d: &mut Document) {
+    let from = d.clone();
+    let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
+    let designs = d.graph_designs.iter_mut().map(|g| &mut g.art);
+    let tiles = d.patterns.iter_mut().flat_map(|p| &mut p.art);
+    let mounted = d.mounted_art.iter_mut().map(|(art, _)| art);
+    for root in d.layers.iter_mut().chain(symbols).chain(designs).chain(tiles).chain(mounted) {
+        if holds(root, &is_object_pieces) {
+            settle_object_pieces(&from, Arc::make_mut(root), false);
+        }
+    }
+}
+
 /// Is `marked` true of `n`, a member of it or one of their opacity masks?
 fn holds(n: &Node, marked: &dyn Fn(&Node) -> bool) -> bool {
     marked(n)
