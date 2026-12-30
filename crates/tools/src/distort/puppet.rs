@@ -103,6 +103,15 @@ fn mesh_of(nodes: &[Arc<Node>], symbols: &SymbolBoxes, expand: f64) -> Option<Me
     Some(Mesh::build(&o, b, MeshOptions { expand, ..Default::default() }))
 }
 
+/// Refuse `rest`, the places of pins on the rest shape, when one is off `mesh`: nothing there can be
+/// held or moved. The error names the first such pin.
+pub fn check_pins_on(mesh: &Mesh, rest: impl IntoIterator<Item = Point>) -> Result<(), String> {
+    match rest.into_iter().position(|q| !mesh.contains(q)) {
+        Some(i) => Err(format!("pin {i} is off the artwork (outside its mesh)")),
+        None => Ok(()),
+    }
+}
+
 /// The solver's view of the pins.
 fn solver_pins(pins: &[PuppetPin]) -> Vec<arap::Pin> {
     pins.iter().map(|q| arap::Pin { angle: q.angle, ..arap::Pin::new(q.rest, q.at) }).collect()
@@ -214,9 +223,7 @@ pub fn warp_from_rest(doc: &mut Document, ids: &[NodeId], pins: Vec<PuppetPin>, 
         ids.iter().map(|id| doc.node_arc(*id).cloned()).collect::<Option<Vec<_>>>().ok_or("nothing to warp")?
     } else {
         let mesh = mesh_of(&rest, &doc.symbol_boxes(), expand).ok_or("nothing to warp")?;
-        if let Some(i) = pins.iter().position(|q| !mesh.contains(q.rest)) {
-            return Err(format!("pin {i} is off the artwork (outside its mesh)"));
-        }
+        check_pins_on(&mesh, pins.iter().map(|q| q.rest))?;
         let deformed = arap::deform(&mesh, &solver_pins(&pins));
         let f = |q: Point| mesh.map(&deformed, q);
         // Blends draw the rest shapes where they drew them before the first warp.

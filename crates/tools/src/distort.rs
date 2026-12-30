@@ -20,13 +20,15 @@ mod width;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Homography, Point, Rect};
+use craft_geom::{Affine, Homography, Point, Rect, Vec2};
+use vectorcraft_doc::live::affine_in_front;
 use vectorcraft_doc::{BlendSpec, Document, Node, NodeKind, RepeaterExtent, Scaling, SymbolBoxes};
 
 use crate::Tool;
 
 pub use liquify::LiquifyTool;
 pub use perspective::{PerspectiveGridTool, PerspectiveSelectionTool};
-pub use puppet::{PinSet, PuppetWarpTool, mesh_for, mesh_input, rest_and_pins, warp_from_rest};
+pub use puppet::{PinSet, PuppetWarpTool, check_pins_on, mesh_for, mesh_input, rest_and_pins, warp_from_rest};
 pub use width::{KEEPS_SIZE, WidthTool, closed_stroke, has_closed_subpath, runs_round, smooth_closed_start, stroke_owner};
 
 /// Create a distortion tool by id (None = not one of ours).
@@ -313,8 +315,8 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
     // Finite-difference step: 5% of the object (at least half a point).
     let eps = bounds.map_or(0.5, |b| (b.width().max(b.height()) * 0.05).max(0.5));
     // A step from a point in front of the viewer can reach past the horizon, so a projection gives
-    // its own derivative there.
-    let near = |p: Point| h.and_then(|h| h.affine_at(p)).unwrap_or_else(|| affine_near(f, p, eps));
+    // its own derivative there. A gradient placed past the horizon goes with the art in front of it.
+    let near = |p: Point| h.map_or_else(|| affine_near(f, p, eps), |h| affine_in_front(h, p, || bounds));
     n.pin_gradients();
     // The steps follow the spine onto the plane. A puppet mesh does not cover the spine.
     let spine = h.and_then(|h| blend_spine(n).or_else(|| unused_spine(n, h)));
@@ -355,13 +357,34 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
     n.appearance.warp_gradients(&near);
 }
 
-fn affine_in_box(f: &dyn Fn(Point) -> Point, bounds: Rect) -> craft_geom::Affine {
-    // Keep samples inside each nonzero axis and avoid division by zero on a flat box.
-    let step = |size: f64| {
-        let half = size * 0.5;
-        if half > 0.0 { (size * 0.05).max(0.5).min(half) } else { 0.5 }
+/// A box side at most this long (points) is too short to measure the slope of a map along it.
+const FLAT_SIDE: f64 = 1e-6;
+
+/// The affine approximation of `f` at the center of `bounds`, measured inside `bounds`: a mesh need not
+/// cover what is outside. Along a side of at most [`FLAT_SIDE`] there is nothing to measure, so that axis
+/// keeps its scale and turns with the other one.
+fn affine_in_box(f: &dyn Fn(Point) -> Point, bounds: Rect) -> Affine {
+    let c = bounds.center();
+    let slope = |size: f64, axis: Vec2| {
+        let step = axis * (size * 0.05).max(0.5).min(size * 0.5);
+        (size > FLAT_SIDE).then(|| (f(c + step) - f(c - step)) / (2.0 * step.hypot()))
     };
-    vectorcraft_doc::live::affine_near_axes(f, bounds.center(), step(bounds.width()), step(bounds.height()))
+    let (x, y) = (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0));
+    // A map that takes a whole side to one point gives no direction to turn to.
+    let unit = |v: Vec2, unturned: Vec2| if v.hypot() > 1e-9 { v.normalize() } else { unturned };
+    let (ex, ey) = match (slope(bounds.width(), x), slope(bounds.height(), y)) {
+        (Some(ex), Some(ey)) => (ex, ey),
+        (Some(ex), None) => {
+            let along = unit(ex, x);
+            (ex, Vec2::new(-along.y, along.x))
+        }
+        (None, Some(ey)) => {
+            let along = unit(ey, y);
+            (Vec2::new(along.y, -along.x), ey)
+        }
+        (None, None) => (x, y),
+    };
+    Affine::translate(f(c).to_vec2()) * Affine::new([ex.x, ex.y, ey.x, ey.y, 0.0, 0.0]) * Affine::translate(-c.to_vec2())
 }
 
 /// Apply a point map to every anchor and handle of `path`.
@@ -469,7 +492,7 @@ pub(crate) fn ellipse_path(c: Point, rx: f64, ry: f64, angle_deg: f64) -> craft_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::{Affine, PathData, shapes};
+    use craft_geom::{PathData, shapes};
     use vectorcraft_color::{Gradient, GradientPaint, Paint};
     use vectorcraft_doc::Appearance;
 
@@ -718,6 +741,50 @@ mod tests {
             assert_eq!(affine_of(&with_last_row(row)), None, "{row:?}");
         }
         assert_eq!(affine_of(&with_last_row([0.0, 0.0, 1.0])), Some(Affine::translate((5.0, 0.0))));
+    }
+
+    #[test]
+    fn a_projection_carries_a_gradient_placed_past_the_horizon_with_its_path() {
+        // The horizon is at x = 100, and the map is (x, y) / (1 - x / 100).
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.0, 1.0]]);
+        let mut paint = GradientPaint::new(Gradient::new(vectorcraft_color::GradientKind::Radial, vec![]));
+        paint.geom = Some(vectorcraft_color::GradientGeom { start: Point::new(150.0, 10.0), end: Point::new(160.0, 10.0), aspect: 1.0, focal: None });
+        let look = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+        let mut n = Node::path(vectorcraft_doc::NodeId(1), shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 20.0)), look);
+        assert!(project_node(&mut n, &h));
+        let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("a gradient") };
+        // At the center (50, 10) the map gives (100, 20), and x grows by 4 and y by 0.4 for each point
+        // to the right.
+        let start = g.geom.expect("placed").start;
+        assert!(start.distance(Point::new(500.0, 60.0)) < 1e-9, "{start:?}");
+    }
+
+    /// The map of a box without a width or a height is measured only inside the box. The axis that the
+    /// box has no size along keeps its scale and turns with the other one.
+    #[test]
+    fn a_flat_box_is_not_measured_outside_itself() {
+        // A quarter turn that doubles lengths, on `on` only. Elsewhere the map gives a far place.
+        let turn = Affine::new([0.0, 2.0, -2.0, 0.0, 30.0, 40.0]);
+        let check = |on: Rect, x: (f64, f64), y: (f64, f64)| {
+            let f = |p: Point| {
+                let inside = p.x >= on.x0 && p.x <= on.x1 && p.y >= on.y0 && p.y <= on.y1;
+                if inside { turn * p } else { Point::new(1e6, -1e6) }
+            };
+            let a = affine_in_box(&f, on);
+            let c = on.center();
+            assert!((a * c).distance(turn * c) < 1e-6, "{on:?}: {a:?}");
+            let [xx, xy, yx, yy, _, _] = a.as_coeffs();
+            let off = Vec2::new(xx, xy) - Vec2::from(x);
+            assert!(off.hypot() < 1e-6 && (Vec2::new(yx, yy) - Vec2::from(y)).hypot() < 1e-6, "{on:?}: {a:?}");
+        };
+        check(Rect::new(10.0, 0.0, 10.0, 100.0), (0.0, 1.0), (-2.0, 0.0));
+        check(Rect::new(0.0, 10.0, 100.0, 10.0), (0.0, 2.0), (-1.0, 0.0));
+        check(Rect::new(10.0, 0.0, 10.0 + 1e-9, 100.0), (0.0, 1.0), (-2.0, 0.0));
+        check(Rect::new(10.0, 10.0, 10.0, 10.0), (1.0, 0.0), (0.0, 1.0));
+        check(Rect::new(0.0, 0.0, 10.0, 100.0), (0.0, 2.0), (-2.0, 0.0));
+        // A map that draws the line together to a point gives no turn.
+        let a = affine_in_box(&|_| Point::new(5.0, 6.0), Rect::new(10.0, 0.0, 10.0, 100.0));
+        assert_eq!(a * Point::new(11.0, 50.0), Point::new(6.0, 6.0));
     }
 
     #[test]

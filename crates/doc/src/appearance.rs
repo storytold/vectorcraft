@@ -556,7 +556,7 @@ impl Appearance {
         })
     }
     /// Gradient paints of the fills and strokes, with those kept for a print plate.
-    pub(crate) fn drawing_gradients(&self) -> impl Iterator<Item = &vectorcraft_color::GradientPaint> {
+    pub fn drawing_gradients(&self) -> impl Iterator<Item = &vectorcraft_color::GradientPaint> {
         self.items
             .iter()
             .flat_map(|item| {

@@ -45,7 +45,7 @@ fn params_for(cmd: &str, d: u64) -> serde_json::Value {
     match cmd {
         "object.transform" => json!({"matrix": [1, 0, 0, 1, 10, 0]}),
         "object.distort" => json!({"corners": [[0, 0], [150, 0], [150, 60], [0, 60]]}),
-        "object.puppetWarp" => json!({"pins": [[10, 10], [100, 10]], "moved": [[10, 10], [100, 20]]}),
+        "object.puppetWarp" => json!({"pins": [[12, 12], [28, 28]], "moved": [[12, 12], [28, 38]]}),
         "appearance.copyFrom" => json!({ "source": d }),
         _ => json!({}),
     }

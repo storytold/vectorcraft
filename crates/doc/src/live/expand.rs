@@ -278,16 +278,31 @@ impl<'a> From<Outliner<'a>> for Hooks<'a> {
 
 /// The affine map that best matches `f` near `p` (finite differences with step `eps`).
 pub fn affine_near(f: &dyn Fn(Point) -> Point, p: Point, eps: f64) -> Affine {
-    affine_near_axes(f, p, eps, eps)
-}
-
-/// The affine approximation of `f` at `p` with a step for each axis. The steps are finite and above 0.
-pub fn affine_near_axes(f: &dyn Fn(Point) -> Point, p: Point, dx: f64, dy: f64) -> Affine {
     let o = f(p);
-    let ex = (f(p + Vec2::new(dx, 0.0)) - f(p - Vec2::new(dx, 0.0))) / (2.0 * dx);
-    let ey = (f(p + Vec2::new(0.0, dy)) - f(p - Vec2::new(0.0, dy))) / (2.0 * dy);
+    let ex = (f(p + Vec2::new(eps, 0.0)) - f(p - Vec2::new(eps, 0.0))) / (2.0 * eps);
+    let ey = (f(p + Vec2::new(0.0, eps)) - f(p - Vec2::new(0.0, eps))) / (2.0 * eps);
     let lin = Affine::new([ex.x, ex.y, ey.x, ey.y, 0.0, 0.0]);
     Affine::translate(o.to_vec2()) * lin * Affine::translate(-p.to_vec2())
+}
+
+/// The affine map that a gradient placed at `p` in art with the box `art` follows through the projection
+/// `h`: the derivative of `h` at `p`. At or past the horizon, where `h` has no place for `p`, it is the
+/// derivative at the center of `art`, or at the corner of `art` farthest in front of the horizon when
+/// that center is past the horizon too. When all of `art` is past the horizon, the map is the
+/// identity and the gradient stays where it is. `art` is called only when `h` has no place for `p`.
+pub fn affine_in_front(h: &Homography, p: Point, art: impl FnOnce() -> Option<Rect>) -> Affine {
+    let in_art = || {
+        let b = art()?;
+        h.affine_at(b.center()).or_else(|| {
+            let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from);
+            // How far in front of the horizon a point is: `h` divides its place by this.
+            let [g, k, l] = h.0[2];
+            let depth = |q: Point| g * q.x + k * q.y + l;
+            let maps = corners.into_iter().filter_map(|q| Some((depth(q), h.affine_at(q)?)));
+            maps.max_by(|(a, _), (b, _)| a.total_cmp(b)).map(|(_, map)| map)
+        })
+    };
+    h.affine_at(p).or_else(in_art).unwrap_or(Affine::IDENTITY)
 }
 
 /// How deep hooks may nest art inside art (symbols in symbols, envelopes in envelopes) before
@@ -347,7 +362,9 @@ impl Plane {
         let mut out = n.clone();
         if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
             out.pin_gradients();
-            out.appearance.warp_gradients(&|p| self.map.affine_at(p).unwrap_or(Affine::IDENTITY));
+            // Measured at most once, for all the points past the horizon.
+            let bounds = std::cell::LazyCell::new(|| n.geometric_bounds());
+            out.appearance.warp_gradients(&|p| affine_in_front(&self.map, p, || *bounds));
             out.appearance.refit_gradients_of(&n.appearance);
         }
         self.move_shape(&mut out);
@@ -3769,6 +3786,37 @@ mod placement_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_past_the_horizon_takes_the_map_of_the_art_in_front_of_it() {
+        // A point is in front of the horizon where w = 0.19 - x / 100 + y / 100 is above 0.
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.01, 0.19]]);
+        let at = |x: f64, y: f64| h.affine_at(Point::new(x, y)).expect("in front of the horizon");
+        let past = Point::new(150.0, 10.0);
+        let place = |p, art| affine_in_front(&h, p, || art);
+        assert_eq!(place(Point::new(10.0, 10.0), None), at(10.0, 10.0), "its own derivative in front");
+        assert_eq!(place(past, Some(Rect::new(0.0, 40.0, 20.0, 60.0))), at(10.0, 50.0), "the center of the art");
+        // The center (55, 35) is past the horizon. (10, 10) has w = 0.19 and (10, 60) has w = 0.69.
+        assert_eq!(place(past, Some(Rect::new(10.0, 10.0, 100.0, 60.0))), at(10.0, 60.0), "the corner farthest in front");
+        assert_eq!(place(past, Some(Rect::new(100.0, 10.0, 120.0, 20.0))), Affine::IDENTITY, "all of the art is past the horizon");
+        assert_eq!(place(past, None), Affine::IDENTITY);
+    }
+
+    #[test]
+    fn a_gradient_placed_past_the_horizon_of_a_plane_goes_with_its_path() {
+        // The horizon is at x = 100, and the map is (x, y) / (1 - x / 100).
+        let map = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.0, 1.0]]);
+        let mut paint = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::new(vectorcraft_color::GradientKind::Radial, vec![]));
+        paint.geom = Some(vectorcraft_color::GradientGeom { start: Point::new(150.0, 10.0), end: Point::new(160.0, 10.0), aspect: 1.0, focal: None });
+        let art = craft_geom::shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 20.0));
+        let n = Node::path(NodeId(1), art, Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0));
+        let drawn = Plane::of(map, &n, None).draw(&n).expect("a path is drawn on the plane");
+        let Paint::Gradient(g) = drawn.appearance.fill_paint() else { panic!("a gradient") };
+        // At the center (50, 10) the map gives (100, 20), and x grows by 4 and y by 0.4 for each point
+        // to the right.
+        let start = g.geom.expect("placed").start;
+        assert!(start.distance(Point::new(500.0, 60.0)) < 1e-9, "{start:?}");
+    }
 
     fn mesh_fixture() -> Node {
         let color = |_, col, _| (if col == 2 { Color::WHITE } else { Color::BLACK }, 1.0);
