@@ -247,8 +247,8 @@ private editing data. VectorCraft:
   stroke changes to type that the copy holds as outlines are not reproduced (opacity and blend changes are), and
   when the copy leaves out an earlier part, such as an empty path, a change applies to a different part or to none. When an instance's
   changes together take more than 1 MiB, none of them is written, without a warning. Paths, compound paths and groups with live effects keep them as art styles: the drawn look, the object
-  itself and the style it names, for fills and strokes in solid colors and gradient fills of different gradients (a stroke
-  with its variable-width profile), filled by the non-zero or the even-odd rule, with Drop Shadow, Inner Glow, Outer Glow, Feather,
+  itself and the style it names, for fills and strokes in solid colors and gradient fills of different gradients (a stroke on a path or compound path
+  with its variable-width profile and its alignment inside or outside the path), filled by the non-zero or the even-odd rule, with Drop Shadow, Inner Glow, Outer Glow, Feather,
   Round Corners, Scribble, Convert to Shape, Offset Path, Outline Object or Outline Stroke, and groups with a
   [Pathfinder effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)
   other than Trap, with its Precision (0.001 to 10 pt), its Remove Redundant Points and Soft Mix's Mixing Rate. Divide and
@@ -551,6 +551,9 @@ private editing data. VectorCraft:
   blending mode of each of its fills and strokes, in
   an art style when they are solid colors or shown gradient fills of different gradients, without brushes or
   effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
+  stroke inside or outside the path keeps its alignment in an art style, and so does such a stroke of a type object's own appearance (the alignment of a stroke
+  set on characters is not written); without a style, as the only paint of a path
+  or beside one fill, both opaque and without effects, it is written as its filled outline, with a warning. A
   stack with a gradient fill also needs an outline that the object's effects don't leave empty, and room in the file's
   4,000,000 objects for its drawn look, its outline and its opacity mask. A path or
   compound path with Warps on the object, or with Warps and other geometry effects on its fills and strokes, 32 in all at most,
@@ -563,8 +566,8 @@ private editing data. VectorCraft:
   variable-width profile, in an art style of the same kind. VectorCraft opens it with that stroke only where it draws
   as its drawn look, for up to 256 paths and type objects in all in a file; the save makes the same comparison and
   keeps the same count, and writes the stroke as its filled outline, with a warning, on an object that would not open
-  so: with a brushed stroke, shadow, glow, feather, Zig Zag or Pucker & Bloat beside it, an arrowhead, overprint, a gradient, a pattern or an
-  alignment inside or outside the path on it, a list of five or more than six lengths, in version 14 data, past the
+  so: with a brushed stroke, shadow, glow, feather, Zig Zag or Pucker & Bloat beside it, an arrowhead, overprint, a gradient or a
+  pattern on it, a list of five or more than six lengths, in version 14 data, past the
   256, or after 512 comparisons in one save. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
   clipping paths, and an object with one shown fill or stroke that type wraps around are written
