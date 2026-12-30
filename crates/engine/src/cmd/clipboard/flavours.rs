@@ -586,8 +586,10 @@ impl Clipboard {
         b.y1 = b.y1.max(b.y0 + 1.0);
         // Use the exact swatches checked above. A new document's default swatch
         // with the same name must not hide a copied spot ink.
-        let doc = fileio::with_single_artboard(self.own_document(), b, "Clipboard");
-        vectorcraft_eps::export_legacy_ai(&doc, &Default::default()).inspect_err(|e| log::warn!("clipboard paths: {e}")).ok()?.into_clipboard_paths()
+        let mut doc = fileio::with_single_artboard(self.own_document(), b, "Clipboard");
+        doc.spot_use_lab = self.source_settings.spot_use_lab;
+        let made = self.as_copied(|| vectorcraft_eps::export_legacy_ai(&doc, &Default::default()));
+        made.inspect_err(|e| log::warn!("clipboard paths: {e}")).ok()?.into_clipboard_paths()
     }
 
     /// Bytes of the encoded images the objects show (what their SVG embeds as base64).

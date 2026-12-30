@@ -328,6 +328,8 @@ pub struct SourceSettings {
     /// embeds.
     pub color_mode: ColorMode,
     pub color_profiles: ColorProfiles,
+    /// Whether spot colors defined in Lab show from their Lab values ([`Document::spot_use_lab`]).
+    pub spot_use_lab: bool,
     /// Keeps the bytes of [`Self::color_profiles`] the document's file carried
     /// ([`Document::profile_owners`]).
     #[serde(skip)]
@@ -341,6 +343,7 @@ impl SourceSettings {
         Self {
             color_mode: d.color_mode,
             color_profiles: d.color_profiles.clone(),
+            spot_use_lab: d.spot_use_lab,
             profile_owners: d.profile_owners.clone(),
             raster_effects: d.raster_effects.clone(),
             raster_effects_ppi: d.raster_effects_ppi,
@@ -384,6 +387,7 @@ impl SourceSettings {
     fn give(&self, d: &mut Document) {
         d.color_mode = self.color_mode;
         d.color_profiles = self.color_profiles.clone();
+        d.spot_use_lab = self.spot_use_lab;
         d.profile_owners = self.profile_owners.clone();
         d.raster_effects = self.raster_effects.clone();
         d.raster_effects_ppi = self.raster_effects_ppi;
@@ -396,6 +400,7 @@ impl Default for SourceSettings {
         Self {
             color_mode: ColorMode::default(),
             color_profiles: ColorProfiles::default(),
+            spot_use_lab: true,
             profile_owners: Default::default(),
             raster_effects: RasterEffectsSettings::default(),
             raster_effects_ppi: 72.0,
