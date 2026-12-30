@@ -206,6 +206,8 @@
 //!   ([`tag_count`]).
 //! - `unbounded-wait`: a loop that waits for another thread with no time limit, so the test hangs when
 //!   what it waits for does not happen ([`unbounded_wait`]).
+//! - `short-limit`: a short real time limit for the code under test, which the test then needs to
+//!   succeed, so a busy runner fails it ([`short_limit`]).
 //! - `timed-gate`: a fake that holds a thread for the test and fails when a time limit runs out, so a
 //!   slow test fails ([`timed_gate`]).
 //! - `fixed-bytes`: an upper bound in fixed bytes on the memory a document keeps, which a new field of
@@ -451,6 +453,7 @@ mod shared_method;
 mod shared_process;
 mod shared_state;
 mod shared_test;
+mod short_limit;
 mod silent_cut;
 mod subset;
 mod tag_count;
@@ -570,6 +573,7 @@ pub enum Rule {
     FontVersion,
     TagCount,
     UnboundedWait,
+    ShortLimit,
     TimedGate,
     FixedBytes,
     DroppedParse,
@@ -677,6 +681,7 @@ impl Rule {
         Rule::FontVersion,
         Rule::TagCount,
         Rule::UnboundedWait,
+        Rule::ShortLimit,
         Rule::TimedGate,
         Rule::FixedBytes,
         Rule::DroppedParse,
@@ -784,6 +789,7 @@ impl Rule {
             Rule::FontVersion => "font-version",
             Rule::TagCount => "tag-count",
             Rule::UnboundedWait => "unbounded-wait",
+            Rule::ShortLimit => "short-limit",
             Rule::TimedGate => "timed-gate",
             Rule::FixedBytes => "fixed-bytes",
             Rule::DroppedParse => "dropped-parse",
@@ -951,6 +957,9 @@ impl Rule {
             Rule::TagCount => "assert the exact number of the element that the writer emits: counts of a tag it does not use are 0 on both sides",
             Rule::UnboundedWait => {
                 "wait with `vectorcraft_testkit::wait_until(what, || …)`, which fails with `what` when the wait takes too long, or panic in the loop once a deadline has passed"
+            }
+            Rule::ShortLimit => {
+                "give the code a clock that the test controls, or a limit that no runner reaches (10 seconds or more) and let a handshake end the wait: a busy runner needs longer than the short one"
             }
             Rule::TimedGate => "wait with `recv()`: the time runs while the test works, and a test that fails drops its sender, which ends the wait",
             Rule::FixedBytes => "compute the bound from `size_of`, or compare with what an unchanged copy keeps: a new field changes the count",
@@ -1155,8 +1164,9 @@ impl Hit {
 /// titles of the collapsible sections with whether each starts open, the parameters that commands and
 /// effects take with the functions of other files that run a command, by crate the limits of a thread
 /// with the functions that work on another one, by crate the messages that a constant holds, the
-/// crates whose tests give plug-in events no more time than the app does, and the lints that the
-/// files above a file turn off for it.
+/// crates whose tests give plug-in events no more time than the app does, by crate the durations in
+/// constants with the functions that take a time limit, and the lints that the files above a file
+/// turn off for it.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
@@ -1169,6 +1179,7 @@ pub struct Ctx {
     pub threads: thread_limit::Threads,
     pub messages: copied_message::Messages,
     pub short_crates: HashSet<String>,
+    pub limits: short_limit::Limits,
     lints_off: loaded::LintsOff,
 }
 
@@ -1204,7 +1215,8 @@ fn route_gate_changed(
 /// `dropped-notes`, `foreign-href` and `english-label`, and of `cleared-cache` when the function starts to
 /// make textures, which read the code that ships too, and of `unchecked-row` and `dropped-range`, whose
 /// hit is on the row or the field while a later call or statement can lead to it.
-/// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
+/// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and a `short-limit` hit if the
+/// local or the constant that it reads got a shorter time, or if the test starts to need the outcome.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
@@ -1227,6 +1239,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::EnglishLabel
             | Rule::ClearedCache
             | Rule::IdleFrame
+            | Rule::ShortLimit
     )
 }
 
@@ -1300,8 +1313,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let messages = copied_message::messages(&sources, &module_cfgs);
         let short_crates = plugin_time::short_crates(&files.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
         let alternate_modules = alternate_modules(&overrides, sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
-        let helpers = asserting_helpers(&sources);
-        let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, lints_off };
+        let (helpers, limits) = (asserting_helpers(&sources), short_limit::limits(&sources));
+        let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, limits, lints_off };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
         hits.extend(unloaded);
@@ -1414,7 +1427,8 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let short_crates = plugin_time::short_crates(&gated.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
     let alternate_modules = discover_alternate_modules(root, None, &read_work, &overrides);
     let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
-    let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, lints_off };
+    let limits = short_limit::limits(&beside);
+    let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, limits, lints_off };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
     // The files that code moved out of can be gone from the work tree.
@@ -1515,7 +1529,9 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     } else {
         command_params::Known::default()
     };
-    let base_ctx = if asked.iter().all(|(_, hit)| counts_unchanged(hit) || hit.rule == Rule::NeverRun) {
+    // `short-limit` also reads what the other files of the crate declare.
+    let reads_file = |hit: &Hit| (counts_unchanged(hit) && hit.rule != Rule::ShortLimit) || hit.rule == Rule::NeverRun;
+    let base_ctx = if asked.iter().all(|(_, hit)| reads_file(hit)) {
         base_ctx
     } else {
         // Only the crates that a hit was in, the test kits and the helpers that every engine test can call.
@@ -1527,7 +1543,8 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         let beside: Vec<(String, String)> = kept.chain(before).collect();
         let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
         let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_base, &base_overrides));
-        Ctx { helpers: asserting_helpers(&beside), sections, params, threads, messages, ..base_ctx }
+        let limits = short_limit::limits(&beside);
+        Ctx { helpers: asserting_helpers(&beside), sections, params, threads, messages, limits, ..base_ctx }
     };
     let paths = asked.iter().filter_map(|(origin, _)| Some(origin.as_ref()?.path.as_str())).collect();
     let base_hits = base_hits(paths, &read_verbatim, &base_ctx);
@@ -3939,6 +3956,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(font_version::hits(&file));
     hits.extend(tag_count::hits(&file));
     hits.extend(unbounded_wait::hits(&file));
+    hits.extend(short_limit::hits(&file, &ctx.limits));
     hits.extend(timed_gate::hits(&file));
     hits.extend(fixed_bytes::hits(&file));
     hits.extend(dropped_parse::hits(&file));
