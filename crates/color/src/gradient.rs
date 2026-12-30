@@ -2001,7 +2001,8 @@ impl GradientPaint {
     /// unpremultiplied RGBA8 pixels over `area`, row by row, each sampled at its centre (colours
     /// as `rgb` gives them, mixed as the renderer mixes them: [`Ramp`]). Dithered and painting a
     /// fill (`fill`; dither applies to fills only), each colour channel of pixel (column, row) gets
-    /// [`dither_noise`] before it is rounded to a level.
+    /// [`dither_noise`] before it is rounded to a level, except where it is 1: white and the full
+    /// channels of other colors have no noise.
     pub fn pixels(
         &self,
         bounds: Rect,
@@ -2026,7 +2027,7 @@ impl GradientPaint {
         fill: bool,
         rgb: &dyn Fn(&Color) -> [f32; 3],
     ) -> impl Iterator<Item = [u8; 4]> + use<> {
-        self.grid(Ramp::new(&self.gradient, rgb), bounds, area, cols, rows, cells, fill, false)
+        self.grid(Ramp::new(&self.gradient, rgb), bounds, area, cols, rows, cells, fill, 1.0)
     }
     /// [`Self::pixels`] of a linear, radial, conic or diamond gradient whose stops are all CMYK, as C, M, Y, K
     /// and opacity levels mixed from the stops' inks; `None` when a stop is in another model,
@@ -2034,11 +2035,11 @@ impl GradientPaint {
     /// Dither's noise adds no ink where the ramp has none.
     pub fn ink_pixels(&self, bounds: Rect, area: Rect, cols: u16, rows: u16, fill: bool) -> Option<impl Iterator<Item = [u8; 5]> + use<>> {
         let ramp = self.gradient.ink_ramp()?;
-        Some(self.grid(ramp, bounds, area, cols, rows, [0..cols, 0..rows], fill, true))
+        Some(self.grid(ramp, bounds, area, cols, rows, [0..cols, 0..rows], fill, 0.0))
     }
     /// `ramp` sampled at each cell's center in columns `cells[0]` and rows `cells[1]` of the grid,
     /// its last channel (opacity) rounded and each other channel with dither's noise, except
-    /// (`inks`) where that channel is empty.
+    /// where that channel is `paper`, its value without ink ([`dither_noise`]).
     #[allow(clippy::too_many_arguments)]
     fn grid<const N: usize>(
         &self,
@@ -2049,13 +2050,13 @@ impl GradientPaint {
         rows: u16,
         cells: [std::ops::Range<u16>; 2],
         fill: bool,
-        inks: bool,
+        paper: f32,
     ) -> impl Iterator<Item = [u8; N]> + use<N> {
         let dither = fill && self.gradient.dither;
         self.positions(bounds, area, cols, rows, cells).map(move |(i, j, t)| {
             let c = ramp.at(t);
             std::array::from_fn(|k| {
-                let noise = if k + 1 < N && dither && !(inks && c[k] <= 0.0) { dither_noise(i, j, k as u32) } else { 0.0 };
+                let noise = if k + 1 < N && dither { dither_noise(c[k], paper, (i, j), k as u32) } else { 0.0 };
                 level(c[k], noise)
             })
         })
@@ -2095,7 +2096,7 @@ impl GradientPaint {
             alpha.push(level(opacity, 0.0));
             tints.extend(ramp.stop(a).iter().zip(ramp.stop(b)).zip(0..).map(|((a, b), ink)| {
                 let tint = a + (b - a) * u;
-                level(tint, if dither && tint > 0.0 { dither_noise(i, j, ink) } else { 0.0 })
+                level(tint, if dither { dither_noise(tint, 0.0, (i, j), ink) } else { 0.0 })
             }));
         }
         (tints, alpha)
@@ -2226,10 +2227,16 @@ fn mix32(mut v: u32) -> u32 {
     v ^ (v >> 16)
 }
 
-/// Dither noise for colour channel `channel` of pixel (`x`, `y`), in colour levels: -1..1,
+/// Dither noise for color channel `channel` of pixel (`x`, `y`), in color levels: -1..1,
 /// densest around 0 (the sum of two uniform values: noise that hides steps between levels without
-/// a pattern of its own), the same for the same pixel on every run.
-pub fn dither_noise(x: u32, y: u32, channel: u32) -> f32 {
+/// a pattern of its own), the same for the same pixel on every run. None for a channel whose value
+/// `v` (0..1) is `paper`, the value without ink: 0 for an ink amount, and 1 for a color's red, green
+/// or blue and for a complemented ink.
+pub fn dither_noise(v: f32, paper: f32, (x, y): (u32, u32), channel: u32) -> f32 {
+    // Converted colors can miss the paper value by a rounding error.
+    if (v.clamp(0.0, 1.0) - paper).abs() < 1e-4 {
+        return 0.0;
+    }
     let h = mix32(x ^ mix32(y ^ mix32(channel ^ DITHER_SEED)));
     ((h & 0xffff) as f32 + (h >> 16) as f32) / 65535.0 - 1.0
 }

@@ -1222,6 +1222,28 @@ fn a_gray_gradient_image_converted_to_rgb_keeps_its_grays() {
     assert!(plain == overprinting, "the pixels are the same");
 }
 
+/// The image of a dithered gradient has no noise in its white pixels, so that they stay free of ink when
+/// the file is printed or converted to CMYK.
+#[test]
+fn a_dithered_gradient_image_keeps_its_whites_clear() {
+    // A linear or conic gradient without dither is an image only with the Perceptual method.
+    let perceptual = GradientMethod::Perceptual;
+    for (kind, method) in [(GradientKind::Contour, GradientMethod::Classic), (GradientKind::Linear, perceptual), (GradientKind::Conic, perceptual)] {
+        // Whether the file is the same with and without dither.
+        let same = |to| {
+            let [noisy, plain] = [true, false].map(|dither| {
+                let mut d = Document::new(100.0, 100.0);
+                d.color_mode = ColorMode::Rgb;
+                add(&mut d, square(20.0, 60.0, paint(Gradient { kind, method, dither, ..ramp(Color::WHITE, to) })));
+                export_with_report(&d, &options()).unwrap()
+            });
+            assert!(text(&noisy).contains("/Subtype/Image") && text(&plain).contains("/Subtype/Image"), "{kind:?}: images");
+            noisy.bytes == plain.bytes
+        };
+        assert_eq!([Color::WHITE, Color::BLACK].map(same), [true, false], "{kind:?}");
+    }
+}
+
 /// PDF/A files hold no DeviceN space and overprint in mode 0, so process colors set every plate there.
 #[test]
 fn overprinting_process_colors_warn_once_in_pdf_a() {

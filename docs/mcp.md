@@ -4740,8 +4740,8 @@ a gradient:
 ```
 
 Dither (the Gradient panel's box) draws a linear, radial, conic or diamond gradient fill with fine noise that hides
-banding; SVG and PDF exports write such a fill as an image at the Document Raster Effects resolution. It applies to
-fills (`stroke: true` is refused):
+banding; SVG and PDF exports write such a fill as an image at the Document Raster Effects resolution. The noise leaves
+white, and any ink the gradient has none of at a pixel, as they are. It applies to fills (`stroke: true` is refused):
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.editGradient","params":{"dither":true}}}

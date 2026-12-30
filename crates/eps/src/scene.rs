@@ -3092,16 +3092,12 @@ impl<'a> Scene<'a> {
         }
         let scale = self.doc.raster_effects_ppi / 72.0 * max_stretch(self.placed);
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
-        // The value of a channel without ink: a separated page samples inks, and a plate's grays are
-        // complemented coverage.
-        let paper = if self.in_rip { Some(0.0) } else { self.plate.then_some(1.0) };
+        // The value of a channel without ink: a page that the output device separates samples inks, and
+        // other pages sample colors, or a plate's complemented coverage.
+        let paper = if self.in_rip { 0.0 } else { 1.0 };
         let sampled = |side: f64, channels: &dyn Fn(&Color) -> [f32; 3]| {
             let (even_odd, shows) = (rule == FillRule::EvenOdd, (side, region));
-            match paper {
-                Some(paper) => ContourRaster::of_inks(&shown, path, even_odd, scale, shows, paper, channels),
-                None => ContourRaster::within_on_page(&shown, path, even_odd, scale, true, shows, channels),
-            }
-            .map_err(|_| None::<f64>)
+            ContourRaster::of_inks(&shown, path, even_odd, scale, shows, paper, channels).map_err(|_| None::<f64>)
         };
         // On a page that the output device separates, the samples are inks: cyan, magenta and
         // yellow here, black in a raster of its own.
