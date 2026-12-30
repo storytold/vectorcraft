@@ -550,22 +550,22 @@ pub(crate) fn tiff(bytes: &[u8]) -> Option<(tiff::ColorType, ShownDecoder<'_>)> 
 
 /// Whether TIFF `bytes` stores the colors of the page that is shown as RGB, as YCbCr or in a palette
 /// of RGB colors, by its PhotometricInterpretation (2, 6 or 3). That page is the one the decoder
-/// opens: the first that is not a reduced copy or a mask. Reads only the directories; no for other
+/// opens ([`craft_image_codecs::tiff_default_page`]). Reads only the file's tags; no for other
 /// images.
 pub fn tiff_is_rgb(bytes: &[u8]) -> bool {
     matches!(shown_photometric(bytes), Some(2 | 3 | 6))
 }
 
 /// Whether TIFF `bytes` stores the colors of the page that is shown as ICCLab, the Lab encoding
-/// whose a and b are not signed (PhotometricInterpretation 9). Reads only the directories.
+/// whose a and b are not signed (PhotometricInterpretation 9). Reads only the file's tags.
 pub(crate) fn tiff_is_icc_lab(bytes: &[u8]) -> bool {
     shown_photometric(bytes) == Some(9)
 }
 
 /// The PhotometricInterpretation of the page TIFF `bytes` are shown as; `None` for other bytes.
 fn shown_photometric(bytes: &[u8]) -> Option<u16> {
-    let info = craft_image_codecs::tiff_info(bytes).ok()?;
-    info.pages.get(info.default_page()?)?.photometric
+    let value = ShownEntries::new(bytes)?.first_uint(bytes, 262)?;
+    u16::try_from(value).ok()
 }
 
 /// How many channels of the image TIFF or BigTIFF `bytes` are shown as its readers leave out: the
@@ -1336,6 +1336,25 @@ impl<'a> ShownEntries<'a> {
         }
     }
 
+    /// The first value of the first recognized entry for `tag`; `None` when it is not an unsigned
+    /// integer or lies outside the file.
+    fn first_uint(&self, bytes: &[u8], tag: u16) -> Option<u64> {
+        let entry = self.iter().find(|e| e.tag == tag && matches!(e.ty, 1..=13 | 16..=18))?;
+        let size = match entry.ty {
+            1 => 1,
+            3 => 2,
+            4 | 13 => 4,
+            16 | 18 => 8,
+            _ => return None,
+        };
+        if entry.count == 0 {
+            return None;
+        }
+        let fits = entry.count.checked_mul(size as u64).is_some_and(|len| len <= self.word() as u64);
+        let at = if fits { entry.value_at } else { usize::try_from(entry.points_to).ok()? };
+        Some(uint(bytes.get(at..at.checked_add(size)?)?, self.le))
+    }
+
     /// How many bytes an entry's word has: 4 in a TIFF, 8 in a BigTIFF.
     fn word(&self) -> usize {
         (self.len - 4) / 2
@@ -1546,11 +1565,6 @@ fn cmyk_page(bytes: &[u8]) -> Option<CmykPage> {
     let photometric = header.as_mut().and_then(|header| header.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten());
     // Keep the codec fallback for unfamiliar headers, but don't decompress known non-CMYK images.
     if photometric.is_some_and(|value| value != tiff::tags::PhotometricInterpretation::CMYK as u16) {
-        return None;
-    }
-    // The decoder takes the page's index in its own list, so that entry must be the directory
-    // checked above.
-    if craft_image_codecs::tiff_info(bytes).ok()?.pages.get(page.page)?.ifd_offset != page.ifd as u64 {
         return None;
     }
     let inks = header.and_then(|mut header| {
@@ -4767,6 +4781,54 @@ mod tests {
         put(&mut f, 0, word);
         f.extend(tail);
         f
+    }
+
+    /// The color encoding is that of the image a TIFF is shown as, and the page list gives the same.
+    #[test]
+    fn the_color_encoding_is_read_from_the_image_after_a_reduced_copy() {
+        use tiff::encoder::colortype::{Gray8, RGB8};
+        let gray_copy = pages(|enc| {
+            add_page::<Gray8>(enc, &PageTags { subfile: 1, ..PageTags::default() }, &[10]);
+            add_page::<RGB8>(enc, &PageTags::default(), &[1, 2, 3]);
+        });
+        assert_eq!(shown_photometric(&gray_copy), Some(2));
+        assert!(tiff_is_rgb(&gray_copy));
+        let entries = |ty: u16, values: &[u64]| [(256, 4, vec![1]), (257, 4, vec![1]), (262, ty, values.to_vec())];
+        for big in [false, true] {
+            // In the entry, after the directory, of another integer type, and values that name no encoding.
+            for (ty, values, want) in [
+                (3, vec![9], Some(9)),
+                (4, vec![9, 1, 1], Some(9)),
+                (3, vec![9, 1, 1, 1, 1], Some(9)),
+                (1, vec![9], Some(9)),
+                (4, vec![0x1_0009], None),
+                (7, vec![9], None),
+                (3, vec![], None),
+            ] {
+                let file = tiff_file(big, &entries(ty, &values), &[]);
+                assert_eq!(shown_photometric(&file), want, "BigTIFF {big}, type {ty}, {values:?}");
+                assert_eq!(tiff_is_icc_lab(&file), want == Some(9), "BigTIFF {big}, type {ty}, {values:?}");
+                assert_eq!(craft_image_codecs::tiff_info(&file).unwrap().pages[0].photometric, want, "BigTIFF {big}, type {ty}, {values:?}");
+            }
+        }
+        assert_eq!(shown_photometric(b"not an image"), None);
+        let big_endian = [&b"MM\0*\0\0\0\x08"[..], &[0, 1], &[1, 6, 0, 3, 0, 0, 0, 1, 0, 9, 0, 0], &[0; 4]].concat();
+        assert_eq!(shown_photometric(&big_endian), Some(9), "big-endian");
+        // An entry of an unknown type is passed over; one of a type that isn't an integer is the tag's.
+        for (ty, want) in [(99, Some(9)), (7, None)] {
+            let file = tiff_file(false, &[(262, ty, vec![2]), (262, 3, vec![9])], &[]);
+            assert_eq!(shown_photometric(&file), want, "type {ty} first");
+            assert_eq!(craft_image_codecs::tiff_info(&file).unwrap().pages[0].photometric, want, "type {ty} first");
+        }
+        // Values after the directory: cut off inside the first one, and at an offset no file reaches.
+        for (big, values) in [(false, 3), (true, 5)] {
+            let mut file = tiff_file(big, &entries(3, &vec![9; values]), &[]);
+            file.truncate(file.len() - 2 * values + 1);
+            assert_eq!(shown_photometric(&file), None, "BigTIFF {big}: cut off");
+            let (at, word) = if big { (16 + 8 + 2 * 20 + 12, 8) } else { (8 + 2 + 2 * 12 + 8, 4) };
+            file[at..at + word].fill(0xff);
+            assert_eq!(shown_photometric(&file), None, "BigTIFF {big}: past the end");
+        }
     }
 
     #[test]
