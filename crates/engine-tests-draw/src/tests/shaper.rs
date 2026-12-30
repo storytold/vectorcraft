@@ -1,6 +1,6 @@
 use crate::*;
 use craft_geom::{Point, Shape as _};
-use serde_json::json;
+use serde_json::{Value, json};
 use vectorcraft_doc::shaper::{FILL_PREFIX, FaceEdit, SOURCES, STROKE_PREFIX};
 use vectorcraft_doc::{LiveShape, Node};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
@@ -1092,6 +1092,337 @@ fn releasing_the_last_shaper_source_releases_its_clip() {
     assert!(!node(&s, a).is_clipping_path());
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(node(&s, clip).clipping_path().unwrap().id, shaper);
+}
+
+/// Puts `art` in a clip group whose clipping path covers x from 0 to 120 → the clip group.
+fn masked_to_120(s: &mut Session, art: &[NodeId]) -> NodeId {
+    let mask = s.execute("shape.rectangle", &json!({"x": 0, "y": -10, "width": 120, "height": 120})).unwrap()["id"].as_u64().unwrap();
+    mask_art(s, art, mask)
+}
+
+/// Puts `art` in a clip group with `mask` as its clipping path, and selects nothing → the clip group.
+fn mask_art(s: &mut Session, art: &[NodeId], mask: u64) -> NodeId {
+    let ids: Vec<u64> = art.iter().map(|id| id.0).chain([mask]).collect();
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let clip = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(node(s, clip).clipping_path().unwrap().id, NodeId(mask));
+    s.execute("select.none", &json!({})).unwrap();
+    clip
+}
+
+/// In a clip group too, a scribble erases a stroke that it crosses between two of its samples.
+#[test]
+fn shaper_scribble_erases_a_visible_stroke_it_crosses_between_samples() {
+    let mut s = session();
+    s.execute("paint.setFill", &json!({"color": "#ffff00"})).unwrap();
+    let ellipse = NodeId(s.execute("shape.ellipse", &json!({"x":100,"y":0,"width":100,"height":100})).unwrap()["id"].as_u64().unwrap());
+    let line = NodeId(s.execute("shape.line", &json!({"x1":50,"y1":50,"x2":250,"y2":50})).unwrap()["id"].as_u64().unwrap());
+    let clip = masked_to_120(&mut s, &[ellipse, line]);
+    s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+    // The closest samples are 0.25 pt on either side of the line.
+    let v = s.execute("shaper.scribble", &json!({"points": [[60.0, 40.25], [60.0, 60.25]], "tolerance": 0.1})).unwrap();
+    assert_eq!(v["strokes"], json!(1), "{v}");
+    let g = NodeId(v["id"].as_u64().unwrap());
+    assert!(!stroke(&s, g, 75.0, 50.0));
+    assert!(stroke(&s, g, 110.0, 50.0));
+}
+
+/// A scribble just outside a mask erases a visible stroke endpoint within tolerance between samples.
+#[test]
+fn shaper_scribble_reaches_a_clipped_stroke_endpoint_between_samples() {
+    let mut s = session();
+    let line = NodeId(s.execute("shape.line", &json!({"x1":20,"y1":50,"x2":130,"y2":50})).unwrap()["id"].as_u64().unwrap());
+    let mask = s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":100,"height":100})).unwrap()["id"].as_u64().unwrap();
+    let clip = mask_art(&mut s, &[line], mask);
+    s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+    let v = s.execute("shaper.scribble", &json!({"points": [[100.05, 49.75], [100.05, 50.75]], "tolerance": 0.1})).unwrap();
+    assert_eq!(v["strokes"], json!(1), "{v}");
+}
+
+fn assert_shaper_error(s: &mut Session, command: &str, params: Value, message: &str) {
+    let st = s.doc().unwrap();
+    let before = (st.doc.clone(), st.selection.clone(), st.isolation, st.history.step(), st.history.undo.len(), st.history.redo.len());
+    let error = s.execute(command, &params).unwrap_err().to_string();
+    assert!(error.contains(message), "{command}: {error}");
+    let st = s.doc().unwrap();
+    assert_eq!((st.doc.clone(), st.selection.clone(), st.isolation, st.history.step(), st.history.undo.len(), st.history.redo.len()), before);
+}
+
+/// Both Shaper commands refuse options of the wrong type without changing the document, selection, isolation, or undo history.
+#[test]
+fn shaper_commands_refuse_invalid_option_types() {
+    let mut s = session();
+    rectangle(&mut s, 0.0, "#ff0000");
+    let g = scribble(&mut s, &[[25.0, 20.0], [30.0, 25.0]]);
+    let clip = masked_to_120(&mut s, &[g]);
+    s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    for outline in [json!("false"), json!(1), Value::Null] {
+        for (command, params) in [
+            ("shaper.scribble", json!({"points": [[0, 20], [0, 25]], "outline": outline})),
+            ("shaper.select", json!({"point": [0, 20], "outline": outline})),
+        ] {
+            assert_shaper_error(&mut s, command, params, "`outline` must be true or false");
+        }
+    }
+    assert_shaper_error(&mut s, "shaper.scribble", json!({"points": [[0, 20], [0, 25]], "tolerance": "0.1"}), "`tolerance` must be a number");
+    assert_shaper_error(&mut s, "shaper.select", json!({"point": [0, 20], "source": "true"}), "`source` must be true or false");
+}
+
+/// Turning off a layer's Preview lets a scribble reach art that a clip group in the layer would hide.
+#[test]
+fn shaper_scribble_reaches_clipped_art_when_layer_preview_is_off() {
+    let mut s = session();
+    let art = rectangle(&mut s, 50.0, "#ff0000");
+    masked_to_120(&mut s, &[art]);
+    let params = json!({"points": [[130, 30], [140, 40]], "ids": [art.0]});
+    let missed = s.execute("shaper.scribble", &params).unwrap();
+    assert_eq!(missed, json!({"id": null, "regions": 0, "strokes": 0}));
+
+    let layer = s.doc().unwrap().doc.default_layer().unwrap();
+    s.execute("layer.setProps", &json!({"id": layer.0, "preview": false})).unwrap();
+    let reached = s.execute("shaper.scribble", &params).unwrap();
+    assert_eq!(reached["regions"], json!(1), "{reached}");
+    assert_eq!(source_ids(&s, NodeId(reached["id"].as_u64().unwrap())), vec![art]);
+}
+
+/// The fill of an open path is reached where a mask shows it and hides the whole outline.
+#[test]
+fn shaper_scribble_erases_the_visible_fill_of_an_open_triangle() {
+    let mut s = session();
+    let points = [(0.0, 0.0), (200.0, 50.0), (0.0, 100.0)].map(Point::from);
+    let triangle = s
+        .edit("Open triangle", |d, _| {
+            let id = d.alloc_id();
+            let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+            let fill = Paint::solid(Color::BLACK);
+            let triangle = Node::path(id, path, vectorcraft_doc::Appearance::basic(fill, Paint::None, 1.0));
+            Ok(d.insert(d.default_layer(), 0, triangle)?)
+        })
+        .unwrap();
+    let mask = s.execute("shape.rectangle", &json!({"x": 20, "y": 35, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    let clip = mask_art(&mut s, &[triangle], mask);
+    s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+    let v = s.execute("shaper.scribble", &json!({"points": [[30, 45], [35, 55]]})).unwrap();
+    assert_eq!(v["regions"], json!(1), "{v}");
+    let g = NodeId(v["id"].as_u64().unwrap());
+    assert_eq!(fill(&s, g, 30.0, 45.0), None);
+}
+
+/// A scribble that starts outside an Even-Odd fill and ends in its hole erases the visible fill it crosses, where
+/// only the lines that close the open subpaths bound that fill and the mask hides the drawn outline.
+#[test]
+fn shaper_scribble_erases_a_visible_fill_it_only_crosses() {
+    let mut s = session();
+    let compound = s
+        .edit("Open compound path", |d, _| {
+            let part = |id, points: [(f64, f64); 3]| {
+                let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points.map(Point::from), false));
+                std::sync::Arc::new(Node::path(id, path, Default::default()))
+            };
+            let children =
+                vec![part(d.alloc_id(), [(0.0, 0.0), (200.0, 50.0), (0.0, 100.0)]), part(d.alloc_id(), [(10.0, 20.0), (190.0, 50.0), (10.0, 80.0)])];
+            let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children, rule: craft_geom::FillRule::EvenOdd });
+            compound.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0).into();
+            Ok(d.insert(d.default_layer(), 0, compound)?)
+        })
+        .unwrap();
+    let mask = s.execute("shape.rectangle", &json!({"x": -20, "y": 40, "width": 50, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    let clip = mask_art(&mut s, &[compound], mask);
+    s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+    let v = s.execute("shaper.scribble", &json!({"points": [[-10, 50], [20, 50]], "tolerance": 0.1})).unwrap();
+    assert_eq!(v["regions"], json!(1), "{v}");
+    let g = NodeId(v["id"].as_u64().unwrap());
+    assert_eq!(fill(&s, g, 5.0, 50.0), None);
+    assert_eq!(source_ids(&s, g), vec![compound]);
+}
+
+/// A source pick inside the fill of an open original selects it, more than six points from its drawn outline.
+#[test]
+fn shaper_source_pick_reaches_the_fill_of_an_open_original() {
+    let mut s = session();
+    let points = [(0.0, 0.0), (200.0, 50.0), (0.0, 100.0)].map(Point::from);
+    let triangle = s
+        .edit("Open triangle", |d, _| {
+            let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+            let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0);
+            let triangle = Node::path(d.alloc_id(), path, look);
+            Ok(d.insert(d.default_layer(), 0, triangle)?)
+        })
+        .unwrap();
+    let group = scribble(&mut s, &[[30.0, 45.0], [35.0, 55.0]]);
+    assert_eq!(source_ids(&s, group), vec![triangle]);
+    let picked = s.execute("shaper.select", &json!({"point": [30, 50], "source": true})).unwrap();
+    assert_eq!(picked["id"], json!(triangle.0));
+}
+
+/// A scribble over art that a clipping mask hides is one on empty canvas: it erases nothing, and one
+/// that starts on visible art and ends there removes the strokes too. In outline view it counts.
+#[test]
+fn shaper_scribble_treats_art_hidden_by_a_mask_as_empty_canvas() {
+    let mut s = session();
+    let a = rectangle(&mut s, 0.0, "#ff0000");
+    let b = rectangle(&mut s, 50.0, "#0000ff");
+    let clip = masked_to_120(&mut s, &[a, b]);
+    // Over the fill of the front rectangle and its right side, both hidden.
+    let hidden = json!([[130, 20], [160, 50], [130, 80]]);
+    s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    // The second one begins above the art that shows, so the mask lies in the box around it.
+    for points in [&hidden, &json!([[118, -30], [160, -30], [160, 50], [130, 50]])] {
+        let missed = s.execute("shaper.scribble", &json!({"points": points})).unwrap();
+        assert_eq!(missed, json!({"id": null, "regions": 0, "strokes": 0}), "{points}");
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    let reached = s.execute("shaper.scribble", &json!({"points": hidden, "outline": true})).unwrap();
+    assert!(reached["id"].is_u64(), "{reached}");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+    let g = scribble(&mut s, &[[110.0, 20.0], [110.0, 50.0], [140.0, 50.0]]);
+    assert_eq!(fill(&s, g, 110.0, 50.0), None);
+    assert!(!stroke(&s, g, 110.0, 0.0), "the scribble ended on empty canvas");
+    assert_eq!(fill(&s, g, 25.0, 50.0).as_deref(), Some("#ff0000"));
+    assert_eq!(source_ids(&s, g), vec![a, b]);
+    assert_eq!(node(&s, b).geometric_bounds().unwrap().x1, 150.0, "the original shape is kept whole");
+}
+
+/// Hidden art in a clip group does not stop a scribble over visible art outside the group, also where
+/// it lies in the box around the clipping path.
+#[test]
+fn shaper_scribble_leaves_out_hidden_art_of_another_group() {
+    let mut s = session();
+    let hidden = rectangle(&mut s, 0.0, "#0000ff");
+    // A circle through (0, 200) and (200, 0), which leaves the corner at (0, 0) hidden.
+    let mask = s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 400, "height": 400})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [hidden.0, mask]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let seen = rectangle(&mut s, 0.0, "#ff0000");
+    let scribbled = [[10, 10], [30, 15], [12, 30]];
+    let made = s.execute("shaper.scribble", &json!({"points": scribbled, "ids": [hidden.0, seen.0]})).unwrap();
+    assert_eq!(source_ids(&s, NodeId(made["id"].as_u64().unwrap())), vec![seen]);
+}
+
+/// An unfilled rectangle whose mask shows only its interior does not block a scribble on visible art in another container.
+#[test]
+fn shaper_scribble_ignores_the_unfilled_interior_of_masked_art() {
+    let mut s = session();
+    let unfilled = rectangle(&mut s, 0.0, "#0000ff");
+    s.execute("paint.setFill", &json!({"ids": [unfilled.0], "none": true})).unwrap();
+    let mask = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    mask_art(&mut s, &[unfilled], mask);
+    let seen = rectangle(&mut s, 0.0, "#ff0000");
+    let made = s.execute("shaper.scribble", &json!({"points": [[40, 40], [50, 50]], "ids": [unfilled.0, seen.0]})).unwrap();
+    assert_eq!(source_ids(&s, NodeId(made["id"].as_u64().unwrap())), vec![seen]);
+}
+
+/// A one-point scribble or repeated identical points erase a visible fill and leave the document and history unchanged on the hidden side.
+#[test]
+fn shaper_stationary_scribbles_erase_only_visible_fill() {
+    for count in [1, 3] {
+        let mut s = session();
+        let art = rectangle(&mut s, 50.0, "#ff0000");
+        let clip = masked_to_120(&mut s, &[art]);
+        s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+        let st = s.doc().unwrap();
+        let before = (st.doc.clone(), st.history.step(), st.history.undo.len(), st.history.redo.len());
+        let missed = s.execute("shaper.scribble", &json!({"points": vec![[135, 50]; count]})).unwrap();
+        assert_eq!(missed, json!({"id": null, "regions": 0, "strokes": 0}));
+        let st = s.doc().unwrap();
+        assert_eq!((st.doc.clone(), st.history.step(), st.history.undo.len(), st.history.redo.len()), before);
+
+        let made = s.execute("shaper.scribble", &json!({"points": vec![[90, 50]; count]})).unwrap();
+        assert_eq!(made["regions"], json!(1), "{made}");
+        let group = NodeId(made["id"].as_u64().unwrap());
+        assert_eq!(fill(&s, group, 90.0, 50.0), None);
+    }
+}
+
+/// A mask that cuts a scribble into too many parts causes a command error without changing the document, selection, isolation, or undo history.
+#[test]
+fn shaper_scribble_refuses_too_many_masked_parts() {
+    let mut s = session();
+    let art = rectangle(&mut s, 0.0, "#ff0000");
+    let mask = s
+        .edit("Sawtooth mask", |d, _| {
+            let teeth: Vec<_> = (0..=2000).map(|k| Point::new(f64::from(k) / 10.0, f64::from(k % 2))).collect();
+            let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&teeth, true));
+            let mask = Node::path(d.alloc_id(), path, Default::default());
+            Ok(d.insert(d.default_layer(), 1, mask)?)
+        })
+        .unwrap();
+    let clip = mask_art(&mut s, &[art], mask.0);
+    s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    let points: Vec<_> = (0..=66).map(|k| [if k % 2 == 0 { -1.0 } else { 201.0 }, 0.5]).collect();
+    assert_shaper_error(&mut s, "shaper.scribble", json!({"points": points}), "a clipping mask cuts the scribble into too many parts");
+}
+
+/// A source pick skips a hidden original and a locked original in front of an editable one.
+#[test]
+fn shaper_source_pick_skips_hidden_and_locked_originals() {
+    let mut s = session();
+    let back = rectangle(&mut s, 0.0, "#ff0000");
+    let locked = rectangle(&mut s, 25.0, "#00ff00");
+    let hidden = rectangle(&mut s, 50.0, "#0000ff");
+    let group = scribble(&mut s, &[[20.0, 20.0], [80.0, 50.0], [130.0, 80.0]]);
+    assert_eq!(source_ids(&s, group), vec![back, locked, hidden]);
+    s.edit("Hide and lock originals", |d, _| {
+        d.node_mut(hidden).unwrap().visible = false;
+        d.node_mut(locked).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let result = s.execute("shaper.select", &json!({"point": [75, 50], "source": true})).unwrap();
+    assert_eq!(result["id"], json!(back.0));
+}
+
+/// A source pick just outside a mask reaches a visible outline within six points while a hidden interior still misses.
+#[test]
+fn shaper_source_pick_reaches_an_outline_across_a_mask_edge() {
+    let mut s = session();
+    rectangle(&mut s, 0.0, "#ff0000");
+    let front = rectangle(&mut s, 50.0, "#0000ff");
+    let group = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
+    masked_to_120(&mut s, &[group]);
+    for point in [[123, 50], [127, 0]] {
+        let missed = s.execute("shaper.select", &json!({"point": point, "source": true, "tolerance": 20})).unwrap();
+        assert_eq!(missed["id"], Value::Null, "{point:?}");
+    }
+    let picked = s.execute("shaper.select", &json!({"point": [123, 0], "source": true, "tolerance": 0.1})).unwrap();
+    assert_eq!(picked["id"], json!(front.0));
+}
+
+/// A click reaches a masked Shaper Group, and the outlines of its original shapes, only where the mask
+/// shows them, except in outline view.
+#[test]
+fn shaper_clicks_miss_a_group_where_a_mask_hides_it() {
+    let mut s = session();
+    let a = rectangle(&mut s, 0.0, "#ff0000");
+    let b = rectangle(&mut s, 50.0, "#0000ff");
+    let g = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
+    masked_to_120(&mut s, &[g]);
+    let click = |s: &mut Session, x: f64, y: f64, more: Value| {
+        let mut p = json!({"point": [x, y]});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.execute("shaper.select", &p).unwrap()["id"].as_u64().map(NodeId)
+    };
+    for source in [false, true] {
+        assert_eq!(click(&mut s, 140.0, 50.0, json!({"source": source})), None, "source {source}");
+    }
+    assert_eq!(click(&mut s, 110.0, 50.0, json!({})), Some(g));
+    // The right side of the front shape is hidden, and its top side shows up to the mask. The right
+    // side of the back shape shows, though the group's result leaves it out.
+    assert_eq!(click(&mut s, 150.0, 50.0, json!({})), None);
+    assert_eq!(click(&mut s, 123.0, 0.0, json!({"tolerance": 1})), None, "the outline that shows is 3 pt away");
+    for (x, y, more, shape) in
+        [(110.0, 1.0, json!({}), b), (101.0, 50.0, json!({}), a), (122.0, 0.0, json!({}), b), (150.0, 50.0, json!({"outline": true}), b)]
+    {
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        assert_eq!(click(&mut s, x, y, more), Some(shape), "at {x}, {y}");
+        s.execute("object.exitIsolation", &json!({})).unwrap();
+    }
 }
 
 /// `shaper.releaseSource` takes the named original shape out, refuses a shape of another group or

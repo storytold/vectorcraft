@@ -908,6 +908,7 @@ fn collect_and_write(
         doc = d;
     }
     let mut entries = std::mem::take(&mut collector.entries);
+    let doc = super::links::with_previews_apart(&doc);
     let bytes = vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
     entries.insert(0, (doc_name.clone(), share_file(bytes)));
     let mut taken = std::mem::take(&mut collector.taken);

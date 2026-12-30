@@ -701,6 +701,57 @@ fn freeform_commands_refuse_a_number_or_boolean_given_as_text() {
     assert_eq!(points(&s, id).lines[0].len(), 3);
 }
 
+/// Out-of-range numbers and missing or malformed points are refused without changing the gradient or
+/// undo history. A saved step still uses the nearest end and the first two coordinates.
+#[test]
+fn freeform_commands_refuse_a_number_outside_its_range() {
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.freeform.addLine", json!({"points": [0, 1]}));
+    let (before, undo) = (points(&s, id), s.doc().unwrap().history.undo.len());
+    for (cmd, p, expected) in [
+        ("paint.freeform.setPoint", json!({"index": 0, "opacity": -0.1}), "`opacity` must be from 0 to 1"),
+        ("paint.freeform.setPoint", json!({"index": 0, "spread": 100.5}), "`spread` must be from 0 to 1"),
+        ("paint.freeform.addPoint", json!({"at": [150, 150], "opacity": 101}), "`opacity` must be from 0 to 1"),
+        ("paint.freeform.addPoint", json!({}), "missing `at` [x, y]"),
+        ("paint.freeform.addPoint", json!({"at": null}), "`at` must be [x, y]"),
+        ("paint.freeform.addPoint", json!({"at": [150, 150, 0]}), "`at` must be [x, y]"),
+        ("paint.freeform.setPoint", json!({"index": 0, "at": [150, 150, 0]}), "`at` must be [x, y]"),
+        ("paint.freeform.splitLine", json!({"line": 0, "segment": 0, "t": 1.5}), "`t` must be from 0 to 1, not 1.5"),
+        ("paint.freeform.splitLine", json!({"line": 0, "segment": 0, "t": -1}), "`t` must be from 0 to 1, not -1"),
+    ] {
+        let error = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(error.contains(expected), "{cmd} {p}: {error}");
+        assert_eq!((points(&s, id), s.doc().unwrap().history.undo.len()), (before.clone(), undo), "{cmd} {p}");
+    }
+    // Both ends of the percentage.
+    run(&mut s, "paint.freeform.setPoint", json!({"index": 0, "opacity": 0, "spread": 100}));
+    let p = points(&s, id).points[0];
+    assert_eq!((p.opacity, p.spread), (0.0, 1.0));
+
+    s.replay("paint.freeform.setPoint", &json!({"index": 0, "opacity": 250, "spread": -3, "at": [150, 160, 0]})).unwrap();
+    let p = points(&s, id).points[0];
+    assert_eq!((p.opacity, p.spread), (1.0, 0.0));
+    assert!(close(p.at, Point::new(150.0, 160.0)), "{:?}", p.at);
+    let i = s.replay("paint.freeform.splitLine", &json!({"line": 0, "segment": 0, "t": 1.5})).unwrap()["index"].as_u64().unwrap() as usize;
+    let f = points(&s, id);
+    assert!(close(f.points[i].at, f.points[1].at), "the split is at the segment's end");
+}
+
+#[test]
+fn set_fill_refuses_a_freeform_point_with_opacity_above_100() {
+    let (mut s, id) = freeform_rect();
+    let before = node(&s, id).appearance.fill_paint();
+    let p = json!({
+        "gradient": {
+            "kind": "freeform",
+            "freeform": {"points": [{"at": [150, 150], "color": "#ff0000", "opacity": 150}]}
+        }
+    });
+    let error = s.execute("paint.setFill", &p).unwrap_err().to_string();
+    assert!(error.contains("freeform point 0: `opacity` must be from 0 to 1, or a percentage up to 100, not 150"), "{error}");
+    assert_eq!(node(&s, id).appearance.fill_paint(), before);
+}
+
 #[test]
 fn point_commands_need_a_freeform_gradient() {
     let mut s = session();
@@ -758,6 +809,55 @@ fn point_commands_without_a_target_leave_the_selection_alone_under_the_bucket() 
     }
     run(&mut s, "paint.freeform.setPoint", json!({"index": 0, "color": "#ff0000", "ids": [id.0]}));
     assert_ne!(points(&s, id), before, "with ids the object's point changes");
+}
+
+/// A refused gradient edit leaves typing in progress. A successful edit records typing and paint separately.
+#[test]
+fn character_gradient_edits_keep_typing_until_an_edit_succeeds() {
+    let mut s = session();
+    let text = run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "Free", "size": 40}))["id"].clone();
+    let id = NodeId(text.as_u64().unwrap());
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    let text_and_opacity = |s: &Session| {
+        let vectorcraft_doc::NodeKind::Text(t) = &node(s, id).kind else { panic!("expected text") };
+        let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("expected a gradient fill") };
+        (t.plain_text(), g.freeform_on(t.local_bounds()).points[0].opacity)
+    };
+    let original = text_and_opacity(&s);
+    let view = ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": text, "anchor": 4, "caret": 4}));
+    s.tool_text("form", view).unwrap();
+    s.set_tool_option("select", &json!({"start": 0, "end": 4}));
+    assert!(s.typing_in_progress());
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (cmd, p, expected) in [
+        ("paint.freeform.addPoint", json!({"at": [150, 190], "color": "no color"}), "`color`"),
+        ("paint.freeform.addPoint", json!({"at": [150, 190], "opacity": "half"}), "`opacity`"),
+        ("paint.freeform.setPoint", json!({"index": 0, "at": [150]}), "`at`"),
+        ("paint.freeform.setPoint", json!({"index": 0, "spread": "wide"}), "`spread`"),
+        ("paint.freeform.setPoint", json!({"index": 99, "opacity": 0.25}), "no point 99"),
+        ("paint.editGradient", json!({"kind": "bogus"}), "unknown gradient kind `bogus`"),
+        ("paint.setGradientGeom", json!({"aspect": -100}), "a negative `aspect` applies to conic gradients"),
+    ] {
+        let error = s.execute(cmd, &p).unwrap_err();
+        assert!(matches!(&error, EngineError::BadParams { msg, .. } if msg.contains(expected)), "{cmd} {p}: {error}");
+        assert!(s.typing_in_progress(), "{cmd} {p}");
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd} {p}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{cmd} {p}");
+    }
+
+    let result = run(&mut s, "paint.freeform.setPoint", json!({"index": 0, "opacity": 0.25}));
+    assert_eq!(result, json!({"index": 0}));
+    assert!(!s.typing_in_progress());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 2);
+    assert_eq!(text_and_opacity(&s), (String::from("Freeform"), 0.25));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text_and_opacity(&s), (String::from("Freeform"), original.1));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text_and_opacity(&s), original);
 }
 
 /// The point and line commands refuse a point, line or segment of 2^32 + k, where k names one that

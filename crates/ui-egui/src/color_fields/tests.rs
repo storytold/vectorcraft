@@ -32,8 +32,9 @@ fn app() -> VectorcraftApp {
     app.run("swatch.new", json!({"name": "Ramp", "gradient": ramp})).unwrap();
     for (at, swatch) in [(10, "Warm"), (100, "Ink")] {
         app.run("shape.rectangle", json!({"x": at, "y": at, "width": 60, "height": 60})).unwrap();
-        app.run("paint.setFill", json!({"swatch": swatch})).unwrap();
         app.run("paint.setStroke", json!({"none": true})).unwrap();
+        // Last, so the fill is the active one: a swatch dropped on art paints that.
+        app.run("paint.setFill", json!({"swatch": swatch})).unwrap();
     }
     app
 }
@@ -370,6 +371,149 @@ fn a_recent_color_in_the_fill_popover_paints_with_a_field_active() {
     assert_eq!(art(&panel), (Paint::solid(color), before.1, before.2 + 1));
 }
 
+/// A swatch dropped on a color sets it, on the chip or on the text field, also when the other color is active. The art
+/// and the active field stay as they are, and a gradient swatch sets nothing.
+#[test]
+fn a_dropped_swatch_sets_the_color_it_lands_on() {
+    let mut panel = window(app());
+    let before = art(&panel);
+    let find = panel.rect("Pick Find Color").center();
+    let warm = swatch_at(&panel, STRIP, "Warm");
+    panel.drag_between(warm, find, Modifiers::NONE);
+    assert_eq!(texts(&panel), ("cmyk 0 40 80 0".to_owned(), String::new()));
+    assert_eq!(params(&panel)["anyColor"], json!({"swatch": "Warm"}));
+    assert_eq!(active(&panel.app()), None);
+
+    panel.click("Pick Find Color");
+    let replace = panel.rect("Pick Replace Color").center();
+    let ink = swatch_at(&panel, SWATCHES, "Ink");
+    panel.drag_between(ink, replace, Modifiers::NONE);
+    assert_eq!(texts(&panel), ("cmyk 0 40 80 0".to_owned(), "Ink".to_owned()));
+    assert_eq!(active(&panel.app()), Some(FIND));
+
+    let ramp = swatch_at(&panel, SWATCHES, "Ramp");
+    panel.drag_between(ramp, replace, Modifiers::NONE);
+    assert_eq!(texts(&panel).1, "Ink");
+    let none = swatch_at(&panel, STRIP, "None");
+    panel.drag_between(none, replace, Modifiers::NONE);
+    assert_eq!(params(&panel)["replaceColor"], json!("none"));
+    assert_eq!(art(&panel), before);
+}
+
+/// A chip of the strip carries what the row of its swatch in the Swatches panel carries, and dropped on art it paints
+/// that art.
+#[test]
+fn a_strip_chip_drags_as_its_swatch_row() {
+    use craft::ui::runtime::drag;
+
+    let mut panel = window(app());
+    let before = art(&panel);
+    let gap = pos2(PANEL.center().x, (PANEL.bottom() + STRIP.top()) / 2.0);
+    let [from_strip, from_list] = [STRIP, SWATCHES].map(|part| {
+        let at = swatch_at(&panel, part, "Ink");
+        panel.drag_hold_between(at, gap);
+        let carried = drag::active::<PanelDrag>(panel.ctx()).expect("the swatch is dragged");
+        panel.release();
+        panel.frame();
+        (*carried).clone()
+    });
+    assert_eq!(from_strip, from_list);
+    assert_eq!(art(&panel), before, "a drag that lands nowhere paints nothing");
+
+    let warm = swatch_at(&panel, STRIP, "Warm");
+    let at = panel.app().canvas_view().unwrap().to_screen(Point::new(130.0, 130.0));
+    panel.drag_between(warm, at, Modifiers::NONE);
+    let (fill, stroke, steps) = art(&panel);
+    assert_eq!((fill.color(), stroke, steps), (Some(Color::cmyk(0.0, 0.4, 0.8, 0.0)), before.1, before.2 + 1));
+}
+
+/// A dragged paint names a swatch only in the document contents it was dragged from. Elsewhere the color comes alone,
+/// also when a swatch there has the same name, except for Registration, which every document has. A Lab spot color comes
+/// as the CMYK color that its document shows.
+#[test]
+fn a_dragged_swatch_is_named_only_in_its_own_document() {
+    use crate::panels::swatches::{DragStart, index_of};
+
+    let mut app = app();
+    app.run("swatch.spotOptions", json!({"useLab": false})).unwrap();
+    app.run("swatch.new", json!({"name": "Lab Ink", "color": {"l": 50, "a": 20, "b": -30}, "spot": true})).unwrap();
+    let ink = Color::cmyk(0.9, 0.2, 0.0, 0.0);
+    let alone = Some(ColorPick::color(ink));
+    let (row, lab_row, registration, home, lab_shown) = {
+        let st = app.session.active().unwrap();
+        let start = DragStart::of(st, index_of(&app));
+        let rows = ["Ink", "Lab Ink", "[Registration]"].map(|name| start.swatch(name));
+        let [ink, lab, registration] = rows;
+        (ink, lab, registration, (st.uid, st.reverts), st.doc.global_color("Lab Ink").unwrap())
+    };
+    assert!(matches!(lab_shown, Color::Cmyk { .. }), "{lab_shown:?}");
+    let tint = |source| PanelDrag::paint_from(Paint::Solid { color: ink, swatch: Some("Ink".to_owned()), tint: 0.5 }, Some(source));
+    let reverted = (home.0, home.1 + 1);
+    let param = |app: &mut VectorcraftApp, drag: &PanelDrag| ColorPick::of_drag(app, drag).map(|pick| pick.param());
+    assert_eq!(param(&mut app, &row), Some(json!({"swatch": "Ink"})));
+    assert_eq!(param(&mut app, &tint(home)), Some(json!({"swatch": "Ink", "tint": 50.0})));
+    assert_eq!(ColorPick::of_drag(&mut app, &tint(reverted)), alone);
+    assert!(!takes_drag(&row, Some(reverted)), "a swatch row from before the revert");
+
+    app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    let yellow = json!({"name": "Ink", "color": {"c": 0, "m": 0, "y": 100, "k": 0}, "spot": true});
+    app.run("swatch.new", yellow.clone()).unwrap();
+    assert_eq!(ColorPick::of_drag(&mut app, &row), alone);
+    assert_eq!(ColorPick::of_drag(&mut app, &tint(home)), alone);
+    assert_eq!(ColorPick::of_drag(&mut app, &lab_row), Some(ColorPick::color(lab_shown)));
+    assert_eq!(param(&mut app, &registration), Some(json!({"swatch": "[Registration]"})));
+
+    app.run("window.previousDocument", json!({})).unwrap();
+    assert_eq!(app.session.active().map(|st| st.uid), Some(home.0));
+    app.run("swatch.delete", json!({"names": ["Ink"]})).unwrap();
+    app.run("swatch.new", yellow).unwrap();
+    assert_eq!(ColorPick::of_drag(&mut app, &row), alone, "another swatch has the dragged one's name now");
+
+    let group = PanelDrag::Paint { paint: Paint::None, params: Value::Null, rows: None, library: None, source: None };
+    assert!(!takes_drag(&group, Some(home)), "a color group has no paint");
+    let pattern = PanelDrag::paint(vectorcraft_doc::pattern::pattern_paint("Dots"));
+    assert!(!takes_drag(&pattern, Some(home)));
+    let art = PanelDrag::Art { document: home.0, reverts: home.1, ids: Vec::new() };
+    assert!(!takes_drag(&art, Some(home)));
+
+    let colors = |app: &VectorcraftApp| {
+        let row = &app.ui.find_replace_art_panel.conditions[0];
+        (row.find_color.clone(), row.replace_color.clone())
+    };
+    let before = colors(&app);
+    app.session.doc_mut().unwrap().reverts += 1;
+    take_drop(&mut app, FIND, &row);
+    take_drop(&mut app, REPLACE, &row);
+    assert_eq!(colors(&app), before);
+}
+
+/// A dragged tint uses its captured color after its base swatch changes. A Registration tint keeps its link and
+/// tint in another document with a swatch of the same name.
+#[test]
+fn a_dragged_tint_keeps_the_color_it_started_with() {
+    use crate::panels::swatches::{DragStart, index_of};
+
+    let mut app = app();
+    let [tint, mark] = ["Ink", "[Registration]"].map(|base| {
+        let made = app.run("swatch.new", json!({"swatch": base, "tint": 40})).unwrap();
+        made["name"].as_str().unwrap().to_owned()
+    });
+    let (tint_row, mark_row, tint_color) = {
+        let st = app.session.active().unwrap();
+        let start = DragStart::of(st, index_of(&app));
+        let color = st.doc.tint_paint("Ink", 0.4).and_then(|paint| paint.color()).unwrap();
+        (start.swatch(&tint), start.swatch(&mark), color)
+    };
+    app.run("swatch.edit", json!({"name": "Ink", "color": {"c": 0, "m": 0, "y": 100, "k": 0}})).unwrap();
+    assert_eq!(ColorPick::of_drag(&mut app, &tint_row), Some(ColorPick::color(tint_color)));
+
+    app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    app.run("swatch.new", json!({"name": mark, "color": {"c": 0, "m": 100, "y": 0, "k": 0}})).unwrap();
+    let st = app.session.active().unwrap();
+    let expected = ColorPick::swatch(st.uid, &st.doc, "[Registration]", Some(0.4)).unwrap();
+    assert_eq!(ColorPick::of_drag(&mut app, &mark_row), Some(expected));
+}
+
 /// Without an active field the strip paints: a click the fill and an Alt-click the stroke.
 #[test]
 fn without_an_active_field_the_strip_paints() {
@@ -389,7 +533,7 @@ fn without_an_active_field_the_strip_paints() {
 fn a_focused_chip_fills_the_active_field() {
     let mut panel = window(app());
     let before = art(&panel);
-    panel.click_role("Replace:", Role::TEXT_INPUT);
+    panel.click("Pick Replace Color");
     assert_eq!(active(&panel.app()), Some(REPLACE));
     // The strip comes before the Swatches panel, so this is its chip.
     panel.focus("Ink");
@@ -572,23 +716,66 @@ fn from_selection_keeps_a_swatch_link_and_tint() {
 }
 
 /// Find and Replace stand beside each other at the width of a docked panel and one under the other in a narrow one. Each
-/// chip stays on the line of its text field.
+/// chip stays on the line of its eyedropper, and no hex/text input fields are shown.
 #[test]
 fn the_colors_stand_beside_each_other_where_there_is_room() {
-    for (width, beside) in [(300.0, true), (200.0, false)] {
+    for (width, beside) in [(300.0, true), (120.0, false)] {
         let mut panel = Panel::showing(app(), find_replace_art::show);
         panel.room(vec2(width, 600.0));
         (0..4).for_each(|_| panel.frame());
+        assert!(!panel.shows_role("Find:", Role::TEXT_INPUT));
+        assert!(!panel.shows_role("Replace:", Role::TEXT_INPUT));
         let chip = |name: &str| panel.rects(name)[0];
         let (find, replace) = (chip("Pick Find Color"), chip("Pick Replace Color"));
         assert_eq!((find.center().y - replace.center().y).abs() < 1.0, beside, "{width}: {find} {replace}");
-        for (chip, field) in [(find, "Find:"), (replace, "Replace:")] {
-            let rects = panel.rects(field);
-            assert!(!rects.is_empty(), "{field}");
-            let on_line = rects.into_iter().any(|text| (text.center().y - chip.center().y).abs() < 1.0);
-            assert!(on_line, "{width}: {field}");
+        for (chip, dropper) in [(find, "Take the Find color from the art"), (replace, "Take the Replace color from the art")] {
+            let rects = panel.rects(dropper);
+            assert!(!rects.is_empty(), "{dropper}");
+            let on_line = rects.into_iter().any(|r| (r.center().y - chip.center().y).abs() < 1.0);
+            assert!(on_line, "{width}: {dropper}");
         }
     }
+}
+
+#[test]
+fn clear_removes_only_the_cleared_sides_color_param() {
+    let mut a = app();
+    let st = a.session.doc().unwrap();
+    let ink = ColorPick::swatch(st.uid, &st.doc, "Ink", None).unwrap();
+    let other = ColorPick::color(vectorcraft_color::Color::rgb(0.0, 1.0, 0.0));
+    find_replace_art::set_color(&mut a, 1, false, ink);
+    find_replace_art::set_color(&mut a, 1, true, other);
+    let mut panel = window(a);
+    assert!(params(&panel).get("anyColor").is_some());
+    assert!(params(&panel).get("replaceColor").is_some());
+
+    panel.click("Clear Find Color");
+    assert_eq!(texts(&panel).0, "");
+    assert_eq!(texts(&panel).1, "#00ff00");
+    assert!(params(&panel).get("anyColor").is_none(), "clearing Find omits its color param");
+    assert!(params(&panel).get("replaceColor").is_some(), "Replace color stays");
+
+    panel.click("Clear Replace Color");
+    assert_eq!(texts(&panel), (String::new(), String::new()));
+    assert!(params(&panel).get("replaceColor").is_none(), "clearing Replace omits its color param");
+    assert!(params(&panel).get("colorTarget").is_none(), "clearing Replace omits colorTarget");
+}
+
+#[test]
+fn chip_exposes_empty_none_and_linked_swatch_values() {
+    let empty = window(app());
+    assert_eq!(empty.value("Pick Find Color").as_deref(), Some("Empty"));
+    assert_eq!(empty.value("Pick Replace Color").as_deref(), Some("Empty"));
+
+    let mut a = app();
+    let st = a.session.doc().unwrap();
+    let ink = ColorPick::swatch(st.uid, &st.doc, "Ink", None).unwrap();
+    find_replace_art::set_color(&mut a, 1, false, ColorPick::none());
+    find_replace_art::set_color(&mut a, 1, true, ink);
+    let panel = window(a);
+    assert_eq!(panel.value("Pick Find Color").as_deref(), Some("None"));
+    assert_eq!(panel.description("Pick Find Color").as_deref(), Some("none"));
+    assert_eq!(panel.description("Pick Replace Color").as_deref(), Some("Ink"));
 }
 
 #[test]

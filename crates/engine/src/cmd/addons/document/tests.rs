@@ -52,6 +52,128 @@ fn flood_fill_action_batch_rejects_non_object_params_at_preflight() {
     }
 }
 
+/// A file that another program makes at the chosen name before the save writes it is kept, and the save
+/// takes the next number, for a file written as it is encoded and for one encoded first.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_file_made_at_the_chosen_name_is_kept_and_the_save_takes_the_next_number() {
+    use crate::cmd::fileio::{SaveMode, expects_new};
+
+    for (mode, format) in [(SaveMode::Copy, "vectorcraft"), (SaveMode::Copy, "svg"), (SaveMode::Save, "svg")] {
+        let dir = vectorcraft_testkit::TempDir::new("document-tools-late");
+        let (first, second) = (dir.join(format!("late.{format}")), dir.join(format!("late-2.{format}")));
+        // The name is free when it is looked up, and taken right after that.
+        let taken = |path: &str| {
+            if Path::new(path) == first {
+                std::fs::write(path, "theirs").unwrap();
+            }
+            false
+        };
+        let mut s = boards();
+        let folder = dir.as_path().to_string_lossy();
+        let (path, _) = super::save_numbered(&mut s, mode, [&folder, "late", format], json!({"format": format}), &taken).unwrap();
+        assert_eq!(Path::new(&path), second, "{mode:?} {format}");
+        assert_eq!(std::fs::read(&first).unwrap(), b"theirs", "{mode:?} {format}");
+        assert_ne!(std::fs::read(&second).unwrap(), b"theirs", "{mode:?} {format}");
+        assert!(!expects_new(&first.to_string_lossy()), "{mode:?} {format}: the name is not noted for later saves");
+        let own = (mode == SaveMode::Save).then_some(second.as_path());
+        assert_eq!(s.doc().unwrap().path.as_deref().map(Path::new), own, "{mode:?} {format}");
+    }
+}
+
+/// A link to a missing file that another program makes at the chosen name is kept as a file is: the save
+/// takes the next number and creates nothing where the link leads.
+#[cfg(unix)]
+#[test]
+fn a_link_made_at_the_chosen_name_is_kept_and_the_save_takes_the_next_number() {
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-late-link");
+    let (first, missing) = (dir.join("late.svg"), dir.join("missing.svg"));
+    let taken = |path: &str| {
+        if Path::new(path) == first && std::fs::symlink_metadata(path).is_err() {
+            std::os::unix::fs::symlink(&missing, path).unwrap();
+        }
+        false
+    };
+    let mut s = boards();
+    let folder = dir.as_path().to_string_lossy();
+    let mode = crate::cmd::fileio::SaveMode::Copy;
+    let (path, _) = super::save_numbered(&mut s, mode, [&folder, "late", "svg"], json!({"format": "svg"}), &taken).unwrap();
+    assert_eq!(Path::new(&path), dir.join("late-2.svg"));
+    assert_eq!(std::fs::read_link(&first).unwrap(), missing);
+    assert!(!missing.exists());
+}
+
+/// A file that another program makes at the name of an artboard's file, after the names were looked up,
+/// is kept, and the copy, whose main file is written by then, is reported as incomplete.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_file_made_at_an_artboards_name_is_kept_and_the_copy_is_an_error() {
+    use crate::cmd::fileio::{COPY_INCOMPLETE, SaveMode};
+
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-late-board");
+    let main = dir.join("late.vectorcraft");
+    let theirs = std::cell::RefCell::new(None);
+    let taken = |path: &str| {
+        if Path::new(path) != main && theirs.borrow().is_none() {
+            std::fs::write(path, "theirs").unwrap();
+            *theirs.borrow_mut() = Some(PathBuf::from(path));
+        }
+        false
+    };
+    let mut s = boards();
+    let folder = dir.as_path().to_string_lossy();
+    let params = json!({"format": "vectorcraft", "separateArtboards": true});
+    let error = super::save_numbered(&mut s, SaveMode::Copy, [&folder, "late", "vectorcraft"], params, &taken).unwrap_err().to_string();
+    assert!(error.contains(COPY_INCOMPLETE), "{error}");
+    assert!(main.is_file());
+    assert_eq!(std::fs::read(theirs.borrow().as_ref().unwrap()).unwrap(), b"theirs");
+}
+
+/// A folder that another program makes at the name of an artboard's file before anything is written
+/// takes the name: the copy takes the next number for all of its files.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_folder_made_at_an_artboards_name_moves_the_copy_to_the_next_number() {
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-late-folder");
+    let main = dir.join("late.vectorcraft");
+    let theirs = std::cell::RefCell::new(None);
+    let taken = |path: &str| {
+        if Path::new(path) != main && theirs.borrow().is_none() {
+            std::fs::create_dir(path).unwrap();
+            *theirs.borrow_mut() = Some(PathBuf::from(path));
+            return false;
+        }
+        Path::new(path).exists()
+    };
+    let mut s = boards();
+    let folder = dir.as_path().to_string_lossy();
+    let params = json!({"format": "vectorcraft", "separateArtboards": true});
+    let mode = crate::cmd::fileio::SaveMode::Copy;
+    let (path, saved) = super::save_numbered(&mut s, mode, [&folder, "late", "vectorcraft"], params, &taken).unwrap();
+    assert_eq!(Path::new(&path), dir.join("late-2.vectorcraft"));
+    assert_eq!(saved["files"].as_array().unwrap().len(), 4, "{saved}");
+    assert!(!main.exists(), "nothing is written under the first number");
+    assert!(theirs.borrow().as_ref().unwrap().is_dir());
+}
+
+/// When every number is taken, the first one only after it was looked up once, the save is an error and
+/// the document is as it was: no file of its own, and still modified.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_save_that_finds_every_name_taken_leaves_the_document_as_it_was() {
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-all-taken");
+    let looked_up = std::cell::Cell::new(false);
+    let taken = |_: &str| looked_up.replace(true);
+    let mut s = boards();
+    let folder = dir.as_path().to_string_lossy();
+    let mode = crate::cmd::fileio::SaveMode::Save;
+    let error = super::save_numbered(&mut s, mode, [&folder, "late", "vectorcraft"], json!({"format": "vectorcraft"}), &taken).unwrap_err();
+    assert!(error.to_string().contains(super::RESULT_NAMES_TAKEN), "{error}");
+    let st = s.doc().unwrap();
+    assert_eq!((st.path.as_deref(), st.is_dirty()), (None, true));
+    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0, "nothing written");
+}
+
 /// A folder too big to list in full is refused rather than traced in part.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

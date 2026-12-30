@@ -373,6 +373,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("gridsInBack", "Draws the grid behind the artwork; off, the grid is drawn over it."),
     ("showPixelGrid", "In Pixel Preview at 600% zoom or more, the active view shows a line at the edge of every document pixel over the artwork."),
     ("patternTileEdgeColor", "The color of the tile edge and the dashed swatch bounds shown while you edit a pattern."),
+    ("transparencyGridByDefault", "Show the transparency grid in documents without their own View menu setting."),
     ("transparencyGridOverride", "Use these colors and size in every document that shows the transparency grid."),
     ("transparencyGridSize", "The size of each transparency grid square on screen."),
     ("transparencyGridColor1", "The first transparency grid color. Set both colors the same for a solid background."),
@@ -397,8 +398,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "rotationAngleTicks",
-        "While you rotate art or guides by dragging, shows a tick every 5° around the pivot and snaps the turn to a tick the pointer comes near.",
+        "While you rotate art or guides by dragging, shows angle ticks around the pivot and snaps the turn to a tick the pointer comes near.",
     ),
+    ("rotationTickStep", "This angle spaces ticks in both directions from the drag start. The gap opposite the start can be uneven."),
+    ("rotationShiftStep", "Shift uses this step from the drag start. The Parametric Shape rotation handle counts from upright."),
     (
         "rotationLevelGuides",
         "While you rotate art by dragging, snaps the turn to one that lines two anchors up horizontally or vertically, and shows a line through them.",
@@ -487,7 +490,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showArtboardShadows", "Shows the shadows around artboards in normal Preview."),
     (
         "panelDividers",
-        "The lines between the sections of panels. Accent Tint and Accent Glow use the accent color of the interface. With high contrast the lines keep their high contrast color, and this setting has no effect.",
+        "The lines between the sections of panels and between the groups of the toolbars, the Control bar, the Document Bar and the status bar. In these bars Accent Glow is a plain line. Accent Tint and Accent Glow use the accent color of the interface. With high contrast the lines keep their high contrast color, and this setting has no effect.",
     ),
     (
         "autoCollapseIconPanels",
@@ -500,6 +503,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "hideStatusBarSnapping",
         "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus; the View menu and the shortcuts still change snapping.",
+    ),
+    (
+        "showStatusBarTimings",
+        "The status bar shows how long the last canvas render and the last interface frame took, and the frame rate, when it has room for them. You can also turn this on or off in the menu you get by right-clicking an empty part of the status bar.",
     ),
     (
         "hidePropertiesSnapOptions",

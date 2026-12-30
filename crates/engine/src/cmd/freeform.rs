@@ -2,16 +2,18 @@
 //! Gradient panel's freeform section, the Color panel and the Gradient tool edit them through
 //! these). Points are given in document coordinates; type runs keep them in text space.
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
-use vectorcraft_color::{Freeform, FreeformMode, FreeformPoint, GradientKind, Paint};
+use vectorcraft_color::{Color, Freeform, FreeformMode, FreeformPoint, GradientKind, Paint};
 use vectorcraft_doc::appearance::stroke_paint_bounds;
 use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, TextObject};
 
 use super::appearance::{edit_items, index_param};
 use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
-use super::{CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, number_or, point_indices, point_param, switch_or};
+use super::{
+    CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, is_reading_saved_step, number_or, point_indices, point_param, switch_or,
+};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -253,33 +255,49 @@ struct Space {
     scale: f64,
 }
 
-/// The `opacity` / `spread` convention: 0..1, or a percentage above 1.
+/// The `opacity` / `spread` convention: 0..1, or a percentage above 1. A number below 0 or above 100
+/// is an error. While a saved step plays, the nearest end is used, as when the step was recorded.
 fn fraction(v: &Value, key: &str) -> std::result::Result<f32, String> {
     let x = v.as_f64().ok_or_else(|| format!("`{key}` must be a number"))?;
+    if !(0.0..=100.0).contains(&x) && !is_reading_saved_step() {
+        return Err(format!("`{key}` must be from 0 to 1, or a percentage up to 100, not {v}"));
+    }
     Ok((if x > 1.0 { x / 100.0 } else { x }).clamp(0.0, 1.0) as f32)
 }
 
-/// Apply the `at` (mapped by `to_paint`), `color`, `opacity` and `spread` fields of `v` to `pt`.
-fn point_fields(v: &Value, pt: &mut FreeformPoint, to_paint: Affine) -> std::result::Result<(), String> {
-    if v.get("at").is_some() {
-        pt.at = to_paint * point_param(v, "at").ok_or("`at` must be [x, y]")?;
-    }
-    if let Some(c) = v.get("color") {
-        pt.color = color_value(c).ok_or("`color` must be a colour")?;
-    }
-    if let Some(o) = v.get("opacity") {
-        pt.opacity = fraction(o, "opacity")?;
-    }
-    if let Some(s) = v.get("spread") {
-        pt.spread = fraction(s, "spread")?;
-    }
-    Ok(())
+/// The fields of a freeform point that a command was given.
+struct PointFields {
+    at: Option<Point>,
+    color: Option<Color>,
+    opacity: Option<f32>,
+    spread: Option<f32>,
 }
 
-/// The `color` of `p` as the document stores it: an RGB color in a CMYK document becomes CMYK
-/// through the color settings ([`super::paint::new_color`]). `None` without a valid one.
-fn given_color(s: &Session, p: &Value) -> Option<vectorcraft_color::Color> {
-    p.get("color").and_then(color_value).map(|c| super::paint::new_color(s, p, c))
+impl PointFields {
+    /// The `at`, `color`, `opacity` and `spread` of `v`, each checked.
+    fn read(v: &Value) -> std::result::Result<Self, String> {
+        let at = v.get("at").map(|_| point_param(v, "at").ok_or("`at` must be [x, y]")).transpose()?;
+        let color = v.get("color").map(|c| color_value(c).ok_or("`color` must be a colour")).transpose()?;
+        let opacity = v.get("opacity").map(|o| fraction(o, "opacity")).transpose()?;
+        let spread = v.get("spread").map(|s| fraction(s, "spread")).transpose()?;
+        Ok(Self { at, color, opacity, spread })
+    }
+
+    /// Write the given fields to `pt`, with `at` mapped by `to_paint`.
+    fn write(&self, pt: &mut FreeformPoint, to_paint: Affine) {
+        pt.at = self.at.map_or(pt.at, |at| to_paint * at);
+        pt.color = self.color.unwrap_or(pt.color);
+        pt.opacity = self.opacity.unwrap_or(pt.opacity);
+        pt.spread = self.spread.unwrap_or(pt.spread);
+    }
+}
+
+/// The [`PointFields`] of a command, read before its edit. The color is as
+/// the document stores it: an RGB color in a CMYK document becomes CMYK through the color settings
+/// ([`super::paint::new_color`]).
+fn point_fields(s: &Session, p: &Value, cmd: &str) -> Result<PointFields> {
+    let fields = PointFields::read(p).map_err(|e| bad(cmd, e))?;
+    Ok(PointFields { color: fields.color.map(|c| super::paint::new_color(s, p, c)), ..fields })
 }
 
 /// Parse the `freeform` param of a gradient paint (`{points: [{at, color, opacity?, spread?}],
@@ -293,7 +311,7 @@ pub(crate) fn parse_freeform(v: &Value) -> std::result::Result<Freeform, String>
             return Err(format!("freeform point {i} needs `at` [x, y] and a valid `color`"));
         };
         let mut pt = FreeformPoint::new(at, color);
-        point_fields(pv, &mut pt, Affine::IDENTITY).map_err(|e| format!("freeform point {i}: {e}"))?;
+        PointFields::read(pv).map_err(|e| format!("freeform point {i}: {e}"))?.write(&mut pt, Affine::IDENTITY);
         f.points.push(pt);
     }
     if let Some(lines) = v.get("lines") {
@@ -311,6 +329,29 @@ pub(crate) fn parse_freeform(v: &Value) -> std::result::Result<Freeform, String>
 
 pub(crate) fn parse_mode(m: &str) -> std::result::Result<FreeformMode, String> {
     FreeformMode::parse(m).ok_or_else(|| format!("unknown freeform mode `{m}` (points, lines)"))
+}
+
+/// Edit the freeform points in paint space and store them when they change.
+fn edit_paint<R>(
+    paint: &mut Paint,
+    bounds: Rect,
+    to_doc: Affine,
+    cmd: &str,
+    f: impl FnOnce(&mut Freeform, Space) -> std::result::Result<R, String>,
+) -> Result<R> {
+    let Paint::Gradient(g) = paint else { return Err(bad(cmd, NOT_FREEFORM)) };
+    if g.gradient.kind != GradientKind::Freeform {
+        return Err(bad(cmd, NOT_FREEFORM));
+    }
+    let to_paint = if to_doc == Affine::IDENTITY { to_doc } else { to_doc.inverse() };
+    let before = g.freeform_on(bounds);
+    let mut ff = before.clone().into_owned();
+    let result = f(&mut ff, Space { to_paint, scale: spread_scale(bounds) }).map_err(|e| bad(cmd, e))?;
+    if ff != *before {
+        g.set_freeform(ff);
+        g.swatch = None;
+    }
+    Ok(result)
 }
 
 /// Run `f` on the freeform gradient behind the proxy of each target (the selection, or `ids`),
@@ -354,28 +395,19 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
         return Err(bad(cmd, "select an object with a freeform gradient"));
     }
     let mut first = None;
-    let mut apply = |paint: &mut Paint, b: Rect, to_doc: Affine| -> Result<()> {
-        let Paint::Gradient(g) = paint else { return Err(bad(cmd, NOT_FREEFORM)) };
-        if g.gradient.kind != GradientKind::Freeform {
-            return Err(bad(cmd, NOT_FREEFORM));
+    let mut apply = |paint: &mut Paint, b: Rect, to_doc: Affine, record: bool| -> Result<()> {
+        let result = edit_paint(paint, b, to_doc, cmd, &mut f)?;
+        if record {
+            first.get_or_insert(result);
         }
-        let to_paint = if to_doc == Affine::IDENTITY { to_doc } else { to_doc.inverse() };
-        let before = g.freeform_on(b);
-        let mut ff = before.clone().into_owned();
-        let r = f(&mut ff, Space { to_paint, scale: spread_scale(b) }).map_err(|e| bad(cmd, e))?;
-        if ff != *before {
-            g.set_freeform(ff);
-            g.swatch = None;
-        }
-        first.get_or_insert(r);
         Ok(())
     };
     if on_characters {
-        super::gradient::edit_characters(s, stroke, false, |paint, b, xf| {
+        super::gradient::edit_characters(s, stroke, false, |paint, b, xf, record| {
             if xf.determinant().abs() < 1e-12 {
                 return Err(bad(cmd, "the type object is flattened to nothing"));
             }
-            apply(paint, b, xf).map(|()| true)
+            apply(paint, b, xf, record).map(|()| true)
         })?;
         let result = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
         super::gradient::remember_character_paint(s, stroke);
@@ -392,7 +424,7 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
             let bounds =
                 if stroke { ap.stroke_at(index).map(|st| st.paint_bounds(bounds)) } else { Some(bounds) }.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
             let paint = if stroke { ap.stroke_at_mut(index).map(|st| &mut st.paint) } else { ap.fill_at_mut(index).map(|f| &mut f.paint) };
-            apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, bounds, Affine::IDENTITY)
+            apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, bounds, Affine::IDENTITY, true)
         })?;
         let result = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
         if let Some(paint) = super::typepath::first_paint(s, &type_paths, stroke, first_index) {
@@ -412,14 +444,14 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
             }
             for r in t.proxy_runs_mut() {
                 let (paint, b) = run_paint_mut(r, stroke, lb);
-                apply(paint, b, xf)?;
+                apply(paint, b, xf, true)?;
             }
             return Ok(());
         }
         let b = item_paint_bounds(n, index, !stroke).ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
         let paint =
             if stroke { n.appearance.stroke_at_mut(index).map(|l| &mut l.paint) } else { n.appearance.fill_at_mut(index).map(|l| &mut l.paint) };
-        apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, b, Affine::IDENTITY)
+        apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, b, Affine::IDENTITY, true)
     })?;
     let r = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
     // The edited gradient is the last one used (`paint.lastGradient`).
@@ -454,22 +486,22 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
     let item = super::gradient::gradient_item_target(s, p, C)?;
     let stroke = super::gradient::gradient_edits_stroke(s, p, item, C)?;
     let owner = point_owner(s, p, C, !stroke)?;
-    let at = point_param(p, "at").ok_or_else(|| bad(C, "missing `at` [x, y]"))?;
+    let at = point_param(p, "at").ok_or_else(|| {
+        let message = if p.get("at").is_none() { "missing `at` [x, y]" } else { "`at` must be [x, y]" };
+        bad(C, message)
+    })?;
     let join = match p.get("line") {
         None | Some(Value::Bool(false)) => None,
         Some(Value::Bool(true)) => s.freeform_point.filter(|(_, held)| *held == owner).map(|(i, _)| i),
         Some(_) => return Err(bad(C, "`line` must be true or false")),
     };
     super::paint::check_keep_model(p, C)?;
-    let given = given_color(s, p);
+    let fields = point_fields(s, p, C)?;
     let index = edit(s, p, C, |f, sp| {
         let q = sp.to_paint * at;
         let (color, opacity) = f.sample(q, sp.scale);
         let mut pt = FreeformPoint { opacity, ..FreeformPoint::new(q, color) };
-        point_fields(p, &mut pt, sp.to_paint)?;
-        if let Some(c) = given {
-            pt.color = c;
-        }
+        fields.write(&mut pt, sp.to_paint);
         let i = f.add_point(pt);
         if let Some(from) = join {
             f.connect(from, i);
@@ -533,13 +565,10 @@ fn set_point(s: &mut Session, p: &Value) -> Result<Value> {
     if mode.is_some() && p.get("color").is_some() {
         return Err(bad(C, "`colorMode` cannot be combined with color"));
     }
-    let given = given_color(s, p);
+    let fields = point_fields(s, p, C)?;
     edit(s, p, C, |f, sp| {
         check_index(f, i)?;
-        point_fields(p, &mut f.points[i], sp.to_paint)?;
-        if let Some(c) = given {
-            f.points[i].color = c;
-        }
+        fields.write(&mut f.points[i], sp.to_paint);
         if let Some(mode) = mode {
             f.points[i].color = super::gradient::convert_color_mode(f.points[i].color, mode);
         }
@@ -606,6 +635,10 @@ fn split_line(s: &mut Session, p: &Value) -> Result<Value> {
     let line = index_param(p, "line", C)?;
     let segment = index_param(p, "segment", C)?;
     let t = number_or(p, "t", 0.5, C)?;
+    // A saved step takes the nearest end, as when it was recorded.
+    if !(0.0..=1.0).contains(&t) && !is_reading_saved_step() {
+        return Err(bad(C, format!("`t` must be from 0 to 1, not {t}")));
+    }
     let index = edit(s, p, C, |f, _| f.split_line(line, segment, t).ok_or_else(|| format!("no segment {segment} on line {line}")))?;
     s.select_freeform_point(Some(index), owner);
     Ok(json!({ "index": index }))
@@ -649,6 +682,18 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_freeform_point_fields_name_the_point_and_field() {
+        for field in ["opacity", "spread"] {
+            let mut value = json!({"points": [
+                {"at": [0, 0], "color": "#ff0000"},
+                {"at": [50, 0], "color": "#00ff00"}
+            ]});
+            value["points"][1][field] = json!("half");
+            assert_eq!(parse_freeform(&value).unwrap_err(), format!("freeform point 1: `{field}` must be a number"));
+        }
+    }
 
     /// A line with an index that isn't a point's is refused, not shortened to the indices that are.
     #[test]
