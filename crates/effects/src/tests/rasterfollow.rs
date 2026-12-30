@@ -5227,7 +5227,7 @@ fn a_repeats_effects_leave_the_crop_marks_on_copies_in_its_cells_apart() {
     assert_eq!(marks_in(&drawn).len(), 0, "the marks are told from the art");
     let (got, want) = (drawn.geometric_bounds().unwrap(), repeat(vec![copies()]).geometric_bounds().unwrap());
     assert!(rects_near(&[got], &[want]), "{got:?}, not {want:?}");
-    let recolored = crate::adjust(&art, None, &|_| None, &mut |_, _| None, &|_| true).unwrap();
+    let recolored = crate::adjust(&art, &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
     let (mut lines, mut fills) = (vec![], vec![]);
     recolored.walk(&mut |c| {
         for item in c.appearance.items.iter().filter(|i| !i.paint().is_none()) {

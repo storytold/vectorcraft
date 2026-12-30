@@ -1301,14 +1301,19 @@ fn own_later_effects(n: &Node) -> Option<crate::raster::LaterGroups> {
     applies.then(|| crate::raster::LaterGroups::enter(n))
 }
 
-/// [`later_effects_of`] for the boundary's effects on the copies of distorted Repeater `n`.
-fn boundary_later_effects(n: &Node) -> Option<crate::raster::LaterGroups> {
+/// The effects of its boundary that distorted Repeater `n` applies to the group of its copies. `None` for
+/// other objects.
+pub(crate) fn boundary_effects(n: &Node) -> Option<&[Effect]> {
     let NodeKind::Repeat(r) = &n.kind else { return None };
     let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind else { return None };
-    let distortion = grid.boundary_distortion.as_deref().filter(|_| grid.distorted)?;
+    grid.boundary_distortion.as_deref().filter(|_| grid.distorted).map(|distortion| distortion.effects.as_slice())
+}
+
+/// [`later_effects_of`] for the boundary's effects on the copies of distorted Repeater `n`.
+fn boundary_later_effects(n: &Node) -> Option<crate::raster::LaterGroups> {
     // The group of the copies that takes these effects has the Repeater's id
     // ([`vectorcraft_doc::RepeatSpec::expands_to_one_group`]).
-    Some(crate::raster::LaterGroups::enter_effects(&distortion.effects, n.id.0))
+    boundary_effects(n).map(|effects| crate::raster::LaterGroups::enter_effects(effects, n.id.0))
 }
 
 thread_local! {
@@ -3912,8 +3917,10 @@ pub(crate) fn group_intertwines(doc: Option<&Document>, art: &mut Node) {
 /// distorted image there ([`is_plain_distorted_image`]). Other distorted images stay images. The members
 /// of a compound shape, or of a group or layer with a visible Pathfinder, geometry or 3D effect,
 /// stay for those operations to evaluate, and Intertwine groups stay for [`group_intertwines`].
+/// When `n` has no geometry effects, only its projection reaches the art: the live objects among those
+/// members then become their art in place, below the operation.
 /// A member that the generation budget refuses stays live and draws
-/// without the instance's geometry effects. The caller holds one generation budget for all members
+/// without the instance's geometry effects or projection. The caller holds one generation budget for all members
 /// ([`sharing_generation`]). With effects
 /// on the active fill or stroke of `n`, the filled paths that were strokes are marked
 /// ([`MarkedStrokes`]); returns whether they are, for the caller to take the marks off
@@ -3968,6 +3975,7 @@ fn live_members_as_art(
     let rows = live && !marks_strokes() && (has_item_geometry(n) || has_instance_row_raster(n));
     let _marked = rows.then(MarkedStrokes::enter);
     let refusals = vectorcraft_doc::live::generation_refusals();
+    let evaluate = EvaluateMembers { art: &evaluate, below_operations: geometry_effects(n).is_empty() && n.projection().is_some() };
     if let Some(replaced) = crate::group::in_symbol_of(n, || live_members_replaced(art, &evaluate)) {
         *art = replaced;
     }
@@ -4014,10 +4022,9 @@ pub(crate) fn note_unexpanded_live_art() {
 /// `n` with the live objects in it that [`live_members_as_art`] evaluates replaced by what `evaluate`
 /// gives for each, told whether the object is the clipping path of `n` or holds one. `None` when none is
 /// replaced.
-fn live_members_replaced(n: &Node, evaluate: &EvaluateMember<'_>) -> Option<Node> {
+fn live_members_replaced(n: &Node, evaluate: &EvaluateMembers<'_>) -> Option<Node> {
     let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return None };
-    let own = !geometry_effects(n).is_empty() || crate::has_solid(n) || crate::has_revolve(n);
-    if own || crate::group::cuts_members(n) {
+    if operates_on_members(n) {
         return None;
     }
     let clip = n.clipping_path_index();
@@ -4028,8 +4035,8 @@ fn live_members_replaced(n: &Node, evaluate: &EvaluateMember<'_>) -> Option<Node
             clipping_member_replaced(c, evaluate)
         } else if !c.visible || matches!(c.kind, NodeKind::Intertwine { .. }) {
             None
-        } else if vectorcraft_doc::live::is_live(c) {
-            evaluate(c, false)
+        } else if vectorcraft_doc::live::is_live(c) || evaluate.replaces_below(c) {
+            (evaluate.art)(c, false)
         } else {
             live_members_replaced(c, evaluate).map(Arc::new)
         };
@@ -4080,15 +4087,15 @@ fn holds_evaluated_members(art: &Node) -> bool {
 
 /// Evaluates live clipping members, distorted images and members with their own geometry effects whole,
 /// leaving Pathfinder operations in place. Walks other containers and evaluates nested clipped art as paint.
-fn clipping_member_replaced(c: &Arc<Node>, evaluate: &EvaluateMember<'_>) -> Option<Arc<Node>> {
+fn clipping_member_replaced(c: &Arc<Node>, evaluate: &EvaluateMembers<'_>) -> Option<Arc<Node>> {
     if crate::group::cuts_members(c) || !(vectorcraft_doc::live::subtree_has_live(c) || clips_by_distorted_image(c, true)) {
         return None;
     }
     if vectorcraft_doc::live::is_live(c) || is_plain_distorted_image(c) {
-        return evaluate(c, true);
+        return (evaluate.art)(c, true);
     }
     if !geometry_effects(c).is_empty() {
-        return if holds_operation(c) { None } else { evaluate(c, true) };
+        return if holds_operation(c) { None } else { (evaluate.art)(c, true) };
     }
     // The loop visits only the clipping path of a clip group with a 3D effect.
     if matches!(c.kind, NodeKind::Group { clip: true, .. }) && !crate::has_solid(c) && !crate::has_revolve(c) {
@@ -4107,6 +4114,27 @@ fn clipping_member_replaced(c: &Arc<Node>, evaluate: &EvaluateMember<'_>) -> Opt
 
 /// Gives the art that replaces a member, told whether the member is a clipping path or part of one.
 type EvaluateMember<'a> = dyn Fn(&Arc<Node>, bool) -> Option<Arc<Node>> + 'a;
+
+/// How [`live_members_as_art`] replaces the members of the art.
+struct EvaluateMembers<'a> {
+    art: &'a EvaluateMember<'a>,
+    /// Also the live objects in the groups, layers and compound shapes that [`operates_on_members`] counts.
+    below_operations: bool,
+}
+
+impl EvaluateMembers<'_> {
+    /// Is `c`, which is no live object, replaced whole for the live objects below its own operation?
+    fn replaces_below(&self, c: &Node) -> bool {
+        self.below_operations && operates_on_members(c) && vectorcraft_doc::live::subtree_has_live(c)
+    }
+}
+
+/// Is `n` a compound shape, or a group or layer whose visible Pathfinder, geometry or 3D effect takes its
+/// members?
+fn operates_on_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        && (!geometry_effects(n).is_empty() || crate::has_solid(n) || crate::has_revolve(n) || crate::group::cuts_members(n))
+}
 
 /// Checks `n` and its group and layer descendants for compound shapes or Pathfinder effects that replace members.
 fn holds_operation(n: &Node) -> bool {
@@ -4168,8 +4196,13 @@ fn outline_art_with(
     (to, paint): (ArtUse, OutlinePaint),
 ) -> Option<Node> {
     let made = || outlined_art(symbols, paint_doc, n, symbol_art, outline, within, (to, paint));
-    let reshaped_instance = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !geometry_effects(n).is_empty();
-    sharing_generation(reshaped_instance && symbol_art.is_some_and(holds_evaluated_members), made)
+    sharing_generation(evaluates_live_members(n) && symbol_art.is_some_and(holds_evaluated_members), made)
+}
+
+/// Is `n` a symbol instance whose own geometry effects or projection change what the live objects in its
+/// symbol's art draw?
+fn evaluates_live_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && (n.projection().is_some() || !geometry_effects(n).is_empty())
 }
 
 /// [`outline_art_with`] within the generation budget that is running.
@@ -4202,10 +4235,12 @@ fn outlined_art(
     // boundary's effects on a distorted Repeater's copies.
     let _later = own_later_effects(n);
     let boundary = boundary_later_effects(n);
-    // An instance's own geometry effects reshape what the live objects in its symbol's art draw.
-    let reshaped_instance = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !geometry_effects(n).is_empty();
+    // An instance's own geometry effects and projection reshape what the live objects in its symbol's
+    // art draw.
+    let evaluates_live = evaluates_live_members(n);
+    let reshaped_instance = evaluates_live && !geometry_effects(n).is_empty();
     // Held until the effects of what `n` holds are applied, those the boundary's effects follow included.
-    let _total = if reshaped_instance { crate::group::PlacedTotal::enter() } else { live_total(n) };
+    let _total = if evaluates_live { crate::group::PlacedTotal::enter() } else { live_total(n) };
     let marked_type = MarkedCharacterStrokes::for_instance(n);
     // Whether evaluating the live members marked their strokes ([`MarkedStrokes`]).
     let mut marked_live = false;
@@ -4223,7 +4258,7 @@ fn outlined_art(
         },
         NodeKind::SymbolInstance { symbol, xf } => {
             let mut art = Node::group(n.id, vec![Arc::new(placed_art_of(symbols, symbol, symbol_art?, *xf)?)]);
-            if reshaped_instance {
+            if evaluates_live {
                 marked_live = live_members_as_art((symbols, paint_doc), n, &mut art, outline, (nodes, shown, reserve));
             }
             art
@@ -4254,10 +4289,14 @@ fn outlined_art(
     }
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         // The instance's own geometry effects reshape what the symbol's members draw.
+        let marked = marked_live.then(MarkedStrokes::enter);
         if reshaped_instance {
-            let _marked = marked_live.then(MarkedStrokes::enter);
             crate::group::instance_members_as_drawn(paint_doc, n, &mut art);
+        } else if evaluates_live {
+            // The projection reaches the raised parts of the Intertwine groups.
+            crate::group::in_symbol_of(n, || group_intertwines(paint_doc, &mut art));
         }
+        drop(marked);
         add_instance_row_effects(symbols, n, &mut art);
         if marked_type.is_some() || (marked_live && !marks_character_strokes()) {
             // Expand Appearance can make this art objects of the document, which does not save the mark.
@@ -6835,8 +6874,9 @@ fn checked_type_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>)
 
 /// `n` (see [`needs_outline`], or a path with [`has_transform_art`]) as plain art for Expand
 /// Appearance: [`reshape`]d when it has
-/// geometry effects, else type with fills or strokes of its own, or with a Pathfinder effect that
-/// combines its letters ([`Node::combines_letters`]), outlined, an image with fills or
+/// geometry effects, else type with fills or strokes of its own, with a Pathfinder effect that
+/// combines its letters ([`Node::combines_letters`]), or with color adjustments that recolor its inline
+/// graphics in perspective, outlined, an image with fills or
 /// strokes of its own that paint a shape, or a symbol instance's art reshaped by the geometry
 /// effects of its active fill or stroke ([`has_item_geometry`]), in the same form, without the
 /// visible Pathfinder effects of `n`. `None` when it has none of these or when inline
@@ -6876,7 +6916,10 @@ fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, pai
         as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), (true, None, paint))?
     } else {
         let own_paint = match n.kind {
-            NodeKind::Text(_) => !n.appearance.items.is_empty() || n.combines_letters(),
+            NodeKind::Text(_) => {
+                let recolored = || crate::has_adjustment(n) && crate::adjust::outlines_unrecolored(n);
+                !n.appearance.items.is_empty() || n.combines_letters() || recolored()
+            }
             _ => has_item_geometry(n),
         };
         if !needs_outline(n) || (geometry_effects(n).is_empty() && !own_paint) {
@@ -7154,6 +7197,7 @@ fn as_art_carrying(
         let mut ran = n.appearance.effects.clone();
         carry.hide_skipped(&mut ran);
         art.appearance.effects = crate::raster::on_art(&ran, n.id.0);
+        drop_idle_bevel(&mut art, n);
     }
     Some((with_attributes(art, n), carry))
 }
@@ -7262,6 +7306,7 @@ pub(crate) fn dressed(mut art: Node, n: &Node) -> Node {
         art.extras_mut().graph_design_art = true;
     }
     art.appearance.effects = crate::raster::on_art(&n.appearance.effects, n.id.0);
+    drop_idle_bevel(&mut art, n);
     art
 }
 
@@ -7270,7 +7315,17 @@ fn dressed_keeping_effects(mut art: Node, n: &Node) -> Node {
     let effects = std::mem::take(&mut art.appearance.effects);
     let mut art = dressed(art, n);
     art.appearance.effects = effects;
+    drop_idle_bevel(&mut art, n);
     art
+}
+
+/// Take the visible Vector Bevel effects off `art`, a group made of `n`, when `n` is an image or a symbol
+/// instance. They make no facets of such an object ([`crate::vector_bevel_art`]), and would make them of the
+/// group.
+fn drop_idle_bevel(art: &mut Node, n: &Node) {
+    if matches!(n.kind, NodeKind::Image(_) | NodeKind::SymbolInstance { .. }) {
+        art.appearance.effects.retain(|e| !(e.visible && e.id == crate::VECTOR_BEVEL));
+    }
 }
 
 /// The art of `n` whose own effects split at `t` ([`copied_raster_at`]): the art the effects before
@@ -8561,6 +8616,7 @@ pub(crate) fn nested_art_nodes(doc: &Document, n: &Node) -> u64 {
     }
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return 0 };
     let all = ReshapedInstances::on() || crate::group::reaches_instances(&n.appearance.effects);
+    let _names = crate::group::SymbolNames::enter(Some(doc));
     let mut total = Count::default();
     add_symbol(doc, symbol, &mut Counts::default(), 0, (all, false), &mut total);
     total.nodes

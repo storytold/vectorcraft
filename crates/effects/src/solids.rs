@@ -148,13 +148,22 @@ pub fn has_solid(n: &Node) -> bool {
     solid(&n.appearance.effects).is_some() || n.appearance.items.iter().any(|i| i.visible() && solid(i.effects()).is_some())
 }
 
+/// Is Revolve the 3D effect that `n` shows? It is tried before Extrude & Bevel, Inflate and Rotate. On a fill
+/// or stroke of an object that is built as a group it draws nothing, and one of those effects on the object
+/// itself is shown then.
+pub(crate) fn builds_revolve(n: &Node) -> bool {
+    let own = &n.appearance.effects;
+    own.iter().any(|e| e.visible && crate::is_revolve(&e.id))
+        || crate::has_revolve(n) && !(solid(own).is_some() && (is_container(n) || source::needs(n)))
+}
+
 /// Does `n` carry a 3D effect that [`three_d_meshes`] builds solids from: a visible Revolve, or
 /// else a visible Extrude & Bevel, Inflate or Rotate effect, which on a group or layer must be on
 /// the object itself (one on a group's fill or stroke draws nothing to export)? It does not build
 /// the solids, so [`three_d_meshes`] can still refuse an object it passes.
 pub fn exports_three_d(n: &Node) -> bool {
     let container = is_container(n);
-    if crate::has_revolve(n) {
+    if builds_revolve(n) {
         !container || n.appearance.effects.iter().any(|e| e.visible && crate::is_revolve(&e.id))
     } else if container {
         solid(&n.appearance.effects).is_some()
@@ -2304,7 +2313,9 @@ fn art_for(
                 };
                 match build {
                     Build::Bounds => rendered::bounds_art_apart(doc, n.id, &lighting, &meshes, settings, apart).map(Some),
-                    Build::Draw | Build::Draft => rendered::art_apart(doc, n.id, &lighting, &meshes, settings, apart).map(Some),
+                    Build::Draw | Build::Draft | Build::DrawImage | Build::DraftImage => {
+                        rendered::art_apart(doc, n.id, &lighting, &meshes, settings, apart).map(Some)
+                    }
                     _ => rendered::art(doc, n.id, &lighting, &meshes, settings, apart, true).map(|art| art.map(|art| (vec![], art))),
                 }
             })
@@ -2312,7 +2323,7 @@ fn art_for(
             Err(rendered::OPAQUE_ONLY.into())
         };
         let image = rendered::reported(image, warning);
-        if build == Build::Check {
+        if build == Build::Check || build.gives_up(warning) {
             return Some((vec![], vec![]));
         }
         // The shadow plane's images go behind every surface, as the shaded faces' shadow does.
@@ -3145,13 +3156,33 @@ pub(crate) enum Build {
     /// The art drawn while a 3D and Materials panel control is dragged: as [`Build::Draw`], with
     /// the rendered image made at Low quality (one sample a pixel and draft shadow maps).
     Draft,
+    /// The art of [`Build::Draw`] for a caller that takes it only with every rendered image made. No
+    /// shaded faces stand in for one that can't be made ([`Build::gives_up`]).
+    DrawImage,
+    /// The art of [`Build::Draft`], under the same condition as [`Build::DrawImage`].
+    DraftImage,
 }
 
 impl Build {
     /// `settings` as the rendered image is made for this build: Low quality for a draft, the
     /// effect's own settings otherwise.
     pub(crate) fn settings(self, settings: RenderSettings) -> RenderSettings {
-        if self == Build::Draft { RenderSettings { quality: 0, ..settings } } else { settings }
+        if matches!(self, Build::Draft | Build::DraftImage) { RenderSettings { quality: 0, ..settings } } else { settings }
+    }
+
+    /// This build for a caller that drops art without its rendered image.
+    pub(crate) fn image_only(self) -> Self {
+        match self {
+            Build::Draw => Build::DrawImage,
+            Build::Draft => Build::DraftImage,
+            other => other,
+        }
+    }
+
+    /// Does the caller drop the art, now that `warning` tells why an image can't be made? The art is
+    /// then left incomplete.
+    pub(crate) fn gives_up(self, warning: &Option<String>) -> bool {
+        matches!(self, Build::DrawImage | Build::DraftImage) && warning.is_some()
     }
 }
 
@@ -3159,9 +3190,24 @@ impl Build {
 /// opaque Normal solids with their shadows; item effects keep the plane behind every fill and stroke.
 /// Check, Bounds and Draw use the same layer plan.
 pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build, warning: &mut Option<String>) -> Option<Node> {
+    solid_art_with_adjustments(doc, n, build, warning).map(|(art, _)| art)
+}
+
+/// [`solid_art_reporting`]'s art and whether the build used a source recolored by the object's own adjustments.
+fn solid_art_with_adjustments(doc: Option<&Document>, n: &Node, build: Build, warning: &mut Option<String>) -> Option<(Node, bool)> {
     if !has_solid(n) {
         return None;
     }
+    if let Some(art) =
+        rendered::draw_recolored(doc, n, false, build, warning, |source, build, warning| solid_art_from_source(doc, source, build, warning))
+    {
+        return Some((art, true));
+    }
+    solid_art_from_source(doc, n, build, warning).map(|art| (art, false))
+}
+
+/// The solid art built from `n` with its source paints.
+fn solid_art_from_source(doc: Option<&Document>, n: &Node, build: Build, warning: &mut Option<String>) -> Option<Node> {
     let object = n;
     let n = &*resolve(doc, n, "").ok()?;
     if is_container(n) {
@@ -3929,7 +3975,7 @@ fn split_graphics(
         // ([`placed_graphics`]), and the side's within the solid's surface, which takes the opacity
         // as one ([`surface_with_parts`]).
         let (opacity, object) = if unrolled { (1.0, opacity.clamp(0.0, 1.0)) } else { (opacity, 1.0) };
-        let graphics = MeshGraphics { face, graphics: list.clone(), map: None, center, unrolled, art, opacity, object };
+        let graphics = MeshGraphics { face, graphics: list.clone(), map: None, center, unrolled, art, opacity, object, recolor: None };
         SolidMesh { graphics: Some(graphics), ..SolidMesh::plain(mesh, color) }
     };
     let mut rest = mesh;
@@ -4272,7 +4318,9 @@ fn meshes_within(symbols: Option<&MapSource>, n: &Node, total: &mut usize, limit
     }
     let label = n.appearance.effects.iter().find(|e| e.visible && is_three_d(&e.id)).map_or("This effect", |e| label_of(&e.id));
     let n = &*source::resolve_placed(doc, n, label)?;
-    let meshes = if crate::has_revolve(n) {
+    // The object's adjustments are in the colors of the meshes, and recolor the art mapped onto them too.
+    let recolor = crate::adjust::color_map(&n.appearance.effects).map(Arc::new);
+    let meshes = if builds_revolve(n) {
         crate::revolve::revolve_meshes(symbols, n, total, limit)?
     } else if !has_solid(n) {
         return Err("the object has no 3D effect (Extrude & Bevel, Revolve, Inflate or Rotate)".into());
@@ -4309,6 +4357,7 @@ fn meshes_within(symbols: Option<&MapSource>, n: &Node, total: &mut usize, limit
             m.color[3] *= n.opacity.clamp(0.0, 1.0);
             if let Some(g) = &mut m.graphics {
                 g.object *= n.opacity.clamp(0.0, 1.0);
+                g.recolor.clone_from(&recolor);
             }
             if let Some(p) = &mut m.paint {
                 p.object *= n.opacity.clamp(0.0, 1.0);

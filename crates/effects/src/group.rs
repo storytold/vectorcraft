@@ -28,6 +28,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect};
@@ -5199,6 +5200,7 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
         three_d::note_members_left();
         return;
     };
+    let _names = SymbolNames::enter(doc);
     let clip = n.clipping_path_index();
     let Some(ch) = n.children_mut() else { return };
     // The clipping path's own geometry effects shape it before the effects around it do.
@@ -5425,9 +5427,10 @@ pub(crate) fn keeps_plain_instances(doc: &Document, symbol: &vectorcraft_doc::Sy
 }
 
 /// Does the art of `symbol`, one of `doc`, show that symbol again, itself or through other symbols, those in
-/// opacity masks and in the lines of type included? Hidden members of groups and layers show none. What
-/// draws a group in that art leaves out the instances of the symbols around the group. Here those symbols
-/// are not known, and art made of such an instance no longer names its symbol. While a
+/// opacity masks and in the lines of type included? Hidden members of groups and layers show none, and
+/// neither does a disabled mask without a link to its object, which no effect reshapes and which is not
+/// drawn. What draws a group in that art leaves out the instances of the symbols around the group. Here
+/// those symbols are not known, and art made of such an instance no longer names its symbol. While a
 /// [`members_as_drawn`] call runs, what is found of each symbol reached is kept, so it reads the art of
 /// each once.
 fn symbol_shows_itself(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool {
@@ -5440,7 +5443,7 @@ fn symbol_shows_itself(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool
             NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str())),
             _ => {}
         }
-        if let Some(mask) = n.extras().mask.as_deref() {
+        if let Some(mask) = n.extras().mask.as_deref().filter(|m| m.linked || !m.disabled) {
             add_shown(&mask.art, names);
         }
         // The steps of a blend can show a hidden key.
@@ -5458,7 +5461,7 @@ fn symbol_shows_itself(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool
     if let Some(found) = known(symbol) {
         return found;
     }
-    let mut by_name: HashMap<&str, &vectorcraft_doc::Symbol> = HashMap::new();
+    let mut by_name: Option<Rc<HashMap<String, usize>>> = None;
     // The symbols reached, their places in this list by name, and the places of those that each shows.
     let mut reached = vec![symbol];
     let mut places = HashMap::from([(symbol.name.as_str(), 0)]);
@@ -5466,15 +5469,12 @@ fn symbol_shows_itself(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool
     while let Some(&s) = reached.get(shows.len()) {
         let mut names = BTreeSet::new();
         add_shown(&s.art, &mut names);
-        if by_name.is_empty() && !names.is_empty() {
-            // The first of two symbols of one name is the one drawn.
-            by_name.extend(doc.symbols.iter().rev().map(|s| (s.name.as_str(), s)));
-        }
         let mut shown = vec![];
         for name in names {
             if let Some(&at) = places.get(name) {
                 shown.push(at);
-            } else if let Some(&next) = by_name.get(name)
+            } else if let Some(next) =
+                by_name.get_or_insert_with(|| SymbolNames::places(doc)).get(name).and_then(|at| doc.symbols.get(*at))
                 // All that a known symbol reaches is known, so it does not show `s`.
                 && known(next).is_none()
             {
@@ -5492,6 +5492,54 @@ fn symbol_shows_itself(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool
         });
     }
     themselves.first().is_some_and(|found| *found)
+}
+
+/// While it lives, the places of the symbols of one document are found by name with one read of its list
+/// ([`SymbolNames::places`]).
+pub(crate) struct SymbolNames<'a> {
+    /// What [`SYMBOL_PLACES`] held for the document around this one.
+    around: Option<SymbolPlaces>,
+    /// Borrowed, so that the list does not change and no other document takes its address.
+    _doc: &'a Document,
+}
+
+impl<'a> SymbolNames<'a> {
+    /// Keep the places of the symbols of `doc`; `None` without `doc` and where they are kept already.
+    pub(crate) fn enter(doc: Option<&'a Document>) -> Option<Self> {
+        let doc = doc?;
+        let address = std::ptr::from_ref(doc) as usize;
+        SYMBOL_PLACES.with_borrow_mut(|kept| {
+            if kept.as_ref().is_some_and(|(of, _)| *of == address) {
+                return None;
+            }
+            Some(Self { around: kept.replace((address, None)), _doc: doc })
+        })
+    }
+
+    /// The place of each symbol of `doc` in its list, by name: that of the first of two symbols of one
+    /// name, which is the one drawn.
+    fn places(doc: &Document) -> Rc<HashMap<String, usize>> {
+        let address = std::ptr::from_ref(doc) as usize;
+        SYMBOL_PLACES.with_borrow_mut(|kept| {
+            let kept = kept.as_mut().filter(|(of, _)| *of == address).map(|(_, places)| places);
+            if let Some(Some(places)) = &kept {
+                return places.clone();
+            }
+            #[cfg(test)]
+            SYMBOL_LISTS_READ.set(SYMBOL_LISTS_READ.get() + 1);
+            let places: Rc<HashMap<String, usize>> = Rc::new(doc.symbols.iter().enumerate().rev().map(|(at, s)| (s.name.clone(), at)).collect());
+            if let Some(kept) = kept {
+                *kept = Some(places.clone());
+            }
+            places
+        })
+    }
+}
+
+impl Drop for SymbolNames<'_> {
+    fn drop(&mut self) {
+        SYMBOL_PLACES.set(self.around.take());
+    }
 }
 
 /// What `probe` finds from art that it makes and drops. That art names no places, and the enclosing
@@ -5773,11 +5821,24 @@ fn holds_undrawn(n: &Node) -> bool {
 /// The value of `DRAWN_PLACED`: the count of objects, and whether the fills and the strokes of images wait.
 type PlacedCount = (u64, (bool, bool));
 
+/// The address of a document that a [`SymbolNames`] borrows, and the places of its symbols by name once
+/// they are read.
+type SymbolPlaces = (usize, Option<Rc<HashMap<String, usize>>>);
+
 /// The value of `SHOW_THEMSELVES`: by the address of a symbol's art and its name, the art and whether the
 /// symbol shows itself.
 type ShownSymbols = HashMap<(usize, String), (Arc<Node>, bool)>;
 
+#[cfg(test)]
 thread_local! {
+    /// How many times [`SymbolNames::places`] read the list of a document.
+    static SYMBOL_LISTS_READ: Cell<usize> = const { Cell::new(0) };
+}
+
+thread_local! {
+    /// The places of the symbols of the document that is drawn ([`SymbolNames`]).
+    static SYMBOL_PLACES: RefCell<Option<SymbolPlaces>> = const { RefCell::new(None) };
+
     /// How many [`members_as_drawn`] calls are running, one inside another, and how many members
     /// they have visited since the outermost one started.
     static DRAWN: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };

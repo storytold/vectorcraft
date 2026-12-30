@@ -34,6 +34,14 @@ pub fn has_outer_crop_marks(n: &Node) -> bool {
     outer_marks(n).is_some()
 }
 
+/// Does `n` carry a visible Crop Marks effect whose marks go around each copy that a later Transform
+/// effect makes ([`crate::outer_effects`])?
+pub(crate) fn has_carried_crop_marks(n: &Node) -> bool {
+    let effects = &n.appearance.effects;
+    let from = effects.len() - crate::outer_effects(n).len();
+    effects.iter().take(from).any(draws_marks)
+}
+
 /// `n` without the Crop Marks effects whose marks go around its whole art
 /// ([`has_outer_crop_marks`]). Those that its copies carry stay among its effects, as they count
 /// against the limits on copied art ([`without_carried_marks`] takes them out of the art).

@@ -1186,6 +1186,7 @@ fn surface_meshes_of(
             art,
             opacity: 1.0,
             object: (opacity * member).clamp(0.0, 1.0),
+            recolor: None,
         };
         out.push(crate::SolidMesh { graphics: Some(graphics), ..crate::SolidMesh::plain(side, color) });
     }
@@ -1365,10 +1366,31 @@ pub fn revolve_art_draft_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// plane behind every fill and stroke; opaque Normal object effects keep one image with shadows.
 /// Check, Bounds and Draw use the same layer plan.
 pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warning: &mut Option<String>) -> Option<Node> {
-    let check_only = build == Build::Check;
+    art_with_adjustments(doc, n, expand, build, warning).map(|(art, _)| art)
+}
+
+/// [`art_reporting`]'s art and whether the build used a source recolored by the object's own adjustments.
+pub(crate) fn art_with_adjustments(
+    doc: Option<&Document>,
+    n: &Node,
+    expand: bool,
+    build: Build,
+    warning: &mut Option<String>,
+) -> Option<(Node, bool)> {
     if !has_revolve(n) {
         return None;
     }
+    let recolored =
+        crate::rendered::draw_recolored(doc, n, true, build, warning, |source, build, warning| art_from_source(doc, source, expand, build, warning));
+    if let Some(art) = recolored {
+        return Some((art, true));
+    }
+    art_from_source(doc, n, expand, build, warning).map(|art| (art, false))
+}
+
+/// The Revolve art built from `n` with its source paints.
+fn art_from_source(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warning: &mut Option<String>) -> Option<Node> {
+    let check_only = build == Build::Check;
     let object = n;
     let n = &*match resolve_for(doc, n, "Revolve", None) {
         Ok(n) => n,
@@ -1406,7 +1428,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
         let item = surface_item(&shape.items)?;
         let later = n.appearance.effects.get(index + 1..).unwrap_or_default();
         let image = surface_image(ImageFor { doc, id: n.id, build, apart: false }, fx, later, shape, warning);
-        if check_only {
+        if check_only || build.gives_up(warning) {
             return None;
         }
         if let Some((behind, image)) = image {
@@ -1452,7 +1474,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
                 // behind every item's art, as the shaded faces' shadow does.
                 let later = item.effects().get(index + 1..).unwrap_or_default();
                 let image = surface_image(ImageFor { doc, id: n.id, build, apart: true }, fx, later, &shape, warning);
-                if check_only {
+                if check_only || build.gives_up(warning) {
                     continue;
                 }
                 if let Some((behind, mut image)) = image {
@@ -1537,7 +1559,9 @@ fn surface_image(to: ImageFor, fx: &Effect, later: &[Effect], shape: &Profile, w
             };
             match to.build {
                 Build::Bounds => crate::solids::rendered::bounds_art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some),
-                Build::Draw | Build::Draft => crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some),
+                Build::Draw | Build::Draft | Build::DrawImage | Build::DraftImage => {
+                    crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some)
+                }
                 _ => image_for(to, &lighting, &meshes, settings).map(|image| image.map(|image| (vec![], image))),
             }
         })
@@ -1788,7 +1812,7 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
     // surfaces and on the shadow plane; the shaded faces when it can't be made.
     let later = n.appearance.effects.get(index + 1..).unwrap_or_default();
     let image = members_image(ImageFor { doc, id: n.id, build, apart: false }, fx, later, shapes, b, options, warning);
-    if check_only {
+    if check_only || build.gives_up(warning) {
         return None;
     }
     if let Some(image) = image {

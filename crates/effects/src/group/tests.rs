@@ -3187,10 +3187,17 @@ fn a_plain_symbol_instance_that_cannot_be_drawn_stays_under_a_groups_offset() {
 /// Under an effect that reshapes paths, a symbol instance stays when its symbol shows itself, in its own
 /// art, through another symbol, in an opacity mask or in a line of type. An instance of a symbol that only
 /// shows such a symbol is drawn, with the instance in it left, and so is one of a symbol that holds itself
-/// hidden. Inside a drawing, which keeps what it finds, the answers are the same in any order.
+/// hidden, or in a disabled mask that is not linked. Inside a drawing, which keeps what it finds, the
+/// answers are the same in any order.
 #[test]
 fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() {
     let holding = |members: Vec<Node>| Node::group(NodeId(20), members.into_iter().map(Arc::new).collect());
+    let disabled = |mut masked: Node| {
+        if let Some(mask) = masked.extras_mut().mask.as_deref_mut() {
+            mask.disabled = true;
+        }
+        masked
+    };
     let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
     text.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("typed"), CharStyle::default())];
     let doc = doc_with_symbols(vec![
@@ -3198,6 +3205,9 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         ("first", holding(vec![square_at_100(), instance_of(7, "second")])),
         ("second", holding(vec![instance_of(7, "first")])),
         ("masked", holding(vec![masked_by(square_at_100(), instance_of(7, "masked"), true)])),
+        ("unlinked", holding(vec![masked_by(square_at_100(), instance_of(7, "unlinked"), false)])),
+        ("disabled", holding(vec![disabled(masked_by(square_at_100(), instance_of(7, "disabled"), true))])),
+        ("undrawn", holding(vec![disabled(masked_by(square_at_100(), instance_of(7, "undrawn"), false))])),
         ("typed", holding(vec![square_at_100(), Node::new(NodeId(8), NodeKind::Text(Box::new(text)))])),
         ("around", holding(vec![square_at_100(), instance_of(7, "itself")])),
         ("twice", holding(vec![instance_of(7, "s"), instance_of(8, "s")])),
@@ -3209,6 +3219,9 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         ("first", true),
         ("second", true),
         ("masked", true),
+        ("unlinked", true),
+        ("disabled", true),
+        ("undrawn", false),
         ("typed", true),
         ("around", false),
         ("twice", false),
@@ -3231,6 +3244,28 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         assert!(!itself || instances == 1, "{symbol}: {instances} instances");
     }
     assert_eq!(drawn("around").1, 1, "the instance in the drawn art stays");
+}
+
+/// Drawing the instances in a group reads the list of symbols once, however many different symbols they
+/// show.
+#[test]
+fn a_group_of_instances_reads_the_list_of_symbols_once() {
+    let holder = |i: u64| Node::group(NodeId(20 + i), vec![Arc::new(square_at_100()), Arc::new(instance_of(7, "s"))]);
+    let names: Vec<String> = (0..20).map(|i| format!("holder {i}")).collect();
+    let mut symbols: Vec<(&str, Node)> = names.iter().map(String::as_str).zip((0..20).map(holder)).collect();
+    symbols.push(("s", square_at_100()));
+    let doc = doc_with_symbols(symbols);
+    let read = |count: usize| {
+        let members = names.iter().take(count).map(|name| Arc::new(instance_of(6, name))).collect();
+        let mut group = Node::group(NodeId(10), members);
+        let _reshaped = crate::reshape::ReshapedInstances::enter(&[offset_10()]);
+        let before = SYMBOL_LISTS_READ.get();
+        members_as_drawn(Some(&doc), &mut group);
+        let (paths, instances, _) = paths_and_rest(&group);
+        assert_eq!((paths.len(), instances), (2 * count, 0), "each instance is its two squares");
+        SYMBOL_LISTS_READ.get() - before
+    };
+    assert_eq!([read(2), read(20)], [1, 1]);
 }
 
 /// The effects listed after a stage add nothing to the instances that are reshaped: the members they run on
@@ -4515,9 +4550,9 @@ fn a_hidden_blend_in_a_clipping_path_leaves_room_for_the_visible_blend() {
     assert_eq!(paths.iter().filter(|p| (p.width() - 60.0).abs() < 1e-6).count(), 3, "{paths:?}");
 }
 
-/// Under an instance's own effect and those of its fill and stroke, the stroke that an envelope with
-/// Distort Appearance outlines takes the effect of the stroke, also in an Intertwine group, and a repeat
-/// keeps its URL.
+/// Under an instance's own effect or its perspective, and the effects of its fill and stroke, the stroke that
+/// an envelope with Distort Appearance outlines takes the effect of the stroke, also in an Intertwine group.
+/// A repeat keeps its URL.
 #[test]
 fn an_instances_stroke_effect_reaches_the_strokes_that_an_envelope_outlines() {
     let mut square = square_at_100();
@@ -4526,8 +4561,8 @@ fn an_instances_stroke_effect_reaches_the_strokes_that_an_envelope_outlines() {
     let NodeKind::Envelope { options, .. } = &mut envelope.kind else { panic!("an envelope") };
     options.distort_appearance = true;
     let moved = |x: f64, y: f64| effect("distort.transform", serde_json::json!({"moveH": x, "moveV": y}));
-    let drawn = |holder: NodeKind, stroke_by: f64| {
-        let mut n = with_effect(instance_of(6, "s"), moved(5.0, 0.0));
+    let drawn = |holder: NodeKind, stroke_by: f64, plane: bool| {
+        let mut n = if plane { on_plane(instance_of(6, "s")) } else { with_effect(instance_of(6, "s"), moved(5.0, 0.0)) };
         let mut fill = FillLayer::new(Paint::None);
         fill.effects.push(moved(0.0, 30.0));
         let mut stroke = StrokeLayer::new(Paint::None, 1.0);
@@ -4536,7 +4571,8 @@ fn an_instances_stroke_effect_reaches_the_strokes_that_an_envelope_outlines() {
         // The vertical moves that each path takes from the fill and the stroke of the instance. The outline
         // of the stroke is a compound path, whose members have no fill or stroke of their own.
         let mut moves = vec![];
-        drawn_instance_of(&Node::new(NodeId(20), holder), &n).walk(&mut |c| {
+        let symbol = Node::new(NodeId(20), holder);
+        crate::reshape::as_art(Some(&doc_with_symbols(vec![("s", symbol.clone())])), &n, Some(&symbol)).unwrap().walk(&mut |c| {
             assert!(!c.extras().outlined_text_stroke, "no mark is left");
             if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !c.appearance.items.is_empty() {
                 let effects = c.appearance.items.iter().flat_map(|i| i.effects());
@@ -4550,9 +4586,11 @@ fn an_instances_stroke_effect_reaches_the_strokes_that_an_envelope_outlines() {
         ("an Intertwine group", NodeKind::Intertwine { children: vec![Arc::new(envelope)] }),
     ];
     for (what, holder) in holders {
-        let moves = drawn(holder, 70.0);
-        // The square that sizes the envelope has only a fill.
-        assert_eq!(moves, [30.0, 30.0, 70.0], "{what}");
+        for plane in [false, true] {
+            let moves = drawn(holder.clone(), 70.0, plane);
+            // The square that sizes the envelope has only a fill.
+            assert_eq!(moves, [30.0, 30.0, 70.0], "{what}, in perspective: {plane}");
+        }
     }
 
     let mut repeat = one_cell(square_at_100());
@@ -5737,6 +5775,59 @@ fn the_effects_in_the_live_objects_of_an_instance_in_perspective_run_before_its_
     let [b] = boxes[..] else { panic!("one shape, not {boxes:?}") };
     let sides = [90.0, 210.0].map(|x| x / (1.0 + x / 1000.0) + 50.0);
     assert!((b.x0 - sides[0]).abs() < 1e-3 && (b.x1 - sides[1]).abs() < 1e-3, "{b:?}, not {sides:?}");
+}
+
+/// The live objects in the symbol of an instance that only its perspective reshapes are drawn on its plane:
+/// each 100 pt square they draw has its corners projected, also in a group with a geometry, Pathfinder or 3D
+/// effect and in a compound shape.
+#[test]
+fn the_live_objects_of_an_instance_in_perspective_are_drawn_on_its_plane() {
+    let pair = || {
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], 10.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 2);
+        }
+        Node::new(NodeId(12), NodeKind::Repeat(grid))
+    };
+    let around = |n: Node| Node::group(NodeId(13), vec![Arc::new(n)]);
+    let mut shape = around(pair());
+    shape.extras_mut().compound_shape = true;
+    let woven = Node::new(NodeId(12), NodeKind::Intertwine { children: vec![Arc::new(square_at_100())] });
+    // Without a bend, the envelope draws the square as it is.
+    let mut envelope = in_an_envelope(Arc::new(square_at_100()));
+    let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
+    let vectorcraft_doc::live::EnvelopeKind::Warp { bend, .. } = &mut **kind else { panic!("a warp") };
+    *bend = 0.0;
+    let empty = || serde_json::json!({});
+    let cases: [(&str, Node, &[f64]); _] = [
+        ("an envelope", envelope, &[100.0]),
+        ("a placed document", Node::new(NodeId(12), placed_square("in-a-symbol-in-perspective")), &[100.0]),
+        ("a repeat in a group with a Pathfinder effect", with_effect(around(pair()), effect("pathfinder.add", empty())), &[100.0, 210.0]),
+        ("a repeat in a group with a 3D effect", with_effect(around(pair()), effect("threeD.extrude", empty())), &[100.0, 210.0]),
+        ("a repeat", pair(), &[100.0, 210.0]),
+        ("a blend", blend_of_squares(), &[100.0, 200.0, 300.0]),
+        ("an Intertwine group", woven, &[100.0]),
+        ("a repeat in a group with an effect", with_effect(around(pair()), offset_10()), &[100.0, 210.0]),
+        ("a repeat in a compound shape", shape, &[100.0, 210.0]),
+    ];
+    for (what, live, lefts) in cases {
+        let symbol = Node::group(NodeId(21), vec![Arc::new(live)]);
+        let doc = doc_with_symbols(vec![("s", symbol.clone())]);
+        let art = crate::reshape::as_art(Some(&doc), &on_plane(instance_of(6, "s")), Some(&symbol)).unwrap();
+        let mut boxes = vec![];
+        art.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) && !n.is_clipping_path() {
+                boxes.extend(n.geometric_bounds());
+            }
+        });
+        boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        assert_eq!(boxes.len(), lefts.len(), "{what}: {boxes:?}");
+        for (got, x) in boxes.iter().zip(lefts) {
+            let (near_side, far_side) = (1.0 + x / 1000.0, 1.0 + (x + 100.0) / 1000.0);
+            let want = Rect::new(x / near_side, 100.0 / far_side, (x + 100.0) / far_side, 200.0 / near_side);
+            assert!(near(*got, want), "{what}: {got:?}, not {want:?}");
+        }
+    }
 }
 
 /// An instance whose linked opacity mask holds an image keeps its own effect after that of the group

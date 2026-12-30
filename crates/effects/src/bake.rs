@@ -7,7 +7,8 @@
 //! strokes and geometry effects of groups and layers ([`evaluate_container`]). Raster effects
 //! (shadows, glows, blur) stay on the objects for the exporter to translate (e.g. SVG filters).
 //! Colour adjustments recolour the objects ([`crate::adjust_in_document`]; recoloured embedded images
-//! become images of their own). A blend with a key that baking changes is evaluated into its steps
+//! become images of their own), and those of a group or layer the art that its geometry and Pathfinder
+//! effects make ([`adjusts_evaluated_art`]). A blend with a key that baking changes is evaluated into its steps
 //! before the keys are baked, since the canvas applies the effects to each step ([`bake_blend_steps`]).
 //!
 //! Type that Transform effects on it, or on its group or layer, only move and copy stays type in
@@ -32,6 +33,7 @@ pub use left_clips::{
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -44,6 +46,7 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
 
+use crate::adjust::{adjusts_evaluated_art, has_inline_graphics, moves_placed_instances, with_adjustments_of};
 use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints, paints_when_shown};
 use crate::member_images::{placing_images, without_places};
@@ -3156,40 +3159,33 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
             Err(RepeaterRefused) => blend_steps_refused = true,
         }
     }
-    if has_adjustment(n) {
-        match bake_adjustment(d, n, place.0, (faces, own_three_d), blend_steps_refused) {
-            Ok(Some(baked)) => return Some(baked),
-            Err(InstanceArtRefused) => return None,
-            Ok(None) => {}
-        }
-    }
-    // Crop marks: the object and its marks. The effects around it leave its 3D effect as it is
-    // ([`crate::has_paths_only_effects_around`]), so `faces` is not for it, nor for a Vector Halftone.
-    if let Some(m) = made::made(n, || crop_marks_art(Some(d), n)) {
-        return Some(bake_crop_marks(d, n, m, place.0));
-    }
-    // Vector Bevel or Vector Halftone: the object as generated vector art.
-    if let Some(m) = made::made(n, || crate::vector_bevel_art(d, n).or_else(|| crate::addons::halftone::halftone_art(d, n))) {
-        return Some(bake_pieces(d, m));
-    }
-    let build = if faces { crate::solids::Build::Vector } else { crate::solids::Build::Draw };
-    if let Some(m) = made::made(n, || crate::rendered::three_d_art(Some(d), n, build)) {
-        return Some(bake_solids(d, n, m));
+    // Whether the color adjustments of `n` recolor the art its effects make, rather than `n` itself.
+    let recolors = adjusts_evaluated_art(Some(d), n);
+    if let ControlFlow::Break(baked) = bake_generated_art(d, n, place.0, (faces, own_three_d), blend_steps_refused, recolors) {
+        return baked;
     }
     // Type, images, symbol instances and live objects: reshaped through their outlines, and so are
     // type whose own fills or strokes have geometry effects and images whose own fills or strokes
     // paint a shape ([`has_item_geometry`]), and symbol instances whose active fill or stroke has a
     // raster effect, which the fills and strokes of their art then carry
-    // ([`has_instance_row_raster`]). So is type whose letters a Pathfinder effect combines. Type that
+    // ([`has_instance_row_raster`]). So is type whose letters a Pathfinder effect combines, and type with
+    // such raster effects and inline graphics that its color adjustments recolor. Type that
     // Transform effects only move and copy stays type, moved to each place.
     let through_outlines = || {
-        has_geometry(&n.appearance.effects) || n.projection().is_some() || has_item_geometry(n) || has_instance_row_raster(n) || n.combines_letters()
+        has_geometry(&n.appearance.effects)
+            || n.projection().is_some()
+            || has_item_geometry(n)
+            || has_instance_row_raster(n)
+            || n.combines_letters()
+            || (recolors && crate::reshape::has_type_row_raster(n))
     };
     if needs_outline(n) && through_outlines() {
         if let Some(m) = made::made(n, || moved_type_group(d, n)) {
             return Some(bake_pieces(d, m));
         }
-        return bake_through_outlines(d, n, place.0);
+        let baked = bake_through_outlines(d, n, place.0, recolors);
+        // Without that art, the adjustments recolor the object as it is.
+        return if baked.is_none() && recolors { copies::adjusted(d, n, None) } else { baked };
     }
     if let Some(m) = bake_placed_symbol_art(d, n, place.0) {
         return Some(m);
@@ -3205,27 +3201,139 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
             return Some(bake_pieces(d, m));
         }
     }
-    // Groups and layers: Pathfinder, geometry effects and their own fills and strokes (type that
-    // Transform effects only move stays type). The new pieces (results, outlines, copies, the
-    // fills' and strokes' art) get ids of their own.
+    bake_evaluated(d, n, place.0, faces, blend_steps_refused, recolors)
+}
+
+/// [`bake_object`] for `n` with color adjustments that recolor it before its other effects
+/// ([`bake_adjustment`]), or with Crop Marks, a Vector Bevel, a Vector Halftone or a 3D effect, whose art takes
+/// its place. When `recolors` is set, the adjustments recolor the shaded paths of a Vector Bevel or 3D effect
+/// ([`adjusts_evaluated_art`]), or `n` itself when that effect makes none. `place`, `faces` and `steps_refused`
+/// are as in [`bake_evaluated`], and `own_three_d` tells whether `n` has a 3D effect of its own. Breaks with
+/// what `n` becomes.
+fn bake_generated_art(
+    d: &mut Document,
+    n: &Node,
+    place: Place,
+    (faces, own_three_d): (bool, bool),
+    steps_refused: bool,
+    recolors: bool,
+) -> ControlFlow<Option<Node>> {
+    let recolored_first = |d: &mut Document| match bake_adjustment(d, n, place, (faces, own_three_d), steps_refused) {
+        Ok(Some(baked)) => ControlFlow::Break(Some(baked)),
+        Err(InstanceArtRefused) => ControlFlow::Break(None),
+        Ok(None) => ControlFlow::Continue(()),
+    };
+    if has_adjustment(n) && !recolors {
+        recolored_first(d)?;
+    }
+    // Crop marks: the object and its marks. The effects around it leave its 3D effect as it is
+    // ([`crate::has_paths_only_effects_around`]), so `faces` is not for it, nor for a Vector Halftone.
+    if let Some(m) = made::made(n, || crop_marks_art(Some(d), n)) {
+        return ControlFlow::Break(Some(bake_crop_marks(d, n, m, place)));
+    }
+    // Vector Bevel or Vector Halftone: the object as generated vector art.
+    if let Some(m) = made::made(n, || crate::vector_bevel_art(d, n).or_else(|| crate::addons::halftone::halftone_art(d, n))) {
+        let m = if recolors { recolored_art(d, n, m) } else { m };
+        return ControlFlow::Break(Some(bake_pieces(d, m)));
+    }
+    let build = if faces { crate::solids::Build::Vector } else { crate::solids::Build::Draw };
+    if let Some(m) = made::made(n, || crate::rendered::three_d_art(Some(d), n, build)) {
+        return ControlFlow::Break(Some(bake_solids(d, n, m, recolors)));
+    }
+    if recolors && (own_three_d || crate::has_vector_bevel(n)) {
+        return recolored_first(d);
+    }
+    ControlFlow::Continue(())
+}
+
+/// `m`, the art that the effects of `n` make of it, recolored by the color adjustments in it and then by
+/// those of `n` ([`adjusts_evaluated_art`]).
+fn recolored_art(d: &mut Document, n: &Node, m: Node) -> Node {
+    let m = with_adjustments_of(n, m);
+    crate::adjust::sharing_recolored_images(|| copies::adjusted(d, &m, None)).unwrap_or(m)
+}
+
+/// [`bake_object`] for the objects left once the others have their art. Groups and layers: Pathfinder,
+/// geometry effects and their own fills and strokes (type that Transform effects only move stays type). The
+/// new pieces (results, outlines, copies, the fills' and strokes' art) get ids of their own. When `recolors`
+/// is set, their color adjustments recolor those pieces, as on the canvas ([`adjusts_evaluated_art`]), and the
+/// members where that art is refused. The instances that the canvas keeps as instances then are baked after
+/// that ([`moves_placed_instances`]). `place` and `faces` are those of `n`, and `steps_refused` as in
+/// [`bake_adjustment`].
+fn bake_evaluated(d: &mut Document, n: &Node, place: Place, faces: bool, steps_refused: bool, recolors: bool) -> Option<Node> {
+    let recolored_type = if recolors { with_moved_type_recolored(d, n) } else { None };
+    let source = recolored_type.as_ref().unwrap_or(n);
+    let placing = recolors && moves_placed_instances(n);
     let mut repeaters_refused = false;
     let evaluated = made::made(n, || {
-        evaluated_container(d, n, false).unwrap_or_else(|RepeaterRefused| {
+        evaluated_container(d, source, placing).unwrap_or_else(|RepeaterRefused| {
             repeaters_refused = true;
             None
         })
     });
     if let Some(m) = evaluated {
+        let m = if recolors { recolored_art(d, n, m) } else { m };
         return Some(bake_pieces(d, m));
     }
+    if recolors && let Some(m) = copies::adjusted(d, n, None) {
+        let baked = bake_unevaluated(d, &m, place, (faces, steps_refused), repeaters_refused);
+        return Some(baked.unwrap_or(m));
+    }
+    bake_unevaluated(d, n, place, (faces, steps_refused), repeaters_refused)
+}
+
+/// Group or layer `n`, whose geometry effects are Transform effects that only move, with the color
+/// adjustments that type in it has on the object itself applied to that type. [`moved_type`] keeps type
+/// without effects as type. `None` when `n` has other effects that make art, and when no type changes.
+fn with_moved_type_recolored(d: &mut Document, n: &Node) -> Option<Node> {
+    if has_pathfinder(n) || has_own_paint(n) || transform_moves(&geometry_effects(n)).is_none() {
+        return None;
+    }
+    without_type_adjustments(n, &mut |text| copies::adjusted(d, text, None))
+}
+
+/// Group or layer `n` without the color adjustments of the type in it that has no other effects and no
+/// inline graphics, also in the groups and layers that [`container_keeping_type`] looks into. `recolored`
+/// gives that type with them applied, or `None` to leave its colors. Type with inline graphics becomes paths,
+/// which its adjustments recolor with the graphics. `None` when `n` holds no such type.
+fn without_type_adjustments(n: &Node, recolored: &mut dyn FnMut(&Node) -> Option<Node>) -> Option<Node> {
+    let mut m: Option<Node> = None;
+    for (i, c) in n.children()?.iter().enumerate() {
+        let effects = &c.appearance.effects;
+        let only_adjusted = || !effects.is_empty() && effects.iter().all(|e| crate::is_adjustment(&e.id));
+        let new = match c.kind {
+            NodeKind::Text(_) if only_adjusted() && !has_inline_graphics(c) => {
+                let mut text = recolored(c).unwrap_or_else(|| Node::clone(c));
+                text.appearance.effects.clear();
+                Some(text)
+            }
+            NodeKind::Group { .. } | NodeKind::Layer { .. }
+                if !has_pathfinder(c) && !has_own_paint(c) && !has_geometry(effects) && !crate::exports_three_d(c) =>
+            {
+                without_type_adjustments(c, recolored)
+            }
+            _ => None,
+        };
+        if let Some(new) = new
+            && let Some(slot) = m.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+        {
+            *slot = Arc::new(new);
+        }
+    }
+    m
+}
+
+/// [`bake_evaluated`] for `n` without art of its own. `repeaters_refused`: the distorted Repeaters in it do
+/// not fit in that art.
+fn bake_unevaluated(d: &mut Document, n: &Node, place: Place, (faces, steps_refused): (bool, bool), repeaters_refused: bool) -> Option<Node> {
     if repeaters_refused {
         FACES.set(faces && crate::group::reshapes_three_d_members(n));
-        return Some(bake_around_repeaters(d, n, place.0));
+        return Some(bake_around_repeaters(d, n, place));
     }
     if made::refused() {
         return None;
     }
-    if !blend_steps_refused && let Some(m) = bake_live_object(d, n, place.0, faces) {
+    if !steps_refused && let Some(m) = bake_live_object(d, n, place, faces) {
         return Some(m);
     }
     if n.children().is_some() {
@@ -3445,8 +3553,9 @@ fn bake_adjustment(
     Ok(Some(baked))
 }
 
-/// Reshapes an object through its outlines and bakes the resulting art.
-fn bake_through_outlines(d: &mut Document, n: &Node, place: Place) -> Option<Node> {
+/// Reshapes an object through its outlines and bakes the resulting art, recolored by the color adjustments
+/// of `n` when `recolors` is set ([`adjusts_evaluated_art`]).
+fn bake_through_outlines(d: &mut Document, n: &Node, place: Place, recolors: bool) -> Option<Node> {
     let symbol = symbol_art_for_bake(d, n);
     // Instances baked inside the art of others stop at the depth limit, or once their art
     // passes the objects one export bakes that way: an instance of a symbol whose art holds
@@ -3489,7 +3598,8 @@ fn bake_through_outlines(d: &mut Document, n: &Node, place: Place) -> Option<Nod
     let reshaped = if charged { with_repeaters_charged(d, n, symbol.as_ref(), evaluate) } else { Ok(evaluate()) };
     let refused = reshaped.is_err();
     if refused && !instance {
-        return Some(bake_around_repeaters(d, n, place));
+        let recolored = if recolors { copies::adjusted(d, n, None) } else { None };
+        return Some(bake_around_repeaters(d, recolored.as_ref().unwrap_or(n), place));
     }
     // When they do not fit, its art is placed without the instance's own geometry effects, and
     // the Repeaters in it stay live, where a writer finds them. The lost effects fail an
@@ -3512,6 +3622,9 @@ fn bake_through_outlines(d: &mut Document, n: &Node, place: Place) -> Option<Nod
     if instance && !refused && !charge_instance_art(&m, symbol.as_ref()) {
         instance_art_fits(&m, nested.then_some(before), true);
         return None;
+    }
+    if recolors {
+        m = recolored_art(d, n, m);
     }
     // Hidden art would bake as art that is left out ([`unwritten`]).
     if in_blend {
@@ -4467,6 +4580,16 @@ pub(crate) fn holds_type(n: &Node) -> bool {
     text
 }
 
+/// Can group or layer `n` hold type that [`container_keeping_type`] keeps as type once the color
+/// adjustments of that type are applied?
+pub(crate) fn may_keep_moved_type(n: &Node) -> bool {
+    if has_pathfinder(n) || has_own_paint(n) || !holds_type(n) {
+        return false;
+    }
+    let plain = without_type_adjustments(n, &mut |_| None);
+    transform_moves(&geometry_effects(n)).is_some_and(|moves| may_keep_type(plain.as_ref().unwrap_or(n), &moves))
+}
+
 /// Can group or layer `n` hold type that [`container_keeping_type`] keeps as type under `moves`? Not in
 /// its clipping path, nor in a member that export bakes to art: a group, layer or blend with a 3D
 /// effect, or a group or layer with a Pathfinder or geometry effect or a fill or stroke of its own
@@ -4702,9 +4825,11 @@ fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
     Some(m)
 }
 
-/// `art`, the solids that the 3D effects of `n` draw, baked.
-fn bake_solids(d: &mut Document, n: &Node, art: Node) -> Node {
+/// `art`, the solids that the 3D effects of `n` draw, baked. With `recolors`, the color adjustments of `n`
+/// recolor them ([`adjusts_evaluated_art`]).
+fn bake_solids(d: &mut Document, n: &Node, art: Node, recolors: bool) -> Node {
     let art = evaluate_container(Some(d), &art).unwrap_or(art);
+    let art = if recolors { recolored_art(d, n, art) } else { art };
     bake_pieces(d, solids_as_drawn(n, art))
 }
 
@@ -4717,7 +4842,7 @@ pub fn expand_carrying_solids(d: &mut Document, n: &Node) -> Option<Node> {
         return None;
     }
     let art = crate::revolve::expand_revolve_art_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n))?;
-    crate::copies_carry_raster(&art).then(|| bake_solids(d, n, art))
+    crate::copies_carry_raster(&art).then(|| bake_solids(d, n, art, false))
 }
 
 /// `art`, the solids that the 3D effects of `n` draw, with the Knockout Group the canvas draws them
@@ -4748,22 +4873,33 @@ pub type StrokeArt<'a> = &'a mut dyn FnMut(&mut Document, &PathData, FillRule, &
 /// ([`vectorcraft_doc::live::reserve_placement_work`]) refuses a piece: it takes each copy of the path,
 /// with its members, before that is made, and the brush art past what making it took.
 pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<Node> {
+    let bevel = vectorcraft_doc::live::charging_unreserved(|| crate::vector_bevel_art(d, n), |art| generated_count(n, art.as_ref()))?;
+    if let Some(m) = bevel {
+        return Some(bake_pieces(d, m));
+    }
+    expand_leaf_solids(d, n)?.or_else(|| expand_leaf_rows(d, n, stroke_art))
+}
+
+/// The generated objects, excluding the existing opacity mask.
+fn generated_count(n: &Node, art: Option<&Node>) -> usize {
+    art.map_or(0, |art| {
+        let mask = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
+        art.count_with_masks().saturating_sub(mask)
+    })
+}
+
+/// The 3D art of `n`. The outer option is empty if the art exceeds the object budget.
+pub fn expand_leaf_solids(d: &mut Document, n: &Node) -> Option<Option<Node>> {
+    let solids = || crate::revolve::expand_revolve_art_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n));
+    let art = vectorcraft_doc::live::charging_unreserved(solids, |art| generated_count(n, art.as_ref()))?;
+    Some(art.map(|m| bake_solids(d, n, m, false)))
+}
+
+/// Expand path fills and strokes after any generated art has been tried.
+pub fn expand_leaf_rows(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<Node> {
     use vectorcraft_doc::live::{charging_unreserved, reserve_placement_work};
 
     let count = |art: &Option<Node>| art.as_ref().map_or(0, Node::count_with_masks);
-    let count_without_mask = |art: &Option<Node>| {
-        art.as_ref().map_or(0, |art| {
-            let mask = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
-            art.count_with_masks().saturating_sub(mask)
-        })
-    };
-    if let Some(m) = charging_unreserved(|| crate::vector_bevel_art(d, n), count_without_mask)? {
-        return Some(bake_pieces(d, m));
-    }
-    let solids = || crate::revolve::expand_revolve_art_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n));
-    if let Some(m) = charging_unreserved(solids, count_without_mask)? {
-        return Some(bake_solids(d, n, m));
-    }
     let (g, rule, ctx, mut m) = leaf_base(n)?;
     // A Pathfinder effect does nothing on a path, but would combine the pieces in their group.
     m.appearance.effects.retain(|e| e.visible && !is_pathfinder(&e.id));

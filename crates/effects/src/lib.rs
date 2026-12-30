@@ -87,8 +87,9 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, StrokeLayer};
 
 pub use adjust::{
-    ADJUSTMENTS, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, adjust, adjust_in_document, color_map, curve_at, curve_points,
-    has_adjustment, is_adjustment, is_channel, normalized_curve_points, with_recolored_images,
+    ADJUSTMENTS, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, adjust, adjust_evaluated_art, adjust_in_document,
+    adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, is_adjustment, is_channel, normalized_curve_points,
+    with_recolored_images,
 };
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
@@ -98,12 +99,12 @@ pub use bake::{
     bake_copies_again, bake_document, bake_document_leaving_files, bake_document_leaving_files_within, bake_document_placing_symbols,
     bake_document_placing_symbols_by_layer, bake_document_without_masks, bake_isolated_document, bake_type_appearance, blend_steps_left_out,
     blends_left_out_since, builds_faces, copied_size, drawn_container_before_raster, drawn_definitions, drawn_patterns, draws_members,
-    evaluating_before_raster, expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids,
-    fresh_ids_with, group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document,
-    is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, list_face_readers, needs_bake, needs_reshaping,
-    preserving_shared_mask_ids, raster_staging_losses, raster_staging_work, replay_raster_staging_losses, separate_type_path, settle_object_pieces,
-    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, without_slice_clips,
-    written_anchors,
+    evaluating_before_raster, expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_leaf_rows, expand_leaf_solids,
+    expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater,
+    in_faces, incomplete_in_isolated_document, is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends,
+    list_face_readers, needs_bake, needs_reshaping, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work,
+    replay_raster_staging_losses, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects,
+    try_bake_appearance, with_copied_anchor_limit, without_slice_clips, written_anchors,
 };
 pub use bake::{
     ClipRoom, HiddenClips, MeasuredClips, OpenedClip, bake_art_for_export_within, clip_copies, clip_copies_pass_limit, clip_region,
@@ -186,7 +187,9 @@ pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
     validate_revolve, validate_revolve_in,
 };
-pub use solids::rendered::{members_rendered_warning, own_rendered_warning, rendered_warning, reshapes_paths_only, three_d_bounds_art_in};
+pub use solids::rendered::{
+    members_rendered_warning, own_rendered_warning, rendered_warning, reshapes_paths_only, three_d_art_drawn_in, three_d_bounds_art_in,
+};
 pub use solids::{
     BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, GRAPHICS, GraphicFrame, INFLATE, MATERIAL, MAX_GRAPHICS, MappedGraphic,
     MeshGraphics, MeshPaint, RENDER, RENDER_BACKGROUNDS, RENDER_COLOR_MODELS, RENDER_MODES, RENDER_QUALITIES, ROTATE, ROTATE_SURFACES,

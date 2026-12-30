@@ -939,6 +939,8 @@ pub struct MeshGraphics {
     /// together. On a side, the opacity of the fill or stroke is in it too: the canvas draws the
     /// side's graphics within its surface.
     pub object: f32,
+    /// The color adjustments of the object, which [`mesh_graphics_art`] applies to the symbols' art.
+    pub recolor: Option<Arc<crate::ColorMap>>,
 }
 
 impl MeshGraphics {
@@ -978,10 +980,11 @@ pub(super) fn points_bounds(points: &[Point]) -> Option<Rect> {
 
 /// The art `graphics` draws on its face, flat in the art's plane or on the side unrolled, unshaded
 /// and unclipped: the fills and stroke outlines of each graphic ([`MappedGraphic`]) or of the symbol
-/// Map Art maps ([`SurfaceMap`]) at its place, back to front, as one group of objects with id `id`. A
-/// graphic whose symbol the document of `symbols` does not have, or whose art is past the limits of
-/// [`pieces_in`], is left out, as the canvas leaves it out. So are fills and strokes that draw
-/// nothing, such as those with no opacity, though they count in the bounds the art is placed by.
+/// Map Art maps ([`SurfaceMap`]) at its place, back to front, as one group of objects with id `id`, in the
+/// colors that [`MeshGraphics::recolor`] gives. A graphic whose symbol the document of `symbols` does not
+/// have, or whose art is past the limits of [`pieces_in`], is left out, as the canvas leaves it out. So are
+/// fills and strokes that draw nothing, such as those with no opacity, though they count in the bounds the
+/// art is placed by.
 /// Every call that shares `symbols` (the pictures of one export) reads each symbol once, within one
 /// work limit. `Ok(None)` when nothing is drawn; an error when the graphics' art draws more than
 /// [`MAX_ELEMENTS`] path elements together.
@@ -1003,6 +1006,9 @@ pub fn mesh_graphics_art(symbols: &mut SymbolArt<'_>, id: NodeId, graphics: &Mes
             let mut paint = piece.paint.clone();
             if let Paint::Pattern { xf, .. } = &mut paint {
                 *xf = place * *xf;
+            }
+            if let Some(map) = &graphics.recolor {
+                crate::adjust::recolor_paint(symbols.document(), &mut paint, map);
             }
             let mut fill = FillLayer::new(paint);
             fill.opacity = piece.opacity;

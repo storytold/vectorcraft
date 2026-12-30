@@ -143,6 +143,15 @@ fn glows_by_alpha(content: &Content) -> bool {
     content.loose || content.part.painted || paints_image(content.node)
 }
 
+/// The effects of `a` whose color adjustments its built art still takes, with `recolored_source` set
+/// when the 3D build applied them.
+/// Vector Halftone samples the object with its adjustments, and an image of a solid is rendered with
+/// them: the dots and the solid keep their colors.
+fn adjustments_of_art(a: &Node, recolored_source: bool) -> &[vectorcraft_doc::Effect] {
+    let made_with = effects::addons::halftone::has_halftone(a) || recolored_source;
+    if made_with { &[] } else { &a.appearance.effects }
+}
+
 /// Blend object `a` as the group of its steps, the live objects in them kept as the canvas draws
 /// them, when it can knock them out and that shows. `None` for any other object, and under a
 /// Pathfinder effect, which joins the steps.
@@ -1952,6 +1961,7 @@ impl Renderer {
         let doc = symbols.document();
         // Whether the art is a 3D effect's ([`Self::three_d_art_bounds`]).
         let mut three_d = false;
+        let mut recolored_source = false;
         let symbol = match &a.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
                 symbols.symbol(symbol).map(|s| converted_type_marked(symbols, crate::brush_fx::instance_art(&s.art, a)))
@@ -1967,14 +1977,11 @@ impl Renderer {
             .or_else(|| effects::vector_bevel_art(doc, a))
             .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
             .or_else(|| {
-                let art = if self.three_d_draft {
-                    effects::revolve_art_draft_in(Some(doc), a).or_else(|| effects::solid_art_draft_in(Some(doc), a))
-                } else {
-                    effects::revolve_art_drawn_in(Some(doc), a).or_else(|| effects::solid_art_drawn_in(Some(doc), a))
-                };
-                self.stats.three_d_built += usize::from(art.is_some());
-                three_d |= art.is_some();
-                art
+                let (art, recolored) = effects::three_d_art_drawn_in(Some(doc), a, self.three_d_draft)?;
+                self.stats.three_d_built += 1;
+                three_d = true;
+                recolored_source = recolored;
+                Some(art)
             })
             .or_else(|| match rows {
                 Some(rows) => effects::reshape_type_rows_as(doc, a, rows),
@@ -2003,13 +2010,7 @@ impl Renderer {
         }
         // The object inside its crop marks keeps its colour adjustments and is recoloured when it is
         // drawn; the marks keep their paint.
-        let mut art = if marks_around {
-            art
-        } else {
-            // Vector Halftone samples the object with its colour adjustments: its dots keep their inks.
-            let outer: &[vectorcraft_doc::Effect] = if effects::addons::halftone::has_halftone(a) { &[] } else { &a.appearance.effects };
-            self.adjusted_art(doc, art, outer)
-        };
+        let mut art = if marks_around { art } else { self.adjusted_art(doc, art, adjustments_of_art(a, recolored_source)) };
         // A path's geometry effects still apply when it is drawn, its Transform effects about the
         // reference points they have with the raster effects.
         let path = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
