@@ -202,6 +202,27 @@ fn curved_edges_close() {
     assert!(unchanged(&[hole(20.1), disk]));
 }
 
+/// An edge behind that folds far past both corners of the shape in front does not take that shape's edge with it.
+#[test]
+fn an_edge_that_folds_away_is_not_copied() {
+    let at = |x: f64, y: f64| Point::new(x, y);
+    let folded = PathData::single(SubPath::new(
+        vec![
+            Anchor::with_handles(at(0.0, 0.0), at(0.0, 0.0), at(10.0, 0.0)),
+            Anchor::with_handles(at(1.0, 0.0), at(-10.0, 0.01), at(1.0, 0.0)),
+            Anchor::with_handles(at(1.0, -10.0), at(1.0, -10.0), at(1.0, -10.0)),
+            Anchor::with_handles(at(0.0, -10.0), at(0.0, -10.0), at(0.0, -10.0)),
+        ],
+        true,
+    ));
+    let precision = 0.025;
+    let paths = [folded, rect(0.0, 0.02, 1.0, 10.02)];
+    for (i, moved) in close_gaps(&non_zero(&paths), precision).unwrap() {
+        let (now, before) = (moved.bounds().unwrap(), paths[i].bounds().unwrap());
+        assert!(before.inflate(2.0 * precision, 2.0 * precision).union(now) == before.inflate(2.0 * precision, 2.0 * precision), "{now:?}");
+    }
+}
+
 /// A rectangle moves onto the edge of an EvenOdd hole in same-direction contours.
 /// With NonZero the inner contour is filled and the rectangle stays in place.
 #[test]

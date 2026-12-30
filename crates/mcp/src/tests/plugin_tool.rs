@@ -121,14 +121,14 @@ fn a_leave_ends_a_hover_but_not_a_held_press() {
     let mut h = Headless::with_document();
     let tool = "anchorEraserBrush";
     command(&mut h, "tool.select", json!({"tool": tool})).unwrap();
-    let mut circles = |events: Value| {
+    let mut has_circle = |events: Value| {
         reply(&mut h, "pointer_gesture", &json!({"events": events})).unwrap();
-        h.session.overlays(ViewInfo::default()).iter().filter(|o| matches!(o, Overlay::Path { .. })).count()
+        h.session.tool_pointer_circle(ViewInfo::default()).is_some()
     };
-    assert_eq!(circles(json!([{"kind": "move", "x": 100, "y": 100}])), 1, "the eraser's circle");
-    assert_eq!(circles(json!([{"kind": "leave"}])), 0);
-    assert_eq!(circles(json!([{"kind": "down", "x": 100, "y": 100}, {"kind": "leave"}])), 1, "the press keeps the pointer");
-    assert_eq!(circles(json!([{"kind": "up", "x": 100, "y": 100}, {"kind": "leave"}])), 0);
+    assert!(has_circle(json!([{"kind": "move", "x": 100, "y": 100}])), "the eraser's circle");
+    assert!(!has_circle(json!([{"kind": "leave"}])));
+    assert!(has_circle(json!([{"kind": "down", "x": 100, "y": 100}, {"kind": "leave"}])), "the press keeps the pointer");
+    assert!(!has_circle(json!([{"kind": "up", "x": 100, "y": 100}, {"kind": "leave"}])));
     for (args, error) in [
         (json!({"tool": "pen", "events": [{"kind": "leave", "x": "5"}]}), "event 0: `x` must be a number"),
         (json!({"tool": "pen", "events": [{"kind": "leave", "space": "screen"}]}), "event 0: `pointer_gesture` requires document coordinates"),
@@ -149,7 +149,7 @@ fn a_leave_ends_a_hover_but_not_a_held_press() {
         let refused = reply(&mut h, "pointer_gesture", &args).unwrap_err();
         assert_eq!(refused, format!("pointer_gesture: {error}"), "{args}");
         assert_eq!(h.session.tool_id(), tool, "{args}");
-        assert!(!h.session.overlays(ViewInfo::default()).iter().any(|o| matches!(o, Overlay::Path { .. })), "{args}: the eraser's circle returned");
+        assert_eq!(h.session.tool_pointer_circle(ViewInfo::default()), None, "{args}: the eraser's circle returned");
     }
 }
 

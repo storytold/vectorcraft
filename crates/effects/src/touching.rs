@@ -416,8 +416,10 @@ fn moved_onto<'e>(front: &Edges, behind: impl Iterator<Item = &'e Edges>, widest
         let seams = seams(front, stretches, widest);
         if seams.iter().any(|s| s.gap) {
             let on = |edge: usize| &seams[seams.partition_point(|s| s.edge < edge)..seams.partition_point(|s| s.edge <= edge)];
-            let pieces = edges.flat_map(|i| pieces(&front.segs[i], on(i), widest)).collect();
-            moved.extend(closed(pieces).map(|path| (contour, path)));
+            let pieces: Vec<Piece> = edges.flat_map(|i| pieces(&front.segs[i], on(i), widest)).collect();
+            if pieces.iter().any(|p| p.fixed) {
+                moved.extend(closed(pieces).map(|path| (contour, path)));
+            }
         }
     }
     Ok(moved)
@@ -639,20 +641,25 @@ fn pieces(edge: &PathSeg, stretches: &[Stretch], widest: f64) -> Vec<Piece> {
             continue;
         }
         let along = &stretch.along.seg;
-        // A short remainder goes with the stretch only if its end can reach the edge behind.
-        let end = |extra, at| {
-            let place = |t| place_beside(along, edge.eval(t), widest).map(|u| (t, u));
-            if near(extra, at)
-                && let Some(moved) = place(extra)
-            {
-                Some(moved)
-            } else {
-                place(at)
-            }
+        let placed = |to_ends: bool| {
+            // A short remainder goes with the stretch only if its end can reach the edge behind.
+            let end = |extra, at| {
+                let place = |t| place_beside(along, edge.eval(t), widest, to_ends).map(|u| (t, u));
+                if near(extra, at)
+                    && let Some(moved) = place(extra)
+                {
+                    Some(moved)
+                } else {
+                    place(at)
+                }
+            };
+            let ((from, start), (to, stop)) = (end(done, stretch.from.max(done))?, end(1.0, stretch.to)?);
+            let seg = piece_beside(along, start, stop)?;
+            stays_beside(&seg, edge, widest).then_some((from, to, seg))
         };
-        let Some((from, start)) = end(done, stretch.from.max(done)) else { continue };
-        let Some((to, stop)) = end(1.0, stretch.to) else { continue };
-        let Some(seg) = piece_beside(along, start, stop) else { continue };
+        // The edge behind can fold away between its end and the stretch: the piece then starts and stops at the
+        // nearest points, and the stretch stays where it is if that piece has a fold too.
+        let Some((from, to, seg)) = placed(true).or_else(|| placed(false)) else { continue };
         free(done, from, &mut out);
         out.push(Piece { seg, fixed: true });
         done = to;
@@ -661,11 +668,17 @@ fn pieces(edge: &PathSeg, stretches: &[Stretch], widest: f64) -> Vec<Piece> {
     out
 }
 
-/// The parameter on `along` where `p` can move within `widest`. Prefer a reachable end to the nearest point
-/// on the edge.
-fn place_beside(along: &PathSeg, p: Point, widest: f64) -> Option<f64> {
+/// Is all of `piece` within `widest` of `edge`?
+fn stays_beside(piece: &PathSeg, edge: &PathSeg, widest: f64) -> bool {
+    let count = 4 * SAMPLES;
+    (0..=count).all(|k| foot(edge, piece.eval(f64::from(k) / f64::from(count))).gap <= widest + MEETS)
+}
+
+/// The parameter on `along` where `p` can move within `widest`. With `to_ends`, prefer a reachable end to the
+/// nearest point on the edge.
+fn place_beside(along: &PathSeg, p: Point, widest: f64, to_ends: bool) -> Option<f64> {
     let (start, end) = (p.distance(along.start()), p.distance(along.end()));
-    if start.min(end) <= widest {
+    if to_ends && start.min(end) <= widest {
         return Some(if start <= end { 0.0 } else { 1.0 });
     }
     let f = foot(along, p);
