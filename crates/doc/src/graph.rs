@@ -773,6 +773,9 @@ pub const DEFAULT_FILLED_LINE_WIDTH: f64 = 3.0;
 pub const MIN_FILLED_LINE_WIDTH: f64 = 0.01;
 pub const MAX_FILLED_LINE_WIDTH: f64 = 1000.0;
 
+/// Most data points, rows times series, of a graph that Draw Filled Lines draws with bands.
+const FILLED_LINE_BUDGET: usize = 20_000;
+
 /// The weight of the black outline Draw Filled Lines draws around each band, in points.
 pub const FILLED_LINE_OUTLINE_WIDTH: f64 = 0.25;
 
@@ -862,6 +865,12 @@ impl GraphSpec {
     /// default.
     pub fn filled_line_width(&self) -> f64 {
         self.line_width.filter(|w| (MIN_FILLED_LINE_WIDTH..=MAX_FILLED_LINE_WIDTH).contains(w)).unwrap_or(DEFAULT_FILLED_LINE_WIDTH)
+    }
+
+    /// Whether Draw Filled Lines is on and the table has no more than [`FILLED_LINE_BUDGET`] data points. The graph draws
+    /// thin lines otherwise.
+    pub fn draws_filled_lines(&self) -> bool {
+        self.filled_lines && self.rows.len().saturating_mul(self.series_count()) <= FILLED_LINE_BUDGET
     }
 }
 
