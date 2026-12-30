@@ -2420,8 +2420,11 @@ fn seg_end_tangent(c: CubicBez) -> Vec2 {
 
 /// The least turn, as a sine, that makes a `Corner` anchor a true corner. A line's anchors are
 /// `Corner` but their segments are collinear, so they are not corners, and a curved key's smooth
-/// anchors are not corners either.
-const TRUE_CORNER: f64 = 1e-3;
+/// anchors are not corners either. A visible turn is about a degree or more: coordinates rounded to
+/// two decimals, as many SVG files have, perturb a short handle enough to read as a fraction of a
+/// degree, which would otherwise send a whole contour down the plain blend and bring back the
+/// inflections of #12166.
+const TRUE_CORNER: f64 = 2e-2;
 
 /// Whether `sp` has a true corner at anchor `i`: a `Corner` anchor whose segments either side turn
 /// by more than [`TRUE_CORNER`], or turn back on themselves.
@@ -12290,6 +12293,32 @@ mod tests {
             false,
         ));
         let line = PathData::single(SubPath::polyline(&[at((175.5723, 65.5074)), at((175.5723, 160.5700))], false));
+        steps_stay_single_curvature(&arc, &line, &[0.1, 0.25, 0.5, 0.75, 0.9]);
+    }
+
+    /// The issue's arc and line, at a quarter of their size so the handles are a few points long,
+    /// with every coordinate rounded to two decimals, as many SVG files have, and the arc's anchors
+    /// set to `Corner`: rounding perturbs those short handles by a small turn, and only a visible
+    /// turn may count as a true corner, or the whole pair falls back to the plain blend and the
+    /// inflections of #12166 return (#12166 review).
+    #[test]
+    fn rounded_coordinates_keep_the_arc_a_curve() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let round = |p: (f64, f64)| ((p.0 * 25.0).round() / 100.0, (p.1 * 25.0).round() / 100.0);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| {
+            let (p, i, o) = (round(p), round(i), round(o));
+            Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Corner }
+        };
+        let arc = PathData::single(SubPath::new(
+            vec![
+                anc((117.0568, 160.5700), (117.0568, 160.5700), (90.8060, 160.5700)),
+                anc((69.5255, 113.0387), (69.5255, 139.2895), (69.5255, 100.7432)),
+                anc((81.8556, 81.0993), (74.1942, 89.5380), (90.5510, 71.5215)),
+                anc((117.0568, 65.5074), (103.1016, 65.5074), (117.0568, 65.5074)),
+            ],
+            false,
+        ));
+        let line = PathData::single(SubPath::polyline(&[at(round((175.5723, 65.5074))), at(round((175.5723, 160.5700)))], false));
         steps_stay_single_curvature(&arc, &line, &[0.1, 0.25, 0.5, 0.75, 0.9]);
     }
 
