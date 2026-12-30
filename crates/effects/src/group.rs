@@ -5,11 +5,12 @@
 //! Exclude, Minus Back) a child group acts as one shape — the union of its leaves, styled like its
 //! top leaf — as in the Pathfinder panel. The geometry effects that all of a member's fills and
 //! strokes share reshape it first, and a nested group with a Pathfinder effect takes part as the
-//! shapes that effect leaves. The fills and strokes of a nested group or layer take part on the shapes
-//! that they paint on the canvas, below or above the members as its contents slot says, and its
-//! opacity and blend mode are on each shape it takes part as. The shape modes take the members of a
-//! nested clip group whole, with its clipping path below them; the other operations take what the
-//! clipping path shows of them. The result replaces the children at render time; each
+//! shapes that effect leaves, or as its members when they are too complex for it. The fills and
+//! strokes of a nested group or layer take part on the shapes that they paint on the canvas, below
+//! or above the members as its contents slot says, and its opacity and blend mode are on
+//! each shape it takes part as. The shape modes take the members of a nested clip group
+//! whole, with its clipping path below them; the other operations take what the clipping path shows of
+//! them. The result replaces the children at render time; each
 //! result keeps the appearance of the object whose paint it takes. Trap ([`crate::trap`]) keeps the
 //! children and adds its traps above them. Trim, Merge and Crop remove any strokes, and Merge then
 //! joins the shapes that look the same.
@@ -34,7 +35,7 @@ use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::intertwine::{MarkRaised, tier_areas, without_raised_copies};
-use vectorcraft_doc::live::{RepeaterCharges, generation_refusals, without_second_charge};
+use vectorcraft_doc::live::{PlacementCharges, RepeaterCharges, generation_left, generation_refusals, restore_generation, without_second_charge};
 use vectorcraft_doc::open_fills::{self, CLOSED_PARTS};
 use vectorcraft_doc::stroke_geometry::stretched::HAIRLINE;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer, WovenPart};
@@ -478,7 +479,12 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
     // A blend, an envelope, an object with a warp or a group with a Pathfinder effect takes part as
     // the art it draws.
     let refusals = generation_refusals();
-    if let Some(mut art) = shape_art_in(doc, n, hook, nodes) {
+    let shaped = match shape_art_or_apart(doc, n, hook, nodes) {
+        Ok(shaped) => shaped,
+        // The members of a refused operation take part by the rules of the operation around the group.
+        Err(LeftApart(group)) => return leaves_inside(doc, &group, hook, nodes, paint, out),
+    };
+    if let Some(mut art) = shaped {
         if is_instance_art {
             // The reshaped paths receive the instance's transparency below.
             art.extras_mut().instance_art = false;
@@ -1186,7 +1192,7 @@ fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, 
             && !c.is_compound_shape()
             && !crate::reshape::geometry_effects(c).is_empty()
             && holds_left(c)
-            && let Some(art) = reshaped_art(doc, c, None, nodes)
+            && let Ok(Some(art)) = operated_art(doc, c, None, nodes)
         {
             *c = Arc::new(art);
         }
@@ -1480,23 +1486,74 @@ fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, 
 /// `n`, a group or layer with visible Pathfinder effects, with its members replaced by the shapes
 /// those effects leave and without the effects: how it takes part in the operation around it. Trap
 /// effects are left out, since traps are laid over the members and are no shapes of theirs. Past the
-/// budget of a live Pathfinder ([`pathfinder_children`]), its members' own shapes take their place.
-/// `None` for any other object ([`operates`]). The symbol art is counted in `nodes`.
-fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
+/// budget of a live Pathfinder ([`pathfinder_children`]), it is the group with its members as they are.
+/// `None` for any other object ([`operates`]). The symbol art is counted in `nodes`. Once that has no
+/// room for the members, the shapes that they gave until then take their place, as no more symbol art is
+/// given.
+fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Result<Node, LeftApart>> {
     if !operates(n) {
         return None;
     }
     let mut m = n.clone();
     drop_shaper_sources(&mut m);
     m.appearance.effects.retain(|e| e.id != crate::trap::TRAP);
-    let pieces = pathfinder_pieces(doc, &m, hook, Some(nodes)).unwrap_or_else(|shapes| shapes.into_iter().map(Arc::new).collect());
+    let (count, charged) = (nodes.count(), Charged::now());
+    let (generated, placement, repeaters) = (generation_left(), PlacementCharges::now(), RepeaterCharges::now());
+    // Once the steps for 3D geometry are spent no operation runs, so no members are gathered for one.
+    let refused = refused_before(&m, Some(&m.appearance.effects), hook.is_some(), nodes);
+    // Members whose symbol art has no room are gathered once more, for the shapes that there is room for.
+    let past_symbols = refused && nodes.spent();
+    if past_symbols {
+        nodes.restore(count);
+    }
+    let skipped = !spend_geometry_work(0) || refused && !past_symbols;
+    let pieces = if skipped {
+        crate::note_incomplete_effect();
+        None
+    } else {
+        match pathfinder_pieces(doc, &m, hook, Some(nodes)) {
+            Ok(pieces) => Some(pieces),
+            Err(shapes) if nodes.spent() => Some(shapes.into_iter().map(Arc::new).collect()),
+            Err(_) => {
+                // The members are gathered again, so what they were counted as here does not count. A
+                // placement limit that has refused art goes on refusing it ([`DrawnFrame::cut_short`]).
+                restore_generation(generated);
+                placement.take_back_unrefused();
+                repeaters.take_back();
+                nodes.restore(count);
+                charged.restore_counts();
+                None
+            }
+        }
+    };
+    let apart = pieces.is_none();
+    let members = pieces.unwrap_or_else(|| m.children_over_clipping_path().cloned().collect());
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
-    *m.children_mut()? = pieces;
+    *m.children_mut()? = members;
     // The clipping path of a clipping layer was one of the shapes combined, and does not clip the result.
+    // It does not clip the members past the budget either ([`combine_members`]).
     if m.clips() {
         m.set_clips(false);
     }
-    Some(m)
+    Some(if apart { Err(LeftApart(Box::new(m))) } else { Ok(m) })
+}
+
+/// A group or layer whose Pathfinder operation was refused ([`operated`]), without its Pathfinder effects
+/// and with its members as they are: the operation around it takes them as those of any other group.
+struct LeftApart(Box<Node>);
+
+/// The art that [`operated`] and then the geometry effects of `n` ([`reshaped_art`]) make of it. It fails
+/// for a group without geometry effects whose operation was refused, which has no art but its members.
+fn operated_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Result<Option<Node>, LeftApart> {
+    let bare = crate::reshape::geometry_effects(n).is_empty();
+    match operated(doc, n, hook, nodes) {
+        None => Ok(reshaped_art(doc, n, hook, nodes)),
+        Some(Ok(m)) if bare => Ok(Some(m)),
+        Some(Err(apart)) if bare => Err(apart),
+        // The operation runs before the geometry effects of its group, as on the canvas.
+        Some(Ok(m)) => Ok(reshaped_art(doc, &m, hook, nodes)),
+        Some(Err(LeftApart(m))) => Ok(reshaped_art(doc, &m, hook, nodes)),
+    }
 }
 
 /// `l`, a path or compound path from [`leaves`], as the shape its paint draws: when all its fills and
@@ -1660,7 +1717,8 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 /// as they are); [`outline_object`](crate::outline_object) gives a symbol instance its symbol's art. The art
 /// keeps the effects of `n` other than its geometry effects and, for a symbol instance, its visible
 /// Pathfinder effects ([`vectorcraft_doc::symbol_overrides::art_effects`]). The groups inside it pass
-/// their opacity and blend mode to the objects they hold. `None` when `n` is none of these, for images,
+/// their opacity and blend mode to the objects they hold. `None` when `n` is none of these, for a group or
+/// layer without geometry effects that draws its members as they are ([`leaves_members_apart`]), for images,
 /// for symbol instances without geometry effects, and for one without art from `hook`. A
 /// live-effect plug-in that paints its pieces makes a path, a compound shape's area (from the shape's
 /// own effect list, without a visible Pathfinder effect there other than Trap), and each path of a
@@ -1678,12 +1736,18 @@ pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) ->
 /// member is raised ([`OwnPaint::raise_copies`]). For [`leaves`] ([`SymbolNodes::for_leaves`]), the groups
 /// inside the art keep their opacity and blend mode, which it puts on the paths in them.
 fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
+    shape_art_or_apart(doc, n, hook, nodes).ok().flatten()
+}
+
+/// [`shape_art_in`], or what [`operated_art`] fails with.
+fn shape_art_or_apart(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Result<Option<Node>, LeftApart> {
     let _paths = crate::reshape::PathShapes::enter();
     let _refused = RefusedScope::enter(doc);
     // Held until the instances left in the art are drawn.
     let total = art_total(n);
+    let Some(art) = operated_art(doc, n, hook, nodes)? else { return Ok(None) };
     // The crop marks that copies among the members carry take no part in the operation.
-    let mut art = crate::without_carried_marks(&reshaped_art(doc, n, hook, nodes)?).into_owned();
+    let mut art = crate::without_carried_marks(&art).into_owned();
     // The instances left in the art of a placed document share a total too.
     let _total = total.or_else(PlacedTotal::enter);
     if let Some(h) = hook {
@@ -1692,17 +1756,14 @@ fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
     if !nodes.are_for_leaves() {
         transparency_into_members(&mut art);
     }
-    Some(art)
+    Ok(Some(art))
 }
 
-/// [`shape_art_in`] before the instances left in the art are drawn and the groups inside it pass on
-/// their transparency. The caller holds the total of placed art ([`art_total`]).
+/// [`shape_art_in`] of an object without a Pathfinder operation of its own ([`operated_art`]), before the
+/// instances left in the art are drawn and the groups inside it pass on their transparency. The caller
+/// holds the total of placed art ([`art_total`]).
 fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
     let fx = crate::reshape::geometry_effects(n);
-    // A Pathfinder operation runs before the geometry effects of its group, as on the canvas.
-    if let Some(m) = operated(doc, n, hook, nodes) {
-        return if fx.is_empty() { Some(m) } else { reshaped_art(doc, &m, hook, nodes) };
-    }
     // The geometry effects of a Shaper group work about what it draws, without its original shapes.
     let mut shown = std::borrow::Cow::Borrowed(n);
     if !fx.is_empty() && n.extras().shaper.is_some() {
@@ -3169,25 +3230,20 @@ pub(crate) fn combined_paths(group: &Node) -> Option<Vec<Arc<Node>>> {
 }
 
 /// The shapes the visible Pathfinder effects of `group` leave ([`pathfinder_children`]). Past the
-/// budget, or when the path operations refuse to unite the shapes, it fails with the shapes its members
-/// take part as ([`leaves`]), so that an operation around it does not work them out again. With
-/// `shared`, the symbol art is counted there instead of afresh for each effect, and only then does a
-/// refusal by the path operations give those shapes. A refused group is kept for [`refused_before`],
-/// which finds it when its members are drawn.
+/// budget it fails with the shapes that the members gave until then, and when the path operations refuse
+/// to unite the shapes, without any. With `shared`, the symbol art is counted there instead of afresh for
+/// each effect. A refused group is kept for [`refused_before`], which finds it when its members are drawn
+/// or take part in an operation around it.
 fn pathfinder_pieces(
     doc: Option<&Document>,
     group: &Node,
     hook: Option<OutlineHook>,
     shared: Option<&SymbolNodes>,
 ) -> Result<Vec<Arc<Node>>, Vec<Node>> {
-    // The members' shapes, kept for an operation around this one when an effect cannot be applied.
-    let mut members: Option<Vec<Node>> = None;
-    let for_mix = MIXING.get();
-    let before = (PlacedTotal::placed(), crate::bake::nested_counts(), RepeaterCharges::now());
     let counted = CountedArt::now(shared.unwrap_or(&SymbolNodes::default()));
     // Has an effect taken in the members already?
     let mut taken_in = false;
-    let past_budget = |shapes: Vec<Node>, members: Option<Vec<Node>>, nodes: &SymbolNodes, taken_in: bool| {
+    let past_budget = |shapes: Vec<Node>, nodes: &SymbolNodes, taken_in: bool| {
         // Symbol art that several effects count together says nothing about one that counts its own.
         let counted_together = taken_in && shared.is_some() && nodes.spent();
         // The area of a compound shape is kept on its own ([`compound_shape_area_in`]).
@@ -3197,23 +3253,7 @@ fn pathfinder_pieces(
             note_refused(group, past, hook.is_some(), nodes, counted);
         }
         crate::note_incomplete_effect();
-        // The shapes of a mix are not for an operation around it that is none: that one takes them
-        // with their transparency on their own fills and strokes ([`add_group_paint`]).
-        if shared.is_some() && MIXING.get() && !for_mix && !nodes.spent() && !group.is_compound_shape() {
-            let _drawn = Mixing(MIXING.replace(false));
-            // They are made again, so what they were counted as before does not count.
-            let (placed, nested, charges) = before;
-            charges.take_back();
-            PlacedTotal::restore(placed);
-            crate::bake::restore_nested(nested);
-            let nodes = SymbolNodes::default();
-            let (mut lv, paint) = (vec![], OwnPaint::for_op(PathfinderOp::HardMix));
-            for c in group.children_over_clipping_path() {
-                operand_leaves(doc, c, hook, &nodes, Some(&paint), &mut lv);
-            }
-            return Err(unmarked(shaped_leaves(doc, lv, &mut 0)));
-        }
-        Err(unmarked(members.unwrap_or(shapes)))
+        Err(unmarked(shapes))
     };
     // When the group has a visible fill of its own, that fill paints its members' geometry, a
     // compound shape's area included ([`evaluate_container`]), so Remove Unpainted Artwork keeps
@@ -3238,7 +3278,7 @@ fn pathfinder_pieces(
         match compound_shape_area(doc, group, hook) {
             Some(area) if area.is_empty() => vec![],
             Some(area) => vec![Arc::new(Node::path(group.id, area, Appearance::default()))],
-            None => return past_budget(vec![], None, &SymbolNodes::default(), taken_in),
+            None => return past_budget(vec![], &SymbolNodes::default(), taken_in),
         }
     } else {
         group.children_over_clipping_path().cloned().collect()
@@ -3259,7 +3299,7 @@ fn pathfinder_pieces(
             let lv = shaped_leaves(doc, lv, &mut 0);
             charges.take_back();
             let Some(raised) = fitting_raised(lv.iter(), paint.take_raised(), nodes) else {
-                return past_budget(lv, members, nodes, taken_in);
+                return past_budget(lv, nodes, taken_in);
             };
             taken_in = true;
             // The shapes have the opacity of the groups around them, but not their masks, and lose their own blend
@@ -3321,12 +3361,9 @@ fn pathfinder_pieces(
             vec![]
         };
         let Some(raised) = fitting_raised(all.iter().flatten().chain(&crop_region), raised, nodes) else {
-            return past_budget(all.into_iter().flatten().collect(), members, nodes, taken_in);
+            return past_budget(all.into_iter().flatten().collect(), nodes, taken_in);
         };
         taken_in = true;
-        if shared.is_some() && members.is_none() {
-            members = Some(all.iter().flatten().cloned().collect());
-        }
         // In the region of a clipping path, only Remove Unpainted Artwork of Divide goes by the shapes'
         // paint. The other operations take them in the order of the objects, whose effects they keep.
         let by_paint = !ON_SHAPES_ONLY.get() || (op == PathfinderOp::Divide && options.remove_unpainted);
@@ -3357,7 +3394,7 @@ fn pathfinder_pieces(
             }
         }
         let Ok(taken) = operand_shapes(op, all, front, options.precision) else {
-            return past_budget(vec![], members, nodes, taken_in);
+            return past_budget(vec![], nodes, taken_in);
         };
         let Some(OperandShapes { mut shapes, sources }) = taken else { return Ok(vec![]) };
         let weaves = weaves_of_shapes(op, &raised, by_paint, &shapes, &sources);
@@ -3387,7 +3424,7 @@ fn pathfinder_pieces(
             let fill_source = |k: u64| fill_sources[k as usize].as_ref().unwrap_or(&sources[k as usize]);
             let joined = if op == PathfinderOp::Merge { join_alike(&mut shapes, &sources) } else { HashMap::new() };
             let Ok(pieces) = combine_shapes(op, &shapes, &weaves, options.precision) else {
-                return past_budget(vec![], members, nodes, taken_in);
+                return past_budget(vec![], nodes, taken_in);
             };
             pieces
                 .into_iter()

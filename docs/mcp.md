@@ -11334,7 +11334,7 @@ already walks Image Trace. Short agent entry points:
   an empty group. The editable shape keeps all its effects when its copies carry a raster effect, so copies past the effects budget do not refuse the command there. Otherwise it keeps its geometry and Pathfinder effects,
   Transform included, and the group that replaces it takes the others, such as Drop Shadow. A shape too complex to evaluate is refused
   with "the compound shape is too complex to expand". It draws its members as they are, and an export says so in its
-  `warnings`. When a visible geometry effect on the shape or one of its
+  `warnings`, unless the exported pages or a Pathfinder effect around the shape show nothing of it. When a visible geometry effect on the shape or one of its
   members can't be applied in full, for want of its live-effect plug-in or because it passes the effects budget, a
   brushed stroke that draws brush art is refused before any edit: turn that effect off or make fewer copies first. A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects

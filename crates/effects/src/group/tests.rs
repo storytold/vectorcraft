@@ -11384,9 +11384,117 @@ fn a_nested_mix_past_its_budget_takes_part_as_its_members_as_drawn() {
         ((n.opacity, n.blend), (fill.opacity(), fill.blend()))
     };
     let (plain, own) = ((1.0, BlendMode::Normal), (0.5, BlendMode::Multiply));
-    assert_eq!(look(member_leaves(None, &mix, None)), (plain, own));
+    assert_eq!(look(operands(&mix, None)), (plain, own));
     let _mixing = Mixing::enter(true);
-    assert_eq!(look(member_leaves(None, &mix, None)), (own, plain));
+    assert_eq!(look(operands(&mix, None)), (own, plain));
+}
+
+/// A nested operation past its budget takes part by the rules of the operation around it, whichever its
+/// own is, and as a group without an effect does: Add takes the art of a clip group in it whole, over the
+/// clipping path, and Trim takes what the clipping path shows of it.
+#[test]
+fn the_operation_around_a_refused_one_takes_its_clip_groups_by_its_own_rules() {
+    let rect = |id, x1| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(700.0, 100.0, x1, 150.0)), black()));
+    let mut mask = (*rect(1001, 720.0)).clone();
+    mask.appearance.items.clear();
+    let clipped = Node::new(NodeId(1000), NodeKind::Group { children: vec![Arc::new(mask), rect(1002, 750.0)], clip: true });
+    let taken = |inner: Option<&str>, outer: PathfinderOp| -> Vec<(u64, f64)> {
+        let mut group = crossing_bars(130, inner.unwrap_or("pathfinder.add"));
+        if inner.is_none() {
+            group.appearance.effects.clear();
+        }
+        group.children_mut().unwrap().push(Arc::new(clipped.clone()));
+        let mut out = vec![];
+        operand_leaves(None, &group, None, &SymbolNodes::default(), Some(&OwnPaint::for_op(outer)), &mut out);
+        assert_eq!(out.iter().filter(|l| l.id.0 < 1000).count(), 260, "{inner:?} in {outer:?}");
+        out.retain(|l| l.id.0 > 1000);
+        out.iter().map(|l| (l.id.0, l.geometric_bounds().unwrap().width().round())).collect()
+    };
+    for inner in [None, Some("pathfinder.add"), Some("pathfinder.trim"), Some("pathfinder.hardMix")] {
+        assert_eq!(taken(inner, PathfinderOp::Unite), [(1001, 20.0), (1002, 50.0)], "{inner:?} in Add");
+        assert_eq!(taken(inner, PathfinderOp::Trim), [(1002, 20.0)], "{inner:?} in Trim");
+    }
+}
+
+/// The symbol art in a nested operation past its budget counts once, as in a group without an effect, at
+/// any depth of such operations.
+#[test]
+fn symbols_in_refused_nested_operations_count_once() {
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![sq(7, 0.0, Color::BLACK)]))]);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let gather = |n: &Node| {
+        let (nodes, mut out) = (SymbolNodes::default(), vec![]);
+        let room = nodes.left();
+        operand_leaves(Some(&doc), n, Some(&hook), &nodes, Some(&OwnPaint::for_op(PathfinderOp::Trim)), &mut out);
+        (out.iter().filter(|l| l.id == NodeId(7)).count(), out.len(), room - nodes.left())
+    };
+    let (_, _, once) = gather(&instance_of(6, "s"));
+    assert!(once > 0);
+    let levels = 6;
+    let nest = |add: bool| {
+        nested_past_the_limits(levels, |id, mut members| {
+            members.push(Arc::new(instance_of(6, "s")));
+            let group = Node::group(NodeId(id), members);
+            if add { with_effect(group, effect("pathfinder.add", serde_json::json!({}))) } else { group }
+        })
+    };
+    let expected = (levels as usize, 199 + 2 * levels as usize, levels * once);
+    assert_eq!([gather(&nest(false)), gather(&nest(true))], [expected, expected]);
+}
+
+/// The symbols in a nested operation that there is room for take part each time that the evaluation
+/// comes to it with the same room.
+#[test]
+fn symbols_with_room_in_a_refused_nested_operation_take_part_each_time() {
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![sq(7, 0.0, Color::BLACK)]))]);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let gather = |n: &Node, room: u64| {
+        let (nodes, mut out) = (SymbolNodes::default(), vec![]);
+        nodes.restart_with(room);
+        operand_leaves(Some(&doc), n, Some(&hook), &nodes, Some(&OwnPaint::for_op(PathfinderOp::Trim)), &mut out);
+        (out.iter().filter(|l| l.id == NodeId(7)).count(), room - nodes.left())
+    };
+    let (shapes, once) = gather(&instance_of(6, "s"), 1000);
+    assert_eq!(shapes, 1);
+    let instances = (30..34).map(|id| Arc::new(instance_of(id, "s"))).collect();
+    let inner = with_effect(Node::group(NodeId(11), instances), effect("pathfinder.add", serde_json::json!({})));
+    let _scope = RefusedScope::enter(Some(&doc));
+    let first = gather(&inner, 2 * once).0;
+    assert!(first > 0);
+    assert_eq!(gather(&inner, 2 * once).0, first);
+}
+
+/// The live objects in a nested operation past its budget are generated once by the budget for them, also
+/// when its group has a Transform effect: as many of two blends take part as in a group without the
+/// operation, with room for one of them and with room for both.
+#[test]
+fn a_blend_in_a_refused_nested_operation_is_charged_once() {
+    use vectorcraft_doc::live::{MAX_GENERATED, with_generation_budget};
+
+    for moved in [false, true] {
+        let group = |id: &str, blends: &[u64]| {
+            let mut n = crossing_bars(130, id);
+            if id.is_empty() {
+                n.appearance.effects.clear();
+            }
+            n.children_mut().unwrap().extend(blends.iter().map(|id| Arc::new(squares_blend(*id))));
+            if moved { with_effect(n, moved_by_1()) } else { n }
+        };
+        let gather = |n: &Node, limit: usize| {
+            with_generation_budget(limit, || {
+                let shapes = operands(n, None).len();
+                (shapes, limit - generation_left().unwrap())
+            })
+        };
+        let (shapes, one) = gather(&group("", &[1000]), MAX_GENERATED);
+        assert!(shapes > 261 && one > 0, "moved {moved}: {shapes} shapes, {one} generated");
+        let pair = group("", &[1000, 2000]);
+        let (both_shapes, both) = gather(&pair, MAX_GENERATED);
+        assert!(both_shapes > shapes, "moved {moved}: {both_shapes} shapes");
+        let refused = group("pathfinder.divide", &[1000, 2000]);
+        assert_eq!(gather(&refused, one), gather(&pair, one), "moved {moved}, room for one");
+        assert_eq!(gather(&refused, both), (both_shapes, both), "moved {moved}, room for both");
+    }
 }
 
 /// A compound shape in a nested operation past the budget is one path with its own paint, without the
