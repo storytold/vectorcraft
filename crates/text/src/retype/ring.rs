@@ -54,9 +54,10 @@ impl Ring {
     }
 }
 
-/// The sum of the squared distances between `glyph`'s points turned by `z` and `shape`'s. A sum that
-/// reaches `limit` is left there, unfinished: the start it is for is no closer than one already found.
+/// Sums the squared distances between `glyph`'s points turned by `z` and `shape`'s points.
+/// Both slices have the same number of points. The sum stops early if it reaches `limit`.
 pub(super) fn squares_below(glyph: &[Point], shape: &[Point], z: (f64, f64), limit: f64) -> f64 {
+    debug_assert_eq!(glyph.len(), shape.len());
     let mut total = 0.0;
     for (a, b) in glyph.chunks(STRIDE).zip(shape.chunks(STRIDE)) {
         #[cfg(test)]

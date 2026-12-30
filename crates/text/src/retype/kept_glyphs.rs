@@ -18,7 +18,9 @@ const KEPT_BYTES: usize = 16 << 20;
 /// A glyph as an index compares it.
 #[derive(Clone)]
 pub(super) struct Sampled {
+    /// The sampled points and measurements used to match the glyph.
     pub(super) sig: Signature,
+    /// The original glyph outline used to verify a match.
     pub(super) outline: BezPath,
     /// [`outline_hash`] of `outline`.
     pub(super) drawn: u64,
@@ -38,8 +40,9 @@ impl Sampled {
     }
 }
 
-/// The glyphs a [`FontDb`] keeps, by face and glyph id, for the generation they were read in. Those
-/// already kept stay while new ones would not fit; all are let go when fonts are added or rescanned.
+/// A [`FontDb`] keeps glyphs by face and glyph ID for the generation in which it read them.
+/// It keeps existing entries when new ones do not fit and clears them at the first lookup
+/// for the new generation after the fonts change.
 #[derive(Default)]
 pub(crate) struct KeptGlyphs {
     generation: u64,
@@ -49,6 +52,12 @@ pub(crate) struct KeptGlyphs {
 }
 
 impl KeptGlyphs {
+    fn keep_near(&mut self, at: (u32, u32), key: Option<NearKey>, most: usize) {
+        if self.near.len() < most {
+            self.near.insert(at, key);
+        }
+    }
+
     fn keep(&mut self, at: (u32, u32), glyph: &Sampled, most: usize) {
         let bytes = self.bytes + glyph.bytes();
         if bytes <= most && !self.sampled.contains_key(&at) {
@@ -68,6 +77,7 @@ pub(super) struct FaceGlyphs<'a> {
 }
 
 impl<'a> FaceGlyphs<'a> {
+    /// Sets up glyph lookups for a face. An `unloaded` face is used for one search and its glyphs are not kept.
     pub(super) fn new(db: &'a FontDb, face: &'a FontFace, unloaded: bool) -> Self {
         FaceGlyphs { db, face, generation: (!unloaded).then(|| db.own_generation()) }
     }
@@ -80,10 +90,8 @@ impl<'a> FaceGlyphs<'a> {
             return key;
         }
         let key = near_key(drawn.get_or_insert_with(|| self.db.outline_uncached(self.face, gid)));
-        if let Some(mut k) = self.kept()
-            && k.near.len() < KEPT_NEAR_KEYS
-        {
-            k.near.insert(at, key);
+        if let Some(mut k) = self.kept() {
+            k.keep_near(at, key, KEPT_NEAR_KEYS);
         }
         key
     }
@@ -105,8 +113,11 @@ impl<'a> FaceGlyphs<'a> {
     /// The glyphs the database keeps; `None` when this face keeps none, or when the fonts have changed
     /// since it was read.
     fn kept(&self) -> Option<MutexGuard<'a, KeptGlyphs>> {
-        let generation = self.generation.filter(|g| *g == self.db.own_generation())?;
+        let generation = self.generation?;
         let mut k = self.db.kept_glyphs.lock().unwrap_or_else(|e| e.into_inner());
+        if generation != self.db.own_generation() {
+            return None;
+        }
         if k.generation != generation {
             *k = KeptGlyphs { generation, ..Default::default() };
         }
@@ -165,6 +176,28 @@ mod tests {
         db.kept_glyphs.lock().unwrap().generation = before.generation.unwrap();
         now.sampled(gid, None).unwrap();
         assert_eq!(SAMPLED.get(), 2);
+    }
+
+    #[test]
+    fn near_keys_stay_kept_when_new_ones_do_not_fit() {
+        let db = FontDb::with_font_dirs(vec![]);
+        let _steady = crate::test_fonts::steady_fonts(&db);
+        let face = db.face("Source Sans 3", "Regular").unwrap();
+        let glyphs = FaceGlyphs::new(&db, &face, false);
+        let at = |ch| (face.id(), face.glyph_for(ch));
+        let key = near_key(&db.outline_uncached(&face, at('g').1)).unwrap();
+        {
+            let mut kept = glyphs.kept().unwrap();
+            kept.keep_near(at('g'), Some(key), 2);
+            kept.keep_near(at(' '), None, 2);
+            kept.keep_near(at('a'), Some(key), 2);
+            assert!(!kept.near.contains_key(&at('a')));
+        }
+        for (ch, expected) in [('g', Some(key)), (' ', None)] {
+            let mut drawn = None;
+            assert_eq!(glyphs.near_key(at(ch).1, &mut drawn), expected);
+            assert_eq!(drawn, None, "the outline for {ch:?} was drawn");
+        }
     }
 
     #[test]

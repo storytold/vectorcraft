@@ -649,6 +649,21 @@ fn the_layers_of_a_distorted_images_pieces_cover_the_pieces_alone() {
         let whole = 800.0 * 100.0;
         let covered: f64 = areas.iter().sum();
         assert!(covered < 0.1 * whole * areas.len() as f64, "outline {outline}: {covered} pixels in {} layers", areas.len());
+        if outline {
+            crate::group::PIECE_LAYERS.with_borrow_mut(Vec::clear);
+            let (left, top) = (384, 32);
+            let view = Affine::translate((-f64::from(left), -f64::from(top)));
+            let crop = Renderer::new().render(&d, 32, 32, view, &options);
+            let layers = crate::group::PIECE_LAYERS.with_borrow(Vec::len);
+            assert!(layers < areas.len() / 4, "{layers} layers in the crop, {} in the whole image", areas.len());
+            for y in 0..32 {
+                for x in 0..32 {
+                    let (a, b) = (crop.pixel(x, y), drawn.pixel(left + x, top + y));
+                    let apart = [0, 1, 2, 3].map(|c| a[c].abs_diff(b[c])).into_iter().max();
+                    assert!(apart <= Some(1), "crop pixel ({x}, {y}): {a:?} for {b:?}");
+                }
+            }
+        }
     }
 }
 

@@ -1114,8 +1114,9 @@ mod tests {
         let direct = render(64);
         let large = render(96);
         assert!(large.pixel(63, 55)[3] > 0);
-        for (y, (direct_row, large_row)) in direct.pixels.chunks_exact(64 * 4).zip(large.pixels.chunks_exact(96 * 4)).enumerate() {
-            assert_eq!(direct_row, &large_row[..64 * 4], "row {y}");
+        let rows = direct.pixels.as_chunks::<{ 64 * 4 }>().0.iter().zip(large.pixels.as_chunks::<{ 96 * 4 }>().0);
+        for (y, (direct_row, large_row)) in rows.enumerate() {
+            assert_eq!(direct_row[..], large_row[..64 * 4], "row {y}");
         }
     }
 

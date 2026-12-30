@@ -117,10 +117,19 @@ impl Renderer {
             // The pieces along the edges reach past the corners: the corners clip them.
             ctx.set_transform(f.view);
             ctx.push_layer(Some(edge), Some(BlendMode::new(Mix::Normal, Compose::SrcOver)), None, None, None);
+            let viewport = Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height()));
             for piece in vectorcraft_doc::image_quad::distorted_pieces(&art) {
                 let Some([clip, image]) = piece.children().map(Vec::as_slice) else { continue };
                 let (NodeKind::Path { path, .. }, NodeKind::Image(im)) = (&clip.kind, &image.kind) else { continue };
                 let region = (path.to_bezpath(), FillRule::NonZero);
+                // Both passes fill the triangle. Pad its bounds by two pixels for antialiasing.
+                // A filter layer can read pixels outside the context's viewport.
+                if !self.held.filter_layer {
+                    let bounds = f.view.transform_rect_bbox(region.0.bounding_box()).inflate(2.0, 2.0);
+                    if bounds.is_finite() && !super::rects_overlap(bounds, viewport) {
+                        continue;
+                    }
+                }
                 let cover = self.pixels_over(ctx, f, &region.0);
                 crate::group::push_piece_layer(ctx, cover.as_ref(), Compose::DestOut);
                 ctx.set_transform(f.view);

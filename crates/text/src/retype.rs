@@ -1017,8 +1017,9 @@ fn near_signature(path: &BezPath) -> Option<Signature> {
 /// turn, every glyph contour takes the shape contour, start and direction closest to it, and the
 /// turn is fitted again over them all, for up to [`REFITS`] rounds. The turns that fit about
 /// equally well (a glyph that looks alike turned) and within `limit` are kept, the one nearest
-/// upright first ([`fits_within`]). Each point comparison is taken from `work`; none when it runs
-/// out before the first turn is fitted, and the turns fitted so far when it runs out after.
+/// upright first ([`fits_within`]). Each step takes the most point comparisons it can need from `work`,
+/// also when it makes fewer; none when it runs out before the first turn is fitted, and the turns fitted
+/// so far when it runs out after.
 fn near_fit(g: &Signature, s: &Signature, limit: f64, work: &mut u64) -> Vec<((f64, f64), f64)> {
     fits_within(near_turns(g, s, work).unwrap_or_default(), limit)
 }
