@@ -14998,8 +14998,17 @@ When a saved step replays, `object.repeater.make` treats null cell sizes and gap
 default 0).
 `hexGrid` sets the spaces and shifts of the Grid layout for hexagons: `hexByRow` staggers every other row, for hexagons
 with a corner at the top, `hexByColumn` staggers every other column, for hexagons with an edge at the top, and `auto`
-picks by row for a cell at least as tall as it is wide, otherwise by column. `none` is the default. `hexGap` (points,
-default 0) is the gap between neighboring hexagons, measured across their shared edge; a negative gap overlaps them. The
+picks by row for a cell at least as tall as it is wide, otherwise by column. `matchShape` turns the grid to the edges of
+a hexagon at any angle: it sets `angle` to the direction of an edge, from 0 up to 60 degrees, and staggers every other
+column. The Repeater must then repeat one shape, a closed path that is a regular hexagon with straight edges (up to
+half a percent of its radius, with extra points along the edges allowed). Other shapes are refused. In the Grid
+geometry, an `angle` in the same call is accepted and kept if it differs from the hexagon's angle by a multiple of
+60 degrees. Any other angle is refused. Other geometries accept any angle and read the hexagon when the Repeater goes
+back to Grid. In Grid, the angle is read again when a call changes the hex grid, the cell, the angle or the geometry,
+when `object.repeater.editSources` edits the sources, or when settings are applied to other shapes. Turning the
+hexagon inside the Repeater leaves the grid as it is until then. A different `angle` without `hexGrid`, or shapes
+that are no longer one regular hexagon, make the hex grid `auto`. `none` is the default. `hexGap` (points, default 0)
+is the gap between neighboring hexagons, measured across their shared edge. A negative gap overlaps them. The
 cell takes the size of a copy at 100 percent `content`, measured without strokes and with symbol instances measured by
 their artwork, also where a Repeat among the shapes draws them. Shapes without a size, or too complex to measure, are
 refused. With one of `extentW` and `extentH`
@@ -15413,7 +15422,7 @@ file or template keeps the effects, so exporting or saving one does not give thi
 the PDF copy in the file lacks them.
 The Adjustment dialog previews edits before applying them in one step.
 For the Grid layout it also edits `hexGrid`, `hexGap` (shown with a hex grid on, in place of the spaces, the shifts and
-`fixedTileCount`), `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
+`fixedTileCount`; `matchShape` also hides the Rotation row), `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
 `fixedTileCount`, `verticalFirst`, `resizeChangesCount` (not for a Repeater that has a template) and the four flips. Clipped Content is in Repeater Style itself.
 Use `object.repeater.options` for scripted settings on a Repeater.
 

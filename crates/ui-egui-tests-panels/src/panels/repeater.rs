@@ -158,6 +158,24 @@ mod tests {
         assert!(!panel.shows("Gap"));
     }
 
+    /// Match Shape Angle turns the grid to the hexagon it repeats, until an Angle is typed.
+    #[test]
+    fn the_hex_grid_can_match_the_angle_of_its_hexagon() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.polygon", json!({"cx": 150, "cy": 50, "radius": 10, "rotation": 15})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.click("Hex Grid");
+        panel.click("Match Shape Angle");
+        assert_eq!((option(&panel, "hexGrid"), option(&panel, "angle")), (json!("matchShape"), json!(45.0)));
+        panel.type_into("Angle", "20");
+        assert_eq!((option(&panel, "hexGrid"), option(&panel, "angle")), (json!("auto"), json!(20.0)));
+    }
+
     /// Artwork edited after the hex grid was set has other proportions than the cell, and the typed extent holds.
     #[test]
     fn a_linked_extent_in_a_hex_grid_keeps_the_typed_length() {
