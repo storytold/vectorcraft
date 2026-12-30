@@ -1,9 +1,11 @@
 //! The raised surfaces of Texture › Craquelure, Mosaic Tiles and Patchwork.
 //!
 //! Craquelure and Mosaic Tiles paint the object on a surface as high as its colours are bright, with
-//! cracks or grout sunk into it, lit from the top of the page: what falls away downwards turns dark
-//! and what rises downwards turns bright. The cracks, tiles and squares lie in document space
-//! around the object's centre, as every Texture pattern does, and the object keeps its outline.
+//! cracks or grout sunk into it, lit from the top: what falls away downwards turns dark and what
+//! rises downwards turns bright. The cracks, tiles and squares lie in document space around the
+//! object's centre, as every Texture pattern does, and the object keeps its outline. The top is that
+//! of the page, or the way a later Transform effect turns it, with the pattern
+//! ([`PixelSpace::carried`]).
 
 use std::collections::HashMap;
 
@@ -179,18 +181,18 @@ fn whole_means(src: &[f32], out: &mut [f32], len: usize, r: usize) {
 }
 
 /// Light a surface `high` over the pixels (0..1 each, as high as white where there is no art) from
-/// the top of the page as strongly as `gain` says, and give each pixel the value it shows in its
-/// own hue. Alpha stays. `point` is how long a point of the light's reach is: less than 1 for a
+/// the top of `place` as strongly as `gain` says, and give each pixel the value it shows in its own
+/// hue. Alpha stays. `point` is how long a point of the light's reach is: less than 1 for a
 /// pattern scaled below the smallest the dialog offers. The surface and the light change a tone as
 /// much as [`takes`] says; its neighbours are lit by the whole surface.
 fn light_from_above(px: &mut [[u8; 4]], space: &PixelSpace, place: &Place, value: &[f32], high: &[f32], (gain, point): (f64, f64)) {
     let (w, h) = (place.w, place.h);
     let (across, step) = (ACROSS * point, STEP * point);
-    // The box each side of the slope covers: `across` along the page's x, `step` along its y.
+    // The box each side of the slope covers: `across` along the pattern's x, `step` along its y.
     let [a, b, c, d, _, _] = place.to_px.as_coeffs();
     let half = |x: f64, y: f64| (0.5 * (x.abs() * across + y.abs() * step - 1.0)).round();
     let mean = means(high, w, h, (half(a, c), half(b, d)));
-    // One step down the page, at least a pixel.
+    // One step down the pattern, at least a pixel.
     let k = step.max(place.px);
     let (dx, dy) = ((c * k).round() as i64, (d * k).round() as i64);
     // Three points across add up, as three pixels do at 72 ppi.

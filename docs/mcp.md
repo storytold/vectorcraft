@@ -22447,7 +22447,11 @@ is mixed with middle gray by its alpha.
 Texturizer (`texture.texturizer`) and Rough Pastels (`artistic.roughPastels`) take `params.textureImage` the same
 way, as the surface that Scaling, Relief, Light Direction and Invert act on. With `texture: "loaded"` and no stored
 texture they draw Canvas. When a visible Transform effect later in the same appearance stack rotates or reflects
-the art once, these patterns follow it: the Texturizer surface, the diagonal strokes of Angled Strokes
+the art once, these patterns follow it: the surfaces of Texturizer, Rough Pastels, Underpainting
+(`artistic.underpainting`), Conté Crayon (`sketch.conteCrayon`) and Glass (`distort.glass`), the ripples of Ocean
+Ripple (`distort.oceanRipple`), the grain and light of Note Paper (`sketch.notePaper`), the cracks, tiles or squares
+and the light of Craquelure (`texture.craquelure`), Mosaic Tiles (`texture.mosaicTiles`) and Patchwork
+(`texture.patchwork`), the panes of Stained Glass (`texture.stainedGlass`), the diagonal strokes of Angled Strokes
 (`brushStrokes.angledStrokes`), Crosshatch (`brushStrokes.crosshatch`), Dark Strokes (`brushStrokes.darkStrokes`),
 Ink Outlines (`brushStrokes.inkOutlines`) and Sumi-e (`brushStrokes.sumiE`), the strokes of Colored Pencil
 (`artistic.coloredPencil`), Rough Pastels, Smudge Stick (`artistic.smudgeStick`), Chalk & Charcoal
@@ -22455,7 +22459,8 @@ Ink Outlines (`brushStrokes.inkOutlines`) and Sumi-e (`brushStrokes.sumiE`), the
 Mezzotint pattern (`pixelate.mezzotint`), the Halftone Pattern screen (`sketch.halftonePattern`), the grain and
 streaks of Grain (`texture.grain`) and the field lines of De-Interlace (`video.deinterlace`). De-Interlace's lines
 turn about the object's center; when they end up parallel to the rows or columns of the raster grid, they move to the
-nearest ones. The surface of Rough Pastels keeps the page's axes. An uneven scale can change the direction of the
+nearest ones. The lead that Stained Glass draws along the object's bounds keeps the page's axes. A `lightDirection`
+turns to the nearest of its eight directions on the page. An uneven scale can change the direction of the
 strokes of these five Brush Strokes filters, and it stretches the Texturizer surface. It does not turn or stretch the
 patterns of the other filters.
 Putting Transform before one of these filters applies the filter to the already transformed art using its own axes.
