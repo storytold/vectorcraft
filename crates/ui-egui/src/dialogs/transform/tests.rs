@@ -48,6 +48,12 @@ impl Rig {
         self.app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].bbox_angle
     }
 
+    /// A preview angle is derived geometry, so compare it signed with a tight absolute tolerance.
+    fn assert_bbox_angle(&self, expected: f64, what: &str) {
+        let actual = self.bbox_angle();
+        assert!((actual - expected).abs() < 1e-6, "{what}: bbox_angle actual {actual}, expected {expected}");
+    }
+
     fn id(&self) -> egui::Id {
         self.app.object_dialogs.transform.as_ref().unwrap().id
     }
@@ -351,7 +357,7 @@ fn rotate_counterclockwise_lock_uses_the_magnitude_and_lock_change_keeps_it() {
     rig.set("direction", json!("counterclockwise"));
     rig.set("angle", json!(-30));
     assert!(rig.app.session.in_interaction(), "the preview runs");
-    assert_eq!(rig.bbox_angle(), 30.0, "a negative entry previews counterclockwise under the lock");
+    rig.assert_bbox_angle(30.0, "a negative entry previews counterclockwise under the lock");
     rig.confirm();
     assert_eq!(rig.last_command().1["angle"], json!(30.0));
 
@@ -359,18 +365,18 @@ fn rotate_counterclockwise_lock_uses_the_magnitude_and_lock_change_keeps_it() {
     let mut rig = Rig::new();
     rig.open("object.rotate");
     rig.set("angle", json!(45));
-    assert_eq!(rig.bbox_angle(), 45.0);
+    rig.assert_bbox_angle(45.0, "an unlocked positive entry previews as entered");
     rig.set("direction", json!("clockwise"));
     assert_eq!(rig.number("angle"), 45.0, "changing the lock does not change the magnitude");
-    assert_eq!(rig.bbox_angle(), -45.0, "the preview flips to the new locked direction");
+    rig.assert_bbox_angle(-45.0, "the preview flips to the new locked direction");
     assert!(rig.app.session.in_interaction());
     // A direct typed edit under the lock previews with the locked sign, magnitude as typed.
     rig.set("angle", json!(-20));
     assert_eq!(rig.number("angle"), -20.0);
-    assert_eq!(rig.bbox_angle(), -20.0);
+    rig.assert_bbox_angle(-20.0, "a direct typed edit under the lock previews with the locked sign");
     rig.set("direction", json!("counterclockwise"));
     assert_eq!(rig.number("angle"), -20.0);
-    assert_eq!(rig.bbox_angle(), 20.0, "the preview flips back without rewriting the typed angle");
+    rig.assert_bbox_angle(20.0, "the preview flips back without rewriting the typed angle");
     rig.confirm();
     assert_eq!(rig.last_command().1["angle"], json!(20.0));
 }
