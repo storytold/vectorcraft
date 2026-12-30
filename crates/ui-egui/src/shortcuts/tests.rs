@@ -853,6 +853,13 @@ fn record_search_shortcut(window: &mut Panel, now: craft::keymap::Chord, events:
     window.frame();
 }
 
+/// The shortcut that Help › Search Commands has in the open Keyboard Shortcuts dialog.
+fn search_shortcut_in_dialog(window: &Panel) -> craft::keymap::Chord {
+    let app = window.app();
+    let keymap = app.shortcuts_dialog.as_ref().and_then(|dialog| dialog.keymap.as_ref()).expect("the dialog's keymap");
+    keymap.shown_chord(&crate::keymap::command_of("help.commandPalette")).expect("the command has a shortcut")
+}
+
 /// Opens Keyboard Shortcuts at the row of Help › Search Commands.
 fn open_search_shortcut(window: &mut Panel) {
     crate::shortcut_editor::open(&mut window.app());
@@ -900,14 +907,11 @@ fn cancel_after_save_keeps_the_saved_shortcut_running() {
     let mut window = whole_window(app);
     open_search_shortcut(&mut window);
     record_search_shortcut(&mut window, default, question_mark(Key::Slash));
-    let recorded = {
-        let app = window.app();
-        let keymap = app.shortcuts_dialog.as_ref().and_then(|dialog| dialog.keymap.as_ref()).expect("the dialog's keymap");
-        keymap.shown_chord(&crate::keymap::command_of("help.commandPalette")).expect("the dialog recorded a shortcut")
-    };
+    let recorded = search_shortcut_in_dialog(&window);
     assert_ne!(recorded, default, "the dialog recorded the new shortcut");
     window.click("Save");
     record_search_shortcut(&mut window, recorded, tap(Key::F13, Modifiers::NONE));
+    assert_eq!(search_shortcut_in_dialog(&window).to_string(), "F13", "the dialog took the edit after Save");
     window.click("Cancel");
     assert!(window.app().shortcuts_dialog.is_none(), "Cancel closes the dialog");
     let texts = [recorded.to_string()];
@@ -921,6 +925,21 @@ fn cancel_after_save_keeps_the_saved_shortcut_running() {
     window.frame_with(question_mark(Key::Slash));
     window.frame();
     assert!(window.app().ui.palette_open, "the saved shortcut runs");
+}
+
+/// The tip of a tool with two shortcuts names both, and the tip of a tool without one names none.
+#[test]
+fn a_tools_tip_lists_every_shortcut_of_the_tool() {
+    let pen = vectorcraft_tools::catalog::tool_info("pen").expect("the Pen tool");
+    for (keys, tip) in [(vec!["P", "F13"], "Pen Tool (P, F13)"), (vec![], "Pen Tool")] {
+        let mut set = craft::keymap::Overrides::new();
+        assert!(set.insert(crate::keymap::stored_key("tool:pen"), keys.into_iter().map(str::to_owned).collect()));
+        let mut app = new_app();
+        app.ui.shortcut_sets.save_as("Mine", set, &crate::shortcut_editor::BUILTINS).unwrap();
+        crate::shortcut_editor::use_active_set(&mut app);
+        let ctx = ready(&mut app);
+        assert_eq!(crate::toolbar::tip(&ctx, pen), tip);
+    }
 }
 
 /// The Shared Points tool's tip names Shift+A. A set saved while another command had that key keeps it there, for a

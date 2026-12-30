@@ -236,13 +236,20 @@ pub const BASIC: &[(&str, &[&[&str]])] = &[
     ("Color", &[&["gradient", "mesh"], &["eyedropper", "measure"]]),
 ];
 
-/// A tool's name with the key that picks it in the window of `ctx`, as its button's tip shows it.
+/// A tool's name with the keys that pick it in the window of `ctx`, as its button's tip shows it.
 pub(crate) fn tip(ctx: &egui::Context, t: &ToolInfo) -> String {
     let name = crate::i18n::tool_name(crate::i18n::current(), t);
-    match commands::chord(ctx, &CommandRef::new(format!("tool:{}", t.id))) {
-        Some(chord) => format!("{name} ({})", chord.display(crate::keymap::platform())),
-        None => name.into_owned(),
+    with_keys(ctx, &name, &CommandRef::new(format!("tool:{}", t.id)))
+}
+
+/// `label` with every current shortcut of `command` in the window of `ctx`, as the framework's tooltips list them:
+/// `Pen Tool (P, F13)`. The label alone when the command has none.
+pub(crate) fn with_keys(ctx: &egui::Context, label: &str, command: &CommandRef) -> String {
+    let chords = commands::chords(ctx, command);
+    if chords.is_empty() {
+        return label.to_owned();
     }
+    format!("{label} ({})", craft::keymap::Chord::display_list(&chords, crate::keymap::platform()))
 }
 
 /// Slots of the current layout, as Edit Toolbar left it: (category label for the first slot of a
