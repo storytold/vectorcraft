@@ -91,6 +91,23 @@ impl<'a> Operands<'a> {
         Self { takes_no_symbols: true, ..Self::of_letters(d) }
     }
 
+    /// [`Self::take`] of `n` as the canvas shows it, and whether an effect in it was left incomplete. When one
+    /// was, `n` is taken a second time ([`effects::noting_incomplete_effects_as_drawn`]), and what the first
+    /// time added is dropped.
+    pub(super) fn take_as_drawn(&mut self, n: &Node) -> (Result<()>, bool) {
+        // Taking an object adds to these and changes nothing that is in them.
+        let (leaves, raised) = (self.leaves.len(), self.raised.len());
+        let (area_segments, compared, symbols_left_out) = (self.area_segments, self.compared.get(), self.symbols_left_out);
+        effects::noting_incomplete_effects_as_drawn(|| {
+            self.leaves.truncate(leaves);
+            self.raised.truncate(raised);
+            self.area_segments = area_segments;
+            self.compared.set(compared);
+            self.symbols_left_out = symbols_left_out;
+            self.take(n, None)
+        })
+    }
+
     /// Add [`super::pf_leaves`] of `n` to the shapes, each with the region the clip groups it is in show
     /// it through (#8093). An error when the symbol instances in an object with geometry effects hold more
     /// art than the limit of the live effects, which would leave some of it out, but not for Trap

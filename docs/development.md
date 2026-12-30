@@ -397,6 +397,11 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   own value is one. When a list that the step reads moves, the error names the file and the path to correct.
   For a new command, draw `assets/icons/dc-<name>.svg`, list it in `ASSETS.md`, and add it to `COMMAND_DRAWINGS` and
   `ICONS` in `crates/ui-egui/src/custom_toolbars/icons.rs`. Drawings for other buttons belong in `icon_data.rs`.
+  The step also renders every drawing in `assets/icons` at 10 pixels per unit. It fails when a drawing other than
+  `dc-blank` has no ink, when the ink goes past the box of 24 units, or when the longer side of the ink is under
+  20 units. Line widths count. It also fails on a filter, which it does not measure, and on a shape that reaches more
+  than 12 units past the box, even when it is clipped. A symbol that is small by design, such as a chevron, is an
+  entry of `SMALL` in `xtask/src/test_lint/icons/ink.rs` with its reason.
   A command whose button shows text by design, such as a size, is an entry of
   `crates/ui-egui/src/custom_toolbars/text_buttons.txt` with its reason, and an
   option button that shows a word is an entry of `WORD_BUTTONS` in `xtask/src/test_lint/icons.rs`. The source scan can

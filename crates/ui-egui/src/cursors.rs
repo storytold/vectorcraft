@@ -12,7 +12,7 @@ use craft::ui::primitives::{AppIcons, ellipse};
 use craft::ui::runtime::cursor::HandPointers;
 use craft_geom::Point;
 use egui::{Pos2, Vec2};
-use vectorcraft_tools::{Cursor, TipRing};
+use vectorcraft_tools::{BrushCircle, Cursor, TipRing};
 
 /// The set of cursor glyphs the framework's catalog does not have. Every name starts with
 /// `cursor-` so the catalog and the app's icon set never hold the same name. Registered beside
@@ -210,6 +210,36 @@ pub(crate) fn tip_cursor(c: Cursor, ring: TipRing, cx: &ToolContext<'_>, view: &
     BrushCursor::new(&tip).pose(TipPose::from_linear(ring.map)).centre(cross).badge(badge).tone(RingTone::BlackOnWhite).cursor(cx, &options, view)
 }
 
+/// Whether the circle of the tool's brush ([`vectorcraft_tools::Tool::pointer_circle`]) is drawn round the cursor `c`: the
+/// tool's own cursor, not one it shows for something else, such as the arrow of a tool that Cmd (Ctrl elsewhere) lends.
+pub(crate) fn takes_circle(c: Cursor) -> bool {
+    matches!(
+        c,
+        Cursor::SymbolSprayer
+            | Cursor::SymbolShifter
+            | Cursor::SymbolScruncher
+            | Cursor::SymbolSizer
+            | Cursor::SymbolSpinner
+            | Cursor::SymbolStainer
+            | Cursor::SymbolScreener
+            | Cursor::SymbolStyler
+            | Cursor::AnchorEraser
+            | Cursor::SharedEdge
+    )
+}
+
+/// The cursor of `c` with the brush's `circle` through `view` round it, and its intensity as a dashed circle, as one
+/// cursor: the circles are black on a white halo, as a brush tip is.
+pub(crate) fn circled_cursor(c: Cursor, circle: BrushCircle, view: &cb::CanvasView) -> cb::Cursor {
+    let ring = |radius: f64| ellipse(egui::Pos2::ZERO, [Point::new(radius, 0.0), Point::new(0.0, radius)].map(|p| view.map_vec(p.to_vec2())));
+    let mut rings = vec![CursorRing::new(ring(circle.radius))];
+    rings.extend(circle.intensity.map(|radius| CursorRing::dashed(ring(radius))));
+    match tool_cursor(c) {
+        cb::Cursor::Painted(pointer) => pointer.ringed(rings).toned(RingTone::BlackOnWhite).into(),
+        system => system,
+    }
+}
+
 /// The shortest and the longest radius of the ellipse `u` cos t + `v` sin t.
 fn ellipse_radii(u: Vec2, v: Vec2) -> (f32, f32) {
     // The singular values of the matrix with the columns `u` and `v`: their squares add up to `sum`, and their product
@@ -317,7 +347,7 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::Measure => beside(Crosshair, "cursor-mark-measure"),
         Cursor::ObjectsOnPath => beside(Crosshair, "cursor-mark-objects-on-path"),
         Cursor::PrintTiling => beside(Crosshair, "cursor-mark-print-tiling"),
-        // The tool draws the brush's circle round the crosshair.
+        // The brush's circle goes round these ([`circled_cursor`]).
         Cursor::SymbolSprayer => beside(Crosshair, "cursor-mark-symbol-sprayer"),
         Cursor::SymbolShifter => beside(Crosshair, "cursor-mark-symbol-shifter"),
         Cursor::SymbolScruncher => beside(Crosshair, "cursor-mark-symbol-scruncher"),
