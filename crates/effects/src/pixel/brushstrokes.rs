@@ -257,14 +257,21 @@ const LIGHT_LENGTH: f64 = 15.0;
 /// Dark Strokes: dark areas in short left diagonal strokes that thicken their dark detail, light
 /// areas in long right diagonal ones, and 5% of the object's bounds turned black per step of
 /// `black` (0..10) and as light as its hues allow per step of `white` (0..10); `balance` (0..10)
-/// moves the tone between dark and light up.
-pub(super) fn dark_strokes(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, balance: f64, black: f64, white: f64) {
+/// moves the tone between dark and light up. `right` and `left` are the diagonals.
+pub(super) fn dark_strokes(
+    px: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    space: &PixelSpace,
+    (balance, black, white): (f64, f64, f64),
+    [right, left]: [Vec2; 2],
+) {
     let Some(place) = Place::new(space, w, h) else { return };
     let Some(mut grid) = Grid::new(px, w, h, &place) else { return };
     // Lines thinner than the strokes are long stay: a dark stroke takes the least of each channel, so
     // where two dark hues meet it is darker than either.
-    let short = grid.stroked(&grid.rgb, LEFT, DARK_LENGTH, 0.0);
-    let long = grid.stroked(&grid.rgb, RIGHT, LIGHT_LENGTH, 0.5);
+    let short = grid.stroked(&grid.rgb, left, DARK_LENGTH, 0.0);
+    let long = grid.stroked(&grid.rgb, right, LIGHT_LENGTH, 0.5);
     let split = 255.0 * (0.15 + 0.07 * balance.clamp(0.0, 10.0)) as f32;
     // How far each cell is from dark (0) to light (255).
     let mut share = grid.softened(&grid.tones());
@@ -275,7 +282,7 @@ pub(super) fn dark_strokes(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
         *c = std::array::from_fn(|k| blend(a[k], b[k], f32::from(s[0]) / 255.0));
     }
     // The strokes run together in the dark areas and right beside them.
-    let along = grid.averaged(&grid.rgb, &grid.beside(LEFT));
+    let along = grid.averaged(&grid.rgb, &grid.beside(left));
     let near = grid.extremes(&share, 3);
     let fine = grid.fine();
     for ((c, soft), (least, _)) in grid.rgb.iter_mut().zip(&along).zip(&near) {
@@ -298,8 +305,15 @@ const PAPER: u8 = 250;
 /// white the second line lies farther out and only follows edges with a light tone
 /// between them and the white, such as antialiased curves. `dark` (0..50) and `light` (0..50) are
 /// the shares of the object's bounds, in percent, that turn black and as light as their hues
-/// allow.
-pub(super) fn ink_outlines(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, len: f64, dark: f64, light: f64) {
+/// allow. The strokes run along the diagonal `right`, and along `left` in the darkest areas.
+pub(super) fn ink_outlines(
+    px: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    space: &PixelSpace,
+    (len, dark, light): (f64, f64, f64),
+    [right, left]: [Vec2; 2],
+) {
     let Some(place) = Place::new(space, w, h) else { return };
     let Some(mut grid) = Grid::new(px, w, h, &place) else { return };
     let own = grid.tones();
@@ -309,7 +323,7 @@ pub(super) fn ink_outlines(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
     let around = grid.surroundings(&detail, grid.window(5.0) / 2);
     let [close, wide] = [7, 9].map(|n| grid.extremes(&own, n));
     // Only the darkest areas are drawn along the other diagonal.
-    grid.rgb = two_way(&grid, [LEFT, RIGHT], INK_LENGTH * len, 0.2);
+    grid.rgb = two_way(&grid, [left, right], INK_LENGTH * len, 0.2);
     let shapes = grid.median(&grid.tones(), grid.window(5.0));
     let [near, far] = [3, 5].map(|n| grid.extremes(&shapes, n));
     let fine = grid.fine();
@@ -391,13 +405,13 @@ fn sumi_outline(width: f64, pressure: f64) -> f64 {
 /// soft edges and black outlines on the dark side of its edges, its colors running into each
 /// other. `width` (3..15) and `pressure` (0..15) make the outlines wider, `pressure` also darker.
 /// The higher `contrast` (0..40), the larger the shares of the object's bounds that turn black and
-/// as light as their hues allow.
-pub(super) fn sumi_e(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, width: f64, pressure: f64, contrast: f64) {
+/// as light as their hues allow. `right` is the diagonal the strokes run along.
+pub(super) fn sumi_e(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, (width, pressure, contrast): (f64, f64, f64), right: Vec2) {
     let Some(place) = Place::new(space, w, h) else { return };
     let Some(mut grid) = Grid::new(px, w, h, &place) else { return };
     let pressure = pressure.clamp(0.0, 15.0);
     let hues = grid.surroundings(&grid.rgb, grid.window(5.0) / 2);
-    let strokes = grid.stroked(&grid.rgb, RIGHT, SUMI_LENGTH, 0.5);
+    let strokes = grid.stroked(&grid.rgb, right, SUMI_LENGTH, 0.5);
     grid.rgb = grid.sharpened(&strokes, &BEYOND, (0.3 + 0.08 * pressure) * f64::from(grid.fine()));
     // The dark strokes spread over the light ones beside them.
     let wet: Vec<[u8; 1]> = grid.extremes(&grid.tones(), grid.window(3.0)).into_iter().map(|(low, _)| [low]).collect();
