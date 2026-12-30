@@ -1081,21 +1081,18 @@ fn move_commands(live: &ActionStudio, rows: &[Row], mv: &craft::ui::contract::Re
     };
     // Anchor on the first non-dragged item at or after `base_index` in the target level so
     // moving multiple rows keeps their order in every direction (up, down, in, or out).
-    let anchor: Option<u64> = match target_parent {
-        None => live.nodes.iter().map(LiveNode::id).filter(|id| !mv.keys.contains(id)).nth(base_index),
-        Some(group_id) => live.find_group(group_id).and_then(|g| g.children.iter().map(|e| e.id).filter(|id| !mv.keys.contains(id)).nth(base_index)),
-    };
+    let anchors = anchors_from(live, &mv.keys, target_parent, base_index);
     let mut sim = live.clone();
     let mut out = Vec::with_capacity(mv.keys.len());
     for &key in &mv.keys {
         let index = match target_parent {
             None => {
                 let len = sim.nodes.iter().filter(|n| n.id() != key).count();
-                anchor.and_then(|a| sim.nodes.iter().filter(|n| n.id() != key).position(|n| n.id() == a)).unwrap_or(len)
+                anchors.iter().find_map(|a| sim.nodes.iter().filter(|n| n.id() != key).position(|n| n.id() == *a)).unwrap_or(len)
             }
             Some(group_id) => sim.find_group(group_id).map_or(0, |g| {
                 let len = g.children.iter().filter(|e| e.id != key).count();
-                anchor.and_then(|a| g.children.iter().filter(|e| e.id != key).position(|e| e.id == a)).unwrap_or(len)
+                anchors.iter().find_map(|a| g.children.iter().filter(|e| e.id != key).position(|e| e.id == *a)).unwrap_or(len)
             }),
         };
         if sim.move_to(key, target_parent, index) {
@@ -1103,6 +1100,22 @@ fn move_commands(live: &ActionStudio, rows: &[Row], mv: &craft::ui::contract::Re
         }
     }
     out
+}
+
+/// The items a drop can go in front of, nearest first: those from `base_index` on that stay. A
+/// group that loses its entries to the drag can go away, so its entries and the next items follow it.
+fn anchors_from(live: &ActionStudio, dragged: &[u64], parent: Option<u64>, base_index: usize) -> Vec<u64> {
+    let stays = |id: &u64| !dragged.contains(id);
+    match parent.map(|id| live.find_group(id)) {
+        None => {
+            let with_entries = |node: &LiveNode| match node {
+                LiveNode::Entry(e) => vec![e.id],
+                LiveNode::Group(g) => std::iter::once(g.id).chain(g.children.iter().map(|e| e.id)).collect(),
+            };
+            live.nodes.iter().filter(|n| stays(&n.id())).skip(base_index).flat_map(with_entries).filter(stays).collect()
+        }
+        Some(group) => group.map_or_else(Vec::new, |g| g.children.iter().map(|e| e.id).filter(stays).skip(base_index).collect()),
+    }
 }
 
 /// The child index in group `parent` that a drop at `mv.to` (a display position in the order
@@ -2997,6 +3010,33 @@ mod tests {
             sim.move_to(p["id"].as_u64().unwrap(), p["parent"].as_u64(), p["index"].as_u64().unwrap() as usize);
         }
         assert_eq!(sim.nodes.iter().map(LiveNode::id).collect::<Vec<_>>(), [c, d, a, b]);
+    }
+
+    #[test]
+    fn dragging_every_entry_of_a_locked_group_lands_them_together() {
+        let mut live = recording_live();
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| live.record(name.into(), name.into(), json!({})).unwrap());
+        let group = live.group_onto(b, a).unwrap();
+        live.set_lock(group, Lock::Full);
+        live.set_locks(&[a, b], Lock::None).unwrap();
+        let rows = flatten(&live, &Document::new(200.0, 200.0), None);
+        // The list is (ab)cd; `to` counts the rows that stay: the group's header, c and d.
+        let both = vec![a, b];
+        let drags = [
+            (both.clone(), 0, [a, b, c, d]),
+            (both.clone(), 1, [a, b, c, d]),
+            (both.clone(), 2, [c, a, b, d]),
+            (both, 3, [c, d, a, b]),
+            (vec![a, b, d], 0, [a, b, d, c]),
+        ];
+        for (keys, to, left) in drags {
+            let mv = craft::ui::contract::ReorderMove { key: a, keys, to, copy: false, parent: None };
+            let mut sim = live.clone();
+            for (_, p) in move_commands(&live, &rows, &mv) {
+                assert!(sim.move_to(p["id"].as_u64().unwrap(), p["parent"].as_u64(), p["index"].as_u64().unwrap() as usize));
+            }
+            assert_eq!(sim.nodes.iter().map(LiveNode::id).collect::<Vec<_>>(), left, "{:?} dropped at {to}", mv.keys);
+        }
     }
 
     #[test]

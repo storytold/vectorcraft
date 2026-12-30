@@ -970,6 +970,11 @@ impl ActionStudio {
         Some(LiveNode::Entry(entry))
     }
 
+    /// The place of the group that goes away when entry `id` is taken out.
+    fn position_of_group_with_only(&self, id: u64) -> Option<usize> {
+        self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if matches!(g.children.as_slice(), [only] if only.id == id)))
+    }
+
     /// Move an entry or a group to a new place: into the named group (or the top level with
     /// no group), at the given index among that level's children. A group with fewer than
     /// two children left disbands, unless it is locked. Locked items do not move, and nothing
@@ -1008,9 +1013,12 @@ impl ActionStudio {
         {
             return false;
         }
+        let emptied = self.position_of_group_with_only(id);
         let Some(node) = self.take(id) else { return false };
         match parent {
             None => {
+                // The emptied group is gone, so every place after it is one lower.
+                let index = if emptied.is_some_and(|at| at < index) { index - 1 } else { index };
                 let at = index.min(self.nodes.len());
                 self.nodes.insert(at, node);
             }
@@ -1425,6 +1433,22 @@ mod tests {
         assert_eq!(live.find_group(group).map(|g| (g.lock, g.children.len())), Some((Lock::Full, 1)));
         assert!(live.delete(b), "the last one can go too");
         assert!(live.nodes.is_empty(), "with nothing left in it, the group goes");
+    }
+
+    #[test]
+    fn the_last_entry_of_a_locked_group_lands_where_it_was_moved() {
+        // The list is z(a)bc: places 0 and 1 are before the group, 2 to 4 after it.
+        for (index, left) in [(0, "azbc"), (1, "zabc"), (2, "zabc"), (3, "zbac"), (4, "zbca"), (usize::MAX, "zbca")] {
+            let mut live = recorded(&["z", "a", "b", "c", "x"]);
+            let (a, x) = (live.nodes[1].id(), live.nodes[4].id());
+            let group = live.group_onto(x, a).expect("grouped");
+            live.set_lock(group, Lock::Full);
+            live.set_locks(&[a, x], Lock::None).expect("unlocked");
+            assert!(live.delete(x));
+            assert_eq!(outline(&live), "z(a)bc");
+            assert!(live.move_to(a, None, index));
+            assert_eq!(outline(&live), left, "moved to {index}");
+        }
     }
 
     #[test]
