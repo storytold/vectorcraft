@@ -19,6 +19,14 @@ fn linked_images(doc: &Document) -> Vec<(PathBuf, bool)> {
     images
 }
 
+/// The status in the Links panel of each linked file of `s` and whether it shows a preview, and how many
+/// files were read for that.
+fn shown_statuses(s: &Session) -> (Vec<(Status, bool)>, usize) {
+    fileio::FILES_READ.with(|read| read.borrow_mut().clear());
+    let shown = statuses(s.doc().unwrap()).into_values().map(|(status, _, preview)| (status, preview)).collect();
+    (shown, fileio::FILES_READ.with(|read| read.take()).len())
+}
+
 /// Those of `reply`'s warnings that name the file `name`.
 fn warnings_naming<'a>(reply: &'a Value, name: &str) -> Vec<&'a str> {
     reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|w| w.contains(name)).collect()
@@ -80,6 +88,8 @@ fn a_changed_file_past_the_limit_is_listed_as_modified_and_not_updated() {
     let listed = |r: &Value| ["missingLinks", "modifiedLinks", "updatedLinks"].map(|list| r[list].as_array().unwrap().len());
     assert_eq!(listed(&r), [0, 1, 0], "{r}");
     assert_eq!(warnings_naming(&r, "photo.png").len(), 1, "{r}");
+    // Its size tells that it changed.
+    assert_eq!(shown_statuses(&s), (vec![(Status::Modified, true)], 0));
     let r = open(&mut Session::new(), &doc);
     assert_eq!(listed(&r), [0, 1, 0], "{r}");
     assert_eq!(warnings_naming(&r, "photo.png").len(), 0, "{r}");
@@ -141,14 +151,51 @@ fn the_status_of_a_file_that_was_never_read_does_not_read_it() {
     with_limit(0, || open(&mut s, &doc));
     Arc::make_mut(&mut s.doc_mut().unwrap().doc).update_links(|link| *link = LinkInfo::new(link.path.clone()));
 
-    let status = |s: &Session| {
+    // Link Info and `links.check` tell the same.
+    let mut id = None;
+    s.doc().unwrap().doc.visit_images(|n, _| id = Some(n.id.0));
+    let asked = |s: &mut Session| {
         fileio::FILES_READ.with(|read| read.borrow_mut().clear());
-        let statuses: Vec<_> = statuses(s.doc().unwrap()).into_values().map(|(status, _, preview)| (status, preview)).collect();
-        (statuses, fileio::FILES_READ.with(|read| read.take()).len())
+        let info = s.execute("links.info", &json!({"id": id})).unwrap();
+        let check = s.execute("links.check", &json!({})).unwrap();
+        ([&info["status"], &check["links"][0]["status"]].map(Value::clone), fileio::FILES_READ.with(|read| read.take()).len())
     };
-    assert_eq!(status(&s), (vec![(Status::Modified, true)], 0));
+    assert_eq!(shown_statuses(&s), (vec![(Status::Modified, true)], 0));
+    assert_eq!(asked(&mut s), ([json!("modified"), json!("modified")], 0));
     std::fs::remove_file(&photo).unwrap();
-    assert_eq!(status(&s), (vec![(Status::Missing, true)], 0));
+    assert_eq!(shown_statuses(&s), (vec![(Status::Missing, true)], 0));
+    assert_eq!(asked(&mut s), ([json!("missing"), json!("missing")], 0));
+}
+
+/// A drawing fitted to the artboard is read again when the artboard changes before it is placed. An image
+/// that the first read had comes back from it, so only the one that no read had is left unread.
+#[test]
+fn a_drawing_read_again_without_room_names_only_the_images_that_no_read_had() {
+    let dir = Folder::new("link-limit-drawing");
+    let drawing = dir.file("plan.dxf");
+    let image = |def: &'static str, x: &'static str| {
+        [(0, "IMAGE"), (8, "0"), (10, x), (20, "0"), (11, "1"), (21, "0"), (12, "0"), (22, "1"), (13, "30"), (23, "20"), (340, def)]
+    };
+    let mut pairs = vec![(0, "SECTION"), (2, "HEADER"), (9, "$ACADVER"), (1, "AC1015"), (0, "ENDSEC"), (0, "SECTION"), (2, "ENTITIES")];
+    pairs.extend(image("1F", "0"));
+    pairs.extend(image("2A", "100"));
+    pairs.extend([(0, "ENDSEC"), (0, "SECTION"), (2, "OBJECTS")]);
+    pairs.extend([(0, "IMAGEDEF"), (5, "1F"), (1, "red.png"), (10, "30"), (20, "20")]);
+    pairs.extend([(0, "IMAGEDEF"), (5, "2A"), (1, "blue.png"), (10, "30"), (20, "20")]);
+    pairs.extend([(0, "ENDSEC"), (0, "EOF")]);
+    let text: String = pairs.iter().map(|(code, value)| format!("{code:>3}\n{value}\n")).collect();
+    write(&drawing, text.as_bytes());
+    write(&dir.file("red.png"), &png(30, 20, RED));
+
+    let mut s = session();
+    let read = s.prepare_place(&json!({"path": drawing, "dxf": {"fit": true}})).unwrap().read().unwrap();
+    write(&dir.file("blue.png"), &png(30, 20, BLUE));
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+    let r = with_limit(0, || s.place_read(read).unwrap());
+    let shown = linked_images(&s.doc().unwrap().doc);
+    let shown: Vec<_> = shown.iter().map(|(path, preview)| (path.file_name().unwrap().to_str().unwrap(), *preview)).collect();
+    assert_eq!(shown, [("blue.png", true), ("red.png", false)], "{r}");
+    assert_eq!(["red.png", "blue.png"].map(|name| warnings_naming(&r, name).len()), [0, 1], "{r}");
 }
 
 /// The placed art's link names the file where it was found, beside the placed document.

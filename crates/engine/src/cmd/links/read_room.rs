@@ -6,10 +6,12 @@ use std::path::Path;
 use vectorcraft_doc::source::need_memory;
 use vectorcraft_doc::{Document, ImageBlob, MAX_RASTER_ALLOC};
 
-use super::{Found, Group, LinkPlace, Resolved, anchor_links, link_place, read_blob};
+use super::{Found, Group, LinkPlace, Resolved, anchor_links, link_place, previewing, read_blob};
 
 /// Bytes that the linked files of a document may take in memory together as it is read, a limit of
-/// VectorCraft's own. A file past it is read only when the free memory is known and has room for it.
+/// VectorCraft's own. A file past it is read only when the free memory is known and has room for it. The
+/// size of a file on disk tells whether it has room, and what is kept of it counts once it is read: the last
+/// file read can go past the limit by its preview, or by the plates of a DCS file.
 const LINKED_BYTES: u64 = 2 * MAX_RASTER_ALLOC;
 
 /// Most files that the warning names.
@@ -97,6 +99,26 @@ impl ReadRoom {
         }
         anchor_links(d, &self.found);
         out.warn(vec![left_note(&self.left)]);
+        out.left = self.left;
+    }
+}
+
+/// Changes the warning in `warnings` of the files `left` unread to name only those that images of `d` still
+/// show a preview of, after others took back what an earlier read of their files showed.
+pub(crate) fn name_still_left(d: &Document, left: &BTreeSet<String>, warnings: &mut Vec<String>) {
+    let mut still = BTreeSet::new();
+    d.visit_images(|_, im| {
+        let path = im.link.as_ref().map(|link| &link.path).filter(|_| previewing(d, &im.key));
+        still.extend(path.filter(|path| left.contains(*path)).cloned());
+    });
+    if still == *left {
+        return;
+    }
+    let note = left_note(left);
+    if still.is_empty() {
+        warnings.retain(|w| *w != note);
+    } else if let Some(w) = warnings.iter_mut().find(|w| **w == note) {
+        *w = left_note(&still);
     }
 }
 
@@ -110,7 +132,7 @@ fn left_note(left: &BTreeSet<String>) -> String {
     let name = |path: &String| Path::new(path).file_name().map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
     let names = left.iter().take(MAX_NAMED).map(name).collect::<Vec<_>>().join(", ");
     let names = if left.len() > MAX_NAMED { format!("{names} and {} more", left.len() - MAX_NAMED) } else { names };
-    format!("{LEFT_UNREAD}{names}. They show their previews until Update Link reads them.")
+    format!("{LEFT_UNREAD}{names}. The document keeps what it shows of them until Update Link reads them.")
 }
 
 /// Whether `warning` names files left unread, those of a document placed in the one read included.

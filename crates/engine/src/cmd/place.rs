@@ -55,7 +55,7 @@ mod pictures;
 mod text_options;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -188,6 +188,8 @@ struct LaidOut {
     images: Vec<(NodeId, String)>,
     /// The color settings each linked image's inks go through when they become RGB.
     inks: BTreeMap<String, InkSource>,
+    /// The paths of the linked images left unread past the size limit they share.
+    left: BTreeSet<String>,
 }
 
 /// A PSD or PSB file's slices, embedded with `importSlices`: their rectangles over the natural box
@@ -236,8 +238,8 @@ pub const KEPT_FILES: &str = "files of the placed art couldn't be read again, so
 
 /// Gives the art of `loaded`, a drawing read from `path`, the linked images that `first`, the same file read
 /// before, shows and `loaded` has only placeholders of, or another file of the same name in the place of one
-/// that is gone. Removes their missing-image notes and warns if `through` would give their inks other colors →
-/// whether it gives any images back.
+/// that is gone. Removes their missing-image notes and their names from the warning of files left unread, and
+/// warns if `through` would give their inks other colors → whether it gives any images back.
 fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&str>) -> bool {
     let (Some(board), Some(first_board)) = (&loaded.board, &first.board) else { return false };
     let (Art::Vector { src, nodes, .. }, Art::Vector { src: mut was, nodes: shown, .. }) = (&mut loaded.art, first.art) else { return false };
@@ -252,6 +254,9 @@ fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&
     let notes = fileio::dxfimport::missing_image_notes(&links.missing);
     let source = |id: NodeId| paths.get(&id).and_then(|path| named.get(path)).into_iter().flatten().copied();
     let restored = super::links::give_back(src, &was, source, &mut links, true, path);
+    if !restored.is_empty() {
+        super::links::name_still_left(src, &board.left, &mut loaded.warnings);
+    }
     *nodes = std::mem::take(&mut src.layers).into_iter().map(Arc::unwrap_or_clone).collect();
     if restored.is_empty() {
         return false;
@@ -683,7 +688,7 @@ fn read_placed_vector(
         vectorcraft_cad::hpgl::ReadError::Source(e) => e.into(),
         vectorcraft_cad::hpgl::ReadError::Plot(why) => bad(cmd, why),
     })?;
-    Ok(VectorRead { doc: i.document, warnings: i.warnings, format: of.format, images: None, inks: BTreeMap::new() })
+    Ok(VectorRead { doc: i.document, warnings: i.warnings, format: of.format, images: None, inks: BTreeMap::new(), left: BTreeSet::new() })
 }
 
 /// The options that `file.place`'s params `p` give the reader of a file. A drawing is fitted to the
@@ -1005,6 +1010,7 @@ struct VectorRead {
     /// For a drawing that lands where the artboard it was laid out on does, the images of [`LaidOut`].
     images: Option<Vec<(NodeId, String)>>,
     inks: BTreeMap<String, InkSource>,
+    left: BTreeSet<String>,
 }
 
 /// Reads the vector art of `of` for command `cmd`. Of the open options, only those of a DXF or DWG drawing
@@ -1042,13 +1048,13 @@ fn read_vector(of: &VectorFile<'_>, dxf: vectorcraft_cad::ImportOptions, anchore
         l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
         super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(path));
     }
-    Ok(VectorRead { doc: l.doc, warnings: l.warnings, format: l.format, images, inks: links.inks })
+    Ok(VectorRead { doc: l.doc, warnings: l.warnings, format: l.format, images, inks: links.inks, left: links.left })
 }
 
 /// The objects of `read` that placing the file `name` puts on the canvas: with `crop`, those of `page`
 /// within its artboard.
 fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usize, crop: bool) -> Result<Loaded> {
-    let VectorRead { mut doc, mut warnings, format, images, inks } = read;
+    let VectorRead { mut doc, mut warnings, format, images, inks, left } = read;
     let drawing = fileio::importer::is_drawing(format.id);
     doc.drop_edit_modes();
     // Native editing data stores the page fill as metadata, rather than a layer object.
@@ -1058,7 +1064,7 @@ fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usiz
     {
         doc = filled;
     }
-    let board = doc.artboards.first().zip(images).map(|(a, images)| LaidOut { rect: a.rect, images, inks });
+    let board = doc.artboards.first().zip(images).map(|(a, images)| LaidOut { rect: a.rect, images, inks, left });
     if matches!(format.id, "svg" | "svgz") {
         group_styled_layers(&mut doc, true, &mut warnings);
     }

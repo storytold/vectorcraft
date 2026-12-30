@@ -60,9 +60,9 @@ use super::{
 
 mod read_room;
 use read_room::ReadRoom;
-pub(super) use read_room::says_left_unread;
 #[cfg(test)]
 pub(crate) use read_room::with_limit;
+pub(super) use read_room::{name_still_left, says_left_unread};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -675,10 +675,10 @@ impl Found {
         }
     }
 
-    /// Whether the file, placed as a document, still has the contents whose size and hash `link` keeps,
-    /// told without holding them. `None` when `link` keeps no hash, and when the file can't be read that
-    /// way: [`Self::read`] then tells.
-    fn is_document_of(&mut self, link: &LinkInfo) -> Option<bool> {
+    /// Whether the file still has the contents whose size and hash `link` keeps, told without holding
+    /// them. `None` when `link` keeps no hash, and when the file can't be read that way: [`Self::read`]
+    /// then tells.
+    fn has_contents_of(&mut self, link: &LinkInfo) -> Option<bool> {
         let kept = link.hash.as_ref()?;
         if link.size.is_some_and(|size| size != self.size) {
             return fileio::can_read(&self.path, self.size).then_some(false);
@@ -1056,12 +1056,7 @@ fn refused(link: &LinkInfo, doc_path: Option<&str>) -> Option<craft_docpath::Ref
 /// file of a link that keeps no hash, and one whose hash can't be taken on disk, is read as others. An
 /// image placed from a DCS file is modified when one of its plate files of their own changed.
 fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
-    probe_with_plates(g, base, None)
-}
-
-/// The panel's worker supplies its most recent content checks for the same document.
-fn probe_with_plates(g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId>>) -> (Status, Option<Found>) {
-    find_file(g, base).map_or((Status::Missing, None), |f| compare_file(g, f, scanned))
+    find_file(g, base).map_or((Status::Missing, None), |f| compare_file(g, f, None))
 }
 
 /// Where the file of group `g` (of a document looking from `base`) is.
@@ -1071,7 +1066,8 @@ fn find_file(g: &Group, base: LinkBase) -> Option<Found> {
     locate(&g.link, base)
 }
 
-/// What [`probe_with_plates`] tells of the file `f` found for group `g`.
+/// What [`probe`] tells of the file `f` found for group `g`. `scanned`: the images whose plate files the
+/// panel's worker found changed in the same document.
 fn compare_file(g: &Group, mut f: Found, scanned: Option<&BTreeSet<NodeId>>) -> (Status, Option<Found>) {
     let l = &g.link;
     if !g.plate_files.is_empty()
@@ -1084,7 +1080,7 @@ fn compare_file(g: &Group, mut f: Found, scanned: Option<&BTreeSet<NodeId>>) -> 
         return (Status::Ok, Some(f));
     }
     if g.document.is_some()
-        && let Some(same) = f.is_document_of(l)
+        && let Some(same) = f.has_contents_of(l)
     {
         return (if same { Status::Ok } else { Status::Modified }, Some(f));
     }
@@ -1098,13 +1094,24 @@ fn compare_file(g: &Group, mut f: Found, scanned: Option<&BTreeSet<NodeId>>) -> 
     (if same { Status::Ok } else { Status::Modified }, Some(f))
 }
 
-/// Where the file of group `g`, which has never been read, is: a modified file while it can be opened.
-/// Its link keeps nothing to compare the content with, so the file is not read.
-fn unread_status(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
-    match find_file(g, base).filter(|f| fileio::read_file_head(&f.path, 0).is_ok()) {
-        Some(f) => (Status::Modified, Some(f)),
-        None => (Status::Missing, None),
+/// The status of the file of group `g` of `doc`, for the replies that show it. The Links panel and Preflight
+/// ask every two seconds, so a file is not held in memory where its size and hash tell whether it changed.
+/// One that has never been read is not read either: it is a modified file while it can be opened.
+fn shown_status(doc: &Document, g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId>>) -> (Status, Option<Found>) {
+    let Some(mut f) = find_file(g, base) else { return (Status::Missing, None) };
+    if is_unread(doc, &g.link, &g.key, g.document.is_some()) {
+        let there = fileio::read_file_head(&f.path, 0).is_ok();
+        return if there { (Status::Modified, Some(f)) } else { (Status::Missing, None) };
     }
+    let l = &g.link;
+    let unchanged = l.size == Some(f.size) && l.modified.is_some() && l.modified == f.modified;
+    if g.plate_files.is_empty()
+        && !unchanged
+        && let Some(same) = f.has_contents_of(l)
+    {
+        return (if same { Status::Ok } else { Status::Modified }, Some(f));
+    }
+    compare_file(g, f, scanned)
 }
 
 /// Whether [`probe`] would find group `g`'s file missing, without reading or hashing its content.
@@ -3997,6 +4004,8 @@ pub struct Resolved {
     /// was made of ([`no_preview_notes`]), the notes of the files read, and the files left unread past
     /// the size limit they share ([`ReadRoom`]).
     pub warnings: Vec<String>,
+    /// The paths of those files left unread, which the images that link to them have.
+    pub(crate) left: BTreeSet<String>,
 }
 
 impl Resolved {
@@ -5009,7 +5018,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut missing, mut modified) = (0, 0);
     let mut links = vec![];
     for g in groups_by_file(&st.doc, ids.as_deref(), LinkBase::of(st), |_| true).iter().filter(|g| !g.ids.is_empty()) {
-        let (status, found) = probe(g, LinkBase::of(st));
+        let (status, found) = shown_status(&st.doc, g, LinkBase::of(st), None);
         missing += usize::from(status == Status::Missing);
         modified += usize::from(status == Status::Modified);
         let doc_path = LinkBase::of(st).doc;
@@ -5716,8 +5725,7 @@ pub(super) fn document_statuses(
 ) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
     let mut out = BTreeMap::new();
     for g in groups_by_file(doc, None, base, |_| true).iter().filter(|g| g.drawn_ids().next().is_some()) {
-        let unread = is_unread(doc, &g.link, &g.key, g.document.is_some());
-        let (status, found) = if unread { unread_status(g, base) } else { probe_with_plates(g, base, scanned) };
+        let (status, found) = shown_status(doc, g, base, scanned);
         let found = found.map(|f| f.path).filter(|p| *p != g.link.path);
         let preview = previewing(doc, &g.key);
         out.extend(g.drawn_ids().map(|id| (id, (status, found.clone(), preview))));
@@ -7036,7 +7044,7 @@ fn file_fields(st: &crate::DocState, id: NodeId, l: &LinkInfo, out: &mut Value, 
 /// and the size and date the document keeps of its file are left out.
 fn file_fields_here(st: &crate::DocState, id: NodeId, l: &LinkInfo, shown: bool, out: &mut Value, scanned: Option<&BTreeSet<NodeId>>) {
     let base = LinkBase::of(st);
-    let status = groups(&st.doc, Some(&[id])).first().map_or(Status::Missing, |g| probe_with_plates(g, base, scanned).0);
+    let status = groups(&st.doc, Some(&[id])).first().map_or(Status::Missing, |g| shown_status(&st.doc, g, base, scanned).0);
     let doc_path = base.doc;
     let path = fileio::document_path(&l.path, doc_path).ok();
     let stamp = path.as_deref().and_then(file_stamp);
@@ -7562,7 +7570,7 @@ mod tests {
             write(&path, &page(100.0));
             let mut d = placed.clone();
             let mut file = found_at(path.clone()).unwrap();
-            assert_eq!(file.is_document_of(&g.link), Some(true));
+            assert_eq!(file.has_contents_of(&g.link), Some(true));
             write(&path, &page(700.0));
             let mut out = Resolved::default();
             let listing = read_lost_document(&mut d, &mut file, &g, update, &mut out, &mut OpenReads::default());
@@ -7582,7 +7590,7 @@ mod tests {
         let link = link_info(&path, b"first");
         let hashed = || {
             let mut file = found_at(path.clone()).unwrap();
-            assert_eq!((file.is_document_of(&link), file.bytes.is_none()), (Some(true), true));
+            assert_eq!((file.has_contents_of(&link), file.bytes.is_none()), (Some(true), true));
             file
         };
         let mut kept = hashed();
@@ -7608,7 +7616,7 @@ mod tests {
         let link = link_info(&path, b"first");
         let hashed = || {
             let mut file = found_at(path.clone()).unwrap();
-            assert_eq!(file.is_document_of(&link), Some(true));
+            assert_eq!(file.has_contents_of(&link), Some(true));
             // As if it were that long: only its size is looked at.
             file.size = MAX_FILE as u64 + 1;
             file
