@@ -784,6 +784,22 @@ fn connect_points_link_existing_points_without_merging_lines() {
     assert_eq!(s.selected_freeform_point(), Some(f));
 }
 
+/// `connectPoints` with an `id` that is not selected edits that object but selects no point on
+/// the selected object.
+#[test]
+fn connect_points_with_an_id_selects_no_point_of_another_object() {
+    let (mut s, a) = freeform_rect();
+    let b = shape(&mut s, "shape.rectangle", 300.0, 100.0, 100.0, 100.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": null}));
+    let before = points(&s, a);
+    assert_eq!(run(&mut s, "paint.freeform.connectPoints", json!({"id": b.0, "from": 0, "to": 1}))["line"], json!(0));
+    assert_eq!(points(&s, b).lines, vec![vec![0, 1]], "the line is added to the named object");
+    assert_eq!(points(&s, a), before, "the selected object is unchanged");
+    assert_eq!(s.selected_freeform_point(), None, "no point of the selected object is selected");
+}
+
 /// `connectPoints {line}` and `addPoint {line: true, lineIndex}` extend the named line at the
 /// point, so a drawing through a point shared with an older line never changes that older line;
 /// a line index that does not exist, or `lineIndex` without `line: true`, is refused and changes
@@ -824,6 +840,26 @@ fn connect_points_line_keeps_the_active_line_through_a_shared_point() {
         assert!(s.execute("paint.freeform.addPoint", &p).is_err(), "{p}");
         assert_eq!((points(&s, id), s.selected_freeform_point()), (before.clone(), None), "{p}");
     }
+    // Two selected objects whose gradients both have line 0, with point 5 selected on the first
+    // and only 3 points on the second: `lineIndex` refuses the point the second object lacks
+    // instead of adding a loose point to it.
+    assert!(points(&s, id).points.len() > 5);
+    let other = shape(&mut s, "shape.rectangle", 300.0, 100.0, 100.0, 100.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    run(&mut s, "paint.freeform.addLine", json!({"points": [0, 1]}));
+    while points(&s, other).points.len() > 3 {
+        let n = points(&s, other).points.len();
+        run(&mut s, "paint.freeform.deletePoint", json!({"index": n - 1}));
+    }
+    assert_eq!((points(&s, other).points.len(), points(&s, other).lines.clone()), (3, vec![vec![0, 1]]));
+    run(&mut s, "select.set", json!({"ids": [id.0, other.0]}));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": 5}));
+    let (before_first, before_other) = (points(&s, id), points(&s, other));
+    let p = json!({"at": [150.0, 150.0], "line": true, "lineIndex": 0});
+    let error = s.execute("paint.freeform.addPoint", &p).unwrap_err().to_string();
+    assert!(error.contains("no point 5"), "{error}");
+    assert_eq!((points(&s, id), points(&s, other)), (before_first, before_other));
+    assert_eq!(s.selected_freeform_point(), Some(5));
 }
 
 /// Undoing a connection made by clicking a point selects the point the line started from, so the
@@ -999,6 +1035,73 @@ fn delete_after_a_joining_click_keeps_the_join_as_its_own_step() {
     assert_eq!(s.selected_freeform_point(), Some(b));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(points(&s, id).points, after_join.points, "the deleted point stays gone");
+    assert!(points(&s, id).lines.is_empty(), "Undo then takes back the join");
+}
+
+/// A click on the art close to a joining click adds its point in its own undo step, not inside
+/// the held join interaction.
+#[test]
+fn a_click_that_adds_a_point_after_a_joining_click_keeps_the_join() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let click = |s: &mut Session, at: Point| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    };
+    let (a_at, b_at) = (points(&s, id).points[a].at, points(&s, id).points[b].at);
+    click(&mut s, a_at);
+    // Join B by a click 6 px below it; the release holds the join interaction.
+    click(&mut s, Point::new(b_at.x, b_at.y + 6.0));
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+    let after_join = points(&s, id);
+    // A click inside the art, within reach of the release but on no point, line or handle.
+    click(&mut s, Point::new(b_at.x, b_at.y + 12.5));
+    let added = points(&s, id);
+    let new = added.points.len() - 1;
+    assert_eq!(new, after_join.points.len(), "the click adds a point");
+    assert_eq!(added.lines, vec![vec![a, b, new]]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(points(&s, id), after_join, "Undo removes the added point and keeps the join");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(points(&s, id).lines.is_empty(), "Undo then takes back the join");
+}
+
+/// A click on a line close to a joining click splits the line in its own undo step, not inside
+/// the held join interaction.
+#[test]
+fn a_click_that_splits_a_line_after_a_joining_click_keeps_the_join() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let click = |s: &mut Session, at: Point| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    };
+    let (a_at, b_at) = (points(&s, id).points[a].at, points(&s, id).points[b].at);
+    click(&mut s, a_at);
+    // Join B by a click 6 px left of it; the release holds the join interaction.
+    click(&mut s, Point::new(b_at.x - 6.0, b_at.y));
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+    let after_join = points(&s, id);
+    // A click on the line near the release, not on B or its handle.
+    click(&mut s, Point::new(b_at.x - 12.0, b_at.y));
+    let split = points(&s, id);
+    assert_eq!(split.points.len(), after_join.points.len() + 1, "the click splits the line");
+    assert_eq!(split.lines[0].len(), 3);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(points(&s, id), after_join, "Undo removes the split point and keeps the join");
+    run(&mut s, "edit.undo", json!({}));
     assert!(points(&s, id).lines.is_empty(), "Undo then takes back the join");
 }
 

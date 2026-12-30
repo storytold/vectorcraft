@@ -902,6 +902,14 @@ impl Tool for GradientTool {
                 }
                 if let Some(g) = self.free.take() {
                     let actions = freeform::release(cx, g, &mut self.lines);
+                    let held = self.free_click.take();
+                    // A release that runs another edit commits the held join first, so the two
+                    // edits undo one at a time.
+                    if held.is_some() && actions.iter().any(|a| matches!(a, Action::Exec(..))) {
+                        out.push(Action::Commit);
+                    } else {
+                        self.free_click = held;
+                    }
                     if self.free_click.is_none() && actions.iter().any(|a| matches!(a, Action::Exec(cmd, _) if cmd == "paint.freeform.connectPoints"))
                     {
                         self.free_click = Some((ev.pos, 0));
