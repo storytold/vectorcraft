@@ -2107,28 +2107,22 @@ fn an_instances_pathfinder_effect_does_not_combine_the_faces_of_its_three_d_art(
     }
 }
 
-/// A visible Pathfinder effect on a gradient mesh, an Intertwine or a placed document, before or after
-/// its 3D effect, leaves the faces of its 3D art apart: the art is the one without that effect. On an
-/// envelope and a repeat the effect stays on the art, whose faces it combines.
+/// A visible Pathfinder effect on an envelope, a repeat, a gradient mesh, an Intertwine or a placed
+/// document, before or after its 3D effect, stays on its 3D art, whose faces it combines.
 #[test]
-fn a_pathfinder_effect_combines_the_faces_of_an_envelope_or_repeat_only() {
+fn a_pathfinder_effect_combines_the_faces_of_a_live_object() {
     let mut d = document();
-    let mut seen = [0, 0];
-    for (what, live) in live_sources(&mut d, "solid-idle-pathfinder") {
-        let combines = matches!(live.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_));
-        seen[usize::from(combines)] += 1;
+    let sources = live_sources(&mut d, "solid-idle-pathfinder");
+    assert_eq!(sources.len(), 10);
+    for (what, live) in sources {
         for id in TYPES {
-            let plain = art(&d, &with(live.clone(), id, json!({})), id).unwrap();
             let before = with(with(live.clone(), "pathfinder.add", json!({})), id, json!({}));
             let after = with(with(live.clone(), id, json!({})), "pathfinder.add", json!({}));
             for (order, n) in [("before", before), ("after", after)] {
-                let made = art(&d, &n, id).unwrap();
-                assert_eq!(crate::has_pathfinder(&made), combines, "{what}, {order} {id}");
-                assert!(combines || made == plain, "{what}, {order} {id}: the art without the Pathfinder effect");
+                assert!(crate::has_pathfinder(&art(&d, &n, id).unwrap()), "{what}, {order} {id}");
             }
         }
     }
-    assert_eq!(seen, [3, 7]);
 }
 
 /// A visible Pathfinder effect on a clip group, before or after its 3D effect, leaves the faces of its

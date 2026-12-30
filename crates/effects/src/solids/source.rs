@@ -379,18 +379,10 @@ fn without_originals(n: &Node) -> Cow<'_, Node> {
 }
 
 /// Do the Pathfinder effects of `n`, an object that a group stands for here, do nothing, on its 3D art
-/// either? Those of a clip group, a symbol instance, a gradient mesh, an Intertwine and a placed document
-/// do. Those of a clipping layer run on the layer, and those of a blend, an envelope or a repeat combine
-/// the faces of its 3D art ([`Node::has_faces`]).
+/// either? Those of a clip group and a symbol instance do. Those of a clipping layer run on the layer, and
+/// those of a live object combine the faces of its 3D art ([`Node::has_faces`]).
 fn ignores_pathfinder(n: &Node) -> bool {
-    matches!(
-        n.kind,
-        NodeKind::Group { clip: true, .. }
-            | NodeKind::SymbolInstance { .. }
-            | NodeKind::Mesh(_)
-            | NodeKind::Intertwine { .. }
-            | NodeKind::PlacedDocument(_)
-    )
+    matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::SymbolInstance { .. })
 }
 
 /// `art`, the art a 3D effect of `n` built from [`resolve_for`]'s group, without the Pathfinder
