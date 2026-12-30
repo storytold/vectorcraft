@@ -1904,7 +1904,7 @@ fn placing_symbols_reaches_the_art_of_nested_instances() {
 fn face_readers_ignore_guide_paint() {
     let mut guide = moved_square(800);
     let mut d = doc_with(guide.clone());
-    let reads = |d: &Document, n: &Node| draws_with(d, n, false, &|_, ap| !ap.items.is_empty(), 0, &mut HashMap::new());
+    let reads = |d: &Document, n: &Node| draws_with(d, n, (false, false), &|_, ap, _| !ap.items.is_empty(), 0, &mut HashMap::new());
     assert!(reads(&d, &guide));
 
     let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("the square is a path") };
@@ -1916,6 +1916,23 @@ fn face_readers_ignore_guide_paint() {
     assert!(!reads(&d, &instance(802, "Guide", craft_geom::Affine::IDENTITY)));
 }
 
+/// A group's Outline Stroke effect reads character strokes even when only a later run has one.
+#[test]
+fn face_readers_find_the_stroke_of_a_later_text_run() {
+    let doc = Document::new(400.0, 400.0);
+    let group = |stroke| {
+        let mut text = TextObject::point(Point::new(0.0, 40.0), "A", CharStyle::default());
+        let style = CharStyle { stroke, stroke_width: 6.0, ..Default::default() };
+        text.runs.push(vectorcraft_doc::TextRun::new("B", style));
+        let text = Node::new(NodeId(800), NodeKind::Text(Box::new(text)));
+        let mut group = Node::group(NodeId(801), vec![Arc::new(text)]);
+        group.appearance.effects.push(fx("path.outlineStroke", json!({})));
+        group
+    };
+    assert!(!reads_other_paint(&doc, &group(Paint::None)));
+    assert!(reads_other_paint(&doc, &group(Paint::solid(Color::BLACK))));
+}
+
 #[test]
 fn face_readers_count_symbol_paint_only_within_the_instance_limit() {
     let deep = instance(900, &format!("s{MAX_DEPTH}"), Affine::IDENTITY);
@@ -1925,7 +1942,7 @@ fn face_readers_count_symbol_paint_only_within_the_instance_limit() {
         let art = instance(800 + level as u64, &format!("s{}", level - 1), Affine::IDENTITY);
         add_symbol(&mut d, &format!("s{level}"), art);
     }
-    let reads = |n: &Node| draws_with(&d, n, false, &|_, ap| !ap.items.is_empty(), 0, &mut HashMap::new());
+    let reads = |n: &Node| draws_with(&d, n, (false, false), &|_, ap, _| !ap.items.is_empty(), 0, &mut HashMap::new());
     assert!(!reads(&deep));
 
     let shallower = instance(901, &format!("s{}", MAX_DEPTH - 1), Affine::IDENTITY);
@@ -1933,10 +1950,15 @@ fn face_readers_count_symbol_paint_only_within_the_instance_limit() {
     assert!(reads(&group));
 }
 
-/// The objects that Expand Appearance leaves in `n` when a 3D effect around `n` builds faces from it.
+/// The objects that Expand Appearance leaves in `n` when a Rotate around `n` builds faces from it.
 fn face_readers(d: &Document, n: &Node) -> Vec<u64> {
+    face_readers_of(d, n, false)
+}
+
+/// [`face_readers`] for a 3D effect that builds solids if `solids`.
+fn face_readers_of(d: &Document, n: &Node, solids: bool) -> Vec<u64> {
     let mut out = HashSet::new();
-    list_face_readers(d, n, &mut out);
+    list_face_readers(d, n, solids, &mut out);
     let mut ids: Vec<u64> = out.into_iter().map(|id| id.0).collect();
     ids.sort_unstable();
     ids
@@ -1997,6 +2019,186 @@ fn a_shadow_in_a_symbol_makes_an_instance_with_an_effect_a_face_reader() {
         let mut d = doc_with(placed.clone());
         add_symbol(&mut d, "Dot", art);
         assert_eq!(face_readers(&d, &placed), expected, "shadow: {shadow}, effect: {moved}");
+    }
+}
+
+/// Under a 3D effect that builds solids, a path is a face reader when expanding it makes an object of each
+/// of its fills and strokes. A basic path expands only in art made of a symbol instance or a live object.
+#[test]
+fn a_path_that_splits_into_its_fills_and_strokes_is_a_face_reader_of_solids() {
+    let path = |items: &Appearance| Node::path(NodeId(800), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), items.clone());
+    let moved = || fx("distort.transform", json!({"moveH": 5.0}));
+    let basic = Appearance::default_art();
+    let mut two_fills = basic.clone();
+    two_fills.items.insert(0, two_fills.items[0].clone());
+    two_fills.items.pop();
+    let mut hidden_fill = two_fills.clone();
+    let AppearanceItem::Fill(lower) = &mut hidden_fill.items[0] else { panic!("a fill") };
+    lower.visible = false;
+    let with_effect = Appearance { effects: vec![moved()], ..basic.clone() };
+    for (what, items, expected) in [
+        ("two fills", &two_fills, vec![800_u64]),
+        ("a hidden fill under a fill", &hidden_fill, vec![]),
+        ("a fill and a stroke", &basic, vec![]),
+        ("a fill and a stroke with an effect", &with_effect, vec![800]),
+    ] {
+        let n = path(items);
+        let d = doc_with(n.clone());
+        assert_eq!(face_readers_of(&d, &n, true), expected, "{what}");
+        assert!(face_readers_of(&d, &n, false).is_empty(), "{what}, Rotate");
+    }
+
+    let spec = Box::new(vectorcraft_doc::BlendSpec::default());
+    let mut other = path(&basic);
+    other.id = NodeId(801);
+    let blend = Node::new(NodeId(802), NodeKind::Blend { children: vec![Arc::new(path(&basic)), Arc::new(other)], spec });
+    for (what, mut n, expected) in [("instance", instance(802, "Dot", Affine::IDENTITY), vec![802_u64]), ("blend", blend, vec![800, 801, 802])] {
+        let mut d = doc_with(n.clone());
+        add_symbol(&mut d, "Dot", path(&basic));
+        assert!(face_readers_of(&d, &n, true).is_empty(), "{what} without effects stays live");
+        n.appearance.effects.push(moved());
+        assert_eq!(face_readers_of(&d, &n, true), expected, "{what}");
+        assert!(face_readers_of(&d, &n, false).is_empty(), "{what}, Rotate");
+    }
+}
+
+/// A fill that Don't Fill Open Paths hides gives no solid, so an open path with it and a stroke has one paint.
+/// A hidden member of a blend counts, as the blend's steps can show it.
+#[test]
+fn face_readers_go_by_the_fills_and_members_that_draw() {
+    let open = |closed: bool| {
+        let mut path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        path.subpaths[0].closed = closed;
+        let mut n = Node::path(NodeId(800), path, Appearance::default_art());
+        n.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+        n
+    };
+    for (closed, hides, expected) in [(false, true, vec![]), (false, false, vec![800_u64]), (true, true, vec![800])] {
+        let n = open(closed);
+        let mut d = doc_with(n.clone());
+        d.setup.dont_fill_open_paths = hides;
+        assert_eq!(face_readers_of(&d, &n, true), expected, "closed: {closed}, hidden fills: {hides}");
+    }
+
+    let mut blurred = moved_square(801);
+    blurred.appearance.effects.push(fx("blur.gaussian", json!({"radius": 2.0})));
+    blurred.visible = false;
+    let keys = vec![Arc::new(blurred), Arc::new(moved_square(802))];
+    let blend = Node::new(NodeId(803), NodeKind::Blend { children: keys.clone(), spec: Box::default() });
+    for (n, expected) in [(Node::group(NodeId(803), keys), vec![]), (blend, vec![801_u64, 803])] {
+        assert_eq!(face_readers(&doc_with(n.clone()), &n), expected);
+    }
+}
+
+/// A hidden group in a blend key counts when Expand Appearance is given the group itself.
+#[test]
+fn face_readers_include_hidden_members_of_a_group_inside_a_blend() {
+    let mut blurred = moved_square(800);
+    blurred.appearance.effects.push(fx("blur.gaussian", json!({"radius": 2.0})));
+    blurred.visible = false;
+    let mut group = Node::group(NodeId(801), vec![Arc::new(blurred)]);
+    group.visible = false;
+    let d = doc_with(group.clone());
+    assert!(face_readers_of(&d, &group, false).is_empty());
+
+    let key = Node::group(NodeId(802), vec![Arc::new(group.clone())]);
+    let children = vec![Arc::new(key), Arc::new(moved_square(803))];
+    let d = doc_with(Node::new(NodeId(804), NodeKind::Blend { children, spec: Box::default() }));
+    assert_eq!(face_readers_of(&d, &group, false), [800]);
+}
+
+/// Type with a fill and a stroke of its own splits into them under a 3D effect that builds solids. In an
+/// envelope that becomes art it becomes one object, as the faces have it.
+#[test]
+fn type_with_a_fill_and_a_stroke_is_a_face_reader_of_solids_outside_an_envelope() {
+    let mut blank = type_node(800);
+    let NodeKind::Text(t) = &mut blank.kind else { panic!("type") };
+    t.runs[0].style.fill = Paint::None;
+    blank.appearance = Appearance::default_art().into();
+    let d = doc_with(blank.clone());
+    assert_eq!(face_readers_of(&d, &blank, true), [800]);
+    assert!(face_readers_of(&d, &blank, false).is_empty(), "Rotate draws the fill and the stroke");
+
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0));
+    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path, corners: None, axes: None };
+    let mut envelope = Node::new(
+        NodeId(801),
+        NodeKind::Envelope {
+            content: vec![Arc::new(blank.clone())],
+            kind: Box::new(kind),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        },
+    );
+    envelope.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+    let mut group = Node::group(NodeId(802), vec![Arc::new(blank)]);
+    group.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+    for (what, n, expected) in [("envelope", envelope, vec![]), ("group", group, vec![800_u64, 802])] {
+        assert_eq!(face_readers_of(&doc_with(n.clone()), &n, true), expected, "{what}");
+    }
+}
+
+/// The faces draw a brushed stroke without its brush, and expanding the path makes its brush art.
+#[test]
+fn a_brushed_stroke_makes_its_path_a_face_reader() {
+    for (brush, visible, expected) in [(Some("Brush"), true, vec![800_u64]), (Some("Brush"), false, vec![]), (None, true, vec![])] {
+        let mut n = Node::path(NodeId(800), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let stroke = n.appearance.items.iter_mut().find_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None }).unwrap();
+        (stroke.brush, stroke.visible) = (brush.map(Into::into), visible);
+        let d = doc_with(n.clone());
+        assert_eq!(face_readers(&d, &n), expected, "brush: {brush:?}, visible: {visible}");
+    }
+}
+
+/// A compound shape supplies the stroke for its operands, including paths inside an operand group.
+#[test]
+fn only_the_compound_shapes_own_brush_makes_it_a_face_reader() {
+    let mut path = moved_square(800);
+    path.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
+    let operand = Node::group(NodeId(801), vec![Arc::new(path.clone())]);
+    let mut shape = compound_shape(Node::group(NodeId(802), vec![Arc::new(operand)]));
+    let d = doc_with(shape.clone());
+    assert!(face_readers_of(&d, &shape, false).is_empty());
+    assert!(face_readers_of(&d, &path, false).is_empty());
+
+    shape.appearance = path.appearance;
+    assert_eq!(face_readers_of(&doc_with(shape.clone()), &shape, false), [802]);
+}
+
+/// Compound operands in a symbol supply geometry. A raster effect on an operand can still make the
+/// instance a face reader.
+#[test]
+fn compound_operands_in_symbols_do_not_split_solids_or_draw_brushes() {
+    let mut placed = instance(802, "Dot", Affine::IDENTITY);
+    placed.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+    for (brush, solids, shadow, expected) in [(false, true, false, vec![]), (true, false, false, vec![]), (true, true, true, vec![802_u64])] {
+        let mut path = moved_square(800);
+        path.appearance.stroke_mut().unwrap().brush = brush.then(|| "Brush".into());
+        if shadow {
+            path.appearance.effects.push(fx("stylize.dropShadow", json!({})));
+        }
+        let art = compound_shape(Node::group(NodeId(801), vec![Arc::new(path)]));
+        let mut d = doc_with(placed.clone());
+        add_symbol(&mut d, "Dot", art);
+        assert_eq!(face_readers_of(&d, &placed, solids), expected, "brush: {brush}, solids: {solids}, shadow: {shadow}");
+    }
+}
+
+/// The paints of type in a compound shape do not draw, so type in two colors is a face reader only outside one.
+#[test]
+fn type_in_two_colors_is_a_face_reader_only_outside_a_compound_shape() {
+    let mut text = type_node(800);
+    let NodeKind::Text(t) = &mut text.kind else { panic!("type") };
+    let style = CharStyle { size: 24.0, fill: Paint::solid(Color::rgb8(255, 0, 0)), ..Default::default() };
+    t.runs.push(vectorcraft_doc::TextRun::new("B", style));
+    text.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+    let group = Node::group(NodeId(801), vec![Arc::new(text)]);
+    let shape = compound_shape(group.clone());
+    for solids in [false, true] {
+        assert_eq!(face_readers_of(&doc_with(group.clone()), &group, solids), [800], "solids: {solids}");
+        assert!(face_readers_of(&doc_with(shape.clone()), &shape, solids).is_empty(), "solids: {solids}");
     }
 }
 

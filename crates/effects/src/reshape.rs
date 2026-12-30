@@ -1299,10 +1299,10 @@ pub(crate) fn marks_strokes() -> bool {
 /// Until it is dropped, the outlines of type and [`crate::bake_appearance`] mark the strokes that
 /// became filled paths ([`vectorcraft_doc::NodeExtras::outlined_text_stroke`]), as print's own
 /// outlines mark those of type.
-struct MarkedStrokes(bool);
+pub(crate) struct MarkedStrokes(bool);
 
 impl MarkedStrokes {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         Self(MARKED_STROKES.replace(true))
     }
 }
