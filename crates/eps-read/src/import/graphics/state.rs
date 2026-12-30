@@ -2,8 +2,8 @@ use super::paint::Ends;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, Counted, DefaultHasher, DictRef, Document, Drawn, ELEMENT_MEMORY,
     FAR_AWAY, FillLayer, FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST,
-    MAX_NODES, NEAR_CMAP, NO_MEMORY_FOR_ART, NODE_MEMORY, Node, NodeId, NodeKind, Obj, Paint, PathData, PatternDef, Point, Range, Rc, Rect,
-    STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, UNMAPPED_CMAP, Unsure, Vec2, coarse,
+    MAX_NODES, NEAR_CMAP, NO_MEMORY_FOR_ART, NODE_MEMORY, Node, NodeId, NodeKind, OTHER_OUTLINES, Obj, Paint, PathData, PatternDef, Point, Range, Rc,
+    Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, UNMAPPED_CMAP, Unsure, Vec2, coarse,
 };
 use vectorcraft_doc::source::{Chunks, Room};
 use vectorcraft_doc::stroke_geometry::stretched::{MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY};
@@ -684,6 +684,9 @@ impl Out {
         }
         if unsure.unmapped {
             self.warn(UNMAPPED_CMAP);
+        }
+        if unsure.undrawn {
+            self.warn(OTHER_OUTLINES);
         }
     }
 

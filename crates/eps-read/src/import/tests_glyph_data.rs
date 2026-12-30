@@ -275,6 +275,35 @@ fn a_font_without_truetype_outlines_warns() {
     assert_eq!(advance(&other, 4), 0.0);
 }
 
+/// Glyphs without an outline warn when the type they are in is painted, or the path they are in is
+/// painted, clips or is given to the program with its bounds or elements. Painting and clipping on the
+/// null device, painting in a color that paints nothing and dropping the path don't warn.
+#[test]
+fn a_glyph_without_an_outline_warns_only_where_it_is_painted() {
+    let mut font = with_glyph_3(square());
+    // The first table listed is `glyf`.
+    font[12..16].copy_from_slice(b"glyg");
+    let set = font_of(&strings(&font), &[3]) + "/Plain42 findfont 50 scalefont setfont";
+    let none = "[/Separation /None /DeviceGray {}] setcolorspace 1 setcolor";
+    for (device, used, warnings) in [
+        ("", "show", 1),
+        ("nulldevice", "show", 0),
+        (none, "show", 0),
+        ("", "true charpath fill", 1),
+        ("", "true charpath clip newpath 0 0 90 90 rectfill", 1),
+        ("", "true charpath false upath pop newpath", 1),
+        ("", "true charpath pathbbox pop pop pop pop newpath", 1),
+        ("nulldevice", "true charpath pathbbox pop pop pop pop newpath", 1),
+        ("", "true charpath newpath", 0),
+        ("nulldevice", "true charpath fill", 0),
+        ("nulldevice", "true charpath clip newpath", 0),
+        (none, "true charpath fill", 0),
+    ] {
+        let shown = super::tests::read(&format!("{set} {device} 10 20 moveto <01> {used}"));
+        assert_eq!(shown.warnings.iter().filter(|w| *w == OTHER_OUTLINES).count(), warnings, "{device} {used}: {:?}", shown.warnings);
+    }
+}
+
 /// A `VARC` table prevents drawing only the glyph its coverage lists.
 #[test]
 fn varc_warns_only_for_covered_glyphs() {

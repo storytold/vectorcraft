@@ -14,6 +14,8 @@
 //! the image's size is capped before its pixels are allocated.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::sync::Arc;
 
 use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
 use vectorcraft_color::{
@@ -143,6 +145,8 @@ pub(super) struct Header<'a> {
     merged: Part<'a>,
     /// What the layer and mask information gives about the layers.
     blocks: LayerBlocks<'a>,
+    /// The embedded CMYK profile as read, once it is asked for ([`cmyk_profile`]).
+    ink_profile: OnceCell<Result<InkRead, String>>,
 }
 
 /// The header of `file`, which starts with `head`.
@@ -194,7 +198,8 @@ pub(super) fn header<'a>(head: &[u8], file: &Part<'a>) -> Result<Header<'a>, Str
     let palette = palette.sub(0, palette.len().min(PALETTE))?;
     let (palette, resources) = (palette.bytes()?, held_resources(&resources)?);
     let blocks = LayerBlocks::read(&layers, psb);
-    let h = Header { psb, channels, width, height, depth, mode, palette, resources, merged: r.rest(), blocks };
+    let ink_profile = OnceCell::new();
+    let h = Header { psb, channels, width, height, depth, mode, palette, resources, merged: r.rest(), blocks, ink_profile };
     if channels > MAX_CHANNELS && !merged_alpha(&h) {
         return Err(DAMAGED.into());
     }
@@ -1072,18 +1077,39 @@ fn read_profile(icc: &[u8], space: [u8; 4], not: &str) -> Result<IccProfile, Str
 /// A CMYK profile that is well-formed or readable, with any warning about using it to convert inks.
 pub(super) struct InkProfile<'a> {
     pub(super) bytes: &'a [u8],
-    conversion_note: Option<String>,
-    unreadable: bool,
+    pub(super) read: InkRead,
 }
 
-/// The embedded CMYK profile, if any. A well-formed profile stays with the inks when the color
-/// engine refuses it for its size or its kind. One with damaged contents, such as a tag table that
-/// lists a tag twice, is dropped ([`IccProfile::check_contents`]).
+/// What reading an [`InkProfile`] gives.
+#[derive(Clone)]
+pub(super) struct InkRead {
+    /// The profile, unless the color engine can't read it.
+    pub(super) profile: Option<Arc<IccProfile>>,
+    /// Why the profile can't convert the inks that become RGB. `None` for one that converts them.
+    conversion_note: Option<String>,
+}
+
+impl InkRead {
+    /// The profile, when it converts the inks that become RGB.
+    fn converting(self) -> Option<Arc<IccProfile>> {
+        self.profile.filter(|_| self.conversion_note.is_none())
+    }
+}
+
+/// The embedded CMYK profile, if any, read once for the file. A well-formed profile stays with the
+/// inks when the color engine refuses it for its size or its kind. One with damaged contents, such as
+/// a tag table that lists a tag twice, is dropped ([`IccProfile::check_contents`]).
 pub(super) fn cmyk_profile<'a>(h: &'a Header<'_>) -> Result<Option<InkProfile<'a>>, String> {
     if h.mode != Mode::Cmyk {
         return Ok(None);
     }
     let Some(bytes) = embedded_icc(h) else { return Ok(None) };
+    let read = h.ink_profile.get_or_init(|| read_ink_profile(bytes)).clone()?;
+    Ok(Some(InkProfile { bytes, read }))
+}
+
+/// `bytes` read as a CMYK profile for [`cmyk_profile`].
+fn read_ink_profile(bytes: &[u8]) -> Result<InkRead, String> {
     if bytes.len() > MAX_ICC {
         return Err(LARGE_PROFILE.into());
     }
@@ -1091,19 +1117,25 @@ pub(super) fn cmyk_profile<'a>(h: &'a Header<'_>) -> Result<Option<InkProfile<'a
         return Err(NOT_CMYK.into());
     }
     let well_formed = valid_icc(bytes, *b"CMYK");
-    let (conversion_note, unreadable) = match IccProfile::from_bytes(None, bytes) {
-        Ok(_) if !well_formed => (Some(DAMAGED_INK_PROFILE.into()), false),
-        Ok(profile) if !profile.usable() => (Some(UNUSABLE_INK_PROFILE.into()), false),
-        Ok(_) => (None, false),
+    match IccProfile::from_bytes(None, bytes) {
+        Ok(profile) => {
+            let conversion_note = if !well_formed {
+                Some(DAMAGED_INK_PROFILE.into())
+            } else if !profile.usable() {
+                Some(UNUSABLE_INK_PROFILE.into())
+            } else {
+                None
+            };
+            Ok(InkRead { profile: Some(Arc::new(profile)), conversion_note })
+        }
         Err(e) if well_formed => {
             if e != CmsError::LargeTables {
                 IccProfile::check_contents(bytes).map_err(|damage| damage.to_string())?;
             }
-            (Some(left_out_note("CMYK", &e.to_string())), true)
+            Ok(InkRead { profile: None, conversion_note: Some(left_out_note("CMYK", &e.to_string())) })
         }
-        Err(_) => return Err(NOT_CMYK.into()),
-    };
-    Ok(Some(InkProfile { bytes, conversion_note, unreadable }))
+        Err(_) => Err(NOT_CMYK.into()),
+    }
 }
 
 /// The warning for a CMYK document whose profile is dropped or unreadable, or whose profile can't
@@ -1111,7 +1143,7 @@ pub(super) fn cmyk_profile<'a>(h: &'a Header<'_>) -> Result<Option<InkProfile<'a
 pub(super) fn ink_profile_note(profile: Result<Option<InkProfile<'_>>, String>, converted: bool) -> Option<String> {
     match profile {
         Err(why) => Some(left_out_note("CMYK", &why)),
-        Ok(Some(profile)) if converted || profile.unreadable => profile.conversion_note,
+        Ok(Some(InkProfile { read, .. })) if converted || read.profile.is_none() => read.conversion_note,
         Ok(_) => None,
     }
 }
@@ -1184,11 +1216,14 @@ pub(super) fn gray_image(img: image::RgbaImage) -> Result<image::DynamicImage, S
 
 /// The conversion of ink amounts (0..1) to sRGB for a document's colors that don't keep their inks:
 /// through a CMYK document's own profile when it has a usable one, else through the active color
-/// settings ([`vectorcraft_doc::source_icc::cmyk_source`]). The embedded profile is used if it passes
-/// [`valid_icc`] and has a usable transform. It is read when the first color converts.
+/// settings ([`vectorcraft_doc::source_icc::cmyk_source_of`]). The embedded profile is used if it passes
+/// [`valid_icc`] and has a usable transform. It is asked for when the first color converts, and shared
+/// with what else reads it ([`cmyk_profile`]).
 pub(super) fn ink_converter(h: &Header<'_>) -> impl Fn([f32; 4]) -> [f32; 3] {
-    let icc = (h.mode == Mode::Cmyk).then(|| embedded_icc(h)).flatten();
-    let cms = std::cell::LazyCell::new(move || vectorcraft_doc::source_icc::cmyk_source(icc));
+    let cms = std::cell::LazyCell::new(move || {
+        let own = cmyk_profile(h).ok().flatten().and_then(|profile| profile.read.converting());
+        vectorcraft_doc::source_icc::cmyk_source_of(own)
+    });
     move |inks| cms.cmyk_to_srgb(inks, false)
 }
 
@@ -1451,7 +1486,8 @@ pub(super) fn decode_spots<'a>(file: &'a PsdSource<'_>, max_alloc: u64, cms: &cm
     let pixels = u64::from(h.width) * u64::from(h.height);
     let process: &[&str] = if h.mode == Mode::Multichannel { &[] } else { &PROCESS_PLATES };
     let plates = spots.len() + process.len();
-    let icc = cmyk_profile(h).ok().flatten().map(|profile| profile.bytes);
+    let own = cmyk_profile(h).ok().flatten();
+    let icc = own.as_ref().map(|profile| profile.bytes);
     if !Separated::fits(h.width, h.height, plates) || pixels * (read + plates + 5) as u64 + icc.map_or(0, |p| p.len() as u64) > max_alloc {
         return Err(SpotError::Unavailable("the PSD spot plates exceed the image size limit".into()));
     }
@@ -1459,7 +1495,7 @@ pub(super) fn decode_spots<'a>(file: &'a PsdSource<'_>, max_alloc: u64, cms: &cm
     let mut planes = raw.chunks_exact(pixels as usize);
     let intent = cms::Intent::RelativeColorimetric;
     let same_profile = icc.is_some_and(|profile| cms.has_cmyk_icc(profile));
-    let embedded = icc.filter(|_| !same_profile).and_then(|profile| cms.with_cmyk_icc(profile).ok());
+    let embedded = own.filter(|_| !same_profile).and_then(|own| cms.with_cmyk_profile(own.read.profile?).ok());
     let usable = same_profile || embedded.is_some();
     // With an unusable source profile, interpret both the unchanged base ink numbers and the
     // spot equivalents in the document's CMYK space, as for an untagged file.

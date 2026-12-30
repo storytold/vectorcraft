@@ -2206,6 +2206,36 @@ pub(super) fn same_ink(have: &Swatch, ink: &Swatch) -> bool {
     }
 }
 
+/// Most that a component of an RGB ink's color on the page differs from the swatch's: the page has it
+/// from a tint transform, and the editing data as it is, each rounded to as few as 4 decimals.
+const RGB_INK_ROUNDING: f32 = 1.5e-4;
+
+/// Most that an ink's color on the page differs from the swatch's (CIEDE2000) when the two are in
+/// different color models, which other color settings than the active ones may have converted.
+const CONVERTED_INK_DIFFERENCE: f32 = 5.0;
+
+/// Is `ink`, a spot swatch of the page, the document's spot swatch `have` of its name? A Separation
+/// space names the colorant it prints on (PLRM 3rd ed., §4.8.4), so inks of one name are one ink unless
+/// their colors are apart, as those of a placed file can be. The page has an ink's color as the
+/// alternate color space of its Separation space gives it: for an ink in Lab it is the CMYK or RGB
+/// equivalent, and an ink in RGB can have a CMYK one.
+fn page_shows_ink(have: &Swatch, ink: &Swatch) -> bool {
+    use vectorcraft_color::Color;
+    use vectorcraft_color::cms::delta_e2000;
+
+    if !have.spot || !ink.spot {
+        return false;
+    }
+    let (Some(own), Some(shown)) = (have.paint.color(), ink.paint.color()) else { return false };
+    match (own, shown) {
+        (Color::Rgb { r, g, b }, Color::Rgb { r: shown_r, g: shown_g, b: shown_b }) => {
+            [r - shown_r, g - shown_g, b - shown_b].iter().all(|d| d.abs() <= RGB_INK_ROUNDING)
+        }
+        _ if own.model() == shown.model() => same_ink(have, ink),
+        _ => delta_e2000(own.in_model_separated(shown.model()).to_lab(), shown.to_lab()) <= CONVERTED_INK_DIFFERENCE,
+    }
+}
+
 /// The swatch of `doc` in the color of the spot swatch `ink` of `page`, whose name another swatch has:
 /// one with that name and a number, or a new one. Its name is no other swatch's of `page`, whose ink
 /// would then share a plate with this one.
@@ -2440,7 +2470,8 @@ fn copy_page_swatches(
             None => doc.swatches.get(i),
         });
         match existing.or(built_in) {
-            Some(existing) if existing == source || same_ink(existing, source) => {}
+            // The art of an ink that the page has in another color model keeps the page's color.
+            Some(existing) if existing == source || page_shows_ink(existing, source) => {}
             // The page's ink takes a default swatch's place. The layers' art links to none: the
             // swatches of the colors it links to are global.
             Some(existing) if source.spot && is_default_swatch(doc, existing) => {
@@ -6114,6 +6145,40 @@ mod candidate_tests {
         for n in doc.patterns.iter().flat_map(|p| p.art.iter().map(Arc::as_ref)).chain([&solid]) {
             let fill = n.appearance.fill().map(|f| &f.paint);
             assert!(matches!(fill, Some(Paint::Solid { swatch: Some(link), .. }) if link == "Harbor 2"), "{fill:?}");
+        }
+    }
+
+    /// Page art in a spot ink whose color the page has converted or rounded links to the document's
+    /// swatch of that ink. An ink of its name in a color far from it gets a numbered swatch.
+    #[test]
+    fn page_art_links_to_the_ink_whose_color_the_page_converted() {
+        use vectorcraft_color::{Color, Paint};
+
+        let harbor = |color: Color| Swatch { name: "Harbor".into(), paint: Paint::solid(color), global: true, spot: true };
+        let blue = Color::lab(50.0, -5.0, -30.0);
+        let Color::Cmyk { c, m, y, k } = blue.separated() else { panic!("inks") };
+        let [r, g, b] = blue.to_rgb();
+        let rgb = Color::rgb(0.200_85, 0.4, 0.6);
+        let orange = Color::cmyk(0.0, 0.6, 1.0, 0.0);
+        let cases = [
+            ("Lab as CMYK", blue, Color::cmyk(c, m, y, k), None),
+            ("Lab as the CMYK of other settings", blue, Color::cmyk(c - 0.02, m + 0.02, y, k), None),
+            ("Lab as RGB", blue, Color::rgb(r, g, b), None),
+            ("RGB, rounded", rgb, Color::rgb(0.2008, 0.4, 0.6), None),
+            ("Lab, another CMYK color", blue, orange, Some("Harbor 2")),
+            ("RGB, another color", rgb, Color::rgb(0.21, 0.4, 0.6), Some("Harbor 2")),
+        ];
+        for (what, own, shown, numbered) in cases {
+            let (mut doc, mut page) = (Document::new(10.0, 10.0), Document::new(10.0, 10.0));
+            doc.swatches = vec![harbor(own)].into();
+            page.swatches = vec![harbor(shown)].into();
+            let mut resources = PageResources::new(&page);
+            let art = painted(1, linked(&harbor(shown)));
+            copy_page_resources(&mut doc, &mut resources, &[&art]).unwrap();
+            assert_eq!(resources.names.inks.get("Harbor").map(String::as_str), numbered, "{what}");
+            let names: Vec<&str> = doc.swatches.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, std::iter::once("Harbor").chain(numbered).collect::<Vec<_>>(), "{what}");
+            assert_eq!(doc.swatch("Harbor"), Some(&harbor(own)), "{what}");
         }
     }
 
