@@ -9849,7 +9849,7 @@ mod tests {
         assert!((pair.b[0].anchors[1].p.x - 2.9e-5).abs() <= 1e-9, "B keeps its own anchor: {:?}", pair.b[0].anchors);
         let sampled_pair: Vec<Point> = sample_subpath(&pair.a[0], 64);
         let sampled_orig: Vec<Point> = sample_subpath(&original, 64);
-        let drift = sampled_pair.iter().zip(&sampled_orig).map(|(p, q)| p.distance(*q)).fold(0.0, f64::max);
+        let drift = max_sample_gap(&sampled_pair, &sampled_orig);
         assert!(drift <= 1e-7, "drift {drift}");
         for (got, want) in sampled_pair.iter().zip(&sampled_orig) {
             assert!(got.distance(*want) <= 1e-7);
@@ -10008,10 +10008,18 @@ mod tests {
         out
     }
 
+    /// The largest distance between two equally long sets of samples. Panics when they differ in
+    /// length or are empty: an empty set would make the maximum `0.0` and pass any bound.
+    fn max_sample_gap(a: &[Point], b: &[Point]) -> f64 {
+        assert_eq!(a.len(), b.len(), "the samples pair up");
+        assert!(!a.is_empty(), "there are samples to compare");
+        a.iter().zip(b).map(|(p, q)| p.distance(*q)).reduce(f64::max).expect("the samples are not empty")
+    }
+
     /// The largest distance between two subpaths sampled at the same arc-length fractions.
     fn sample_distance(a: &SubPath, b: &SubPath) -> f64 {
         let (pa, pb) = (sample_subpath(a, 60), sample_subpath(b, 60));
-        pa.iter().zip(&pb).map(|(p, q)| p.distance(*q)).fold(0.0, f64::max)
+        max_sample_gap(&pa, &pb)
     }
 
     /// The diagonal of the box around both paths.
@@ -10076,7 +10084,7 @@ mod tests {
         let key = sample_subpath(&ell.subpaths[0], 60);
         for t in [0.25, 0.5, 0.75] {
             let step = sample_subpath(&pair.at(t).subpaths[0], 60);
-            let d = step.iter().zip(&key).map(|(p, q)| (*p - *q).hypot()).fold(0.0, f64::max);
+            let d = max_sample_gap(&step, &key);
             assert!(d <= 1e-6, "the step at {t} moved by {d}");
         }
         // A translated copy is the same curve too: the plain blend is exact for it.
@@ -10092,7 +10100,7 @@ mod tests {
         for t in [0.25, 0.5, 0.75] {
             let want: Vec<Point> = key.iter().map(|p| *p + d * t).collect();
             let step = sample_subpath(&pair.at(t).subpaths[0], 60);
-            let drift = step.iter().zip(&want).map(|(p, q)| (*p - *q).hypot()).fold(0.0, f64::max);
+            let drift = max_sample_gap(&step, &want);
             assert!(drift <= 1e-6, "the shifted step at {t} drifted by {drift}");
         }
     }
@@ -10166,10 +10174,11 @@ mod tests {
         let key = sample_subpath(&a.subpaths[0], 60);
         for &t in &[0.1, 0.25, 0.5, 0.75, 0.9] {
             let step = sample_subpath(&same.at(t).subpaths[0], 60);
-            let d = step.iter().zip(&key).map(|(p, q)| (*p - *q).hypot()).fold(0.0, f64::max);
+            let d = max_sample_gap(&step, &key);
             assert!(d <= 1e-6, "the step at {t} of a shape with itself moved by {d}");
             let step = sample_subpath(&moved.at(t).subpaths[0], 60);
-            let d = step.iter().zip(&key).map(|(p, q)| Vec2::new(p.x - q.x - 100.0 * t, p.y - q.y).hypot()).fold(0.0, f64::max);
+            let shifted: Vec<Point> = key.iter().map(|p| *p + Vec2::new(100.0 * t, 0.0)).collect();
+            let d = max_sample_gap(&step, &shifted);
             assert!(d <= 1e-6, "the step at {t} of a shape and its translate moved by {d}");
         }
     }
