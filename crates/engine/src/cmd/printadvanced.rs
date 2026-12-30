@@ -14,7 +14,7 @@ use vectorcraft_brush::Brush;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, MAX_SYMBOL_NODES};
-use vectorcraft_doc::marks::outset;
+use vectorcraft_doc::marks::{MarkedFramesLeftOut, outset};
 use vectorcraft_doc::overprint::{DiscardWhite, any_overprints, clear_overprints, darken_overprints};
 use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{
@@ -23,6 +23,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_eps::Level;
 use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintSettings};
+use vectorcraft_render::effects::MarkedFrames;
 use vectorcraft_render::{AntiAlias, RenderOptions, effects};
 use vectorcraft_text::{FontDb, decorations, layout};
 
@@ -448,9 +449,18 @@ struct OutlineDepth<'a> {
     // perspective on their planes itself, outside the live objects in it (`in_live`).
     in_envelope: bool,
     in_live: bool,
+    // What becomes of type frames that only Crop Marks draw.
+    frames: MarkedFrames,
+    // The art is in a repeat, whose copies have no ids to tell the marks that characters carry by.
+    in_repeat: bool,
 }
 
 impl OutlineDepth<'_> {
+    /// What becomes of the type frames that only Crop Marks draw in art made here.
+    fn marked_frames(self) -> MarkedFrames {
+        if self.in_repeat && self.frames == MarkedFrames::Carried { MarkedFrames::LeftOut } else { self.frames }
+    }
+
     fn descend(self, levels: usize, slice_levels: usize) -> Self {
         // Once the drawing depth runs out, only the source levels displaced by slicing remain.
         let beyond = levels.saturating_sub(self.remaining);
@@ -460,8 +470,18 @@ impl OutlineDepth<'_> {
             clip_groups: None,
             in_envelope: self.in_envelope,
             in_live: self.in_live,
+            frames: self.frames,
+            in_repeat: self.in_repeat,
         }
     }
+}
+
+/// What becomes of type frames that only Crop Marks draw in the members of `node`, an object of the
+/// document whose own frames `frames` tells. Print gives the outlines of each member ids of its own, so
+/// characters in a group with a fill or stroke of its own carry no marks.
+fn frames_in_document(frames: MarkedFrames, node: &Node) -> (MarkedFrames, Option<MarkedFramesLeftOut>) {
+    let (frames, left_out) = frames.in_members_of(node, false);
+    (if frames == MarkedFrames::Carried { MarkedFrames::LeftOut } else { frames }, left_out)
 }
 
 type ReachCache<'a> = HashMap<(&'a str, usize, u32, CharacterScan), bool>;
@@ -486,7 +506,7 @@ impl<'a> CharacterOutlines<'a> {
         let symbols = std::mem::take(&mut placed.symbols);
         let mut roots: Vec<_> = placed.art_roots().cloned().collect();
         for root in &mut roots {
-            self.replace(root, &mut placed, MAX_DRAWN_DEPTH, false)?;
+            self.replace(root, &mut placed, MAX_DRAWN_DEPTH, false, MarkedFrames::Members)?;
         }
         for (root, outlined) in placed.art_roots_mut().zip(roots) {
             *root = outlined;
@@ -607,8 +627,9 @@ impl<'a> CharacterOutlines<'a> {
     }
 
     /// Replace the type and symbol instances under `node` that draw simulated ink with their outlines.
-    /// `in_envelope` says whether an envelope around `node` bends them later.
-    fn replace(&self, node: &mut Arc<Node>, placed: &mut Document, depth: usize, in_envelope: bool) -> Result<()> {
+    /// `in_envelope` says whether an envelope around `node` bends them later, and `frames` what becomes of
+    /// type frames that only Crop Marks draw.
+    fn replace(&self, node: &mut Arc<Node>, placed: &mut Document, depth: usize, in_envelope: bool, frames: MarkedFrames) -> Result<()> {
         cancel::check()?;
         if depth == 0 || !paints(node) {
             return Ok(());
@@ -616,17 +637,18 @@ impl<'a> CharacterOutlines<'a> {
         if matches!(node.kind, NodeKind::Blend { .. }) {
             if let Some(mut art) = self.expand_character_blend(node, depth, 0)? {
                 super::live::fix_ids(placed, &mut art);
-                self.replace_children(&mut art, placed, depth - 1, in_envelope)?;
+                self.replace_children(&mut art, placed, depth - 1, in_envelope, frames)?;
                 *node = Arc::new(art);
             }
             return Ok(());
         }
+        let (members, _) = frames_in_document(frames, node);
         if let Some(clip) = clipping_text(node)
             && self.reaches_characters(clip, depth - 1, 0, CharacterScan::Ink)?
             && let Some(mut separated) = effects::try_separate_type_clip_reserving(
                 node,
                 |nodes| self.charge(nodes),
-                |child| self.replace(child, placed, depth - 1, in_envelope),
+                |child| self.replace(child, placed, depth - 1, in_envelope, members),
             )?
         {
             effects::fresh_ids(placed, &mut separated, &mut Default::default());
@@ -635,23 +657,35 @@ impl<'a> CharacterOutlines<'a> {
             && self.reaches_characters(node, depth, 0, CharacterScan::Ink)?
         {
             // The envelope maps from the bounds of the art that replaces its contents, so that art is on its plane.
-            let depth = OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None, in_envelope, in_live: in_envelope };
+            let depth =
+                OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None, in_envelope, in_live: in_envelope, frames, in_repeat: false };
             self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
             darken_overprints(node, &self.white, &placed.images);
             clear_overprints(node);
+            // An envelope takes the fills and strokes of the groups in it as they are.
+            if !in_envelope {
+                self.paint_groups_of_shared_ids(node)?;
+            }
             *node = Arc::new(placed.reid(node));
         } else if node.children().is_some() {
-            self.replace_children(Arc::make_mut(node), placed, depth - 1, in_envelope)?;
+            self.replace_children(Arc::make_mut(node), placed, depth - 1, in_envelope, frames)?;
         }
         Ok(())
     }
 
-    fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize, in_envelope: bool) -> Result<()> {
+    /// Paint the groups whose pieces are told by shared ids before the outlines get ids of their own.
+    fn paint_groups_of_shared_ids(&self, node: &mut Arc<Node>) -> Result<()> {
+        let reserve = |nodes| self.charge(nodes).is_ok();
+        if effects::paint_groups_of_shared_ids(Some(self.doc), node, &reserve) { Ok(()) } else { Err(self.row_effect_error()) }
+    }
+
+    fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize, in_envelope: bool, frames: MarkedFrames) -> Result<()> {
         let in_envelope = in_envelope || matches!(node.kind, NodeKind::Envelope { .. });
         let clip = node.clipping_path_index();
         let _shapes = effects::TypeOnOnePath::in_members_of(node);
+        let (frames, _left_out) = frames_in_document(frames, node);
         for (_, child) in node.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| clip != Some(*i)) {
-            self.replace(child, placed, depth, in_envelope)?;
+            self.replace(child, placed, depth, in_envelope, frames)?;
         }
         Ok(())
     }
@@ -734,6 +768,9 @@ impl<'a> CharacterOutlines<'a> {
         // Live objects are made from art that is on its plane.
         depth.in_live |= live::is_live(node);
         depth.in_envelope |= matches!(node.kind, NodeKind::Envelope { .. });
+        if self.outline_framed_type(node, depth, inline_depth, rows)? {
+            return Ok(());
+        }
         let art = match &node.kind {
             NodeKind::Text(_) => effects::outline_text_with_inlines(
                 self.symbols,
@@ -784,6 +821,28 @@ impl<'a> CharacterOutlines<'a> {
         Ok(())
     }
 
+    /// Outline type whose frame only Crop Marks draw, and give the art that frame as
+    /// [`OutlineDepth::marked_frames`] says. `depth` is that of the type's own art. Returns `false`, changing
+    /// nothing, for anything else and where the frame is left out.
+    fn outline_framed_type(&self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<bool> {
+        let frames = depth.marked_frames();
+        let Some(mut group) = effects::framed_type_group(Some(self.doc), node, frames) else { return Ok(false) };
+        // The group and the frame. The characters take the place of the type.
+        self.charge(2)?;
+        if let Some(pieces) = group.children_mut()
+            && let [frame, text] = pieces.as_mut_slice()
+        {
+            rows.apply_to_art(Some(self.doc), Arc::make_mut(frame));
+            // The characters are at the drawing level of the type.
+            self.outline(text, OutlineDepth { remaining: depth.remaining + 1, clip_groups: None, ..depth }, inline_depth, rows)?;
+        }
+        let nodes = group.count_with_masks();
+        let art = effects::framed_group_art(Some(self.doc), group, frames);
+        self.charge(art.count_with_masks().saturating_sub(nodes))?;
+        *node = Arc::new(art);
+        Ok(true)
+    }
+
     fn place_inline(
         &self,
         art: &Node,
@@ -826,6 +885,7 @@ impl<'a> CharacterOutlines<'a> {
         transfer: impl FnOnce(&dyn Fn(usize) -> bool, RowOutliner<'_>) -> Option<T>,
     ) -> Result<T> {
         let failure = RefCell::new(None);
+        let _frames = depth.marked_frames().enter();
         let reserve = |nodes| failure.borrow().is_none() && self.charge(nodes).is_ok();
         let held = effects::inline_graphics_held();
         let outline = |node: &Node, levels, slice_levels, clipping| {
@@ -836,7 +896,8 @@ impl<'a> CharacterOutlines<'a> {
             }
             // Count inline graphics entered since this outliner was created.
             let inline_depth = inline_depth.saturating_add(effects::inline_graphics_held().saturating_sub(held));
-            let depth = OutlineDepth { in_envelope: true, in_live: false, ..depth.descend(levels, slice_levels) };
+            let frames = MarkedFrames::here();
+            let depth = OutlineDepth { in_envelope: true, in_live: false, frames, ..depth.descend(levels, slice_levels) };
             // An envelope or a geometry effect reshapes the outlines as the canvas does, with a fill and
             // stroke on one path.
             let _shapes = effects::TypeOnOnePath::enter();
@@ -848,7 +909,10 @@ impl<'a> CharacterOutlines<'a> {
             } else if depth.remaining == 0 {
                 self.check_outline_depth(node, depth, inline_depth).map(|()| None)
             } else {
-                let mut art = Arc::new(node.clone());
+                // The transfer draws the frame of `node` itself. Its inline graphics are drawn here.
+                let mut characters = node.clone();
+                effects::remove_marked_type_frame(&mut characters);
+                let mut art = Arc::new(characters);
                 self.outline(&mut art, depth, inline_depth, &effects::InstanceRowEffects::default()).map(|()| Some(Arc::unwrap_or_clone(art)))
             };
             match result {
@@ -867,6 +931,9 @@ impl<'a> CharacterOutlines<'a> {
     }
 
     fn outline_children(&self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
+        effects::unmark_empty_type_clip(node, depth.frames);
+        let (frames, _left_out) = depth.frames.in_members_of(node, false);
+        let depth = OutlineDepth { frames, in_repeat: depth.in_repeat || matches!(node.kind, NodeKind::Repeat(_)), ..depth };
         let clip = clipping_text(node);
         if let Some(clip) = clip.filter(|_| depth.remaining == 0) {
             self.check_outline_depth(clip, depth, inline_depth)?;

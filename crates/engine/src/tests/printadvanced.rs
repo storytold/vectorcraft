@@ -2378,6 +2378,166 @@ fn simulated_character_outlines_skip_contents_of_empty_glyph_clips_in_envelopes(
     assert!(named(&doc.layers[0], "Inline chip").is_none(), "nothing shows through an empty glyph clip");
 }
 
+/// The frame of the type that [`crop_marked_text`] makes.
+const CROP_MARKED_FRAME: Rect = Rect::new(10.0, 10.0, 180.0, 90.0);
+
+/// Area type whose frame only Crop Marks draw.
+fn crop_marked_text(doc: &mut Document, overprints: bool) -> Node {
+    use vectorcraft_doc::{Effect, TextKind};
+
+    let mut framed = text(doc, overprints, &[]);
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("expected text") };
+    t.xf = Affine::IDENTITY;
+    t.kind = TextKind::Area { frame: shapes::rectangle(CROP_MARKED_FRAME) };
+    let marks = Effect { id: vectorcraft_render::effects::CROP_MARKS.into(), params: json!({}), visible: true };
+    t.type_path_paint = Some(Box::new(Appearance { effects: vec![marks], ..Default::default() }));
+    framed
+}
+
+/// The number of marked frames in what `doc` prints, and the bounds of the paths that `fill` paints, with
+/// the fills and effects of the groups in it as art.
+fn printed_marks_and_fills(doc: &mut Document, fill: &Paint) -> (usize, Vec<Rect>) {
+    use vectorcraft_render::effects;
+
+    fn painted(doc: &Document, n: &Node) -> Node {
+        let mut art = effects::evaluate_container(Some(doc), n).unwrap_or_else(|| n.clone());
+        for c in art.children_mut().into_iter().flatten() {
+            *c = Arc::new(painted(doc, c));
+        }
+        art
+    }
+
+    outline_simulated_characters("file.print", doc, 100_000).unwrap();
+    let (mut marked, mut fills) = (0, vec![]);
+    painted(doc, &doc.layers[0]).walk(&mut |n| {
+        let Some(path) = n.path_data() else { return };
+        marked += usize::from(effects::has_crop_marks(n));
+        if n.appearance.fill().is_some_and(|own| own.paint == *fill) {
+            fills.extend(path.bounds());
+        }
+    });
+    (marked, fills)
+}
+
+/// The fill of a group in symbol art paints the letters of area type in it, or the region that they clip
+/// to, and not the frame that only Crop Marks draw. The frame keeps its marks, but for clipping type
+/// without characters and type in a repeat.
+#[test]
+fn simulated_character_outlines_leave_marked_type_frames_out_of_group_fills() {
+    use vectorcraft_doc::{Effect, RepeatSpec};
+
+    fn clip(doc: &mut Document, framed: Node) -> Node {
+        let clipped = patch(doc, "Clipped art", Color::BLACK, CROP_MARKED_FRAME);
+        let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(framed), Arc::new(clipped)]);
+        clip.set_clips(true);
+        clip
+    }
+    fn empty_clip(doc: &mut Document, mut framed: Node) -> Node {
+        let NodeKind::Text(t) = &mut framed.kind else { panic!("expected text") };
+        t.runs.clear();
+        clip(doc, framed)
+    }
+    fn blend(doc: &mut Document, framed: Node) -> Node {
+        Node::new(doc.alloc_id(), NodeKind::Blend { children: vec![Arc::new(framed)], spec: Default::default() })
+    }
+    fn effected_blend(doc: &mut Document, framed: Node, id: &str, params: Value) -> Node {
+        let mut blend = blend(doc, framed);
+        blend.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+        blend
+    }
+    fn moved_blend(doc: &mut Document, framed: Node) -> Node {
+        effected_blend(doc, framed, "distort.transform", json!({"moveH": 5}))
+    }
+    fn shadowed_blend(doc: &mut Document, framed: Node) -> Node {
+        effected_blend(doc, framed, "stylize.dropShadow", json!({}))
+    }
+    fn repeat(doc: &mut Document, framed: Node) -> Node {
+        Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(framed)], 0.0, 0.0)))
+    }
+    fn plain(_: &mut Document, framed: Node) -> Node {
+        framed
+    }
+    fn inline(doc: &mut Document, framed: Node) -> Node {
+        define(doc, "Inline type", framed);
+        text(doc, false, &["Inline type"])
+    }
+    type Member = fn(&mut Document, Node) -> Node;
+
+    // The member of the filled group, whether the instance's fill has an effect, whether the fill has
+    // nothing to paint, and how many marked frames print.
+    let cases: [(&str, Member, bool, bool, usize); _] = [
+        ("clipping type", clip, true, false, 1),
+        ("clipping type without characters", empty_clip, true, true, 0),
+        ("type in a transformed blend", moved_blend, true, false, 1),
+        ("type in a blend with a shadow", shadowed_blend, true, false, 1),
+        ("type in a blend", blend, true, false, 1),
+        ("type", plain, true, false, 1),
+        ("type in an instance without effects", plain, false, false, 1),
+        ("type in an inline graphic", inline, false, false, 1),
+        ("type in a repeat", repeat, true, false, 0),
+        ("type in a repeat that stays live", repeat, false, false, 0),
+    ];
+    let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
+    for (what, member, effected, empty, marks) in cases {
+        let mut doc = Document::new(300.0, 100.0);
+        let framed = crop_marked_text(&mut doc, false);
+        let member = member(&mut doc, framed);
+        let mut filled = Node::group(doc.alloc_id(), vec![Arc::new(member)]);
+        filled.appearance = Appearance::basic(blue.clone(), Paint::None, 0.0).into();
+        // A separate overprinting text object makes the instance enter the outline pass.
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(filled)]);
+        define(&mut doc, "Artwork", art);
+        let placed =
+            if effected { effected_print_instance(&mut doc, Affine::IDENTITY) } else { instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY) };
+        insert(&mut doc, placed);
+
+        let (marked, fills) = printed_marks_and_fills(&mut doc, &blue);
+        assert_eq!(marked, marks, "{what}: the marked frames");
+        assert_eq!(fills.is_empty(), empty, "{what}: the fill paints the letters: {fills:?}");
+        for fill in fills {
+            assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "{what}: the fill does not paint the frame: {fill:?}");
+        }
+    }
+}
+
+/// Outlining keeps the frame that only Crop Marks draw beside the letters, for type directly in the
+/// document and in symbol art. A Pathfinder effect around the type leaves the frame out, and so does the
+/// fill of a group in the document, which does not paint it either.
+#[test]
+fn simulated_character_outlines_keep_marked_type_frames_beside_the_letters() {
+    use vectorcraft_doc::Effect;
+
+    let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
+    let filled = Appearance::basic(blue.clone(), Paint::None, 0.0);
+    let pathfinder = Appearance { effects: vec![Effect { id: "pathfinder.add".into(), params: json!({}), visible: true }], ..Default::default() };
+    let cases = [
+        ("type in the document", false, Appearance::default(), 1),
+        ("type in a filled group in the document", false, filled, 0),
+        ("type in a Pathfinder group in the document", false, pathfinder.clone(), 0),
+        ("type in a symbol", true, Appearance::default(), 1),
+        ("type in a Pathfinder group in a symbol", true, pathfinder, 0),
+    ];
+    for (what, in_symbol, look, marks) in cases {
+        let mut doc = Document::new(300.0, 100.0);
+        let framed = crop_marked_text(&mut doc, true);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(framed)]);
+        group.appearance = look.into();
+        if in_symbol {
+            define(&mut doc, "Artwork", group);
+            group = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        }
+        insert(&mut doc, group);
+
+        let (marked, fills) = printed_marks_and_fills(&mut doc, &blue);
+        assert_eq!(marked, marks, "{what}: the marked frames");
+        for fill in fills {
+            assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "{what}: the fill does not paint the frame: {fill:?}");
+        }
+        assert!(!doc.any_node(|n| matches!(n.kind, NodeKind::Text(_))) || in_symbol, "{what}: the letters are outlines");
+    }
+}
+
 #[test]
 fn simulated_character_outlines_keep_unpainted_text_blends_live() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec};
