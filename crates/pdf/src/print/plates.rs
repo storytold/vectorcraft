@@ -20,7 +20,7 @@ use vectorcraft_doc::overprint::{
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::repeater_template::template_name_in;
 use vectorcraft_doc::separated::{InkPlate, PlatesStopped, Separated};
-use vectorcraft_doc::swatches::node_paints;
+use vectorcraft_doc::swatches::{ShownArt, node_paints};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, MeshCorner, Node, NodeKind, PatternDef, PlacedDocument,
     SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
@@ -731,7 +731,7 @@ pub(super) struct Separator<'a> {
     /// The plates are written as PostScript, which has no blending modes.
     postscript: bool,
     /// The copies of patterns that only overprinting fills and strokes use, and of the placed files in
-    /// their tiles, on PostScript plates ([`super::tiles::overprinting_tiles`]).
+    /// their tiles and in the art of overprinting brushes, on PostScript plates ([`super::tiles::overprinting_tiles`]).
     pub(super) overprinting_tiles: Arc<super::tiles::OverprintingTiles>,
 }
 
@@ -839,6 +839,7 @@ impl<'a> Separator<'a> {
                 discard_white,
                 symbols,
             )
+            .with_overprinting_files(self.overprinting_tiles.stamps.clone())
         } else {
             vectorcraft_doc::BrushPlate::with_source_symbols(move |piece| colors.node(&swatches, &plate, piece), Some(discard_white), symbols)
         };
@@ -1167,14 +1168,14 @@ impl<'a> Separator<'a> {
 
     /// Print planning stops between native plane reads and returns no partial document. It is
     /// refused when there isn't enough memory for the own plates or the ink amounts of an image that
-    /// it draws ([`DrawnImages`]). `process_images`: those of [`Self::psd_process_images`] for the
+    /// it draws ([`DrawnArt`]). `process_images`: those of [`Self::psd_process_images`] for the
     /// inks of the job.
     pub fn plate_cancellable(&self, plate: &str, process_images: &ProcessImages<'_>) -> Result<Document, PdfError> {
         cancel::check().map_err(|_| PdfError::Cancelled)?;
         // Both callbacks get the same art for every image of the plate.
         let drawn = std::cell::OnceCell::new();
         let no_memory = |art: &Document, key: &str| {
-            let draws = drawn.get_or_init(|| DrawnImages::of(art, self.doc)).contains(key);
+            let draws = drawn.get_or_init(|| DrawnArt::of(art, self.doc)).images.contains(key);
             if draws { Err(PdfError::NoPlateMemory) } else { Ok(false) }
         };
         let own_plates = |art: &Document, key: &str, blob: &ImageBlob| match blob.separated_cancellable() {
@@ -1233,10 +1234,11 @@ impl<'a> Separator<'a> {
         let mut colorized = BTreeMap::new();
         // A file that prints nowhere keeps its own art, which every plate shares.
         let mut placed = mask_brushes.used_placed_art(source);
-        // The art of a brush names the copies of patterns once it is made, so the files that only their
-        // tiles show aren't found as used.
+        // The art of a brush names the copies of patterns and files once it is made, so those files aren't
+        // found as used, nor are the ones that only the tiles of such patterns show.
         let found: BTreeSet<String> = placed.iter().map(|(key, _)| key.clone()).collect();
-        let more = self.overprinting_tiles.files.iter().filter(|key| !found.contains(*key));
+        let stamps: BTreeSet<&String> = self.overprinting_tiles.stamps.values().collect();
+        let more = self.overprinting_tiles.files.iter().chain(stamps.iter().copied()).filter(|key| !found.contains(*key));
         placed.extend(more.filter_map(|key| Some((key.clone(), source.placed_art_of(key)?))));
         let mut masks = MaskArt::new(source, mask_brushes, placed.iter().map(|(_, art)| art));
         let brushes = BrushLookup::default();
@@ -1250,6 +1252,11 @@ impl<'a> Separator<'a> {
             let definitions = d.symbols.iter_mut().map(|s| &mut s.art).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()));
             for n in d.layers.iter_mut().chain(definitions).chain(placed.iter_mut().map(|(_, art)| art)) {
                 tree_blends_on_spot_ink(Arc::make_mut(n));
+            }
+            for (_, art) in placed.iter_mut().filter(|(key, _)| stamps.contains(key)) {
+                let art = Arc::make_mut(art);
+                vectorcraft_brush::mark_brush_overprints(art);
+                super::tiles::use_copies(art, &self.overprinting_tiles.patterns);
             }
         }
         let placed_count = placed.len();
@@ -1356,24 +1363,34 @@ impl<'a> Separator<'a> {
     }
 }
 
-/// The images that the art of a plate draws in the gray of its ink. Opacity masks and colorized images
-/// draw from the source pixels ([`MaskArt`]), so theirs are left out.
+/// The images, symbols and patterns that printed art draws, on a plate in the gray of its ink. Opacity
+/// masks and colorized images draw from the source pixels ([`MaskArt`]), so theirs are left out.
 #[derive(Default)]
-struct DrawnImages {
+pub(super) struct DrawnArt {
     /// The keys of the pixels that image objects show, and of the placed documents that draw.
-    keys: HashSet<String>,
+    images: HashSet<String>,
+    /// The names of the symbols.
+    pub(super) symbols: HashSet<String>,
+    /// The transparent objects of the symbols' art that the opacity override of an instance shows, by
+    /// their addresses in the document.
+    revealed: HashSet<*const Node>,
+    /// The names of the patterns.
+    pub(super) patterns: HashSet<String>,
 }
 
-impl DrawnImages {
-    /// The images in the layers of `doc` that draw and in the symbols, patterns, brushes and placed
-    /// files that they draw with, at any depth. A placed file counts with the art `doc` gives it, which
+impl DrawnArt {
+    /// What the layers of `doc` draw, and the symbols, patterns, brushes and placed files that they
+    /// draw with, at any depth. A placed file counts with the art `doc` gives it, which
     /// can be a copy with a key of its own ([`IsolatedCopies`]) and images under the first one.
     /// Hidden objects count only where the writer shows them ([`drawn_nodes`]). `source` is
-    /// the document that `doc` is a plate of, with its images.
-    fn of(doc: &Document, source: &Document) -> Self {
+    /// the document that `doc` is a plate of, with its images, or `doc` itself.
+    pub(super) fn of(doc: &Document, source: &Document) -> Self {
         let mut found = Self::default();
         let brushes = BrushLookup::default();
-        let (mut symbols, mut patterns, mut stamps) = (HashSet::new(), HashSet::new(), HashSet::new());
+        // An image object can show the preview of a placed file, so the files visited are kept apart.
+        let (mut stamps, mut files) = (HashSet::new(), HashSet::new());
+        // The first symbol of a name counts, as in [`Document::symbol`].
+        let definitions: HashMap<&str, &Symbol> = doc.symbols.iter().rev().map(|s| (s.name.as_str(), s)).collect();
         // The art to visit, and whether it draws when it is hidden itself, as that of a definition does.
         let mut pending: Vec<(Arc<Node>, bool)> = doc.layers.iter().map(|n| (n.clone(), false)).collect();
         while let Some((root, force)) = pending.pop() {
@@ -1382,17 +1399,23 @@ impl DrawnImages {
                 match &n.kind {
                     NodeKind::Image(_) if is_colorized_image(n) && !refuses_colorize(n, &source.images) => {}
                     NodeKind::Image(im) => {
-                        found.keys.insert(source.shown_image(n, im).key.clone());
+                        found.images.insert(source.shown_image(n, im).key.clone());
                     }
                     NodeKind::PlacedDocument(p) => {
                         // Without its art, the file shows the preview stored as its key.
-                        if found.keys.insert(p.key.clone())
+                        found.images.insert(p.key.clone());
+                        if files.insert(p.key.clone())
                             && let Some(art) = doc.placed_art_of(&p.key)
                         {
                             pending.push((art, true));
                         }
                     }
-                    NodeKind::SymbolInstance { symbol, .. } => instances.push(symbol.as_str()),
+                    NodeKind::SymbolInstance { symbol, .. } => {
+                        instances.push(symbol.as_str());
+                        if let Some(symbol) = definitions.get(symbol.as_str()) {
+                            found.reveal(&symbol.art, n);
+                        }
+                    }
                     NodeKind::Text(t) => {
                         instances.extend(drawn_inline_symbols(doc, t));
                         type_path = t.type_path_appearance().map_or(&[][..], |a| a.items.as_slice());
@@ -1400,8 +1423,8 @@ impl DrawnImages {
                     _ => {}
                 }
                 for name in instances {
-                    if symbols.insert(name.to_owned())
-                        && let Some(symbol) = doc.symbol(name)
+                    if found.symbols.insert(name.to_owned())
+                        && let Some(symbol) = definitions.get(name)
                     {
                         pending.push((symbol.art.clone(), true));
                     }
@@ -1428,7 +1451,7 @@ impl DrawnImages {
                     .chain(override_paints(n));
                 for paint in paints {
                     if let Paint::Pattern { pattern, .. } = paint
-                        && patterns.insert(pattern.clone())
+                        && found.patterns.insert(pattern.clone())
                         && let Some(tile) = doc.pattern(pattern)
                     {
                         pending.extend(tile.art.iter().map(|art| (art.clone(), true)));
@@ -1439,9 +1462,16 @@ impl DrawnImages {
         found
     }
 
-    /// Whether the image stored as `key` draws.
-    fn contains(&self, key: &str) -> bool {
-        self.keys.contains(key)
+    /// Add the transparent objects of `art`, a symbol's art in the document, that instance `n` shows. A
+    /// transparent instance counts too: the steps of a blend can show it.
+    fn reveal(&mut self, art: &Node, n: &Node) {
+        let parts = vectorcraft_doc::symbol_overrides::revealed_parts(art, &n.extras().symbol_overrides);
+        self.revealed.extend(parts.into_iter().map(std::ptr::from_ref));
+    }
+
+    /// Whether object `n` of a symbol's art in the document draws in an instance.
+    pub(super) fn shows(&self, shown: ShownArt, n: &Node) -> bool {
+        shown.includes(n) || (shown.includes_definition(n) && self.revealed.contains(&std::ptr::from_ref(n)))
     }
 }
 

@@ -12861,8 +12861,8 @@ one of these six modes knock out, unless their own art overprints. The overprint
 with a blend mode are marked, because they overprint before the object blends, and their grays and gradients are written in only
 the inks they put down. An object with a blend mode in the art of an overprinting brush stroke or in overprinting
 pattern tiles blends in all its inks. Gradients with colors that are written in RGB or Lab, gradients in grays alone in
-an RGB document, contour gradients, ones mixed around the hue wheel, ones that print a spot ink (more than a 0% tint of
-it) and are exported as images or without that ink, Perceptual ones along or across a stroke, ones without ink that have
+an RGB document (unless its colors are converted to a CMYK destination and written as DeviceCMYK), contour gradients,
+ones mixed around the hue wheel, ones that print a spot ink (more than a 0% tint of it) and are exported as images or without that ink, Perceptual ones along or across a stroke, ones without ink that have
 see-through stops in an object with a blend mode, and gradients in a fill or stroke below 100% opacity that are drawn as
 images or slices or in a clipped area still knock out, with a warning. So do process gradients and meshes in the art of an overprinting brush stroke, or in
 pattern tiles too large for a PDF pattern, when the stroke or fill is below 100% opacity. When one of them covers other
@@ -12873,6 +12873,8 @@ plates of those inks, at 0%, and its RGB and Lab colors are written in CMYK. The
 warning, through a contour gradient, an image in RGB colors, and any gradient or mesh in a PDF/A file. The same applies
 to RGB colors along or across a stroke and in a composite print job, and to the covered inks past the most that one
 color space (8 inks up to PDF 1.4, with the four process inks) or image holds.
+After conversion to a CMYK destination, PDF export uses DeviceCMYK when colors are written without profile tags or
+when PDF/X carries the destination's CMYK profile as its output intent.
 A gradient with a spot color along a stroke is written in process colors where the stroke has no
 spot ink of its own, between two stops or around a process stop, and knocks out the process inks below it there, with a
 warning. Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning unless their CMYK
@@ -24493,7 +24495,9 @@ so see-through spot art stays on the plate of its ink. A preset with `preserveOv
 the art, that of brushes included; `output.overprintBlack` still makes solid black overprint.
 
 With Preserve Overprints, EPS export and composite PostScript printing apply a brush stroke's overprint to the
-paints and colorized images in its brush art. PostScript separations warn when
+paints and colorized images in its brush art. PostScript separations do too, also in the art of a placed file that the
+brush stamps; other placements of that file keep their own settings. They warn when symbols in such a file, or symbol
+instances with a pattern of their own, hold too many objects to overprint, and when
 the symbol expansion limit leaves artwork out of an overprinting stamp. Print separations preserve source pixels
 for colorized brush tips and brush opacity masks when the same image also prints as artwork.
 
