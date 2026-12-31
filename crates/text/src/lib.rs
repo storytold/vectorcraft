@@ -73,9 +73,9 @@ pub use fontdb::{
     FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, FontWait, FontWaitGuard, GENERIC_FAMILIES,
     GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LACKING_GLYPHS_NOTE,
     LentCompositeFonts, LigatureText, LookedAt, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat,
-    PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, SavedFontDirs, Settled, StylisticSet, Substitution, SubstitutionKind,
-    TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text, is_font_file,
-    is_generic_family, is_suitcase, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
+    PlatformFontFiles, PostscriptCandidates, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, SavedFontDirs, Settled, StylisticSet, Substitution,
+    SubstitutionKind, TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text,
+    is_font_file, is_generic_family, is_suitcase, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
     set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs,
     user_font_dirs, with_deep_stack,
 };
@@ -1395,6 +1395,25 @@ pub fn logical_order(visual: &str) -> Option<(Vec<usize>, bool)> {
     // of the visual text is its logical order.
     let levels = bidi.reordered_levels_per_char(para, para.range.clone());
     Some((unicode_bidi::BidiInfo::reorder_visual(&levels), para.level.is_rtl()))
+}
+
+/// The order the characters of paragraph `text` are drawn in from left to right on one line (indices into
+/// `text.chars()`), with the paragraph's `direction` (None: from its first strong character).
+pub fn drawn_order(text: &str, direction: Option<vectorcraft_doc::ParaDirection>) -> Vec<usize> {
+    let bidi = layout::para_bidi(text, direction);
+    let Some((bidi, para)) = bidi.as_ref().and_then(|bidi| Some((bidi, bidi.paragraphs.first()?))) else {
+        return (0..text.chars().count()).collect();
+    };
+    unicode_bidi::BidiInfo::reorder_visual(&bidi.reordered_levels_per_char(para, para.range.clone()))
+}
+
+/// Which characters of `visual`, text stored in visual order ([`logical_order`]), are set right to
+/// left: there, a bracket is typed as the one that mirrors the one drawn. Empty when nothing in it is
+/// right to left.
+pub fn set_right_to_left(visual: &str) -> Vec<bool> {
+    let Some(bidi) = layout::para_bidi(visual, None) else { return vec![] };
+    let Some(para) = bidi.paragraphs.first() else { return vec![] };
+    bidi.reordered_levels_per_char(para, para.range.clone()).iter().map(|level| level.is_rtl()).collect()
 }
 
 /// Line metrics of the font at `index` of `data`, at its default axis settings, in font units:

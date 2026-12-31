@@ -14365,9 +14365,12 @@ library, for a style whose only brushed strokes are in its pattern tiles too. Li
 space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
-Contour, Wet Ink and Fine Pen. Each is a solid fill (Charcoal Shade adds a 6 pt stroke, Ink Contour a 2 pt one and Wet Ink
-an 8 pt one) under one object effect that repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
-`sketch.charcoal`, `brushStrokes.inkOutlines`, `brushStrokes.sumiE` and `sketch.graphicPen`, in that order. The
+Contour, Wet Ink and Fine Pen. Each is a solid fill (Ink Contour adds a 2 pt stroke) under one object effect that
+repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `texture.texturizer`,
+`sketch.graphicPen`, `brushStrokes.inkOutlines`, `artistic.smudgeStick` and `sketch.graphicPen`, in that order.
+Charcoal Shade and Fine Pen draw black strokes on white, and the others keep the color of their fill on any shape. A file
+or `.vcstyles` library from VectorCraft 0.27 or earlier opens with the current look of Washed Blue, Bristle Ochre, Pastel
+Heather, Charcoal Shade, Ink Contour, Wet Ink and Damp Paper (Textures) where an appearance is exactly the style's earlier one. The
 colors and effect settings are VectorCraft's own. These are raster effects, so the document's raster effects
 resolution sets how fine they draw.
 
@@ -23517,7 +23520,8 @@ With a color adjustment such as `adjust.hueSaturation` in the list, it makes one
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left in the path's own list and its grid fits within 64 million pixels and 32,768 pixels
-per side. A geometry effect on a visible fill or stroke can keep the shadow on the parent alongside Rasterize.
+per side. The shadow moves onto each copy also when a visible fill or stroke has a geometry effect of its own, unless
+the path has Crop Marks too. A shadow listed after the Transform effect stays on the parent alongside Rasterize.
 Expand Appearance finishes that path's combined effects with Document Raster Effects Settings. With a white document
 raster-effects background, the document's raster clipping mask off, and transparent Bitmap Rasterize, Expand
 Appearance fills the gap with white. PDF and SVG leave it transparent when they use Rasterize's own options.
@@ -32342,6 +32346,11 @@ It scales with the envelope, counts with and without `distortAppearance`, and st
 edited later. On leaving Edit Contents, the margins hold how far strokes reach past that box. A `.ai` has no
 place for the difference, so such an envelope is saved there as its art.
 
+An envelope also keeps its box when an image in it is traced, when the view of the tracing changes and when the tracing is
+released: `imageTrace.make`, `imageTrace.makeAndExpand`, `imageTrace.setView` and `imageTrace.release`. A live
+tracing without paths counts as its image when nothing else in the envelope has a box. An `imageTrace.makeAndExpand` that
+makes no paths puts an empty group in place of the image, so an envelope that held only the image has no box after it.
+
 With `keepStrokeWeight`, which needs `distortAppearance` and goes off with it, the strokes of paths in an envelope
 paint along the distorted paths at their own weight, as those of type do, and geometry effects still bend. An envelope
 opened from a `.ai` that draws its strokes so has it on. `object.envelope.options` sets it, and `object.envelope.info`
@@ -32420,8 +32429,25 @@ its 4,000,000 objects, a Warp effect on it leaves its images unwarped. The piece
 the finished art. In a group with geometry effects, a stroke with a gradient along or across it in an envelope keeps its
 weight through that envelope and bends as a filled outline only with the envelopes around the group. A 3D effect builds
 its solid from the bent art, and the effects listed with it apply in order, with
-Distort Appearance on too. The own geometry
-effects of a live object that is itself a clipping path reshape the region it clips to. Without Distort Appearance all these
+Distort Appearance on too. Type with a 3D effect on a fill or stroke of its own, and none on the type itself, bends as
+one outline of all its characters that only its own fills and strokes paint, as it is drawn outside an envelope. Its
+outlines stay separate when that 3D effect builds nothing before the bend, and where an object around it takes the
+shapes of its members, as a group with a Pathfinder effect does. A composite print that flattens transparency with
+`advanced.overprints` set to `simulate` draws such type as the canvas does, in an envelope or not, and leaves out the overprints of its characters,
+which paint nothing there. It still draws the outlines, which the characters paint, in a group or layer with a fill or
+stroke of its own or with a Pathfinder, 3D, Crop Marks or Vector Halftone effect, in a compound shape or Shaper group,
+for the fills and strokes of type that is a clipping path, in a repeat, blend or symbol instance with effects, in a
+Repeater whose boundary distorts it, and in a symbol instance in perspective on the page. Three of these have an
+exception. A group or layer on the page with a fill or stroke of its own and no effects but raster effects keeps the type
+and paints its outlines apart from it, but not for type in a repeat, blend or envelope in that group. A group or layer on
+the page with a 3D effect keeps the type when all visible type in it has a fill or stroke of its own that paints, no
+effects and no inline graphics, when it holds no symbol instance or live object, and when the groups in it that hold
+overprinting type are no clip groups and have no effects, fills or strokes of their own. A repeat whose effects are
+neither Pathfinder nor 3D effects keeps the type in an envelope in it. Geometry and raster effects
+on a fill or stroke of a symbol instance count only on its topmost fill and topmost stroke, when visible at more than
+0% opacity, and those on a fill or stroke of a repeat or blend do not count. 3D effects and color adjustments on their fills and strokes count on the page and not in
+an envelope. In an envelope, a repeat, blend or symbol instance whose only effects are raster effects and color
+adjustments on the object itself keeps such type as the canvas draws it. The own geometry effects of a live object that is itself a clipping path reshape the region it clips to. Without Distort Appearance all these
 effects, fills and strokes apply to the bent art. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
 and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` files also bend these effects with the
 art when Distort Appearance is on. The art of PDF, `.ai`, SVG, EPS, EMF, WMF, PICT, CMX, DXF, DWG and HP-GL files,
