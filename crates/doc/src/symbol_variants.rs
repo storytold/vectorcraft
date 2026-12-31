@@ -33,8 +33,7 @@ pub struct SymbolSwap {
     /// The symbol drawn in its place.
     pub symbol: String,
     /// What the replacement's transform scales the nested instance's by, across and down: their
-    /// symbols' natural sizes as a ratio when it was made. Redefining either symbol at another size
-    /// leaves it as it is.
+    /// symbols' natural sizes as a ratio. Redefining either symbol at another size changes it with that size.
     pub scale: [f64; 2],
 }
 

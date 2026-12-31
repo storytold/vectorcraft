@@ -11264,7 +11264,8 @@ already walks Image Trace. Short agent entry points:
   art stays hidden or locked and is not selected), `symbol.replace` (instances that already show the symbol do not
   change the document or its revision, and add no undo step),
   `symbol.update {name, ids?|id?, keepArt?: false}` (Redefine Symbol: the selection, or `ids`, becomes the symbol's art and an instance
-  of it in one undo step; with `keepArt: true` the art stays ordinary art in its place, with its ids, and stays selected
+  of it in one undo step; every instance takes the size of the new art and keeps its own scale, rotation and shear, those
+  in opacity masks, the art of other symbols, graph designs, pattern tiles and brushes included; with `keepArt: true` the art stays ordinary art in its place, with its ids, and stays selected
   unless it is hidden or locked, and the result's `id` is null; a `keepArt` other than true or false is an error; art that holds an instance of the symbol (opacity masks included), directly or through the art
   of the symbols it holds instances of, is refused and nothing changes; the Symbols panel menu's Redefine Symbol sends `keepArt: true` when it
   is chosen with Shift held, and the panel sends `symbol.update` with the dragged art's `ids` when art dragged
@@ -11343,11 +11344,23 @@ already walks Image Trace. Short agent entry points:
   - `symbol.setDensity` moves each instance of a set along the line from the middle of the set's instances, to
     (1.15 − 0.1·`to`) / (1.15 − 0.1·`from`) of its distance from it (each factor at least 0.1), as one undo step, and
     adds none when no instance moves and every set already has density `to`. `from` is the density each set was
-    created at or last given (a set duplicated has its source's, and a pasted set the one its source had at Copy),
-    and the `from` passed applies only to a set without one (a group named "Symbol Set" by
-    hand); every set then has density `to`, also one whose instances do not move (one instance, or each locked). A
-    locked or hidden instance stays where it is. It returns `{ids, count}`: the sets changed and the
+    created at or last given (a set duplicated has its source's, a pasted set the one its source had at Copy, a set
+    from a placed file the one its file records, a set in a symbol, or that `symbol.breakLink` makes of one, the one
+    of the set the symbol was made from, also in another document, a set in a brush, or that `brush.placeArt` places, the
+    one of the set the brush was made from, and a set in an ungrouped graph the one in its design), and the `from`
+    passed applies only to a set without one (a group named "Symbol Set" by hand); every set then has density `to`,
+    also one whose instances do not move (one instance, or each locked). A locked or hidden instance stays where it
+    is. It returns `{ids, count}`: the sets changed and the
     instances moved.
+  - Two cases leave a set without a density, so that `from` applies to it. `object.ungroup` gives none to a set in a
+    graph when sets with the same instances in the graph's designs have different densities. A set in a brush saved
+    by an earlier version can share its id with the set on the layer. When the instances of the set on the layer then
+    move, `brush.placeArt` gives none to the set it places. `brush.duplicate`, run before that change, makes a copy
+    of the brush whose sets have ids and densities of their own.
+  - A symbol, pattern or brush that `edit.paste` or `file.place` brings, or a graph design that `file.place` brings, is
+    the document's own only when the sets in its art also have the same densities. Otherwise it comes in under a
+    numbered name. `edit.paste` keeps the document's graph design of a name, with the densities it has. `brush.options`
+    with a pattern as a tile gives the tile the densities of the sets in that pattern.
   - A `method` or an attribute outside these values, a point's third number that isn't a number (in `symbol.spray`
     too, which does not use it), a `from` or `to` of `symbol.setDensity` or a `density` of `symbol.spray` outside
     1..10, or no symbol set among its objects, is an error and changes nothing.
@@ -11459,14 +11472,16 @@ already walks Image Trace. Short agent entry points:
   compound path, or is one whose fills and strokes are written as paths of their own). Second, when such a file draws
   the replacement at another place or size than its record of the replacement gives. Third, when the last changed
   instance is cut and, before it is pasted back, the dynamic symbol is renamed or made static, objects of its art are
-  added, removed or moved, or the replacement symbol is redefined to hold it.
+  added, removed or moved, a symbol that its art shows is redefined at another size, or the replacement symbol is
+  redefined to hold it.
   `symbol.instance.reset {ids?|id?}` drops the selected instances' changes and brings their nested symbols back (the
   Properties panel's Reset). Without `ids` or `id` it is refused while an object of an instance's art is selected, as a
   nested instance selected with Direct Selection still is after `symbol.replace`: select the whole instance first, or
   pass its id. Redefining the symbol (`symbol.update`) reshapes every instance and keeps each change whose path the
   new art still has, less a fill or stroke the object now at that path does not draw (a change left empty is dropped);
   `symbol.breakLink` bakes the changes into the expanded art; `symbol.edit` edits the symbol's own art, and each edit
-  there keeps the changes the same way; making the symbol static drops them, and
+  there keeps the changes the same way; making the symbol static drops them, also those of instances in opacity masks and
+  in the art of other symbols, graph designs, pattern tiles and brushes, and
   so does `symbol.replace` of the whole instance with a different symbol (a replace with the instance's own symbol keeps them).
 
 ```json
@@ -34748,6 +34763,10 @@ with the drawn route it has in the file. An end whose shape was not placed stays
 Break Link to Symbol and expanding an instance keep the drawn route that the instance shows.
 A connector in the art of a pattern, a brush or a graph design is attached to the shapes in that art. Making, editing,
 recoloring and placing that art, and bringing it in from a library, keep the attachments between its copies.
+Redefining or editing a symbol moves the ports of its instances. The connectors attached to them in opacity masks and in
+the art of other symbols, patterns, brushes and graph designs follow in the same undo step, as those on the layers do.
+In an instance of a dynamic symbol with a nested symbol replaced, a connector attached to the replacement keeps the route
+it has to the symbol's own nested symbol. It can end off the port when the replacement has another size.
 Pasting, duplicating rows, Step and Repeat, Replace with Top Object, Release to Layers (Build) and graph designs attach
 a copied connector to the shapes copied with it, and so do Expand and Expand Appearance in each pattern tile, brush
 copy, repeat copy and symbol instance. An end whose shape was not copied stays where it is, attached to nothing.

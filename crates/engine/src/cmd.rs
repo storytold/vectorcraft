@@ -1180,8 +1180,9 @@ pub use brushsym::symbol_in_use;
 /// and the Control bar read them).
 pub use brushsym::{instance_changed, picked_nested_symbol};
 
-/// The variants of dynamic symbols worked out again after an edit, and those nothing draws deleted.
-pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants};
+/// The variants of dynamic symbols worked out again after an edit, those nothing draws deleted, and whether
+/// two documents have the same symbols.
+pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants, same_symbols};
 
 /// The byte order of UTF-16 text without a byte-order mark, by Import Data Sets' rule (the Graph
 /// Data window reads files by it too).

@@ -64,6 +64,9 @@ struct Side {
     artboards: Vec<Artboard>,
     guides: Vec<Guide>,
     set_densities: BTreeMap<NodeId, Value>,
+    /// Missing from a copy whose resources hold no symbol set with a density.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    stored_set_densities: BTreeMap<NodeId, Value>,
     source_profiles: Option<[String; 2]>,
     colors_converted: bool,
     units: Unit,
@@ -222,6 +225,7 @@ impl Clipboard {
             artboards: self.artboards.clone(),
             guides: self.guides.clone(),
             set_densities: self.set_densities.clone(),
+            stored_set_densities: self.stored_set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
             units: self.units,
@@ -308,6 +312,7 @@ impl Clipboard {
             artboards: side.artboards,
             guides: side.guides,
             set_densities: side.set_densities,
+            stored_set_densities: side.stored_set_densities,
             source_profiles: side.source_profiles,
             colors_converted: side.colors_converted,
             units: side.units,

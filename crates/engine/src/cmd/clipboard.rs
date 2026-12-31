@@ -262,6 +262,9 @@ pub struct Clipboard {
     /// The Symbol Set Density recorded at Copy for each copied symbol set, by its id in
     /// [`Self::nodes`]: a pasted set packs from it.
     pub set_densities: BTreeMap<NodeId, Value>,
+    /// [`Self::set_densities`] for the symbol sets in the art of the symbols, patterns, graph designs and
+    /// brushes that the objects use, by their ids there.
+    pub stored_set_densities: BTreeMap<NodeId, Value>,
     /// The RGB and CMYK profiles the objects' colors showed through in the document they were
     /// copied from (its assigned profiles, else the working spaces then), by name. Shared copies
     /// that have already been converted carry the profiles their colors were decoded into.
@@ -1030,8 +1033,8 @@ impl Clipboard {
             vectorcraft_brush::store(&mut d, &lib);
         }
         // The layer's id is above every copied object's, so the document saves and reopens as
-        // a native file.
-        let mut top = 0;
+        // a native file, and above those of the stored symbol sets, which keep theirs then.
+        let mut top = self.stored_set_densities.keys().map(|id| id.0).max().unwrap_or(0);
         for n in &self.nodes {
             n.walk(&mut |c| top = top.max(c.id.0));
         }
@@ -1041,6 +1044,8 @@ impl Clipboard {
         }
         d.layers = vec![Arc::new(layer)];
         d.text_threads = self.text_threads.clone();
+        d.add_set_densities(self.set_densities.clone());
+        d.add_set_densities(self.stored_set_densities.clone());
         d.fix_next_id();
         // Symbol instances and inline graphics are placed with their symbols' natural sizes and
         // 9-slice guides.
@@ -1160,6 +1165,7 @@ impl Clipboard {
             artboards: self.artboards.clone(),
             guides: self.guides.clone(),
             set_densities: self.set_densities.clone(),
+            stored_set_densities: self.stored_set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
             unformatted: self.unformatted.clone(),
