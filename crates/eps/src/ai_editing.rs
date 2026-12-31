@@ -695,8 +695,9 @@ fn export_held_inner(
     let expanded = baked.as_ref().map(|baked| ExpandedLive::of(doc, baked)).unwrap_or_default();
     // The type in the art baking made of the instances on the layers. A large canvas has them as their
     // outlines.
+    let mut placed_strokes = HashSet::new();
     let (mut expanded_type, incomplete_type) = match &mut baked {
-        Some(baked) if scale == 1.0 => writer::type_back(doc, baked, copies),
+        Some(baked) if scale == 1.0 => writer::type_back(doc, baked, copies, &mut placed_strokes),
         _ => (writer::ExpandedType::new(), false),
     };
     let type_outlined = baked.as_ref().is_some_and(|baked| writer::outlines_instance_type(doc, baked, &expanded_type));
@@ -828,6 +829,7 @@ fn export_held_inner(
     (w.applied_groups, w.defined_groups) = (applied_groups, defined_groups);
     w.styled = styled.clone();
     w.own_strokes = refused.own_strokes.clone();
+    w.placed_strokes = placed_strokes;
     if scale == 1.0 {
         w.warped_art = writer::WarpedArt::of(doc, &symbol_styled, &pattern_styled, &w.warped_patterns);
     }
