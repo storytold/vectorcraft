@@ -2571,11 +2571,37 @@ fn baking_tiles<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// The patterns of `d` whose tiles [`bake_document_placing_symbols`] bakes, each by its place in the
-/// document with how deep its tiles draw: those that the written art uses and whose art needs it,
-/// when the export writes tiles. The one to bake first is the last: the one whose tiles draw the
-/// least deep.
-fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
-    let Some(layers) = PLACING.with(|p| p.borrow().as_ref().map(|p| p.layers.get())).filter(|l| l.tiles) else { return vec![] };
+/// document with how deep its tiles draw and what the export writes in any of the layers that show it: those
+/// that the written art uses and whose art needs it, when the export writes tiles. `by_layer`: what the
+/// export writes in each layer. The one to bake first is the last: the one whose tiles draw the least deep.
+fn tiles_to_bake(d: &Document, by_layer: &[WrittenLayers]) -> Vec<(usize, usize, WrittenLayers)> {
+    let mut found: HashMap<usize, (usize, WrittenLayers)> = HashMap::new();
+    let mut looked = HashSet::new();
+    for &written in by_layer.iter().filter(|written| written.tiles) {
+        if !looked.insert(written) {
+            continue;
+        }
+        enter_written(written);
+        let alike = d.layers.iter().zip(by_layer).filter(|(_, other)| **other == written).map(|(layer, _)| layer);
+        for (i, level) in tiles_shown(d, alike.collect(), written.masks) {
+            let (deepest, any) = found.entry(i).or_insert((level, written));
+            *deepest = (*deepest).max(level);
+            *any = any.and_what(written);
+        }
+    }
+    let mut tiles: Vec<_> = found.into_iter().map(|(i, (level, written))| (i, level, written)).collect();
+    tiles.sort_by_key(|&(i, level, _)| std::cmp::Reverse((level, i)));
+    tiles
+}
+
+/// The patterns of `d` that `layers` show and whose art needs baking, each by its place in the document with
+/// how deep its tiles draw. The export writes the same in each of `layers`, which [`Placing::layers`] has.
+/// Layers without objects show none, also none that a brush names.
+fn tiles_shown(d: &Document, mut layers: Vec<&Arc<Node>>, masks: bool) -> Vec<(usize, usize)> {
+    layers.retain(|l| l.children().is_some_and(|objects| !objects.is_empty()));
+    if layers.is_empty() {
+        return vec![];
+    }
     let mut seen = HashSet::new();
     // The first of two patterns of one name is the one drawn.
     let first = d.patterns.iter().enumerate().filter(|(_, p)| seen.insert(p.name.as_str()));
@@ -2584,10 +2610,8 @@ fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
     if live.is_empty() {
         return vec![];
     }
-    let levels = drawn_levels(d, layers.masks);
-    let mut tiles: Vec<(usize, usize)> = live.into_iter().filter_map(|(i, name)| Some((i, *levels.get(&(true, name))?))).collect();
-    tiles.sort_by_key(|&(i, level)| std::cmp::Reverse((level, i)));
-    tiles
+    let levels = drawn_levels_in(d, layers, masks);
+    live.into_iter().filter_map(|(i, name)| Some((i, *levels.get(&(true, name))?))).collect()
 }
 
 /// How deep the art of the symbols (`false`) and patterns (`true`) of `d` that its written art uses
@@ -2598,7 +2622,12 @@ fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
 /// opacity masks is written. The art of brushes is stored outside the document's trees, as `brushes` in
 /// [`Document::unknown`], where any text can be such a name: those count as used
 /// [`vectorcraft_doc::depth::MAX_DEPTH`] deep.
-fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), usize> {
+fn drawn_levels(d: &Document, masks: bool) -> HashMap<(bool, &str), usize> {
+    drawn_levels_in(d, d.layers.iter().collect(), masks)
+}
+
+/// [`drawn_levels`] of the art that `layers` of `d` use.
+fn drawn_levels_in<'a>(d: &'a Document, layers: Vec<&'a Arc<Node>>, masks: bool) -> HashMap<(bool, &'a str), usize> {
     use vectorcraft_doc::depth::{MAX_DEPTH, MAX_DRAWN_DEPTH};
     use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
     /// Whether an object is drawn when it is hidden.
@@ -2643,7 +2672,7 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
     for p in &d.patterns {
         arts.entry((true, p.name.as_str())).or_insert(&p.art);
     }
-    let mut stack: Left<'a> = d.layers.iter().map(|l| (&**l, At { level: 1, tiles: 0 }, Hidden::LeftOut)).collect();
+    let mut stack: Left<'a> = layers.into_iter().map(|l| (&**l, At { level: 1, tiles: 0 }, Hidden::LeftOut)).collect();
     let mut levels: HashMap<(bool, &'a str), Vec<At>> = HashMap::new();
     let mut drawn = |stack: &mut Left<'a>, pattern: bool, name: &'a str, at: At| {
         let at = At { tiles: at.tiles + u32::from(pattern), ..at };
@@ -6383,17 +6412,15 @@ fn bake_all(
 ) -> Option<Document> {
     let mut placed = doc.with_placed_art();
     let written = placing.map(|(_, _, layers)| layers);
-    // Any of the layers can show a tile, so the tiles are baked with what the export writes in any of them.
-    let in_tiles = written.and_then(|layers| placed.layers.iter().map(|l| layers(l)).reduce(WrittenLayers::and_what));
+    let by_layer: Vec<WrittenLayers> = written.map_or_else(Vec::new, |layers| placed.layers.iter().map(|l| layers(l)).collect());
+    let in_any = by_layer.iter().copied().reduce(WrittenLayers::and_what);
     let placing = placing.map(|(clip_slices, most_nodes, layers)| {
         let mut symbols = HashSet::new();
         // Also those that show one in a placed document only, which are not among the symbols above.
         let mut repeaters: Vec<(WrittenLayers, RepeaterSymbols)> = vec![];
-        for layers in placed.layers.iter().map(|l| layers(l)).chain(in_tiles) {
-            if !repeaters.iter().any(|(written, _)| *written == layers) {
-                symbols.extend(drawn_symbols(&placed, layers));
-                repeaters.push((layers, repeater_symbols(&placed, layers)));
-            }
+        for layers in written_together(&by_layer) {
+            symbols.extend(drawn_symbols(&placed, layers));
+            repeaters.push((layers, repeater_symbols(&placed, layers)));
         }
         let mut symbol_ids = HashSet::new();
         for s in &placed.symbols {
@@ -6486,8 +6513,9 @@ fn bake_all(
         needs_bake(l) || holds_export_art(l)
     };
     let tiles_left = || {
-        enter_tiles(in_tiles);
-        !tiles_to_bake(&placed).is_empty()
+        let left = !tiles_to_bake(&placed, &by_layer).is_empty();
+        in_any.into_iter().for_each(enter_written);
+        left
     };
     if !placed.layers.iter().any(to_bake) && !tiles_left() {
         let Cow::Owned(mut d) = placed else { return None };
@@ -6531,35 +6559,50 @@ fn bake_all(
     };
     let layers = crate::drawing_three_d_members(false, || layers.iter().map(&mut bake_layer).collect());
     d.layers = layers;
-    enter_tiles(in_tiles);
-    bake_tiles(&mut d, incomplete_patterns);
+    bake_tiles(&mut d, &by_layer, incomplete_patterns);
+    in_any.into_iter().for_each(enter_written);
     if let Some(files) = &mut files {
         files.bake_others(&mut d);
     }
     Some(d)
 }
 
-/// Set what the export writes to `written` for the art that is baked next, which no one layer holds.
-fn enter_tiles(written: Option<WrittenLayers>) {
-    if let Some(written) = written {
-        PLACING.with(|p| p.borrow().iter().for_each(|p| p.layers.set(written)));
-    }
+/// Set what the export writes to `written` for the art that is looked at or baked next, which no one layer
+/// holds.
+fn enter_written(written: WrittenLayers) {
+    PLACING.with(|p| p.borrow().iter().for_each(|p| p.layers.set(written)));
 }
 
-/// Bake the tiles of the patterns that the baked layers of `d` use: an effect can add or drop a use of one. The
+/// What the export writes in each layer, as `by_layer` gives it, and in any of several of them, each value
+/// once.
+fn written_together(by_layer: &[WrittenLayers]) -> Vec<WrittenLayers> {
+    let (mut all, mut seen) = (Vec::<WrittenLayers>::new(), HashSet::new());
+    for &layers in by_layer {
+        if seen.contains(&layers) {
+            continue;
+        }
+        let with_others: Vec<_> = all.iter().map(|other| other.and_what(layers)).collect();
+        all.extend(std::iter::once(layers).chain(with_others).filter(|written| seen.insert(*written)));
+    }
+    all
+}
+
+/// Bake the tiles of the patterns that the baked layers of `d` use: an effect can add or drop a use of one. Each is
+/// baked with what the export writes in any of the layers that show it, which `by_layer` gives for each layer. The
 /// names of those with an effect left incomplete go to `incomplete`.
 /// The outer ones come first: once baked, they can draw the tiles in them deeper, which counts for
 /// the symbol art placed in those.
-fn bake_tiles(d: &mut Document, mut incomplete: Option<&mut HashSet<String>>) {
+fn bake_tiles(d: &mut Document, by_layer: &[WrittenLayers], mut incomplete: Option<&mut HashSet<String>>) {
     let places = PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !p.symbols.is_empty()));
-    let mut tiles = tiles_to_bake(d);
+    let mut tiles = tiles_to_bake(d, by_layer);
     let mut done = HashSet::new();
-    while let Some((i, level)) = tiles.pop() {
+    while let Some((i, level, written)) = tiles.pop() {
         if !done.insert(i) {
             continue;
         }
         let Some((name, art)) = d.patterns.get(i).map(|p| (p.name.clone(), p.art.clone())) else { continue };
         LEVEL.with(|c| c.set(level));
+        enter_written(written);
         let mut bake_tile = |n: &Arc<Node>| bake_node(d, n).map(Arc::new).unwrap_or_else(|| n.clone());
         let mut bake = || -> Vec<Arc<Node>> { baking_tiles(|| crate::drawing_three_d_members(false, || art.iter().map(&mut bake_tile).collect())) };
         let baked = if let Some(names) = incomplete.as_deref_mut() {
@@ -6578,7 +6621,7 @@ fn bake_tiles(d: &mut Document, mut incomplete: Option<&mut HashSet<String>>) {
             p.art = baked;
         }
         if again {
-            tiles = tiles_to_bake(d);
+            tiles = tiles_to_bake(d, by_layer);
         }
     }
 }

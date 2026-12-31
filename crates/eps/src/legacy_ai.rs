@@ -363,10 +363,22 @@ struct Prepared {
     /// The art that the file holds loses effects, fills or strokes to a template layer
     /// ([`TEMPLATE_BETWEEN`]).
     appearance_lost: bool,
+    /// The objects in it that lose their raster effects there, as they were.
+    raster_lost: Vec<Arc<Node>>,
     /// It loses hidden objects that the file would hold ([`HIDDEN`]), and hidden objects that it
     /// leaves out, to an effect applied where they can't be kept apart.
     hidden_lost: bool,
     hidden_omitted: bool,
+}
+
+impl Prepared {
+    /// Note what `art` loses to a template layer. `whole` and `omit` as in [`loses_appearance`].
+    fn note_lost<'a>(&mut self, art: impl IntoIterator<Item = &'a Arc<Node>>, sketched: &Sketched, whole: bool, omit: bool) {
+        for n in art {
+            self.appearance_lost |= loses_appearance(n, sketched, whole, omit, false);
+            add_lost_raster(n, sketched, whole, omit, &mut self.raster_lost);
+        }
+    }
 }
 
 /// `doc` with the live geometry effects and color adjustments in the art that the file holds applied
@@ -435,20 +447,20 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
     let mut out = Prepared::default();
     for omit in [false, true] {
         let layers: Vec<&Arc<Node>> = prepared.layers.iter().filter(|l| omits(l) == omit).collect();
-        out.appearance_lost |= layers.iter().any(|l| loses_appearance(l, &sketched, false, omit, false));
+        out.note_lost(layers.iter().copied(), &sketched, false, omit);
         let shown = Shown::by(&prepared, layers, omit);
         for pattern in prepared.patterns.iter().filter(|p| shown.patterns.contains(&p.name)) {
-            let omit = omit || splits_tile(&pattern.name);
-            out.appearance_lost |= pattern.art.iter().any(|n| loses_appearance(n, &sketched, false, omit, false));
+            out.note_lost(&pattern.art, &sketched, false, omit || splits_tile(&pattern.name));
         }
         for symbol in prepared.symbols.iter().filter(|s| shown.symbols.contains(&s.name)) {
             let whole = sketched.overridden.contains(&symbol.name);
-            out.appearance_lost |= loses_appearance(&symbol.art, &sketched, whole, omit || splits_symbol(&symbol.name), false);
+            out.note_lost([&symbol.art], &sketched, whole, omit || splits_symbol(&symbol.name));
             if (whole || sliced.contains(&symbol.name)) && loses_hidden(&symbol.art, &sketched, whole, omit) {
                 *(if omit { &mut out.hidden_omitted } else { &mut out.hidden_lost }) = true;
             }
         }
     }
+    out.raster_lost.iter_mut().for_each(|n| show_symbols(n, &copies, doc));
     let named = prepared.clone();
     let boxes = named.symbol_boxes();
     let (mut symbols, mut layers) = (std::mem::take(&mut prepared.symbols), std::mem::take(&mut prepared.layers));
@@ -861,9 +873,15 @@ fn uses_members(n: &Node) -> bool {
     }
 }
 
-/// The layers of `doc` and the art of its symbols and pattern tiles.
+/// The layers of `doc`, the art of its symbols, and that in the tiles of the patterns that anything in the
+/// layers is painted with ([`Shown::beyond_objects`]). The file holds no other tiles.
 fn stored_art(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
-    doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art))
+    let painted = match doc.patterns.is_empty() {
+        true => HashSet::new(),
+        false => Shown::beyond_objects(doc, doc.layers.iter().map(|l| &**l).collect()).patterns,
+    };
+    let tiles = doc.patterns.iter().filter(move |p| painted.contains(&p.name)).flat_map(|p| &p.art);
+    doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(tiles)
 }
 
 /// The names of the symbols of `doc` that an object for which `shows` is true shows.
@@ -1001,7 +1019,7 @@ fn sliced_symbols(doc: &Document) -> HashSet<String> {
     sliced
 }
 
-/// The names of symbols with overridden instances in layers, symbol art, pattern tiles, or opacity masks.
+/// The names of symbols with overridden instances in layers, symbol art, drawn pattern tiles, or opacity masks.
 fn overridden_symbols(doc: &Document) -> HashSet<String> {
     let mut overridden = HashSet::new();
     for art in stored_art(doc) {
@@ -1448,16 +1466,7 @@ fn loses_appearance(n: &Node, sketched: &Sketched, whole: bool, omit: bool, clip
                 && vectorcraft_effects::clip_members(n).any(|(_, c)| !matches!(c.kind, NodeKind::SymbolInstance { .. }) && other_art(c))
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
-            let clip = n.clipping_path();
-            // The fills and strokes of a clipping group draw in the region it clips to, whatever it holds.
-            let region_paints = clip.is_some() && paints();
-            let clip_paints = || {
-                let paint = clip.filter(|clip| clip.opacity > 0.0).map(|clip| vectorcraft_effects::shown_clip_paint(clip));
-                paint.is_some_and(|p| p.background.is_some() || p.fill.is_some() || p.stroke.is_some())
-            };
-            (effects || paints() || n.is_compound_shape())
-                && has_template_child(n, sketched)
-                && (region_paints || clip_paints() || unclipping_children(n).any(other_art))
+            (effects || paints() || n.is_compound_shape()) && draws_beside_templates(n, sketched, left_out)
         }
         _ => false,
     };
@@ -1470,6 +1479,46 @@ fn loses_appearance(n: &Node, sketched: &Sketched, whole: bool, omit: bool, clip
     }
     let clip = n.clipping_path_index();
     n.children().into_iter().flatten().enumerate().any(|(i, c)| loses_appearance(c, sketched, whole, omit, Some(i) == clip))
+}
+
+/// Does layer or group `n` hold template layers and draw other art too, of its members, of its clipping path
+/// or of its own? Members that are `left_out` do not count.
+fn draws_beside_templates(n: &Node, sketched: &Sketched, left_out: LeftOut) -> bool {
+    let among_members = left_out.in_members(n);
+    let other_art = |c: &Arc<Node>| {
+        let mut runs = vec![];
+        add_runs(c, sketched, among_members, &mut runs);
+        runs.contains(&false)
+    };
+    let clip = n.clipping_path();
+    // The fills and strokes of a clipping group draw in the region it clips to, whatever it holds.
+    let region_paints = clip.is_some() && n.appearance.items.iter().any(|i| i.visible() && vectorcraft_effects::paints_when_shown(i));
+    let clip_paints = || {
+        let paint = clip.filter(|clip| clip.opacity > 0.0).map(|clip| vectorcraft_effects::shown_clip_paint(clip));
+        paint.is_some_and(|p| p.background.is_some() || p.fill.is_some() || p.stroke.is_some())
+    };
+    has_template_child(n, sketched) && (region_paints || clip_paints() || unclipping_children(n).any(other_art))
+}
+
+/// Add to `lost` the objects in `n` whose raster effects [`clear_templates`] leaves out, where other art
+/// beside the template layers has them. `whole` and `omit` as in [`loses_appearance`]. A clipping path
+/// draws no such effects.
+fn add_lost_raster(n: &Arc<Node>, sketched: &Sketched, whole: bool, omit: bool, lost: &mut Vec<Arc<Node>>) {
+    if !is_written(n, omit) || !holds_template(n, sketched) {
+        return;
+    }
+    let left_out = LeftOut { hidden: omit, clear: !whole };
+    let takes_in = vectorcraft_effects::has_raster_effects(n)
+        && match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => !sketched.only.contains_key(symbol),
+            NodeKind::Layer { .. } | NodeKind::Group { .. } => draws_beside_templates(n, sketched, left_out),
+            _ => false,
+        };
+    if takes_in && comes_apart(n, sketched, whole, left_out).is_none() {
+        lost.push(n.clone());
+    }
+    let whole = whole || !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+    unclipping_children(n).for_each(|c| add_lost_raster(c, sketched, whole, omit, lost));
 }
 
 /// Does a Pathfinder operation take hidden objects out of symbol art left intact for overrides or
@@ -2038,6 +2087,7 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
     if prepared.doc.is_some() && !warned && writes_live_objects(&drawn, o.hidden) {
         w.warnings.push(LIVE.into());
     }
+    prepared.raster_lost.iter().for_each(|n| w.note_raster_effects(n));
     if prepared.appearance_lost {
         w.warnings.push(TEMPLATE_BETWEEN.into());
     }

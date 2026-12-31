@@ -7031,6 +7031,74 @@ fn art_on_both_sides_of_a_template_layer_keeps_its_order() {
     assert!(out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), "the effect left out: {:?}", out.warnings);
 }
 
+/// A template layer with a red square from 150 to 160 points from the left.
+fn sketch_layer(doc: &mut Document) -> Node {
+    let still = shape(doc, shapes::rectangle(Rect::new(150.0, 20.0, 160.0, 80.0)), red(), Paint::None);
+    let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+    if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+        (*template, *children) = (true, vec![Arc::new(still)]);
+    }
+    sketch
+}
+
+/// A blur that a group on the layers, in a symbol or in a tile loses because its art is on both sides of a
+/// template layer is reported with the other raster effects left out. A hidden blur is not.
+#[test]
+fn a_raster_effect_lost_to_a_template_layer_is_reported() {
+    for (place, visible) in ["a layer", "a symbol", "a tile"].into_iter().flat_map(|place| [(place, true), (place, false)]) {
+        let mut doc = Document::new(200.0, 100.0);
+        let [below, above] = [20.0, 100.0].map(|x| shape(&mut doc, shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), red(), Paint::None));
+        let sketch = sketch_layer(&mut doc);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(sketch), Arc::new(above)]);
+        let blur = effect("blur.gaussian", serde_json::json!({"radius": 2}));
+        group.appearance.effects.push(vectorcraft_doc::Effect { visible, ..blur });
+        // An effect to apply in each place makes the export prepare the art there.
+        let mut moved = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+        moved.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+        let mut shown = Node::group(doc.alloc_id(), vec![Arc::new(moved), Arc::new(group)]);
+        if place == "a symbol" {
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Blurred".into(), art: Arc::new(shown) });
+            shown = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Blurred".into(), xf: Affine::IDENTITY });
+        } else if place == "a tile" {
+            shown = tiled(&mut doc, "Tile", shown);
+        }
+        doc.insert(doc.default_layer(), 0, shown).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == RASTER_FX), visible, "{place}, visible: {visible}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), "{place}, visible: {visible}: {:?}", out.warnings);
+    }
+}
+
+/// An instance with a color of its own in the tile of a pattern that nothing is painted with does not keep the
+/// art of its symbol from coming apart from a template layer, so the effect in the symbol moves that art. In a
+/// tile that is drawn, such an instance does.
+#[test]
+fn a_changed_instance_in_an_unused_tile_does_not_keep_a_symbol_whole() {
+    for drawn in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 80.0)), red(), Paint::None);
+        let sketch = sketch_layer(&mut doc);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(sketch), Arc::new(square)]);
+        group.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Sketched".into(), art: Arc::new(group) });
+        let [shown, mut changed] =
+            [(); 2].map(|()| Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketched".into(), xf: Affine::IDENTITY }));
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        changed.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path: vec![1], fill: Some(blue), ..Default::default() }];
+        let filled = tiled(&mut doc, "Tile", changed);
+        doc.insert(doc.default_layer(), 0, shown).unwrap();
+        if drawn {
+            doc.insert(doc.default_layer(), 0, filled).unwrap();
+        }
+        assert_eq!(overridden_symbols(&doc).contains("Sketched"), drawn, "the tile is drawn: {drawn}");
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), drawn, "the tile is drawn: {drawn}: {:?}", out.warnings);
+        if !drawn {
+            assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((60, 159)));
+        }
+    }
+}
+
 /// A compound path whose paths are all hidden still paints, and Crop Marks go around hidden members, so
 /// both count as art where hidden objects are left out. A plain group of hidden objects does not, and
 /// neither does one whose only effect is off.

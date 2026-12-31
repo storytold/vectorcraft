@@ -363,7 +363,7 @@ private editing data. VectorCraft:
   would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or
   strokes, strokes a plain line can't draw, dashes of
   more than 64 lengths, hidden fills or strokes, fills or strokes other than a color or, where every key object is a path or
-  compound path, a linear or radial gradient fill at least 1 pt long and wide, of up to 64 opaque stops that name no swatches and are
+  compound path, a linear or radial gradient fill with Classic interpolation, at least 1 pt long and wide, of up to 64 opaque stops that name no swatches and are
   at least 1% apart, without moved midpoints, spread or dither, in a Lab color
   or with transparency or effects of their own, effects, opacity masks), where one key object has a fill or stroke of no paint
   or a stroke of no width and another has one that draws, whose spine has more than one part, whose step count is

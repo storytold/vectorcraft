@@ -37,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
-use craft_geom::{FillRule, PathData};
+use craft_geom::{FillRule, PathData, Point};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::blend::{blend_expand, blend_matches, blend_spine, blend_steps, blend_steps_settled, member_pairs_of, pin_spine};
 use vectorcraft_doc::inks::map_node_colors;
@@ -53,7 +53,7 @@ use crate::import::{
     laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read,
 };
 
-pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, Fill to Stroke as Rings, or Blend Stroke Edges, blends that keep contour starts other than the ones the keys match best, blends with geometry effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths, groups and blends, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type in the art of a graph, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend of type or a blend that is written as its steps itself, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color or, where every key object is a path or compound path, a linear or radial gradient fill at least 1 pt long and wide, of up to 64 opaque stops that name no swatches and are at least 1% apart, without moved midpoints, spread or dither, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn (such as blends of gradients fitted to their objects at different angles), blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and blends that hold other blends or that make another number of steps at the reduced scale of a large canvas are written as their steps in the editing data for other apps";
+pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, Fill to Stroke as Rings, or Blend Stroke Edges, blends that keep contour starts other than the ones the keys match best, blends with geometry effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths, groups and blends, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type in the art of a graph, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend of type or a blend that is written as its steps itself, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color or, where every key object is a path or compound path, a linear or radial gradient fill with Classic interpolation, at least 1 pt long and wide, of up to 64 opaque stops that name no swatches and are at least 1% apart, without moved midpoints, spread or dither, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn (such as blends of gradients fitted to their objects at different angles), blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and blends that hold other blends or that make another number of steps at the reduced scale of a large canvas are written as their steps in the editing data for other apps";
 
 /// How far (pt) the lengths a blend counts its steps from may move when written (coordinates are
 /// written to 4 decimals and read back through art space) without changing a count.
@@ -265,7 +265,8 @@ impl Writer<'_> {
         let curved = part.is_some_and(|s| (0..s.segment_count()).any(|i| !s.segment_is_line(i)));
         let part = part.map(|sp| (PathData::single(sp.clone()), written.even_along_curves));
         let mut budget = self.blend_budget;
-        let read = blend_reads(keys, &ids, part.as_ref().map(|(path, even)| (path, *even)), &record, &drawn, self.canvas_scale, &mut budget)?;
+        let read = blend_reads(keys, &ids, part.as_ref().map(|(path, even)| (path, *even)), &record, &drawn, self.canvas_scale, &mut budget)
+            .filter(|read| gradients_read_back(keys, read, &drawn))?;
         let without_curve_spacing = |spec| BlendSpec { even_along_curves: false, ..spec };
         if read != written && (curved || without_curve_spacing(read.clone()) != without_curve_spacing(written)) {
             return None;
@@ -959,7 +960,7 @@ fn fill_gradient(i: &AppearanceItem) -> Option<&GradientPaint> {
     }
 }
 
-/// Is `g` a linear or radial gradient, neither dithered nor repeated, whose stops the data mixes as
+/// Is `g` a linear or radial gradient with Classic interpolation, neither dithered nor repeated, whose stops the data mixes as
 /// they are: opaque ones, at most [`MAX_KEY_STOPS`], in their order and at least [`MIN_STOP_GAP`]
 /// apart, with centered midpoints, that link to no swatch, in colors other than Lab?
 fn plain_gradient(g: &GradientPaint) -> bool {
@@ -987,6 +988,60 @@ fn place_gradient(n: &mut Node, doc: &Document) -> bool {
             g.geom.is_some_and(|at| at.length().is_finite() && at.length() >= MIN_KEY_GRADIENT && at.length() * at.aspect >= MIN_KEY_GRADIENT);
         sized && *curve_as_stops(&g.gradient, doc, false) == g.gradient
     })
+}
+
+/// How far apart, as a fraction of its length, a point can be along the gradients of a drawn step and of
+/// the step that the reader lays out: a tenth of [`MIN_STOP_GAP`].
+const GRADIENT_SHIFT: f64 = 0.001;
+/// How far apart the red, green and blue of two such gradients can be at a stop.
+const GRADIENT_COLOR: f32 = 0.02;
+
+/// Do the steps `drawn` have the gradient fills of those that the reader lays out from `keys` and `read`,
+/// all over each step? The reader compares the colors at some places only ([`blend_reads`]), and a narrow
+/// band of color can lie between them.
+fn gradients_read_back(keys: &[Arc<Node>], read: &BlendSpec, drawn: &[Node]) -> bool {
+    let graded = |n: &Node| n.appearance.items.iter().any(|i| fill_gradient(i).is_some());
+    if !drawn.iter().any(graded) {
+        return true;
+    }
+    let laid = blend_expand(keys, read);
+    laid.len() == drawn.len() && laid.iter().zip(drawn).all(|(a, b)| same_step_gradient(a, b))
+}
+
+/// Do steps `a` and `b` have the same gradient fill, or neither one?
+fn same_step_gradient(a: &Node, b: &Node) -> bool {
+    let gradient = |n: &Node| n.appearance.items.iter().find_map(fill_gradient).cloned();
+    match (gradient(a), gradient(b)) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.gradient.kind == y.gradient.kind && same_stops(&x, &y) && same_places(&along(&x, a), &along(&y, b)),
+        _ => false,
+    }
+}
+
+/// Do `a` and `b` have the same colors at each stop of either? Both mix evenly between their stops, so
+/// they have the same ones between them too.
+fn same_stops(a: &GradientPaint, b: &GradientPaint) -> bool {
+    let (x, y) = (a.gradient.sampler_keep_model(), b.gradient.sampler_keep_model());
+    a.gradient.stops.iter().chain(&b.gradient.stops).all(|s| {
+        let ((x, x_opacity), (y, y_opacity)) = (x(s.offset), y(s.offset));
+        let near = |a: f32, b: f32| (a - b).abs() <= GRADIENT_COLOR;
+        near(x_opacity, y_opacity) && x.to_rgb().iter().zip(y.to_rgb()).all(|(x, y)| near(*x, y))
+    })
+}
+
+/// How far along `g`, the linear or radial gradient fill of `n`, the corners of `n`'s bounds, the middles of
+/// their sides and their center are. The nine places tell a linear gradient's position, and a radial one's,
+/// from any other. Empty without bounds.
+fn along(g: &GradientPaint, n: &Node) -> Vec<f64> {
+    let Some(bounds) = n.geometric_bounds() else { return vec![] };
+    let at = g.resolve(bounds);
+    let places = [0.0, 0.5, 1.0].map(|x| [0.0, 0.5, 1.0].map(|y| Point::new(bounds.x0 + bounds.width() * x, bounds.y0 + bounds.height() * y)));
+    places.as_flattened().iter().map(|p| at.param_at(g.gradient.kind, *p)).collect()
+}
+
+/// Are the places `a` and `b` that [`along`] gives the same, but for [`GRADIENT_SHIFT`]?
+fn same_places(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= GRADIENT_SHIFT)
 }
 
 #[cfg(test)]

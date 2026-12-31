@@ -11746,6 +11746,28 @@ fn tiles_that_only_one_layer_has_written_are_baked() {
     }
 }
 
+/// With room for one distorted Repeater, a hidden one in a tile takes nothing from the shown one beside it
+/// where the export writes hidden objects only in a layer that does not show the tile. Where that layer shows
+/// the tile too, the hidden one, which comes first, takes the room.
+#[test]
+fn a_hidden_repeater_in_a_tile_is_charged_only_where_a_layer_has_it_written() {
+    for shown in [false, true] {
+        let mut d = doc_with(patterned(700, "Tile"));
+        let layer = d.add_layer(None);
+        if shown {
+            d.insert(Some(layer), 0, patterned(701, "Tile")).unwrap();
+        }
+        d.node_mut(layer).unwrap().visible = false;
+        let hidden = Node { visible: false, ..distorted_repeater(900) };
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(hidden), Arc::new(distorted_repeater(910))]));
+        let room = repeater_cost(&d, &distorted_repeater(910));
+        let written = |l: &Node| WrittenLayers { hidden: !l.visible, hidden_objects: !l.visible, ..ALL };
+        let out = with_repeater_allowance(room, || bake_document_placing_symbols_by_layer(&d, true, &written)).unwrap();
+        let live: Vec<bool> = out.patterns[0].art.iter().map(|n| matches!(n.kind, NodeKind::Repeat(_))).collect();
+        assert_eq!(live, [!shown, shown], "in the hidden layer: {shown}");
+    }
+}
+
 /// The size of a file counts the copies in what shows: a hidden clip group and a pattern tile count only
 /// for the rest. A Repeat without instances counts its source, which a crop can show.
 #[test]

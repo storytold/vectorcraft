@@ -46005,13 +46005,13 @@ fn blends_of_gradient_fills_come_back_live() {
 
 /// A blend with one step between two squares with one gradient fill comes back live, also with 64
 /// stops. It is written as its steps where the gradient has 65 stops, a stop linked to a swatch, a
-/// midpoint off center, repeats, is dithered, or is half a point long or half a point across. So are
+/// midpoint off center, Perceptual interpolation, repeats, is dithered, or is half a point long or half a point across. So are
 /// blends of a square with a gradient and a group, and of gradients that fit their objects where the
 /// step's own fit is not halfway between them: at two angles, a linear one and a radial one, and radial
 /// ones on objects of other proportions.
 #[test]
 fn blends_of_gradient_fills_past_the_limits_are_written_as_their_steps() {
-    use vectorcraft_color::gradient::{GradientGeom, GradientSpread};
+    use vectorcraft_color::gradient::{GradientGeom, GradientMethod, GradientSpread};
     type Change = fn(&mut GradientPaint);
     fn stops(count: u8) -> Vec<GradientStop> {
         (0..count)
@@ -46041,6 +46041,7 @@ fn blends_of_gradient_fills_past_the_limits_are_written_as_their_steps() {
         ("a midpoint off center", |g| g.gradient.stops[0].midpoint = 0.3),
         ("a gradient that repeats", |g| (g.gradient.spread, g.gradient.repeats) = (GradientSpread::Repeat, 3)),
         ("a dithered gradient", |g| g.gradient.dither = true),
+        ("a gradient with Perceptual interpolation", |g| g.gradient.method = GradientMethod::Perceptual),
         ("a gradient half a point long", |g| g.geom = placed(0.5, 1.0)),
         ("a radial gradient half a point across", |g| (g.gradient.kind, g.geom) = (GradientKind::Radial, placed(10.0, 0.05))),
     ];
@@ -46076,6 +46077,27 @@ fn blends_of_gradient_fills_past_the_limits_are_written_as_their_steps() {
         let keys = boxes.map(|at| filled(doc, at, red_to_blue(GradientKind::Radial)));
         blend_of(doc, keys.into(), one())
     });
+}
+
+/// A blend of two squares whose fitted gradients are black but for a narrow white band is written as its
+/// steps when they are at two angles, where the band of the middle step moves, though none of the places at
+/// which the reader compares colors is in it. It comes back live when they are at one angle.
+#[test]
+fn a_narrow_color_band_that_moves_in_the_steps_keeps_a_blend_from_being_live() {
+    let (black, white) = (Color::rgb(0.0, 0.0, 0.0), Color::rgb(1.0, 1.0, 1.0));
+    let band = [(0.0, black), (0.32, black), (0.37, white), (0.42, black), (1.0, black)];
+    for (what, angle) in [("live", 0.0), ("a narrow band at two angles", 90.0)] {
+        written_as_steps(what, &|doc: &mut Document| {
+            let stops = band.iter().map(|&(offset, color)| GradientStop::new(offset, color)).collect();
+            let first = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+            let second = GradientPaint { angle, ..first.clone() };
+            let keys = [(20.0, first), (120.0, second)].map(|(x, g)| {
+                let look = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+                Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0)), look))
+            });
+            blend_of(doc, keys.into(), BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() })
+        });
+    }
 }
 
 /// Blends the reader wouldn't read back as they are are written as their steps with a warning, as

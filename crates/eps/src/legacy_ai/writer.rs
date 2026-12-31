@@ -500,7 +500,7 @@ impl<'a> Writer<'a> {
     /// Warn when `n` or a fill or stroke of it has a raster effect that draws something: the file holds
     /// `n` without it. The effects of the document's own objects are images by then where they fit, but
     /// those in the art of live objects are not.
-    fn note_raster_effects(&mut self, n: &Node) {
+    pub(super) fn note_raster_effects(&mut self, n: &Node) {
         // Asked until the first warning: it can take the art of brushes.
         if !self.warnings.iter().any(|w| w == RASTER_FX) && self.has_raster_effects(n) {
             self.warn(RASTER_FX);
