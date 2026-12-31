@@ -38,13 +38,14 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::blend::{blend_expand, blend_matches, blend_spine, blend_steps, blend_steps_settled, member_pairs_of, pin_spine};
 use vectorcraft_doc::inks::map_node_colors;
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer, TextKind, TextObject};
+use vectorcraft_doc::{AppearanceItem, ColorMode, Document, FillLayer, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer, TextKind, TextObject};
 
+use super::paints::curve_as_stops;
 use super::{MAX_NEST, Writer, Xy, clip_path, hide, paint_objects_in, texts};
 use crate::ai_ops;
 use crate::import::{
@@ -52,7 +53,7 @@ use crate::import::{
     laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read,
 };
 
-pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, Fill to Stroke as Rings, or Blend Stroke Edges, blends that keep contour starts other than the ones the keys match best, blends with geometry effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths, groups and blends, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type in the art of a graph, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend of type or a blend that is written as its steps itself, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and blends that hold other blends or that make another number of steps at the reduced scale of a large canvas are written as their steps in the editing data for other apps";
+pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, Fill to Stroke as Rings, or Blend Stroke Edges, blends that keep contour starts other than the ones the keys match best, blends with geometry effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths, groups and blends, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type in the art of a graph, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend of type or a blend that is written as its steps itself, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color or, where every key object is a path or compound path, a linear or radial gradient fill at least 1 pt long and wide, of up to 64 opaque stops at least 1% apart, without swatches, moved midpoints, spread or dither, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and blends that hold other blends or that make another number of steps at the reduced scale of a large canvas are written as their steps in the editing data for other apps";
 
 /// How far (pt) the lengths a blend counts its steps from may move when written (coordinates are
 /// written to 4 decimals and read back through art space) without changing a count.
@@ -160,17 +161,12 @@ impl Writer<'_> {
         // colors as written, which is what it lays the steps out from.
         let given = keys;
         let mut inner = HashMap::new();
-        let mut keys: Vec<Arc<Node>> = given.iter().map(|k| self.colors_as_written(type_as_read(k))).collect();
+        let mut keys = self.keys_as_written(given)?;
         for (k, given) in keys.iter_mut().zip(given).filter(|(k, _)| holds_blend(k)) {
             self.plan_inner_blends(k, given, &mut inner)?;
         }
         let nested = !inner.is_empty();
         let keys = &keys;
-        // A fill or stroke the editing copy leaves out is read back as none at all, and the steps
-        // blend from it to another key's otherwise.
-        if left_out_against_drawn(keys) {
-            return None;
-        }
         // The spine written: a replaced spine (no key anchors) with an anchor where each key sits, a
         // spine edited on the canvas with its keys' anchors moved onto them.
         let spec: &BlendSpec = spec;
@@ -288,6 +284,18 @@ impl Writer<'_> {
         self.blend_budget = budget;
         let read = NodeKind::Blend { children: keys.clone(), spec: Box::new(read) };
         Some(LiveBlend { keys: given.clone(), ids, spine: part, record, steps, copies, read, inner })
+    }
+
+    /// Key objects `given` with their type as the reader makes it, their colors as written and their
+    /// gradients placed as the data holds them. `None` when a gradient would read back otherwise, or
+    /// is blended with another key object than a path or compound path.
+    fn keys_as_written(&self, given: &[Arc<Node>]) -> Option<Vec<Arc<Node>>> {
+        let mut keys: Vec<Arc<Node>> = given.iter().map(|k| self.colors_as_written(type_as_read(k))).collect();
+        let graded = keys.iter().any(|k| k.appearance.items.iter().any(|i| fill_gradient(i).is_some()));
+        let held = !graded || keys.iter_mut().all(|k| is_shape(k) && place_gradient(Arc::make_mut(k), self.doc));
+        // A fill or stroke the editing copy leaves out is read back as none at all, and the steps
+        // blend from it to another key's otherwise.
+        (held && !left_out_against_drawn(&keys)).then_some(keys)
     }
 
     /// Plan each blend in key object `k` ([`Self::plan_blend`]) into `inner` and make it the blend
@@ -883,8 +891,10 @@ fn left_out_against_drawn(keys: &[Arc<Node>]) -> bool {
 /// [`Writer::plan_blend`] can write them live) and clipping groups that clip by a shown path or
 /// compound path, without effects or opacity masks, each with at most one fill and one plain stroke
 /// over it (a line the data draws as it is), each fill and stroke shown, in a color other than Lab
-/// or none, opaque in the normal blending mode? (A group's own fills and strokes are baked into art
-/// of their own, and such blends aren't [`unbaked_blends`].)
+/// or none, or the fill of a key that is itself a path or compound path in a gradient the data holds
+/// ([`plain_gradient`]; the reader compares those of a group's members by their outlines alone),
+/// opaque in the normal blending mode? (A group's own fills and strokes are baked into art of their
+/// own, and such blends aren't [`unbaked_blends`].)
 fn plain_key(k: &Node) -> bool {
     let mut plain = true;
     k.walk(&mut |n| {
@@ -908,9 +918,11 @@ fn plain_key(k: &Node) -> bool {
         let fills = items.iter().filter(|i| matches!(i, AppearanceItem::Fill(_))).count();
         let strokes = items.iter().filter(|i| matches!(i, AppearanceItem::Stroke(_))).count();
         let order = !matches!(items.as_slice(), [AppearanceItem::Stroke(_), AppearanceItem::Fill(_)]);
+        let own = std::ptr::eq(n, k) && is_shape(n);
+        let graded = |i: &AppearanceItem| own && fill_gradient(i).is_some_and(plain_gradient);
         let quiet = items.iter().all(|i| {
             i.visible()
-                && matches!(i.paint(), Paint::Solid { .. } | Paint::None)
+                && (matches!(i.paint(), Paint::Solid { .. } | Paint::None) || graded(i))
                 // A color that names no global or spot swatch is written in RGB, so a Lab color
                 // would come back as another.
                 && !matches!(i.paint(), Paint::Solid { color: Color::Lab { .. }, .. })
@@ -922,6 +934,59 @@ fn plain_key(k: &Node) -> bool {
         plain &= kind && fills <= 1 && strokes <= 1 && order && quiet && n.appearance.effects.is_empty() && n.extras().mask.is_none();
     });
     plain
+}
+
+/// The most stops a gradient of a key object has in a blend written live. A step between two
+/// gradients has a stop at each stop of both at most, which the reader still reads
+/// ([`crate::import::MAX_GRADIENT_STOPS`]).
+const MAX_KEY_STOPS: usize = crate::import::MAX_GRADIENT_STOPS / 4;
+/// How far apart, along the gradient, its stops are at least there, and how long (pt) the gradient is
+/// at least, and across it a radial one. The reader compares the colors at some places of each step,
+/// and a gradient that changes color more abruptly can have another color there once its numbers are
+/// rounded.
+const MIN_STOP_GAP: f32 = 0.01;
+const MIN_KEY_GRADIENT: f64 = 1.0;
+
+fn is_shape(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+}
+
+/// The gradient of fill `i`; `None` for a stroke and for another paint.
+fn fill_gradient(i: &AppearanceItem) -> Option<&GradientPaint> {
+    match i {
+        AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => Some(g),
+        _ => None,
+    }
+}
+
+/// Is `g` a linear or radial gradient, neither dithered nor repeated, whose stops the data mixes as
+/// they are: opaque ones, at most [`MAX_KEY_STOPS`], in their order and at least [`MIN_STOP_GAP`]
+/// apart, with centered midpoints, that link to no swatch, in colors other than Lab?
+fn plain_gradient(g: &GradientPaint) -> bool {
+    let g = &g.gradient;
+    let plain = |s: &GradientStop| s.opacity >= 1.0 && s.swatch.is_none() && s.plates.is_none() && !matches!(s.color, Color::Lab { .. });
+    matches!(g.kind, GradientKind::Linear | GradientKind::Radial)
+        && g.method.is_classic()
+        && !g.is_spread()
+        && !g.dither
+        && !g.moves_midpoints()
+        && g.stops.windows(2).all(|w| w[1].offset - w[0].offset >= MIN_STOP_GAP)
+        && (1..=MAX_KEY_STOPS).contains(&g.stops.len())
+        && g.stops.iter().all(plain)
+}
+
+/// Fix the gradient fill of path or compound path `n`, if it has one, to its place on `n`'s bounds, as
+/// the data holds it. False when the data would hold it with other stops, or when it is shorter or
+/// narrower than [`MIN_KEY_GRADIENT`].
+fn place_gradient(n: &mut Node, doc: &Document) -> bool {
+    let Some(bounds) = n.geometric_bounds() else { return false };
+    n.appearance.items.iter_mut().all(|i| {
+        let AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) = i else { return true };
+        g.pin(bounds);
+        let sized =
+            g.geom.is_some_and(|at| at.length().is_finite() && at.length() >= MIN_KEY_GRADIENT && at.length() * at.aspect >= MIN_KEY_GRADIENT);
+        sized && *curve_as_stops(&g.gradient, doc, false) == g.gradient
+    })
 }
 
 #[cfg(test)]

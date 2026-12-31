@@ -45882,6 +45882,74 @@ fn blends_write_the_same_bytes_again() {
     assert_eq!(again.len(), first.len());
 }
 
+/// Blends whose key objects have linear or radial gradient fills are written live without the warning
+/// for blends, and their steps have the same bounds and the same colors once they are read back: two
+/// gradients, a gradient and a color, gradients along a spine that turns the steps, and those of a
+/// compound path.
+#[test]
+fn blends_of_gradient_fills_come_back_live() {
+    // GUARDS: a blend with a gradient fill in a key object opened as its steps.
+    let (red, green, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let two = |kind: GradientKind, from: Color, to: Color| gradient_paint(ramp(kind, &[(0.0, from, 1.0, 0.5), (1.0, to, 1.0, 0.5)]), None, None);
+    let mut doc = Document::new(400.0, 400.0);
+    let filled = |doc: &mut Document, x: f64, y: f64, paint: Paint| {
+        let mut n = (*key_square(doc, x, y, 20.0, red)).clone();
+        n.appearance.set_fill(paint);
+        Arc::new(n)
+    };
+    let three = || BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() };
+    let linear = vec![
+        filled(&mut doc, 20.0, 20.0, two(GradientKind::Linear, red, blue)),
+        filled(&mut doc, 220.0, 20.0, two(GradientKind::Linear, green, red)),
+    ];
+    let mixed = vec![filled(&mut doc, 20.0, 80.0, two(GradientKind::Radial, blue, green)), filled(&mut doc, 220.0, 80.0, solid(red))];
+    let turned = vec![
+        filled(&mut doc, 20.0, 140.0, two(GradientKind::Linear, red, blue)),
+        filled(&mut doc, 220.0, 340.0, two(GradientKind::Linear, green, blue)),
+    ];
+    let rings = [20.0, 220.0].map(|x| {
+        let mut n = ring(&mut doc, Appearance::basic(two(GradientKind::Linear, green, blue), Paint::None, 0.0));
+        n.transform(Affine::translate((x, 100.0)), false);
+        Arc::new(n)
+    });
+    let along = BlendSpec { orientation: BlendOrientation::AlignToPath, ..three() };
+    for (what, keys, spec) in [("linear", linear, three()), ("mixed", mixed, three()), ("turned", turned, along), ("rings", rings.to_vec(), three())]
+    {
+        let n = named(blend_of(&mut doc, keys, spec), what);
+        put(&mut doc, n);
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::BLENDS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let (ours, theirs) = (blends_in(&doc), blends_in(&back));
+    assert_eq!(theirs.len(), 4, "{:#?}", lines(&back));
+    // The colors at a few uneven places of each step's bounds.
+    let colors = |n: &Node| {
+        let b = n.geometric_bounds().unwrap();
+        let at = [(0.1, 0.2), (0.6, 0.1), (0.4, 0.7), (0.9, 0.8)].map(|(x, y)| kurbo::Point::new(b.x0 + b.width() * x, b.y0 + b.height() * y));
+        match n.appearance.fill_paint() {
+            Paint::Gradient(g) => g.colors_at(b, &at).unwrap().iter().map(|(c, _)| c.to_rgb()).collect(),
+            Paint::Solid { color, .. } => vec![color.to_rgb()],
+            other => panic!("{other:?}"),
+        }
+    };
+    for (a, b) in ours.iter().zip(&theirs) {
+        let steps = |n: &Node| match &n.kind {
+            NodeKind::Blend { children, spec } => vectorcraft_doc::blend::blend_expand(children, spec),
+            other => panic!("{other:?}"),
+        };
+        let what = format!("{:?}", a.name);
+        let (want, got) = (steps(a), steps(b));
+        assert_same_objects(&got, &want, &what);
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            let (g, w) = (colors(g), colors(w));
+            assert_eq!(g.len(), w.len(), "{what}, object {i}");
+            let near = g.as_flattened().iter().zip(w.as_flattened()).all(|(x, y)| (x - y).abs() <= 0.02);
+            assert!(near, "{what}, object {i}: {g:?} for {w:?}");
+        }
+    }
+}
+
 /// Blends the reader wouldn't read back as they are are written as their steps with a warning, as
 /// many as the PDF part draws, each where it draws it. Each is changed from a blend that comes back
 /// live by one thing: easing, a color shift, Fill to Stroke as Rings, Blend Stroke Edges, start points, a kept contour
@@ -45899,11 +45967,11 @@ fn blends_write_the_same_bytes_again() {
 /// each alone or in a group, with a step that has the clipping group with the path's fill (with no
 /// such step, they come back live); a hidden key; a key that is a blend with easing or a blend of
 /// type, and keys that are blends whose copy in a step has a step count on the edge of rounding (a key
-/// that is another blend comes back live); keys with gradient fills
-/// (whose steps the reader can't compare); more than 62 keys; a spine of two parts; and step counts
-/// on the edge of rounding (Smooth Color of one color with
-/// edges four and a half key widths apart, Specified Distance of two and a half steps, and 0.03 pt
-/// past them on a spine of 200 segments). Smooth Color of one color with edges five key widths
+/// that is another blend comes back live); group keys with gradient fills in them; keys with a
+/// gradient fill of which a stop isn't opaque or two stops are at one place; more than 62 keys; a spine
+/// of two parts; and step counts on the edge of rounding (Smooth Color of one color with edges four and
+/// a half key widths apart, Specified Distance of two and a half steps, and 0.03 pt past them on a spine
+/// of 200 segments). Smooth Color of one color with edges five key widths
 /// apart comes back live, and so does that Specified Distance blend on a spine of two segments.
 #[test]
 fn blends_the_reader_cant_read_are_written_as_their_steps() {
@@ -46079,9 +46147,38 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
             })),
         ),
         (
-            "gradient keys",
+            "group keys whose members have gradients that turn",
             Box::new(with_keys(|doc| {
-                let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+                let stops = [(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)];
+                [(20.0, 0.0), (120.0, 90.0)]
+                    .map(|(x, angle)| {
+                        let mut n = (*key_square(doc, x, 20.0, 20.0, Color::BLACK)).clone();
+                        let turned = GradientPaint { angle, ..GradientPaint::new(ramp(GradientKind::Linear, &stops)) };
+                        n.appearance.set_fill(Paint::Gradient(Box::new(turned)));
+                        Arc::new(group(doc, vec![n], false))
+                    })
+                    .to_vec()
+            })),
+        ),
+        (
+            "keys with a hard edge between two colors",
+            Box::new(with_keys(|doc| {
+                let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+                let stops = [(0.0, red, 1.0, 0.5), (0.46, red, 1.0, 0.5), (0.46, blue, 1.0, 0.5), (1.0, blue, 1.0, 0.5)];
+                [20.0, 120.0]
+                    .map(|x| {
+                        let mut n = (*key_square(doc, x, 20.0, 20.0, Color::BLACK)).clone();
+                        n.appearance.set_fill(gradient_paint(ramp(GradientKind::Linear, &stops), None, None));
+                        Arc::new(n)
+                    })
+                    .to_vec()
+            })),
+        ),
+        (
+            "key with a half-opaque gradient stop",
+            Box::new(with_keys(|doc| {
+                let faded = GradientStop { opacity: 0.5, ..GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0)) };
+                let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), faded];
                 let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
                 let mut a = (*key_square(doc, 20.0, 20.0, 20.0, Color::gray(0.0))).clone();
                 a.appearance = Appearance::basic(grad, Paint::None, 0.0).into();
