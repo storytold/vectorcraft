@@ -10,6 +10,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeKind};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with_catalog};
 
+use crate::tests_import_fidelity::stream;
 use crate::*;
 
 const RED: Color = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
@@ -138,21 +139,34 @@ fn a_clipping_layer_in_a_clipping_layer_opens_clipping_too() {
 /// and `/MC2`, listed as `order`, where `{0}`, `{1}` and `{2}` stand for them. The state `/Half` halves
 /// the opacity of the form `/Outline`, a transparency group that strokes [`TRIANGLE`] in green.
 fn page_document(content: &str, order: &str) -> Document {
+    page_with_groups(content, order, "")
+}
+
+/// [`page_document`] where `/Knockout` is a knockout group that draws `/Plain` alone, a transparency group
+/// that draws `plain`.
+fn page_with_groups(content: &str, order: &str, plain: &str) -> Document {
     let refs = [0, 1, 2].map(|i| format!("{} 0 R", first_extra(1) + i));
     let order = refs.iter().enumerate().fold(order.to_string(), |s, (i, r)| s.replace(&format!("{{{i}}}"), r));
     let objs = ["P", "A", "B"].map(|name| format!("<< /Type /OCG /Name ({name}) >>"));
     let shading = "/Shading << /Sh << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] \
                    /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>";
-    let states = format!("/ExtGState << /Half << /ca 0.5 >> >> /XObject << /Outline {} 0 R >>", first_extra(1) + 3);
+    let [outline, knockout, plain_group] = [3, 4, 5].map(|i| format!("{} 0 R", first_extra(1) + i));
+    let forms = format!("/Outline {outline} /Knockout {knockout} /Plain {plain_group}");
+    let states = format!("/ExtGState << /Half << /ca 0.5 >> >> /XObject << {forms} >>");
     let resources = format!("/Properties << /MC0 {} /MC1 {} /MC2 {} >> {shading} {states}", refs[0], refs[1], refs[2]);
     let drawn = format!("0 1 0 RG {TRIANGLE} S");
     let outline = format!(
         "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> /Length {} >>\nstream\n{drawn}\nendstream",
         drawn.len()
     );
+    let group = |flags: &str, content: &str| {
+        let dict = format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency {flags} >>");
+        stream(&format!("{dict} /Resources << {resources} >>"), content)
+    };
+    let (knockout, plain) = (group("/K true", "/Plain Do"), group("", plain));
     let catalog = format!("/OCProperties << /OCGs [{}] /D << /Order {order} >> >> ", refs.join(" "));
     let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, content) };
-    import(&pdf_with_catalog(&[page], &[&objs[0], &objs[1], &objs[2], &outline], &catalog, None)).unwrap()
+    import(&pdf_with_catalog(&[page], &[&objs[0], &objs[1], &objs[2], &outline, &knockout, &plain], &catalog, None)).unwrap()
 }
 
 /// The rows of [`page_document`].
@@ -176,6 +190,21 @@ fn one_clip_round_the_sublayers_of_a_layer_is_its_clipping_path() {
     assert_eq!(opened(&format!("{CLIP} {RED_ON_A} {BLUE_ON_B} Q"), SUBLAYERS), expected, "outside every layer");
     let stroked = opened(&format!("/OC /MC0 BDC {CLIP} {RED_ON_A} {BLUE_ON_B} Q 0 1 0 RG {TRIANGLE} S EMC"), SUBLAYERS);
     assert_eq!(stroked, ["0 P clipping", "1 clip -/green", "1 A", "2 red/-", "1 B", "2 blue/-"], "with a stroke over it");
+}
+
+/// A knockout group that holds one plain group, whose see-through objects overlap, adds nothing to the page and
+/// goes. A clip of its layer round the art of one sublayer or of two is the clipping path of the layer too.
+#[test]
+fn a_clip_of_a_knockout_group_that_goes_is_the_clipping_path_of_its_layer() {
+    let both_on_a = "/OC /MC1 BDC 1 0 0 rg 10 5 30 30 re f 0 0 1 rg 30 5 30 30 re f EMC";
+    let blue_on_b = "/OC /MC2 BDC 0 0 1 rg 30 5 30 30 re f EMC";
+    let one = ["0 P clipping", "1 clip -/-", "1 A", "2 red/-", "2 blue/-"];
+    let two = ["0 P clipping", "1 clip -/-", "1 A", "2 red/-", "1 B", "2 blue/-"];
+    for (art, order, expected) in [(both_on_a.to_string(), "[{0} [{1}]]", &one[..]), (format!("{RED_ON_A} {blue_on_b}"), SUBLAYERS, &two[..])] {
+        let plain = format!("/Half gs {CLIP} {art} Q");
+        let d = page_with_groups("/OC /MC0 BDC /Knockout Do EMC", order, &plain);
+        assert_eq!(layer_rows(&d), expected, "{art}");
+    }
 }
 
 /// A layer with a sublayer between its own overlapping art, in one clip round all of it, opens clipping
