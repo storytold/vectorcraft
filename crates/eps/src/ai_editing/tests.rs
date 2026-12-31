@@ -45122,7 +45122,8 @@ fn blends_in(doc: &Document) -> Vec<Arc<Node>> {
 }
 
 /// Do the objects `got` lay out as `want` do: as many, each one's bounds within 0.01 pt and its
-/// first fill's color within 0.002 a channel, and a group's members the same way?
+/// first fill's color within 0.002 a channel, and a group's members the same way? The members of a compound
+/// path are compared with its paint, which they are drawn with: one that they hold themselves is not drawn.
 fn assert_same_objects(got: &[Node], want: &[Node], what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: how many");
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
@@ -45139,7 +45140,13 @@ fn assert_same_objects(got: &[Node], want: &[Node], what: &str) {
             (Some(a), Some(b)) => assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 0.002), "{what}, object {i}: {a:?} for {b:?}"),
             (a, b) => assert_eq!(a, b, "{what}, object {i}"),
         }
-        let members = |n: &Node| n.children().map(|c| c.iter().map(|m| (**m).clone()).collect::<Vec<Node>>()).unwrap_or_default();
+        let members = |n: &Node| {
+            let mut members: Vec<Node> = n.children().into_iter().flatten().map(|m| (**m).clone()).collect();
+            if matches!(n.kind, NodeKind::Compound { .. }) {
+                members.iter_mut().for_each(|m| m.appearance = n.appearance.clone());
+            }
+            members
+        };
         assert_same_objects(&members(g), &members(w), &format!("{what}, object {i}"));
     }
 }
@@ -45910,7 +45917,8 @@ fn blends_write_the_same_bytes_again() {
 /// Blends whose key objects have linear or radial gradient fills are written live without the warning
 /// for blends, and their steps have the same bounds and the same colors once they are read back: two
 /// gradients, a gradient and a color, gradients along a bent spine that turns the steps and the
-/// gradients on them, and those of a compound path.
+/// gradients on them, those of a compound path, and a linear and a radial gradient fitted to keys of other
+/// proportions, which the steps switch between halfway.
 #[test]
 fn blends_of_gradient_fills_come_back_live() {
     // GUARDS: a blend with a gradient fill in a key object opened as its steps.
@@ -45937,6 +45945,11 @@ fn blends_of_gradient_fills_come_back_live() {
         n.transform(Affine::translate((x, 100.0)), false);
         Arc::new(n)
     });
+    let tall = Appearance::basic(two(GradientKind::Radial, green, blue), Paint::None, 0.0);
+    let kinds = vec![
+        filled(&mut doc, 20.0, 250.0, two(GradientKind::Linear, red, blue)),
+        Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(220.0, 250.0, 240.0, 290.0)), tall)),
+    ];
     // From the first key 150 pt to the right, then down to the last one. The middle step, half way
     // along, is on the second part.
     let bent = [(30.0, 150.0), (180.0, 150.0), (230.0, 350.0)].map(|(x, y)| craft_geom::Point::new(x, y));
@@ -45946,8 +45959,13 @@ fn blends_of_gradient_fills_come_back_live() {
         key_anchors: vec![0, 2],
         ..three()
     };
-    for (what, keys, spec) in [("linear", linear, three()), ("mixed", mixed, three()), ("turned", turned, along), ("rings", rings.to_vec(), three())]
-    {
+    for (what, keys, spec) in [
+        ("linear", linear, three()),
+        ("mixed", mixed, three()),
+        ("turned", turned, along),
+        ("rings", rings.to_vec(), three()),
+        ("kinds", kinds, three()),
+    ] {
         let n = named(blend_of(&mut doc, keys, spec), what);
         put(&mut doc, n);
     }
@@ -45955,7 +45973,7 @@ fn blends_of_gradient_fills_come_back_live() {
     assert!(!out.warnings.iter().any(|w| w == writer::BLENDS), "{:?}", out.warnings);
     let back = read_back(&doc);
     let (ours, theirs) = (blends_in(&doc), blends_in(&back));
-    assert_eq!(theirs.len(), 4, "{:#?}", lines(&back));
+    assert_eq!(theirs.len(), 5, "{:#?}", lines(&back));
     // The colors at a few uneven places of each step's bounds.
     let colors = |n: &Node| {
         let b = n.geometric_bounds().unwrap();
@@ -45982,6 +46000,16 @@ fn blends_of_gradient_fills_come_back_live() {
         let turn = angle(&laid[2]) - angle(&laid[0]);
         assert!((turn + down).abs() < 0.1, "{whose}: {turn} degrees");
     }
+    // The steps of the last blend are linear before the middle one and radial from it on.
+    let kind = |n: &Node| match n.appearance.fill_paint() {
+        Paint::Gradient(g) => g.gradient.kind,
+        other => panic!("{other:?}"),
+    };
+    for (whose, n) in [("drawn", &ours[4]), ("read", &theirs[4])] {
+        let laid: Vec<GradientKind> = steps(n).iter().map(kind).collect();
+        let (linear, radial) = (GradientKind::Linear, GradientKind::Radial);
+        assert_eq!(laid, [linear, linear, radial, radial, radial], "{whose}");
+    }
     for (a, b) in ours.iter().zip(&theirs) {
         let what = format!("{:?}", a.name);
         let (want, got) = (steps(a), steps(b));
@@ -45996,11 +46024,12 @@ fn blends_of_gradient_fills_come_back_live() {
 }
 
 /// A blend with one step between two squares with one gradient fill comes back live, also with 64
-/// stops. It is written as its steps where the gradient has 65 stops, a stop linked to a swatch, a
-/// midpoint off center, Perceptual interpolation, repeats, is dithered, or is half a point long or half a point across. So are
-/// blends of a square with a gradient and a group, and of gradients that fit their objects where the
-/// step's own fit is not halfway between them: at two angles, a linear one and a radial one, and radial
-/// ones on objects of other proportions.
+/// stops, and so does one between a fitted linear and a fitted radial gradient, whose step has one of the
+/// two, fitted to it. It is written as its steps where the gradient has 65 stops, a stop linked to a swatch,
+/// a midpoint off center, Perceptual interpolation, repeats, is dithered, or is half a point long or half a
+/// point across. So are blends of a square with a gradient and a group, and of gradients of one kind that
+/// fit their objects where the step's own fit is not halfway between them: at two angles, and radial ones
+/// on objects of other proportions.
 #[test]
 fn blends_of_gradient_fills_past_the_limits_are_written_as_their_steps() {
     use vectorcraft_color::gradient::{GradientGeom, GradientMethod, GradientSpread};
@@ -46059,7 +46088,8 @@ fn blends_of_gradient_fills_past_the_limits_are_written_as_their_steps() {
         let keys = vec![filled(doc, squares[0], red_to_blue(GradientKind::Linear)), filled(doc, squares[1], upright)];
         blend_of(doc, keys, one())
     });
-    written_as_steps("a fitted linear and a fitted radial gradient", &|doc: &mut Document| {
+    // Gradients of two kinds don't mix: the steps switch between them halfway.
+    written_as_steps("live", &|doc: &mut Document| {
         let kinds = [GradientKind::Linear, GradientKind::Radial];
         let keys = vec![filled(doc, squares[0], red_to_blue(kinds[0])), filled(doc, squares[1], red_to_blue(kinds[1]))];
         blend_of(doc, keys, one())
