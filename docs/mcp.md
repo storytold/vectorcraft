@@ -25492,14 +25492,18 @@ tab can take such a tab for gone; when it resumes, its next heartbeat or recover
 again. Several apps running at once (agents' instances included) never see each other's copies as crash leftovers,
 and an area being restored or discarded is held, so two apps launched together never both take it.
 
-`file.recovery.list` → `{copies: [{file, title, path, format, saved, open, running}], location}` (`open`: the copy of a
-document open here; `running`: kept by another VectorCraft that is running). `file.recovery.restore {file?}` opens
-copies left behind (default: all) as `"<name> [Recovered]"`: modified, and Save asks where to save them (suggesting
-their original file); the copy moves into this app's area. When cancellation stops a batch after at
-least one copy opens, the engine result lists those copies with `"cancelled": true`. An MCP request
-canceled by the client gets no reply. With `--connect`, cancellation while waiting for the app's
-reply drops the connection, and the restore can finish in the app. Check `file.recovery.list` and
-the open documents to see which copies were restored. `file.recovery.discard {file?}` deletes the
+`file.recovery.list` → `{copies: [{file, title, path, format, saved, open, running, copyOnly}], location}` (`open`: the
+copy of a document open here; `running`: kept by another VectorCraft that is running; `copyOnly`: a draft that Restore
+copies and Discard leaves). `file.recovery.restore {file?}` opens
+copies left behind (default: all) as `"<name> [Recovered]"`. `<name>` is the document's name when the copy was written,
+without a file extension or a mark the tab added. A copy without details keeps its stored title, with any known
+file extension removed. If it has no title, it uses its file name in the store. Restored documents open as modified.
+Save asks where to save them and suggests the original file when available. The draft moves into this app's area.
+A `copyOnly` draft is copied into this app's area and stays in its source area. It opens without its original file as
+a save target. When cancellation stops a batch after at least one copy opens, the engine result lists those copies
+with `"cancelled": true`. An MCP request canceled by the client gets no reply. With `--connect`, cancellation while
+waiting for the app's reply drops the connection, and the restore can finish in the app. Check `file.recovery.list`
+and the open documents to see which copies were restored. `file.recovery.discard {file?}` deletes the
 copies (default: all it can delete; a copy listed as `copyOnly` stays). Both refuse a `file` that is not a string, `null` included, and act on no copy;
 only a saved step reads a `null` as `file` left out. Without a folder or browser storage the commands are disabled and say how to set one.
 
