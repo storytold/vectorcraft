@@ -3544,6 +3544,24 @@ fn the_task_bar_leaves_isolate_out_while_an_opacity_mask_is_edited() {
     assert_eq!(task_bar_actions(&mut app), ["Ungroup", "Duplicate"]);
 }
 
+/// The Contextual Task Bar offers Ungroup for a group used as a clipping path only while Ungroup Keeps Clipping Masks
+/// is off.
+#[test]
+fn the_task_bar_offers_ungroup_for_a_group_mask_only_while_ungroup_takes_it_apart() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("selection");
+    let [art, a, b] =
+        [20, 30, 50].map(|x| app.session.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone());
+    let mask = app.session.execute("object.group", &json!({"ids": [a, b]})).unwrap()["id"].clone();
+    app.session.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [mask]})).unwrap();
+    assert!(task_bar_actions(&mut app).contains(&"Ungroup"));
+    app.session.execute("prefs.set", &json!({"key": "ungroupKeepsClippingMasks", "value": true})).unwrap();
+    let actions = task_bar_actions(&mut app);
+    assert!(actions.contains(&"Duplicate") && !actions.contains(&"Ungroup"), "{actions:?}");
+}
+
 /// The names of the actions the Contextual Task Bar shows, in order; none while it isn't shown.
 fn task_bar_actions(app: &mut VectorcraftApp) -> Vec<&'static str> {
     offer(app).map(|o| o.actions.iter().map(|a| a.0).collect()).unwrap_or_default()

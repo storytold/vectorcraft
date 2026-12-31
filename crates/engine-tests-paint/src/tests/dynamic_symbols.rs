@@ -816,6 +816,8 @@ fn commands_on_the_selection_leave_a_picked_objects_instance_alone() {
         (s, inst, other, plugin["id"].clone())
     };
     let (mut s, inst, other, plugin) = setup();
+    let not_offered = |id: &str| find_command(id).unwrap().offered(&s).unwrap_err();
+    assert_eq!(not_offered("object.clippingMask.release"), not_offered("object.ungroup"), "one reason for a picked object");
     let doc = s.doc().unwrap().doc.clone();
     // Each command runs on its own copy of the setup, compared with that copy as it was, so every
     // command that fails is reported.
