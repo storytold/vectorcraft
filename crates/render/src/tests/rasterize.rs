@@ -2715,6 +2715,50 @@ fn kept_bounds_of_a_brushed_path_follow_a_symbol_in_its_brush() {
     }
 }
 
+/// The pieces and Rasterize bounds of a scatter brush follow the natural size of its inline graphic.
+#[test]
+fn kept_brush_art_follows_the_natural_size_of_its_inline_graphic() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::{InlineArt, NodeKind, SYMBOL_SIZES, Symbol, TextObject, TextRun};
+
+    let _fonts = super::fontchange::fonts_steady();
+    let mut d = Document::new(120.0, 100.0);
+    d.raster_effects_ppi = 72.0;
+    let square = shapes::rectangle(craft_geom::Rect::new(-10.0, -10.0, 10.0, 10.0));
+    let symbol = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Bar".into(), art: Arc::new(symbol) });
+    let style = CharStyle { size: 20.0, ..Default::default() };
+    let mut text = TextObject::point(Point::ZERO, "", style.clone());
+    text.runs = vec![TextRun::inline(InlineArt::new("Bar"), style)];
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    let kind = BrushKind::Scatter(Scatter { art, spacing: (150.0, 150.0), ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Bars".into(), kind }]);
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let st = ap.stroke_mut().unwrap();
+    st.brush = Some("Bars".into());
+    st.effects = vec![Effect { id: "rasterize".into(), params: hard(json!({"background": "transparent"})), visible: true }];
+    let n = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), ap);
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let mut wider = d.clone();
+    wider.unknown.insert(SYMBOL_SIZES.into(), json!({"Bar": [40.0, 20.0]}));
+
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let draw = |r: &mut Renderer, doc| r.render(doc, 120, 100, Affine::IDENTITY, &opts).pixels;
+    let (remade, remeasured, before, after, fresh) = super::widelayer::with_bounds_kept(|| {
+        let mut r = Renderer::new();
+        r.threads = 1;
+        let before = draw(&mut r, &d);
+        let (made, measured) = (r.brushes.made, r.brushes.measured);
+        let after = draw(&mut r, &wider);
+        let fresh = draw(&mut Renderer::new(), &wider);
+        (r.brushes.made > made, r.brushes.measured > measured, before, after, fresh)
+    });
+    assert!(remade, "the pieces are spaced again");
+    assert!(remeasured, "the brush area is measured again");
+    assert!(before != after, "the spacing changes the picture");
+    assert!(after == fresh, "as a new renderer draws it");
+}
+
 /// Rasterize listed after the Transform effect of a fill makes its image of the turned fill, on a grid
 /// that is not turned: the canvas draws what the fill of a turned path does.
 #[test]

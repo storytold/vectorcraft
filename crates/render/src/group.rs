@@ -29,13 +29,26 @@ pub(crate) struct Composite<'a> {
     pub isolated: bool,
     /// Blending inside reaches the group's backdrop ([`Node::blends_through`]).
     pub blends: bool,
+    /// The blend mode, in place of `blend`, of a group that is drawn as a layer, where blending inside
+    /// it does not reach its backdrop.
+    pub layer_blend: Option<Blend>,
     /// Area the content covers (document space); `None` = anywhere.
     pub bounds: Option<Rect>,
 }
 
 impl Default for Composite<'_> {
     fn default() -> Self {
-        Self { clip: None, editor_marks: false, blend: Blend::Normal, opacity: 1.0, mask: None, isolated: false, blends: false, bounds: None }
+        Self {
+            clip: None,
+            editor_marks: false,
+            blend: Blend::Normal,
+            opacity: 1.0,
+            mask: None,
+            isolated: false,
+            blends: false,
+            layer_blend: None,
+            bounds: None,
+        }
     }
 }
 
@@ -96,6 +109,7 @@ impl Renderer {
             // Past the limits the marks still show, over the group's own art in Normal mode.
             c.blend = Blend::Normal;
         }
+        let outer = f;
         let f = &frame;
         if c.blends
             && !c.isolated
@@ -137,11 +151,12 @@ impl Renderer {
         if let Some((_, rule)) = c.clip {
             ctx.set_fill_rule(fill_rule(rule));
         }
-        ctx.push_layer(c.clip.map(|(p, _)| p), Some(blend_mode(c.blend)), Some(c.opacity), None, None);
+        ctx.push_layer(c.clip.map(|(p, _)| p), Some(blend_mode(c.layer_blend.unwrap_or(c.blend))), Some(c.opacity), None, None);
         self.nested += 1;
         // The layer starts from transparency: no backdrop for the content.
         let backdrop = self.backdrop.take();
-        self.layer_content(ctx, f, draw);
+        let layer_frame = c.layer_blend.map_or(*f, |mode| outer.blended(mode));
+        self.layer_content(ctx, &layer_frame, draw);
         self.backdrop = backdrop;
         self.nested -= 1;
         ctx.pop_layer();
@@ -525,17 +540,35 @@ impl Renderer {
     /// Whether blending inside `n`, or in the art it shows by name in the document of `symbols`,
     /// reaches its backdrop ([`Node::blends_through_in`], cached by [`Self::blends_of`]).
     pub(crate) fn blends_through(&mut self, symbols: &SymbolBoxes, n: &Node) -> bool {
-        n.blends_through_with(&mut |c| self.blends_of(symbols, c).0) || symbols.shown_art_blends(n)
+        self.brush_art_darkens(n) || n.blends_through_with(&mut |c| self.blends_of(symbols, c).0) || symbols.shown_art_blends(n)
+    }
+
+    /// Whether `n` holds art of a brush on an overprinting stroke ([`Self::brush_overprints`]) that darkens what is
+    /// below it and that [`Node::blends_through_with`] doesn't count: type without a blend mode for the object, whose
+    /// characters darken one by one, and fills and strokes that a group has of its own
+    /// ([`vectorcraft_brush::darken_overprinting_art`]).
+    fn brush_art_darkens(&self, n: &Node) -> bool {
+        fn darkens(n: &Node) -> bool {
+            match &n.kind {
+                NodeKind::Text(_) => n.blend == Blend::Normal,
+                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                    n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none() && i.blend() != Blend::Normal)
+                        || children.iter().any(|c| c.visible && !c.isolate && darkens(c))
+                }
+                _ => false,
+            }
+        }
+        self.brush_overprints && darkens(n)
     }
 
     /// [`Self::blends_through`] of `a`, kept between frames when `a` shows art by name.
     pub(crate) fn object_blends(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> bool {
-        if a.shows_named_art() { self.blends_of(symbols, a).0 } else { self.blends_through(symbols, a) }
+        if a.shows_named_art() { self.brush_art_darkens(a) || self.blends_of(symbols, a).0 } else { self.blends_through(symbols, a) }
     }
 
     /// [`Self::blends_through`] of the group `children` make up.
     pub(crate) fn children_blend(&mut self, symbols: &SymbolBoxes, children: &[Arc<Node>]) -> bool {
-        Node::children_blend(children, &mut |c| self.blends_of(symbols, c).0)
+        Node::children_blend(children, &mut |c| self.brush_art_darkens(c) || self.blends_of(symbols, c).0)
     }
 
     /// Whether an object inside knockout element `c` is a group of its own (by its opacity, blend
@@ -561,7 +594,7 @@ impl Renderer {
         members.iter().any(|m| {
             m.visible
                 && !m.isolate
-                && self.blends_of(symbols, m).0
+                && (self.brush_art_darkens(m) || self.blends_of(symbols, m).0)
                 && (m.opacity < 1.0
                     || m.blend != Blend::Normal
                     || m.knockout == Knockout::On
