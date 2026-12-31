@@ -827,6 +827,7 @@ impl VectorcraftApp {
         screen_color::tick(self, ctx);
         crate::color_fields::begin_frame(self, ctx);
         let script_was_running = self.session.script_running();
+        let filter_was_running = plugin_runs::any_running(self);
         // Once a frame: work that finishes during a frame's first pass is applied in the next frame, not in a second
         // pass of this one.
         if ctx.current_pass_index() == 0 && self.poll_finished_work() {
@@ -840,6 +841,7 @@ impl VectorcraftApp {
                 ctx.request_repaint();
             }
         }
+        self.wake_deferred_fonts(ctx, filter_was_running);
         if ctx.current_pass_index() == 0 {
             unsaved::pump_waiting(self, ctx);
         }
