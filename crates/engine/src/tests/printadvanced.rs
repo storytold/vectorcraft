@@ -3262,16 +3262,21 @@ fn simulated_character_outlines_bend_the_pattern_tiles_of_a_projected_instance_w
     use vectorcraft_doc::pattern::pattern_paint;
     use vectorcraft_render::effects;
 
-    let motifs = |root: &Node| {
-        let mut out = vec![];
-        root.walk(&mut |n| {
-            let painted = n.appearance.fill().is_some_and(|fill| !fill.paint.is_none());
-            if painted && n.name.as_deref() == Some("Motif") && n.path_data().is_some() {
-                out.push(n.geometric_bounds().unwrap());
-            }
-        });
-        out
-    };
+    /// The boxes of the painted tiles in `n`, where the geometry effects on them and on the groups around
+    /// them put them.
+    fn motifs(doc: &Document, n: &Node) -> Vec<Rect> {
+        if let Some(children) = n.children() {
+            let drawn = effects::evaluate_container(Some(doc), n);
+            let members = drawn.as_ref().and_then(Node::children).unwrap_or(children);
+            return members.iter().flat_map(|c| motifs(doc, c)).collect();
+        }
+        let painted = n.appearance.fill().is_some_and(|fill| !fill.paint.is_none());
+        if !painted || n.name.as_deref() != Some("Motif") {
+            return vec![];
+        }
+        let moved = effects::bake_appearance(Some(doc), n);
+        vec![moved.as_ref().unwrap_or(n).geometric_bounds().expect("the box of a tile")]
+    }
     let mut doc = Document::new(300.0, 100.0);
     let motif = patch(&mut doc, "Motif", Color::BLACK, Rect::new(0.0, 0.0, 3.0, 3.0));
     let mut pattern = PatternDef::new("Tiles", vec![Arc::new(motif)]);
@@ -3286,7 +3291,7 @@ fn simulated_character_outlines_bend_the_pattern_tiles_of_a_projected_instance_w
     if let NodeKind::Envelope { options, .. } = &mut envelope.kind {
         (options.distort_appearance, options.distort_pattern_fills) = (true, true);
     }
-    let shown = motifs(&effects::expanded_live_group(Some(&doc), &envelope));
+    let shown = motifs(&doc, &effects::expanded_live_group(Some(&doc), &envelope));
     let companion = text(&mut doc, true, &[]);
     let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
     define(&mut doc, "Artwork", art);
@@ -3294,13 +3299,12 @@ fn simulated_character_outlines_bend_the_pattern_tiles_of_a_projected_instance_w
     insert(&mut doc, placed);
 
     outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
-    let printed = motifs(&doc.layers[0]);
+    let printed = motifs(&doc, &doc.layers[0]);
     assert!(shown.len() > 9, "the fill has more than one row of tiles: {shown:?}");
     assert_eq!(printed.len(), shown.len());
-    // The effect on the placed artwork's fill can move all the tiles to the right alike.
-    let right = printed[0].x0 - shown[0].x0;
+    // The effect on the placed artwork's fill moves the tiles 3 pt to the right.
     for (printed, shown) in printed.iter().zip(&shown) {
-        let off = [printed.x0 - right - shown.x0, printed.y0 - shown.y0, printed.x1 - right - shown.x1, printed.y1 - shown.y1];
+        let off = [printed.x0 - 3.0 - shown.x0, printed.y0 - shown.y0, printed.x1 - 3.0 - shown.x1, printed.y1 - shown.y1];
         assert!(off.iter().all(|d| d.abs() < 0.05), "{printed:?} in print, {shown:?} on the canvas");
     }
 }
