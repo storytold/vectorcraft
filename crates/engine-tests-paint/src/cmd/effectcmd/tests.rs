@@ -517,6 +517,27 @@ fn an_angle_given_clockwise_is_turned_for_a_scribble_only() {
     assert_eq!(scribble.params["angle"].as_f64(), Some(-30.0));
 }
 
+/// `puckerBloatAmount: half` halves the amount a Pucker & Bloat takes, not another effect's; any other
+/// word but `full` is refused.
+#[test]
+fn an_amount_given_as_half_is_halved_for_a_pucker_and_bloat_only() {
+    for (effect, want) in [("distort.puckerBloat", 40.0), ("blur.radial", 80.0)] {
+        let (mut s, id) = session_with_rect();
+        s.execute("effect.apply", &json!({"effect": effect, "ids": [id.0], "item": null, "params": {"amount": 10}})).unwrap();
+        let edit = |word: serde_json::Value| json!({"index": 0, "params": {"amount": 80}, "ids": [id.0], "item": null, "puckerBloatAmount": word});
+        let amount = |s: &Session| node(s, id).appearance.effects[0].params["amount"].as_f64();
+        let err = s.execute("effect.setParams", &edit(json!("most"))).unwrap_err().to_string();
+        assert!(err.contains("`puckerBloatAmount` must be full or half"), "{err}");
+        assert_eq!(amount(&s), Some(10.0), "{effect}: a refused edit");
+        s.execute("effect.setParams", &edit(json!("half"))).unwrap();
+        assert_eq!(amount(&s), Some(want), "{effect}, half");
+        for word in [json!("full"), json!(null)] {
+            s.execute("effect.setParams", &edit(word.clone())).unwrap();
+            assert_eq!(amount(&s), Some(80.0), "{effect}, {word}");
+        }
+    }
+}
+
 fn effects_for_test(s: &Session, id: NodeId) -> vectorcraft_doc::Node {
     effects::revolve_art(&node(s, id)).unwrap()
 }
