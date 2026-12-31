@@ -540,7 +540,9 @@ impl VectorcraftApp {
         if first_reading && self.session.caps_lock_set {
             return;
         }
-        if self.session.caps_lock != on
+        // During an interaction the command runs for the same value too: a preview may have set it, and Cancel
+        // would then put back the state from before the preview over the host's.
+        if (self.session.caps_lock != on || self.session.in_interaction())
             && let Err(err) = self.run("view.capsLock", serde_json::json!({ "on": on }))
         {
             log::error!("Could not update the Caps Lock state: {err}");

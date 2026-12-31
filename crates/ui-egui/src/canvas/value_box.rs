@@ -440,7 +440,7 @@ pub(crate) fn note_has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
     });
     // A canceled read can end after the box has closed: what it shows of the clipboard is taken here.
     while let Some((paste, result)) = app.canvas.value_reads.take_finished(false) {
-        let _ = result.map(|held| read_text(app, held, paste.failed));
+        let _ = result.map(|held| read_text(app, held, paste.failed, paste.delivered));
     }
 }
 
@@ -620,7 +620,7 @@ pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str
 fn paste(app: &mut VectorcraftApp, ctx: &egui::Context, input: PasteInput, decimal: char, view: ViewInfo) {
     if let Some(copied) = app.canvas.value_copied.clone() {
         let stage = Stage::Read(Ok(Some(copied.into_bytes())));
-        app.canvas.value_reads.pending.push(PendingPaste { stage, failed: None, canceled: false });
+        app.canvas.value_reads.pending.push(PendingPaste { stage, failed: None, delivered: false, canceled: false });
         return type_finished(app, ctx, decimal, view);
     }
     let latest = app.clipboard_publishing.latest();
@@ -639,7 +639,9 @@ fn paste(app: &mut VectorcraftApp, ctx: &egui::Context, input: PasteInput, decim
     };
     app.drop_replaced_copy();
     let failed = FailedCopy::latest(app);
-    app.canvas.value_reads.pending.push(PendingPaste { stage, failed, canceled: false });
+    // Only a paste event's text is here already.
+    let delivered = matches!(stage, Stage::Read(_));
+    app.canvas.value_reads.pending.push(PendingPaste { stage, failed, delivered, canceled: false });
     type_finished(app, ctx, decimal, view);
 }
 
@@ -662,7 +664,7 @@ fn start_reads(app: &mut VectorcraftApp, ctx: &egui::Context) {
             // After the read is prepared: a host can read the clipboard then.
             app.drop_replaced_copy();
             let stage = app.canvas.value_reads.spawn(ctx, &*app.jobs(), read);
-            app.canvas.value_reads.pending[at] = PendingPaste { stage, failed: FailedCopy::latest(app), canceled: false };
+            app.canvas.value_reads.pending[at] = PendingPaste { stage, failed: FailedCopy::latest(app), delivered: false, canceled: false };
         }
     }
 }
@@ -672,7 +674,7 @@ fn start_reads(app: &mut VectorcraftApp, ctx: &egui::Context) {
 fn type_finished(app: &mut VectorcraftApp, ctx: &egui::Context, decimal: char, view: ViewInfo) {
     start_reads(app, ctx);
     while let Some((paste, result)) = app.canvas.value_reads.take_finished(true) {
-        let text = result.map(|held| read_text(app, held, paste.failed));
+        let text = result.map(|held| read_text(app, held, paste.failed, paste.delivered));
         if !paste.canceled {
             finish_paste(app, text, decimal, view);
         }
@@ -738,12 +740,17 @@ impl FailedCopy {
 /// and its formats could not be written. While the clipboard still holds the text it held when the write failed, that
 /// copy's text, or nothing when it has none, as [`VectorcraftApp::field_paste_text`] gives a text field. Other text
 /// there drops that copy, for the pastes after this one too. A Copy or Cut that failed after the read started leaves
-/// the read's text as it is.
-fn read_text(app: &mut VectorcraftApp, held: Option<Vec<u8>>, failed: Option<FailedCopy>) -> Option<String> {
+/// the read's text as it is. `delivered`: a paste event brought `held`, with LF line ends for the clipboard's CRLF. A
+/// read of the clipboard has its own line ends, so other line ends there are other text.
+fn read_text(app: &mut VectorcraftApp, held: Option<Vec<u8>>, failed: Option<FailedCopy>, delivered: bool) -> Option<String> {
     // Something else may have dropped the copy since, with no later Copy or Cut.
     let dropped = |copied| app.clipboard_publishing.latest() == copied && app.unwritten_copy_unchecked().is_none();
     if let Some(failed) = failed.filter(|failed| !dropped(failed.copied)) {
-        if failed.held == held {
+        let same = match (&held, &failed.held) {
+            (Some(now), Some(then)) if delivered => std::str::from_utf8(now).is_ok_and(|now| crate::fields::is_held(now, then)),
+            (now, then) => now == then,
+        };
+        if same {
             return Some(failed.text.unwrap_or_default());
         }
         // As `holds_unwritten_copy`: only other text shows another app's copy.
@@ -795,6 +802,8 @@ struct PendingPaste {
     stage: Stage,
     /// The failed Copy or Cut that was the latest when the read started ([`read_text`]).
     failed: Option<FailedCopy>,
+    /// Whether a paste event brought the text, not a read of the clipboard ([`read_text`]).
+    delivered: bool,
     /// Canceled ([`cancel_pastes`]): its read types nothing, and only shows whether another app has copied since a failed
     /// Copy or Cut.
     canceled: bool,

@@ -393,8 +393,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             s.paint.clone_from(&saved.0);
             s.put_gradient_marks(gradient_marks);
             s.active_appearance_item = appearance_item;
-            // A `view.capsLock` step in the live preview left the host's override flag alone.
-            s.caps_lock_set = caps_lock.1;
+            // Canceling the live preview put the Caps Lock state back, and the preview left the host's override flag alone.
+            (s.caps_lock, s.caps_lock_set) = caps_lock;
             if let Some(before) = active.and_then(|i| start.get(i))
                 && let Some(st) = s.docs.iter_mut().find(|d| d.uid == before.uid)
             {

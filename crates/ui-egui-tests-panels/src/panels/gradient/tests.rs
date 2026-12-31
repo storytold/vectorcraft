@@ -883,6 +883,20 @@ fn a_diamond_click_selects_nothing_while_a_symbol_part_is_picked() {
     assert_eq!(rig.app().session.selected_gradient_midpoint(), Some(0), "the bucket's default ramp keeps its diamonds");
 }
 
+/// `gradient.selectMidpoint` refuses a freeform gradient, so its stop list, shown with nothing selected to paint, has no
+/// diamond to click.
+#[test]
+fn a_freeform_gradient_shows_no_diamonds() {
+    let mut app = app(json!({"gradient": {"kind": "freeform"}}));
+    assert!(app.run("gradient.selectMidpoint", json!({"index": 0})).is_err());
+    app.run("select.none", json!({})).unwrap();
+    app.ui.status.clear();
+    let rig = Rig::new(app);
+    assert!(rig.fixture.by_label("Color stop 1 of 2").is_some(), "the ramp shows the gradient's stops");
+    assert!(rig.fixture.by_label("Midpoint 1").is_none(), "no diamond shows");
+    assert_eq!(rig.app().ui.status, "");
+}
+
 /// Clicking a stop in another document leaves the first document's midpoint selected.
 #[test]
 fn clicking_a_stop_in_another_document_keeps_the_first_documents_midpoint() {
