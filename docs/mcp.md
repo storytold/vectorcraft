@@ -29437,11 +29437,12 @@ range touches) a bulleted or numbered list or takes them out of one. `bullet` se
 list and gives the others the dot. `number` sets the number style: 1, 2, 3; A, B, C; a, b, c; I, II, III; i, ii, iii;
 01, 02, 03; or 001, 002, 003. `list: "number"` keeps the style of a paragraph that is already in a numbered list and
 gives the others 1, 2, 3. Without `list`, a `number` style makes a numbered list and a `bullet` makes a bulleted one; a
-numbered list keeps its bullet for when it is made bulleted again. `"none"` in any of the three keys turns the list off
-and leaves the indents as they are. An unknown value is an error and changes nothing. A paragraph that joins a list
-while its left and first-line indents are both 0 gets a left indent of 18 pt and a first-line indent of -18 pt, unless
-the same call sets `leftIndent` or `firstLineIndent`; other indents stay as they are, also when a list changes between
-bullets and numbers. In a horizontal right-to-left list paragraph the indents are mirrored: the left and first-line
+numbered list keeps its bullet for when it is made bulleted again. `"none"` in any of the three keys turns the list off.
+An unknown value is an error and changes nothing. A paragraph that joins a list with zero left and first-line
+indents gets a left indent of 18 pt and a first-line indent of -18 pt unless the call supplies either indent.
+A paragraph that leaves its list with exactly those two indents gets 0 for both before the call applies any
+supplied `leftIndent` or `firstLineIndent` to its corresponding field. Other indents stay as they are unless the
+call sets them, also when a list changes between bullets and numbers. In a horizontal right-to-left list paragraph the indents are mirrored: the left and first-line
 indents are measured from the right edge, and the right indent from the left edge. Its marker starts the first line at
 the right, and the lines it wraps to start at the right where the first line's text starts after the marker. A
 right-to-left paragraph without a list keeps its left and first-line indents at the left, and vertical type keeps its
@@ -29544,12 +29545,18 @@ has one, and blank when they differ; on, OK sends `startNumber` with the number,
 Left Indent and First Line Indent. The dialog opens with the values the Paragraph panel shows; where the paragraphs
 differ, no preset is picked and the field is blank. Its fields are `tab`, `list` (`none`, `bullet` or `number`: the
 kind of the preset picked), `bullet`, `number`, `listAlign`, `listLevel`, `leftIndent` and `firstLineIndent` (points),
-`startAt` (true or false) and `startNumber`, and `ui.dialog.set` sets them, including those the dialog opened blank or without. The type shows the dialog's values while it is open. A preset picked for paragraphs that are in no list and have
-no indents fills in 18 pt and -18 pt, and None takes them out again while they are unchanged. OK runs `text.setFormat`
-with the values that changed, as one undo step, and Cancel puts the type back as it was. When a preset puts the
-paragraphs in a list, OK also sends the indents the dialog shows, and the paragraphs take them, 0 included. OK does not
-send an Alignment or Level change for paragraphs that stay in no list. With no type selected, or
-with an unknown `tab`, `ui.bulletsAndNumbering` is an error.
+`startAt` (true or false) and `startNumber`. The `ui.dialog.set` method can set these fields, including fields that
+opened blank. It refuses a value that a field does not take, such as an unknown `list` or an indent that is not a number.
+Setting `list` to `none`, `bullet`, or `number` updates the indent fields the same way as picking a
+matching preset. The type previews the dialog's values while it is open. For paragraphs in no list, choosing a list
+fills in 18 pt and -18 pt when both fields are unset and display zero. Choosing None shows the indents after list
+removal, with 0 for both in any list paragraph that had exactly 18 pt and -18 pt. Choosing a list after None
+restores the earlier indents. Both transitions preserve each indent set by committing its number field or through
+`ui.dialog.set`. OK runs `text.setFormat` with the changed values as one undo step. When OK sends `list: "none"`,
+it includes only the indent fields set in the dialog. When OK assigns a list and the opening list kind is uniform,
+it includes the displayed indents, including zero. OK does not send an Alignment or Level change for
+paragraphs that stay in no list. Cancel restores the original formatting. The command returns an error when no type is
+selected or when `tab` is unknown.
 
 Type › Bullets and Numbering › Convert to Text runs `type.convertListToText` on the selected type's paragraphs, or on
 those the Type tool's selection touches, and that runs `text.convertListToText {ids?, start?, end?}`. With the
