@@ -314,7 +314,7 @@ mod tests {
         assert!(outside.is_empty(), "every text is inside the panel: {outside:?}");
         assert_eq!(panel.elided_texts(), Vec::<String>::new());
 
-        panel.type_into("Arrow Step", "7 pt");
+        panel.type_into("Step", "7 pt");
         let step = read_options(&panel.app()).step;
         assert!((step - 7.0).abs() < 1e-6, "the step typed beside the note is set: {step}");
     }
