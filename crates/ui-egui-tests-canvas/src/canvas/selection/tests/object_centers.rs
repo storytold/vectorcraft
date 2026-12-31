@@ -174,7 +174,7 @@ fn trim_view_marks_only_the_centers_on_an_artboard() {
     app.ui.task_bar = false;
     let ctx = crate::testing::ui_context();
     rectangle(&mut app, 100, 100, 20);
-    rectangle(&mut app, -30, 100, 20);
+    let outside = rectangle(&mut app, -30, 100, 20);
     app.run("select.none", json!({})).unwrap();
     app.ui.view.object_centers = true;
     // The first frames fit the artboard to the window; at 100% the art beside it is in view too.
@@ -183,4 +183,6 @@ fn trim_view_marks_only_the_centers_on_an_artboard() {
     assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::from([(-20, 110), (110, 110)]));
     app.ui.view.trim_view = true;
     assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::from([(110, 110)]));
+    app.run("select.set", json!({"ids": [outside.0]})).unwrap();
+    assert!(centers_shown(&mut app, &ctx).contains(&(-20, 110)), "the selected object keeps its center mark");
 }

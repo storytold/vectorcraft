@@ -1,6 +1,7 @@
 //! View › Show Object Centers: which centers [`object_centers`] finds, where, and which of them are painted. The
 //! canvas test crate has the tests of the marks on the canvas.
 
+use super::super::super::{raster::trace_options, revolve_editing};
 use super::*;
 
 fn rectangle(app: &mut VectorcraftApp, x: i32, y: i32, side: i32) -> NodeId {
@@ -11,6 +12,7 @@ fn rectangle(app: &mut VectorcraftApp, x: i32, y: i32, side: i32) -> NodeId {
 fn hidden_art_and_the_content_of_envelopes_and_repeats_have_no_center_marks() {
     let mut app = blank();
     let hides = ViewHides::default();
+    let opts = trace_options(false, None);
     rectangle(&mut app, 0, 0, 20);
     let hidden_layer = app.session.active().unwrap().doc.layers[0].id;
     let template = id_of(&app.run("layer.new", json!({"name": "Template"})).unwrap());
@@ -29,31 +31,72 @@ fn hidden_art_and_the_content_of_envelopes_and_repeats_have_no_center_marks() {
     app.run("layer.setProps", json!({"id": hidden_layer.0, "visible": false})).unwrap();
     app.run("layer.setProps", json!({"id": template.0, "template": true})).unwrap();
     let doc = &app.session.active().unwrap().doc;
-    let at = |hides| object_centers(doc, None, hides).into_iter().map(|(at, _)| at).collect::<Vec<_>>();
+    let at = |hides| object_centers(doc, None, hides, &opts).into_iter().map(|(at, _)| at).collect::<Vec<_>>();
     assert_eq!(at(hides), [Point::new(50.0, 10.0), Point::new(90.0, 10.0)], "the template's and the locked one's");
     assert_eq!(at(ViewHides { templates: true, ..hides }), [Point::new(90.0, 10.0)], "Hide Template");
     let color = c32(doc.layer_color(locked));
-    assert_eq!(object_centers(doc, Some(locked), hides), [(Point::new(90.0, 10.0), color)], "the color of its own layer");
-    assert_eq!(object_centers(doc, None, hides)[1].1, color);
+    assert_eq!(object_centers(doc, Some(locked), hides, &opts), [(Point::new(90.0, 10.0), color)], "the color of its own layer");
+    assert_eq!(object_centers(doc, None, hides, &opts)[1].1, color);
     let art_layer = doc.parent_of(locked).unwrap();
     app.run("layer.setProps", json!({"id": art_layer.0, "visible": false})).unwrap();
     let doc = &app.session.active().unwrap().doc;
-    assert_eq!(object_centers(doc, Some(locked), hides), [], "isolated on a layer that was hidden");
+    assert_eq!(object_centers(doc, Some(locked), hides, &opts), [], "isolated on a layer that was hidden");
 }
 
-/// The shapes of an Image Trace object have marks in the views that draw them.
+fn painted_center_count(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Option<usize> {
+    canvas_frame(app, ctx, events);
+    let nodes = canvas_frame(app, ctx, vec![]).platform_output.accesskit_update.expect("the canvas publishes accessibility nodes").nodes;
+    nodes.iter().find(|(_, node)| node.label() == Some("Object Centers")).map(|(_, node)| node.value().unwrap().parse().unwrap())
+}
+
 #[test]
-fn a_traces_shapes_have_no_center_marks_while_only_the_source_image_shows() {
+fn trace_center_marks_follow_the_held_source_and_outline() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = blank();
-    let (a, b) = (rectangle(&mut app, 0, 0, 20), rectangle(&mut app, 40, 0, 20));
+    app.ui.task_bar = false;
+    let ctx = crate::testing::window_context();
+    let (a, b) = (rectangle(&mut app, 20, 20, 20), rectangle(&mut app, 80, 20, 20));
     let group = id_of(&app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap());
-    let mut count = |view: &str| {
-        let st = app.session.active_mut().unwrap();
-        Arc::make_mut(&mut st.doc).node_mut(group).unwrap().extras_mut().trace = Some(Box::new(json!({"view": view})));
-        object_centers(&st.doc, None, ViewHides::default()).len()
+    app.run("select.none", json!({})).unwrap();
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    let mut source = Node::new(
+        doc.alloc_id(),
+        NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+            key: "synthetic".into(),
+            width: 120,
+            height: 60,
+            xf: craft_geom::Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    source.visible = false;
+    doc.insert(Some(group), 0, source).unwrap();
+    doc.node_mut(group).unwrap().extras_mut().trace = Some(Box::new(json!({"view": "outlines"})));
+
+    app.ui.view.object_centers = true;
+    let button = |pressed| egui::Event::PointerButton {
+        pos: egui::pos2(-10.0, -10.0),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
     };
-    assert_eq!(count("outlines"), 2);
-    assert_eq!(count("sourceImage"), 0);
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![]), Some(2));
+    app.ui.trace_hold_source = Some(Arc::new(vec![group]));
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![button(true)]), None);
+    assert!(app.ui.trace_hold_source.is_some());
+    app.run("view.outline", json!({})).unwrap();
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![]), Some(2), "Outline draws the traced shapes during the hold");
+    app.run("view.outline", json!({})).unwrap();
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![]), None, "Preview still shows only the held source");
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![button(false)]), Some(2), "releasing the hold restores the marks");
+
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.node_mut(group).unwrap().extras_mut().trace = Some(Box::new(json!({"view": "sourceImage"})));
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![]), None, "the saved Source view also hides the traced shapes");
+    app.run("view.outline", json!({})).unwrap();
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![]), Some(2), "Outline overrides the saved Source view");
 }
 
 /// The center of an object in the turned key of a blend is marked where the blend draws the object, which is where a
@@ -70,7 +113,7 @@ fn a_center_in_a_turned_blend_key_is_marked_where_it_is_drawn() {
     let selected = dots(&app, st).centers[0].0;
     let stored = st.doc.node(bar).unwrap().center_point_with(&st.doc.symbol_boxes()).unwrap();
     assert!(selected.distance(stored) > 1.0, "the blend moves the center");
-    let centers = object_centers(&st.doc, None, ViewHides::default());
+    let centers = object_centers(&st.doc, None, ViewHides::default(), &trace_options(false, None));
     let near = |to: Point| centers.iter().filter(|(at, _)| at.distance(to) < 1e-6).count();
     assert_eq!((near(selected), near(stored)), (1, 0), "{centers:?}");
 }
@@ -88,21 +131,101 @@ fn pattern_editing_marks_only_the_centers_in_the_tile() {
     app.ui.view.object_centers = true;
     let ctx = crate::testing::ui_context();
     canvas_frame(&mut app, &ctx, vec![]);
-    let out = canvas_frame(&mut app, &ctx, vec![]);
+    let normal = canvas_frame(&mut app, &ctx, vec![]);
+    let normal_view = app.canvas_view().unwrap();
+    app.session.active_mut().unwrap().isolation = Some(page);
+    let isolated = canvas_frame(&mut app, &ctx, vec![]);
     let doc = &app.session.active().unwrap().doc;
     let layer = doc.pattern_edit.as_ref().unwrap().layer;
-    let tile = object_centers(doc, Some(layer), ViewHides::default());
+    let tile = object_centers(doc, Some(layer), ViewHides::default(), &trace_options(false, None));
     assert_eq!(tile.len(), 2, "the tile's two rectangles");
     let (tile_color, page_color) = (c32(doc.layer_color(layer)), c32(doc.layer_color(page)));
     assert_ne!(tile_color, page_color);
-    let view = app.canvas_view().unwrap();
-    let painted = crate::tests::labels::flat_painted_shapes(&out.shapes);
-    let marks = |color: Color32, at: Point| {
-        let at = view.to_screen(at);
-        painted.iter().filter(|shape| matches!(shape, Shape::Rect(mark) if mark.fill == color && mark.rect.center().distance(at) < 0.01)).count()
-    };
-    assert_eq!(tile.iter().map(|(at, _)| marks(tile_color, *at)).collect::<Vec<_>>(), [1, 1]);
-    assert_eq!(marks(page_color, Point::new(30.0, 30.0)), 0, "the page's art is not drawn");
+    for (out, view) in [(normal, normal_view), (isolated, app.canvas_view().unwrap())] {
+        let painted = crate::tests::labels::flat_painted_shapes(&out.shapes);
+        let marks = |color: Color32, at: Point| {
+            let at = view.to_screen(at);
+            painted.iter().filter(|shape| matches!(shape, Shape::Rect(mark) if mark.fill == color && mark.rect.center().distance(at) < 0.01)).count()
+        };
+        assert_eq!(tile.iter().map(|(at, _)| marks(tile_color, *at)).collect::<Vec<_>>(), [1, 1]);
+        assert_eq!(marks(page_color, Point::new(30.0, 30.0)), 0, "the page's art has no mark even when isolated");
+    }
+}
+
+#[test]
+fn trim_center_index_matches_artboard_hits() {
+    let mut app = blank();
+    for (x, y) in [(350, 250), (640, 60), (20, 410)] {
+        app.run("artboard.new", json!({"x": x, "y": y, "width": 150, "height": 100})).unwrap();
+    }
+    let doc = &app.session.active().unwrap().doc;
+    let mut rects: Vec<_> = doc.artboards.iter().map(|board| board.rect).collect();
+    let index = CenterArtboards::new(&mut rects).unwrap();
+    let probes = [
+        Point::new(30.0, 30.0),
+        Point::new(380.0, 280.0),
+        Point::new(450.0, 320.0),
+        Point::new(660.0, 80.0),
+        Point::new(30.0, 440.0),
+        Point::new(500.0, 350.0),
+        Point::new(500.0 + 0.5e-6, 350.0),
+        Point::new(500.0 + 2e-6, 350.0),
+        Point::new(540.0, 250.0),
+        Point::new(200.0, 420.0),
+    ];
+    for at in probes {
+        assert_eq!(index.contains(at), doc.artboard_at(at).is_some(), "{at:?}");
+    }
+}
+
+#[test]
+fn object_center_marks_return_after_3d_editing() {
+    use craft::ui::dialog::StackDialog as _;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let ctx = crate::testing::window_context();
+    let mut app = crate::testing::windowed_in(blank(), &ctx);
+    app.ui.task_bar = false;
+    rectangle(&mut app, 50, 50, 60);
+    app.ui.view.object_centers = true;
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![]), Some(1));
+
+    app.run("effect.dialog", json!({"effect": vectorcraft_effects::EXTRUDE})).unwrap();
+    crate::dialogs::three_d::with_fields(&mut app, |dialog| dialog.set_json_field(&ctx, "preview", json!(false))).unwrap().unwrap();
+    crate::dialogs::host::pump(&mut app, &ctx);
+    assert!(revolve_editing(&app));
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![]), None);
+
+    let id = app.dialogs().unwrap().with(|host| host.open_dialogs().last().unwrap().id);
+    assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, id)));
+    crate::dialogs::host::pump(&mut app, &ctx);
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![]), Some(1));
+}
+
+#[test]
+fn object_center_marks_return_after_halftone_preview() {
+    use crate::dialogs::{halftone, host};
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let ctx = crate::testing::window_context();
+    let mut app = crate::testing::windowed_in(blank(), &ctx);
+    app.ui.task_bar = false;
+    rectangle(&mut app, 210, 50, 60);
+    let ellipse = id_of(&app.run("shape.ellipse", json!({"x": 50, "y": 50, "width": 120, "height": 100})).unwrap());
+    app.run("select.set", json!({"ids": [ellipse.0]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    app.ui.view.object_centers = true;
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![]), Some(2));
+
+    app.run("ui.menuDialog", json!({"command": halftone::CMD})).unwrap();
+    host::pump(&mut app, &ctx);
+    assert!(halftone::previewing(&app));
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![]), None);
+
+    let id = app.effect_dialogs.halftone.as_ref().unwrap().id;
+    app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, "preview", json!(false))).unwrap();
+    host::pump(&mut app, &ctx);
+    assert_eq!(painted_center_count(&mut app, &ctx, vec![]), Some(2));
 }
 
 /// A large document paints the marks in view alone, and of a crowd of them no more than cover the canvas, the same ones

@@ -2178,6 +2178,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saved_view_flags_without_object_centers_load_with_it_off() -> serde_json::Result<()> {
+        let mut view = ViewFlags { grid: true, edges: false, trim_view: true, object_centers: true, ..Default::default() };
+        let mut saved = serde_json::to_value(&view)?;
+        assert_eq!(saved.as_object_mut().and_then(|flags| flags.remove("object_centers")), Some(serde_json::Value::Bool(true)));
+        let restored: ViewFlags = serde_json::from_value(saved)?;
+        view.object_centers = false;
+        assert_eq!(restored, view);
+        Ok(())
+    }
+
+    #[test]
     fn font_import_error_does_not_persist_in_preferences() -> serde_json::Result<()> {
         let ui = UiState { font_import_error: Some("Could not show the save dialog.".into()), ..Default::default() };
         let saved = serde_json::to_value(&ui)?;

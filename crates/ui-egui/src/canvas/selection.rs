@@ -18,12 +18,14 @@ use craft::theme::Srgba;
 use craft::ui::canvas::{CanvasSpace, canvas_space};
 use craft::ui::canvas_controls::{HoverOutline, HoverShape, SelectionOutline, line_run, path_runs};
 use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, PaintUi, Props as _, Role, Show as _, Styled as _};
+use craft::ui::runtime::env::Env;
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx};
 use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, SubPath, Vec2};
 use egui::{Color32, Rect, Response, Shape, Stroke, StrokeKind, vec2};
 use vectorcraft_doc::hit::{drawn_object, placed_within};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes, artboard_holds};
 use vectorcraft_engine::{DocState, Prefs, ViewInfo};
+use vectorcraft_render::RenderOptions;
 use vectorcraft_tools::{HoverTarget, Mods};
 
 use crate::caches::{HoverOutlineCache, HoverOutlineKey, Hovered};
@@ -274,8 +276,13 @@ const MOST_OBJECT_CENTERS: usize = 20_000;
 /// draws the object, with the color of the layer it is on: locked objects and the art in clipping groups included,
 /// hidden art, what `hides` leaves out and the content of envelopes and repeats left out. With `root`, only the
 /// centers in that object, itself included.
-fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides) -> Vec<(Point, Color32)> {
-    fn walk(node: &Node, color: Color32, symbols: &SymbolBoxes<'_>, hides: ViewHides, out: &mut Vec<(Point, Color32)>) {
+fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: &RenderOptions) -> Vec<(Point, Color32)> {
+    fn draws_trace_shapes(node: &Node, opts: &RenderOptions) -> bool {
+        let view = opts.trace_view(node);
+        view.shows_result() || view.shows_outlines()
+    }
+
+    fn walk(node: &Node, color: Color32, symbols: &SymbolBoxes<'_>, hides: ViewHides, opts: &RenderOptions, out: &mut Vec<(Point, Color32)>) {
         let color = if let NodeKind::Layer { color, .. } = &node.kind { c32(color.rgb()) } else { color };
         if node.shows_center()
             && let Some(at) = node.center_point_with(symbols)
@@ -284,30 +291,73 @@ fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides) -> Vec
         }
         // An envelope draws its content bent and a repeat draws copies of it, so the content's own centers are not
         // where it shows. An Image Trace object that shows its source image alone draws no traced shapes.
-        let view = node.trace_view();
-        let source_alone = !view.shows_result() && !view.shows_outlines();
-        if source_alone || matches!(node.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
+        if !draws_trace_shapes(node, opts) || matches!(node.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
             return;
         }
+        let outline = opts.layer_outline(node);
+        let layer_opts;
+        let opts = if outline == opts.outline {
+            opts
+        } else {
+            layer_opts = RenderOptions { outline, ..opts.clone() };
+            &layer_opts
+        };
         for child in hides.children(node) {
-            walk(child, color, symbols, hides, out);
+            walk(child, color, symbols, hides, opts, out);
         }
     }
     let shown = |node: &Node| node.visible && !node.hidden_by_view(hides.templates, hides.guides);
     let symbols = doc.symbol_boxes();
     let mut out = Vec::new();
     if let Some(id) = root {
-        let drawn = doc.ancestry(id).is_some_and(|up| up.iter().all(|id| doc.node(*id).is_some_and(shown)));
-        if let Some(node) = drawn_object(doc, id).filter(|_| drawn) {
-            walk(&node, c32(doc.layer_color(id)), &symbols, hides, &mut out);
+        let Some(path) = doc.ancestry(id) else { return out };
+        let mut opts = opts.clone();
+        for ancestor in path {
+            let Some(node) = doc.node(ancestor).filter(|node| shown(node)) else { return out };
+            if ancestor != id {
+                if !draws_trace_shapes(node, &opts) {
+                    return out;
+                }
+                opts.outline = opts.layer_outline(node);
+            }
+        }
+        if let Some(node) = drawn_object(doc, id) {
+            walk(&node, c32(doc.layer_color(id)), &symbols, hides, &opts, &mut out);
         }
         return out;
     }
     for layer in doc.layers.iter().filter(|layer| shown(layer)) {
         let placed = placed_within(layer);
-        walk(placed.as_ref().unwrap_or(layer), Color32::BLACK, &symbols, hides, &mut out);
+        walk(placed.as_ref().unwrap_or(layer), Color32::BLACK, &symbols, hides, opts, &mut out);
     }
     out
+}
+
+/// Artboard bounds split by their centers along the wider axis.
+enum CenterArtboards {
+    Board(craft_geom::Rect),
+    Branch(craft_geom::Rect, Box<[Self; 2]>),
+}
+
+impl CenterArtboards {
+    fn new(rects: &mut [craft_geom::Rect]) -> Option<Self> {
+        let bounds = rects.iter().copied().reduce(|a, b| a.union(b))?;
+        if rects.len() == 1 {
+            return Some(Self::Board(bounds));
+        }
+        let axis = |rect: &craft_geom::Rect| if bounds.width() >= bounds.height() { rect.center().x } else { rect.center().y };
+        let mid = rects.len() / 2;
+        rects.select_nth_unstable_by(mid, |a, b| axis(a).total_cmp(&axis(b)));
+        let (left, right) = rects.split_at_mut(mid);
+        Some(Self::Branch(bounds, Box::new([Self::new(left)?, Self::new(right)?])))
+    }
+
+    fn contains(&self, at: Point) -> bool {
+        match self {
+            Self::Board(rect) => artboard_holds(*rect, at),
+            Self::Branch(bounds, children) => artboard_holds(*bounds, at) && children.iter().any(|child| child.contains(at)),
+        }
+    }
 }
 
 /// The `centers` whose marks, `side` points across, show in `view`. Of more than [`MOST_OBJECT_CENTERS`], the first in
@@ -333,7 +383,7 @@ fn centers_in_view(centers: &[(Point, Color32)], view: &CanvasView, side: f32) -
 /// show. The positions are kept between frames, for the document as shown and what the view hides. In isolation and in
 /// Pattern Editing Mode only the art being edited has marks, and in Trim View only the centers on an artboard show. The
 /// marks of a selected object show wherever it is ([`show`]).
-pub(super) fn show_object_centers(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, win: Win) {
+pub(super) fn show_object_centers(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, win: Win, kind: BodyKind) {
     let flags = &app.ui.view;
     if !flags.object_centers || !flags.edges || app.ui.presenting() || (super::shows_current(app, win) && super::revolve_editing(app)) {
         return;
@@ -343,20 +393,30 @@ pub(super) fn show_object_centers(app: &VectorcraftApp, ui: &mut egui::Ui, space
         static CENTERS: std::cell::RefCell<Memo<Document, Vec<(Point, Color32)>>> = Default::default();
     }
     let hides = view_hides(app);
-    let root = st.isolation.or_else(|| st.doc.pattern_edit.as_ref().map(|edit| edit.layer));
+    let root = match &st.doc.pattern_edit {
+        Some(edit) => Some(st.isolation.filter(|id| st.doc.ancestry(*id).is_some_and(|path| path.contains(&edit.layer))).unwrap_or(edit.layer)),
+        None => st.isolation,
+    };
+    let (outline, trace_source) = super::raster::canvas_trace_inputs(app, (kind == BodyKind::Pane).then_some(win));
+    let opts = super::raster::trace_options(outline, trace_source);
     let mut stamp = DefaultHasher::new();
     let trim = flags.trim_view && !st.doc.artboards.is_empty();
     (st.revision, root, hides.templates, hides.guides, trim, vectorcraft_text::shared_layout_inputs()).hash(&mut stamp);
+    (opts.outline, &opts.trace_source).hash(&mut stamp);
     let build = || {
-        let mut centers = object_centers(&st.doc, root, hides);
+        let mut centers = object_centers(&st.doc, root, hides, &opts);
         if trim {
-            centers.retain(|(at, _)| st.doc.artboard_at(*at).is_some());
+            let mut rects: Vec<_> = st.doc.artboards.iter().map(|board| board.rect).collect();
+            if let Some(artboards) = CenterArtboards::new(&mut rects) {
+                centers.retain(|(at, _)| artboards.contains(*at));
+            }
         }
         centers
     };
     let centers = CENTERS.with(|memo| memo.borrow_mut().get(&st.doc, stamp.finish(), build));
     let grow = grow(&app.session.prefs);
-    let centers = centers_in_view(&centers, &space.view, ANCHOR_AT_DEFAULT_SIZE + grow);
+    let side = selection_dot_side(Env::of(ui).tokens.tokens().size.handle.sm, grow);
+    let centers = centers_in_view(&centers, &space.view, side);
     if !centers.is_empty() {
         describe_centers(ui, space.view.rect, centers.len(), super::canvas_id(win));
         let dots = Dots { centers, grow, ..Dots::default() };
@@ -978,7 +1038,7 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
     out
 }
 
-/// The look of [`SelectionDots`]: the anchor square's side and the medium line.
+/// The base square size and key anchor stroke for [`SelectionDots`].
 #[derive(Clone, Debug, PartialEq, ComponentStyle)]
 struct DotsStyle {
     #[style(metrics)]
@@ -987,6 +1047,10 @@ struct DotsStyle {
     side: f32,
     /// The width of the key anchor's frame.
     heavy: f32,
+}
+
+fn selection_dot_side(handle_side: f32, grow: f32) -> f32 {
+    handle_side + grow
 }
 
 /// The dots of the selection, painted over the canvas: no pointer, key or accessibility node.
@@ -1022,7 +1086,7 @@ impl Component for SelectionDots<'_> {
         let (view, dots, style) = (space.view, self.dots, &cx.style);
         let painter = ui.content_painter(cx);
         let square = |at: Point, side: f32| Rect::from_center_size(view.to_screen(at), vec2(side, side));
-        let side = style.side + dots.grow;
+        let side = selection_dot_side(style.side, dots.grow);
         for &(at, color) in &dots.centers {
             painter.painter.add(Shape::rect_filled(square(at, side), 0.0, color));
         }
