@@ -56,8 +56,9 @@ pub(crate) use three_d::{
     with_three_d_members_drawn,
 };
 pub use three_d::{
-    counting_three_d_members, draw_three_d_on_page, drawing_three_d_members, evaluate_container_unprojected, has_paths_only_effects_around,
-    keeps_members_three_d, measuring_three_d_members, reshapes_three_d_members,
+    counting_three_d_members, draw_three_d_on_page, drawing_three_d_members, draws_member_solids, evaluate_container_unprojected,
+    has_paths_only_effects_around, holds_or_clips_members, keeps_members_three_d, measuring_three_d_members, only_holds_members,
+    reshapes_three_d_members,
 };
 
 /// Effect ids of the Pathfinder submenu with their operation, in Illustrator's menu order.
@@ -2711,6 +2712,12 @@ impl Drop for SolidShapes {
     fn drop(&mut self) {
         SOLID_SHAPES.set(self.0);
     }
+}
+
+/// What `make` makes as the shapes of a solid ([`SolidShapes`]).
+pub(crate) fn in_solid_shapes<R>(make: impl FnOnce() -> R) -> R {
+    let _shapes = SolidShapes::enter();
+    make()
 }
 
 /// Is the art being made what a 3D effect around it builds from ([`SolidShapes`])?

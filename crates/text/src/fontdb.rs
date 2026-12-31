@@ -21,6 +21,7 @@ mod added;
 mod alternates;
 mod build;
 mod cache;
+mod candidates;
 mod composite;
 mod css_face;
 mod db;
@@ -53,6 +54,7 @@ pub use build::{css_style_name, style_weight};
 #[cfg(test)]
 use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
+pub use candidates::PostscriptCandidates;
 pub use composite::{CompositeCoverage, LentCompositeFonts, with_deep_stack};
 use craft::font_catalog::Catalog;
 #[cfg(test)]

@@ -1350,12 +1350,26 @@ fn content_geometry(content: &[Arc<Node>], to: Affine) -> Option<Rect> {
     content_set_box(content, false, to, false).or_else(|| content_set_box(content, false, to, true))
 }
 
+/// The box, in the axes `to` takes the page to, of the images that the Image Trace objects in `content` keep
+/// ([`Node::trace_source`]).
+fn traced_images_box(content: &[Arc<Node>], to: Affine) -> Option<Rect> {
+    content.iter().fold(None, |acc, n| {
+        let b = match n.trace_source() {
+            Some(image) => moved_into(image, to).geometric_bounds(),
+            None => n.children().and_then(|members| traced_images_box(members, to)),
+        };
+        craft_geom::union_opt(acc, b)
+    })
+}
+
 /// The options of envelope `n` and its content's geometric bounds in its frame; `None` for other nodes
-/// and for content without bounds.
+/// and for content without bounds. Content without bounds that holds tracings without paths is measured by
+/// their images ([`traced_images_box`]), so a box is known for the next trace and for Release.
 fn measured_options(n: &Node) -> Option<(EnvelopeOptions, Rect)> {
     let NodeKind::Envelope { content, frame, options, .. } = &n.kind else { return None };
     let to_frame = if usable_frame(**frame) { frame.inverse() } else { Affine::IDENTITY };
-    Some((*options, content_geometry(content, to_frame)?))
+    let plain = content_geometry(content, to_frame).or_else(|| traced_images_box(content, to_frame))?;
+    Some((*options, plain))
 }
 
 /// The source box and Edit Contents margin state before replacing an envelope's content.
@@ -1381,10 +1395,15 @@ fn measured_stroke_margin(n: &Node, options: EnvelopeOptions) -> Option<[f32; 4]
 }
 
 /// The options and the Edit Contents margins with which envelope `n` maps its content from `source`, or
-/// `None` when it has them.
+/// `None` when it has them. An envelope whose new content has no bounds gets no
+/// [`EnvelopeOptions::bounds_shift`]: there is nothing that the shift is measured from.
 fn kept_options(n: &Node, source: EnvelopeSource) -> Option<(EnvelopeOptions, Option<[f32; 4]>)> {
-    let (options, plain) = measured_options(n)?;
+    let NodeKind::Envelope { options, .. } = &n.kind else { return None };
     let began = n.extras().envelope_edit_margin;
+    let Some((options, plain)) = measured_options(n) else {
+        let unshifted = EnvelopeOptions { bounds_shift: [0.0; 4], ..*options };
+        return (unshifted != *options).then_some((unshifted, began));
+    };
     let kept = options.mapping_from(plain, source.bounds);
     let margin = if source.edit_margin { measured_stroke_margin(n, kept) } else { began };
     ((kept, margin) != (options, began)).then_some((kept, margin))
