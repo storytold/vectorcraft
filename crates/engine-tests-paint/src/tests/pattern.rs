@@ -1426,6 +1426,30 @@ fn a_tile_stays_while_the_symbol_it_shows_keeps_its_size() {
     assert_eq!(doc(&s).pattern("Cards").unwrap().tile, Rect::new(98.0, 47.0, 182.0, 83.0));
 }
 
+/// A tile of type that shows a symbol inline fits the type once the symbol has another size.
+#[test]
+fn a_tile_sized_to_its_art_fits_type_that_shows_a_changed_symbol_inline() {
+    let mut s = session();
+    card_instance(&mut s, 100.0, 50.0);
+    let id = id_of(&s.execute("text.create", &json!({"x": 100, "y": 150, "text": "Card", "size": 20})).unwrap());
+    s.edit("Insert Card", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not type") };
+        let style = t.runs[0].style.clone();
+        t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Card"), style));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [id.0], "name": "Line", "edit": false})).unwrap();
+    s.execute("pattern.options", &json!({"name": "Line", "sizeTileToArt": true})).unwrap();
+    let before = doc(&s).pattern("Line").unwrap().tile;
+    redraw_card(&mut s, 80.0, 1.0);
+    let now = doc(&s).pattern("Line").unwrap();
+    let mut fitted = now.clone();
+    fitted.fit_tile_to_art(doc(&s));
+    assert!(now.tile.width() > before.width() + 5.0, "{before:?} {:?}", now.tile);
+    assert_eq!(now.tile, fitted.tile);
+}
+
 /// The pattern that canceling pattern editing brings back fits a symbol that changed during the editing.
 #[test]
 fn canceling_pattern_editing_brings_back_a_tile_that_fits_a_changed_symbol() {

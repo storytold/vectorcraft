@@ -595,9 +595,12 @@ fn refresh_after_edit(
     refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
     // A connector that follows a new sample can be in a blend key.
     if !Arc::ptr_eq(&before_samples, doc) {
+        // The tiles fit the symbols of `before_samples`, not those of `before`.
+        cmd::tile_fit::follow_edit(&before_samples, doc);
+        let sampled = doc.clone();
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
         cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
-        cmd::tile_fit::follow_edit(before, doc);
+        cmd::tile_fit::follow_edit(&sampled, doc);
     }
     let warnings = wrap_dropped.then_some(vectorcraft_flatten::wraps::WRAPS_DROPPED).into_iter().chain(wrap.warning()).collect();
     Ok((resolved, snapped, warnings))
