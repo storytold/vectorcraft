@@ -229,14 +229,18 @@ fn a_move_that_snaps_back_sets_transform_again_without_an_undo_step() {
     s.commit_interaction().unwrap();
     assert!(s.doc().unwrap().doc.unchanged_since(&before));
     assert_eq!(steps(&s), count);
-    let preview_repeat = s.doc().unwrap().last_transform.clone();
-    assert!(preview_repeat.is_some());
-    assert_ne!(preview_repeat, recorded_repeat);
+    // The options also hold values that a move does not use, and a preview and a command keep different ones.
+    let repeated = |s: &Session| match &s.doc().unwrap().last_transform {
+        Some(LastTransform::Matrix(matrix, _)) => matrix.as_coeffs(),
+        other => panic!("not a matrix: {other:?}"),
+    };
+    let small_move = [1.0, 0.0, 0.0, 1.0, 0.25, 0.0];
+    assert_eq!(repeated(&s), small_move);
 
     run(&mut s, "object.transform", params);
     assert!(s.doc().unwrap().doc.unchanged_since(&before));
     assert_eq!(steps(&s), count);
-    assert_eq!(s.doc().unwrap().last_transform, preview_repeat);
+    assert_eq!(repeated(&s), small_move);
     run(&mut s, "edit.undo", json!({"transformAgainFollowsHistory": true}));
     run(&mut s, "edit.redo", json!({"transformAgainFollowsHistory": true}));
     assert_eq!(s.doc().unwrap().last_transform, recorded_repeat);

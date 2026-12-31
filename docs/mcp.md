@@ -18093,7 +18093,7 @@ pixels divided by the zoom, kept within the ranges. The `radius` and `tolerance`
 These commands refuse a string, a number or another value that is not true or false with
 `` `closed` must be true or false ``, naming the key; the document does not change and no undo step is recorded:
 `independent` in `path.close` and `path.setHandle`; `symmetric`, `link` and `proportional` in `path.setHandle`; `patterns` in `path.moveAnchors`; `closed`, `keepSelected`,
-`fill` and `dot` in `path.freehand` (and in `brush.freehand`); `closed` and the `corner` of a point in `path.curvature`; `corner`
+`fill` and `dot` in `path.freehand` (and in `brush.freehand`); `closed`, `cornerToggled` and the `corner` of a point in `path.curvature`; `corner`
 in `path.curvatureEdit`; `perpendicular`, `keepAngles` and `nearPointer` in `path.reshapeSegment`; and `keepSelected`, `mergeOnlySelection` and
 `merge` in `path.blob`. An explicit null is refused; omit the key to keep its default.
 
