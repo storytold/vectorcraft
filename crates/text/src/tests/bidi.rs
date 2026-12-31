@@ -545,14 +545,17 @@ fn a_font_with_the_mirrored_bracket_draws_right_to_left_brackets() {
     let font = crate::test_fonts::remapped_source_sans("One Bracket", "OneBracket-Regular", &[('א', 'A'), ('a', 'a'), ('(', '(')]).unwrap();
     assert_eq!(db.add_font(font), 1);
     let face = db.face("One Bracket", "Regular").unwrap();
-    let bracket = |text: &str| {
+    let bracket = |text: &str, composer| {
         let style = CharStyle { font_family: "One Bracket".into(), font_style: "Regular".into(), ..CharStyle::default() };
-        let laid = layout(&db, &TextObject::point(Point::ZERO, text, style));
+        let mut object = TextObject::point(Point::ZERO, text, style);
+        object.para.composer = composer;
+        let laid = layout(&db, &object);
         let at = text.find(')').unwrap();
         laid.glyphs.iter().find(|g| g.byte == at).map(|g| (g.font_id, g.gid)).unwrap()
     };
-    assert_eq!(bracket("א)"), (face.id(), face.glyph_for('(')));
-    assert_ne!(bracket("a)").0, face.id());
+    assert_eq!(bracket("א)", Composer::EveryLine), (face.id(), face.glyph_for('(')));
+    assert_ne!(bracket("a)", Composer::EveryLine).0, face.id());
+    assert_ne!(bracket("א)", Composer::StandardEveryLine).0, face.id());
 }
 
 /// Paragraph Direction is a paragraph attribute: in one text object a right-to-left paragraph

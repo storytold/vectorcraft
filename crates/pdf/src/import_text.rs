@@ -3974,6 +3974,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_ordinary_stretch_reorders_and_mirrors_brackets() {
+        let mut text = TextObject::point(Point::ORIGIN, "(א(ב", CharStyle::default());
+        to_logical(&mut text, &[false, false, true, true], None, &HashMap::new());
+        assert_eq!(text.plain_text(), "א)(ב");
+    }
+
+    #[test]
     fn a_retained_mixed_direction_ligature_keeps_its_cmap_order() {
         let mut text = TextObject::point(Point::ORIGIN, "A1א", CharStyle::default());
         let mut slots = vec![Some(Slot { glyph: 0, advance: None, characters: 1 }), Some(Slot { glyph: 1, advance: None, characters: 2 }), None];

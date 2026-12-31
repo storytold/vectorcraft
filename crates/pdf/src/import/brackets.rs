@@ -3,7 +3,7 @@
 //! can name either one for a glyph, so the glyph's outline tells which bracket it draws.
 
 use super::closed_subpaths;
-use kurbo::{Affine, BezPath, ParamCurve, ParamCurveDeriv, Point, Shape, common::GAUSS_LEGENDRE_COEFFS_8};
+use kurbo::{Affine, BezPath, ParamCurve, ParamCurveDeriv, ParamCurveExtrema, Point, Shape, common::GAUSS_LEGENDRE_COEFFS_8};
 use vectorcraft_text::mirrored_char;
 
 /// The brackets and signs that point to the left or are closed there. The ones that mirror them do so at
@@ -98,8 +98,7 @@ fn tip(outline: &BezPath) -> f64 {
     let bounds = outline.bounding_box();
     let near = 0.03 * bounds.width();
     let (mut left, mut right) = (f64::INFINITY, f64::INFINITY);
-    kurbo::flatten(outline, 0.001 * (bounds.width() + bounds.height()), |el| {
-        let Some(p) = el.end_point() else { return };
+    for p in outline.segments().flat_map(|seg| seg.extrema().into_iter().chain([0.0, 1.0]).map(move |t| seg.eval(t))) {
         let off = (p.y - bounds.center().y).abs();
         if p.x <= bounds.x0 + near {
             left = left.min(off);
@@ -107,7 +106,7 @@ fn tip(outline: &BezPath) -> f64 {
         if p.x >= bounds.x1 - near {
             right = right.min(off);
         }
-    });
+    }
     let tip = (right - left) / bounds.height();
     if tip.is_finite() { tip } else { 0.0 }
 }
@@ -192,6 +191,30 @@ mod tests {
         for named in ["{", "}"] {
             assert_eq!(as_drawn(named.into(), || Some(brace.clone())), "{");
         }
+    }
+
+    #[test]
+    fn a_braces_curved_tip_is_found_at_its_extremum() {
+        let mut brace = BezPath::new();
+        brace.move_to((1.0, 490.0));
+        brace.quad_to((-1.0, 500.0), (1.0, 510.0));
+        for point in [
+            (2.0, 520.0),
+            (2.0, 980.0),
+            (4.0, 1000.0),
+            (3.0, 980.0),
+            (3.0, 520.0),
+            (2.0, 500.0),
+            (3.0, 480.0),
+            (3.0, 20.0),
+            (4.0, 0.0),
+            (2.0, 20.0),
+            (2.0, 480.0),
+        ] {
+            brace.line_to(point);
+        }
+        brace.close_path();
+        assert!(tip(&brace) > LEAST_TIP);
     }
 
     #[test]

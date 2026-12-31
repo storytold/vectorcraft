@@ -631,8 +631,15 @@ fn right_to_left_brackets_are_typed_as_they_read_and_drawn_as_in_the_file() {
     let db = FontDb::global();
     let face = db.face("Source Serif 4", "Regular").unwrap();
     // The glyphs of each line from left to right, their characters in the file, and the type they are.
-    let lines =
-        [("(A)", "(א)", "(א)"), ("(A)", ")א(", "(א)"), ("(A", "(א", "א)"), ("(A", ")א", "א)"), ("[A]", "[א]", "[א]"), ("A(B)", "a(b)", "a(b)")];
+    let lines = [
+        ("(A)", "(א)", "(א)"),
+        ("(A)", ")א(", "(א)"),
+        ("(A", "(א", "א)"),
+        ("(A", ")א", "א)"),
+        ("[A]", "[א]", "[א]"),
+        ("A(B)", "a(b)", "a(b)"),
+        ("A(B)", "a)b(", "a(b)"),
+    ];
     for (drawn, named, typed) in lines {
         let mut pdf = krilla::Document::new();
         let mut page = pdf.start_page_with(PageSettings::from_wh(400.0, 200.0).unwrap());
