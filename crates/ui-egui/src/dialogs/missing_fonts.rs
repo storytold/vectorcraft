@@ -133,7 +133,9 @@ impl State {
     }
 
     fn beside_refusal(&self) -> Option<&'static str> {
-        if self.download.running() {
+        if !self.beside.offered {
+            Some(beside::NOT_OFFERED)
+        } else if self.download.running() {
             Some("a font download is running; stop it before using the fonts next to the document")
         } else if self.searching() {
             Some("a font folder search is running; stop it before using the fonts next to the document")
@@ -271,7 +273,7 @@ impl StackDialog for MissingFontsDialog {
 
     /// Find Fonts (`discard`): Type › Find Font on the first font the document misses, to replace it;
     /// this Missing Fonts dialog doesn't come back. Otherwise (agents), what the download's fields ask,
-    /// and stay open; with `useForDocument`, Use for This Document, unless a search or download runs; with
+    /// and stay open; with `useForDocument`, Use for This Document if offered and no search or download runs; with
     /// `searchFolder`, search that folder, and stay open; else Add Fonts, which needs chosen files.
     fn confirm(&mut self, _: &Context) -> Option<Answer> {
         let state = &self.state;
@@ -530,6 +532,17 @@ pub(crate) fn waiting(app: &mut VectorcraftApp) -> bool {
     askable(app).into_iter().any(|uid| missing_rows(app, uid).is_some_and(|fonts| !fonts.is_empty()))
 }
 
+/// Whether Missing Fonts is the top dialog and an ended download with fonts or a completed document
+/// font read is waiting to be applied.
+/// Plug-in results can then be applied while the dialog is open ([`crate::plugin_runs::poll`]). The dialog
+/// refreshes its rows after the fonts are applied so it reflects changes from those results.
+pub(crate) fn fonts_wait_for_runs(app: &VectorcraftApp) -> bool {
+    if download::ended(app) != Some(true) && !app.document_fonts.iter().any(|reading| reading.found.is_some()) {
+        return false;
+    }
+    app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.openings().last().is_some_and(|dialog| dialog.id == dialog_id(KIND))))
+}
+
 /// The Missing Fonts dialog of the open document `uid`, when fonts it uses aren't available.
 fn dialog_for(app: &mut VectorcraftApp, uid: u64) -> Option<MissingFontsDialog> {
     let fonts = missing_rows(app, uid).filter(|f| !f.is_empty())?.to_vec();
@@ -574,6 +587,7 @@ fn missing_rows(app: &mut VectorcraftApp, uid: u64) -> Option<&[Value]> {
 /// of a dialog that is gone, and with no modal dialog or popup open ([`VectorcraftApp::dialog_has_keys`]:
 /// a panel in an icon column's flyout does not count) open the dialog of the first queued document
 /// that can be asked about ([`askable`]), is still open and still misses fonts.
+/// When a document font read finishes, refresh the open dialog and queue the other finished documents.
 pub(crate) fn open_next(app: &mut VectorcraftApp) {
     let answered = app.dialogs().and_then(|d| d.with(|h| h.take::<MissingFontsDialog>()));
     if answered.is_some()
@@ -586,11 +600,11 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
     if let Some(answer) = answered.and_then(DialogResult::ok) {
         settle(app, answer);
     }
-    // A document that still misses fonts asks again.
-    for uid in beside::finish(app) {
-        if !app.ui.pending_fonts.contains(&uid) {
-            app.ui.pending_fonts.push(uid);
-        }
+    let finished = beside::finish(app);
+    if !finished.is_empty() {
+        let open = refresh_open(app);
+        let mut asked: HashSet<u64> = app.ui.pending_fonts.iter().copied().chain(open).collect();
+        app.ui.pending_fonts.extend(finished.into_iter().filter(|uid| asked.insert(*uid)));
     }
     download::finish(app);
     follow_open(app);
@@ -613,6 +627,36 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
     // Only the documents that still wait keep their rows.
     let queued = &app.ui.pending_fonts;
     app.canvas.missing_fonts.retain(|c| queued.contains(&c.key.uid));
+}
+
+/// Update the open dialog's missing fonts and folder search availability while keeping its pending request.
+/// Close it if no fonts are missing. Return the document UID if a dialog was open.
+fn refresh_open(app: &mut VectorcraftApp) -> Option<u64> {
+    let dialogs = app.dialogs()?;
+    let uid = dialogs.with(|h| h.get::<MissingFontsDialog>().map(|d| d.state.uid))?;
+    let left = missing_rows(app, uid).map(<[Value]>::to_vec).unwrap_or_default();
+    let offered = app.session.documents().iter().find(|d| d.uid == uid).is_some_and(|d| beside::Part::of(d).offered);
+    let empty = left.is_empty();
+    dialogs.with(|h| {
+        if let Some(dialog) = h.get_mut::<MissingFontsDialog>() {
+            download::set_fonts(&mut dialog.state, left);
+            dialog.state.beside.offered = offered;
+        }
+    });
+    if empty {
+        close_open(app);
+    }
+    Some(uid)
+}
+
+/// Close the open dialog without an answer. It is taken here: the next document's dialog may open in this frame.
+fn close_open(app: &mut VectorcraftApp) {
+    let (Some(dialogs), Some(ctx)) = (app.dialogs(), &app.ui_ctx) else { return };
+    dialogs.with(|h| {
+        h.cancel_by_id(ctx, dialog_id(KIND));
+        let _ = h.take::<MissingFontsDialog>();
+    });
+    app.ui.pending_font_answer = None;
 }
 
 /// Run what `answer` asks, and open the dialog again when it stays open (a search or a download
