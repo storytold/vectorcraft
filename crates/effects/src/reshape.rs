@@ -482,6 +482,9 @@ fn transformed(n: &Node, a: Affine) -> Node {
 /// trial runs all those kept so far on every copy.
 const MAX_LATER_TRIALS: usize = 8;
 
+/// Runs the effects at the given places of a list on art, and returns their [`crate::Carry`].
+type RunAtPlaces<'a> = dyn Fn(&mut Node, &[usize], &[Effect]) -> crate::Carry + 'a;
+
 /// `copied`, the copies that a Transform effect made, reshaped by those of the effects at `places` of
 /// `ran`, listed after it, that keep the art within `max` with what the fills and strokes in it make
 /// ([`live_effects_fit`]): these run their geometry effects on what the later effects make of each copy.
@@ -494,7 +497,7 @@ fn later_effects_that_fit(
     ran: &mut [Effect],
     left: &mut crate::Carry,
     max: Budget,
-    run: &dyn Fn(&mut Node, &[usize], &[Effect]) -> crate::Carry,
+    run: &RunAtPlaces<'_>,
 ) -> (Node, crate::Carry) {
     crate::note_incomplete_effect();
     let (mut art, mut carry) = (copied.clone(), crate::Carry::default());
