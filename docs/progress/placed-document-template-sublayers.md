@@ -1,0 +1,1 @@
+The symbols, patterns and grouped art of a placed file draw without the template sublayers that a fill, stroke or effect around them would read, on the canvas and in every output. Break Link, Object › Expand and saves for versions without placed documents keep those sublayers. Template sublayers in the opacity masks of the objects that make up a clipping path are left out too.

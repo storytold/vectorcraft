@@ -1,46 +1,60 @@
 //! Object → Artboards → Rearrange All Artboards (also the Artboards panel's button and menu, and
 //! the Properties panel's Rearrange All): Layout (a grid by row or by column, one row or one
-//! column), Layout Order (left to right or right to left), Columns (Rows for a grid by column),
-//! Spacing and Move Artwork with Artboard, with the document's artboard count. OK runs
-//! `artboard.rearrange` as one undo step (#681).
+//! column), Layout Order (left to right or right to left; for one column, top to bottom or bottom to
+//! top, #14244), Columns (Rows for a grid by column), Spacing and Move Artwork with Artboard, with
+//! the document's artboard count. OK runs `artboard.rearrange` as one undo step (#681).
 //!
 //! Rearrange (the Artboard tool's canvas menu and Contextual Task Bar, and the Artboards panel
 //! menu's Rearrange…) is the same dialog for the selected artboards (field `indices`), with their
 //! count. Its OK waits for a click on the canvas, which places the grid's top-left there: the
 //! grid's outline follows the pointer until then, Enter places it at the pointer (or, off the
-//! canvas, at the first selected artboard's top-left), a Space-drag still pans, and Esc, another
-//! tool or another document cancels it. The click or Enter runs `artboard.rearrange` with
-//! `indices` and `at` as one undo step
+//! canvas, leaves the first selected artboard where it is and lays the others out from it), a Space-drag still pans, and Esc, another tool or another document cancels it. The click or
+//! Enter runs `artboard.rearrange` with `indices` and `at` as one undo step
 //! (https://helpx.adobe.com/illustrator/desktop/create-manage-artboards/organize-manage-artboards/rearrange-artboards.html).
 //!
+//! Rearrange All Artboards also has a Preview check box (VectorCraft's own), off when the dialog opens:
+//! while it is on, the artboards on the canvas follow the settings, OK keeps them as the one undo step
+//! and Cancel puts them back (#14245). Rearrange for the selected artboards never has it.
+//!
 //! Fields: `layout` (`gridByRow` | `gridByColumn` | `row` | `column`), `order` (`leftToRight` |
-//! `rightToLeft`), `columns` (the rows of a grid by column), `spacing` (pt), `moveArtwork` and, for
-//! Rearrange, `indices`.
+//! `rightToLeft`, or `topToBottom` | `bottomToTop` for `column`), `columns` (the rows of a grid by
+//! column), `spacing` (pt), `moveArtwork`, with the Preview check box `preview` and, for Rearrange,
+//! `indices`.
 
+use craft::theme::variant::Tone;
 use craft::ui::choice::Segmented;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Sampler as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::display::Text;
-use craft::ui::form::{Field, FieldGroup};
+use craft::ui::form::{Field, FieldGroup, Help};
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::primitives::IconSpec;
-use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
 use craft::ui::style::TypeRole;
 use craft::ui::text::NumberField;
 use craft_geom::{BezPath, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::Unit;
-use vectorcraft_engine::cmd::newdoc::{ArtboardLayout, rearrange_grid};
+use vectorcraft_engine::cmd::newdoc::{ArtboardLayout, ArtboardOrder, rearrange_grid};
 use vectorcraft_tools::Overlay;
+pub(super) use vectorcraft_ui_dialogs::rearrange_artboards::length_kind;
 
+use super::host::preview_canvas;
 use super::layer_options::check;
+use super::set_rules::count_in;
 use crate::VectorcraftApp;
 use crate::page_glyphs::LayoutGlyph;
+use crate::panels::properties::range_message;
 use crate::state::RearrangePlacement;
 
 /// The command Rearrange All Artboards runs; the key of its dialog.
 pub(crate) const CMD: &str = "artboard.rearrange";
+
+/// The widest spacing [`CMD`] accepts, in points, on either side of 0.
+const MAX_SPACING: f64 = 1.0e5;
+
+/// The undo step a kept preview records, named as [`CMD`] names its own.
+const STEP: &str = "Rearrange Artboards";
 
 /// The status bar's message while a Rearrange waits for its click.
 pub(crate) const PLACE_HINT: &str = "Click on the canvas to place the artboards (Esc cancels)";
@@ -51,21 +65,35 @@ static GRID_BY_COLUMN: LayoutGlyph = LayoutGlyph { tiles: &[(0, 0), (0, 1), (1, 
 static GRID_BY_COLUMN_RTL: LayoutGlyph = LayoutGlyph { tiles: &[(1, 0), (1, 1), (0, 0), (0, 1)] };
 static ROW: LayoutGlyph = LayoutGlyph { tiles: &[(0, 0), (1, 0), (2, 0)] };
 static ROW_RTL: LayoutGlyph = LayoutGlyph { tiles: &[(2, 0), (1, 0), (0, 0)] };
-/// One column reads the same either way.
 static COLUMN: LayoutGlyph = LayoutGlyph { tiles: &[(0, 0), (0, 1), (0, 2)] };
+static COLUMN_BTT: LayoutGlyph = LayoutGlyph { tiles: &[(0, 2), (0, 1), (0, 0)] };
 static LEFT_TO_RIGHT: LayoutGlyph = LayoutGlyph { tiles: &[(0, 0), (1, 0)] };
 static RIGHT_TO_LEFT: LayoutGlyph = LayoutGlyph { tiles: &[(1, 0), (0, 0)] };
+static TOP_TO_BOTTOM: LayoutGlyph = LayoutGlyph { tiles: &[(0, 0), (0, 1)] };
+static BOTTOM_TO_TOP: LayoutGlyph = LayoutGlyph { tiles: &[(0, 1), (0, 0)] };
 
-/// A layout's toggle: its tooltip and its picture in the order the toggles preview (`rtl`: right to left).
-fn layout_glyph(l: ArtboardLayout, rtl: bool) -> (&'static str, &'static LayoutGlyph) {
-    match (l, rtl) {
+/// A layout's toggle: its tooltip and its picture in the order the toggles preview (`reversed`: from
+/// right to left, or one column from bottom to top).
+fn layout_glyph(l: ArtboardLayout, reversed: bool) -> (&'static str, &'static LayoutGlyph) {
+    match (l, reversed) {
         (ArtboardLayout::GridByRow, false) => (tl!("Grid by Row"), &GRID_BY_ROW),
         (ArtboardLayout::GridByRow, true) => (tl!("Grid by Row"), &GRID_BY_ROW_RTL),
         (ArtboardLayout::GridByColumn, false) => (tl!("Grid by Column"), &GRID_BY_COLUMN),
         (ArtboardLayout::GridByColumn, true) => (tl!("Grid by Column"), &GRID_BY_COLUMN_RTL),
         (ArtboardLayout::Row, false) => (tl!("Arrange by Row"), &ROW),
         (ArtboardLayout::Row, true) => (tl!("Arrange by Row"), &ROW_RTL),
-        (ArtboardLayout::Column, _) => (tl!("Arrange by Column"), &COLUMN),
+        (ArtboardLayout::Column, false) => (tl!("Arrange by Column"), &COLUMN),
+        (ArtboardLayout::Column, true) => (tl!("Arrange by Column"), &COLUMN_BTT),
+    }
+}
+
+/// An order's toggle: its tooltip and its picture.
+fn order_glyph(order: ArtboardOrder) -> (&'static str, &'static LayoutGlyph) {
+    match order {
+        ArtboardOrder::LeftToRight => (tl!("Change to Left-to-Right Layout"), &LEFT_TO_RIGHT),
+        ArtboardOrder::RightToLeft => (tl!("Change to Right-to-Left Layout"), &RIGHT_TO_LEFT),
+        ArtboardOrder::TopToBottom => (tl!("Top to Bottom"), &TOP_TO_BOTTOM),
+        ArtboardOrder::BottomToTop => (tl!("Bottom to Top"), &BOTTOM_TO_TOP),
     }
 }
 
@@ -75,6 +103,8 @@ pub(crate) struct RearrangeValues {
     layout: ArtboardLayout,
     /// Layout Order is right to left.
     rtl: bool,
+    /// Layout Order of one column is bottom to top.
+    bottom_up: bool,
     columns: f64,
     spacing: f64,
     move_artwork: bool,
@@ -82,7 +112,7 @@ pub(crate) struct RearrangeValues {
 
 impl Default for RearrangeValues {
     fn default() -> Self {
-        RearrangeValues { layout: ArtboardLayout::GridByRow, rtl: false, columns: 2.0, spacing: 20.0, move_artwork: true }
+        RearrangeValues { layout: ArtboardLayout::GridByRow, rtl: false, bottom_up: false, columns: 2.0, spacing: 20.0, move_artwork: true }
     }
 }
 
@@ -90,38 +120,42 @@ impl RearrangeValues {
     /// `artboard.rearrange` parameters.
     fn params(&self) -> Value {
         json!({
-            "layout": self.layout.id(), "order": self.order(), "columns": self.columns,
+            "layout": self.layout.id(), "order": self.order(self.layout).id(), "columns": self.columns,
             "spacing": self.spacing, "moveArtwork": self.move_artwork,
         })
     }
 
-    fn order(&self) -> &'static str {
-        if self.rtl { "rightToLeft" } else { "leftToRight" }
+    /// The orders Layout Order offers for the layout, the default one first.
+    fn orders(&self) -> [ArtboardOrder; 2] {
+        if self.layout == ArtboardLayout::Column {
+            [ArtboardOrder::TopToBottom, ArtboardOrder::BottomToTop]
+        } else {
+            [ArtboardOrder::LeftToRight, ArtboardOrder::RightToLeft]
+        }
+    }
+
+    /// The order chosen for `layout`; one column keeps its own.
+    fn order(&self, layout: ArtboardLayout) -> ArtboardOrder {
+        match (layout == ArtboardLayout::Column, self.rtl, self.bottom_up) {
+            (true, _, false) => ArtboardOrder::TopToBottom,
+            (true, _, true) => ArtboardOrder::BottomToTop,
+            (false, false, _) => ArtboardOrder::LeftToRight,
+            (false, true, _) => ArtboardOrder::RightToLeft,
+        }
+    }
+
+    fn set_order(&mut self, order: ArtboardOrder) {
+        match order {
+            ArtboardOrder::LeftToRight => self.rtl = false,
+            ArtboardOrder::RightToLeft => self.rtl = true,
+            ArtboardOrder::TopToBottom => self.bottom_up = false,
+            ArtboardOrder::BottomToTop => self.bottom_up = true,
+        }
     }
 
     /// A grid has a count to set; one row or column has none.
     fn is_grid(&self) -> bool {
         matches!(self.layout, ArtboardLayout::GridByRow | ArtboardLayout::GridByColumn)
-    }
-
-    /// One column reads the same either way, so its order is not a choice.
-    fn has_order(&self) -> bool {
-        self.layout != ArtboardLayout::Column
-    }
-}
-
-/// The length unit a document unit shows as.
-pub(super) fn length_kind(unit: Unit) -> UnitKind {
-    match unit {
-        Unit::Picas => UnitKind::Picas,
-        Unit::Inches => UnitKind::Inches,
-        Unit::Millimeters => UnitKind::Millimetres,
-        Unit::Centimeters => UnitKind::Centimetres,
-        Unit::Pixels => UnitKind::Pixels,
-        Unit::Meters => UnitKind::Metres,
-        Unit::Yards => UnitKind::Yards,
-        Unit::Feet | Unit::FeetInches => UnitKind::Feet,
-        _ => UnitKind::Points,
     }
 }
 
@@ -147,8 +181,12 @@ pub(crate) fn open_selected(app: &mut VectorcraftApp, indices: &[usize]) {
     }
 }
 
-/// Opens the dialog for `indices` (Rearrange), or for every artboard (Rearrange All Artboards).
+/// Opens the dialog for `indices` (Rearrange), or for every artboard (Rearrange All Artboards). The preview of a
+/// dialog this one replaces is rolled back first.
 fn open_with(app: &mut VectorcraftApp, indices: Option<Vec<usize>>) -> Result<Value, String> {
+    std::mem::take(&mut app.object_dialogs.rearrange).cancel(app);
+    let preview = indices.is_none().then_some(false);
+    let canvas = preview.and_then(|_| preview_canvas(app));
     let st = app.session.active().ok_or("no document")?;
     let artboards = indices.as_ref().map_or(st.doc.artboards.len(), Vec::len);
     let selected = indices
@@ -156,12 +194,26 @@ fn open_with(app: &mut VectorcraftApp, indices: Option<Vec<usize>>) -> Result<Va
             indices.into_iter().map(|i| st.doc.artboards.get(i).map(|a| (i, a.id)).ok_or("no such artboard")).collect::<Result<Vec<_>, _>>()
         })
         .transpose()?;
-    let values = RearrangeValues { spacing: app.ui.rearrange_artboards_spacing.as_f64().unwrap_or(20.0), ..RearrangeValues::default() };
+    // Settings can hold a spacing outside the range the command accepts.
+    let spacing = app.ui.rearrange_artboards_spacing.as_f64().unwrap_or(20.0).clamp(-MAX_SPACING, MAX_SPACING);
+    let values = RearrangeValues { spacing, ..RearrangeValues::default() };
     let document = (st.uid, st.reverts);
     let lengths = LengthUnits::new(UnitKind::Points, length_kind(app.session.general_unit()), 72.0);
     let lengths = crate::fields::bare_points(lengths, app.session.prefs.numbers_without_units_are_points);
     let dialogs = app.dialogs().ok_or("no window")?;
-    dialogs.with(|host| host.open(RearrangeArtboardsDialog { id: dialog_id(CMD), open: true, values, document, selected, artboards, lengths }));
+    let dialog = RearrangeArtboardsDialog {
+        id: dialog_id(CMD),
+        open: true,
+        values,
+        document,
+        selected,
+        artboards,
+        lengths,
+        preview,
+        canvas,
+        notes: RangeNotes::default(),
+    };
+    dialogs.with(|host| host.open(dialog));
     Ok(Value::Null)
 }
 
@@ -187,6 +239,23 @@ pub(crate) struct RearrangeArtboardsDialog {
     artboards: usize,
     /// The lengths Spacing keeps and shows.
     lengths: LengthUnits,
+    /// Whether the Preview check box is on. None, for the selected artboards, shows no box.
+    preview: Option<bool>,
+    /// The canvas the dialog previews on: the wheel still moves its view under the modal layer.
+    canvas: Option<egui::Id>,
+    notes: RangeNotes,
+}
+
+/// The range of each number whose last entry was outside it, shown under the field until another value lands.
+#[derive(Clone, Default)]
+struct RangeNotes {
+    columns: Option<String>,
+    spacing: Option<String>,
+}
+
+/// The help line of a number field with range note `note`.
+fn range_help(note: Option<&String>) -> Option<Help> {
+    note.map(|note| Help::Status(Tone::Warn, note.clone().into()))
 }
 
 pub(crate) struct RearrangeAnswer {
@@ -202,12 +271,13 @@ impl RearrangeArtboardsDialog {
 }
 
 /// The rows of the dialog for `artboards` artboards, Spacing shown in `unit`.
-fn body(ui: &mut egui::Ui, v: &mut RearrangeValues, artboards: usize, selected: bool, lengths: LengthUnits) {
+fn body(ui: &mut egui::Ui, v: &mut RearrangeValues, notes: &mut RangeNotes, artboards: usize, selected: bool, lengths: LengthUnits) {
     Field::new(tl!("Layout:")).id_salt("layout").show(ui, |ui, _| {
         let entries: Vec<Entry<ArtboardLayout>> = ArtboardLayout::ALL
             .into_iter()
             .map(|l| {
-                let (tip, glyph) = layout_glyph(l, v.rtl);
+                let reversed = matches!(v.order(l), ArtboardOrder::RightToLeft | ArtboardOrder::BottomToTop);
+                let (tip, glyph) = layout_glyph(l, reversed);
                 Entry::new(l, tip).icon(IconSpec::glyph(glyph))
             })
             .collect();
@@ -215,28 +285,38 @@ fn body(ui: &mut egui::Ui, v: &mut RearrangeValues, artboards: usize, selected: 
             v.layout = l;
         }
     });
-    Field::new(tl!("Layout Order:")).id_salt("order").enabled(v.has_order()).show(ui, |ui, _| {
-        let entries = [
-            Entry::new(false, tl!("Change to Left-to-Right Layout")).icon(IconSpec::glyph(&LEFT_TO_RIGHT)),
-            Entry::new(true, tl!("Change to Right-to-Left Layout")).icon(IconSpec::glyph(&RIGHT_TO_LEFT)),
-        ];
-        if let Some(rtl) = Segmented::new(tl!("Layout Order:"), Bind::given(v.rtl), &entries).show(ui).value().copied() {
-            v.rtl = rtl;
+    Field::new(tl!("Layout Order:")).id_salt("order").show(ui, |ui, _| {
+        let entries = v.orders().map(|order| {
+            let (tip, glyph) = order_glyph(order);
+            Entry::new(order, tip).icon(IconSpec::glyph(glyph))
+        });
+        if let Some(order) = Segmented::new(tl!("Layout Order:"), Bind::given(v.order(v.layout)), &entries).show(ui).value().copied() {
+            v.set_order(order);
         }
     });
     // The rows of a grid by column.
     let count = if v.layout == ArtboardLayout::GridByColumn { tl!("Rows:") } else { tl!("Columns:") };
-    Field::new(count).id_salt("columns").enabled(v.is_grid()).show(ui, |ui, _| {
+    let mut row = Field::new(count).id_salt("columns").enabled(v.is_grid());
+    if let Some(help) = range_help(notes.columns.as_ref().filter(|_| v.is_grid())) {
+        row = row.help(help);
+    }
+    row.show(ui, |ui, _| {
         let most = artboards.max(1) as f64;
         let field = NumberField::new(count, Bind::given(Some(v.columns))).range(1.0..=most).step(1.0).show(ui);
         if let Some(Some(columns)) = field.edit.events.landed().copied() {
             v.columns = columns.round().clamp(1.0, most);
+            notes.columns = field.out_of_range.as_ref().map(|alert| range_message(alert, &Env::of(ui)));
         }
     });
-    Field::new(tl!("Spacing:")).id_salt("spacing").show(ui, |ui, _| {
-        let field = NumberField::length(tl!("Spacing:"), Bind::given(Some(v.spacing)), lengths).show(ui);
+    let mut row = Field::new(tl!("Spacing:")).id_salt("spacing");
+    if let Some(help) = range_help(notes.spacing.as_ref()) {
+        row = row.help(help);
+    }
+    row.show(ui, |ui, _| {
+        let field = NumberField::length(tl!("Spacing:"), Bind::given(Some(v.spacing)), lengths).range(-MAX_SPACING..=MAX_SPACING).show(ui);
         if let Some(Some(spacing)) = field.edit.events.landed().copied() {
             v.spacing = spacing;
+            notes.spacing = field.out_of_range.as_ref().map(|alert| range_message(alert, &Env::of(ui)));
         }
     });
     Field::new(tl!("Options:")).id_salt("options").show(ui, |ui, _| {
@@ -263,12 +343,20 @@ impl StackDialog for RearrangeArtboardsDialog {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<RearrangeAnswer>> {
-        let (artboards, lengths) = (self.artboards, self.lengths);
+        let (artboards, lengths, canvas) = (self.artboards, self.lengths, self.canvas);
         let selected = self.selected.is_some();
         let title = if selected { tl!("Rearrange") } else { tl!("Rearrange All Artboards") };
-        let shown = FormDialog::new(title, Bind::bound(&mut self.values)).opened(Bind::bound(&mut self.open)).show(ui, |ui, _, v| {
+        let mut form = FormDialog::new(title, Bind::bound(&mut self.values)).opened(Bind::bound(&mut self.open));
+        if let Some(on) = &mut self.preview {
+            form = form.preview(Some(Bind::bound(on)));
+        }
+        let notes = &mut self.notes;
+        let shown = form.show(ui, |ui, cx, v| {
+            if let Some(canvas) = canvas {
+                cx.keep_view_open(canvas);
+            }
             // The labels share one column, so the controls start at one x.
-            FieldGroup::new(title).show(ui, |ui, _| body(ui, v, artboards, selected, lengths));
+            FieldGroup::new(title).show(ui, |ui, _| body(ui, v, notes, artboards, selected, lengths));
             true
         });
         match (shown.accepted, shown.closed) {
@@ -284,12 +372,27 @@ impl StackDialog for RearrangeArtboardsDialog {
 
     fn json_fields(&self) -> Option<Value> {
         let v = &self.values;
-        let mut fields =
-            json!({"layout": v.layout.id(), "order": v.order(), "columns": v.columns, "spacing": v.spacing, "moveArtwork": v.move_artwork});
+        let mut fields = json!({"layout": v.layout.id(), "order": v.order(v.layout).id(), "columns": v.columns, "spacing": v.spacing, "moveArtwork": v.move_artwork});
         if let Some(selected) = &self.selected {
             fields["indices"] = json!(selected.iter().map(|(index, _)| index).collect::<Vec<_>>());
         }
+        if let Some(on) = self.preview {
+            fields["preview"] = json!(on);
+        }
         Some(fields)
+    }
+
+    // Puts every setting and the Preview check box back when a field is refused: `json_fields` leaves
+    // out the settings the layout does not use.
+    fn set_json_fields(&mut self, ctx: &egui::Context, fields: &[(String, Value)]) -> Result<(), String> {
+        let before = (self.values.clone(), self.preview, self.notes.clone());
+        for (field, value) in fields {
+            if let Err(refusal) = self.set_json_field(ctx, field, value.clone()) {
+                (self.values, self.preview, self.notes) = before;
+                return Err(refusal);
+            }
+        }
+        Ok(())
     }
 
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
@@ -299,44 +402,66 @@ impl StackDialog for RearrangeArtboardsDialog {
         match field {
             "layout" => v.layout = value.as_str().and_then(ArtboardLayout::parse).ok_or_else(rejects)?,
             "order" => {
-                let rtl = match value.as_str() {
-                    Some("leftToRight") => false,
-                    Some("rightToLeft") => true,
-                    _ => return Err(rejects()),
-                };
-                if !v.has_order() {
-                    return Err(inactive());
-                }
-                v.rtl = rtl;
+                let order = value.as_str().and_then(ArtboardOrder::parse).filter(|o| v.orders().contains(o)).ok_or_else(rejects)?;
+                v.set_order(order);
             }
             "columns" => {
-                let columns = value.as_f64().filter(|c| c.is_finite()).ok_or_else(rejects)?;
                 if !v.is_grid() {
                     return Err(inactive());
                 }
-                v.columns = columns.round().clamp(1.0, self.artboards.max(1) as f64);
+                v.columns = count_in(field, &value, (1, self.artboards.max(1) as i64))? as f64;
+                self.notes.columns = None;
             }
-            "spacing" => v.spacing = value.as_f64().filter(|s| s.is_finite()).ok_or_else(rejects)?,
+            "spacing" => {
+                v.spacing = value.as_f64().filter(|s| s.abs() <= MAX_SPACING).ok_or_else(rejects)?;
+                self.notes.spacing = None;
+            }
             "moveArtwork" => v.move_artwork = value.as_bool().ok_or_else(rejects)?,
+            "preview" if self.preview.is_some() => self.preview = Some(value.as_bool().ok_or_else(rejects)?),
             _ => return Err(FieldRefusal::Unknown.message(field)),
         }
         Ok(())
     }
 }
 
-/// Runs `artboard.rearrange` for the settings OK confirmed, and remembers the spacing of a successful
-/// one. Rearrange for the selected artboards runs nothing yet: it waits for its click on the canvas
-/// ([`place`]).
+/// Previews the open dialog's settings on its document while its Preview box is on, and rolls the preview
+/// back once the box is off or the dialog is gone without OK. OK runs `artboard.rearrange` for its
+/// settings, or keeps the preview of them, and a successful one's spacing is remembered. Rearrange for the
+/// selected artboards runs nothing yet: it waits for its click on the canvas ([`place`]).
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
-    let Some(DialogResult::Ok(RearrangeAnswer { values, document, selected })) = dialogs.with(|host| host.take::<RearrangeArtboardsDialog>()) else {
+    let mut preview = std::mem::take(&mut app.object_dialogs.rearrange);
+    let (result, open) = dialogs.with(|host| {
+        let result = host.take::<RearrangeArtboardsDialog>();
+        (result, host.get::<RearrangeArtboardsDialog>().map(|d| (d.document, d.preview == Some(true), d.values.params())))
+    });
+    let Some(DialogResult::Ok(RearrangeAnswer { values, document, selected })) = result else {
+        let Some((document, on, params)) = open else {
+            preview.cancel(app);
+            return;
+        };
+        // Switching or reverting the drawing rolled the preview back: a new one starts when the opening drawing,
+        // not reverted since, is in front again.
+        if app.session.active().is_some_and(|st| (st.uid, st.reverts) == document) {
+            // `run` reports a refused preview in the status bar itself.
+            let _ = preview.run(app, on, STEP, CMD, &params);
+            // A command from outside the dialog stays a step of its own under the preview.
+            preview.keep_outside_edits(app);
+            app.object_dialogs.rearrange = preview;
+        }
         return;
     };
     let applied = match app.session.active() {
         Some(st) if st.uid == document.0 && st.reverts != document.1 => Err(tl!("Reopen Rearrange Artboards after reverting the drawing").to_owned()),
         Some(st) if (st.uid, st.reverts) == document => match selected {
             Some(selected) => wait_for_click(app, &selected, values.params()),
-            None => app.run(CMD, values.params()).map(drop),
+            None if preview.owns(app) && !app.session.dialog_preview_suspended() => preview.commit(app, CMD, values.params()).map(drop),
+            // Without a preview, or with one a tool's gesture suspends, the command runs as it does from anywhere
+            // else, beside the tool's edit too.
+            None => {
+                preview.cancel(app);
+                app.run(CMD, values.params()).map(drop)
+            }
         },
         _ => Err(tl!("Rearrange Artboards can only change the document where it was opened.").to_owned()),
     };
@@ -405,8 +530,9 @@ pub(crate) fn arm(app: &mut VectorcraftApp) {
 }
 
 /// Runs the waiting placement's `artboard.rearrange` with the grid's top-left at `at` (the pressed
-/// point, or the pointer when Enter placed it); without `at` the grid starts at the first selected
-/// artboard's top-left. When every selected artboard is locked, the status bar says so.
+/// point, or the pointer when Enter placed it); without `at` the first selected artboard stays
+/// where it is and the others are laid out from it. When every selected artboard is locked, the status
+/// bar says so.
 pub(crate) fn place(app: &mut VectorcraftApp, at: Option<Point>) {
     if !refresh_placement(app) {
         return;
@@ -437,8 +563,9 @@ pub(crate) fn placement_overlays(app: &VectorcraftApp) -> Vec<Overlay> {
     let p = &pl.params;
     let layout = p["layout"].as_str().and_then(ArtboardLayout::parse).unwrap_or_default();
     let lines = p["columns"].as_f64().filter(|c| c.is_finite()).map_or(2, |c| c.round().max(1.0) as u64);
-    let spacing = p["spacing"].as_f64().filter(|s| s.is_finite()).unwrap_or(20.0).clamp(-1.0e5, 1.0e5);
-    let (origins, ..) = rearrange_grid(&sizes, at, layout, lines, spacing, p["order"] == "rightToLeft");
+    let spacing = p["spacing"].as_f64().filter(|s| s.is_finite()).unwrap_or(20.0).clamp(-MAX_SPACING, MAX_SPACING);
+    let order = p["order"].as_str().and_then(ArtboardOrder::parse).unwrap_or_default();
+    let (origins, ..) = rearrange_grid(&sizes, at, layout, lines, spacing, order);
     // A locked artboard keeps its cell but stays where it is.
     origins
         .iter()
@@ -462,43 +589,7 @@ mod tests {
     use super::*;
     use vectorcraft_engine::Session;
 
-    fn app(artboards: u32) -> VectorcraftApp {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 100, "height": 50, "artboards": artboards})).unwrap();
-        app
-    }
-
-    fn origins(app: &VectorcraftApp) -> Vec<(f64, f64)> {
-        app.session.active().unwrap().doc.artboards.iter().map(|a| (a.rect.x0, a.rect.y0)).collect()
-    }
-
-    /// Opens the dialog as the menu item does.
-    fn open_from_menu(app: &mut VectorcraftApp) {
-        let (id, p) = crate::menus::click_target("Rearrange All Artboards…", CMD, &Value::Null);
-        crate::menus::invoke(app, &id, p);
-    }
-
-    fn open_id(app: &VectorcraftApp) -> DialogId {
-        app.dialogs().unwrap().with(|host| host.open_dialogs().last().map(|d| d.id)).unwrap()
-    }
-
-    /// Sets `edits` in the open dialog in order; the first refusal is returned.
-    fn set(app: &VectorcraftApp, edits: &[(&str, Value)]) -> Result<(), String> {
-        let (ctx, id) = (app.ui_ctx.clone().unwrap(), open_id(app));
-        edits.iter().try_for_each(|(field, value)| app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, field, value.clone())))
-    }
-
-    /// Presses OK and runs the host pump, which runs the command.
-    fn ok(app: &mut VectorcraftApp) {
-        let (ctx, id) = (app.ui_ctx.clone().unwrap(), open_id(app));
-        app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
-        crate::dialogs::host::pump(app, &ctx);
-    }
-
-    /// The open dialog's fields.
-    fn fields(app: &VectorcraftApp) -> Value {
-        app.dialogs().unwrap().with(|host| host.open_dialogs().last().and_then(|d| d.fields.clone())).unwrap()
-    }
+    include!("../tests/support/dialogs/rearrange_artboards/tests.rs");
 
     fn check_rearrange_stays_in_opening_document(selected: bool) {
         let mut app = app(3);
@@ -533,6 +624,27 @@ mod tests {
     #[test]
     fn rearrange_opening_for_selected_artboards_cannot_place_in_a_new_tab() {
         check_rearrange_stays_in_opening_document(true);
+    }
+
+    /// The dialog accepts the spacings the command accepts, and opens on the nearest one when the
+    /// settings hold another.
+    #[test]
+    fn rearrange_spacing_stays_in_the_commands_range() {
+        let mut app = app(3);
+        // The widest spacing moves artboards past the edge of a bounded canvas, which the command refuses.
+        app.run("document.setup", json!({"canvas": "infinite"})).unwrap();
+        let before = origins(&app);
+        app.ui.rearrange_artboards_spacing = json!(250_000);
+        open_from_menu(&mut app);
+        assert_eq!(fields(&app)["spacing"], json!(MAX_SPACING));
+        for spacing in [100_001, -100_001] {
+            assert!(set(&app, &[("spacing", json!(spacing))]).is_err(), "{spacing}");
+        }
+        assert_eq!(fields(&app)["spacing"], json!(MAX_SPACING));
+        set(&app, &[("spacing", json!(-MAX_SPACING))]).unwrap();
+        ok(&mut app);
+        assert_ne!(origins(&app), before, "the command ran");
+        assert_eq!(app.ui.rearrange_artboards_spacing, json!(-MAX_SPACING));
     }
 
     fn check_revert_retires_rearrange(selected: bool, already_confirmed: bool) {
@@ -629,50 +741,6 @@ mod tests {
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
     }
 
-    /// #681: the menu item opens the dialog; each setting reaches `artboard.rearrange`, as one undo step; a
-    /// setting the layout makes meaningless is refused.
-    #[test]
-    fn rearrange_fields_reach_the_command() {
-        type Settings<'a> = &'a [(&'a str, Value)];
-        type Positions<'a> = &'a [(f64, f64)];
-        let cases: [(u32, Settings<'_>, Positions<'_>); 2] = [
-            (3, &[("layout", json!("row")), ("order", json!("rightToLeft")), ("spacing", json!(10))], &[(220.0, 0.0), (110.0, 0.0), (0.0, 0.0)]),
-            (
-                4,
-                &[("layout", json!("gridByColumn")), ("order", json!("rightToLeft")), ("columns", json!(2))],
-                &[(120.0, 0.0), (120.0, 70.0), (0.0, 0.0), (0.0, 70.0)],
-            ),
-        ];
-        for (artboards, edits, want) in cases {
-            let mut app = app(artboards);
-            open_from_menu(&mut app);
-            set(&app, edits).unwrap();
-            let undo = app.session.doc().unwrap().history.undo.len();
-            ok(&mut app);
-            assert!(!app.any_dialog_open());
-            assert_eq!(origins(&app), want);
-            assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
-        }
-        let mut app = app(3);
-        open_from_menu(&mut app);
-        assert!(set(&app, &[("layout", json!("column")), ("order", json!("rightToLeft"))]).is_err(), "one column has no order");
-        assert!(set(&app, &[("layout", json!("column")), ("columns", json!(2))]).is_err(), "one column has no count");
-        assert!(set(&app, &[("layout", json!("row")), ("columns", json!(2))]).is_err(), "one row has no count");
-        assert!(set(&app, &[("layout", json!("gridByRow")), ("columns", json!(2))]).is_ok());
-    }
-
-    /// The spacing confirmed last is the one the dialog opens with next time (#4558).
-    #[test]
-    fn keeps_spacing_when_reopening_after_rearranging() {
-        let mut app = app(3);
-        app.run("ui.menuDialog", json!({"command": CMD})).unwrap();
-        set(&app, &[("spacing", json!(37))]).unwrap();
-        ok(&mut app);
-
-        app.run("ui.menuDialog", json!({"command": CMD})).unwrap();
-        assert_eq!(fields(&app)["spacing"].as_f64(), Some(37.0));
-    }
-
     /// The Artboard tool's canvas menu opens Rearrange for the artboards the tool has selected,
     /// with their count; OK moves nothing and waits for a click on the canvas with those artboards
     /// and the dialog's fields. Rearrange All Artboards still lays out every artboard at once.
@@ -739,48 +807,53 @@ mod tests {
         assert_eq!(starts, [Point::new(500.0, 300.0), Point::new(610.0, 300.0)]);
     }
 
-    /// The labels share one column, so every control starts at one x whatever the length of its own label.
+    /// The outlines of a column from bottom to top are where the click then puts the artboards.
     #[test]
-    fn the_controls_start_at_one_left_edge() {
-        use crate::tests::panel_harness::Panel;
-        use craft::ui::contract::Role;
-
-        let mut panel = Panel::new(app(4), crate::tests::picks::dialogs);
-        panel.room(egui::vec2(900.0, 900.0));
-        open_from_menu(&mut panel.app());
-        panel.frame();
-        panel.frame();
-        let columns = panel.rect_role("Columns:", Role::SPIN_BUTTON);
-        for (name, role) in [("Spacing:", Role::SPIN_BUTTON), ("Move Artwork with Artboard", Role::CHECK_BOX)] {
-            let rect = panel.rect_role(name, role);
-            assert!((rect.left() - columns.left()).abs() <= 0.5, "{name} starts at {rect:?}, Columns: at {columns:?}");
-        }
+    fn the_placement_outline_of_a_column_from_bottom_to_top_is_where_the_artboards_land() {
+        let mut app = app(3);
+        app.session.execute("artboard.setProps", &json!({"index": 1, "height": 80})).unwrap();
+        app.select_tool("artboard");
+        open_selected(&mut app, &[0, 1, 2]);
+        set(&app, &[("layout", json!("column")), ("order", json!("bottomToTop"))]).unwrap();
+        ok(&mut app);
+        let at = Point::new(500.0, 300.0);
+        app.hover_doc = Some(at);
+        let outlined: Vec<(f64, f64)> = placement_overlays(&app)
+            .iter()
+            .map(|o| match o {
+                Overlay::Path { path, .. } => path.elements().first().and_then(|e| e.end_point()).map(|p| (p.x, p.y)).unwrap(),
+                o => panic!("{o:?}"),
+            })
+            .collect();
+        place(&mut app, Some(at));
+        assert_eq!(outlined, origins(&app));
+        assert_eq!(outlined.last(), Some(&(500.0, 300.0)), "the last artboard is at the top");
     }
 
-    /// Leaving Columns or Spacing on text that is not a number cancels the typing, and the field goes back to the value
-    /// it had before it.
+    /// With the default preferences, Rearrange All Artboards has a Preview check box that starts off. Rearrange for the
+    /// selected artboards has no Preview field or check box.
     #[test]
-    fn a_canceled_columns_or_spacing_edit_restores_the_value_before_it() {
+    fn preview_shows_only_for_all_artboards_and_starts_off() {
         use crate::tests::panel_harness::Panel;
         use craft::ui::contract::Role;
-        use egui::{Key, Modifiers};
 
-        for (name, key) in [("Columns:", "columns"), ("Spacing:", "spacing")] {
-            let mut panel = Panel::new(app(4), crate::tests::picks::dialogs);
+        for selected in [false, true] {
+            let mut app = app_with_art();
+            app.select_tool("artboard");
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
             panel.room(egui::vec2(900.0, 900.0));
-            open_from_menu(&mut panel.app());
-            set(&panel.app(), &[("layout", json!("gridByRow"))]).unwrap();
+            if selected {
+                open_selected(&mut panel.app(), &[0, 2]);
+            } else {
+                open_from_menu(&mut panel.app());
+            }
             panel.frame();
-            let before = fields(&panel.app());
-            panel.click_role(name, Role::SPIN_BUTTON);
-            panel.key(Key::A, Modifiers::COMMAND);
-            panel.type_text("3");
-            assert_ne!(fields(&panel.app())[key], before[key], "typing into {name} proposes a value");
-            panel.type_text("x");
-            panel.key(Key::Tab, Modifiers::NONE);
             panel.frame();
-            assert!(panel.app().any_dialog_open(), "leaving {name} keeps the dialog open");
-            assert_eq!(fields(&panel.app()), before, "leaving {name} on text that is not a number restores its value");
+            let started = (!selected).then_some(json!(false));
+            assert_eq!(panel.shows_role("Preview", Role::CHECK_BOX), !selected, "selected artboards {selected}");
+            assert_eq!(fields(&panel.app()).get("preview"), started.as_ref(), "selected artboards {selected}");
+            assert_eq!(set(&panel.app(), &[("preview", json!(true))]).is_ok(), !selected, "selected artboards {selected}");
+            assert!(set(&panel.app(), &[("preview", json!("yes"))]).is_err(), "selected artboards {selected}");
         }
     }
 }

@@ -561,8 +561,9 @@ struct Tones {
 
 impl Tones {
     /// The tones over the cells `nx` × `ny` from cell (`x0`, `y0`) of side `cell`. With an
-    /// `outline`, a mean leaves out the samples outside it while it has some inside, so the white
-    /// around the art does not lighten the dots on its edge.
+    /// `outline`, a mean leaves out the samples outside it while it has some inside, or some on
+    /// pixels that hold the art ([`Samples::within`]), so the white around the art does not lighten
+    /// the dots on its edge.
     fn new(
         samples: &Samples,
         cell: f64,
@@ -592,7 +593,9 @@ impl Tones {
                     let (sum, n) = next_to(n, (w, h)).filter(|&n| of(n)).fold((0.0, 0u32), |(sum, n), k| (sum + tones[k], n + 1));
                     (n > 0).then(|| sum / f64::from(n))
                 };
-                inside.as_ref().and_then(|inside| mean(&|n| inside[n])).or_else(|| mean(&|_| true)).unwrap_or(0.0)
+                let art = |n: usize| samples.is_art(Self::place(first, n % w, n / w, cell));
+                let clipped = inside.as_ref().and_then(|inside| mean(&|n| inside[n]).or_else(|| mean(&art)));
+                clipped.or_else(|| mean(&|_| true)).unwrap_or(0.0)
             })
             .collect();
         Self { first, w, h, means, inside }
@@ -615,14 +618,16 @@ impl Tones {
     }
 
     /// The art's color under a dot at `x`, `y`: the mean of the samples of the cell around it that
-    /// are inside the outline.
+    /// are inside the outline, or with none, of those that show the art ([`Samples::art_mask`]).
     fn color(&self, samples: &Samples, cell: f64, x: f64, y: f64) -> [u8; 3] {
         let margin = (AROUND + 1) as f64;
         let (i, j) = ((((x + margin) * 3.0) as usize).clamp(1, self.w - 2), (((y + margin) * 3.0) as usize).clamp(1, self.h - 2));
+        let c = Self::place(self.first, i, j, cell);
         let mask = self.inside.as_ref().map_or(super::ALL_SAMPLES, |inside| {
-            (0..9).filter(|k| inside[(j + k % 3 - 1) * self.w + i + k / 3 - 1]).fold(0, |mask, k| mask | 1 << k)
+            let mask = (0..9).filter(|k| inside[(j + k % 3 - 1) * self.w + i + k / 3 - 1]).fold(0, |mask, k| mask | 1 << k);
+            samples.art_mask(c, cell, Affine::IDENTITY, mask).unwrap_or(super::ALL_SAMPLES)
         });
-        samples.cell_color(Self::place(self.first, i, j, cell), cell, Affine::IDENTITY, mask)
+        samples.cell_color(c, cell, Affine::IDENTITY, mask)
     }
 }
 
@@ -935,7 +940,7 @@ fn pinch(f: &dyn Fn(Point) -> Local, start: Point, round: f64) -> Option<(Point,
     let (join, apart) = (round * round * along * along / (2.0 * across), round * round * across * across / (2.0 * along));
     // (A waist that is round by itself needs less help the rounder it is, and none at all from
     // [`FADE`] times `join`, so that a joining dot fades out as the tone rises.)
-    (c < FADE * join && c > -apart).then(|| (p, if c > 0.0 { 1.0 - c / (FADE * join) } else { 1.0 }))
+    (c < FADE * join && c > -apart).then_some((p, if c > 0.0 { 1.0 - c / (FADE * join) } else { 1.0 }))
 }
 
 /// The lowest point of `f` nearest to `start` when `f` < 0 there in a hole narrower than

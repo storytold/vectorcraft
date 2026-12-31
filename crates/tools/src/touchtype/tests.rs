@@ -55,6 +55,26 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-6
 }
 
+/// A click on type in perspective selects the character drawn there.
+#[test]
+fn a_click_selects_the_character_under_projected_type() {
+    let (mut d, id, s) = doc_with_type();
+    let mut attachment = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
+    attachment.projection = Some([0.5, 0.0, 200.0, 0.0, 0.5, 50.0, 0.0002, 0.0, 1.0]);
+    let projection = attachment.homography().unwrap();
+    d.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(attachment));
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut tool = TouchTypeTool::default();
+    let text = text_of(&cx, id).unwrap();
+    let layout = tool.layout(text);
+    let glyph = layout.glyphs.iter().find(|g| g.byte == 1).unwrap();
+    let flat = text.xf * (glyph.origin + Vec2::new(glyph.advance / 2.0, -10.0));
+    let at = projection.apply(flat).unwrap();
+    assert_eq!(tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y)), vec![]);
+    assert_eq!(tool.options(), json!({"id": id.0, "start": 1}));
+}
+
 #[test]
 fn a_click_selects_one_character_and_shows_its_box() {
     let (d, id, s) = doc_with_type();
@@ -236,11 +256,11 @@ fn a_quarter_turned_character_in_unevenly_scaled_type_follows_the_pointer() {
     assert!(close(p1["dx"].as_f64().unwrap(), 10.0) && close(p1["dy"].as_f64().unwrap(), 4.0), "{p1}");
 }
 
-/// A character with a baseline shift turns about its pen position moved up by the shift, rotated
-/// or not, and the rotate handle measures its turn about that point.
+/// A character with a baseline shift turns about the middle of its cell moved up by the shift,
+/// rotated or not, and the rotate handle measures its turn about that point.
 #[test]
-fn a_shifted_character_turns_about_its_shifted_pen_position() {
-    for rotation in [0.0, 30.0, 90.0] {
+fn a_shifted_character_turns_about_its_shifted_cell_center() {
+    for rotation in [0.0_f64, 30.0, 90.0] {
         let (mut d, id, s) = doc_with_rotated_y(rotation);
         if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
             edit::style_range(&mut t.runs, 1, 2, |st| st.baseline_shift = 10.0);
@@ -251,7 +271,11 @@ fn a_shifted_character_turns_about_its_shifted_pen_position() {
         let (_, text, b) = t.current(&cx).expect("a character is selected");
         let lay = vectorcraft_text::layout(FontDb::global(), text);
         let y = lay.glyphs.iter().find(|g| g.byte == 1).unwrap();
-        let want = y.origin + Vec2::new(0.0, -10.0);
+        let face = FontDb::global().face_by_id(y.font_id).unwrap();
+        let em = 40.0 / face.units_per_em();
+        let (sin, cos) = rotation.to_radians().sin_cos();
+        let width = (face.advance(y.gid) * em * cos).abs() + (40.0 * sin).abs();
+        let want = y.origin + Vec2::new(width * 0.5, -10.0 - face.cap_height() * em * 0.5);
         assert!((b.pivot - want).hypot() < 1e-6, "{rotation}°: {:?}, want {want:?}", b.pivot);
         // The rotate handle turned a quarter turn about that point is a quarter turn more.
         let mut t = t;
@@ -329,9 +353,12 @@ fn the_handles_scale_and_rotate_the_character() {
     let acts = drag(&mut t, &cx, tr, pen + (tr - pen) * 0.5);
     let ps = preview(&acts[1]);
     assert!(close(ps["hScale"].as_f64().unwrap(), 50.0) && close(ps["vScale"].as_f64().unwrap(), 50.0), "{ps}");
+    // A scale past the largest the command takes is sent as the largest.
+    let acts = drag(&mut t, &cx, br, br + Vec2::new(w * 200.0, 0.0));
+    assert_eq!(preview(&acts[1])["hScale"], json!(10_000.0));
     // The top handle: a quarter turn counter-clockwise about its pen position on the baseline.
     let top = tl.midpoint(tr);
-    let pivot = Point::new(100.0, 200.0) + y.origin.to_vec2();
+    let pivot = Point::new(100.0, 200.0) + (y.xf * y.turn_center).to_vec2();
     let r = top - pivot;
     let acts = drag(&mut t, &cx, top, pivot + Vec2::new(r.y, -r.x));
     let ps = preview(&acts[1]);
@@ -378,7 +405,7 @@ fn the_box_of_a_character_drawn_with_two_glyphs_holds_both() {
     let w = q[1].x - q[0].x;
     let acts = drag(&mut t, &cx, q[2], q[2] + Vec2::new(w / 2.0, 0.0));
     assert!(close(preview(&acts[1])["hScale"].as_f64().unwrap(), 150.0));
-    // Rotated, each S turns about its own origin: the box still holds both, square to the first.
+    // Both glyphs share a turning center and fit inside the box.
     let mut d = Document::new(500.0, 500.0);
     let l = d.layers[0].id;
     let id = d.alloc_id();
@@ -392,7 +419,10 @@ fn the_box_of_a_character_drawn_with_two_glyphs_holds_both() {
     let (across, down) = (q[1] - q[0], q[3] - q[0]);
     assert!(across.dot(down).abs() < 1e-9, "a rectangle: {q:?}");
     let lay = vectorcraft_text::layout(FontDb::global(), &text);
+    let first = lay.glyphs.iter().find(|g| g.byte == 1).unwrap();
+    let center = first.xf * first.turn_center;
     for g in lay.glyphs.iter().filter(|g| g.byte == 1) {
+        assert!(center.distance(g.xf * g.turn_center) < 1e-6);
         for c in glyph_quad(g).unwrap() {
             let v = text.xf * c - q[0];
             let (a, b) = (v.dot(across) / across.hypot2(), v.dot(down) / down.hypot2());
@@ -462,6 +492,7 @@ fn a_skewed_glyph_keeps_its_own_box() {
     lay.glyphs[1].xf *= Affine::skew(0.5, 0.0);
     let b = char_box(&text, &lay, 1).unwrap();
     let own = glyph_quad(&lay.glyphs[1]).unwrap();
+    // test-lint: allow all-unguarded b.quad and own are [Point; 4]
     assert!(b.quad.iter().zip(own).all(|(a, b)| (*a - b).hypot() < 1e-9), "{:?} {own:?}", b.quad);
 }
 

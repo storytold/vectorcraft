@@ -48,14 +48,15 @@ sha2 = { version = "0.10", default-features = false }
 getrandom = "0.4"
 
 [dev-dependencies]
-vectorcraft-testkit = { workspace = true }
+# Without vectorcraft-engine, which depends on this crate.
+vectorcraft-testkit = { package = "vectorcraft-testkit-core", path = "../testkit-core" }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 serde_json = { workspace = true }
 # `draw_text`, to write test files with live text as other writers do.
 krilla = { workspace = true, features = ["simple-text"] }
-# How many times the symbol list is read to find symbols by name.
-vectorcraft-doc = { workspace = true, features = ["symbol-read-count"] }
+# How many times the symbol list is read to find symbols by name, and images read with little memory.
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "image-room"] }
 # The counters vectorcraft-engine's tests turn on, also when this crate is tested without
 # vectorcraft-engine (`cargo xtask ci shard`).
 vectorcraft-pdf = { path = ".", features = ["read-count"] }

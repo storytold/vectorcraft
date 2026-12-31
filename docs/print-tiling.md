@@ -26,8 +26,10 @@ Overlap repeats part of the drawing on adjacent sheets to help you align them af
    and **H**, to `100%` to keep the drawing's size. Use the same percentage in both fields to keep
    its proportions; larger percentages enlarge the drawing and can require more sheets.
 7. Set **Overlap** to repeat a strip along adjoining tiles. For example, `10 mm` gives room for
-   alignment. Length fields accept units such as `mm` and `in`. Overlap must be less than half
-   the smaller tile dimension; increasing it can increase the sheet count.
+   alignment. Length fields accept units such as `mm` and `in`. They show the document's units, or
+   millimeters or inches (by the system's region) in a document in points or pixels; **Units** beside
+   **Size** shows them in another unit, points included. An arrow press adds 1 mm, 1/16 inch or 1 pt.
+   Overlap must be less than half the smaller tile dimension; increasing it can increase the sheet count.
 8. Leave **Tile Range** empty initially. Use the **Previous page** and **Next page** arrows beneath
    the preview to inspect each sheet. The label identifies its artboard and tile; the preview also
    shows the paper size and scale. Check **Summary** for warnings or invalid settings.
@@ -44,7 +46,9 @@ The tiling controls belong to VectorCraft's **Print** dialog on Windows, macOS a
 **Setup…**, beside **Printer**, opens the system's printer settings, whose interface varies by
 platform. On Windows it shows the printer driver's own dialog, and the jobs you print through the driver
 on that printer for the rest of the session use the print quality, media type and other options
-chosen there. The copies, collation, paper size, orientation and scaling still come from
+chosen there. A paper or orientation changed there also changes **Size** and **Orientation** in the
+**Print** dialog, and an orientation turns **Auto-Rotate** off. **Size** stays as it is while a PPD supplies the paper
+sizes. The copies, collation, paper size, orientation and scaling of a job come from
 VectorCraft's **Print** dialog. Turn off the driver's pages per sheet, binding and poster options:
 VectorCraft leaves out their standard settings, but some drivers can still apply them. A job sent with **Send PDF directly (bypass driver)** does not use them. Set tiling in VectorCraft's **Scaling** list. Keep the printer's paper settings consistent
 with **Media**. In the web app, printing goes through the browser's print dialog; **PDF File**

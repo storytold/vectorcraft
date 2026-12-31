@@ -4,17 +4,12 @@
 
 use craft_geom::{Affine, Point};
 
-use crate::angle_ticks::{Oval, TICK_DEG};
-use crate::{Overlay, ToolContext};
+use crate::angle_ticks::Oval;
+use crate::{Overlay, ToolContext, rotation_step};
 
 /// A rotation's ticks go around a circle through the pointer, at least this far (screen px) from
 /// the pivot.
 const MIN_RADIUS_PX: f64 = 24.0;
-
-/// The tick angle nearest `deg` (degrees).
-fn nearest(deg: f64) -> f64 {
-    (deg / f64::from(TICK_DEG)).round() * f64::from(TICK_DEG)
-}
 
 /// Do rotation drags show angle ticks and snap to them: Smart Guides and Smart Guides › Angle Ticks
 /// While Rotating both on.
@@ -23,21 +18,28 @@ pub(crate) fn rotation_ticks_on(cx: &ToolContext) -> bool {
 }
 
 /// How a rotation drag snaps to the angle ticks: how near (document units) its pointer must come
-/// to a tick's point, and the least radius (document units) of the circle the ticks go around.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// to a tick's point, the least radius (document units) of the circle the ticks go around, and the
+/// degrees from one tick to the next.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TickSnap {
     tol: f64,
     min_radius: f64,
+    step: f64,
 }
 
 impl TickSnap {
     /// Snaps to no tick.
-    pub(crate) const NONE: Self = Self { tol: 0.0, min_radius: 0.0 };
+    pub(crate) const NONE: Self = Self { tol: 0.0, min_radius: 0.0, step: rotation_step::DEFAULT_TICK };
 
     /// Snapping Tolerance around a circle of at least [`MIN_RADIUS_PX`] on screen while
     /// [`rotation_ticks_on`], else [`Self::NONE`].
     pub(crate) fn rotation(cx: &ToolContext) -> Self {
-        if rotation_ticks_on(cx) { Self { tol: cx.snap_tol(), min_radius: cx.tol(MIN_RADIUS_PX) } } else { Self::NONE }
+        if rotation_ticks_on(cx) { Self { tol: cx.snap_tol(), min_radius: cx.tol(MIN_RADIUS_PX), step: cx.rotation_tick_step } } else { Self::NONE }
+    }
+
+    /// Returns the angle between ticks in degrees.
+    pub(crate) fn step(self) -> f64 {
+        self.step
     }
 
     /// The turn `deg` (degrees) of a rotation drag snapped to the tick nearest it, when the
@@ -45,7 +47,7 @@ impl TickSnap {
     /// `radius.max(self.min_radius)`. The distance includes any radial gap. Returns `None` when the
     /// tolerance is not positive or no tick is that near.
     pub(crate) fn turn(self, deg: f64, radius: f64) -> Option<f64> {
-        let tick = nearest(deg);
+        let tick = rotation_step::nearest(deg, self.step);
         let tick_radius = radius.max(self.min_radius);
         let delta = (deg - tick).to_radians();
         // Use 1 - cos(delta) = 2 sin²(delta / 2) to avoid subtracting nearly equal squares.
@@ -54,15 +56,14 @@ impl TickSnap {
     }
 }
 
-/// While [`rotation_ticks_on`], the ticks of a rotation drag about `center` that began at `from`
-/// and is at `to`: around the circle about `center` through `to` (at least [`MIN_RADIUS_PX`] on
-/// screen), each tick at its turn from the direction of `from`. Empty when the ticks are off or
-/// any of the three points has a non-finite coordinate, or the circle's radius is not finite.
-pub(crate) fn rotation_ticks(cx: &ToolContext, center: Point, from: Point, to: Point) -> Vec<Overlay> {
+/// Draws a ring of ticks spaced `step` degrees apart in both directions from `from`.
+/// The ring is centered at `center` and passes through `to` with a minimum radius of [`MIN_RADIUS_PX`] on screen.
+/// Returns no ticks when they are off or a point or radius is not finite.
+pub(crate) fn rotation_ticks(cx: &ToolContext, center: Point, from: Point, to: Point, step: f64) -> Vec<Overlay> {
     if !rotation_ticks_on(cx) || ![center.x, center.y, from.x, from.y, to.x, to.y].into_iter().all(f64::is_finite) {
         return vec![];
     }
-    let radius = (to - center).hypot().max(TickSnap::rotation(cx).min_radius);
+    let radius = (to - center).hypot().max(cx.tol(MIN_RADIUS_PX));
     if !radius.is_finite() {
         return vec![];
     }
@@ -70,7 +71,8 @@ pub(crate) fn rotation_ticks(cx: &ToolContext, center: Point, from: Point, to: P
     let base = if base.is_finite() { base } else { 0.0 };
     // Document y runs down, so a turn the canvas shows as clockwise adds to the angle: the circle's
     // angle `deg` lies at `base + deg` from the page's right.
-    Oval { center, axes: Affine::rotate(base) * Affine::scale(radius) }.ticks(cx)
+    let circle = Oval { center, axes: Affine::rotate(base) * Affine::scale(radius) };
+    circle.ticks_at(cx, rotation_step::all(step), |deg| circle.point_at(deg))
 }
 
 #[cfg(test)]
@@ -82,7 +84,7 @@ mod tests {
     /// radius, the distance to the tick includes the radial gap.
     #[test]
     fn a_turn_snaps_to_the_nearest_tick_within_the_tolerance() {
-        let snap = TickSnap { tol: 4.0, min_radius: 24.0 };
+        let snap = TickSnap { tol: 4.0, min_radius: 24.0, step: 5.0 };
         assert_eq!(snap.turn(31.0, 100.0), Some(30.0));
         assert_eq!(snap.turn(-44.0, 100.0), Some(-45.0));
         assert_eq!(snap.turn(391.0, 100.0), Some(390.0));
@@ -94,5 +96,8 @@ mod tests {
         assert_eq!(snap.turn(31.0, 22.0), Some(30.0));
         assert_eq!(TickSnap::NONE.turn(31.0, 100.0), None);
         assert_eq!(snap.turn(f64::NAN, 100.0), None);
+        // Steps of 15° have no tick at 20°.
+        let wide = TickSnap { step: 15.0, ..snap };
+        assert_eq!((wide.turn(31.0, 100.0), wide.turn(20.0, 100.0)), (Some(30.0), None));
     }
 }

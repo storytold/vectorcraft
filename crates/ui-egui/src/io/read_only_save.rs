@@ -45,6 +45,8 @@ impl Retry {
         // The failed save is the flow's running write: it ends before the picker opens.
         #[cfg(not(target_arch = "wasm32"))]
         app.saves.release(uid);
-        Some(super::save::save_suggesting(app, SaveMode::SaveAs, &self.params, false, Some((&self.name, self.directory))))
+        // The picker opens in place of the failed save, before the document's work that waited for that save.
+        let suggested = Some((self.name.as_str(), self.directory));
+        Some(crate::background::ahead(app, |app| super::save::save_suggesting(app, SaveMode::SaveAs, &self.params, false, suggested)))
     }
 }

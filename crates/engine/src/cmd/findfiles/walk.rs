@@ -42,6 +42,11 @@ pub trait Visitor: Send + Sync {
     }
     /// The wanted items (indexes below the search's item count) the file at `path` is.
     fn items(&self, path: &Path) -> Vec<usize>;
+    /// [`Self::items`], for a visitor that takes long over a large file: it may give up once `stop` says
+    /// that the search ended or its time is up.
+    fn items_until(&self, path: &Path, _stop: &dyn Fn() -> bool) -> Vec<usize> {
+        self.items(path)
+    }
 }
 
 /// The caps on a search.
@@ -108,6 +113,8 @@ pub struct Progress {
     /// Folders not entered (other apps', the system's, hidden ones, ones too deep, ones whose
     /// contents aren't on the disk, ones whose names can't be read).
     pub skipped: u64,
+    /// Those of [`Self::skipped`] not entered only because they are deeper than [`Limits::depth`].
+    pub deep: u64,
     /// Folders and files that couldn't be read.
     pub unreadable: u64,
     /// How long it ran, or has been running.
@@ -259,6 +266,7 @@ impl Search {
             files: w.files,
             read: s.read.load(Ordering::Relaxed).min(s.limits.files),
             skipped: w.skipped,
+            deep: w.deep,
             unreadable: w.unreadable,
             seconds: if w.end.is_some() { w.seconds } else { s.elapsed().as_secs_f64() },
         }
@@ -404,6 +412,7 @@ struct Walk {
     folders: u64,
     files: u64,
     skipped: u64,
+    deep: u64,
     unreadable: u64,
     /// The home folder was queued from a system's root ([`Rules::home_below`]).
     home_queued: bool,
@@ -488,7 +497,7 @@ impl Shared {
     /// List one folder: queue its subfolders, then read the files [`Visitor::wants`] accepts.
     fn list(&self, dir: &Path, depth: u32) {
         let Some(rules) = self.rules.get() else { return };
-        let (mut skipped, mut unreadable, mut files) = (0, 0, 0);
+        let (mut skipped, mut deep, mut unreadable, mut files) = (0, 0, 0, 0);
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
@@ -556,8 +565,13 @@ impl Shared {
             }
             let path = entry.path();
             let (hidden, offline) = hidden_and_offline(&entry);
-            if depth >= self.limits.depth || name.starts_with('.') || hidden || offline || rules.never_in(&listed, &name) || rules.is_refused(&path) {
+            if name.starts_with('.') || hidden || offline || rules.never_in(&listed, &name) || rules.is_refused(&path) {
                 skipped += 1;
+                continue;
+            }
+            if depth >= self.limits.depth {
+                skipped += 1;
+                deep += 1;
                 continue;
             }
             queue.push((path, depth + 1));
@@ -570,6 +584,7 @@ impl Shared {
             let mut w = self.lock();
             w.files += files;
             w.skipped += skipped;
+            w.deep += deep;
             w.unreadable += unreadable;
             if w.end.is_none() {
                 if w.stack.len() + queue.len() > self.limits.folders {
@@ -594,7 +609,7 @@ impl Shared {
                 break;
             }
             let path = entry.path();
-            match crate::guard::catch_panic(|| self.visitor.items(&path)) {
+            match crate::guard::catch_panic(|| self.visitor.items_until(&path, &|| self.should_stop())) {
                 Ok(items) if !items.is_empty() => self.keep(path, items),
                 Ok(_) => {}
                 // A file that trips a bug: as one that can't be read, and the search goes on.

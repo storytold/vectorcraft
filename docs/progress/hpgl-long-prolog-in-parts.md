@@ -1,0 +1,1 @@
+Open and the library commands read HP-GL plots with more than 64 KB of printer commands in parts when opened from disk, as does Place for files larger than 64 MB (the web app reads files whole). Headline numbers unchanged.

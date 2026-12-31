@@ -288,11 +288,13 @@ fn a_bevel_cuts_sharp_corners_square() {
                 if far > 15.0 {
                     far_cases.push(format!("{name} inside {inside} {shape:?}: a point {far} pt from the art"));
                 }
+                assert!(!f.is_empty());
                 assert!(f.iter().all(|f| f.normal.iter().all(|v| v.is_finite())), "{name} inside {inside} {shape:?}");
             }
             // Turned, every face still has a normal it can be lit and sorted by.
             let o = Extrude { bevel: Some(Bevel { inside, ..bevel }), ..Extrude::default() };
             let f = extrude(&p, FillRule::NonZero, b, o, View::default()).unwrap();
+            assert!(!f.is_empty());
             assert!(f.iter().all(|f| f.normal.iter().all(|v| v.is_finite()) && f.brightness.is_finite()), "{name} inside {inside}");
         }
     }
@@ -462,7 +464,8 @@ fn inflate_marks_where_each_piece_lies_in_the_art_for_graphics() {
     let (p, r) = shape(&square(0.0, 0.0, 100.0));
     let on = |o: Inflate, view: View| inflate(&p, FillRule::EvenOdd, r, Inflate { map_surface: true, ..o }, view).unwrap();
     // Without the request no piece carries a surface point.
-    assert!(inflate(&p, FillRule::EvenOdd, r, Inflate::default(), front()).unwrap().iter().all(|f| f.surface.is_none() && f.membrane.is_none()));
+    let f = inflate(&p, FillRule::EvenOdd, r, Inflate::default(), front()).unwrap();
+    assert!(!f.is_empty() && f.iter().all(|f| f.surface.is_none() && f.membrane.is_none()));
     // Straight on, every piece is a front triangle whose corners lie where the art does, as
     // offsets from the center of the bounds, and together they cover the shape.
     let f = on(Inflate::default(), front());
@@ -574,6 +577,13 @@ fn inflate_refuses_graphics_on_a_cell_with_too_many_corners() {
 }
 
 #[test]
+fn sanitizes_the_upright_hole_width_limit() {
+    for (width, expected) in [(f64::NAN, 0.0), (f64::INFINITY, 0.0), (-1.0, 0.0), (1e9, 1e8)] {
+        assert_eq!(Extrude { upright_holes: width, ..Extrude::default() }.sanitized().upright_holes, expected);
+    }
+}
+
+#[test]
 fn malformed_and_degenerate_input_is_bounded() {
     let (p, b) = shape(&square(0.0, 0.0, 100.0));
     for r in [Rect::new(f64::NAN, 0.0, 1.0, 1.0), Rect::new(0.0, 0.0, 1e9, 1.0)] {
@@ -590,6 +600,7 @@ fn malformed_and_degenerate_input_is_bounded() {
         hidden: false,
         map_surfaces: false,
         map_surface: true,
+        upright_holes: f64::NAN,
     };
     let f = extrude(&p, FillRule::EvenOdd, b, wild, View { rotation_x: f64::NAN, perspective: 900.0, ..front() }).unwrap();
     assert!(f.iter().flat_map(|f| f.contours.iter().flatten()).all(|q| q.x.is_finite() && q.y.is_finite()));
@@ -1235,7 +1246,7 @@ fn an_open_flat_front_seen_from_behind_is_drawn_under_the_walls() {
     let ahead = inflate(&p, FillRule::EvenOdd, b, o, View { rotation_x: -20.0, rotation_y: 30.0, ..front() }).unwrap();
     assert!(ahead.last().is_some_and(|f| f.depth == f64::MAX), "from in front, the front is drawn last");
     let behind = inflate(&p, FillRule::EvenOdd, b, o, View { rotation_x: -20.0, rotation_y: 150.0, ..front() }).unwrap();
-    assert!(behind.iter().all(|f| f.depth < f64::MAX));
+    assert!(!behind.is_empty() && behind.iter().all(|f| f.depth < f64::MAX));
     let (gap, at) = worst_misorder(&behind, 120);
     assert!(gap < 1.0, "{gap} pt behind at {at:?}");
 }

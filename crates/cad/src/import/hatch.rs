@@ -5,6 +5,7 @@
 use craft_geom::{Affine, Point, Vec2};
 use kurbo::{BezPath, PathEl};
 use vectorcraft_color::{GradientGeom, GradientKind};
+use vectorcraft_doc::source::Chunks;
 
 use craft_dxf::model::{self, PatternLine};
 
@@ -18,9 +19,9 @@ const MAX_EDGES: usize = 200_000;
 /// The most work one pattern hatch does: each pattern line drawn costs one step per boundary
 /// edge, and each dash, gap or dot looked at one more.
 const MAX_WORK: usize = 20_000_000;
-/// The most dashes and dots all pattern hatches draw together.
+/// The most dashes and dots all pattern hatches of one chunk of a drawing draw together.
 pub(crate) const MAX_TOTAL_PIECES: usize = if cfg!(test) { 1_000 } else { 2_000_000 };
-/// The most clipping and dash steps all pattern hatches take together.
+/// The most clipping and dash steps all pattern hatches of one chunk of a drawing take together.
 pub(crate) const MAX_TOTAL_WORK: usize = if cfg!(test) { 200_000 } else { 200_000_000 };
 /// How far flattened boundary curves may stray, as a fraction of their loop's larger side.
 const FLATNESS: f64 = 1e-4;
@@ -51,11 +52,33 @@ pub(crate) struct Budget {
 
 impl Default for Budget {
     fn default() -> Self {
-        Self { pieces: MAX_TOTAL_PIECES, work: MAX_TOTAL_WORK, stopped: None }
+        Self::of(Chunks::default())
     }
 }
 
 impl Budget {
+    /// The budget of a drawing read in `chunks`.
+    pub fn of(chunks: Chunks) -> Self {
+        Self { pieces: chunks.count(MAX_TOTAL_PIECES), work: chunks.count(MAX_TOTAL_WORK), stopped: None }
+    }
+
+    /// How many dashes and dots the hatches of a drawing read in `chunks` made so far.
+    pub fn pieces_made(&self, chunks: Chunks) -> usize {
+        chunks.count(MAX_TOTAL_PIECES).saturating_sub(self.pieces)
+    }
+
+    /// Whether the hatches made more dashes so far than one chunk of a drawing may.
+    pub fn past_one_chunk(&self, chunks: Chunks) -> bool {
+        self.pieces_made(chunks) > MAX_TOTAL_PIECES
+    }
+
+    /// Leaves what one chunk has left after the pieces and the work that a drawing read in `chunks` took.
+    pub fn keep_to_one_chunk(&mut self, chunks: Chunks) {
+        let work_done = chunks.count(MAX_TOTAL_WORK).saturating_sub(self.work);
+        self.pieces = MAX_TOTAL_PIECES.saturating_sub(self.pieces_made(chunks));
+        self.work = MAX_TOTAL_WORK.saturating_sub(work_done);
+    }
+
     fn piece(&mut self, pieces: &mut usize) -> Result<(), NoPattern> {
         if *pieces >= MAX_PIECES {
             return Err(NoPattern::TooDense);
