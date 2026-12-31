@@ -40,8 +40,8 @@ pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, 
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns_within, fresh_ids, has_transparent_image_patterns};
 use vectorcraft_flatten::gradient_inks::{
-    InkLayers, InkNotes, InkParts, flat_paint, ink_layers, is_flat_mix, note_inks, note_missing_plate_links, note_unlinked, noting_inks,
-    print_same_inks, prints_both, settle_links, stacked, unprinted_paint,
+    InkLayers, InkNotes, InkParts, Painted, flat_paint, ink_layers_in, is_flat_mix, note_inks, note_missing_links, note_unlinked, noting_inks,
+    print_same_inks, printed_links, prints_both, settle_links, stacked, unprinted_paint,
 };
 use vectorcraft_flatten::outline::{compound_shape_path, stand_in};
 use vectorcraft_flatten::symbols::MAX_EXPAND_NODES;
@@ -2228,7 +2228,7 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
 
 /// The art of gradient `g` over box `bounds`: a mesh or solid shapes that overprint when `overprint`,
 /// linked to the swatches of its stops. Two spot inks that mix are in parts of their own, multiplied
-/// over each other ([`ink_layers`]). `None` when it needs more runs than are written ([`padded_on`]).
+/// over each other ([`ink_layers_in`]). `None` when it needs more runs than are written ([`padded_on`]).
 fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint: bool, to: GradientTo) -> Option<Vec<Node>> {
     let all = &g.gradient;
     // `None` as well for a mesh whose points would print process inks with a spot ink.
@@ -2262,10 +2262,13 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
         if art.len() == 1 { art.pop() } else { Some(Node::group(d.alloc_id(), art.into_iter().map(Arc::new).collect())) }
     };
     let kinds = if to == GradientTo::Mesh { [InkParts::Mesh, InkParts::Apart].as_slice() } else { &[InkParts::Steps] };
+    let printed = painted_links(d, g, bounds);
+    // The stops of a gradient that repeats or reflects lie elsewhere on the box.
+    let painted = if all.is_spread() { Painted::EVERYWHERE } else { Frame::new(g, bounds).painted() };
     for parts in kinds {
-        let Some(InkLayers { layers, opacity, shifted }) = ink_layers(d, &g.gradient, *parts) else { break };
+        let Some(InkLayers { layers, opacity, shifted }) = ink_layers_in(d, all, *parts, painted) else { break };
         let Some(mut arts) = layers.iter().map(|layer| art_of(d, layer, true, overprint)).collect::<Option<Vec<_>>>() else { continue };
-        let ((), inks) = noting_inks(|| finish_gradient_links(d, all, &mut arts));
+        let ((), inks) = noting_inks(|| finish_gradient_links(d, &printed, &mut arts));
         let inks = inks.and(InkNotes { lost: false, shifted });
         if arts.len() == 1 && opacity.is_none() {
             note_inks(inks);
@@ -2286,12 +2289,25 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
     // Without links to swatches, any two stops mix as one stop, so the runs of a gradient that
     // repeats keep the curve of Smooth midpoints between two swatches.
     let art = art_of(d, &g.gradient.without_links(), false, overprint)?;
-    note_unlinked(d, &g.gradient);
+    note_missing_links(printed, []);
     Some(art)
 }
 
-/// Notes inks missing from the generated art before settling its mesh links.
-fn finish_gradient_links(d: &Document, gradient: &Gradient, arts: &mut [Vec<Node>]) {
+/// The inks that gradient `g` prints over box `bounds` ([`printed_links`]): not those of stops outside it.
+fn painted_links(d: &Document, g: &GradientPaint, bounds: Rect) -> HashSet<String> {
+    let mut links = printed_links(d, &g.gradient, Painted::EVERYWHERE);
+    if links.is_empty() {
+        return links;
+    }
+    let Some((on_box, _)) = padded_on(d, g, bounds) else { return links };
+    let [painted, anywhere] = [Frame::new(&on_box, bounds).painted(), Painted::EVERYWHERE].map(|painted| printed_links(d, &on_box.gradient, painted));
+    // An ink that the repeated stops leave out is one that the art loses.
+    links.retain(|name| painted.contains(name) || !anywhere.contains(name));
+    links
+}
+
+/// Notes the inks of `printed` missing from the generated art before settling its mesh links.
+fn finish_gradient_links(d: &Document, printed: &HashSet<String>, arts: &mut [Vec<Node>]) {
     let art = arts.iter().flatten();
     let mesh_links = art
         .clone()
@@ -2302,7 +2318,7 @@ fn finish_gradient_links(d: &Document, gradient: &Gradient, arts: &mut [Vec<Node
         .filter(|p| ink_amount(p.tint) > 0.0)
         .filter_map(|p| p.swatch.as_deref());
     let step_links = art.filter_map(|n| n.appearance.fill()).flat_map(|f| step_ink_links(&f.paint));
-    note_missing_plate_links(d, gradient, mesh_links.chain(step_links));
+    note_missing_links(printed.clone(), mesh_links.chain(step_links));
     for n in arts.iter_mut().flatten() {
         if let NodeKind::Mesh(mesh) = &mut n.kind {
             settle_links(d, mesh);
@@ -2607,6 +2623,18 @@ impl Frame {
             (geom.diamond_frame(), bounds, if reach.is_finite() { reach.max(1e-6) * 1.01 } else { 1.0 })
         });
         Self { conic, diamond, radial, start: geom.start, focal: geom.focal_point(), along, across, t0, t1, s0, s1 }
+    }
+
+    /// The parameters of the gradient that cover the box.
+    fn painted(&self) -> Painted {
+        match (&self.conic, &self.diamond) {
+            (Some(_), _) => Painted::VECTOR,
+            // No extent: the whole box is the last stop.
+            (_, Some((None, ..))) => Painted::new(1.0, f64::INFINITY),
+            // Without the margin past the corners.
+            (_, Some((_, _, reach))) => Painted::new(0.0, reach / 1.01),
+            _ => Painted::new(self.t0, self.t1),
+        }
     }
 
     /// Linear: the point at parameter `t` along and `s` across. Radial: the point at parameter `t`

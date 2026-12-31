@@ -550,6 +550,8 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - the Color Wheel panel's Show Opacity sets the opacity of the fill, stroke, gradient stop or freeform point it edits (part of #978), score and hours unchanged;
 
+- expanded gradients and outlined gradient strokes keep their spot inks on their plates, with a warning where they can't (`printplates.rs`: `an_expanded_gradient_prints_on_its_own_plates`, `an_outlined_stroke_gradient_prints_on_its_own_plates`, `expand_says_what_it_does_to_the_inks_of_a_gradient`), score and hours unchanged;
+
 - gradient stop editor color-mode menu (#7918)
 
 <a id="parity-area-strokes-brushes-width-profiles"></a>

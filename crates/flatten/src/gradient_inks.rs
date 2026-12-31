@@ -159,9 +159,68 @@ pub(crate) fn has_plate(d: &Document, name: &str) -> bool {
     name == REGISTRATION || d.swatch(name).is_some_and(|s| s.spot)
 }
 
-/// Does a stop of `g` link to a swatch that [`has_plate`]?
-fn links_to_plate(d: &Document, g: &Gradient) -> bool {
-    g.stops.iter().filter_map(|s| s.swatch.as_deref()).any(|name| has_plate(d, name))
+/// The parameters of a gradient that some art paints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Painted {
+    from: f64,
+    to: f64,
+}
+
+impl Painted {
+    /// Every parameter, those before the first stop and past the last one too.
+    pub const EVERYWHERE: Self = Self { from: f64::NEG_INFINITY, to: f64::INFINITY };
+    /// From the start of the gradient to its end, as along or across a stroke.
+    pub const VECTOR: Self = Self { from: 0.0, to: 1.0 };
+
+    /// The parameters `from..to`.
+    pub fn new(from: f64, to: f64) -> Self {
+        Self { from, to }
+    }
+
+    /// Does the art paint a part of `from..to`? One no wider than the rounding of an offset doesn't count.
+    fn reaches(self, from: f64, to: f64) -> bool {
+        to.min(self.to) - from.max(self.from) > ((self.to - self.from) * 1e-3).min(1e-6)
+    }
+
+    /// Does the art show the colors between stops `a` and `b`, at least one of them not transparent?
+    fn shows(self, (a, a_opacity): (f32, f32), (b, b_opacity): (f32, f32)) -> bool {
+        a < b && (a_opacity > 0.0 || b_opacity > 0.0) && self.reaches(f64::from(a), f64::from(b))
+    }
+}
+
+/// Which stops of `g` color a part of `painted` that draws. The stops of a freeform gradient and stops out
+/// of order count wherever they draw ([`Gradient::drawn_stops`]).
+fn stops_shown(g: &Gradient, painted: Painted) -> Vec<bool> {
+    if g.kind == GradientKind::Freeform || !g.stops.windows(2).all(|w| w[0].offset <= w[1].offset) {
+        return g.drawn_stops();
+    }
+    let at = |s: &GradientStop| (s.offset, s.opacity);
+    let shown = |i: usize, s: &GradientStop| {
+        let before = match i.checked_sub(1).and_then(|i| g.stops.get(i)) {
+            Some(before) => painted.shows(at(before), at(s)),
+            None => s.opacity > 0.0 && painted.reaches(f64::NEG_INFINITY, f64::from(s.offset)),
+        };
+        before
+            || match g.stops.get(i + 1) {
+                Some(after) => painted.shows(at(s), at(after)),
+                None => s.opacity > 0.0 && painted.reaches(f64::from(s.offset), f64::INFINITY),
+            }
+    };
+    g.stops.iter().enumerate().map(|(i, s)| shown(i, s)).collect()
+}
+
+/// The names of the swatches that [`has_plate`] and that `g` prints in the art that paints `painted` of it.
+pub fn printed_links(d: &Document, g: &Gradient, painted: Painted) -> HashSet<String> {
+    let shown = g.stops.iter().zip(stops_shown(g, painted)).filter(|(s, shown)| *shown && ink_amount(s.tint) > NO_INK);
+    shown.filter_map(|(s, _)| s.swatch.clone()).filter(|name| has_plate(d, name)).collect()
+}
+
+/// Do the colors on the way from stop `a` to `b` change where one of them prints a swatch that [`has_plate`]?
+fn fades_ink(d: &Document, a: &GradientStop, b: &GradientStop) -> bool {
+    let [from, to] = [a, b].map(|s| s.swatch.as_deref().filter(|name| ink_amount(s.tint) > NO_INK && has_plate(d, name)));
+    // White stays white in any ink.
+    let same = a.color == b.color && a.plates == b.plates && (from == to || is_white(&a.color));
+    (from.is_some() || to.is_some()) && !same
 }
 
 /// Does `g` mix Registration, which prints on every plate, with another color?
@@ -270,6 +329,11 @@ fn layers_of(stops: &[Mix], inks: usize, first: usize, with_process: bool) -> Ve
 /// colors have that layer to themselves. `None` when `g` links to no swatch, its colors aren't mixes of inks or
 /// it has too many stops and spot inks ([`MAX_STOP_INKS`]).
 pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLayers> {
+    ink_layers_in(d, g, parts, Painted::EVERYWHERE)
+}
+
+/// [`ink_layers`] for art that paints `painted` of `g`: [`InkLayers::shifted`] tells of the colors there.
+pub fn ink_layers_in(d: &Document, g: &Gradient, parts: InkParts, painted: Painted) -> Option<InkLayers> {
     let in_order = g.stops.windows(2).all(|w| w[0].offset <= w[1].offset);
     if !in_order || g.stops.iter().all(|s| s.swatch.is_none()) || !mixes_inks(g) {
         return None;
@@ -355,23 +419,26 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
     };
     let opacity = see_through.then(|| with_stops(g, stops.iter().map(|m| GradientStop::new(m.offset, Color::gray(1.0 - m.opacity))).collect()));
     let above = |w: &[Mix]| (0..names.len()).any(|i| layer_of[i] > 0 && w.iter().any(|m| m.spots[i] > NO_INK));
+    // The stretches that the art shows, between the stops of the gradient and between its mixes.
+    let shown = || g.stops.windows(2).filter(move |w| painted.shows((w[0].offset, w[0].opacity), (w[1].offset, w[1].opacity)));
+    let shown_mixes = || stops.windows(2).filter(move |w| painted.shows((w[0].offset, w[0].opacity), (w[1].offset, w[1].opacity)));
     let fades = vectorcraft_color::cms::with_active(Arc::clone(&cms), || {
-        g.stops.windows(2).filter(|w| w[0].offset < w[1].offset).any(|w| {
+        shown().any(|w| {
             fades_apart(d, &cms, parts, &w[0], &w[1]) || fades_apart(d, &cms, parts, &w[1], &w[0]) || inks_apart(d, &cms, parts, &w[0], &w[1])
         })
     });
     // Process plate amounts can replace the colors shown at stops that print no separate spot ink.
-    let replated = stops.windows(2).filter(|w| w[0].offset < w[1].offset && w[0].plated_toward(&w[1])).any(|w| {
+    let replated = shown_mixes().filter(|w| w[0].plated_toward(&w[1])).any(|w| {
         let no_spots = w.iter().all(|m| m.spots.iter().all(|v| *v <= NO_INK));
         w.iter().any(|m| {
             let process_only = no_spots || ((m.plated || m.on_plate) && m.spots.iter().all(|v| *v <= NO_INK));
             process_only && m.prints_process() && !same_color(d, &m.process_inks(), &m.color, 3.0)
         })
     });
-    let shifted = (links_to_plate(d, g) && !g.method.is_classic())
+    let shifted = (!g.method.is_classic() && shown().any(|w| fades_ink(d, &w[0], &w[1])))
         || fades
         || replated
-        || stops.windows(2).any(|w| w[0].offset < w[1].offset && w.iter().any(Mix::prints_process) && above(w));
+        || shown_mixes().any(|w| w.iter().any(Mix::prints_process) && above(w));
     Some(InkLayers { layers: (0..count).map(layer).collect(), opacity, shifted })
 }
 
@@ -674,23 +741,25 @@ pub fn note_stroke_inks(id: NodeId, notes: InkNotes) {
     });
 }
 
-/// Notes that `g` became art without links, which loses the spot inks it has, and Registration.
+/// Notes that art that paints `g` from its start to its end has no links, which loses the spot inks that
+/// print there, and Registration.
 pub fn note_unlinked(d: &Document, g: &Gradient) {
-    note_inks(InkNotes { lost: links_to_plate(d, g), shifted: false });
+    note_missing_links(printed_links(d, g, Painted::VECTOR), []);
 }
 
-/// Notes a spot ink or Registration that prints in `g` and is missing from the remaining links.
-pub fn note_missing_plate_links<'a>(d: &Document, g: &Gradient, remaining: impl IntoIterator<Item = &'a str>) {
-    let mut missing: HashSet<_> = g.stops.iter().filter(|s| ink_amount(s.tint) > 0.0).filter_map(|s| s.swatch.as_deref()).collect();
-    missing.retain(|name| has_plate(d, name));
+/// Notes a swatch of `printed` ([`printed_links`]) that is missing from the remaining links.
+pub fn note_missing_links<'a>(printed: HashSet<String>, remaining: impl IntoIterator<Item = &'a str>) {
+    note_inks(InkNotes { lost: misses_links(printed, remaining), shifted: false });
+}
+
+/// Is a swatch of `printed` missing from the `remaining` links?
+fn misses_links<'a>(mut printed: HashSet<String>, remaining: impl IntoIterator<Item = &'a str>) -> bool {
     let mut remaining = remaining.into_iter();
-    while !missing.is_empty() {
-        let Some(name) = remaining.next() else {
-            note_inks(InkNotes { lost: true, shifted: false });
-            break;
-        };
-        missing.remove(name);
+    while !printed.is_empty() {
+        let Some(name) = remaining.next() else { return true };
+        printed.remove(name);
     }
+    false
 }
 
 /// Bakes appearance and notes printing inks lost when strokes become gradient meshes.
@@ -703,12 +772,15 @@ pub(crate) fn bake_noting_inks(d: &Document, n: &Node) -> Result<Option<Node>, v
     art
 }
 
-/// Notes any printing ink in `g` missing from the meshes before their links are settled.
+/// Notes any printing ink in stroke gradient `g` missing from the meshes before their links are settled.
 pub fn note_mesh_inks(d: &Document, g: &Gradient, meshes: &[GradientMesh]) {
-    if !meshes.is_empty() {
-        let links = meshes.iter().flat_map(|m| &m.points).filter(|p| ink_amount(p.tint) > 0.0).filter_map(|p| p.swatch.as_deref());
-        note_missing_plate_links(d, g, links);
-    }
+    note_inks(InkNotes { lost: meshes_lose_inks(d, g, meshes), shifted: false });
+}
+
+/// Does an ink that stroke gradient `g` prints link to no point of the `meshes` made of it?
+pub(crate) fn meshes_lose_inks(d: &Document, g: &Gradient, meshes: &[GradientMesh]) -> bool {
+    let links = meshes.iter().flat_map(|m| &m.points).filter(|p| ink_amount(p.tint) > 0.0).filter_map(|p| p.swatch.as_deref());
+    !meshes.is_empty() && misses_links(printed_links(d, g, Painted::VECTOR), links)
 }
 
 /// Runs `f` with the strokes it outlines as art that isn't see-through where they are opaque: a gradient
@@ -949,10 +1021,64 @@ mod tests {
             };
             for budget in [4, 6] {
                 let fitted = g.unrolled_in(budget, vectorcraft_color::gradient::RunColors::Model);
-                let (_, notes) = noting_inks(|| note_missing_plate_links(&d, &g, fitted.stops.iter().filter_map(|s| s.swatch.as_deref())));
+                let printed = printed_links(&d, &g, Painted::EVERYWHERE);
+                let (_, notes) = noting_inks(|| note_missing_links(printed, fitted.stops.iter().filter_map(|s| s.swatch.as_deref())));
                 assert_eq!(notes.lost, tint > 0.0 && budget == 4);
             }
         }
+    }
+
+    /// Only the inks that show in the painted part of a gradient count: not one at 0% tint, one between two
+    /// transparent stops, one of a stop without width or one that lies outside that part.
+    #[test]
+    fn only_inks_that_show_can_be_lost() {
+        let d = with_spots(["Red Ink", "Blue Ink"].map(String::from));
+        let white = |offset| GradientStop::new(offset, Color::WHITE);
+        let ink = |name: &str, offset| GradientStop { swatch: Some(name.into()), ..white(offset) };
+        let printed = |stops: Vec<GradientStop>, painted| {
+            let mut names: Vec<_> = printed_links(&d, &Gradient::new(GradientKind::Linear, stops), painted).into_iter().collect();
+            names.sort();
+            names.join(", ")
+        };
+        let clear = |s: GradientStop| GradientStop { opacity: 0.0, ..s };
+        let no_tint = |s: GradientStop| GradientStop { tint: 0.0, ..s };
+        let all = Painted::EVERYWHERE;
+        assert_eq!(printed(vec![no_tint(ink("Red Ink", 0.0)), no_tint(ink("Red Ink", 1.0))], all), "");
+        assert_eq!(printed(vec![clear(ink("Red Ink", 0.0)), clear(ink("Red Ink", 1.0))], all), "");
+        assert_eq!(printed(vec![clear(ink("Red Ink", 0.0)), white(1.0)], all), "Red Ink");
+        assert_eq!(printed(vec![white(0.0), white(0.5), ink("Red Ink", 0.5), white(0.5), white(1.0)], all), "");
+        let hard = || vec![ink("Red Ink", 0.0), ink("Red Ink", 0.5), ink("Blue Ink", 0.5), ink("Blue Ink", 1.0)];
+        for (from, to, want) in [(0.0, 1.0, "Blue Ink, Red Ink"), (0.75, 1.0, "Blue Ink"), (0.5, 1.0, "Blue Ink"), (-1.0, 0.25, "Red Ink")] {
+            assert_eq!(printed(hard(), Painted::new(from, to)), want, "{from} to {to}");
+        }
+        // A stop at the start of a stroke colors nothing of it when the next one is in the same place.
+        let start = vec![ink("Red Ink", 0.0), white(0.0), white(1.0)];
+        assert_eq!((printed(start.clone(), Painted::VECTOR), printed(start, all)), (String::new(), "Red Ink".to_owned()));
+        // Stops out of order count where they draw.
+        assert_eq!(printed(vec![ink("Red Ink", 0.75), white(0.25)], Painted::new(0.9, 1.0)), "Red Ink");
+        let (_, notes) = noting_inks(|| note_unlinked(&d, &Gradient::new(GradientKind::Linear, vec![no_tint(ink("Red Ink", 0.0)), white(1.0)])));
+        assert!(!notes.lost);
+        let (_, notes) = noting_inks(|| note_unlinked(&d, &Gradient::new(GradientKind::Linear, hard())));
+        assert!(notes.lost);
+    }
+
+    /// A Perceptual gradient of an ink looks different when its colors change where the art paints it.
+    #[test]
+    fn a_perceptual_gradient_shifts_only_where_its_ink_changes() {
+        let mut d = with_spots(["White Ink", "Red Ink"].map(String::from));
+        d.swatch_mut("White Ink").unwrap().paint = Paint::solid(Color::WHITE);
+        let stop = |name: &str, offset, color| GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, color) };
+        let red = d.global_color("Red Ink").unwrap();
+        let shifted = |stops: Vec<GradientStop>, painted| {
+            let g = Gradient { method: GradientMethod::Perceptual, ..Gradient::new(GradientKind::Linear, stops) };
+            ink_layers_in(&d, &g, InkParts::Steps, painted).unwrap().shifted
+        };
+        let all = Painted::EVERYWHERE;
+        assert!(!shifted(vec![stop("White Ink", 0.0, Color::WHITE), stop("White Ink", 1.0, Color::WHITE)], all));
+        assert!(!shifted(vec![stop("Red Ink", 0.0, red), stop("Red Ink", 1.0, red)], all));
+        let fading = || vec![stop("Red Ink", 0.0, red), stop("Red Ink", 0.5, red), GradientStop::new(1.0, Color::WHITE)];
+        assert!(shifted(fading(), all));
+        assert!(!shifted(fading(), Painted::new(0.0, 0.5)));
     }
 
     /// Unwinding a nested ink-note scope restores the enclosing notes.
