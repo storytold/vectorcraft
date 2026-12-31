@@ -2328,6 +2328,46 @@ fn simulated_character_outlines_add_the_effects_of_an_instance_to_the_bent_strok
     assert_eq!(taken, [["stylize.outerGlow"]]);
 }
 
+/// The Offset Path of an instance runs before the plane of the instance around it takes the art. The filled
+/// path that its envelope makes of a stroke first takes the glow on the stroke of the outer instance and not
+/// the shadow on its fill, also when the inner instance is in perspective.
+#[test]
+fn simulated_character_outlines_add_the_effects_of_an_instance_to_the_bent_strokes_of_one_with_an_effect() {
+    use vectorcraft_render::effects::new_effect;
+
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    for projected in [false, true] {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut line = patch(&mut doc, "Line", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        line.appearance = Appearance::basic(Paint::None, magenta.clone(), 4.0).into();
+        let bent = print_envelope(&mut doc, vec![Arc::new(line)], 30.0);
+        define(&mut doc, "Bent", bent);
+        let mut inner = instance(&mut doc, "Inner", "Bent", Affine::IDENTITY);
+        inner.appearance.effects.push(new_effect("path.offsetPath", &json!({"offset": 1})).unwrap());
+        if projected {
+            attach_projection(&mut inner, PRINT_PLANE.to_array());
+        }
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(inner)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+        placed.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+        placed.appearance.fill_mut().unwrap().effects.push(new_effect("stylize.dropShadow", &json!({})).unwrap());
+        placed.appearance.stroke_mut().unwrap().effects.push(new_effect("stylize.outerGlow", &json!({})).unwrap());
+        attach_projection(&mut placed, PRINT_PLANE.to_array());
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+        let mut taken = vec![];
+        doc.layers[0].walk(&mut |n| {
+            for i in n.appearance.items.iter().filter(|i| i.paint() == &magenta) {
+                taken.push((i.is_fill(), i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
+            }
+        });
+        assert_eq!(taken, [(true, vec!["stylize.outerGlow".to_string()])], "inner instance in perspective: {projected}");
+    }
+}
+
 fn check_the_effects_of_an_instance_on_a_plane() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId};
 
@@ -2497,6 +2537,302 @@ fn simulated_character_outlines_build_the_solids_of_a_blend_beside_the_type_from
     let (instance, group, flat) = (right(false, true), right(true, true), right(false, false));
     assert!((instance - group).abs() < 0.05, "{instance}, not {group}");
     assert!((flat - group).abs() > 1.0, "the plane moves the solid: {flat}, {group}");
+}
+
+/// A plane that takes a point at x to x / (1 + 0.005 x).
+const PRINT_PLANE: Homography = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]);
+
+fn offset_effect() -> vectorcraft_doc::Effect {
+    vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 10}), visible: true }
+}
+
+/// The geometry effects of a symbol instance beside the type run on its flat art before the plane of the
+/// instance around it takes it, and so do those of the instance in perspective itself. Those listed after
+/// a 3D effect stay with it, for the solid.
+#[test]
+fn simulated_character_outlines_run_the_effects_of_instances_before_the_plane() {
+    use vectorcraft_render::effects::{EXTRUDE, new_effect};
+
+    let offset = offset_effect().id;
+    for (what, holder, solid, left) in [
+        ("nested", "Nested", false, vec![]),
+        ("nested, 3D", "Nested", true, vec![EXTRUDE.to_string(), offset]),
+        ("in perspective", "Projected", false, vec![]),
+    ] {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        define(&mut doc, "Chip", chip);
+        let mut nested = instance(&mut doc, "Nested", "Chip", Affine::IDENTITY);
+        if holder == "Nested" {
+            nested.appearance.effects.push(offset_effect());
+        }
+        if solid {
+            nested.appearance.effects.extend([new_effect(EXTRUDE, &json!({})).unwrap(), offset_effect()]);
+        }
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(nested)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+        if holder == "Projected" {
+            placed.appearance.effects.push(offset_effect());
+        }
+        attach_projection(&mut placed, PRINT_PLANE.to_array());
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+        let chip = named(&doc.layers[0], "Chip").expect("the symbol art").geometric_bounds().unwrap();
+        // The offset takes the sides to 10 and 70, and the plane takes those to 10 / 1.05 and 70 / 1.35.
+        assert!((chip.x0 - 10.0 / 1.05).abs() < 0.05 && (chip.x1 - 70.0 / 1.35).abs() < 0.05, "{what}: {chip:?}");
+        let holder = named(&doc.layers[0], holder).expect("the art of the instance");
+        let effects: Vec<_> = holder.appearance.effects.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(effects, left, "{what}");
+    }
+}
+
+/// Type and blends of type in perspective print where the canvas draws their effects and copies.
+#[test]
+fn simulated_character_outlines_run_the_effects_of_type_and_blends_before_the_plane() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+    use vectorcraft_render::effects;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let mut lettering = text(&mut doc, true, &[]);
+    lettering.name = Some("Lettering".into());
+    lettering.appearance.effects.push(offset_effect());
+    attach_projection(&mut lettering, PRINT_PLANE.to_array());
+    let canvas = effects::reshape(Some(&doc), &lettering, None).unwrap().geometric_bounds().unwrap();
+    let mut shown = vec![("Lettering", canvas)];
+    insert(&mut doc, lettering);
+
+    let chip = patch(&mut doc, "Inline chip", Color::BLACK, Rect::new(0.0, 0.0, 30.0, 20.0));
+    define(&mut doc, "Chip", chip);
+    let mut copied = text(&mut doc, true, &["Chip"]);
+    let NodeKind::Text(t) = &mut copied.kind else { panic!("expected text") };
+    t.runs[1].inline.as_mut().unwrap().baseline_shift = 40.0;
+    copied.name = Some("Copied lettering".into());
+    copied.appearance.effects.extend([
+        Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"scaleH": 180, "scaleV": 160, "copies": 1}), visible: true },
+    ]);
+    attach_projection(&mut copied, PRINT_PLANE.to_array());
+    let canvas = effects::reshape(Some(&doc), &copied, None).unwrap();
+    let shadows = |art: &Node| {
+        let mut count = 0;
+        art.walk(&mut |n| count += n.appearance.effects.iter().filter(|e| e.visible && e.id == "stylize.dropShadow").count());
+        count
+    };
+    let canvas_shadows = shadows(&canvas);
+    assert!(canvas_shadows > 1, "the canvas gives each copy a shadow");
+    shown.push(("Copied lettering", canvas.geometric_bounds().unwrap()));
+    insert(&mut doc, copied);
+
+    let keys = [0.0, 80.0].map(|x| {
+        let mut key = text(&mut doc, true, &[]);
+        key.transform(Affine::translate((x, 0.0)), false);
+        Arc::new(key)
+    });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+    blend.name = Some("Blend".into());
+    blend.appearance.effects.push(offset_effect());
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(blend)]);
+    define(&mut doc, "Artwork", art.clone());
+    let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+    attach_projection(&mut placed, PRINT_PLANE.to_array());
+    let canvas = effects::reshape(Some(&doc), &placed, Some(&art)).unwrap();
+    shown.push(("Blend", named(&canvas, "Blend").expect("the blend").geometric_bounds().unwrap()));
+    insert(&mut doc, placed);
+
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    let copied = named(&doc.layers[0], "Copied lettering").expect("the printed copies");
+    assert_eq!(shadows(copied), canvas_shadows, "the printed copies keep the same shadows as the canvas");
+    for (what, shown) in shown {
+        let printed = named(&doc.layers[0], what).expect("the art").geometric_bounds().unwrap();
+        let near = |a: f64, b: f64| (a - b).abs() < 0.1;
+        assert!(near(printed.x0, shown.x0) && near(printed.x1, shown.x1), "{what}: {printed:?} in print, {shown:?} on the canvas");
+        assert!(near(printed.y0, shown.y0) && near(printed.y1, shown.y1), "{what}: {printed:?} in print, {shown:?} on the canvas");
+    }
+}
+
+/// A shadow before a scaling effect changes the reference box on the canvas and in print.
+#[test]
+fn simulated_character_outlines_scale_a_projected_instance_about_its_shadow_bounds() {
+    use vectorcraft_doc::Effect;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(40.0, 20.0, 80.0, 60.0));
+    let glyph = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(chip)]);
+    define(&mut doc, "Artwork", art.clone());
+    let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+    placed.appearance.effects.extend([
+        Effect { id: "stylize.dropShadow".into(), params: json!({"blur": 2, "x": 18, "y": -9}), visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"scaleH": 180, "scaleV": 160}), visible: true },
+    ]);
+    attach_projection(&mut placed, PRINT_PLANE.to_array());
+    let bounds = |art: &Node| named(art, "Chip").unwrap().geometric_bounds().unwrap();
+    let canvas = |n: &Node| bounds(&vectorcraft_render::effects::reshape(Some(&doc), n, Some(&art)).unwrap());
+    let shown = canvas(&placed);
+    let mut without_shadow = placed.clone();
+    without_shadow.appearance.effects[0].visible = false;
+    assert!((shown.x0 - canvas(&without_shadow).x0).abs() > 1.0, "the shadow shifts the scaling reference point");
+    insert(&mut doc, placed);
+
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    let printed = bounds(&doc.layers[0]);
+    for (a, b) in [(printed.x0, shown.x0), (printed.y0, shown.y0), (printed.x1, shown.x1), (printed.y1, shown.y1)] {
+        assert!((a - b).abs() < 0.05, "{printed:?} in print, {shown:?} on the canvas");
+    }
+}
+
+/// Print keeps the active fill's shadow on the same copies as the canvas.
+#[test]
+fn simulated_character_outlines_keep_a_projected_instances_fill_shadows() {
+    let mut doc = Document::new(300.0, 100.0);
+    let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+    define(&mut doc, "Chip", chip.clone());
+    let mut placed = instance(&mut doc, "Projected", "Chip", Affine::IDENTITY);
+    placed.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    placed.appearance.fill_mut().unwrap().effects.push(vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"blur": 2, "x": 2, "y": 2}),
+        visible: true,
+    });
+    placed.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: json!({"scaleH": 180, "scaleV": 160, "copies": 1, "strokes": true}),
+        visible: true,
+    });
+    attach_projection(&mut placed, PRINT_PLANE.to_array());
+    let shadows = |art: &Node| {
+        let mut count = 0;
+        art.walk(&mut |n| {
+            let rows = n.appearance.items.iter().flat_map(|item| item.effects());
+            count += n.appearance.effects.iter().chain(rows).filter(|e| e.visible && e.id == "stylize.dropShadow").count();
+        });
+        count
+    };
+    let canvas = vectorcraft_render::effects::reshape(Some(&doc), &placed, Some(&chip)).unwrap();
+    let canvas_shadows = shadows(&canvas);
+    assert!(canvas_shadows > 1, "the canvas gives the copies shadows");
+    let glyph = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(placed), Arc::new(glyph)]);
+    define(&mut doc, "Artwork", art);
+    let outer = instance(&mut doc, "Outer", "Artwork", Affine::IDENTITY);
+    insert(&mut doc, outer);
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    let printed = named(&doc.layers[0], "Projected").expect("the printed instance");
+    assert_eq!(shadows(printed), canvas_shadows);
+}
+
+/// The print limit counts a member's Transform copies when that member is drawn.
+#[test]
+fn simulated_character_outlines_charge_copies_of_visible_instance_members() {
+    for fill in [false, true] {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        let effects = if fill { &mut chip.appearance.fill_mut().unwrap().effects } else { &mut chip.appearance.effects };
+        effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 1, "copies": 200}), visible: true });
+        let glyph = text(&mut doc, true, &[]);
+        let grouped = |id, chip| Node::group(id, vec![Arc::new(chip), Arc::new(glyph.clone())]);
+        let id = doc.alloc_id();
+        define(&mut doc, "Artwork", grouped(id, chip.clone()));
+        let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+        placed.appearance.effects.push(offset_effect());
+        attach_projection(&mut placed, PRINT_PLANE.to_array());
+        insert(&mut doc, placed);
+
+        let mut hidden = doc.clone();
+        chip.visible = false;
+        hidden.symbols[0].art = Arc::new(grouped(id, chip));
+        outline_simulated_characters("file.print", &mut hidden, 100).unwrap();
+        let outlined = named(&hidden.layers[0], "Projected").unwrap();
+        assert!(matches!(outlined.kind, NodeKind::Group { .. }));
+
+        let before = doc.clone();
+        let error = outline_simulated_characters("file.print", &mut doc, 100).unwrap_err();
+        assert!(error.to_string().contains("print artwork limit"), "fill: {fill}: {error}");
+        assert!(doc == before, "a refused copy leaves the source intact");
+    }
+}
+
+/// Print charges the pieces a Warp effect cuts from a flat image after checking for Transform copies.
+#[test]
+fn flat_print_effects_charge_the_pieces_of_a_warped_image() {
+    use vectorcraft_doc::{Effect, ImageObject};
+    use vectorcraft_render::effects::run_effects_on_flat_art;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let image = ImageObject {
+        key: "Warped image".into(),
+        width: 30,
+        height: 20,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+    let flat = Node::group(doc.alloc_id(), vec![Arc::new(image)]);
+    let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+    placed.appearance.effects.push(Effect { id: "warp.arc".into(), params: json!({"bend": 30}), visible: true });
+    attach_projection(&mut placed, PRINT_PLANE.to_array());
+
+    let mut made = flat.clone();
+    let charges = std::cell::RefCell::new(Vec::new());
+    let reserve = |count| {
+        charges.borrow_mut().push(count);
+        true
+    };
+    assert!(run_effects_on_flat_art(&doc, &placed, &mut made, &reserve, false).is_some());
+    assert!(matches!(charges.into_inner().as_slice(), [0, added] if *added > 0));
+    assert!(made.count_with_masks() > flat.count_with_masks());
+
+    let mut refused = flat.clone();
+    assert!(run_effects_on_flat_art(&doc, &placed, &mut refused, &|count| count == 0, false).is_none());
+    assert_eq!(refused.count_with_masks(), flat.count_with_masks());
+}
+
+/// The copies that the Transform effect of a symbol instance makes before the plane takes them count
+/// toward the artwork limit.
+#[test]
+fn simulated_character_outlines_charge_the_copies_that_effects_make_before_the_plane() {
+    let subpaths = |art: &Node| {
+        let mut count = 0;
+        art.walk(&mut |n| count += n.path_data().map_or(0, |p| p.subpaths.len()));
+        count
+    };
+    let printed = |copies: u32| {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        define(&mut doc, "Chip", chip.clone());
+        let mut nested = instance(&mut doc, "Nested", "Chip", Affine::IDENTITY);
+        let params = json!({"moveH": 1, "copies": copies});
+        nested.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        let mut canvas_source = nested.clone();
+        attach_projection(&mut canvas_source, PRINT_PLANE.to_array());
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(nested)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+        attach_projection(&mut placed, PRINT_PLANE.to_array());
+        insert(&mut doc, placed);
+        let before = doc.clone();
+        let result = outline_simulated_characters("file.print", &mut doc, 100);
+        if result.is_ok() {
+            let canvas = vectorcraft_render::effects::reshape(Some(&before), &canvas_source, Some(&chip)).unwrap();
+            let got = named(&doc.layers[0], "Nested").expect("the printed symbol art");
+            assert_eq!(subpaths(got), subpaths(&canvas), "the printed symbol has the canvas's copies");
+            assert_eq!(subpaths(&canvas) > subpaths(&chip), copies > 0);
+        }
+        (result, doc == before)
+    };
+    assert!(matches!(printed(0), (Ok(()), false)));
+    assert!(matches!(printed(4), (Ok(()), false)));
+    let (result, unchanged) = printed(200);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("print artwork limit"), "{error}");
+    assert!(unchanged, "the refusal leaves the document unchanged");
 }
 
 #[test]
