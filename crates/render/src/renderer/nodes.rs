@@ -611,10 +611,10 @@ impl Renderer {
         self.pass_brushes.clear();
     }
 
-    /// Drop the cached bounds of symbol instances, of type with inline graphics, of brushed strokes and
-    /// of the objects that hold them when `doc`'s symbols are not those of the document last drawn (by
-    /// name and art): those bounds measured symbol art, that in brush art too ([`holds_named_art`]).
-    /// They follow the symbols' 9-slice guides and natural sizes too. Likewise drop those, and the ones
+    /// Drop the cached bounds of symbol instances, of type with inline graphics, of 3D effects with symbols
+    /// on their faces, of brushed strokes and of the objects that hold them when `doc`'s symbols are not
+    /// those of the document last drawn (by name and art): those bounds measured symbol art, that in brush
+    /// art too ([`holds_named_art`]). They follow the symbols' 9-slice guides and natural sizes too. Likewise drop those, and the ones
     /// of objects measured by a 3D effect's art and of the objects that hold them, when the brush
     /// library has changed.
     /// Also run [`Self::check_reads_and_fonts`].
