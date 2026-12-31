@@ -12351,7 +12351,9 @@ already walks Image Trace. Short agent entry points:
 - Actions: `ui.action.stop {}` ends the recording in progress and keeps its steps, in the action `ui.action.new` or
   `ui.action.record` made for it, or the action `ui.action.record` named, at the place it named, and returns
   `{stopped}`. It also ends an action playing at Step by Step or Pause For, or one waiting at a stop or a step's dialog, whose
-  message box or dialog closes: the steps already played stay, and the rest do not play. With nothing
+  message box or dialog closes: the steps already played stay, and the rest do not play. While a file is read in
+  the background for a command of the recording, such as Update Link or a click of the place cursor, it is an error and
+  the recording goes on, so the action gets that step. With nothing
   recording or playing it changes nothing. The panel's Stop Playing/Recording button runs this.
 - Action sets: `ui.actionSet.delete {sets?: [index], ids?: [id]}` deletes the Actions panel's sets at these indexes
   (0 is the top set) with their actions, by default the current set, and returns `{deleted}`. An index past the last
@@ -20042,7 +20044,10 @@ or an export to a `path` can write artboard files, images or an image map beside
 folder there, counts when it has any extension of an export format (`.jpeg` as well as `.jpg`), `.vctemplate`, `.html` or
 `.map`. So does a file beside it with the same extension, whatever that is, and the name in the `path` with `-` or `_`
 and more after it, as an artboard file has. So does a file named
-as the `path` with an extension added, since a path without one gets it as the step runs. For a `file.package` step with a
+as the `path` with an extension added, since a path without one gets it as the step runs. A `document.save` step without a
+`path`, and Save and Close, save a document over its own file, so a file beside a source file or an open document's file
+that is named as one of its artboard files counts too. In a data set batch, Save and Close does not count when
+`destinationFolder` and Override Save make an earlier save give each data set its own file, which it then saves. For a `file.package` step with a
 `folder`, every file in the package folder there and in its `Links` and `Fonts` folders counts: the folder with its `name`, or without
 one any folder whose name ends in ` Folder`. Without a `name`, every existing file counts when automation may not read the
 step's `folder`, or the folder is there and the system cannot list it. For
@@ -33174,7 +33179,8 @@ object. The mesh points keep their own colors and opacity. When a gradient mesh 
 targets, the journal and a recorded action keep that list, so playing the step changes the same points whatever is
 picked. A played step leaves out the listed objects that are not gradient meshes among its targets or lack a listed
 point, and uses the picked points when that leaves none. Outside a played step, both are errors, as is a list with
-points for selected characters, a type path or an object in a symbol instance. These are VectorCraft's own rules. When the first selected object is a
+points for selected characters, a type path or an object in a symbol instance, or with a `stop` of `paint.sampleColor`.
+These are VectorCraft's own rules. When the first selected object is a
 gradient mesh with points picked, the Fill proxy, the Color panel, the Color Wheel and `paint.proxies` show its first
 picked point's color, and `fillMixed` compares the picked points' colors with each other and with the fills of the other
 selected objects. The Transparency panel shows the picked points' opacity (blank when it differs), and the Control

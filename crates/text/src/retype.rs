@@ -3262,10 +3262,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn an_unloaded_face_is_indexed_as_a_loaded_one() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
         let db = FontDb::with_font_dirs(vec![]);
         let loaded = db.face("Source Sans 3", "Regular").unwrap();
-        let read = db.read_unloaded_file(&dir.join("SourceSans3-Regular.ttf"), u64::MAX).faces;
+        let read = db.read_unloaded_file(&crate::tests::font_dir().join("SourceSans3-Regular.ttf"), u64::MAX).faces;
         let face = read.into_iter().find(|f| f.family == "Source Sans 3").unwrap();
         assert_ne!(face.id(), loaded.id());
         assert_eq!(encoded_glyphs(&face), matched_glyphs(&face, None).len());

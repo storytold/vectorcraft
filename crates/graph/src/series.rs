@@ -3090,9 +3090,8 @@ fn run_paint_change(was: &Node, now: &Node, fill: bool) -> Option<(CharStyle, Ve
     if changed.is_empty() {
         return None;
     }
-    let unplaced = super::unplaced_in_shape;
     let mut style = first_now.clone();
-    (style.fill, style.stroke) = (unplaced(&style.fill), unplaced(&style.stroke));
+    (style.fill, style.stroke) = (super::fitted_to_labels(&style.fill), super::fitted_to_labels(&style.stroke));
     // Character strokes are drawn in text space, scaled by the type's transform.
     let mut st = style.stroke_layer();
     super::scale_layer(&mut st, super::char_stroke_scale(now));

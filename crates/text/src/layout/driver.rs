@@ -408,9 +408,11 @@ fn bar_rects(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, Re
         if !(style.underline || style.strikethrough) {
             continue;
         }
-        // An inline graphic's transform places its art, not font units: its bar takes the run's size.
+        // An inline graphic's transform places its art, not font units: its bar takes the size the run is
+        // set at.
         let graphic = run.inline.is_some() && crate::edit::is_inline_text(&run.text);
-        let inline_em = graphic.then_some(style.size * layout.fit_scale * style.v_scale / 100.0);
+        let size = super::warichu::set_size(style, layout.vertical);
+        let inline_em = graphic.then_some(size * layout.fit_scale * style.v_scale / 100.0);
         let Some(face) = db.face_by_id(g.font_id) else { continue };
         let (x0, x1) = stretch.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), h| {
             let (s, e) = (h.origin.x, h.origin.x + h.advance);

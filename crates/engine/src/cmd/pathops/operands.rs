@@ -1,14 +1,15 @@
 //! The shapes that a Pathfinder panel operation takes from the selected objects, and how many they give.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, shapes};
 use craft_pathops::{self as po, PathfinderOp};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, WovenPart};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, TextObject, WovenPart};
 use vectorcraft_flatten::outline::each_leaf;
 use vectorcraft_render::effects::{self, SymbolArtBudget};
 
@@ -426,6 +427,32 @@ pub enum OperandTaker {
 /// The most inline graphics that [`count_shapes`] looks into.
 const MAX_COUNTED_GRAPHICS: usize = 256;
 
+/// The most answers that [`draws_bars`] keeps.
+const MAX_KEPT_BARS: usize = 4;
+
+/// Does the laid-out `t` draw an underline or strikethrough of a run that is not an inline graphic? The last
+/// answers are kept, as the panel asks every frame.
+fn draws_bars(t: &TextObject) -> bool {
+    use vectorcraft_text::{FontDb, LayoutStamp};
+
+    thread_local! {
+        static KEPT: RefCell<VecDeque<(LayoutStamp, TextObject, bool)>> = const { RefCell::new(VecDeque::new()) };
+    }
+    let stamp = LayoutStamp::now();
+    let kept = KEPT.with_borrow(|kept| kept.iter().find(|(s, text, _)| *s == stamp && text == t).map(|(.., draws)| *draws));
+    if let Some(draws) = kept {
+        return draws;
+    }
+    let db = FontDb::global();
+    let bars = vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t);
+    let draws = bars.iter().any(|(run, _)| t.runs.get(*run).is_some_and(|r| r.inline.is_none()));
+    KEPT.with_borrow_mut(|kept| {
+        kept.truncate(MAX_KEPT_BARS - 1);
+        kept.push_front((stamp, t.clone(), draws));
+    });
+    draws
+}
+
 #[cfg(test)]
 pub(crate) fn shape_count(d: &Document, n: &Node, taker: OperandTaker) -> usize {
     count_shapes(d, n, taker, &[], false)
@@ -476,16 +503,35 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
         count(&symbol.art, true, around, true, false, out);
         out.inside.pop();
     }
+    /// Does `t` draw a letter, or an underline or strikethrough, which spaces have too? A line separator is no
+    /// wider than a line break and has none. Vertical type and type on a path draw no such bars
+    /// ([`vectorcraft_text::decorations`]). Spaces past the end of an area draw none.
+    fn draws_letters(t: &vectorcraft_doc::TextObject) -> bool {
+        use vectorcraft_doc::TextKind;
+
+        let runs = || t.runs.iter().filter(|r| r.inline.is_none());
+        if runs().any(|r| !r.text.trim().is_empty()) {
+            return true;
+        }
+        let barred = runs().any(|r| (r.style.underline || r.style.strikethrough) && r.text.contains(|c: char| !c.is_control() && c != '\u{2028}'));
+        if !barred || t.vertical {
+            return false;
+        }
+        match &t.kind {
+            TextKind::Point => true,
+            TextKind::OnPath { .. } => false,
+            TextKind::Area { .. } => draws_bars(t),
+        }
+    }
     /// Count `leaf`, a leaf shape or a live object or symbol instance that counts as one.
     fn count_leaf(leaf: &Node, around: Option<&Around>, out: &mut Count) {
         if let NodeKind::Text(t) = &leaf.kind
             && out.combined
         {
-            let letters = t.runs.iter().any(|r| r.inline.is_none() && !r.text.trim().is_empty());
             let graphics = t.runs.iter().filter_map(|r| r.inline.as_ref()).take(MAX_COUNTED_GRAPHICS);
             // Two shapes are enough for every operation. A graphic without a symbol draws nothing.
             let shown = graphics.filter(|g| out.d.symbol(&g.symbol).is_some()).take(2).count();
-            out.total += if shown == 0 { 1 } else { shown + usize::from(letters) };
+            out.total += if shown == 0 { 1 } else { shown + usize::from(draws_letters(t)) };
             out.copied = out.total == 1 && is_copied(leaf, around);
             return;
         }
@@ -494,7 +540,7 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
             && (out.taker == OperandTaker::Pathfinder || !out.inside.is_empty() || operates_on_letters(leaf))
             && t.runs.iter().any(|r| r.inline.is_some())
         {
-            out.total += usize::from(t.runs.iter().any(|r| r.inline.is_none() && !r.text.trim().is_empty()));
+            out.total += usize::from(draws_letters(t));
             let here = Around(leaf, around);
             let around = around.map(|_| &here);
             for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {

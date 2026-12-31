@@ -211,8 +211,8 @@ fn the_paint_and_drawing_mode_buttons_fit_the_toolbar_width() {
     let mut app = app_with(200, 200);
     let ctx = reader();
     let height = 2000.0;
-    let one = ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)", "Draw Normal (Shift+D)", "Change Screen Mode (F)"];
-    let modes = ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)", "Draw Inside (Shift+D)"];
+    let one = ["Color", "Gradient", "None", "Draw Normal", "Screen Mode"];
+    let modes = ["Draw Normal", "Draw Behind", "Draw Inside"];
     let mut t0 = 0.0;
     for (double, compact) in [(false, false), (false, true), (true, true), (true, false)] {
         app.run("window.toolbarColumns", json!({ "double": double })).unwrap();
@@ -228,7 +228,7 @@ fn the_paint_and_drawing_mode_buttons_fit_the_toolbar_width() {
         }
         if double {
             let [normal, behind, inside] = modes.map(|label| named_rect(&nodes, label));
-            let screen = named_rect(&nodes, "Change Screen Mode (F)");
+            let screen = named_rect(&nodes, "Screen Mode");
             let near = |a: f32, b: f32| (a - b).abs() < 0.5;
             assert!(near(normal.top(), behind.top()) && near(inside.top(), screen.top()), "{case}: two lines of two");
             assert!(normal.right() <= behind.left() && normal.bottom() <= inside.top(), "{case}: apart");
@@ -250,7 +250,7 @@ fn the_controls_under_the_tools_share_a_line_under_a_rule() {
     let ctx = reader();
     app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
     let nodes = settled(&mut app, &ctx, 0.0, 2000.0);
-    let chips = ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)"].map(|label| named_rect(&nodes, label));
+    let chips = ["Color", "Gradient", "None"].map(|label| named_rect(&nodes, label));
     assert!(chips.iter().all(|r| (r.top() - chips[0].top()).abs() < 0.5), "one line: {chips:?}");
     let last = cells(&app, &nodes).into_iter().max_by(|a, b| a.bottom().total_cmp(&b.bottom())).expect("the rail shows tools");
     // The line fits the column of tools, and the chips do not cover each other.
@@ -283,7 +283,7 @@ fn the_color_chips_share_a_line_at_ui_scale_2() {
     app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
     let nodes = settled(&mut app, &ctx, 0.0, 2000.0);
     assert_eq!(ctx.zoom_factor(), 2.0, "the frames run at UI scale 2");
-    let chips = ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)"].map(|label| named_rect(&nodes, label));
+    let chips = ["Color", "Gradient", "None"].map(|label| named_rect(&nodes, label));
     assert!(chips.iter().all(|r| (r.top() - chips[0].top()).abs() < 0.5), "one line: {chips:?}");
     let last = cells(&app, &nodes).into_iter().max_by(|a, b| a.bottom().total_cmp(&b.bottom())).expect("the rail shows tools");
     assert!(chips.iter().all(|r| r.left() >= last.left() - 0.5 && r.right() <= last.right() + 0.5), "inside {last:?}: {chips:?}");
@@ -299,7 +299,7 @@ fn the_drawing_mode_buttons_report_the_current_mode() {
     let ctx = reader();
     // Draw Inside draws into one selected path.
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    let modes = [("normal", "Draw Normal (Shift+D)"), ("behind", "Draw Behind (Shift+D)"), ("inside", "Draw Inside (Shift+D)")];
+    let modes = [("normal", "Draw Normal"), ("behind", "Draw Behind"), ("inside", "Draw Inside")];
     let mut t0 = 0.0;
     for double in [false, true] {
         app.run("window.toolbarColumns", json!({ "double": double })).unwrap();
@@ -330,7 +330,7 @@ fn the_drawing_mode_buttons_report_the_current_mode() {
 /// into keeps the mode without an error.
 #[test]
 fn draw_inside_is_dimmed_without_one_object_to_draw_into() {
-    const INSIDE: &str = "Draw Inside (Shift+D)";
+    const INSIDE: &str = "Draw Inside";
     let mut app = app_with(200, 200);
     let ctx = reader();
     app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
@@ -359,7 +359,7 @@ fn draw_inside_is_dimmed_without_one_object_to_draw_into() {
         let nodes = settled(&mut app, &ctx, t, 2000.0);
         t += 10.0;
         assert_eq!(disabled(&nodes, INSIDE), dimmed, "{case} selected");
-        for label in ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)"] {
+        for label in ["Draw Normal", "Draw Behind"] {
             assert!(!disabled(&nodes, label), "{case} selected: {label} takes clicks");
         }
     }
@@ -733,7 +733,7 @@ struct SizedRail {
 }
 
 /// The controls of [`SizedRail::footer`], by name.
-const SIZED_FOOTER: [&str; 5] = ["Fill and Stroke", "Color (, or Shift+,)", "Draw Normal (Shift+D)", "Change Screen Mode (F)", "Edit Toolbar"];
+const SIZED_FOOTER: [&str; 5] = ["Fill and Stroke", "Color", "Draw Normal", "Screen Mode", "Edit Toolbar"];
 
 /// `app`'s Tools panel at the Tool Icon Size `size`, set while the app runs, in a window tall enough for all of it.
 fn sized_rail(app: &mut VectorcraftApp, ctx: &egui::Context, t0: f64, size: &str) -> SizedRail {
@@ -749,7 +749,7 @@ fn sized_rail(app: &mut VectorcraftApp, ctx: &egui::Context, t0: f64, size: &str
     SizedRail {
         button,
         glyph: glyph_square(&shapes, button),
-        footer_glyph: glyph_square(&shapes, named_rect(&nodes, "Change Screen Mode (F)")),
+        footer_glyph: glyph_square(&shapes, named_rect(&nodes, "Screen Mode")),
         tools: cells(app, &nodes).into_iter().reduce(egui::Rect::union).expect("the rail shows tools"),
         footer: SIZED_FOOTER.map(|label| named_rect(&nodes, label)),
         panel_icon: panel_icon.expect("the icon column draws Swatches"),

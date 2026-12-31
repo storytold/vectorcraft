@@ -1721,7 +1721,8 @@ fn too_deep_source(dir: &Folder, path: &str) {
 }
 
 /// The warning of output that leaves out one placed document because of the limits of drawing.
-const PAST_LIMIT: &str = "1 placed document output as its preview: the source search reached its read limit";
+const PAST_LIMIT: &str =
+    "1 placed document output as its preview: the source search reached its read limit. A document without a preview is left out";
 
 /// A document nested one level deeper than drawing reads shows nothing without a preview. A save for an
 /// older version, vector exports and output drawn in pixels all say so. A save that holds the placed file

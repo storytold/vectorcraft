@@ -1905,8 +1905,10 @@ impl ExpandedMeshes {
             // Another Global Edit member can still wrap text, so it does not take the new outlines.
             let global_edit = s.doc_mut()?.global_edit.take();
             let settled = s.edit("Expand", |d, _| {
-                // Check 3D effects on the art as it is now.
-                d.keep_envelope_sources(&meshes, |d| overlap_unwrapped_pieces(&before, d, &meshes, &MeshExpansion::default()));
+                // Check 3D effects on the art as it is now, and measure what it has room for.
+                let expansion = MeshExpansion::default();
+                expansion.left.set(mesh_budget(d));
+                d.keep_envelope_sources(&meshes, |d| overlap_unwrapped_pieces(&before, d, &meshes, &expansion));
                 Ok(())
             });
             s.doc_mut()?.global_edit = global_edit;
@@ -1929,19 +1931,25 @@ fn unwrapped_meshes(before: &Document, d: &Document, roots: &[NodeId]) -> Vec<No
 /// options off some of them, or off the objects around them: the pieces of each group that no longer
 /// wraps text, on its own or in a group that does, overlap as those of a mesh without a text wrap do
 /// ([`mesh_group`]). The pieces keep their ids. A group stays as it is when the longer outlines would take
-/// more anchor points than one command may add to `d` ([`mesh_budget`]). Returns the groups that changed.
+/// more anchor points than `expansion` has left or `d` has room for ([`mesh_budget`]). Returns the groups that
+/// changed.
 pub(crate) fn overlap_unwrapped_pieces(before: &Document, d: &mut Document, roots: &[NodeId], expansion: &MeshExpansion) -> Vec<NodeId> {
     let unwrapped = unwrapped_meshes(before, d, roots);
     if unwrapped.is_empty() {
         return vec![];
     }
-    let left = mesh_budget(d).anchors;
-    overlap_pieces(before, d, unwrapped, expansion, left)
+    let mut budget = expansion.left.get();
+    let room = budget.anchors.min(mesh_budget(d).anchors);
+    let mut left = room;
+    let changed = overlap_pieces(before, d, unwrapped, expansion, &mut left);
+    budget.anchors -= room - left;
+    expansion.left.set(budget);
+    changed
 }
 
 /// [`overlap_unwrapped_pieces`] of the groups made of `meshes`, which wrap no text, with room for `left` more
 /// anchor points.
-fn overlap_pieces(before: &Document, d: &mut Document, meshes: Vec<NodeId>, expansion: &MeshExpansion, mut left: usize) -> Vec<NodeId> {
+fn overlap_pieces(before: &Document, d: &mut Document, meshes: Vec<NodeId>, expansion: &MeshExpansion, left: &mut usize) -> Vec<NodeId> {
     let anchors = |n: &Node| n.path_data().map_or(0, |p| p.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>());
     let mut changed = vec![];
     for id in meshes {
@@ -1955,7 +1963,7 @@ fn overlap_pieces(before: &Document, d: &mut Document, meshes: Vec<NodeId>, expa
         let used: usize = children.iter().map(|c| anchors(c)).sum();
         let needed: usize = pieces.iter().map(anchors).sum();
         let Some(rest) = left.checked_sub(needed.saturating_sub(used)) else { continue };
-        left = rest;
+        *left = rest;
         for (child, piece) in children.iter_mut().zip(pieces) {
             if let (NodeKind::Path { path, .. }, NodeKind::Path { path: outline, .. }) = (&mut Arc::make_mut(child).kind, piece.kind) {
                 *path = outline;
@@ -2618,10 +2626,16 @@ mod tests {
         let (meeting, wanted) = (pieces(&d), outlines_of(&pieces(&unwrapped)));
         let own = ids(&meeting);
         assert_ne!(outlines_of(&meeting), wanted);
-        assert!(overlap_pieces(&before, &mut d, vec![a], &MeshExpansion::default(), 0).is_empty());
+        // The command has made all that it may.
+        let expansion = MeshExpansion::default();
+        assert_eq!(overlap_unwrapped_pieces(&before, &mut d, &[a], &expansion), []);
         assert_eq!(pieces(&d), meeting);
-        assert_eq!(overlap_unwrapped_pieces(&before, &mut d, &[a], &MeshExpansion::default()), [a]);
+        expansion.left.set(budget);
+        assert_eq!(overlap_unwrapped_pieces(&before, &mut d, &[a], &expansion), [a]);
         assert_eq!(outlines_of(&pieces(&d)), wanted);
+        let anchors = |outlines: Vec<PathData>| outlines.iter().flat_map(|p| &p.subpaths).map(|sp| sp.anchors.len()).sum::<usize>();
+        let added = anchors(wanted).saturating_sub(anchors(outlines_of(&meeting)));
+        assert_eq!(budget.anchors - expansion.left.get().anchors, added);
         assert_eq!(ids(&pieces(&d)), own);
     }
 
