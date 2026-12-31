@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::AutomationRoots;
 
 use crate::background::SharedWriteFn;
@@ -1669,6 +1670,100 @@ fn a_streamed_save_keeps_a_version_written_during_encoding() {
     assert_eq!(reply["ok"], false, "{reply}");
     assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{reply}");
     assert_eq!(std::fs::read(path).unwrap(), OTHER);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// The typed writer that the desktop saves with tells of a version written during the encoding by the documented prefix.
+#[test]
+fn a_save_that_meets_another_version_during_encoding_fails_with_the_stable_prefix() {
+    let (mut app, tx, base) = confined("typed-other-version");
+    let path = base.join("out/doc.vectorcraft");
+    changed_document(&mut app, &path);
+    app.services.save_stream = Some(std::sync::Arc::new(|path, fill| {
+        fileio::write_save_file_with(path, &mut |w| {
+            std::fs::write(path, "another program's version")?;
+            fill(w)
+        })
+    }));
+    let reply = request(&mut app, &tx, "app.save", json!({"wait": true}));
+    assert!(reply["error"].as_str().is_some_and(|e| e.starts_with(vectorcraft_engine::CHANGED_ON_DISK)), "{reply}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "another program's version");
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// Another program writes the file once the bytes are encoded and compared, while they are flushed to the disk: a save and
+/// an export, streamed or not, leave its version as it is.
+#[test]
+fn requests_keep_a_version_written_just_before_the_file_is_replaced() {
+    const OTHER: &str = "another program's version";
+
+    fn written_late(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<(), String> {
+        let written = fileio::write_file_with(path, &mut |w| {
+            fill(w)?;
+            std::fs::write(path, OTHER)
+        });
+        written.map_err(|e| e.to_string())
+    }
+
+    let shared: SharedWriteFn = std::sync::Arc::new(|p, b| written_late(p, &mut |w| w.write_all(b)));
+    let (mut app, tx, base) = confined_with("late-other-version", None);
+    let engine = |id: &str, params: Value| ("engine.execute", json!({"command": id, "params": params}));
+    for name in ["doc.vectorcraft", "doc.svg"] {
+        let own = base.join("out").join(name);
+        app.services.write_shared = None;
+        app.services.stream_shared = None;
+        changed_document(&mut app, &own);
+        // Requests can't read the folder: the time tells them that this is the saved version again.
+        let (saved, time) = (std::fs::read(&own).unwrap(), std::fs::metadata(&own).unwrap().modified().unwrap());
+        let direct = shared.clone();
+        app.services.write = Some(Box::new(move |p, b| direct(p, b)));
+        app.services.write_shared = Some(shared.clone());
+        app.services.stream_shared = Some(std::sync::Arc::new(written_late));
+        for (method, params) in [
+            ("app.save", json!({"wait": true})),
+            ("app.export", json!({"path": own, "wait": true})),
+            engine("document.exportSelection", json!({"path": own})),
+            engine("document.exportPdf", json!({"path": own})),
+        ] {
+            std::fs::write(&own, &saved).unwrap();
+            std::fs::File::options().write(true).open(&own).unwrap().set_modified(time).unwrap();
+            let reply = request(&mut app, &tx, method, params);
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{name} {method}: {reply}");
+            assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "{name} {method}");
+            close_messages(&mut app);
+        }
+        let write: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+        app.services.write = Some(Box::new(move |p, b| write(p, b)));
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// An export that is in place when its writer fails is the app's own version: the next save replaces it.
+#[test]
+fn an_export_that_fails_once_it_is_in_place_is_no_other_programs_version() {
+    fn fails_late(written: vectorcraft_engine::Result<()>) -> Result<(), String> {
+        written.unwrap();
+        Err("the folder could not be flushed".into())
+    }
+
+    let (mut app, tx, base) = confined("export-in-place");
+    let engine = |id: &str, params: Value| ("engine.execute", json!({"command": id, "params": params}));
+    for (name, id) in [("a.vectorcraft", "document.exportSelection"), ("a.svg", "document.exportSelection"), ("b.svg", "document.exportPdf")] {
+        let own = base.join("out").join(name);
+        changed_document(&mut app, &own);
+        let saved = std::fs::read(&own).unwrap();
+        let write = app.services.write.replace(Box::new(|p, b| fails_late(fileio::write_file_with(p, &mut |w| w.write_all(b)))));
+        app.services.stream_shared = Some(std::sync::Arc::new(|p, fill| fails_late(fileio::write_file_with(p, fill))));
+        let (method, params) = engine(id, json!({"path": own}));
+        let reply = request(&mut app, &tx, method, params);
+        assert_eq!(reply["ok"], false, "{name}: {reply}");
+        assert_ne!(std::fs::read(&own).unwrap(), saved, "{name}");
+        close_messages(&mut app);
+        app.services.write = write;
+        app.services.stream_shared = None;
+        let reply = request(&mut app, &tx, "app.save", json!({"wait": true}));
+        assert_eq!(reply["ok"], true, "{name}: {reply}");
+    }
     std::fs::remove_dir_all(base).unwrap();
 }
 

@@ -1,8 +1,8 @@
 //! Writes over the document's own file that nobody can be asked about: a save or an export that
 //! automation wants leaves a version that another program wrote as it is ([`OwnFile::check`]).
 
-use super::VectorcraftApp;
 use super::fileio::{OwnFile, OwnFileCell, SaveMode};
+use super::{VectorcraftApp, fileio};
 
 /// A document's own file, for a write that may replace it.
 #[derive(Clone, Default)]
@@ -50,12 +50,28 @@ impl OwnTarget {
     ) -> impl FnMut(&mut dyn std::io::Write) -> std::io::Result<()> + 'a {
         move |w| {
             fill(w)?;
-            self.check(path).map_err(|e| std::io::Error::other(e.to_string()))
+            self.check(path).map_err(std::io::Error::other)
         }
     }
 
+    /// Runs `write`, which writes the file at `path`, with [`Self::check`] once more just before the
+    /// writer replaces the file: the bytes are flushed to the disk before that, which takes a while too.
+    /// Notes the version that the writer put in place, also when it failed after that.
+    pub(super) fn replacing<T>(&self, path: &str, write: impl FnOnce() -> T) -> T {
+        let (out, placed) = fileio::comparing_own_file(self.file_at(path).filter(|_| self.unasked), write);
+        if placed.is_some() {
+            self.file.set(placed);
+        }
+        out
+    }
+
+    /// This file once a person answered the question about replacing it.
+    pub(super) fn answered(self) -> Self {
+        Self { unasked: false, ..self }
+    }
+
     /// Notes that bytes with the SHA-256 `digest` were written to the file at `path`.
-    pub(super) fn written(&self, path: &str, digest: impl FnOnce() -> Option<[u8; 32]>) {
+    fn written(&self, path: &str, digest: impl FnOnce() -> Option<[u8; 32]>) {
         if let Some(file) = self.file_at(path)
             && let Some(digest) = digest()
         {
@@ -63,9 +79,11 @@ impl OwnTarget {
         }
     }
 
-    /// Records a successful write or verifies the file after a writer reports an error.
+    /// Records a successful write or verifies the file after a writer reports an error. A write that nobody
+    /// was asked about can have been refused over the same contents: [`Self::replacing`] tells whether it
+    /// put the file in place.
     pub(super) fn written_after(&self, path: &str, success: bool, digest: impl FnOnce() -> Option<[u8; 32]>) {
-        self.written(path, || digest().filter(|digest| success || holds(path, *digest)));
+        self.written(path, || digest().filter(|digest| success || !self.unasked && holds(path, *digest)));
     }
 }
 

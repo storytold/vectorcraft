@@ -1498,6 +1498,38 @@ fn unattended_saves_go_on_over_a_file_nobody_changed() {
     save(&mut s, "document.save");
 }
 
+/// A batch that fails after File › Revert brings the old art back, and with it the version it came from: a
+/// save keeps the version that Revert read. A version that the batch wrote stays the session's own.
+#[test]
+fn a_failed_batch_brings_back_the_version_of_the_file_before_its_revert() {
+    let d = vectorcraft_testkit::TempDir::new("fileio-batch-revert");
+    let own = d.join("a.svg").to_string_lossy().to_string();
+    let mut s = session(100.0, 100.0, 1);
+    let rect = json!({"x": 10, "y": 10, "width": 30, "height": 30});
+    s.execute("shape.rectangle", &rect).unwrap();
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    let other = std::fs::read_to_string(&own).unwrap().replace("</svg>", "<circle r=\"9\"/></svg>");
+    let revert = json!({"command": "file.revert", "params": {}});
+    let draw = json!({"command": "shape.rectangle", "params": rect});
+    let save = json!({"command": "document.save", "params": {}});
+    let fails = json!({"command": "no.such.command", "params": {}});
+    for saves in [false, true] {
+        s.execute("shape.rectangle", &rect).unwrap();
+        std::fs::write(&own, &other).unwrap();
+        let steps = if saves { json!([revert, draw, save, fails]) } else { json!([revert, fails]) };
+        s.execute("command.batch", &json!({"commands": steps})).unwrap_err();
+        let there = std::fs::read_to_string(&own).unwrap();
+        assert_eq!(there == other, !saves);
+        let result = s.execute("document.save", &json!({}));
+        if saves {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(crate::EngineError::ChangedOnDisk)), "{result:?}");
+            assert_eq!(std::fs::read_to_string(&own).unwrap(), other);
+        }
+    }
+}
+
 /// A save that writes several files (EPS with Use Artboards) and is canceled once its first file is
 /// in place writes the others too and succeeds: the set is never left half written.
 #[test]
