@@ -736,10 +736,53 @@ pub(super) fn rasterized_fallbacks(d: &Document, node: &Node) -> (PrintedFallbac
 /// of the document: with none, there is nothing to look for. Only the previews in the art of `d`
 /// over `areas` (document space; `None`: the whole of it) and in `extra`, art that the file holds
 /// besides, count, found as [`printed_art`] finds them for Print. `held` says what the export writes besides
-/// shown objects. Masks and tiles that it leaves out count where its images and halftones show them. The
-/// other warnings in `all` are kept.
-pub(super) fn drawn_preview_warnings(all: &[String], d: &Document, extra: &[Arc<Node>], areas: Option<&[Rect]>, held: HeldArt) -> Vec<String> {
-    recounted_warnings(all, || drawn_fallbacks(d, (extra, false), areas, held, None))
+/// shown objects. Masks and tiles that it leaves out count where halftones and the images that `images`
+/// tells of show them. The other warnings in `all` are kept.
+pub(super) fn drawn_preview_warnings(
+    all: &[String],
+    d: &Document,
+    extra: &[Arc<Node>],
+    areas: Option<&[Rect]>,
+    (held, images): (HeldArt, EffectImages),
+) -> Vec<String> {
+    recounted_warnings(all, || drawn_fallbacks(d, (extra, false), areas, (held, images), None))
+}
+
+/// The objects that an export draws into images for their effects.
+#[derive(Clone, Copy)]
+pub(super) enum EffectImages {
+    /// None: the file holds no images, or only the document's own.
+    Never,
+    /// Those with raster effects.
+    RasterEffects,
+    /// Those that SVG Tiny 1.2 preparation makes images of ([`super::rasterfx::tiny_svg_image`]).
+    SvgTiny,
+}
+
+impl EffectImages {
+    /// Whether an image or a halftone of an export of `d` draws the members of `n`.
+    fn sample(self, d: &Document, n: &Node) -> bool {
+        use super::rasterfx::{bakes_whole, raster_fx, tiny_svg_image};
+
+        if vectorcraft_render::effects::addons::halftone::has_halftone(n) {
+            return true;
+        }
+        match self {
+            Self::Never => false,
+            // What a clipping path paints is taken apart from the region it clips to.
+            Self::RasterEffects if matches!(n.kind, NodeKind::Path { clipping: true, .. }) => {
+                let mut paint = n.clone();
+                paint.set_clipping_path(false);
+                vectorcraft_render::effects::clip_paints(n) && !raster_fx(&paint).is_empty()
+            }
+            Self::RasterEffects => !raster_fx(n).is_empty(),
+            Self::SvgTiny if n.visible => tiny_svg_image(d, n, bakes_whole(n)),
+            Self::SvgTiny => {
+                let shown = Node { visible: true, ..n.clone() };
+                tiny_svg_image(d, &shown, bakes_whole(&shown))
+            }
+        }
+    }
 }
 
 /// `all` with its preview warnings replaced by those of what `count` finds. With none, nothing is counted.
@@ -762,7 +805,7 @@ pub(super) fn placed_left_out(d: &Document, held: HeldArt) -> (BTreeSet<String>,
     if !super::links::with_brush_art(d).has_placed() {
         return Default::default();
     }
-    let drawn = drawn_fallbacks(d, (&[], false), None, held, None);
+    let drawn = drawn_fallbacks(d, (&[], false), None, (held, EffectImages::SvgTiny), None);
     (drawn.placed_left_out, drawn.placed_without_file)
 }
 
@@ -777,7 +820,8 @@ pub(super) fn drawn_bitmap_preview_warnings(
     hidden: HiddenArtwork,
     trace_options: Option<&vectorcraft_render::RenderOptions>,
 ) -> Vec<String> {
-    recounted_warnings(all, || drawn_fallbacks(d, (extra, true), areas, HeldArt::with_hidden(hidden), trace_options))
+    let held = (HeldArt::with_hidden(hidden), EffectImages::RasterEffects);
+    recounted_warnings(all, || drawn_fallbacks(d, (extra, true), areas, held, trace_options))
 }
 
 /// The previews in the art of `d` and in `extra`, as [`drawn_preview_warnings`] counts them; with
@@ -786,7 +830,7 @@ fn drawn_fallbacks(
     d: &Document,
     (extra, bitmap): (&[Arc<Node>], bool),
     areas: Option<&[Rect]>,
-    held: HeldArt,
+    (held, images): (HeldArt, EffectImages),
     trace_options: Option<&vectorcraft_render::RenderOptions>,
 ) -> PrintedFallbacks {
     let d = d.without_edit_modes();
@@ -796,12 +840,7 @@ fn drawn_fallbacks(
     let (mounted, incomplete) = if bitmap { scoped.with_bitmap_placed_art() } else { (scoped.with_placed_art(), false) };
     let layers = [&mounted.layers[..], extra].concat();
     // Masks and tiles that the file leaves out still show in the art that it draws into images and halftones.
-    let samples = |n: &Node| {
-        use super::rasterfx::{bakes_whole, tiny_svg_image};
-        let shown = (!n.visible).then(|| Node { visible: true, ..n.clone() });
-        let n = shown.as_ref().unwrap_or(n);
-        vectorcraft_render::effects::addons::halftone::has_halftone(n) || tiny_svg_image(&mounted, n, bakes_whole(n))
-    };
+    let samples = |n: &Node| images.sample(&mounted, n);
     let mut walk = Printed::for_layers(&mounted, &layers);
     walk.fallbacks = Some(PrintedFallbacks::default());
     walk.hidden = held.hidden;

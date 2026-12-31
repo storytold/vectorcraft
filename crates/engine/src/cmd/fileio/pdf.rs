@@ -1178,7 +1178,7 @@ pub(super) fn page_preview_warnings(cmd: &str, doc: &Document, p: &Value, all: &
         &pdf_art(doc, &opts.settings),
         &[],
         Some(&page_regions(doc, &opts)),
-        super::HeldArt::with_hidden(hidden),
+        (super::HeldArt::with_hidden(hidden), crate::cmd::fonts::EffectImages::RasterEffects),
     ))
 }
 

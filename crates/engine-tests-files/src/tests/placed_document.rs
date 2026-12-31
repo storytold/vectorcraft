@@ -1825,6 +1825,20 @@ fn a_placed_document_without_its_file_in_a_mask_counts_where_the_mask_is_written
     }
 }
 
+/// An EMF draws a group with a drop shadow into an image, which shows the opacity masks in the group. A plot
+/// holds no images, so it leaves out those masks.
+#[test]
+fn a_placed_document_without_its_file_in_a_mask_counts_where_an_effect_image_shows_it() {
+    let (mut s, square) = with_a_lost_placement_in_a_mask();
+    let group = s.execute("object.group", &json!({"ids": [square.0]})).unwrap()["id"].clone();
+    let params = json!({"x": 5, "y": 5, "blur": 3});
+    s.execute("effect.apply", &json!({"ids": [group], "item": null, "effect": "stylize.dropShadow", "params": params})).unwrap();
+    for (format, want) in [("emf", 1), ("hpgl", 0)] {
+        let params = json!({"format": format});
+        assert_eq!(warned(&mut s, &params, WITHOUT_FILE), want, "{params}");
+    }
+}
+
 /// [`with_a_lost_placement`] in the opacity mask of the red square, whose id it gives.
 fn with_a_lost_placement_in_a_mask() -> (Session, NodeId) {
     let (mut s, lost) = with_a_lost_placement();

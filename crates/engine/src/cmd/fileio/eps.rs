@@ -667,7 +667,13 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let warnings = if carries_editing {
         previews
     } else {
-        crate::cmd::fonts::drawn_preview_warnings(&previews, doc, &[], Some(&regions), super::HeldArt::default())
+        crate::cmd::fonts::drawn_preview_warnings(
+            &previews,
+            doc,
+            &[],
+            Some(&regions),
+            (super::HeldArt::default(), crate::cmd::fonts::EffectImages::RasterEffects),
+        )
     };
     enc.warnings.retain(|warning| !warnings.contains(warning));
     enc.warnings.splice(..0, warnings);

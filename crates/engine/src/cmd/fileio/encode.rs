@@ -2152,6 +2152,7 @@ pub fn encode_all_with_base(doc: &Document, format: &str, p: &Value, base: LinkB
 /// `doc` written in `format`: they count the previews its files draw.
 fn drawn_previews(enc: &Encoded, doc: &Document, format: &str, all: Vec<String>) -> Vec<String> {
     use super::export::HiddenArtwork;
+    use crate::cmd::fonts::EffectImages;
 
     // An exporter plug-in is given the whole document.
     if all.is_empty() || vectorcraft_plugins::export::by_format(format).is_some() {
@@ -2170,7 +2171,10 @@ fn drawn_previews(enc: &Encoded, doc: &Document, format: &str, all: Vec<String>)
     if matches!(format, "png" | "jpg" | "webp" | "jxl" | "gif" | "png8" | "tiff" | "bmp" | "tga" | "psd") {
         return crate::cmd::fonts::drawn_bitmap_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), hidden, None);
     }
-    crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), super::HeldArt { hidden, ..enc.held })
+    // DXF and DWG write art without its raster effects.
+    let images = if matches!(format, "dxf" | "dwg") { EffectImages::Never } else { EffectImages::RasterEffects };
+    let held = (super::HeldArt { hidden, ..enc.held }, images);
+    crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), held)
 }
 
 /// [`drawn_previews`] of files that hold no images: only the warning about the placed documents whose files
@@ -2180,7 +2184,8 @@ fn placed_without_file(enc: &Encoded, doc: &Document, all: &[String], hidden: su
 
     let tells = |w: &String| previews_counted(warn_placed_without_file, w).is_some();
     let all: Vec<String> = all.iter().filter(|w| tells(w)).cloned().collect();
-    let mut drawn = crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), super::HeldArt { hidden, ..enc.held });
+    let held = (super::HeldArt { hidden, ..enc.held }, crate::cmd::fonts::EffectImages::Never);
+    let mut drawn = crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), held);
     drawn.retain(tells);
     drawn
 }
