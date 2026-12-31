@@ -1267,8 +1267,10 @@ command, with the arguments below. Nothing else needs to run first. There are tw
    a Nightly build refuses that variable, so its command names none.
    Both also hold the agent folders set in Preferences, as the `--automation-read-root` and `--automation-write-root`
    that `mcp` needs to start. After you change an agent folder, copy the setup again: the one the client has still
-   names the old folder.
-   In a Flatpak the command lets the tool see those folders (`--filesystem=…`). The window can't reach them until you
+   names the old folder. Run `claude mcp remove --scope user vectorcraft` before the new command, since
+   `claude mcp add` refuses a name it already has; in a client's JSON file, replace the `vectorcraft` entry.
+   In a Flatpak the command lets the tool see those folders (`--filesystem=…`), with links and `..` followed. It
+   can't name `/`, a file, or a path with `..` to a folder that isn't there. The window can't reach them until you
    grant them: run the `flatpak override` command in
    [From an installed release](#from-an-installed-release) for each one, then close VectorCraft and open it again.
    If the AI app is already running the server, start a new session in it too.
@@ -1385,8 +1387,10 @@ claude mcp add vectorcraft -- flatpak run --filesystem=/work/project --command=v
 For any other install, give the absolute path of its `vectorcraft-cli`.
 
 The Flatpak sees only the folders it is granted: Pictures, and a few folders read-only, not your home folder.
-`--filesystem` in the commands above grants a folder to the tool. Grant the agent folders (also the default one in
-Documents) to the window before agents use them, for example with
+`--filesystem` in the commands above grants a folder, with everything in it, to the tool. The write folder there is
+inside the read folder; for one that is elsewhere, add a second `--filesystem=<folder>` before the app's id, because
+each folder given as `--automation-read-root` or `--automation-write-root` must be granted. Grant the agent folders
+(also the default one in Documents) to the window before agents use them, for example with
 `flatpak override --user --filesystem=/work/project ai.storyteller.vectorcraft`
 (with the Nightly's id for the Nightly).
 
