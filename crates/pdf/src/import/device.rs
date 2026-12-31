@@ -433,7 +433,7 @@ impl Builder<'_> {
 
     /// Add the `meshes` of a mesh shading that fill `region`, the area `draw_mode` paints, over its
     /// `background` and in its box `boxed` ([`Self::push_shaded`]).
-    /// Charges the points of the stroke outline used as the clip. A fill's path is already charged.
+    /// Charges the points of `region`, so those of the path itself must be free again.
     fn push_meshes(
         &mut self,
         meshes: Vec<vectorcraft_doc::live::GradientMesh>,
@@ -443,8 +443,12 @@ impl Builder<'_> {
         boxed: Option<&BezPath>,
         background: Option<FillLayer>,
     ) {
+        if meshes.is_empty() && background.is_none() {
+            return;
+        }
         let stroke = matches!(draw_mode, PathDrawMode::Stroke(_));
-        if stroke && !self.charge(objects_of_points(region.elements().len())) {
+        let points = objects_of_points(region.elements().len());
+        if !self.charge(points) {
             return;
         }
         let under = background.map(|fill| {
@@ -457,7 +461,7 @@ impl Builder<'_> {
         });
         let opacity = if under.is_some() { 1.0 } else { opacity };
         let art = self.mesh_art(meshes, region, opacity, stroke);
-        self.push_shaded(art, None, boxed, under);
+        self.push_shaded(art, None, boxed, under, points);
     }
 
     fn warn_nested_raster(&mut self, raster: &craft::pdf::interpret::RasterImage<'_>, key: u128) {
@@ -642,11 +646,10 @@ impl<'a> Device<'a> for Builder<'_> {
             if let Some(meshes) = mesh_shading(sp, &mut self.colors, walked.and_then(|w| self.scan.ink(w, stroke.is_some(), true))) {
                 let region = match stroke {
                     None => Some(bp.clone()),
-                    Some(p) => stroke_outline(path, transform, p, true).inspect(|_| {
-                        self.objects_left = self.objects_left.saturating_add(charged);
-                    }),
+                    Some(p) => stroke_outline(path, transform, p, true),
                 };
                 if let Some(region) = region {
+                    self.give_back(charged);
                     let background = self.shading_background(sp, draw_mode, walked).map(|paint| {
                         let mut fill = FillLayer::new(paint);
                         fill.overprint = overprint;
@@ -684,14 +687,9 @@ impl<'a> Device<'a> for Builder<'_> {
                 DrawnLine::Outline(outline) => ((mean, mean), Some(outline)),
                 DrawnLine::Nothing => {
                     self.last_fill = None;
-                    if self.follows_glyph(&bp) && self.charge(due) {
-                        let mut st = stroke_layer(paint, opacity, p, (mean, mean), self.strokes_in_range);
-                        st.overprint = overprint;
-                        let mut n = self.unpainted_line(bp, st);
-                        n.blend = cell_blend;
-                        self.push_node(n);
-                    }
-                    return;
+                    let mut st = stroke_layer(paint, opacity, p, (mean, mean), self.strokes_in_range);
+                    st.overprint = overprint;
+                    return self.push_unpainted_line(bp, st, cell_blend, (charged, due));
                 }
             },
             PathDrawMode::Fill(_) => ((mean, mean), None),
@@ -735,7 +733,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 n.blend = cell_blend;
                 self.last_fill = (cell_blend == BlendMode::Normal).then(|| (n.id, bp, self.current_group(), written));
                 let under = under(self, &n);
-                self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under);
+                self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under, charged + due);
             }
             PathDrawMode::Stroke(props) => {
                 let mut st = stroke_layer(paint, opacity, props, scales, self.strokes_in_range);
@@ -756,7 +754,7 @@ impl<'a> Device<'a> for Builder<'_> {
                     let mut n = self.line_outline(&outline, along, st);
                     n.blend = cell_blend;
                     let under = under(self, &n);
-                    self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under);
+                    self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under, charged + due);
                     return;
                 }
                 // Fill-then-stroke of the same path (the `B` operator, or a fill and then a stroke
@@ -769,7 +767,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 {
                     stroke_filled(last, pd, st, rows);
                     // The two are one path, which the fill counted.
-                    self.objects_left = self.objects_left.saturating_add(charged);
+                    self.give_back(charged);
                     self.warn_shared_mask();
                     return;
                 }
@@ -782,7 +780,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 let mut n = Node::path(self.id(), pd, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
                 n.blend = cell_blend;
                 let under = under(self, &n);
-                self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under);
+                self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under, charged + due);
             }
         }
     }

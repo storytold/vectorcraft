@@ -1066,6 +1066,14 @@ impl<'p> Builder<'p> {
         true
     }
 
+    /// Frees `objects` that were counted for art the import doesn't keep, unless the memory ran out: then
+    /// nothing more comes in.
+    pub(super) fn give_back(&mut self, objects: usize) {
+        if !self.room.as_ref().is_some_and(Room::is_full) {
+            self.objects_left = self.objects_left.saturating_add(objects);
+        }
+    }
+
     /// [`Self::push_node`] for the path `n` that the file draws, whose points count too.
     pub(super) fn push_path(&mut self, n: Node) {
         if self.charge(objects_of_path(&n)) {
@@ -1096,10 +1104,7 @@ impl<'p> Builder<'p> {
     /// patterns and letters that wait stay counted.
     fn leave_out_unclipped(&mut self, f: &mut Frame) {
         let Some(before) = f.no_room else { return };
-        if !self.room.as_ref().is_some_and(Room::is_full) {
-            let taken = before.saturating_sub(self.free_or_apart());
-            self.objects_left = self.objects_left.saturating_add(taken);
-        }
+        self.give_back(before.saturating_sub(self.free_or_apart()));
         if f.children.is_empty() {
             return;
         }
@@ -1807,7 +1812,7 @@ impl<'p> Builder<'p> {
     /// [`Self::shared_clips`], unless its art is composited together or shares a clip group.
     fn pop_clip(&mut self, clip: Node, art: Vec<(Arc<Node>, Option<usize>)>, whole: Option<usize>, opened: Option<usize>) {
         if art.is_empty() {
-            self.objects_left = self.objects_left.saturating_add(objects_of_path(&clip));
+            self.give_back(objects_of_path(&clip));
             return;
         }
         let copies = art.chunk_by(|(_, a), (_, b)| a == b).count().saturating_sub(1);
@@ -1841,6 +1846,8 @@ impl<'p> Builder<'p> {
             if let Some(group) = shown.iter().map(|(_, g)| *g).min_by_key(|g| self.shows(*g)) {
                 let node = self.clipped_art(clip, shown);
                 self.emit_in(node, group);
+            } else {
+                self.give_back(objects_of_path(&clip));
             }
             return;
         }
@@ -4410,8 +4417,17 @@ impl<'p> Builder<'p> {
     /// Add `art`, painted with a shading: clipped to `band` (even-odd) where the shading stops at
     /// its ends, over `under`, the same shape in the shading's background, and both clipped to
     /// `boxed`, the shading's box. The background and the art are one paint: the opacity given
-    /// with `under` (left out of both) applies to them together.
-    pub(super) fn push_shaded(&mut self, art: Option<Node>, band: Option<&BezPath>, boxed: Option<&BezPath>, under: Option<(Node, f32)>) {
+    /// with `under` (left out of both) applies to them together. The `points` counted for the art
+    /// ([`Self::charge`]) are free again when it paints nothing, or when the cell of its pattern left no
+    /// room for it.
+    pub(super) fn push_shaded(
+        &mut self,
+        art: Option<Node>,
+        band: Option<&BezPath>,
+        boxed: Option<&BezPath>,
+        under: Option<(Node, f32)>,
+        points: usize,
+    ) {
         let wrap = |b: &mut Self, path: Option<&BezPath>, rule: FillRule, n: Node| match path {
             Some(path) => {
                 let clip = b.clip_node(path, rule);
@@ -4427,10 +4443,14 @@ impl<'p> Builder<'p> {
                 both
             }
             (None, Some(art)) => art,
-            (None, None) => return,
+            (None, None) => return self.give_back(points),
         };
         let node = wrap(self, boxed, FillRule::NonZero, node);
+        let no_room = self.objects_left == 0;
         self.push_node(node);
+        if no_room {
+            self.give_back(points);
+        }
     }
 
     /// The family and style of font `key` (drawing glyph `o`): the installed face of its PostScript
@@ -6407,6 +6427,46 @@ mod tests {
                 assert_eq!(b.warnings.iter().any(|w| w == TOO_MANY_OBJECTS), added == 0, "{objects}");
             });
         }
+    }
+
+    /// An open zigzag whose points count as `objects` besides the path itself.
+    fn zigzag(objects: usize) -> BezPath {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        (1..=objects * POINTS_PER_OBJECT).for_each(|i| path.line_to((i as f64, (i % 2) as f64)));
+        path
+    }
+
+    /// A line that paints nothing gives back the objects of its points, unless it is kept for the glyph it
+    /// goes along: then they count, also when they are charged only now.
+    #[test]
+    fn an_unpainted_line_counts_its_points_only_on_a_glyph() {
+        for (on_glyph, points, added, left) in [(true, (6, 0), 1, 8), (true, (0, 6), 1, 2), (false, (6, 0), 0, 15)] {
+            with_builder(10, usize::MAX, |b| {
+                let line = zigzag(6);
+                let glyph = Node::path(b.id(), PathData::from_bezpath(&line), Appearance::default());
+                if on_glyph {
+                    let (ink, ink_areas) = (vec![line.bounding_box()], vec![crate::import_text::OutlineArea::of(&line)]);
+                    b.lines.insert(glyph.id, LineFacts { ink, ink_areas, ..LineFacts::default() });
+                }
+                b.push_node(glyph);
+                b.push_unpainted_line(line, vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0), BlendMode::Normal, points);
+                assert_eq!((b.stack[0].children.len(), b.objects_left), (1 + added, left), "{on_glyph} {points:?}");
+            });
+        }
+    }
+
+    /// Without room for its copies, a clip round nothing but art of hidden layers goes, and gives back the
+    /// objects of its points.
+    #[test]
+    fn a_clip_dropped_from_hidden_art_gives_back_its_points() {
+        with_builder(1, usize::MAX, |b| {
+            b.scan.hidden.extend([1, 2]);
+            let clip = b.clip_node(&zigzag(6), FillRule::NonZero);
+            let art = [1, 2].map(|group| (Arc::new(Node::path(b.id(), PathData::from_bezpath(&zigzag(1)), Appearance::default())), Some(group)));
+            b.pop_clip(clip, Vec::from(art), None, None);
+            assert_eq!((b.stack[0].children.len(), b.objects_left), (2, 7));
+        });
     }
 
     /// Art left out with its clip gives its objects back, but not once the memory for them ran out. What is

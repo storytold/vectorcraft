@@ -4807,6 +4807,70 @@ fn a_letter_read_before_a_clip_without_room_ends_stays_counted() {
     assert_eq!(paths_within(8, &bytes), (7, 0, true));
 }
 
+/// How many of 20 short paths, drawn after `drawn`, come in within 15 objects. `drawn` has a Type 3 font
+/// `/T3`, whose `B` is three squares, and a pattern `/P0`, whose cell is one path.
+fn short_paths_after(drawn: &str) -> usize {
+    let t3 = first_extra(1);
+    let [font, glyph, to_unicode] = super::textstroke::type3_font(t3, 'B', 600.0, "0 0 100 100 re f 200 0 100 100 re f 400 0 100 100 re f");
+    let cells = tilings(t3 + 3, 20, &["1 0 0 rg 0 0 5 5 re f"]);
+    let resources = format!("/Font << /T3 {t3} 0 R >> {}", pattern_resources(t3 + 3, 1));
+    let content = format!("{drawn} 0 g {}", "0 0 5 5 re f ".repeat(20));
+    let (paths, _, full) = paths_within(15, &one_page(&content, &resources, &[&font, &glyph, &to_unicode, &cells[0]]));
+    assert!(full);
+    paths
+}
+
+/// A letter drawn again in a span that ends in such a clip is left out with the clip, and all that its art
+/// took is free again. The cells of the pattern it is painted with stay counted: one is read for the type
+/// and one for each square.
+#[test]
+fn a_letter_placed_in_a_clip_without_room_gives_back_its_art() {
+    let letter = |color: &str| format!("BT /T3 20 Tf 1 0 0 1 20 50 Tm {color} (B) Tj ET");
+    for (color, fit) in [("0 0 1 rg", 15), ("/Pattern cs /P0 scn", 11)] {
+        let drawn = format!("q {}W n /Span << /ActualText (XY) >> BDC {} {} EMC Q", long_path(), letter("1 0 0 rg"), letter(color));
+        assert_eq!(short_paths_after(&drawn), fit, "{color}");
+    }
+}
+
+/// The art of a letter that only repeats the one before it in its text object isn't placed, and is free
+/// again. The cells of its pattern stay counted: one is read for the type of each letter and one for each
+/// square.
+#[test]
+fn a_letter_that_repeats_another_gives_back_its_art_but_not_its_cells() {
+    let letter = "1 0 0 1 20 50 Tm (B) Tj";
+    // The type takes one object.
+    for (color, fit) in [("1 0 0 rg", 14), ("/Pattern cs /P0 scn", 9)] {
+        let drawn = format!("/Span << /ActualText (XY) >> BDC BT /T3 20 Tf {color} {letter} {letter} ET EMC");
+        assert_eq!(short_paths_after(&drawn), fit, "{color}");
+    }
+}
+
+/// The points of a path that paints nothing don't count: a stroke in a gap of its dashes whose pen is
+/// stretched, and a fill or a stroke with a mesh without triangles.
+#[test]
+fn the_points_of_a_path_that_paints_nothing_are_free_again() {
+    let long = long_path();
+    let short = "0 0 5 5 re f ";
+    let in_gap = one_page(&format!("2 0 0 1 0 0 cm [1 10000] 100 d {long}S {short}{short}"), "", &[]);
+    assert_eq!(paths_within(21, &in_gap), (2, 0, false));
+    let resources = format!("/Pattern << /P0 << /PatternType 2 /Shading {} 0 R >> >>", first_extra(1));
+    let mesh = stream(TRIANGLE_MESH, ">");
+    for paint in ["/Pattern cs /P0 scn", "/Pattern CS /P0 SCN"] {
+        let operator = if paint.ends_with("scn") { "f" } else { "S" };
+        let bytes = one_page(&format!("{paint} {long}{operator} 0 g {short}{short}"), &resources, &[&mesh]);
+        assert_eq!(paths_within(21, &bytes), (2, 0, false), "{paint}");
+    }
+}
+
+/// A long path left out because the cell of its pattern took the last object gives back its points.
+#[test]
+fn a_path_whose_cell_takes_its_room_gives_back_its_points() {
+    let content = format!("/Pattern cs /P0 scn {}f 0 g {}", long_path(), "0 0 5 5 re f ".repeat(25));
+    let bytes = pattern_page(&content, 20, &["1 0 0 rg 0 0 5 5 re f"]);
+    // The path counts as 20 objects besides its own, for which the cell leaves no room.
+    assert_eq!(paths_within(21, &bytes), (20, 0, true));
+}
+
 /// A stroke that joins the fill of its path leaves the room for the cell of its pattern. One that stays apart
 /// from the fill counts for its points.
 #[test]
