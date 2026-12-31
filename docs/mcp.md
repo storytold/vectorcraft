@@ -3670,10 +3670,13 @@ with a gain of 255 needs a recorded gain of exactly 255 to open live. A gain gre
 live when the recorded gain matches the filter's slope.
 
 In a kept list, every `url()` filter is kept and the CSS functions `blur()` and `drop-shadow()` become live effects.
-If box-unit primitives or document styles make the origin of a step ambiguous, the list uses the fallback.
+A step comes from the `<filter>` element whose region, color space, primitives and subregions it has on that object. If
+several elements fit that can draw differently, or document styles make the origin ambiguous, the list uses the fallback.
 Import writes regions of later `url()` filters in user units when possible so they use the original art's bounds.
 It also resolves the first or only kept filter's region against the viewport when `filterUnits="userSpaceOnUse"` and
-any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. If a region cannot be rewritten, a
+any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. When `primitiveUnits` is
+`userSpaceOnUse`, its default, a side of a primitive's subregion that is a percentage or has a unit is written in user
+units too. With `objectBoundingBox`, such a side stays in units of the object's box. If a region cannot be rewritten, a
 list of only `url()` filters keeps it as written, and a list with a CSS function uses the fallback. A list with a CSS
 function also uses the fallback in an alpha mask. SVGs shown as images cannot keep `svg.filter` effects, except those
 of an Inner Glow or a Feather that SVG export wrote from the path of an object, as for a stroked object or a group
@@ -17480,8 +17483,14 @@ and members. Scale Strokes & Effects scales
 (and its only raster effect if the region is measured against the object's box) and SVG import can store its user
 space again (`scale` and `axes` together within the import limits below), and when the object has no Rasterize effect
 and no other effect that is drawn as pixels, such as Radial Blur or a second SVG filter, with the object in a
-group that places the filter's user space and such a region written in user units. When `scale` isn't 1 or the effect
-has `axes`, that group's transform is the filter's user space and the object is written in document coordinates in a
+group that places the filter's user space and such a region written in user units. A filter with an `feDropShadow` and
+`primitiveUnits="objectBoundingBox"` is kept in the same cases as one with such a region, with its lengths in user
+units too. When those are past the import limits below, an object that paints no farther than its shape keeps them in
+units of its box, and the sides that its floods and images leave out are written as those of the filter's region. The
+filter of another one, such as an object with strokes, is still written in user units and is left out with a warning
+when the SVG is opened again. If it can't be written in user units, because it gets longer than the import limit or a
+number is too large, SVG export leaves the filter out with a warning. When `scale` isn't 1
+or the effect has `axes`, that group's transform is the filter's user space and the object is written in document coordinates in a
 group inside the filter whose transform is the inverse, so its strokes keep their widths; SVG import reads that back
 as the same `scale`, `origin` and `axes`. The filter is written in SVG 1.1
 terms: `feImage`'s reference as `xlink:href`; each `feDropShadow` as the blur, offset, flood, composite and merge that
@@ -17491,7 +17500,7 @@ the inputs `BackgroundImage`, `BackgroundAlpha`, `FillPaint` and `StrokePaint` a
 names no earlier result as the previous primitive's result;
 and an `feComposite` operator SVG 1.1 lacks, or `edgeMode` on a primitive other than `feConvolveMatrix`, left out, as
 the canvas draws them. A filter with an `feBlend` mode SVG 1.1 lacks (`overlay` and the others), an `feDropShadow`
-whose `flood-color` is `currentColor`, with `primitiveUnits="objectBoundingBox"` or of a result whose subregion comes
+whose `flood-color` is `currentColor` or of a result whose subregion comes
 from an `x`, `y`, `width` or `height`, or more than 64 primitives once its shadows are expanded, has no SVG 1.1 form. Neither does a filter whose written form, with its region and id, is
 one SVG import would not read, such as one longer than 64 KB without its images. In that case, otherwise, and with the SVG Tiny 1.2 profile, the object
 becomes an image. SVG import keeps a filter that the live effects (Drop Shadow, the
