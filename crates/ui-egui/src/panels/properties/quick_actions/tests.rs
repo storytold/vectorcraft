@@ -871,6 +871,71 @@ fn the_more_menu_keeps_the_menu_bars_dividers() {
     }
 }
 
+/// More Quick Actions keeps a heading only if an item under it matches the selection.
+#[test]
+fn the_more_menu_keeps_headings_with_eligible_items() {
+    let mut app = new_app();
+    let id = rect(&mut app, 20.0);
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+
+    let all = items::menu_bar_items();
+    let item_row = |command: &str| {
+        let (at, item) = all.items.iter().enumerate().find(|(_, item)| item.command.id == command).expect(command);
+        items::Row::Item(at, item.label.clone())
+    };
+    let rows = [
+        items::Row::Heading("Locking".to_string()),
+        item_row("object.unlockAll"),
+        item_row("object.lock"),
+        items::Row::Heading("Clipping Masks".to_string()),
+        item_row("object.clippingMask.release"),
+    ];
+    let shown = super::super::shown_quick_actions(&mut app);
+    let addable = if is_full(&mut app) { Offer::Full } else { Offer::Addable };
+    let not_offered = super::super::default_actions(&mut app).into_iter().filter_map(|(action, on)| (!on).then_some(action.command)).collect();
+    let mut commands = HashSet::new();
+    commands_of(&rows, &all, &mut commands);
+    let acting = acting_on_selection(&mut app, commands);
+    let trace = trace_button_run(&app);
+    let walk = Walk { app: &app, all: &all, shown: &shown, trace: trace.as_ref(), not_offered: &not_offered, acting: &acting, addable };
+    let kept = walk.rows(&rows, &mut HashSet::new());
+    let heading = crate::i18n::tr(crate::i18n::current(), "Locking");
+    assert!(
+        matches!(kept.as_slice(), [MoreRow::Heading(label), MoreRow::Item(entry, _)]
+        if label == heading && entry.id == "object.lock"),
+        "{kept:?}"
+    );
+}
+
+/// A divider and a heading of More Quick Actions are drawn between the two rows they stand between, also in Add to Quick
+/// Actions, and neither is one of the commands `ui.quickActions.list` reports.
+#[test]
+fn the_more_menu_draws_a_divider_and_a_heading_in_their_place() {
+    fn rows() -> Vec<MoreRow> {
+        let item = |label: &str| {
+            let run = CommandRef::with_params("object.group", json!({}));
+            MoreRow::Item(Shown { id: label.to_string(), label: label.to_string(), run, enabled: true }, Offer::Addable)
+        };
+        vec![item("One"), item("Two"), MoreRow::Divider, item("Three"), MoreRow::Heading("Group".to_string()), item("Four")]
+    }
+    let mut commands = Vec::new();
+    flattened(&rows(), &mut commands);
+    assert_eq!(commands.iter().map(|(entry, _)| entry.id.as_str()).collect::<Vec<_>>(), ["One", "Two", "Three", "Four"]);
+
+    for adding in [false, true] {
+        let mut panel = Panel::showing(new_app(), move |_, ui| {
+            let opener = IconButton::new(IconId::new("ellipsis")).label("Rows").popup(PopupKind::Menu).show(ui).response;
+            Menu::new("Rows").opened_by(&opener, Trigger::Click).show(ui, |ui, _| more_menu_rows(ui, &rows(), adding, None, &mut None));
+        });
+        panel.click("Rows");
+        panel.frame();
+        let [one, two, three, four] = ["One", "Two", "Three", "Four"].map(|row| panel.menu_item_center(row).y);
+        assert!(three - two > two - one + 1.0, "adding {adding}: the divider is between Two and Three: {one} {two} {three}");
+        let heading = panel.rect_role("Group", craft::ui::contract::Role::HEADING).center().y;
+        assert!(three < heading && heading < four, "adding {adding}: {three} {heading} {four}");
+    }
+}
+
 /// While a kind holds 64 commands, nothing more can be added: the More menu offers no command to add, and adding one is
 /// an error that leaves the arrangement unchanged.
 #[test]

@@ -699,8 +699,7 @@ fn dividers_and_headings_stay_only_with_entries() {
     }
 }
 
-/// A submenu with dividers but no item that a toolbar can hold is left out with the divider beside it, and a Scripts
-/// subfolder with a divider between its scripts keeps its own name.
+/// A submenu with no toolbar items is left out with its divider. A Scripts subfolder keeps its name, divider, and heading.
 #[test]
 fn a_submenu_with_only_dividers_is_left_out_and_a_script_folder_keeps_its_name() {
     let script = |name: &'static str| menus::cp(name, crate::scripts_menu::COMMAND, json!({"script": format!("Layers/{name}.jsx")}));
@@ -709,7 +708,7 @@ fn a_submenu_with_only_dividers_is_left_out_and_a_script_folder_keeps_its_name()
         Node::Separator,
         menus::sub("Lists", vec![menus::placeholder("None"), Node::Separator, menus::placeholder("Nothing")]),
         Node::Separator,
-        menus::sub("Layers", vec![script("one"), Node::Separator, script("two")]),
+        menus::sub("Layers", vec![script("one"), Node::Separator, menus::heading("Layer Scripts"), script("two")]),
     ];
     let items = MenuBarItems::of(vec![("Object", object)], Target::Linux);
     let rows = items.rows.iter().find_map(|row| match row {
@@ -718,7 +717,10 @@ fn a_submenu_with_only_dividers_is_left_out_and_a_script_folder_keeps_its_name()
     });
     let Some([Row::Item(_, group), Row::Divider, Row::Menu(folder, scripts)]) = rows else { panic!("{rows:?}") };
     assert_eq!((group.as_str(), folder.as_str()), ("Group", "Layers"));
-    assert!(matches!(scripts.as_slice(), [Row::Item(..), Row::Divider, Row::Item(..)]), "{scripts:?}");
+    assert!(
+        matches!(scripts.as_slice(), [Row::Item(..), Row::Divider, Row::Heading(label), Row::Item(..)] if label == "Layer Scripts"),
+        "{scripts:?}"
+    );
     let german = Lang::all().find(|lang| lang.code() == "de").expect("German");
     assert_ne!(crate::i18n::tr(german, "Layers"), "Layers");
     assert_eq!(items.shown_title(folder, scripts, german), "Layers");
