@@ -12,15 +12,18 @@ fn settings(background: Background) -> Settings {
     Settings { background, contiguous: true, measure: Match::Distance, tolerance: 10.0, softness: 10.0 }
 }
 
-/// A color list written as text on CRLF lines with a blank one gives the settings of the same colors as an array.
+/// A color list written as text on CRLF lines with a blank one, or on lines that end in CR alone, gives the settings of
+/// the same colors as an array.
 #[test]
 fn blank_crlf_lines_in_a_color_list_are_ignored() {
     use serde_json::json;
 
     for cmd in ["addon.image.colorMask", "addon.image.removeBackground"] {
         let array = Settings::read(&json!({"background": "colors", "colors": ["#fff", "#000"]}), cmd).unwrap();
-        let lines = Settings::read(&json!({"background": "colors", "colors": "#fff\r\n\r\n#000"}), cmd).unwrap();
-        assert_eq!(lines, array);
+        for text in ["#fff\r\n\r\n#000", "#fff\r#000"] {
+            let lines = Settings::read(&json!({"background": "colors", "colors": text}), cmd).unwrap();
+            assert_eq!(lines, array, "{cmd}: {text:?}");
+        }
     }
 }
 
