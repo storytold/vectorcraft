@@ -3,7 +3,7 @@
 > **Last updated:** 2026-10-12 · **Change:** minor (RPM runtime capabilities and metadata checks, #1275)
 
 Every push to the `release` branch runs `.github/workflows/release.yml`. The workflow builds
-installers for macOS, Windows, Linux (including Flatpak bundles and a RISC-V tarball) and FreeBSD, plus the web build, and creates or updates a
+installers for macOS, Windows, Linux (including Flatpak bundles and RISC-V packages) and FreeBSD, plus the web build, and creates or updates a
 **draft** GitHub Release named `VectorCraft v<version>`. Nobody sees a draft until a maintainer
 publishes it.
 
@@ -69,19 +69,21 @@ the host Flatpak interface, and read-only access to the shared version choices.
 |---|---|---|
 | macOS 11+ (Apple silicon, Intel, and universal) | `vectorcraft-<v>-macos-<arch>.dmg`, `vectorcraft-cli-<v>-macos-<arch>.zip` | `macos-15` |
 | Windows x64 | `vectorcraft-<v>-windows-x64.msi`, `vectorcraft-<v>-windows-x64-portable.zip` | `windows-latest` |
-| Windows x86 (32-bit) | `vectorcraft-<v>-windows-x86.msi`, `vectorcraft-<v>-windows-x86-portable.zip` | `windows-latest` |
-| Windows on ARM64 | `vectorcraft-<v>-windows-arm64.msi`, `vectorcraft-<v>-windows-arm64-portable.zip` | `windows-latest` (cross-compiled) |
+| Windows on ARM64 | `vectorcraft-<v>-windows-arm64.msi`, `vectorcraft-<v>-windows-arm64-portable.zip` | `windows-11-arm` |
 | Linux x86_64 | `vectorcraft-<v>-linux-x86_64.{AppImage,deb,rpm,tar.gz}` | `ubuntu-22.04` |
 | Linux aarch64 | `vectorcraft-<v>-linux-aarch64.{AppImage,deb,rpm,tar.gz}` | `ubuntu-22.04-arm` |
-| Linux riscv64 | `vectorcraft-<v>-linux-riscv64.tar.gz` (cross-compiled, glibc >= 2.39; CLI smoke-tested under QEMU) | `ubuntu-24.04` |
+| Linux riscv64 | `vectorcraft-<v>-linux-riscv64.{deb,rpm,tar.gz}` (cross-compiled, glibc >= 2.39; CLI smoke-tested under QEMU) | `ubuntu-24.04` |
 | Linux AppImage updates | `vectorcraft-<v>-linux-{x86_64,aarch64}.AppImage.zsync` | with the AppImages |
 | Flatpak x86_64, aarch64 | `vectorcraft-<v>-linux-{x86_64,aarch64}.flatpak` | `ubuntu-24.04`, `ubuntu-24.04-arm` (repackages the Linux tarball) |
-| FreeBSD 15.1+ x86_64 | `vectorcraft-<v>-freebsd-x86_64.tar.gz` | a FreeBSD 15.1 VM on `ubuntu-latest` |
+| Arch Linux x86_64, aarch64 | `vectorcraft-<v>-linux-{x86_64,aarch64}.pkg.tar.zst` | `ubuntu-24.04` (repackages the Linux tarball) |
+| FreeBSD 15.1+ x86_64, aarch64 | `vectorcraft-<v>-freebsd-{x86_64,aarch64}.{pkg,tar.gz}` | a FreeBSD 15.1 VM on `ubuntu-latest` |
 | Web | `vectorcraft-web-<v>.zip`, a static site (see [`packaging/web/README.md`](../packaging/web/README.md)) | `ubuntu-latest` |
 
 For macOS, `<arch>` is `aarch64` for Apple silicon, `x86_64` for Intel, or `universal` during the transition.
 
-`vectorcraft --version` and `vectorcraft-cli --version` print the version from `Cargo.toml`.
+In a stable build, `vectorcraft --version` and `vectorcraft-cli --version` print the version from
+`Cargo.toml`. In a Nightly build both print the Nightly's own version
+([Nightly release preparation](nightly-release-preparation.md)).
 
 **Fonts.** Every build job checks out [craft-fonts](https://github.com/storytold/craft-fonts) at a
 pinned commit (the `ref:` of its craft-fonts checkout step) and builds with `CRAFT_FONTS_DIR` and
@@ -97,9 +99,43 @@ serves the faces listed in `crates/text/web-fonts.txt` from its `fonts` folder, 
 beside it. The packages carry the craft-fonts fonts' licenses as `OFL-<family>.txt` and the licenses
 of the `assets/fonts` faces as `assets/fonts/OFL-<family>.txt`, or as `OFL-bundled-<family>.txt` beside
 `NOTICE` in the flat nightly archives and the nightly macOS app. Packaging fails when a font has no license (`packaging/env.sh`,
-`packaging/windows/font-licenses.ps1`). Bump the pins deliberately, in every job at once.
+`packaging/windows/font-licenses.ps1`). The same two files put the other license files that `NOTICE` names,
+the `licenses` folder included, in each package at the paths that `NOTICE` gives. The flat nightly
+archives and the nightly macOS app have their texts at the end of their copy of `NOTICE`. A new
+license file goes in `licenses`; one in another folder also needs a line in the lists of both files. Bump the pins deliberately, in every job at once.
 The build option is in
 [`docs/development.md`](development.md) › Fonts.
+
+### Start check
+
+At their end, `packaging/windows/package.ps1`, `packaging/macos/package.sh` and
+`packaging/linux/package.sh` run `packaging/start-check.py` on the app they packaged, when the machine
+can run that architecture. They do not install the packages first. The app starts in a settings folder
+of its own that holds `packaging/start-check-config.toml`, the settings VectorCraft 0.27.0 saved, and
+without `VECTORCRAFT_NO_PREFS`. The check opens a document over the control channel, waits until the app has
+answered for 10 more seconds, and quits it. After the document opens, each inspection can retry for
+up to 30 seconds while waiting for the window to draw. The packaging fails if the app ends early,
+fails to read the settings, stops answering, or quits with an error. The message names the moment
+and the exit code and shows the end of the app's output. Signing secrets are not passed to the app.
+
+- Windows: the check starts `vectorcraft.exe` from the folder in the portable zip. It needs `python`.
+  If `python --version` cannot run successfully, the check is skipped, and on GitHub Actions the
+  packaging fails. A start that a graphics adapter fails counts as ended, because the app then
+  starts again as another process.
+- macOS: the check starts the signed `VectorCraft.app`. An Intel build on an Apple silicon Mac needs Rosetta.
+- Linux: the check starts the program of the deb, rpm and tar.gz, and then the AppImage in its
+  extract-and-run mode, on an Xvfb display with Mesa's software OpenGL. The check is skipped with a warning if Xvfb or any of
+  `libX11-xcb.so.1`, `libXcursor.so.1`, `libXi.so.6`, and `libxkbcommon-x11.so.0` is missing.
+  Xvfb also runs with a filtered environment that excludes signing secrets.
+
+A nightly build has no control channel, so the check does not run for it. The daily dry run of
+`release.yml` runs it for Windows and Linux on the same branch.
+
+After a stable release, save its settings for the next one with its program and commit the file:
+
+```sh
+python3 packaging/start-check.py <program> --save-settings packaging/start-check-config.toml
+```
 
 ### Build stages
 
@@ -177,7 +213,8 @@ packaging/macos/package.sh --arch aarch64     # quicker, host only
 
 `packaging/windows/package.ps1 -Arch x64|x86|arm64` builds with `-C target-feature=+crt-static`,
 so neither the MSI nor the portable zip needs the Visual C++ redistributable. The flag is scoped
-to the target triple, so host build scripts aren't affected.
+to the target triple, so host build scripts aren't affected. Releases contain the x64 and arm64
+packages only; the 32-bit ones are built by hand with `-Arch x86`.
 
 - Before packaging, the script checks each binary's PE machine type against `-Arch` (an x64 build
   can never ship labelled arm64), that `vectorcraft.exe` is a GUI program (no console window),
@@ -195,14 +232,28 @@ to the target triple, so host build scripts aren't affected.
 - **Portable zip:** it ships `packaging/windows/portable.txt` beside `vectorcraft.exe`. That
   marker (or a `VectorCraft.portable` file) switches on portable mode, as in PhotoCraft: `config.toml`
   and the folders next to it (Swatches, Graphic Styles, Fonts, Data Recovery, logs…) go to
-  `VectorCraftData\` next to the exe instead of `%APPDATA%\VectorCraft`. The first time
-  `VectorCraftData` is created, the settings already in `%APPDATA%\VectorCraft` are copied into it
-  (the originals stay), so someone updating a portable zip from before the marker keeps their
-  settings. Without a `config.toml` in the settings folder, the app reads the settings once from the
-  `ui.json` that older versions wrote there. If that folder isn't writable the app logs a warning and uses `%APPDATA%`. Deleting
-  `portable.txt` returns settings to the user profile (the `VectorCraftData` folder is left as it
-  is). The MSI has no marker. `VECTORCRAFT_CONFIG_DIR` still wins, `VECTORCRAFT_NO_PREFS` never
-  looks for the marker, and a portable copy skips the one-time read of the old DrawCraft settings.
+  `VectorCraftData\` next to the exe instead of `%APPDATA%\VectorCraft`. When `VectorCraftData`
+  is created or has nothing saved in it yet, the settings already in `%APPDATA%\VectorCraft` are
+  copied into it (the originals stay), so someone updating a portable zip from before the marker
+  keeps their settings. Without a `config.toml` in the settings folder, the app reads the settings
+  once from the `ui.json` that older versions wrote there. The log gives the number of skipped entries and the first reason. Files
+  that may copy later, for example after another program closes a file or disk space is freed,
+  are listed in `VectorCraftData\.settings-copy\pending.json`. Each later start on that user
+  profile tries them again, and a file that the portable copy has saved itself is never replaced.
+  Each file is first copied to `.settings-copy.part` in its new folder and then renamed. On a volume
+  without a rename that keeps an existing file (Windows always has one), the file isn't copied or
+  tried again, and it stays in the old profile. Only one start copies at a time: it locks
+  `VectorCraftData\.settings-copy.lock`, and a start that finds it locked copies nothing. That file
+  stays there and says that the first copy is over, so it isn't done again when `VectorCraftData`
+  has no settings left.
+  If that list can't be updated, the app removes it and doesn't try those files again, so a file
+  deleted from `VectorCraftData` doesn't come back. Files that don't fit in the list (4 MiB)
+  aren't tried again either. The log says so in both cases.
+  If `VectorCraftData` or the initial list can't be written, or the first start can't use the lock
+  file, the app logs a warning and uses `%APPDATA%`. Deleting `portable.txt` returns settings to the
+  user profile (the `VectorCraftData` folder is left as it is). The MSI has no marker.
+  `VECTORCRAFT_CONFIG_DIR` still wins, `VECTORCRAFT_NO_PREFS` never looks for the marker, and a
+  portable copy skips the one-time read of the old DrawCraft settings.
   The logic is in `apps/vectorcraft/src/profile.rs`. On the other platforms the marker goes where
   the user sees the app, never inside it: on macOS next to `VectorCraft.app` (nothing is written
   inside the signed bundle), for an AppImage next to the `.AppImage` file (`$APPIMAGE`; the mounted
@@ -225,9 +276,10 @@ to the target triple, so host build scripts aren't affected.
   the app icon, so no WiX stock art ships. `msiexec /qn` still installs silently, with the desktop
   shortcut unless `INSTALLDESKTOPSHORTCUT=""` is passed. Building needs the WiX UI and Util
   extensions: `wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2`.
-- The ARM64 build is cross-compiled on the x64 runner. `.github/workflows/windows-arm64.yml`
-  installs that MSI on a Windows 11 ARM64 runner, checks that both installed programs are ARM64,
-  runs `vectorcraft-cli --version` natively and uninstalls.
+- Releases build the ARM64 packages on `windows-11-arm`. `.github/workflows/windows-arm64.yml`
+  tests an MSI of its own, cross-compiled on an x64 runner: it installs that MSI on a Windows 11
+  ARM64 runner, checks that both installed programs are ARM64, runs `vectorcraft-cli --version`
+  natively and uninstalls.
 - **Signing:** `packaging/windows/sign.ps1` signs both `.exe` files and then the `.msi` with
   `signtool` (SHA-256, RFC 3161 timestamp), using whichever material is present:
   1. a `.pfx` certificate (`WINDOWS_CERTIFICATE`, base64, and `WINDOWS_CERTIFICATE_PASSWORD`), or
@@ -258,32 +310,39 @@ documents and templates, `.ait` templates, Affinity files (`application/x-affini
 Affinity type by its content, and `.afdesign` and `.afpub` files by their extension.
 A test keeps both files in step with the engine's `OPEN_EXTS` and `UNASSOCIATED_EXTS`.
 
-The jobs run on `ubuntu-22.04`, the oldest GitHub-hosted image, so the binaries only need
+The x86_64 and aarch64 jobs run on Ubuntu 22.04, the oldest GitHub-hosted image, so the binaries only need
 glibc 2.35 or newer: Ubuntu 22.04+, Debian 12+, Fedora 36+ and RHEL 10. Moving the job to a newer
 image raises that floor, so do it deliberately. After packaging, the job prints the `.deb`'s
 metadata and contents, runs `ldd` on the binary and runs each AppImage with `--version`.
 
-**RPM dependencies.** The x86_64 and aarch64 RPMs require 64-bit shared-library
-capabilities rather than distribution-specific package names: `libc`, libm's `GLIBC_2.35`,
-`libgcc_s`, `libxkbcommon`, and either Vulkan or EGL. Windowing and GPU
+**Libraries on X11.** A window on X11 needs `libxkbcommon-x11`. The `.deb` and `.rpm` depend on it.
+The AppImage and the `.tar.gz` use the system's copy, so it has to be installed there.
+
+**RPM dependencies.** The RPMs require 64-bit shared-library
+capabilities rather than distribution-specific package names: `libc` with the glibc floor, libm's
+`GLIBC_2.35`, `libgcc_s`, `libxkbcommon`, `libxkbcommon-x11`, and either Vulkan or EGL. Windowing and GPU
 libraries are loaded at runtime, so `ldd` alone does not list every requirement.
-The glibc capability enforces the same floor as the `.deb`; a distribution with
-an older glibc is not supported by these binaries. It names libm, whose `hypot` and `hypotf`
+The glibc capabilities enforce the same floor as the `.deb`; a distribution with
+an older glibc is not supported by these binaries. One names libm, whose `hypot` and `hypotf`
 are the binaries' GLIBC_2.35 symbols: RHEL 9's glibc 2.34 provides `libc.so.6(GLIBC_2.35)`
-through backports, so a libc capability let it install binaries that can't start. Weak
-recommendations still use package names and do not block installation.
+through backports, so a libc capability alone let it install binaries that can't start. The
+recommended windowing libraries are capabilities too. The recommended Mesa drivers and desktop portal
+are package names. Recommendations do not block installation.
+
+**Glibc floor.** The `.deb` and `.rpm` dependencies use `GLIBC_FLOOR`, which must be 2.39 on riscv64.
+On x86_64 and aarch64, it accepts 2.35 (the default) or 2.39.
 
 Before publishing a Linux release:
 
-- [ ] Check `rpm -qp --requires` on both architectures for the runtime capabilities
+- [ ] Check `rpm -qp --requires` on all three architectures for the runtime capabilities
   above, including the Vulkan/EGL alternative and glibc floor.
 - [ ] Install and start the package on the target RPM distributions. Synthetic
   provider tests verify metadata resolution, not a real desktop installation.
 
 **RISC-V.** The `linux-riscv64` job cross-compiles `riscv64gc-unknown-linux-gnu` on `ubuntu-24.04`
 against riscv64 libraries from ports.ubuntu.com (so the floor there is glibc 2.39) and runs
-`package.sh --formats tar` with `CROSS_ARCH`, `CROSS_TARGET`, `CROSS_COMPILE` and
-`EMULATOR=qemu-riscv64` set: a `.tar.gz` only, with `vectorcraft-cli --version` run under QEMU.
+`package.sh --formats "deb rpm tar"` with `CROSS_ARCH`, `CROSS_TARGET`, `CROSS_COMPILE`,
+`EMULATOR=qemu-riscv64` and `GLIBC_FLOOR=2.39` set, with `vectorcraft-cli --version` run under QEMU.
 
 **AppImage updates.** Each AppImage embeds the update information
 `gh-releases-zsync|storytold|vectorcraft|latest|vectorcraft-*-linux-<arch>.AppImage.zsync`
@@ -319,7 +378,8 @@ keeps the runtime and sandbox permissions of the two manifests identical.
 The shared release workflow builds in a FreeBSD 15.1 VM on `ubuntu-latest`.
 Prebuilt archives target FreeBSD 15.1 or newer, not FreeBSD 14.x. `packaging/freebsd/package.sh` writes a
 `/usr/local`-style tree; users install it with
-`tar -xzf vectorcraft-*-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local`.
+`tar -xzf vectorcraft-*-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local`. The workflow makes
+the `.pkg` from that tree.
 
 ### Web
 

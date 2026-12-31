@@ -9,7 +9,9 @@ use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec, envelope_source};
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Effect, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride, TextKind, TextObject};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Effect, ImageObject, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride, TRACE_NAME, TextKind, TextObject,
+};
 use vectorcraft_flatten::own_paint::PAINTED_OVER;
 
 use crate::*;
@@ -732,6 +734,150 @@ fn create_outlines_keeps_type_whose_outlines_would_change_the_faces() {
     assert!(reply["warning"].as_str().is_some_and(|w| w.contains("3D effect around")), "{reply}");
     assert!(node(&s, NodeId(100)) == two_colors(), "the type in the 3D group stays");
     assert_eq!((text_objects(&s), undo_steps(&s)), (1, steps + 1), "the other type is outlined in one undo step");
+}
+
+/// Create Outlines of type that has a 3D effect and fills or strokes of its own gives one path with those
+/// fills and strokes, so the group draws the solid that the type drew: in no color of the characters, below
+/// or above them, and of the painted frame too. Type without paint of its own keeps a path for each
+/// character, and so does type with its own paint without a 3D effect.
+#[test]
+fn create_outlines_of_3d_type_keeps_its_one_solid_in_its_own_paint() {
+    let (green, blue) = (Paint::solid(Color::rgb8(0, 255, 0)), Color::rgb8(0, 0, 255));
+    let framed = |mut n: Node| {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 260.0, 160.0)) };
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(blue), Paint::None, 0.0)));
+        n
+    };
+    let own = |below: usize| {
+        let mut n = type_of_two_runs(100, blue);
+        n.appearance = Appearance { items: vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(green.clone()))], ..Default::default() }.into();
+        n.appearance.set_contents_at(below);
+        n
+    };
+    let outlined = |mut n: Node, id: Option<&str>| {
+        n.appearance.effects.extend(id.map(|id| effect(id, json!({}))));
+        let mut s = holding(vec![n], &[100]);
+        let reply = run(&mut s, "type.createOutlines", json!({}));
+        let out = node(&s, NodeId(reply["ids"][0].as_u64().unwrap()));
+        (s, out)
+    };
+    // The kinds of color on the solids of `n`: that of the characters or the frame, or the type's own.
+    let painted = |s: &Session, n: &Node| {
+        let doc = &s.doc().unwrap().doc;
+        let art = vectorcraft_render::effects::solid_art_in(Some(doc), n).unwrap();
+        let (mut characters, mut own) = (false, false);
+        art.walk(&mut |c| {
+            for color in c.appearance.items.iter().filter_map(|i| i.paint().color()) {
+                let [r, g, b] = color.to_rgb();
+                own |= g > r && g > b;
+                characters |= r > g || b > g;
+            }
+        });
+        (characters, own)
+    };
+    for id in ["threeD.extrude", "threeD.rotate"] {
+        for (what, n) in [("below", own(1)), ("above", own(0)), ("with a frame", framed(own(1)))] {
+            let (s, out) = outlined(n, Some(id));
+            let [only] = out.children().unwrap().as_slice() else { panic!("{id}, {what}: one path") };
+            assert_eq!(only.appearance.items.iter().map(AppearanceItem::paint).collect::<Vec<_>>(), [&green], "{id}, {what}");
+            assert_eq!(painted(&s, &out), (false, true), "{id}, {what}: only the type's own color");
+            let whole = only.geometric_bounds().unwrap();
+            assert_eq!(whole.width() > 200.0, what == "with a frame", "{id}, {what}: {whole:?}");
+        }
+    }
+    let (_, flat) = outlined(own(1), None);
+    let (_, plain) = outlined(type_of_two_runs(100, blue), Some("threeD.rotate"));
+    let [flat, plain] = [flat, plain].map(|n| n.children().unwrap().len());
+    // "HiHi" and the outline that the own fill paints.
+    assert_eq!((flat, plain), (5, 4));
+}
+
+/// A stroke on the characters of type that is scaled unevenly becomes a filled path. The one path that Create
+/// Outlines makes of such type with a 3D effect covers that stroke too, once at its place in the document, in the
+/// type's own paint.
+#[test]
+fn create_outlines_of_3d_type_covers_the_strokes_of_unevenly_scaled_characters() {
+    let green = Paint::solid(Color::rgb8(0, 255, 0));
+    let bounds = |stroke: Paint| {
+        let mut n = type_of_two_runs(100, Color::rgb8(0, 0, 255));
+        n.appearance = Appearance { items: vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(green.clone()))], ..Default::default() }.into();
+        n.appearance.effects.push(effect("threeD.rotate", json!({})));
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.xf *= Affine::scale_non_uniform(2.0, 1.0);
+        for run in &mut t.runs {
+            (run.style.stroke, run.style.stroke_width) = (stroke.clone(), 4.0);
+        }
+        let mut s = holding(vec![n], &[100]);
+        let reply = run(&mut s, "type.createOutlines", json!({}));
+        let out = node(&s, NodeId(reply["ids"][0].as_u64().unwrap()));
+        let [only] = out.children().unwrap().as_slice() else { panic!("one path") };
+        assert_eq!(only.appearance.items.iter().map(AppearanceItem::paint).collect::<Vec<_>>(), [&green]);
+        only.geometric_bounds().unwrap()
+    };
+    let (letters, stroked) = (bounds(Paint::None), bounds(Paint::solid(Color::rgb8(255, 0, 0))));
+    // Half of the 4 pt stroke is outside the letters: 2 pt up and down, and 4 pt left and right.
+    let grown = [letters.x0 - stroked.x0, stroked.x1 - letters.x1, letters.y0 - stroked.y0, stroked.y1 - letters.y1];
+    for (grown, want) in grown.into_iter().zip([4.0, 4.0, 2.0, 2.0]) {
+        assert!((grown - want).abs() < 0.1, "{letters:?} {stroked:?}");
+    }
+}
+
+/// The outlines that Create Outlines makes of "HiHi" with Rotate and the fills and strokes of `look`, and an
+/// inline graphic of `art` after the letters: for each from the bottom up, whether it is the graphic.
+fn graphics_among_3d_outlines(look: Appearance, art: Node) -> Vec<bool> {
+    let mut n = type_of_two_runs(100, Color::rgb8(0, 0, 255));
+    n.appearance = look.into();
+    n.appearance.effects.push(effect("threeD.rotate", json!({})));
+    let graphic = vectorcraft_doc::InlineArt { bounds: art.geometric_bounds(), ..vectorcraft_doc::InlineArt::new("Graphic") };
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    let style = t.runs[0].style.clone();
+    t.runs.push(vectorcraft_doc::TextRun::inline(graphic, style));
+    let mut s = holding(vec![n], &[100]);
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.symbols.push(Symbol { dynamic: false, name: "Graphic".into(), art: Arc::new(art) });
+    let reply = run(&mut s, "type.createOutlines", json!({}));
+    let out = node(&s, NodeId(reply["ids"][0].as_u64().unwrap()));
+    out.children().unwrap().iter().map(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })).collect()
+}
+
+/// The 3D effect on type leaves an inline graphic out. On the outlines it draws no solid beside a graphic with an
+/// image in it, so they keep the paths of the characters.
+#[test]
+fn create_outlines_of_3d_type_keeps_its_characters_beside_an_image_in_a_graphic() {
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
+        width: 10,
+        height: 10,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let picture = Node::new(NodeId(0), NodeKind::Image(Box::new(picture)));
+    let green = || Appearance::basic(Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.0);
+    // "HiHi", the graphic and the outline that the own fill paints.
+    assert_eq!(graphics_among_3d_outlines(green(), picture), [false, false, false, false, true, false]);
+    assert_eq!(graphics_among_3d_outlines(green(), Node::clone(&square(0, 0.0, 0.0))), [true, false], "one path for the letters");
+}
+
+/// The one path that Create Outlines makes of type with a 3D effect is below an inline graphic when all of its
+/// paint is below the characters, also with a stroke of no paint above them, and above the graphic when some of
+/// its paint is above the characters.
+#[test]
+fn create_outlines_of_3d_type_keeps_its_paint_below_or_above_a_graphic() {
+    let (green, red) = (Paint::solid(Color::rgb8(0, 255, 0)), Paint::solid(Color::rgb8(255, 0, 0)));
+    let cases = [
+        ("a fill below", Paint::None, 1, [false, true]),
+        ("a fill above", Paint::None, 0, [true, false]),
+        ("a fill below and a stroke above", red.clone(), 1, [true, false]),
+        ("a fill and a stroke below", red, 2, [false, true]),
+    ];
+    for (what, stroke, below, order) in cases {
+        let mut look = Appearance::basic(green.clone(), stroke, 2.0);
+        look.set_contents_at(below);
+        assert_eq!(graphics_among_3d_outlines(look, Node::clone(&square(0, 0.0, 0.0))), order, "{what}");
+    }
 }
 
 /// A blue square with a red stroke, or with `filled` off the stroke alone.
@@ -1722,18 +1868,109 @@ fn replacing_an_object_by_its_art_keeps_the_box_of_its_envelope() {
         ("type with a painted frame", envelope_around(102, framed), 103, "type.createOutlines", json!({})),
         ("envelope", envelope_around(102, inner), 103, "object.envelope.expand", json!({})),
         ("painted group", envelope_around(102, painted), 105, "symbol.breakLink", json!({})),
-        ("blend", envelope_around(102, around), 103, "object.blend.expand", json!({})),
+        ("blend", envelope_around(102, around.clone()), 103, "object.blend.expand", json!({})),
+        ("blend that Expand makes its steps of", envelope_around(102, around), 103, "object.expand", json!({})),
     ];
     for (what, envelope, selected, command, params) in cases {
-        let before = envelope_source(&envelope).unwrap().bounds;
-        let mut s = holding(vec![envelope], &[selected]);
-        run(&mut s, command, params);
-        let made = node(&s, NodeId(102));
-        let NodeKind::Envelope { options, .. } = &made.kind else { panic!("{what}: the envelope stays") };
-        assert_ne!(options.bounds_shift, [0.0; 4], "{what}: the art has other bounds than the object");
-        let after = envelope_source(&made).unwrap().bounds;
-        let moved = [after.x0 - before.x0, after.y0 - before.y0, after.x1 - before.x1, after.y1 - before.y1];
-        assert!(moved.iter().fold(0.0, |most: f64, side| most.max(side.abs())) < 1e-6, "{what}: {before:?} became {after:?}");
+        command_keeps_box(what, envelope, selected, command, params);
+    }
+}
+
+/// `command` on object `selected`, which `envelope` 102 is or holds, puts art with other bounds in the envelope,
+/// which maps from the same box as before.
+fn command_keeps_box(what: &str, envelope: Node, selected: u64, command: &str, params: Value) {
+    let before = envelope_source(&envelope).unwrap().bounds;
+    let mut s = holding(vec![envelope], &[selected]);
+    run(&mut s, command, params);
+    let made = node(&s, NodeId(102));
+    let NodeKind::Envelope { options, .. } = &made.kind else { panic!("{what}: the envelope stays") };
+    assert_ne!(options.bounds_shift, [0.0; 4], "{what}: the art has other bounds than the object");
+    let after = envelope_source(&made).unwrap().bounds;
+    let moved = [after.x0 - before.x0, after.y0 - before.y0, after.x1 - before.x1, after.y1 - before.y1];
+    assert!(moved.iter().fold(0.0, |most: f64, side| most.max(side.abs())) < 1e-6, "{what}: {before:?} became {after:?}");
+}
+
+/// The one object that `command` makes of `nodes` or changes them to.
+fn made_by(nodes: Vec<Node>, command: &str, params: Value) -> Node {
+    let selected: Vec<u64> = nodes.iter().map(|n| n.id.0).collect();
+    let mut s = holding(nodes, &selected);
+    run(&mut s, command, params);
+    let objects = s.doc().unwrap().selection.objects.clone();
+    let [id] = objects[..] else { panic!("{command}: {objects:?}") };
+    node(&s, id)
+}
+
+/// The commands that expand one kind of object, whose art covers less or more than the object, keep the box of the
+/// envelope around it.
+#[test]
+fn expanding_an_object_of_its_own_kind_keeps_the_box_of_its_envelope() {
+    let line = || {
+        let slope = PathData::single(SubPath::polyline(&[Point::new(90.0, 20.0), Point::new(150.0, 60.0)], false));
+        Node::path(NodeId(103), slope, red_stroke())
+    };
+    let small = |id, r| Node::path(NodeId(id), shapes::rectangle(r), blue());
+
+    // The one dash is at the start of the line.
+    let dashed = made_by(vec![line()], "stroke.set", json!({"dash": [30, 60]}));
+    let brushed = made_by(vec![line()], "brush.apply", json!({"name": "Charcoal"}));
+    let squares = || vec![Node::clone(&square(103, 110.0, 20.0)), Node::clone(&square(104, 90.0, 20.0))];
+    let cut = made_by(squares(), "object.compoundShape.make", json!({"mode": "subtract"}));
+    let mut unpainted = Node::clone(&square(104, 130.0, 40.0));
+    unpainted.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    let painted = made_by(vec![Node::clone(&square(103, 90.0, 20.0)), unpainted], "livePaint.make", json!({}));
+
+    let image = ImageObject {
+        key: "synthetic".into(),
+        width: 60,
+        height: 60,
+        xf: Affine::translate((90.0, 20.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut source = Node::new(NodeId(104), NodeKind::Image(Box::new(image)));
+    source.visible = false;
+    let mut traced = Node::group(NodeId(103), vec![Arc::new(source), square(105, 100.0, 30.0)]);
+    traced.name = Some(TRACE_NAME.into());
+    traced.extras_mut().trace = Some(Box::new(json!({"view": "sourceImage"})));
+
+    // An instance counts as a box at least 1 pt high, so the set of so thin a shape is higher than the Repeater. A
+    // shape of 1 pt or more on both sides gives a set with the bounds of the Repeater, and no box to keep.
+    let shapes = vec![small(103, Rect::new(90.0, 20.0, 120.0, 20.5)), small(104, Rect::new(90.0, 20.0, 150.0, 80.0))];
+    let filled = made_by(shapes, "object.repeater.make", json!({"boundary": 104}));
+    let repeater = made_by(vec![filled], "object.repeater.options", json!({"clipped": false}));
+
+    let mut solid = Node::clone(&square(103, 90.0, 20.0));
+    solid.appearance.effects.push(effect("threeD.rotate", json!({"rotationX": 0.0, "rotationY": 60.0, "rotationZ": 0.0})));
+
+    for (what, object, command) in [
+        ("object with a 3D effect", solid, "effect.expandAsWireframes"),
+        ("dashed line", dashed, "addon.pathtools.expandDashes"),
+        ("brushed line", brushed, "object.expandBrush"),
+        ("compound shape", cut, "object.compoundShape.expand"),
+        ("Live Paint group", painted, "livePaint.expand"),
+        ("trace that shows its source image", traced, "imageTrace.expand"),
+        ("Repeater", repeater, "object.repeater.toSymbolSet"),
+    ] {
+        let id = object.id.0;
+        command_keeps_box(what, envelope_around(102, object), id, command, json!({}));
+    }
+}
+
+/// Flatten Transparency outlines the type in an envelope, which is selected itself or holds the selected type. The
+/// envelope keeps its box when it gets the outlines, and when it gets the copies of a Repeat before that.
+#[test]
+fn flattening_type_in_an_envelope_keeps_the_box_of_the_envelope() {
+    let [(_, framed), _] = type_with_more_than_letters(103);
+    let style = CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), size: 40.0, ..CharStyle::default() };
+    let letters = Node::new(NodeId(103), NodeKind::Text(Box::new(TextObject::point(Point::new(60.0, 100.0), "HE", style))));
+    let repeated = envelope_around(102, made_by(vec![letters], "object.repeat.grid", json!({"rows": 1, "cols": 2, "hSpacing": 20})));
+    for (what, envelope, selected) in [
+        ("type with a painted frame", envelope_around(102, framed), 102),
+        ("Repeat of type", repeated.clone(), 102),
+        ("type in a Repeat", repeated, 103),
+    ] {
+        command_keeps_box(what, envelope, selected, "object.flattenTransparency", json!({"ids": [selected], "textToOutlines": true}));
     }
 }
 

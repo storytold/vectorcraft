@@ -9,6 +9,7 @@ use vectorcraft_engine::Session;
 use super::super::outline::{OVERLAY_MAX_ANCHORS, OVERLAY_MAX_EDIT_ANCHORS};
 use super::*;
 
+mod object_centers;
 mod turned;
 
 include!("../../tests/support/canvas/selection/tests.rs");
@@ -1611,13 +1612,14 @@ fn transform_tools_outline_the_object_the_click_snaps_to() {
     assert!(same_box(hover_box(&mut app, 301.0, 250.0), axis), "the axis waiting for its second point");
 }
 
-/// Drawing tools outline the object whose path the first point would snap to.
+/// Drawing tools and the Dimension tool outline the object whose path the first point would snap to, and the
+/// Scissors the path that a click would cut.
 #[test]
 fn drawing_tools_outline_the_object_the_first_point_snaps_to() {
     let mut app = blank();
     app.run("path.create", json!({"d": "M300 100 L300 300"})).unwrap();
     app.run("select.none", json!({})).unwrap();
-    for tool in ["rectangle", "lineSegment", "arc", "pen", "smartPen", "curvature"] {
+    for tool in ["rectangle", "lineSegment", "arc", "pen", "smartPen", "curvature", "scissors", "dimension"] {
         app.select_tool(tool);
         for (at, outlined) in [(Point::new(301.0, 150.0), true), (Point::new(250.0, 350.0), false)] {
             send(&mut app, &[vectorcraft_tools::PointerKind::Move], at);

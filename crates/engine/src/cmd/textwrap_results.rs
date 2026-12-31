@@ -231,7 +231,7 @@ fn wraps_whole(n: &Node) -> bool {
         return false;
     }
     let mut art = n.children_over_clipping_path().skip(usize::from(n.clips()));
-    n.clipping_path().is_some_and(|c| wraps_clip_region(c)) || art.by_ref().filter(|c| c.visible && !c.is_guide()).all(|c| wraps_whole(c))
+    n.clipping_path().is_some_and(|c| wraps_clip_region(c)) || art.by_ref().filter(|c| c.visible && !c.holds_only_guides()).all(|c| wraps_whole(c))
 }
 
 /// Takes the options off the objects among `made`, and in them, that `d` has and `before`, the

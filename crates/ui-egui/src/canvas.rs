@@ -178,6 +178,7 @@ pub(crate) fn pause_home_previews(app: &mut VectorcraftApp, ui: &Ui) {
 /// Releases the marks of the closed document, for a pass with no document open.
 pub(crate) fn release_document_marks(app: &mut VectorcraftApp, ui: &Ui) {
     app.canvas.selection_marks = None;
+    app.canvas.object_centers = None;
     app.canvas.pane_memos.clear();
     app.canvas.window_memos.clear();
     marks::release_text_marks(app);
@@ -740,6 +741,7 @@ fn show_body(
     paint_into(ui, marks, |ui| {
         marks::with_memos_of(app, win, |app| {
             selection::show_outline_registrations(app, ui, space, win);
+            selection::show_object_centers(app, ui, space, win, kind);
             selection::show(app, ui, space, win, kind);
         });
     });

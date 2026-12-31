@@ -970,6 +970,25 @@ fn layer_move_adds_a_member_without_losing_existing_weave() {
     assert_eq!(kids(&s, g), [a, b, c]);
 }
 
+#[test]
+fn layer_and_node_moves_to_their_own_place_still_replace_a_group_of_one_member() {
+    for command in ["layer.move", "node.move"] {
+        let mut s = session();
+        let (g, a, b) = intertwined(&mut s);
+        let move_member = |s: &mut Session, member: NodeId| {
+            let params = if command == "layer.move" { json!({"ids": [member.0], "target": g.0}) } else { json!({"id": member.0, "parent": g.0}) };
+            s.execute(command, &params).unwrap();
+        };
+        let undo = undo_len(&s);
+        move_member(&mut s, b);
+        assert_eq!((kids(&s, g), undo_len(&s)), (vec![a, b], undo), "{command}");
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).remove_many(&[b]).unwrap();
+        let layer = parent(&s, g);
+        move_member(&mut s, a);
+        assert_eq!((parent(&s, a), undo_len(&s)), (layer, undo + 1), "{command}");
+    }
+}
+
 /// An object that overlaps no member still joins the group, beside a member's row too; Alt-drag
 /// adds a copy, which starts drawn in its own order everywhere.
 #[test]

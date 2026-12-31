@@ -678,9 +678,9 @@ fn printer_of(destination: &Destination) -> String {
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
     // The settings saved with the document, every field filled in (if never set up: the defaults on the paper printed
-    // or kept last, else on the region's).
+    // or kept last, else on the region's). Settings that can't be read are the defaults on the region's paper.
     let saved: PrintSettings = match &st.doc.print_setup {
-        Some(v) => serde_json::from_value(v.clone()).unwrap_or_default(),
+        Some(v) => serde_json::from_value(v.clone()).unwrap_or_else(|_| app.session.default_print_settings()),
         None => app.session.first_print_settings(),
     };
     // The saved preset these settings are, if any (else [Default], shown as [Custom] if they differ).
@@ -1899,15 +1899,14 @@ fn with_dropped_cleared(app: &VectorcraftApp, open: &Open, mut settings: Value) 
     clear_dropped(&mut settings, saved);
     // The preset editor's preview goes over the document's settings as well.
     if let Some(saved) = app.session.active().and_then(|d| d.doc.print_setup.as_ref()) {
-        replace_unreadable_size(&mut settings, saved);
+        replace_unreadable_size(&mut settings, saved, &app.session.default_print_settings());
     }
     settings
 }
 
-/// Gives `settings` the default Width or Height for one it leaves out that is not a number in `saved`, the document's
-/// settings: they go over those, which would be refused.
-fn replace_unreadable_size(settings: &mut Value, saved: &Value) {
-    let default = PrintSettings::default();
+/// Gives `settings` the Width or Height of `default` for one it leaves out that is not a number in `saved`, the
+/// document's settings: they go over those, which would be refused.
+fn replace_unreadable_size(settings: &mut Value, saved: &Value, default: &PrintSettings) {
     for (key, side) in [("width", default.width), ("height", default.height)] {
         if settings.get(key).is_none() && saved.get(key).is_some_and(|v| !v.is_number()) {
             settings[key] = json!(side);

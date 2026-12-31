@@ -25,8 +25,9 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::{Anchor9, ReferencePointLook};
 use craft::ui::popover::Popover;
+use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
-use craft::ui::runtime::env::UnitKind;
+use craft::ui::runtime::env::{UnitKind, WheelScope, with_env};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
@@ -34,14 +35,14 @@ use craft_geom::{Point, Rect, Vec2};
 use egui::{IdSalt, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::drawn_object;
-use vectorcraft_doc::{LiveShape, Node, NodeKind, OrientedBox};
+use vectorcraft_doc::{LiveShape, Node, NodeKind, OrientedBox, Selection, Unit};
 use vectorcraft_engine::Prefs;
 use vectorcraft_tools::drawn::selection_on_canvas;
 
 use super::first_selected;
 use crate::VectorcraftApp;
 use crate::caches::PixelAligned;
-use crate::canvas::rulers::{general_lengths, general_rulers};
+use crate::canvas::rulers::{self, general_lengths};
 use crate::edits::{EditPath, apply_edits, apply_event, apply_number, apply_number_event, discard_unowned_cancel, end_preview};
 use crate::fields::stops_stepper;
 use crate::panel_docking::visible;
@@ -124,12 +125,20 @@ pub struct TransformUi {
     gesture_reference: Option<((u64, u64), PanelReference)>,
     /// The artboards' rectangles when a field's running gesture began ([`live_artboard`]).
     gesture_boards: Vec<Rect>,
+    /// The interaction ID and ruler origin at the start of an artboard X or Y gesture.
+    gesture_zero: Option<(u64, Point)>,
     /// The document uid and revision after the Rotate field's last preview.
     rotate_preview_left: Option<(u64, u64)>,
     /// The object Rotate field's running edit ([`RotateFieldTarget`]).
     rotate_edit_target: Option<RotateFieldTarget>,
     /// The document uid and revision [`selection_target`] last worked out its target at, with that target.
     selection_edit_target: Option<((u64, u64), IdSalt)>,
+    /// Caches the selection's size scope by document ID and revision.
+    selection_size_scope: Option<((u64, u64), IdSalt)>,
+    /// Stores the selection's size scope, General unit at the time of the pick, and picked unit.
+    pub(crate) size_unit: Option<(IdSalt, Unit, Unit)>,
+    /// Stores the artboards' size scope, General unit at the time of the pick, and picked unit.
+    pub(crate) artboard_size_unit: Option<(IdSalt, Unit, Unit)>,
 }
 
 /// The Control popover and the two inspectors must keep processing an open or interrupted edit.
@@ -149,9 +158,13 @@ impl Default for TransformUi {
             gesture_origin: Value::Null,
             gesture_reference: None,
             gesture_boards: Vec::new(),
+            gesture_zero: None,
             rotate_preview_left: None,
             rotate_edit_target: None,
             selection_edit_target: None,
+            selection_size_scope: None,
+            size_unit: None,
+            artboard_size_unit: None,
         }
     }
 }
@@ -407,6 +420,14 @@ fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Opt
     }
 }
 
+/// The zero that an artboard's X and Y count from: the ruler origin, or during a gesture of X or Y the ruler origin at
+/// its start. Artboard rulers count from the artboard's corner, which each preview of the gesture moves.
+fn artboard_zero(app: &VectorcraftApp) -> Point {
+    let interaction = size_preview_key(app).map(|(id, _)| id);
+    let kept = app.ui.transform_panel.gesture_zero.filter(|(id, _)| Some(*id) == interaction);
+    kept.map_or_else(|| app.ruler_origin(), |(_, zero)| zero)
+}
+
 /// The `artboard.setProps` params of [`set_artboard`] for the artboards at `rects`; `None` when none changes.
 fn artboard_props(app: &VectorcraftApp, index: usize, refi: usize, xywh: [Option<f64>; 4], link: bool, rects: &[Rect]) -> Option<Value> {
     let [x, y, w, h] = xywh;
@@ -465,35 +486,142 @@ fn field_box(app: &VectorcraftApp, bx: &OrientedBox) -> (BoxState, Rect) {
     (BoxState::new(corners, reference.point), Rect::from_origin_size(r.origin(), (start(r.width()), start(r.height()))))
 }
 
-/// The transform fields over `state` (none: every field blank and disabled) measured in the document's general unit.
-/// A change of `target` drops a value typed into a field and not yet committed.
-fn fields<'a>(
-    app: &VectorcraftApp,
-    state: Option<BoxState>,
-    start: Rect,
-    groups: TransformGroups,
-    bar: bool,
-    target: impl egui::AsIdSalt,
-) -> TransformFields<'a> {
-    let rulers = general_rulers(app);
-    let size = SizeUnit::length(rulers.x, rulers.y);
+/// The transform fields over `state` (none: every field blank and disabled).
+fn fields<'a>(app: &VectorcraftApp, state: Option<BoxState>, start: Rect, groups: TransformGroups, bar: bool) -> TransformFields<'a> {
     let has = state.is_some();
     let row = state.map_or_else(Bind::kept, |s| Bind::given(TransformRow::new(s, 0.0)));
-    let fields = TransformFields::new(tl!("Transform"), row, start, Bind::given(app.session.prefs.constrain_proportions))
+    let fields = TransformFields::new(tl!("Transform"), row, start, Bind::given(app.session.prefs.constrain_proportions)).groups(groups).enabled(has);
+    if bar { fields.bar() } else { fields.arrangement(FieldArrangement::PositionFirstColumnOrder) }
+}
+
+/// Runs `body` with its number fields taking the mouse wheel while the pointer is over them, focused or not. A trackpad
+/// steps only a focused field and otherwise scrolls the panel.
+fn with_hover_wheel<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
+    with_env(ui, |set| set.wheel = Some(WheelScope::Free), body)
+}
+
+/// Shows X and Y in the General unit. W and H use the picked unit for `scope` or the General unit.
+/// The W and H menu lists units when the preference is on. Changing `target` discards uncommitted input.
+pub(crate) fn show_fields(
+    app: &mut VectorcraftApp,
+    ui: &mut Ui,
+    fields: TransformFields<'_>,
+    target: IdSalt,
+    scope: SizeScope,
+) -> TransformFieldsOutput {
+    let general = app.session.general_unit();
+    let mut rulers = rulers::general_rulers(app);
+    if matches!(scope, SizeScope::Artboards(_)) {
+        rulers.zero = artboard_zero(app);
+    }
+    let size = match picked_size_unit(app, general, scope) {
+        Some(unit) => {
+            let axis = rulers::length_axis(unit);
+            SizeUnit::length(axis, axis)
+        }
+        None => SizeUnit::length(rulers.x, rulers.y),
+    };
+    let choices = app.session.prefs.size_unit_menu.then(rulers::size_units);
+    let mut fields = fields
         .rulers(rulers)
         .size_unit(size)
-        .length_decimals(crate::canvas::rulers::length_decimals)
+        .length_decimals(rulers::length_decimals)
         .reference_look(ReferencePointLook::Squares)
-        .groups(groups)
-        .enabled(has)
         .edit_target(target);
-    let fields = with_length_steps(app, fields);
-    if bar { fields.bar() } else { fields.arrangement(FieldArrangement::PositionFirst) }
+    if let Some(choices) = &choices {
+        fields = fields.size_units(choices);
+    }
+    let out = with_length_steps(app, fields).show(ui);
+    if let Some(unit) = out.unit_picked.and_then(rulers::unit_of) {
+        let choice = (unit != general).then(|| (scope.key(app), general, unit));
+        *scope.slot(&mut app.ui.transform_panel) = choice;
+        // The pick was made on one field and changes both.
+        let said = crate::i18n::fmt(tl!("Width and Height in {unit}"), &[("unit", tl!(unit.label()))]);
+        announce(ui.ctx(), said, Politeness::Polite);
+        // The same fields can show in a panel or bar drawn before this one.
+        ui.ctx().request_repaint();
+    }
+    out
+}
+
+/// Identifies which fields share a picked size unit.
+#[derive(Clone, Copy)]
+pub(crate) enum SizeScope {
+    /// The document's selection, shared by the Transform and Properties panels, the Control bar, and Crop Image.
+    Selection,
+    /// The document and its selected artboards.
+    Artboards(IdSalt),
+}
+
+impl SizeScope {
+    fn slot(self, panel: &mut TransformUi) -> &mut Option<(IdSalt, Unit, Unit)> {
+        match self {
+            Self::Selection => &mut panel.size_unit,
+            Self::Artboards(_) => &mut panel.artboard_size_unit,
+        }
+    }
+
+    fn key(self, app: &mut VectorcraftApp) -> IdSalt {
+        match self {
+            Self::Selection => selection_scope(app),
+            Self::Artboards(key) => key,
+        }
+    }
+}
+
+/// Returns the picked size unit while the menu is enabled and the scope and General unit match.
+/// Clears the choice when any of these conditions fails.
+fn picked_size_unit(app: &mut VectorcraftApp, general: Unit, scope: SizeScope) -> Option<Unit> {
+    let (picked_for, base, unit) = (*scope.slot(&mut app.ui.transform_panel))?;
+    if app.session.prefs.size_unit_menu && base == general && picked_for == scope.key(app) {
+        return Some(unit);
+    }
+    *scope.slot(&mut app.ui.transform_panel) = None;
+    None
+}
+
+/// Clears stale size unit choices even when the fields are hidden.
+pub(crate) fn sync_size_units(app: &mut VectorcraftApp) {
+    if app.ui.transform_panel.size_unit.is_none() && app.ui.transform_panel.artboard_size_unit.is_none() {
+        return;
+    }
+    let general = app.session.general_unit();
+    let _ = picked_size_unit(app, general, SizeScope::Selection);
+    if app.ui.transform_panel.artboard_size_unit.is_some() {
+        let count = app.session.active().map_or(0, |st| st.doc.artboards.len());
+        let index = tool_artboard(app).map_or_else(|| super::artboards::selected(app, count), |(index, _)| index);
+        let scope = artboard_size_scope(app, index);
+        let _ = picked_size_unit(app, general, scope);
+    }
+}
+
+/// The scope of artboard `index`'s size unit: the active document since its last Revert and the artboards selected with
+/// it, locked ones included.
+fn artboard_size_scope(app: &VectorcraftApp, index: usize) -> SizeScope {
+    let selected = app.session.active().and_then(|st| {
+        st.doc.artboards.get(index)?;
+        Some((st.uid, st.reverts, artboard_ids(app, super::artboards::renamed_with(app, index))))
+    });
+    SizeScope::Artboards(IdSalt::new(selected))
+}
+
+/// Identifies the active document since its last Revert and its selection, across Undo and Redo.
+fn selection_scope(app: &mut VectorcraftApp) -> IdSalt {
+    let Some(st) = app.session.active() else { return IdSalt::new(None::<()>) };
+    let key = (st.uid, st.revision);
+    if let Some((cached, scope)) = app.ui.transform_panel.selection_size_scope
+        && cached == key
+    {
+        return scope;
+    }
+    let scope = selection_salt((st.uid, st.reverts), &st.selection);
+    app.ui.transform_panel.selection_size_scope = Some((key, scope));
+    scope
 }
 
 /// `fields` with X, Y, W and H stepping by their unit's own step (0.1 cm, 0.1 in, 1 mm) while Smaller Steps for X, Y, W
 /// and H in Large Units is on, else by one whole unit.
-pub(crate) fn with_length_steps<'a>(app: &VectorcraftApp, fields: TransformFields<'a>) -> TransformFields<'a> {
+fn with_length_steps<'a>(app: &VectorcraftApp, fields: TransformFields<'a>) -> TransformFields<'a> {
     if app.session.prefs.transform_unit_steps { fields.length_steps(UnitKind::step) } else { fields }
 }
 
@@ -516,8 +644,14 @@ pub(crate) fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
         return target;
     }
     let document = (st.uid, st.reverts, st.history_restores, st.rollbacks);
-    let selection = &st.selection;
-    let target = IdSalt::new(Some((
+    let target = selection_salt(document, &st.selection);
+    app.ui.transform_panel.selection_edit_target = Some((key, target));
+    target
+}
+
+/// Everything `selection` holds, in `document`.
+fn selection_salt(document: impl egui::AsIdSalt, selection: &Selection) -> IdSalt {
+    IdSalt::new(Some((
         document,
         selection.objects.as_slice(),
         &selection.anchors,
@@ -526,9 +660,7 @@ pub(crate) fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
         &selection.symbol_part,
         selection.on_path_member,
         &selection.type_paths,
-    )));
-    app.ui.transform_panel.selection_edit_target = Some((key, target));
-    target
+    )))
 }
 
 /// The width and height of the box a row reports, along its own sides.
@@ -636,7 +768,8 @@ pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: Trans
     let shown = measured.map(|readout| field_box(app, &OrientedBox::aligned(readout.rect)));
     let (state, start) = shown.map_or((None, Rect::ZERO), |(state, start)| (Some(state), start));
     let target = selection_target(app);
-    let out = fields(app, state, start, groups, false, target).show(ui);
+    let fields = fields(app, state, start, groups, false);
+    let out = with_hover_wheel(ui, |ui| show_fields(app, ui, fields, target, SizeScope::Selection));
     show_bounds_quality(&out.response, measured.is_some_and(|result| result.approximate));
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
 }
@@ -653,7 +786,8 @@ pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: T
     let measured = app.selection_page_readout()?;
     let (state, start) = field_box(app, &OrientedBox::aligned(measured.rect));
     let target = selection_target(app);
-    let out = fields(app, Some(state), start, groups, true, target).caption_press(LabelPress::Link).show(ui);
+    let fields = fields(app, Some(state), start, groups, true).caption_press(LabelPress::Link);
+    let out = show_fields(app, ui, fields, target, SizeScope::Selection);
     show_bounds_quality(&out.response, measured.approximate);
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
     // A click on a caption opens the Transform popover as the Transform link does, or closes it.
@@ -826,19 +960,28 @@ fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui, axis: ShearAxis) {
     });
 }
 
-/// The fields of artboard `index` at `r` about the shared reference point, in the panel's form or the bar's.
+/// Returns the sorted IDs of the artboards at `indices`.
+fn artboard_ids(app: &VectorcraftApp, indices: Vec<usize>) -> Vec<u32> {
+    let Some(st) = app.session.active() else { return Vec::new() };
+    let mut ids: Vec<u32> = indices.into_iter().filter_map(|i| st.doc.artboards.get(i).map(|a| a.id)).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Shows the fields of artboard `index` at `r` about the shared reference point.
 fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, bar: bool) -> TransformFieldsOutput {
     let refi = app.ui.transform_panel.reference_point;
     let mut state = BoxState::from_rect(r);
     state.pivot = craft_geom::reference_point(r, refi);
     let target = document_target(app).zip(app.session.active()).and_then(|(document, st)| {
         let active = st.doc.artboards.get(index)?.id;
-        let mut recipients: Vec<u32> =
-            crate::panels::artboards::resized_with(app, index).into_iter().filter_map(|i| st.doc.artboards.get(i).map(|a| a.id)).collect();
-        recipients.sort_unstable();
-        Some((document, active, recipients))
+        Some((document, active, artboard_ids(app, super::artboards::resized_with(app, index))))
     });
-    let out = fields(app, Some(state), r, panel_groups(), bar, target).show(ui);
+    let scope = artboard_size_scope(app, index);
+    let zero = artboard_zero(app);
+    let fields = fields(app, Some(state), r, panel_groups(), bar);
+    let target = IdSalt::new(target);
+    let out = if bar { show_fields(app, ui, fields, target, scope) } else { with_hover_wheel(ui, |ui| show_fields(app, ui, fields, target, scope)) };
     apply_fields(app, &out, EditPath::Preview, |app, source, row, intent, live| {
         let (w, h) = sides(row);
         let p = row.state.pivot;
@@ -850,7 +993,12 @@ fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, b
             TransformSource::Field(TransformField::H) => [None, None, None, Some(h)],
             _ => return,
         };
+        let opening = !app.session.in_interaction() && matches!(source, TransformSource::Field(TransformField::X | TransformField::Y));
         live_artboard(app, index, refi, xywh, intent.proportional, live);
+        if opening {
+            // Keep the origin shown when the fields read the first event, including during another field's preview.
+            app.ui.transform_panel.gesture_zero = size_preview_key(app).map(|(id, _)| (id, zero));
+        }
     });
     out
 }
@@ -895,7 +1043,11 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
     for (label, pos, zero, vertical) in [("X", x, origin.x, true), ("Y", y, origin.y, false)] {
         let edit = Field::new(tl!(label))
             .enabled(pos.is_some())
-            .show(ui, |ui, _| NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).edit_target(target).show(ui).edit)
+            .show(ui, |ui, _| {
+                with_hover_wheel(ui, |ui| {
+                    NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).edit_target(target).show(ui).edit
+                })
+            })
             .inner;
         let Some(edit) = edit else { continue };
         apply_edits(app, &edit, EditPath::Scope, |app, v, _| {

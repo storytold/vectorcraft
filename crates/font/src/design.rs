@@ -407,6 +407,67 @@ pub fn parse_pairs_up_to(mut input: &str, most: usize, too_many: &str) -> Result
     Ok(pairs)
 }
 
+/// An individual pair as text with `rtl_text` shapes it.
+struct ShapedPair {
+    /// The glyphs of the pair in reading order.
+    glyphs: (u16, u16),
+    amount: i16,
+    /// Whether the second glyph stands to the left of the first one.
+    leftward: bool,
+}
+
+/// `pairs`, the amounts by the two characters in reading order, with their glyphs from `ids`.
+fn shaped_pairs(ids: &BTreeMap<char, u16>, pairs: &BTreeMap<(char, char), i16>, rtl_text: bool) -> Vec<ShapedPair> {
+    use crate::kerning::{direction, mirrored_glyph, runs_right_to_left};
+    let shaped = |(&(first, second), &amount): (&(char, char), &i16)| {
+        let leftward = runs_right_to_left(direction(first), direction(second), rtl_text);
+        let glyph = |ch: char| if leftward { mirrored_glyph(ids, ch) } else { ids.get(&ch).copied() };
+        Some(ShapedPair { glyphs: (glyph(first)?, glyph(second)?), amount, leftward })
+    };
+    pairs.iter().filter_map(shaped).collect()
+}
+
+/// The kerning of `pairs` and `classes` for text that runs from left to right, or from right to left with `rtl_text`.
+fn pair_subtables(
+    ids: &BTreeMap<char, u16>,
+    pairs: &BTreeMap<(char, char), i16>,
+    classes: &crate::kerning::KerningClasses,
+    rtl_text: bool,
+) -> Result<Vec<write_fonts::tables::gpos::PairPos>, String> {
+    use write_fonts::tables::gpos::{PairPos, PairPosFormat1, PairSet, PairValueRecord, ValueRecord};
+    use write_fonts::types::GlyphId16;
+    // A shaper takes the first subtable that has the pair, so the individual pairs come before the classes.
+    let mut subtables: Vec<PairPos> = Vec::new();
+    if !pairs.is_empty() {
+        let mut pairs = shaped_pairs(ids, pairs, rtl_text);
+        // The records of a first glyph are in the order of the second one.
+        pairs.sort_by_key(|pair| pair.glyphs);
+        let can_move = pairs.iter().any(|pair| pair.leftward);
+        let mut sets = BTreeMap::<GlyphId16, Vec<PairValueRecord>>::new();
+        for ShapedPair { glyphs: (first, second), amount, leftward } in pairs {
+            let value = crate::kerning::pair_value(amount, leftward, can_move);
+            sets.entry(GlyphId16::new(first)).or_default().push(PairValueRecord::new(GlyphId16::new(second), value, ValueRecord::default()));
+        }
+        let coverage = sets.keys().copied().collect();
+        subtables.push(PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect()).into());
+    }
+    subtables.extend(classes.positioning(ids, rtl_text)?.map(PairPos::from));
+    Ok(subtables)
+}
+
+/// The `kern` table of `pairs`, which has at least one. It names the left glyph of a pair first, in every script
+/// (<https://learn.microsoft.com/en-us/typography/opentype/spec/kern>).
+fn legacy_kerning(ids: &BTreeMap<char, u16>, pairs: &BTreeMap<(char, char), i16>) -> Vec<u8> {
+    let left_first = |ShapedPair { glyphs: (first, second), amount, leftward }| (if leftward { (second, first) } else { (first, second) }, amount);
+    let pairs: BTreeMap<(u16, u16), i16> = shaped_pairs(ids, pairs, false).into_iter().map(left_first).collect();
+    let n = pairs.len() as u16;
+    let power = n.ilog2() as u16;
+    let range = 6 << power;
+    let mut words = vec![0, 1, 0, 14 + 6 * n, 1, n, range, power, 6 * n - range];
+    words.extend(pairs.into_iter().flat_map(|((left, right), amount)| [left, right, amount as u16]));
+    words.into_iter().flat_map(u16::to_be_bytes).collect()
+}
+
 fn add_positioning(
     font: &mut FontBuilder<'_>,
     ids: &BTreeMap<char, u16>,
@@ -414,11 +475,11 @@ fn add_positioning(
     plan: &crate::opentype::Plan,
     mut gdef: Option<Gdef>,
 ) -> Result<(), String> {
+    use crate::kerning::{Direction, direction};
     use write_fonts::tables::{
-        gpos::{Gpos, PairPos, PairPosFormat1, PairSet, PairValueRecord, PositionLookup, ValueRecord},
+        gpos::{Gpos, PositionLookup},
         layout::{Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag, LookupList, Script, ScriptList, ScriptRecord},
     };
-    use write_fonts::types::GlyphId16;
     let mut pairs = BTreeMap::new();
     let anchors = &plan.anchors;
     let positions_marks = anchors.positions_marks();
@@ -427,38 +488,34 @@ fn add_positioning(
         if positions_marks && (anchors.is_mark(a) || anchors.is_mark(b)) {
             return Err("Use spacing glyphs in kerning pairs when mark positioning is enabled.".into());
         }
-        let key = (*ids.get(&a).ok_or(invalid)?, *ids.get(&b).ok_or(invalid)?);
-        if pairs.insert(key, value).is_some() {
+        if !ids.contains_key(&a) || !ids.contains_key(&b) || pairs.insert((a, b), value).is_some() {
             return Err(invalid.into());
         }
     }
     let mut features = Vec::new();
     let mut lookups = Vec::new();
-    // A shaper takes the first subtable that has the pair, so the individual pairs come before the classes.
-    let mut subtables: Vec<PairPos> = Vec::new();
-    if !pairs.is_empty() {
-        let n = pairs.len() as u16;
-        let power = n.ilog2() as u16;
-        let range = 6 << power;
-        let mut words = vec![0, 1, 0, 14 + 6 * n, 1, n, range, power, 6 * n - range];
-        let mut sets = BTreeMap::<GlyphId16, Vec<PairValueRecord>>::new();
-        for ((a, b), v) in pairs {
-            words.extend([a, b, v as u16]);
-            sets.entry(GlyphId16::new(a)).or_default().push(PairValueRecord::new(
-                GlyphId16::new(b),
-                ValueRecord::default().with_x_advance(v),
-                ValueRecord::default(),
-            ));
+    let rtl_scripts: BTreeSet<Tag> = ids
+        .keys()
+        .filter(|&&ch| direction(ch) == Some(Direction::RightToLeft))
+        .map(|&ch| crate::opentype::script_tag(ch))
+        .filter(|tag| *tag != Tag::new(b"DFLT"))
+        .collect();
+    // Two punctuation marks swap sides with the direction of their text, so the scripts of each direction have their own
+    // kerning in a font that kerns such a pair.
+    let undirected = pairs.keys().any(|&(a, b)| direction(a).is_none() && direction(b).is_none());
+    let by_direction = !rtl_scripts.is_empty() && (undirected || plan.kerning_classes.has_undirected_pairs());
+    for rtl_text in [false, true].into_iter().take(1 + usize::from(by_direction)) {
+        let subtables = pair_subtables(ids, &pairs, &plan.kerning_classes, rtl_text)?;
+        if subtables.is_empty() {
+            break;
         }
-        let coverage = sets.keys().copied().collect();
-        subtables.push(PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect()).into());
-        font.add_raw(Tag::new(b"kern"), words.into_iter().flat_map(u16::to_be_bytes).collect::<Vec<_>>());
-    }
-    subtables.extend(plan.kerning_classes.positioning(ids)?.map(PairPos::from));
-    if !subtables.is_empty() {
         let flags = if positions_marks { LookupFlag::IGNORE_MARKS } else { LookupFlag::empty() };
+        features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![lookups.len() as u16])));
         lookups.push(PositionLookup::Pair(Lookup::new(flags, subtables)));
-        features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0])));
+    }
+    let kerns = !lookups.is_empty();
+    if !pairs.is_empty() {
+        font.add_raw(Tag::new(b"kern"), legacy_kerning(ids, &pairs));
     }
     if let Some(marks) = anchors.positioning(ids) {
         for (tag, added) in [(b"mark", vec![marks.to_base]), (b"mkmk", marks.to_marks)] {
@@ -477,12 +534,21 @@ fn add_positioning(
         font.add_table(&gdef).map_err(|e| e.to_string())?;
     }
     if !features.is_empty() {
-        let lang = LangSys::new((0..features.len() as u16).collect());
-        let mut tags = std::collections::BTreeSet::from([Tag::new(b"DFLT")]);
+        let mut tags = BTreeSet::from([Tag::new(b"DFLT")]);
         if anchors.positions_marks() {
             tags.extend(anchors.positioned_scripts());
         }
-        let scripts = ScriptList::new(tags.into_iter().map(|tag| ScriptRecord::new(tag, Script::new(Some(lang.clone()), vec![]))).collect());
+        // Shapers take the kerning of Hebrew text from a record of its own script only.
+        if kerns {
+            tags.extend(&rtl_scripts);
+        }
+        let script = |tag: Tag| {
+            // With kerning for each direction, the first feature is for text from left to right and the second for the other.
+            let other_kerning = by_direction.then_some(u16::from(!rtl_scripts.contains(&tag)));
+            let lang = LangSys::new((0..features.len() as u16).filter(|&index| Some(index) != other_kerning).collect());
+            ScriptRecord::new(tag, Script::new(Some(lang), vec![]))
+        };
+        let scripts = ScriptList::new(tags.into_iter().map(script).collect());
         font.add_table(&Gpos::new(scripts, FeatureList::new(features), LookupList::new(lookups))).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -822,6 +888,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         x_avg_char_width: avg as i16,
         us_weight_class: if style.bold() { 700 } else { 400 },
         us_width_class: 5,
+        fs_type: letters.plan.metadata.fs_type,
         ach_vend_id: Tag::new(b"NONE"),
         fs_selection: selection,
         us_first_char_index: 32,

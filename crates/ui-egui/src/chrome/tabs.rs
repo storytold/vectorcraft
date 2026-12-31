@@ -1,6 +1,7 @@
 use super::{Ui, VectorcraftApp, json, zoom_label};
 use crate::closed_docs;
 use crate::doc_windows::{self, GRAB, Win};
+use crate::field_grid::bar_lines;
 use crate::panel_drag::PanelDrag;
 use craft::host::target::{Caps, Os};
 use craft::theme::ControlSize;
@@ -477,7 +478,7 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
         if hide_dim && pattern_edit.is_none() {
             return;
         }
-        Row::new().wrap(true).show(ui, |ui, _| {
+        bar_lines(ui, |ui| {
             if !hide_dim {
                 let dim_row = Field::new(tl!("Dim others")).side(SideLabel::new()).show(ui, |ui, _| {
                     Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
