@@ -341,17 +341,17 @@ fn measure_closest_distance_shows_the_gap_in_measure_and_inspect() {
 }
 
 #[test]
-fn add_inscribed_circle_draws_its_circles_without_a_dialog() {
+fn combined_circle_menu_routes_to_dialog_and_legacy_inscribed_command_has_no_dialog() {
     let mut app = app_with_window();
     let find = |app: &VectorcraftApp| {
         let entries = menus::menu_entries(app);
         entries
             .into_iter()
-            .find(|e| e.path == ["Object", "Plug-ins", "Path Precision Tools"] && e.label == "Add Inscribed Circle")
-            .expect("Add Inscribed Circle")
+            .find(|e| e.path == ["Object", "Plug-ins", "Path Precision Tools"] && e.label == "Bounding/Inscribed Circle…")
+            .expect("Bounding/Inscribed Circle…")
     };
     let item = find(&app);
-    assert_eq!((item.command.as_deref(), &item.params), (Some(super::INSCRIBED_CIRCLE), &json!({})));
+    assert_eq!((item.command.as_deref(), &item.params), (Some(super::CIRCLE), &json!({"bounding": true, "offset": 0, "each": false})));
     assert!(!item.enabled, "with nothing selected");
     let a = app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
     let b = app.run("shape.rectangle", json!({"x": 100, "y": 20, "width": 20, "height": 40})).unwrap()["id"].as_u64().unwrap();
@@ -360,7 +360,10 @@ fn add_inscribed_circle_draws_its_circles_without_a_dialog() {
     let item = find(&app);
     assert!(item.enabled);
     let (cmd, p) = menus::click_target(&item.label, item.command.as_deref().unwrap(), &item.params);
-    menus::invoke(&mut app, &cmd, p);
+    assert_eq!(cmd, "ui.paramDialog");
+    assert_eq!(p["command"], super::CIRCLE);
+    assert_eq!(p["params"]["bounding"], true);
+    menus::invoke(&mut app, super::INSCRIBED_CIRCLE, json!({}));
     assert!(held(&app, |d| d.is_none()), "no dialog opens");
     let st = app.session.doc().unwrap();
     assert_eq!((st.history.undo.len(), st.doc.node_count()), (steps + 1, nodes + 2), "a circle in each rectangle, one undo step");

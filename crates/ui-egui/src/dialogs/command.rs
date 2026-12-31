@@ -901,6 +901,8 @@ pub(crate) fn row_names(app: &VectorcraftApp, lang: Lang, command: &str, opening
 pub(crate) fn row_name(lang: Lang, command: &str, key: &str) -> (String, String) {
     let english = if command == "text.areaOptions" && key == "flow" {
         tl_later!("Text Flow").to_string()
+    } else if command == crate::addons::pathtools::CIRCLE && key == "bounding" {
+        tl_later!("Mode").to_string()
     } else {
         form::humanize(key).trim_end_matches(':').to_string()
     };
@@ -923,8 +925,18 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
             vec![("rows".to_string(), Label::from(tl!("By Rows").to_string())), ("columns".to_string(), Label::from(tl!("By Columns").to_string()))];
         return Some(Param::new(key, label, ParamKind::radio(options, value.as_str().map(str::to_string))));
     }
+    if command == crate::addons::pathtools::CIRCLE && key == "bounding" {
+        let options = vec![
+            ("false".to_string(), Label::from(tl!("Inscribed").to_string())),
+            ("true".to_string(), Label::from(tl!("Bounding/Circumscribed").to_string())),
+        ];
+        return Some(Param::new(key, label, ParamKind::radio(options, value.as_bool().map(|bounding| bounding.to_string()))));
+    }
     Some(match value {
-        Value::Bool(on) => Param::new(key, label, ParamKind::bool(*on)),
+        Value::Bool(on) => {
+            let param = Param::new(key, label, ParamKind::bool(*on));
+            if command == crate::addons::pathtools::CIRCLE && key == "each" { param.enabled_when("bounding", "true") } else { param }
+        }
         Value::Number(n) => {
             if let (Some(most), Some(count)) = (most_rows(command, key), n.as_i64()) {
                 return Some(Param::new(key, label, ParamKind::int(Some(1), Some(most), count)));
@@ -996,7 +1008,8 @@ pub(crate) fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
 /// dialog show, and Type Tools › Release Type on a Path
 /// works the same way (#5532), and so do Image Tools › Remove Background and Color Mask and
 /// Cutting Tools › Weed Box and Lines, Banner Hems and Grommets and Nest Shapes, and Path
-/// Precision Tools' bounding shapes (Add Bounding Rectangle… and Add Bounding Circle…). (Cancel rolls a preview back whichever dialog started it.)
+/// Precision Tools' Add Bounding Rectangle… and Bounding/Inscribed Circle…. Cancel rolls a preview
+/// back whichever dialog started it.
 fn previews(command: &str) -> bool {
     matches!(
         command,
@@ -1010,6 +1023,7 @@ fn previews(command: &str) -> bool {
             | crate::addons::pathtools::BOUNDING_RECTANGLE
             | crate::addons::pathtools::CENTERLINE
             | crate::addons::pathtools::BOUNDING_CIRCLE
+            | crate::addons::pathtools::CIRCLE
     )
 }
 
@@ -1081,7 +1095,7 @@ fn lengths(command: &str) -> &'static [&'static str] {
         "object.pathfinder.trap" => &["thickness"],
         crate::addons::cutting::BRIDGES => &["width"],
         "object.textWrap.options" => &["offset"],
-        crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset"],
+        crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE | crate::addons::pathtools::CIRCLE => &["offset"],
         "object.path.cleanUp" => &["sliverWidth"],
         "select.object.hairlineSlivers" => &["width"],
         _ => &[],
@@ -1109,9 +1123,8 @@ pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeIn
         // The largest is the size of an infinite canvas. The command refuses a graph that reaches past
         // the edge of the document's own canvas.
         ("graph.create", "width" | "height") => Some(1.0..=2.0 * vectorcraft_doc::MAX_COORD_INFINITE),
-        // The bounding shapes take an offset of 0 or more, and the command refuses one that takes
-        // the shape past the edge of the document's canvas (an infinite one is the largest).
-        (crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE, "offset") => {
+        // Bounding offsets must keep the shape within the canvas. Inward clearance must leave a circle.
+        (crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE | crate::addons::pathtools::CIRCLE, "offset") => {
             Some(0.0..=vectorcraft_doc::MAX_COORD_INFINITE)
         }
         ("object.path.cleanUp", "sliverWidth") | ("select.object.hairlineSlivers", "width") => Some(vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE),
@@ -1149,6 +1162,7 @@ fn order(command: &str) -> &'static [&'static str] {
         crate::addons::cutting::BRIDGES => &["width", "count", "direction", "keepOriginal"],
         crate::addons::packaging::SET_ROLE_SWATCH => &["role", "swatch"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset", "each"],
+        crate::addons::pathtools::CIRCLE => &["bounding", "offset", "each"],
         "object.path.cleanUp" => &["strayPoints", "unpaintedObjects", "emptyTextPaths", "hairlineSlivers", "sliverWidth"],
         crate::addons::typetools::COMMAND => &["attribute", "from", "to"],
         crate::addons::typetools::numbers::COMMAND => &["start", "step"],
@@ -1255,13 +1269,71 @@ const VERTICAL_ALIGN: form::Choices = &[("Top", "top"), ("Center", "center"), ("
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use vectorcraft_doc::NodeKind;
+    use vectorcraft_doc::{LiveShape, NodeKind};
     use vectorcraft_engine::Session;
 
     use super::*;
     use crate::i18n::LangExt as _;
 
     include!("../tests/support/dialogs/command/tests.rs");
+
+    #[test]
+    fn bounding_inscribed_circle_uses_a_radio_mode_and_previews() {
+        let app = windowed();
+        let command = crate::addons::pathtools::CIRCLE;
+        let mode = row(command, "bounding", &json!(true), Setting::of(&app)).expect("mode row");
+        assert!(matches!(mode.kind, ParamKind::Radio { .. }));
+        let params = [mode];
+        let opening = Map::from_iter([("bounding".to_string(), json!(true))]);
+        let mut fields = form::fields_of(&params, &opening);
+        assert_eq!(form::json_of(&params, &fields)["bounding"], json!(true));
+        fields.set("bounding", FieldValue::Text("false".into()));
+        assert_eq!(form::json_of(&params, &fields)["bounding"], json!(false));
+        assert!(previews(command));
+        assert_eq!(length_range(command, "offset"), Some(0.0..=vectorcraft_doc::MAX_COORD_INFINITE));
+    }
+
+    fn selected_circle(app: &VectorcraftApp) -> (craft_geom::Point, f64) {
+        let st = app.session.active().unwrap();
+        let id = *st.selection.objects.last().expect("the preview selects its circle");
+        let NodeKind::Path { live: Some(live), .. } = &st.doc.node(id).unwrap().kind else { panic!("live circle") };
+        let LiveShape::Ellipse { w, h, xf, .. } = live.as_ref() else { panic!("circle") };
+        assert!((w - h).abs() < 1e-9, "circle has equal axes");
+        (*xf * craft_geom::Point::new(w / 2.0, h / 2.0), w / 2.0)
+    }
+
+    #[test]
+    fn combined_circle_preview_tracks_mode_and_offset_and_cancel_restores() {
+        let command = crate::addons::pathtools::CIRCLE;
+        let (mut app, _) = prepared(command);
+        let before = app.session.active().unwrap().doc.clone();
+        let undo = app.session.active().unwrap().history.undo.len();
+        let (target, params) =
+            crate::menus::click_target("Bounding/Inscribed Circle…", command, &json!({ "bounding": true, "offset": 0, "each": false }));
+        crate::menus::invoke(&mut app, &target, params.clone());
+        set(&mut app, "preview", json!(true));
+        assert!(app.session.in_interaction());
+        let bounding = selected_circle(&app);
+        set(&mut app, "bounding", json!("false"));
+        let inscribed = selected_circle(&app);
+        assert_eq!(bounding.0, inscribed.0);
+        assert!(inscribed.1 < bounding.1, "inscribed mode fits within the selected rectangle");
+        set(&mut app, "offset", json!(5));
+        let clearance = selected_circle(&app);
+        assert_eq!(clearance.0, inscribed.0);
+        assert!((inscribed.1 - clearance.1 - 5.0).abs() < 1e-9);
+        answer_cancel(&mut app);
+        assert_eq!(app.session.active().unwrap().doc, before);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        crate::menus::invoke(&mut app, &target, params);
+        set(&mut app, "preview", json!(true));
+        set(&mut app, "bounding", json!("false"));
+        set(&mut app, "offset", json!(5));
+        answer_ok(&mut app);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "preview commit is one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, before, "one Undo restores the original document");
+    }
 
     /// Playback's rows of a recorded step pair the fields its own dialog pairs, and a field whose partner was not
     /// recorded pairs with no other.

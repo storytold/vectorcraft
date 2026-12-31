@@ -1,6 +1,6 @@
 //! Path Precision Tools in the interface: its submenu (Object › Plug-ins › Path Precision Tools),
 //! which selects its tools, opens its panels and runs Split / Add Points at Crossings, Set Corners… ([`set_corners`]), Divide into
-//! Dashes ([`dashes`]), Expand Dashes into Paths, Convert to Parametric Shape, Tangent Circle… ([`tangent_circle`]), Common Tangents… (the tangent lines, or circles connected along them, [`tangents`]), Add Bounding Rectangle…, Add Bounding Circle…, Add Inscribed Circle and Measure Closest Distance; the Anchor Inspector panel (the selected
+//! Dashes ([`dashes`]), Expand Dashes into Paths, Convert to Parametric Shape, Tangent Circle… ([`tangent_circle`]), Common Tangents… (the tangent lines, or circles connected along them, [`tangents`]), Add Bounding Rectangle…, Bounding/Inscribed Circle… and Measure Closest Distance; the Anchor Inspector panel (the selected
 //! anchor's position and handles as numbers, the add-on's anchor edits, the Corner Tool's values,
 //! [`corner`], and the Shared Edge Merge Tool's, [`shared_edge`]); the Parametric Shape panel
 //! ([`shape`]); its tools' options dialog (a double-click on the tool); and the Tangent Circle Tool's radius dialog
@@ -53,11 +53,13 @@ pub const KIND: &str = "pathToolOptions";
 pub const COMMON_TANGENTS: &str = "addon.pathtools.commonTangents";
 /// The kinds of tangent Common Tangents' `tangents` picks, and their labels.
 pub const TANGENT_KINDS: &[(&str, &str)] = &[("All", "all"), ("External", "external"), ("Internal", "internal")];
-/// Add Bounding Rectangle's and Add Bounding Circle's commands, whose menu items open the command
-/// dialog (Offset, One per Object) with a Preview.
+/// Add Bounding Rectangle's command.
 pub const BOUNDING_RECTANGLE: &str = "addon.pathtools.boundingRectangle";
+/// The original Bounding Circle command, also the key of saved Bounding Circle shortcuts.
 pub const BOUNDING_CIRCLE: &str = "addon.pathtools.boundingCircle";
-/// Add Inscribed Circle's command, whose menu item runs it with no dialog.
+/// The combined Bounding/Inscribed Circle dialog command.
+pub const CIRCLE: &str = "addon.pathtools.circle";
+/// The immediate Inscribed Circle command retained for scripts and action steps.
 pub const INSCRIBED_CIRCLE: &str = "addon.pathtools.inscribedCircle";
 /// Measure Closest Distance's command, whose menu item runs it with no dialog: the Measure & Inspect
 /// tool shows the gap between the two selected paths.
@@ -141,8 +143,7 @@ pub fn menu() -> Vec<Node> {
         c("Tangent Circle…", tangent_circle::COMMAND),
         c("Common Tangents…", COMMON_TANGENTS),
         cp("Add Bounding Rectangle…", BOUNDING_RECTANGLE, json!({ "offset": 0, "each": false })),
-        cp("Add Bounding Circle…", BOUNDING_CIRCLE, json!({ "offset": 0, "each": false })),
-        cp("Add Inscribed Circle", INSCRIBED_CIRCLE, json!({})),
+        cp("Bounding/Inscribed Circle…", CIRCLE, json!({ "bounding": true, "offset": 0, "each": false })),
         cp("Measure Closest Distance", CLOSEST_DISTANCE, json!({})),
         cp("Centerline…", CENTERLINE, json!({ "tolerance": 0.5, "minimumBranchLength": 1.0, "keepOriginal": false, "variableWidth": false })),
     ]

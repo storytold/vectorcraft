@@ -177,22 +177,24 @@ pub fn insertable(title: &str, label: &str, id: &str, p: &Value) -> bool {
 /// Every menu item that can be a step of an action ([`insertable`]), in menu order. An item that
 /// shows in two places is listed in both. `english_names` and `listed` are as [`menu_tree_named`]
 /// takes them. Collect for Export inserts `assets.add` with the item's params; ordinary clicks
-/// use `ui.collectForExport` to also reveal the Asset Export panel.
+/// use `ui.collectForExport` to also reveal the Asset Export panel. The combined circle item
+/// offers the immediate Add Inscribed Circle command to actions.
 pub fn insertable_items(english_names: bool, listed: &Listed) -> Vec<InsertableItem> {
     fn walk(title: &'static str, path: &mut Vec<String>, nodes: &[Node], out: &mut Vec<InsertableItem>) {
         for node in nodes {
             match node {
                 Node::Item(it) => {
-                    let id = match it.command.id.as_str() {
-                        "ui.collectForExport" => "assets.add",
-                        id => id,
+                    let (id, label, params) = match it.command.id.as_str() {
+                        "ui.collectForExport" => ("assets.add", it.label.as_str(), &it.command.params),
+                        crate::addons::pathtools::CIRCLE => (crate::addons::pathtools::INSCRIBED_CIRCLE, "Add Inscribed Circle", &Value::Null),
+                        id => (id, it.label.as_str(), &it.command.params),
                     };
-                    if insertable(title, &it.label, id, &it.command.params) {
+                    if insertable(title, label, id, params) {
                         out.push(InsertableItem {
                             path: path.clone(),
-                            label: if id == "window.workspace.reset" { RESET_WORKSPACE.to_string() } else { it.label.clone() },
+                            label: if id == "window.workspace.reset" { RESET_WORKSPACE.to_string() } else { label.to_string() },
                             command: id.to_string(),
-                            params: if it.command.params.is_null() { serde_json::json!({}) } else { it.command.params.clone() },
+                            params: if params.is_null() { serde_json::json!({}) } else { params.clone() },
                         });
                     }
                 }
