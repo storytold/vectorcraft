@@ -1071,6 +1071,31 @@ mod tests {
         }
     }
 
+    /// Brush entries check the symbol sizes used by point type in linked masks.
+    #[test]
+    fn brush_inline_sizes_follow_the_symbols_in_mask_type() {
+        use super::{Arc, InlineSizes};
+        use vectorcraft_doc::{CharStyle, NodeId, NodeKind, OpacityMask, Symbol, TextObject, TextRun, text::InlineArt};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let shape = |width| {
+            let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, width, 20.0)), look)
+        };
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+        text.runs = vec![TextRun::inline(InlineArt::new("Block"), CharStyle::default())];
+        let mask = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+        let art = shape(100.0).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        let sizes = InlineSizes::of_all(&doc, [&art]);
+        assert!(sizes.hold_in(&doc));
+        doc.symbols.push(Symbol { name: "Block".into(), art: Arc::new(shape(10.0)), dynamic: false });
+        assert!(!sizes.hold_in(&doc));
+        let sizes = InlineSizes::of_all(&doc, [&art]);
+        assert!(sizes.hold_in(&doc));
+        doc.symbols[0].art = Arc::new(shape(30.0));
+        assert!(!sizes.hold_in(&doc));
+    }
+
     /// A proof that preserves the colors' numbers proofs an art brush's own colors, as it proofs
     /// the document's: the brush's blue shows as the simulated device shows that color's numbers.
     #[test]

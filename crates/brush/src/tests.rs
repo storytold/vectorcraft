@@ -4939,6 +4939,51 @@ fn clipped_text_frame_paints_participate_in_brush_overprint() {
     }
 }
 
+/// A preview draws a brush piece's hidden root and skips its hidden members.
+#[test]
+fn preview_overprints_include_a_hidden_brush_root() {
+    let white = Paint::solid(Color::WHITE);
+    let discards = |paint: &Paint| paint == &white;
+    let look = Appearance {
+        items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))), AppearanceItem::Fill(FillLayer::new(white.clone()))],
+        ..Appearance::default()
+    };
+    let mut piece = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+    piece.visible = false;
+    let mut group = Node::group(NodeId(2), vec![Arc::new(piece.clone())]);
+    group.isolate = true;
+    assert!(!art_knocks_out(&group, &discards));
+    darken_overprinting_art(&mut group, &discards, &|_| false);
+    assert_eq!(group.blend, BlendMode::Darken);
+    assert_eq!(group.children().unwrap()[0].appearance, piece.appearance);
+
+    assert!(!brush_has_knockout(&piece, &discards));
+    assert!(art_knocks_out(&piece, &discards));
+    darken_overprinting_art(&mut piece, &discards, &|_| false);
+    assert_eq!(piece.appearance.items[0].blend(), BlendMode::Darken);
+    assert_eq!(piece.appearance.items[1].blend(), BlendMode::Normal);
+}
+
+/// White spaces in preview knock out where an underline can draw.
+#[test]
+fn preview_white_spaces_knock_out_only_with_a_drawn_bar() {
+    use vectorcraft_doc::TextRun;
+
+    let white = Paint::solid(Color::WHITE);
+    let discards = |paint: &Paint| paint == &white;
+    let style = CharStyle { font_family: "Source Sans 3".into(), ..Default::default() };
+    let mut t = TextObject::point(Point::ZERO, "i", style.clone());
+    t.runs.push(TextRun::new("   ", CharStyle { fill: white.clone(), ..style.clone() }));
+    t.runs.push(TextRun::new("i", style));
+    for (underline, vertical, knocks_out) in [(false, false, false), (true, false, true), (true, true, false)] {
+        t.runs[1].style.underline = underline;
+        t.vertical = vertical;
+        let art = Node::new(NodeId(1), NodeKind::Text(Box::new(t.clone())));
+        assert_eq!(art_knocks_out(&art, &discards), knocks_out, "underline {underline}, vertical {vertical}");
+        assert!(brush_has_knockout(&art, &discards));
+    }
+}
+
 /// The clipping path's paint and brushed stroke count wherever it lies in its clip group; the
 /// clipped art's brushed stroke does not, as the clip keeps it inside.
 #[test]

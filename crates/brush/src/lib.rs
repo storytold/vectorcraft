@@ -2736,12 +2736,12 @@ pub fn mark_own_overprints(n: &mut Node) {
 /// Whether the brush draws any paper-white paint that must knock out, those in objects with a blend mode
 /// of their own included.
 fn brush_has_knockout(n: &Node, discards_white: &dyn Fn(&Paint) -> bool) -> bool {
-    has_knockout(n, discards_white, true)
+    has_knockout(n, discards_white, true, false)
 }
 
-/// [`brush_has_knockout`], with the whites in objects with a blend mode of their own only when `in_blends`.
-fn has_knockout(n: &Node, discards_white: &dyn Fn(&Paint) -> bool, in_blends: bool) -> bool {
-    if !n.visible || n.opacity <= 0.0 || !in_blends && n.blend != BlendMode::Normal {
+/// In preview, the piece root draws regardless of visibility, and whites in blended objects do not knock out.
+fn has_knockout(n: &Node, discards_white: &dyn Fn(&Paint) -> bool, on_plate: bool, forced: bool) -> bool {
+    if !(forced || n.visible) || n.opacity <= 0.0 || !on_plate && n.blend != BlendMode::Normal {
         return false;
     }
     match &n.kind {
@@ -2754,19 +2754,36 @@ fn has_knockout(n: &Node, discards_white: &dyn Fn(&Paint) -> bool, in_blends: bo
                     .chain(&paint.fill)
                     .chain(&paint.stroke)
                     .chain(rest.map(Arc::as_ref))
-                    .any(|n| has_knockout(n, discards_white, in_blends))
+                    .any(|n| has_knockout(n, discards_white, on_plate, false))
             });
         }
         NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
-            return children.iter().any(|c| has_knockout(c, discards_white, in_blends));
+            return children.iter().any(|c| has_knockout(c, discards_white, on_plate, false));
         }
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {}
         _ => return false,
     }
     n.appearance.items.iter().chain(frame_paint_items(n)).any(|item| item_knocks_out(item, discards_white))
-        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
-            r.inline.is_none() && (discards_white(&r.style.fill) || r.style.stroke_width > 0.0 && discards_white(&r.style.stroke))
-        }))
+        || matches!(&n.kind, NodeKind::Text(t) if text_knocks_out(t, discards_white, on_plate))
+}
+
+/// In preview, white space knocks out only where it draws a decoration.
+fn text_knocks_out(t: &vectorcraft_doc::TextObject, discards_white: &dyn Fn(&Paint) -> bool, on_plate: bool) -> bool {
+    let mut bars = None;
+    t.runs.iter().enumerate().any(|(i, r)| {
+        r.inline.is_none()
+            && (discards_white(&r.style.fill) || r.style.stroke_width > 0.0 && discards_white(&r.style.stroke))
+            && (on_plate
+                || !r.text.chars().all(char::is_whitespace)
+                || (r.style.underline || r.style.strikethrough)
+                    && bars
+                        .get_or_insert_with(|| {
+                            let db = vectorcraft_text::FontDb::global();
+                            vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t)
+                        })
+                        .iter()
+                        .any(|(run, _)| *run == i))
+    })
 }
 
 /// Whether `item` paints in the Normal blend mode with a white that must knock out.
@@ -2797,20 +2814,22 @@ fn darken_brush_paints(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
         return;
     }
     match &mut n.kind {
-        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {}
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             for child in children {
                 darken_brush_paints(Arc::make_mut(child), discards_white);
             }
-            return;
         }
-        // Artwork painted as an object (such as a scatter image) overprints as a whole.
-        _ => {
-            if n.blend == BlendMode::Normal {
-                n.blend = BlendMode::Darken;
-            }
-            return;
+        _ => darken_brush_leaf(n, discards_white),
+    }
+}
+
+/// Darken the paints of a brush leaf, or the whole object when it paints as one.
+fn darken_brush_leaf(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
+    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) {
+        if n.blend == BlendMode::Normal {
+            n.blend = BlendMode::Darken;
         }
+        return;
     }
     darken_items(n, discards_white);
     if let NodeKind::Text(t) = &mut n.kind {
@@ -2828,9 +2847,9 @@ fn darken_brush_paints(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
 /// what its members darken is not the art below the group. So does an object whose effects make pixels or a solid
 /// of it (`remakes`), which are drawn over nothing, and so does type, with its inline graphics and color glyphs:
 /// groups around it see the mode of an object, not the overprint of its characters. An object with a blend mode of
-/// its own blends as one picture in that mode.
+/// its own blends as one picture in that mode. The piece root draws regardless of visibility.
 pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool, remakes: &dyn Fn(&[Effect]) -> bool) {
-    if n.blend != BlendMode::Normal {
+    if n.opacity <= 0.0 || n.blend != BlendMode::Normal {
         return;
     }
     let one_picture = n.isolate || n.knocks_out(false) || remakes(&n.appearance.effects) || matches!(n.kind, NodeKind::Text(_));
@@ -2841,13 +2860,15 @@ pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> 
     match &mut n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             for child in children {
-                darken_overprinting_art(Arc::make_mut(child), discards_white, remakes);
+                if child.visible {
+                    darken_overprinting_art(Arc::make_mut(child), discards_white, remakes);
+                }
             }
             // The group's own fills and strokes.
             darken_items(n, discards_white);
         }
         _ => {
-            darken_brush_paints(n, discards_white);
+            darken_brush_leaf(n, discards_white);
             // An effect that changes shapes, or a perspective, draws the outlines of the characters. With one that
             // makes pixels or a solid of them too, the object covers what is below.
             let covers = remakes(&n.appearance.effects);
@@ -2864,19 +2885,19 @@ pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> 
 /// overprinting stroke, covers what is below: one of its objects', or of a group's own fills and strokes. An
 /// object with a blend mode of its own blends as one picture in that mode, so no white in it does.
 pub fn art_knocks_out(n: &Node, discards_white: &dyn Fn(&Paint) -> bool) -> bool {
-    fn group_paints(n: &Node, discards_white: &dyn Fn(&Paint) -> bool) -> bool {
-        n.visible
+    fn group_paints(n: &Node, discards_white: &dyn Fn(&Paint) -> bool, forced: bool) -> bool {
+        (forced || n.visible)
             && n.opacity > 0.0
             && n.blend == BlendMode::Normal
             && match &n.kind {
                 NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                     n.appearance.items.iter().any(|item| item_knocks_out(item, discards_white))
-                        || children.iter().any(|c| group_paints(c, discards_white))
+                        || children.iter().any(|c| group_paints(c, discards_white, false))
                 }
                 _ => false,
             }
     }
-    has_knockout(n, discards_white, false) || group_paints(n, discards_white)
+    has_knockout(n, discards_white, false, true) || group_paints(n, discards_white, true)
 }
 
 /// A symbol (`false`) or pattern (`true`) of a document, by name: what art draws by name.

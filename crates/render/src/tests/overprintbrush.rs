@@ -8,6 +8,7 @@ use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, Symbol,
 };
+use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
 
 use crate::{Arc, RenderOptions, Renderer, proof};
 
@@ -340,6 +341,35 @@ fn art_drawn_apart_in_overprinting_brush_art_leaves_the_inks_below_it() {
         }
     }
     assert_eq!(covers, Vec::<String>::new(), "the least magenta and Red Ink below");
+}
+
+/// A color glyph overprints even when the white letter beside it knocks out.
+#[test]
+fn a_color_glyph_beside_a_white_letter_in_overprinting_brush_art_leaves_the_inks_below_it() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    let style = CharStyle { font_family: colr_family(false).into(), size: 55.0, fill: cmyk(1.0, 0.0, 0.0, 0.0), ..Default::default() };
+    let mut text = TextObject::point(Point::new(5.0, 70.0), &COLOUR_CHAR.to_string(), style.clone());
+    text.runs.push(TextRun::new("  H", CharStyle { fill: cmyk(0.0, 0.0, 0.0, 0.0), ..style }));
+    for outlined in [false, true] {
+        let mut letters = Node::new(NodeId(905), NodeKind::Text(Box::new(text.clone())));
+        if outlined {
+            letters.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 1}), visible: true });
+        }
+        let art = Node::group(NodeId(906), vec![Arc::new(filled(907, PAGE, Paint::None)), Arc::new(letters)]);
+        let d = under_brush(|_| KINDS[1](art), Paint::None);
+        let mut renderer = Renderer::new();
+        let [cyan, magenta, red] = ["Cyan", "Magenta", "Red Ink"].map(|plate| {
+            let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+            let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+            renderer.render(&d, 100, 100, Affine::IDENTITY, &opts)
+        });
+        let glyph = (0..100).flat_map(|y| (0..48).map(move |x| (x, y))).filter(|&(x, y)| cyan.pixel(x, y)[0] < 55);
+        let underneath: Vec<_> = glyph.map(|(x, y)| magenta.pixel(x, y)[0]).collect();
+        assert!(!underneath.is_empty(), "the glyph prints Cyan, outlines {outlined}");
+        assert!(underneath.iter().all(|&level| level < 5), "the glyph leaves Magenta, outlines {outlined}");
+        assert!((0..100).any(|y| (52..100).any(|x| red.pixel(x, y)[0] > 250)), "the white letter knocks out Red Ink, outlines {outlined}");
+    }
 }
 
 /// An isolated group of a brush darkens as one picture, with an effect of its own too: an inline symbol of type in

@@ -109,6 +109,7 @@ impl Renderer {
             // Past the limits the marks still show, over the group's own art in Normal mode.
             c.blend = Blend::Normal;
         }
+        let outer = f;
         let f = &frame;
         if c.blends
             && !c.isolated
@@ -154,7 +155,8 @@ impl Renderer {
         self.nested += 1;
         // The layer starts from transparency: no backdrop for the content.
         let backdrop = self.backdrop.take();
-        self.layer_content(ctx, f, draw);
+        let layer_frame = c.layer_blend.map_or(*f, |mode| outer.blended(mode));
+        self.layer_content(ctx, &layer_frame, draw);
         self.backdrop = backdrop;
         self.nested -= 1;
         ctx.pop_layer();

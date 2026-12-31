@@ -197,18 +197,27 @@ pub(crate) struct InlineSizes(Box<[(String, Option<Rect>)]>);
 impl InlineSizes {
     /// Those of the type in `art` of `doc`.
     pub(crate) fn of(doc: &Document, art: &Node) -> Self {
-        Self::of_all(doc, std::iter::once(art))
+        Self::collect(doc, [art], false)
     }
 
-    /// Those of the type in all of `art`.
+    /// Those of the type in all of `art`, including its opacity masks.
     pub(crate) fn of_all<'a>(doc: &Document, art: impl IntoIterator<Item = &'a Node>) -> Self {
+        Self::collect(doc, art, true)
+    }
+
+    fn collect<'a>(doc: &Document, art: impl IntoIterator<Item = &'a Node>, masks: bool) -> Self {
         let mut names: Vec<&str> = vec![];
         for node in art {
-            node.walk(&mut |n| {
+            let mut find = |n: &'a Node| {
                 if let NodeKind::Text(t) = &n.kind {
                     names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()));
                 }
-            });
+            };
+            if masks {
+                vectorcraft_doc::swatches::walk_with_masks(node, &mut find);
+            } else {
+                node.walk(&mut find);
+            }
         }
         if names.is_empty() {
             return Self::default();
