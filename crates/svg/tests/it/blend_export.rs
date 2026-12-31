@@ -539,7 +539,7 @@ fn only_partly_transparent_shapes_nest_knockout_masks() {
         image.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
         vectorcraft_doc::ImageBlob::new("image/png", out)
     };
-    let opaque = ["path", "multiply", "roughen", "group", "symbol", "type", "opaque image", "unread JPEG"];
+    let opaque = ["path", "multiply", "roughen", "group", "symbol", "type", "zero-width type stroke", "opaque image", "unread JPEG"];
     let partly = ["fill", "blur", "pattern", "member", "symbol art", "clear image", "unread image"];
     for (case, nests) in opaque.map(|c| (c, false)).into_iter().chain(partly.map(|c| (c, true))) {
         let mut d = Document::new(60.0, 60.0);
@@ -577,8 +577,14 @@ fn only_partly_transparent_shapes_nest_knockout_masks() {
                     let kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
                     element = Node::new(d.alloc_id(), kind);
                 }
-                "type" => {
-                    let text = TextObject::point(Point::new(5.0, 30.0), "Wide", CharStyle::default());
+                "type" | "zero-width type stroke" => {
+                    let mut st = CharStyle::default();
+                    if case == "zero-width type stroke" {
+                        st.stroke = Paint::solid(Color::BLACK);
+                        st.stroke_opacity = 0.5;
+                        st.stroke_width = 0.0;
+                    }
+                    let text = TextObject::point(Point::new(5.0, 30.0), "Wide", st);
                     element = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
                 }
                 "opaque image" | "clear image" | "unread image" | "unread JPEG" => {

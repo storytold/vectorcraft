@@ -401,6 +401,53 @@ fn backdrop_recolors_symbol_copies_when_the_boundarys_pattern_changes() {
     assert!(pixel[0] > 220 && pixel[2] < 50 && pixel[3] > 235, "undo restores the old definition and color: {pixel:?}");
 }
 
+/// A pattern in the boundary of a Repeater in symbol Badge changes the size of the copies, and with it the size
+/// of Badge. A connector in symbol Hub that is attached to an instance of Badge goes to its port.
+#[test]
+fn new_backdrop_samples_in_a_symbol_route_the_connectors_to_it_in_stored_art() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    // The first row and column of copies are centered on the edge of the boundary. A black stroke there would
+    // keep them at full size, and with them the size of Badge.
+    s.execute("paint.setStroke", &json!({"ids": [boundary.0, square.0], "none": true})).unwrap();
+    let tile = rect(&mut s, 120.0, 0.0, 20.0, 20.0);
+    s.execute("paint.setStroke", &json!({"ids": [tile.0], "none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [tile.0], "color": "#ffffff"})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Backdrop", "edit": false})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "swatch": "Backdrop"})).unwrap();
+    select(&mut s, &[boundary, square]);
+    let options = json!({"scaling": "backdropContent", "scaleMin": 20, "scaleMax": 100, "clipped": false, "spaceX": 2.5, "spaceY": 2.5});
+    let repeater = id_of(&s.execute("object.repeater.make", &options).unwrap());
+    let badge = id_of(&s.execute("symbol.new", &json!({"name": "Badge", "ids": [repeater.0]})).unwrap());
+    let end = json!({"object": badge.0, "port": "right"});
+    let wire = id_of(&s.execute("connector.create", &json!({"start": [200, 50], "end": end})).unwrap());
+    s.execute("symbol.new", &json!({"name": "Hub", "ids": [badge.0, wire.0]})).unwrap();
+    // Where the connector in Hub ends, at the port of the instance of Badge.
+    let end = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let hub = &d.symbol("Hub").unwrap().art;
+        let wire = hub.children().unwrap().iter().find(|n| n.extras().connector.is_some()).unwrap();
+        let bound = wire.extras().connector.unwrap().end.unwrap();
+        let target = hub.children().unwrap().iter().find(|n| n.id == bound.object).unwrap();
+        let (port, _) = bound.resolve_on(target, &d.symbol_boxes()).unwrap();
+        let end = wire.path_data().unwrap().subpaths[0].anchors.last().unwrap().p;
+        assert!(end.distance(port) < 1e-6, "the connector ends at {end:?}, not at the port {port:?}");
+        end
+    };
+    let was = end(&s);
+    s.execute("paint.setFill", &json!({"ids": [tile.0], "color": "#000000"})).unwrap();
+    let steps = undo_steps(&s);
+    s.execute("object.pattern.replaceArt", &json!({"ids": [tile.0], "name": "Backdrop"})).unwrap();
+    let now = end(&s);
+    // The copies in the last column have their centers at 87.5, so they reach 88.5 at a fifth of their size and
+    // 92.5 at full size. Hub was 201 wide, from -1 to 200, and its art has that width in 20 units.
+    let moved = craft_geom::Vec2::new(4.0 * 20.0 / 201.0, 0.0);
+    assert!((now - was - moved).hypot() < 1e-6, "larger copies move the port: {was:?} to {now:?}");
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(end(&s), was);
+}
+
 /// An edit of a Repeater's boundary made without the memory to sample it is refused, so the copies
 /// don't keep the colors of the earlier boundary, and is made once there is memory.
 #[test]

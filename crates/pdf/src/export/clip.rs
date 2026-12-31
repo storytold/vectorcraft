@@ -222,7 +222,8 @@ impl Exporter<'_> {
     fn splits_type(&self, t: &TextObject) -> bool {
         t.runs.iter().all(|r| {
             let c = &r.style;
-            opaque_paint(&c.fill) && !self.area_paint(&c.fill, true) && !c.overprint_fill && !c.has_stroke() && r.inline.is_none()
+            let opaque = c.fill_opacity >= 1.0 && opaque_paint(&c.fill) && !self.area_paint(&c.fill, true);
+            opaque && !c.overprint_fill && !c.has_stroke() && r.inline.is_none()
         })
     }
 

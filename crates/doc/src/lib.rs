@@ -140,7 +140,7 @@ pub use stored_brush::find_stored_brush;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
-pub use symbols::{ArtChange, BrushReach, EmptyInstances, SymbolBoxes, SymbolIndex, SymbolState, without_hidden_members};
+pub use symbols::{ArtChange, BrushReach, EmptyInstances, NodeBoxes, SymbolBoxes, SymbolIndex, SymbolState, without_hidden_members};
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};
@@ -254,7 +254,7 @@ pub use canvas_range::BeyondCanvas;
 pub use clipping_paths::{ClippingPathAt, ClippingPathCache, child_index_after_move};
 #[cfg(test)]
 use document_ext::free_id;
-pub use document_guides::{AngledGuides, GuideTransform};
+pub use document_guides::{AngledGuides, GuideTransform, SYMBOL_SET, is_symbol_set, with_settled_symbol_sets};
 pub use graphic_style::{DEFAULT_GRAPHIC_STYLE, GraphicStyle};
 pub use guides::{GridPrefs, Guide, RulerMode};
 #[cfg(test)]

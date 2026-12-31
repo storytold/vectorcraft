@@ -59,23 +59,32 @@ impl AutomationArgs {
         SessionFiles::new(&self.read_roots, &self.write_roots, any_file, |missing| {
             let folder = vectorcraft_ui_egui::agents::default_folder().unwrap_or_else(|| "agent-files".into());
             let exe = std::env::current_exe().unwrap_or_else(|_| "vectorcraft".into());
-            format!(
-                "--control (or VECTORCRAFT_CONTROL_PORT) needs --automation-read-root, a folder control requests may open files from, and --automation-write-root, a folder they may save files to: {missing}.\n\
-                 For example (make the folders first if they aren't there, and add your other options, such as --safe-mode):\n  {}\n\
-                 Without either folder, --control works only while “Let agents use files outside their folders” is on in Preferences › AI Integrations: control requests can then open, change and replace any file that you can.",
-                self.example(port, &exe, |key| std::env::var_os(key), &folder)
-            )
+            needs_folders(missing, self.example(port, &exe, |key| std::env::var_os(key), &folder))
         })
     }
 
     /// A command line for this install with the folders given, and `default` for a missing kind. A folder whose name isn't
-    /// Unicode has `�` for what can't be written.
-    fn example(&self, port: u16, exe: &Path, env: impl Fn(&str) -> Option<OsString>, default: &Path) -> String {
+    /// Unicode has `�` for what can't be written. `Err` when a Flatpak can't be given one of the folders.
+    fn example(&self, port: u16, exe: &Path, env: impl Fn(&str) -> Option<OsString>, default: &Path) -> Result<String, String> {
         let text = |folders: &[PathBuf]| folders.iter().map(|folder| folder.to_string_lossy().into_owned()).collect::<Vec<_>>();
         let (read, write) = (text(&self.read_roots), text(&self.write_roots));
         let options = vec!["--control".to_owned(), port.to_string()];
         FolderCommand { program: Program::App, options, read: &read, write: &write }.line(exe, env, default)
     }
+}
+
+/// The message for a control port without its folders: what is `missing`, and `example`, a whole command line or why there
+/// is none for the folders given.
+fn needs_folders(missing: &str, example: Result<String, String>) -> String {
+    let hint = example.map_or_else(
+        |why| why,
+        |line| format!("For example (make the folders first if they aren't there, and add your other options, such as --safe-mode):\n  {line}"),
+    );
+    format!(
+        "--control (or VECTORCRAFT_CONTROL_PORT) needs --automation-read-root, a folder control requests may open files from, and --automation-write-root, a folder they may save files to: {missing}.\n\
+         {hint}\n\
+         Without either folder, --control works only while “Let agents use files outside their folders” is on in Preferences › AI Integrations: control requests can then open, change and replace any file that you can."
+    )
 }
 
 /// `--control <port>`, `--control-token <token>` and `--control-token-file <file>`, each in either
@@ -135,6 +144,9 @@ impl ControlArg {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use vectorcraft_engine::shell::{Shell, flatpak_folder};
+
     use super::*;
 
     #[test]
@@ -222,15 +234,55 @@ mod tests {
     #[test]
     fn the_example_keeps_the_port_and_the_folder_given() {
         let args = AutomationArgs::new(Some("/work/in".into()), None);
-        let line = args.example(7979, Path::new("/usr/bin/vectorcraft"), |_| None, Path::new("/work/agents"));
+        let line = args.example(7979, Path::new("/usr/bin/vectorcraft"), |_| None, Path::new("/work/agents")).unwrap();
         assert_eq!(line, "/usr/bin/vectorcraft --control 7979 --automation-read-root /work/in --automation-write-root /work/agents");
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt as _;
             let args = AutomationArgs::new(Some(OsString::from_vec(b"/work/\xff".to_vec()).into()), None);
-            let line = args.example(7979, Path::new("/usr/bin/vectorcraft"), |_| None, Path::new("/work/agents"));
+            let line = args.example(7979, Path::new("/usr/bin/vectorcraft"), |_| None, Path::new("/work/agents")).unwrap();
             assert_eq!(line.matches("/work/agents").count(), 1, "the default folder does not replace the one given: {line}");
             assert!(line.contains("/work/\u{fffd}"), "{line}");
+        }
+    }
+
+    /// In a Flatpak the example names a folder that Flatpak can open, and the message says why where there is none.
+    #[cfg(unix)]
+    #[test]
+    fn the_flatpak_example_names_folders_that_flatpak_can_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(base.join("far/sub")).unwrap();
+        std::fs::create_dir(base.join("far/in")).unwrap();
+        std::fs::create_dir(base.join("in")).unwrap();
+        std::os::unix::fs::symlink(base.join("far/sub"), base.join("link")).unwrap();
+        std::fs::write(base.join("file"), "").unwrap();
+        let env = |key: &str| (key == "FLATPAK_ID").then(|| "ai.storyteller.vectorcraft".into());
+        let example = |folder: PathBuf| {
+            let args = AutomationArgs::new(Some(folder), None);
+            args.example(7979, Path::new("/app/bin/vectorcraft"), env, Path::new("/work/out"))
+        };
+        let read = base.join("far/in").to_str().unwrap().to_owned();
+        let words = [
+            "flatpak",
+            "run",
+            &flatpak_folder(&read).unwrap(),
+            "--filesystem=/work/out:create",
+            "ai.storyteller.vectorcraft",
+            "--control",
+            "7979",
+            "--automation-read-root",
+            &read,
+            "--automation-write-root",
+            "/work/out",
+        ]
+        .map(str::to_owned);
+        assert_eq!(example(base.join("link/../in")), Ok(Shell::HERE.line(&words)));
+        for refused in [base.join("missing/../in"), base.join("file"), PathBuf::from("/")] {
+            let why = example(refused.clone()).unwrap_err();
+            assert!(why.starts_with(&format!("Flatpak can't open `{}` to the app.", refused.display())), "{why}");
+            let error = needs_folders("--automation-write-root is missing", Err(why.clone()));
+            assert_eq!(error.lines().nth(1), Some(why.as_str()));
         }
     }
 

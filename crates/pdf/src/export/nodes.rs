@@ -97,6 +97,11 @@ impl PaintOverprint {
         Self::Object(on && opacity > 0.0)
     }
 
+    /// The same for the characters of type.
+    pub(super) fn character(on: bool, opacity: f32) -> Self {
+        Self::Character(on && opacity > 0.0)
+    }
+
     /// Whether the fill or stroke is set to overprint.
     fn asked(self) -> bool {
         match self {
@@ -5092,8 +5097,8 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             && let NodeKind::Text(t) = &n.kind
         {
             self.overprinting |= t.runs.iter().map(|r| &r.style).any(|c| {
-                (c.overprint_fill && self.overprinted_character(&c.fill))
-                    || (c.overprint_stroke && c.has_stroke() && self.overprinted_character(&c.stroke))
+                (c.overprint_fill && c.fill_opacity > 0.0 && self.overprinted_character(&c.fill))
+                    || (c.overprint_stroke && c.stroke_opacity > 0.0 && c.has_stroke() && self.overprinted_character(&c.stroke))
             });
         }
         self.mixes = mixes || self.overprinting;
@@ -5205,8 +5210,8 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
                 }
             }
             NodeKind::Text(t) => t.runs.iter().any(|r| {
-                let stroke = r.style.stroke_width > 0.0 && self.paint(&r.style.stroke, 1.0, depth);
-                stroke || self.paint(&r.style.fill, 1.0, depth) || r.inline.as_ref().is_some_and(|ig| self.symbol(&ig.symbol, depth))
+                let stroke = r.style.stroke_width > 0.0 && self.paint(&r.style.stroke, r.style.stroke_opacity, depth);
+                stroke || self.paint(&r.style.fill, r.style.fill_opacity, depth) || r.inline.as_ref().is_some_and(|ig| self.symbol(&ig.symbol, depth))
             }),
             NodeKind::Compound { .. } => false,
             // Live objects are drawn as their evaluated art, as `Exporter::measured_node` draws them.
