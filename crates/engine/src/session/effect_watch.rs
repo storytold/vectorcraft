@@ -13,7 +13,7 @@ use crate::Session;
 pub type EffectSlot = (u64, u64, Option<usize>, usize);
 
 /// The effect at `slot` in `doc`, the slot's document.
-pub fn effect_at(doc: &Document, &(_, id, item, index): &EffectSlot) -> Option<&Effect> {
+pub fn effect_at<'d>(doc: &'d Document, &(_, id, item, index): &EffectSlot) -> Option<&'d Effect> {
     let n = doc.node(NodeId(id))?;
     match item {
         None => n.appearance.effects.get(index),
