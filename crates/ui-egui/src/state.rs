@@ -701,6 +701,9 @@ pub struct UiState {
     /// The Libraries panel lists its items (on) instead of showing icons (off).
     #[serde(skip)]
     pub libraries_list_view: bool,
+    /// The size of the Libraries panel's icons, picked in its panel menu (`ui.libraries.thumbnails`).
+    #[serde(default)]
+    pub libraries_thumbnails: crate::panels::libraries::ThumbnailSize,
     /// The Libraries panel's groups that are closed, as (library id, group name).
     #[serde(skip)]
     pub library_groups_closed: HashSet<(String, String)>,
@@ -1917,6 +1920,7 @@ impl Default for UiState {
             brush_options: None,
             library_selection: HashMap::new(),
             libraries_list_view: false,
+            libraries_thumbnails: Default::default(),
             library_groups_closed: HashSet::new(),
             library_picks: Default::default(),
             library_search: String::new(),

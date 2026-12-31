@@ -713,8 +713,14 @@ fn a_saved_filter_origin_of_four_numbers_requires_version_14() {
 #[test]
 fn a_saved_step_that_paints_mesh_points_requires_version_14() {
     let points = json!([{"id": 12, "points": [1, 4]}]);
-    let steps =
-        [("paint.setFill", points.clone()), ("paint.sampleColor", points.clone()), ("paint.lastColor", json!([])), ("transparency.set", points)];
+    let steps = [
+        ("paint.setFill", points.clone()),
+        ("paint.sampleColor", points.clone()),
+        ("paint.lastColor", json!([])),
+        ("library.use", points.clone()),
+        ("swatch.library.add", json!([])),
+        ("transparency.set", points),
+    ];
     for (command, meshes) in steps {
         let params = json!({"opacity": 40, "meshPoints": meshes});
         let nested = json!({"commands": [{"command": command, "params": params}]});

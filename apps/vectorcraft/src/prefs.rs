@@ -110,21 +110,36 @@ pub(crate) fn start_app(session: Session, services: Services, store: Option<&Sha
 /// The status message when none of the saved preferences could be read.
 const NONE_READ: &str = "The saved preferences could not be read, so the defaults are used";
 
+/// The status message when the settings file was empty or damaged and its backup was read.
+const BACKUP_USED: &str = "The saved preferences could not be read, so their backup is used";
+
+/// The status message when single saved preferences could not be read.
+const SOME_RESET: &str = "Some saved preferences could not be read, so their defaults are used";
+
 /// What to tell the user about saved settings the start replaced by their defaults. A store that does not write the
 /// file resets nothing in it, and [`Unsaved`] tells why.
 fn reset_notice(report: &LoadReport) -> Option<String> {
     if report.read_only.is_some() {
         return None;
     }
-    if let Some(kept) = &report.broken_moved_to {
-        return Some(format!("{NONE_READ}. The damaged file is kept as {}", file_name(kept)));
+    let restored = report.restored_from.is_some();
+    if restored || report.broken_moved_to.is_some() {
+        let mut notice = if restored { BACKUP_USED } else { NONE_READ }.to_string();
+        if let Some(kept) = &report.broken_moved_to {
+            notice.push_str(&format!(". The damaged file is kept as {}", file_name(kept)));
+        }
+        if restored && !report.section_errors.is_empty() {
+            notice.push_str(". ");
+            notice.push_str(SOME_RESET);
+        }
+        return Some(notice);
     }
     let (files, _) = unread(report);
     (!report.section_errors.is_empty()).then(|| {
         match report.source {
             Source::Defaults => NONE_READ,
             Source::Legacy(_) if !files.is_empty() => "The saved preferences could not be read, so older ones are used",
-            Source::File | Source::Legacy(_) => "Some saved preferences could not be read, so their defaults are used",
+            Source::File | Source::Legacy(_) => SOME_RESET,
         }
         .to_string()
     })
@@ -148,6 +163,9 @@ pub(crate) fn tell_reset(app: &mut VectorcraftApp, report: &LoadReport) {
 /// paths of recent files.
 pub(crate) fn load_problems(report: &LoadReport) -> String {
     let mut problems = Vec::new();
+    if report.restored_from.is_some() {
+        problems.push("the backup of the settings file is used".to_string());
+    }
     if let Some(kept) = &report.broken_moved_to {
         problems.push(format!("the damaged file is kept as {}", file_name(kept)));
     }
@@ -558,6 +576,40 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join(&kept)).unwrap(), "[ui\n");
         assert_eq!(status, format!("{NONE_READ}. The damaged file is kept as {kept}"));
         assert_eq!(load_problems(&report), format!("the damaged file is kept as {kept}"));
+    }
+
+    /// An empty or damaged file is restored from its backup, and the status bar and the log say so. A damaged file is
+    /// told with the name it is kept under.
+    #[test]
+    fn a_file_restored_from_its_backup_is_told() {
+        for damaged in ["", "[ui\n"] {
+            let dir = temp();
+            let file = dir.path().join("config.toml");
+            std::fs::write(&file, damaged).unwrap();
+            let good = "schema_version = 1\n[ui]\nhelp_bar = false\n";
+            std::fs::write(dir.path().join("config.toml.bak"), good).unwrap();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            assert!(!store.get().ui.help_bar, "{damaged:?}: the backup's value");
+            let (mut notice, mut log) = (BACKUP_USED.to_string(), "the backup of the settings file is used".to_string());
+            if !damaged.is_empty() {
+                let kept = file_name(report.broken_moved_to.as_ref().unwrap());
+                notice.push_str(&format!(". The damaged file is kept as {kept}"));
+                log.push_str(&format!("; the damaged file is kept as {kept}"));
+            }
+            assert_eq!(reset_notice(&report), Some(notice), "{damaged:?}");
+            assert_eq!(load_problems(&report), log, "{damaged:?}");
+        }
+    }
+
+    /// A backup with a value that cannot be read: the notice tells the backup and the reset setting.
+    #[test]
+    fn a_backup_with_an_unreadable_setting_tells_both() {
+        let dir = temp();
+        std::fs::write(dir.path().join("config.toml"), "").unwrap();
+        std::fs::write(dir.path().join("config.toml.bak"), "schema_version = 1\n[ui]\nhelp_bar = \"Client\"\n").unwrap();
+        let (_, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        assert_eq!(reset_notice(&report), Some(format!("{BACKUP_USED}. {SOME_RESET}")));
+        assert_eq!(load_problems(&report), "the backup of the settings file is used; defaults used for: ui.help_bar");
     }
 
     /// A file of a newer version keeps its values, so only the notice that changes are not saved applies.
