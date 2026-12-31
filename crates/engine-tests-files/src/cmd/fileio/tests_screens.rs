@@ -797,10 +797,29 @@ fn equivalent_scale_and_ppi_rows_still_export_one_file() {
     // 72 × 0.3 is not exactly 21.6 in floating point.
     let p = json!({"formats": [{"format": "png", "scale": "0.3x"}, {"format": "png", "scale": "21.6ppi"}]});
     assert_eq!(super::screen_file_names(&s, &p).unwrap(), ["Artboard-1@0.3x.png"]);
-    // The export refuses a scale over 64 but writes such a resolution at 64: they are two rows.
+}
+
+#[test]
+fn out_of_range_resolutions_are_clamped_and_scales_are_refused() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 160, "height": 8})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 4, "height": 4})).unwrap();
+
     let p = json!({"formats": [{"format": "png", "scale": "7200ppi"}, {"format": "png", "scale": "100x"}]});
     assert_eq!(super::screen_file_names(&s, &p).unwrap(), ["Artboard-1@100x.png", "Artboard-1@100x-2.png"]);
-    assert!(s.execute("document.exportForScreens", &p).is_err());
+
+    let r = export(&mut s, json!({"formats": [{"format": "png", "scale": "0.36ppi"}]}));
+    assert_eq!(size(&files(&r)[0].1), (2, 1));
+    assert_eq!(warned(&r, "ppi 0.36").len(), 1, "{}", r["warnings"]);
+
+    let r = export(&mut s, json!({"formats": [{"format": "png", "scale": "7200ppi"}]}));
+    assert_eq!(size(&files(&r)[0].1), (10240, 512));
+    assert_eq!(warned(&r, "ppi 7200").len(), 1, "{}", r["warnings"]);
+
+    for scale in ["100x", "0.005x"] {
+        let p = json!({"formats": [{"format": "png", "scale": scale}]});
+        assert!(s.execute("document.exportForScreens", &p).is_err(), "{scale}");
+    }
 }
 
 /// Names and folders that differ only in case match when a letter's lower case depends on where
