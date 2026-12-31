@@ -615,6 +615,24 @@ fn placed_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<Rec
     }
 }
 
+/// The symbols that `n` draws, also those in the steps of blends, which show hidden keys. The symbols in
+/// opacity masks are left out. `None` when the steps hold more than `left` objects.
+fn drawn_symbols(n: &Node, left: &Cell<usize>) -> Option<HashSet<String>> {
+    let names = std::cell::RefCell::new(HashSet::new());
+    let note = |n: &Node| {
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => names.borrow_mut().extend([symbol.clone()]),
+            NodeKind::Text(t) => names.borrow_mut().extend(t.runs.iter().filter_map(|run| Some(run.inline.as_ref()?.symbol.clone()))),
+            _ => {}
+        }
+        false
+    };
+    if any_shown(n, &note, left) {
+        return None;
+    }
+    Some(names.into_inner())
+}
+
 /// Add to `incomplete` those of `roots`, objects of `d` whose effects apply in full on their own, that are
 /// past a limit that the objects of one bake share. Objects that show transparency take the limit first,
 /// then those that flatten with them ([`flatten_groups`]), since other opaque objects stay, and last those
@@ -626,17 +644,7 @@ fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<R
         n.appearance.items.iter_mut().for_each(|row| row.effects_mut().retain(|e| effects::is_raster(&e.id)));
         n.children_mut().into_iter().flatten().for_each(|c| keep_raster_effects(Arc::make_mut(c)));
     }
-    // An object with an opacity mask shows transparency whatever its mask holds.
-    fn symbols_in(n: &Node) -> HashSet<&str> {
-        if !n.visible {
-            return HashSet::new();
-        }
-        match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } => HashSet::from([symbol.as_str()]),
-            NodeKind::Text(t) => t.runs.iter().filter_map(|run| run.inline.as_ref()).map(|inline| inline.symbol.as_str()).collect(),
-            _ => n.children().into_iter().flatten().flat_map(|c| symbols_in(c)).collect(),
-        }
-    }
+    let symbols_in = |n: &Node| drawn_symbols(n, &Cell::new(MAX_STEP_NODES));
     let shows_transparency = |n: &Node| {
         let mut n = n.clone();
         keep_raster_effects(&mut n);
@@ -650,10 +658,13 @@ fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<R
     let symbols: Vec<_> = d.symbols.iter().map(|s| (s.name.as_str(), vectorcraft_doc::symbol_overrides::root_shown(&s.art))).collect();
     let holds: Vec<_> = symbols.iter().map(|(name, art)| (*name, symbols_in(art))).collect();
     let mut clear: HashSet<&str> = symbols.iter().filter(|(_, art)| shows_transparency(art)).map(|(name, _)| *name).collect();
+    // Art with too many objects in the steps of its blends to look at counts as see-through.
+    let any_clear =
+        |names: Option<&HashSet<String>>, clear: &HashSet<&str>| names.is_none_or(|names| names.iter().any(|name| clear.contains(name.as_str())));
     loop {
         let before = clear.len();
         for (name, inner) in &holds {
-            if !inner.is_disjoint(&clear) {
+            if any_clear(inner.as_ref(), &clear) {
                 clear.insert(*name);
             }
         }
@@ -661,7 +672,8 @@ fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<R
             break;
         }
     }
-    let see_through = |(n, reach): (&Arc<Node>, &Option<Rect>)| reach.is_some() && (shows_transparency(n) || !symbols_in(n).is_disjoint(&clear));
+    let shows_clear = |n: &Node| any_clear(symbols_in(n).as_ref(), &clear);
+    let see_through = |(n, reach): (&Arc<Node>, &Option<Rect>)| reach.is_some() && (shows_transparency(n) || shows_clear(n));
     let see_through: Vec<bool> = roots.iter().zip(reaches).map(see_through).collect();
     let mut flattened = see_through.clone();
     // A cancelled sweep leaves the order as it is: the plan stops before it is used.
@@ -6564,8 +6576,8 @@ pub(super) fn hidden_keys_draw(n: &Node, counts: &dyn Fn(&Node) -> bool) -> bool
     draws(n, counts, &mut left)
 }
 
-/// Most objects that [`hidden_keys_draw`], [`reads_backdrop`], [`setting_changes_art`] and
-/// [`shows_overprint`] look at in the steps of blends.
+/// Most objects that [`hidden_keys_draw`], [`reads_backdrop`], [`setting_changes_art`],
+/// [`shows_overprint`] and [`crate::spots`] look at in the steps of blends.
 pub(super) const MAX_STEP_NODES: usize = 1_000_000;
 
 /// Whether `counts` holds for `n` or an object it draws. The walk skips compound path members and
@@ -7851,7 +7863,9 @@ fn put_plan(
         }
         let _fonts = lend_opened_fonts(d, &files);
         outlined_text.extend(k.steps.iter().filter_map(Step::text_id));
-        ids.push(outline_kept(d, &brushes, k, (o, plan.output_regions.as_deref()), &mut live_clips, &outlined_text, applied)?);
+        let enveloped = type_in_held_envelopes(d, &k);
+        let options = (o, plan.output_regions.as_deref());
+        ids.push(d.keep_envelope_sources(&enveloped, |d| outline_kept(d, &brushes, k, options, &mut live_clips, &outlined_text, applied))?);
     }
     applied.nested_anywhere = files.nested_anywhere;
     applied.nested = files.into_nested();
@@ -7860,6 +7874,17 @@ fn put_plan(
     ids.sort_by_key(|id| d.index_path(*id));
     sel.set(ids.iter().copied());
     Ok((ids, vector, rasterized))
+}
+
+/// The type that [`outline_kept`] outlines in the object of `k`, when an envelope in that object can hold it: the
+/// outlines can have other bounds than the glyphs, as those of area type with a painted frame do. Leaf shapes are
+/// in groups and layers alone.
+fn type_in_held_envelopes(d: &Document, k: &Kept) -> Vec<NodeId> {
+    let mut held = false;
+    if let Some(n) = d.node(k.id) {
+        n.walk(&mut |c| held |= matches!(c.kind, NodeKind::Envelope { .. }));
+    }
+    if held { k.steps.iter().filter_map(Step::text_id).collect() } else { vec![] }
 }
 
 /// Resolve dependencies before comparing definitions with the destination. An explicit work
@@ -8758,6 +8783,69 @@ mod tests {
             effects::with_repeater_allowance(cost, note);
             assert_eq!(incomplete, expected, "opacity: {opacity}, nested: {nested}");
         }
+    }
+
+    /// An object whose only transparency is in the symbol of a hidden blend key takes the room for one
+    /// distorted Repeater before an opaque object under it when the step of the blend copies that key. It does
+    /// not when the step copies the other key, nor when the hidden instance is in a group.
+    #[test]
+    fn see_through_symbols_of_hidden_blend_keys_take_the_shared_limit_first() {
+        // The symbol and the visibility of each key. The one step copies the second.
+        let (hidden_clear, solid) = (("Clear", false), ("Solid", true));
+        for (what, blended, keys, expected) in [
+            ("opaque hidden keys", true, [("Solid", false); 2], [false, true]),
+            ("see-through hidden keys", true, [hidden_clear; 2], [true, false]),
+            ("a step of the hidden key", true, [solid, hidden_clear], [true, false]),
+            ("a step of the opaque key", true, [hidden_clear, solid], [false, true]),
+            ("a group", false, [solid, hidden_clear], [false, true]),
+        ] {
+            let mut d = Document::new(100.0, 100.0);
+            let ([first, second], cost) = distorted_repeaters(&mut d);
+            for (name, opacity) in [("Clear", 0.5), ("Solid", 1.0)] {
+                let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 60.0, 80.0, 80.0)), Appearance::default_art());
+                art.opacity = opacity;
+                d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+            }
+            let children = keys.map(|(symbol, visible)| {
+                let kind = NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY };
+                let mut key = Node::new(d.alloc_id(), kind);
+                key.visible = visible;
+                Arc::new(key)
+            });
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+            let kind = if blended {
+                NodeKind::Blend { children: children.to_vec(), spec: Box::new(spec) }
+            } else {
+                NodeKind::Group { children: children.to_vec(), clip: false }
+            };
+            let holder = Node::new(d.alloc_id(), kind);
+            let group = Node::group(d.alloc_id(), vec![Arc::new(second), Arc::new(holder)]);
+            let roots = [first, group].map(Arc::new);
+
+            let mut incomplete = [false; 2];
+            let reaches = roots.each_ref().map(|n| reach(n));
+            let note = || note_past_shared_limit(&d, &roots, &reaches, &[false; 2], &mut incomplete, &FlattenOptions::default());
+            effects::with_repeater_allowance(cost, note);
+            assert_eq!(incomplete, expected, "{what}");
+        }
+    }
+
+    /// Two blends in a group share the limit on the objects in their steps. Past it, the symbols are unknown.
+    #[test]
+    fn symbols_of_hidden_blend_keys_are_unknown_past_the_limit_on_step_objects() {
+        let blend = |id: u64, symbol: &str| {
+            let key = |id| {
+                let mut key = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+                key.visible = false;
+                Arc::new(key)
+            };
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+            Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: vec![key(id + 1), key(id + 2)], spec: Box::new(spec) }))
+        };
+        let group = Node::group(NodeId(1), vec![blend(10, "First"), blend(20, "Second")]);
+        let both = HashSet::from(["First", "Second"].map(String::from));
+        assert_eq!(drawn_symbols(&group, &Cell::new(2)), Some(both));
+        assert_eq!(drawn_symbols(&group, &Cell::new(1)), None);
     }
 
     /// A symbol instance is measured by its placed art, and a hidden member of a group is left out.

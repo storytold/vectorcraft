@@ -368,6 +368,9 @@
 //! - `dropped-notes`: a command that loads a native file without the notes about what the file lost
 //!   ([`dropped_notes`]).
 //!
+//! `kept-box` also reads code that ships: a command that puts art in the place of an object and does not
+//! keep the box of the envelopes around it ([`kept_box`]).
+//!
 //! `untargeted-field` also reads code that ships: a number field that shows a value of the selection and
 //! keeps a value typed for one object when another is selected ([`untargeted_field`]).
 //!
@@ -392,6 +395,9 @@
 //! `link-on-ui` also reads code that ships: a command of the interface that reads linked files on the UI
 //! thread ([`link_on_ui`]).
 //!
+//! `unnamed-area` also reads code that ships: a part of a panel or a dialog that takes clicks, drags or the
+//! keyboard focus and gives a screen reader no role and no name ([`unnamed_area`]).
+//!
 //! These rules find code that the compiler or Clippy refuses in a build that is not made before a push:
 //! - `complex-type`: a type that Clippy's `type_complexity` refuses ([`complex_type`]).
 //! - `fixed-chunks`: `chunks_exact(4)`, which Clippy's `chunks_exact_to_as_chunks` refuses
@@ -404,6 +410,7 @@
 //!   `cargo xtask command-params` reports each hit of the workspace.
 //! - `missing-field`: a struct or a variant written without a field that the change or the main branch adds
 //!   to it ([`missing_field`]). `--all` has no base and leaves this rule out.
+//! - `name-clash`: a name that a module declares or imports twice ([`name_clash`]).
 //!
 //! Two rules read all the code at every run, and fail on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
@@ -502,6 +509,7 @@ mod inexact_turn;
 mod inverted_rect;
 mod joined_values;
 mod joined_warning;
+mod kept_box;
 mod kept_renderer;
 mod last_by_name;
 mod link_on_ui;
@@ -516,6 +524,7 @@ mod missing_field;
 mod missing_param;
 mod moved_code;
 mod moved_frame;
+mod name_clash;
 mod name_scan;
 mod name_scopes;
 mod nested_mask;
@@ -564,6 +573,7 @@ mod unheld_answer;
 mod unknown_command;
 mod unmade_folder;
 mod unmarked_paint;
+mod unnamed_area;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod unread_params;
@@ -732,12 +742,14 @@ pub enum Rule {
     ParamInEdit,
     DroppedEdit,
     DroppedNotes,
+    KeptBox,
     JoinedWarning,
     ForeignHref,
     SplicedPlural,
     EnglishLabel,
     ClearedCache,
     LinkOnUi,
+    UnnamedArea,
     IdleFrame,
     UntargetedField,
     UnmarkedClipPaint,
@@ -749,6 +761,7 @@ pub enum Rule {
     MovedFrame,
     MissingParam,
     MissingField,
+    NameClash,
     UnloadedFile,
     UnwalkedChunk,
     RolePick,
@@ -869,12 +882,14 @@ impl Rule {
         Rule::ParamInEdit,
         Rule::DroppedEdit,
         Rule::DroppedNotes,
+        Rule::KeptBox,
         Rule::JoinedWarning,
         Rule::ForeignHref,
         Rule::SplicedPlural,
         Rule::EnglishLabel,
         Rule::ClearedCache,
         Rule::LinkOnUi,
+        Rule::UnnamedArea,
         Rule::IdleFrame,
         Rule::UntargetedField,
         Rule::UnmarkedClipPaint,
@@ -886,6 +901,7 @@ impl Rule {
         Rule::MovedFrame,
         Rule::MissingParam,
         Rule::MissingField,
+        Rule::NameClash,
         Rule::UnloadedFile,
         Rule::UnwalkedChunk,
         Rule::RolePick,
@@ -1006,12 +1022,14 @@ impl Rule {
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedEdit => "dropped-edit",
             Rule::DroppedNotes => "dropped-notes",
+            Rule::KeptBox => "kept-box",
             Rule::JoinedWarning => "joined-warning",
             Rule::ForeignHref => "foreign-href",
             Rule::SplicedPlural => "spliced-plural",
             Rule::EnglishLabel => "english-label",
             Rule::ClearedCache => "cleared-cache",
             Rule::LinkOnUi => "link-on-ui",
+            Rule::UnnamedArea => "unnamed-area",
             Rule::IdleFrame => "idle-frame",
             Rule::UntargetedField => "untargeted-field",
             Rule::UnmarkedClipPaint => "unmarked-clip-paint",
@@ -1023,6 +1041,7 @@ impl Rule {
             Rule::MovedFrame => "moved-frame",
             Rule::MissingParam => "missing-param",
             Rule::MissingField => "missing-field",
+            Rule::NameClash => "name-clash",
             Rule::UnloadedFile => "unloaded-file",
             Rule::UnwalkedChunk => "unwalked-chunk",
             Rule::RolePick => "role-pick",
@@ -1318,6 +1337,9 @@ impl Rule {
             Rule::DroppedNotes => {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
+            Rule::KeptBox => {
+                "run the edit in `Document::keep_envelope_sources` with the objects that it replaces, as in `s.edit(label, |d, sel| d.keep_envelope_sources(&ids, |d| replace(d, sel)))`. If the edit leaves the bounds of the objects as they are, or a function in another file keeps the box, say so in an allow comment"
+            }
             Rule::JoinedWarning => {
                 "set `warningDetails` to the list whose texts `warning` joins, or return the list itself: the interface translates each entry, and no catalog has the joined text. If the texts are parts of one sentence, say so in an allow comment"
             }
@@ -1335,6 +1357,9 @@ impl Rule {
             }
             Rule::LinkOnUi => {
                 "run the command through `placing::update`, `placing::relink`, `placing::relink_one` or `placing::embed` of crates/ui-egui, which read the files on another thread first. In a function that one of them runs, say so in an allow comment"
+            }
+            Rule::UnnamedArea => {
+                "use a component of `craft::ui`, such as `IconButton` or `choice::Swatch`, or call `widget_info` on the response with the role and the translated name. If another control has the same action and a name, say so in an allow comment"
             }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
             Rule::UntargetedField => {
@@ -1363,6 +1388,7 @@ impl Rule {
             }
             Rule::MissingParam => "give the command the parameter, or check the refusal with `unwrap_err()`",
             Rule::MissingField => "write the field, after a merge of the main branch when the field is only there",
+            Rule::NameClash => "remove one of the two, or give one another name (`use … as`): the compiler refuses a name that a module has twice",
             Rule::UnloadedFile => "load the file with a `mod`, or delete it when its code is not needed",
             Rule::UnwalkedChunk => {
                 "take the shapes from `painted_shapes` in `vectorcraft_ui_egui::testing::labels`, which opens both, or add an arm for `Shape::PaintChunk(shapes)` that goes through the `shape` of each"
@@ -1488,11 +1514,12 @@ fn route_gate_changed(
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `bent-closing-edge`, `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `unsettled-look`,
 /// `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `data-link`,
-/// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `joined-warning`, `foreign-href`,
-/// `spliced-plural`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and `lost-symbol-size`, and of
-/// `cleared-cache` when the function starts to make textures, which read the code that ships too, of
+/// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `kept-box`, `joined-warning`,
+/// `foreign-href`, `spliced-plural`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and
+/// `lost-symbol-size`, and of `cleared-cache` when the function starts to make textures, which read the code that ships too, of
 /// `hex-alpha`, whose check or caller can be on another line, and of `unchecked-row` and `dropped-range`,
 /// whose hit is on the row or the field while a later call or statement can lead to it.
+/// An `unnamed-area` hit also counts if the area lost its `widget_info`.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
 /// An `unmade-folder` hit also counts if the test lost the line that made the folder.
@@ -1529,12 +1556,14 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ParamInEdit
             | Rule::DroppedEdit
             | Rule::DroppedNotes
+            | Rule::KeptBox
             | Rule::JoinedWarning
             | Rule::ForeignHref
             | Rule::SplicedPlural
             | Rule::EnglishLabel
             | Rule::ClearedCache
             | Rule::LinkOnUi
+            | Rule::UnnamedArea
             | Rule::IdleFrame
             | Rule::UntargetedField
             | Rule::UnmadeFolder
@@ -4334,6 +4363,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(data_link::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
+    hits.extend(kept_box::hits(&file, inherited_cfgs));
     hits.extend(joined_warning::hits(&file, inherited_cfgs));
     hits.extend(foreign_href::hits(&file, inherited_cfgs));
     hits.extend(spliced_plural::hits(&file, inherited_cfgs));
@@ -4342,12 +4372,14 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(cleared_cache::hits(&file, inherited_cfgs));
     hits.extend(link_on_ui::hits(&file, inherited_cfgs));
+    hits.extend(unnamed_area::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.extend(untargeted_field::hits(&file, inherited_cfgs));
     hits.extend(unmarked_paint::hits(&file, inherited_cfgs));
     hits.extend(symbol_size::hits(&file, inherited_cfgs));
     hits.extend(complex_type::hits(&file, &ctx.lints_off));
     hits.extend(fixed_chunks::hits(&file));
+    hits.extend(name_clash::hits(&file));
     hits.extend(unwalked_chunk::hits(&file));
     hits.extend(role_pick::hits(&file));
     hits.extend(next_version::hits(&file));
@@ -23457,12 +23489,14 @@ mod tests {
         let field =
             "fn row(ui: &mut Ui, app: &mut App) {\n    let out = NumberField::new(\"Width\", bind).show(ui);\n    apply(app, out.edit.events);\n}\n";
         let row = "fn params() -> Vec<Param> {\n    vec![\n        Param::custom(\"tones\", \"\", draw)\n            .full_width()\n            .companions(KEYS),\n    ]\n}\n";
+        let area = "fn grip(ui: &mut Ui) {\n    let r = ui.interact(rect, id, Sense::click());\n    r.clicked();\n}\n";
         let repo = TempRepo::new("later-line");
         std::fs::create_dir_all(repo.join("crates/ui-egui/src/panels")).unwrap();
         git(&repo, &["init", "--quiet"]).unwrap();
         for (src, before, rule, at) in [
             (field, field.replace("apply(app, out.edit.events)", "apply(app, out)"), Rule::DroppedRange, 2),
             (row, row.replace("            .companions(KEYS),\n", ""), Rule::UncheckedRow, 3),
+            (area, area.replace("    r.clicked", "    r.widget_info(info);\n    r.clicked"), Rule::UnnamedArea, 2),
         ] {
             assert_ne!(src, before);
             let of_rule = |src: &str| -> Vec<Hit> { lint_file(path, src, &ctx()).into_iter().filter(|h| h.rule == rule).collect() };

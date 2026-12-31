@@ -621,6 +621,52 @@ fn a_shape_that_reaches_into_an_area_is_read_whole_from_a_crowded_margin_or_repo
     }
 }
 
+/// Two light letters, each an L, on a black banner, with an area whose left side cuts the first one or lies between
+/// them. The first margin holds the whole banner or cuts it off. With dots above the banner it holds more parts
+/// than are read, so the area is traced alone, without the letter that its side cuts.
+#[test]
+fn a_light_letter_cut_off_at_the_side_of_an_area_in_a_crowded_image_is_reported() {
+    const W: u32 = 1300;
+    const H: u32 = 800;
+    let dots: fn(u32, u32) -> bool = |x, y| y < 340 && x % 5 < 3 && y % 5 < 3;
+    let none: fn(u32, u32) -> bool = |_, _| false;
+    // How many letters in the light ink are read, and whether the limits left something out.
+    let read = |art: &dyn Fn(u32, u32) -> bool, dot: fn(u32, u32) -> bool, left: f64| {
+        let (s, id, area) = gray_page(W, H, |x, y| if art(x, y) || dot(x, y) { 0 } else { 255 }, [left, 400.0, 1000.0, 580.0]);
+        let (pieces, truncated, _) = super::super::retype_pieces_in(&s.doc().unwrap().doc, &[id], Some(128), Some(area)).unwrap();
+        (pieces.iter().filter(|pc| pc.other.is_some()).count(), truncated)
+    };
+    for start in [260, 60] {
+        let letter = |x: u32, y: u32, from: u32| (from..from + 40).contains(&x) && (440..500).contains(&y) && (x < from + 10 || y >= 490);
+        let banner = |x: u32, y: u32| (start..500).contains(&x) && (420..520).contains(&y) && !letter(x, y, 300) && !letter(x, y, 400);
+        assert_eq!(read(&banner, none, 306.0), (2, false), "banner from {start}, no dots");
+        assert_eq!(read(&banner, dots, 306.0), (1, true), "banner from {start}, the first letter is cut off");
+        assert_eq!(read(&banner, dots, 360.0), (1, false), "banner from {start}, no letter is cut off");
+    }
+    // The hole in a black letter is no light one.
+    let ring = |x: u32, y: u32| (280..360).contains(&x) && (420..520).contains(&y) && !((300..340).contains(&x) && (440..500).contains(&y));
+    assert_eq!(read(&ring, dots, 306.0), (0, false), "a black ring");
+}
+
+/// A black cross past an area on all four sides is not read, so an area traced alone reports that its sides may
+/// cut a light letter on it. A bar that crosses two of the sides is read and tells this by itself.
+#[test]
+fn a_shape_all_around_an_area_traced_alone_may_hold_a_light_letter_that_is_cut_off() {
+    use super::super::image::{LeftOut, letters_around};
+    let seen = Rect::new(100.0, 100.0, 200.0, 200.0);
+    for (arms, across) in [(2, true), (1, false)] {
+        let source = vectorcraft_trace::Raster::from_fn(300, 300, |x, y| {
+            // Off the middle, so that the white below and to the left of the arms holds the most of the area's edge.
+            let level = (60..240).contains(&x) && (112..136).contains(&y);
+            let upright = arms == 2 && (170..180).contains(&x) && (60..240).contains(&y);
+            let letter = (92..112).contains(&x) && (116..132).contains(&y) && (x < 106 || y >= 126);
+            if (level || upright) && !letter { [0, 0, 0, 255] } else { [255; 4] }
+        });
+        let (letters, others, _) = letters_around(&source, seen, seen, 90_000, true, &mut LeftOut::default()).unwrap();
+        assert_eq!((letters.len(), others.across), (2 - arms, across), "{arms} arms");
+    }
+}
+
 /// Black lettering on a white label on black: the black around the label is no letter.
 #[test]
 fn an_area_inside_a_light_label_on_a_dark_ground_reads_its_dark_letters() {
