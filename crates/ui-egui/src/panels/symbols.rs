@@ -770,7 +770,7 @@ fn select_unused(app: &mut VectorcraftApp) -> Result<Value, String> {
     let r = app.run("symbol.unused", json!({}))?;
     let unused: Vec<String> = serde_json::from_value(r["names"].clone()).unwrap_or_default();
     if unused.is_empty() {
-        app.status(tl!("No unused symbols"));
+        app.status("No unused symbols");
     }
     set_picks(app, unused);
     Ok(Value::Null)

@@ -79,6 +79,8 @@ struct OutputWork {
     /// its layout box with room for miters, and the brush art in live objects by what it paints
     /// ([`live_brush_bounds`]) instead of with the room culling leaves for it.
     letters: std::cell::Cell<bool>,
+    /// Leave out the original shapes of Shaper groups, which paint nothing. Culling keeps them.
+    without_originals: std::cell::Cell<bool>,
     /// How many inline graphics hold the art now measured ([`inline_image_bounds`]).
     inline_depth: std::cell::Cell<u32>,
     // Whether strokes are measured by the spikes and corners they draw, not by culling's room.
@@ -94,6 +96,7 @@ impl OutputWork {
             placed: Default::default(),
             symbols: Default::default(),
             letters: std::cell::Cell::new(false),
+            without_originals: std::cell::Cell::new(false),
             inline_depth: std::cell::Cell::new(0),
             drawn: false,
         }
@@ -112,6 +115,11 @@ impl OutputWork {
         let out = measure();
         self.letters.set(letters);
         out
+    }
+
+    /// How many of the first members of group `n` are left out as the original shapes of a Shaper group.
+    fn originals_left_out(&self, n: &Node) -> usize {
+        usize::from(self.without_originals.get() && n.extras().shaper.is_some())
     }
 }
 
@@ -1961,6 +1969,7 @@ fn output_bounds(symbols: &SymbolBoxes, n: &Node, work: &OutputWork) -> Option<R
     // Ordinary source geometry keeps the same conservative measure as cached viewport bounds.
     // Only boolean results and external art need the separate output traversal.
     let painted_results = crate::node_checks::holds_output_art(n);
+    work.without_originals.set(true);
     crate::brush_fx::without_points(|| cull_bounds_in(symbols, n, true, false, painted_results, work))
 }
 
@@ -2037,6 +2046,7 @@ impl LiveBrushes {
 pub(crate) fn export_clip_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let work = OutputWork::new(OUTPUT_PLACEMENTS);
     work.letters.set(!outline_view() && !sizes_image(n));
+    work.without_originals.set(true);
     crate::brush_fx::without_points(|| sharing_live_brushes(|| shown_bounds(symbols, n, true, false, &work)))
 }
 
@@ -2599,6 +2609,7 @@ fn container_cull_bounds(
     } else {
         art.children()?
             .iter()
+            .skip(work.originals_left_out(art))
             .filter(|c| !filter_results || crate::bounds::result_piece_paints(c))
             .fold(None, |acc, c| craft_geom::union_opt(acc, member_cull_bounds(symbols, c, after_reshape, brush, painted_results, work)))
     }?;
@@ -2681,12 +2692,10 @@ fn measured_cull_bounds_in(
                 && !has_object_fx(n)
                 && !effects::has_pathfinder(n)
                 && n.extras().shaper.is_none();
-            // Culling keeps the source art of a Shaper group, which paints nothing.
-            let members =
-                children.iter().skip(usize::from((painted_results || work.letters.get()) && n.extras().shaper.is_some())).fold(None, |acc, c| {
-                    let bounds = if can_ignore_clear && c.opacity <= 0.0 { effects::measuring_effects(|| member(c)) } else { member(c) };
-                    craft_geom::union_opt(acc, bounds)
-                });
+            let members = children.iter().skip(work.originals_left_out(n)).fold(None, |acc, c| {
+                let bounds = if can_ignore_clear && c.opacity <= 0.0 { effects::measuring_effects(|| member(c)) } else { member(c) };
+                craft_geom::union_opt(acc, bounds)
+            });
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
             // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
             // and a placed document's file art can reach past its box.

@@ -1526,6 +1526,8 @@ struct OutputFileStamp {
     created: Option<std::time::SystemTime>,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    identity: Option<vectorcraft_doc::source::FileId>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1540,6 +1542,8 @@ fn output_file_stamp(path: &str) -> Option<OutputFileStamp> {
             use std::os::unix::fs::MetadataExt;
             (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
         },
+        #[cfg(windows)]
+        identity: vectorcraft_doc::source::file_id(std::path::Path::new(path)),
     })
 }
 
@@ -8691,6 +8695,24 @@ mod tests {
         write(&path, b"old artwork");
         files.stamps.insert(path.clone(), output_file_stamp(&path));
         assert!(!files.changed(true), "restoring the old plate is not a content change");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_notices_a_file_that_replaces_one_of_its_size_and_times() {
+        let dir = Folder::new("output-replaced-file");
+        let (path, new) = (dir.file("black.eps"), dir.file("black.new"));
+        write(&path, b"old artwork");
+        write(&new, b"new artwork");
+        let ((), files) = OutputFiles::capture(|| watch_output_file(&path));
+        assert!(!files.changed(false));
+        let meta = std::fs::metadata(&path).unwrap();
+        let times = std::fs::FileTimes::new().set_modified(meta.modified().unwrap());
+        #[cfg(windows)]
+        let times = std::os::windows::fs::FileTimesExt::set_created(times, meta.created().unwrap());
+        std::fs::File::options().write(true).open(&new).unwrap().set_times(times).unwrap();
+        std::fs::rename(&new, &path).unwrap();
+        assert!(files.changed(false));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

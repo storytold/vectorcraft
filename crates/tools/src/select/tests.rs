@@ -2301,6 +2301,7 @@ fn hovering_labels_an_unselected_unfilled_shapes_center_without_selecting_it() {
     let inside = Point::new(125.0, 175.0);
     let press = tool.pointer(&cx, &ev(PointerKind::Down, inside.x, inside.y));
     assert!(press.is_empty(), "the interior away from the center is not a selection hit: {press:?}");
+    tool.pointer(&cx, &ev(PointerKind::Drag, inside.x + 10.0, inside.y + 10.0));
     assert!(matches!(tool.overlays(&cx).first(), Some(Overlay::SelectionMarquee { .. })), "the ordinary marquee still starts");
 }
 
@@ -2315,12 +2316,12 @@ fn a_press_on_an_unselected_unfilled_shapes_center_point_selects_and_drags_it() 
     let mut t = SelectionTool::default();
     let down = t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
     assert_eq!(down, vec![Action::Exec("select.set".into(), json!({ "ids": [id.0] }))]);
-    assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::SelectionMarquee { .. })), "no marquee starts");
 
     let mut picked = Selection::default();
     picked.add(id);
     let c = cx(&d, &picked, &p);
     let drag = t.pointer(&c, &ev(PointerKind::Drag, 190.0, 170.0));
+    assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::SelectionMarquee { .. })), "no marquee starts");
     assert!(drag.iter().any(|a| matches!(a, Action::Preview(_, v) if v["matrix"][4] == 40.0 && v["matrix"][5] == 20.0)), "{drag:?}");
 }
 
@@ -2336,6 +2337,7 @@ fn a_shape_without_a_shown_center_keeps_the_marquee_at_its_center() {
         let c = cx(d, &selection, &p);
         let mut t = SelectionTool::default();
         let down = t.pointer(&c, &PointerEvent { mods, ..ev(PointerKind::Down, at.x, at.y) });
+        t.pointer(&c, &PointerEvent { mods, ..ev(PointerKind::Drag, at.x + 10.0, at.y + 10.0) });
         down.is_empty() && matches!(t.overlays(&c).first(), Some(Overlay::SelectionMarquee { .. }))
     };
     let center = Point::new(150.0, 150.0);
@@ -4021,6 +4023,72 @@ fn marquee_rules_and_feedback_agree() {
             assert!(!tool.overlays(&c).iter().any(|o| matches!(o, Overlay::SelectionMarquee { .. })));
         }
     }
+}
+
+/// A press shows no marquee, and so no rule label, until the pointer has gone past the drag
+/// threshold in either direction. The marquee then stays for the rest of the drag, also near the
+/// press, where the release still counts as a click. The next press starts without one again.
+#[test]
+fn a_marquee_shows_only_once_the_drag_passes_the_threshold() {
+    let (d, _) = doc_with_rect();
+    let (s, paint) = (Selection::default(), paint());
+    let shown = |t: &SelectionTool, c: &ToolContext| {
+        t.overlays(c).iter().find_map(|o| if let Overlay::SelectionMarquee { rect, .. } = o { Some(*rect) } else { None })
+    };
+    let none = vec![Action::Exec("select.none".into(), json!({}))];
+    // The threshold is a distance on the screen.
+    for zoom in [0.5, 1.0, 4.0] {
+        let c = ToolContext { zoom, ..cx(&d, &s, &paint) };
+        let at = |kind, x: f64, y: f64| ev(kind, 20.0 + x / zoom, 20.0 + y / zoom);
+        for far in [(10.0, 0.0), (0.0, -10.0), (10.0, 10.0)] {
+            let mut t = SelectionTool::default();
+            t.pointer(&c, &at(PointerKind::Down, 0.0, 0.0));
+            assert_eq!(shown(&t, &c), None, "zoom {zoom}: the press");
+            // Less than 3 pixels wide and high, though the pointer is more than 3 pixels away.
+            t.pointer(&c, &at(PointerKind::Drag, 2.5, 2.5));
+            assert_eq!(shown(&t, &c), None, "zoom {zoom}: a small move");
+            assert_eq!(t.pointer(&c, &at(PointerKind::Up, 2.5, 2.5)), none, "zoom {zoom}: a click");
+
+            t.pointer(&c, &at(PointerKind::Down, 0.0, 0.0));
+            for (x, y) in [far, (1.0, 1.0)] {
+                t.pointer(&c, &at(PointerKind::Drag, x, y));
+                let rect = Rect::from_points(at(PointerKind::Down, 0.0, 0.0).pos, at(PointerKind::Drag, x, y).pos);
+                assert_eq!(shown(&t, &c), Some(rect), "zoom {zoom}: the drag at ({x}, {y})");
+            }
+            assert_eq!(t.pointer(&c, &at(PointerKind::Up, 1.0, 1.0)), none, "zoom {zoom}: back at the press");
+            t.pointer(&c, &at(PointerKind::Down, 0.0, 0.0));
+            assert_eq!(shown(&t, &c), None, "zoom {zoom}: the next press");
+        }
+        // From exactly 3 pixels on, the marquee shows and the release selects by it.
+        let mut t = SelectionTool::default();
+        t.pointer(&c, &at(PointerKind::Down, 0.0, 0.0));
+        t.pointer(&c, &at(PointerKind::Drag, 3.0, 0.0));
+        assert!(shown(&t, &c).is_some_and(|r| r.width() == 3.0 / zoom), "zoom {zoom}: at the threshold");
+        let out = t.pointer(&c, &at(PointerKind::Up, 3.0, 0.0));
+        assert_eq!(out, vec![Action::Exec("select.set".into(), json!({ "ids": [] }))], "zoom {zoom}: not a click");
+    }
+}
+
+/// E pressed before the pointer moves switches the rule, and the marquee shows that rule once the
+/// drag starts.
+#[test]
+fn e_before_the_drag_sets_the_rule_the_marquee_shows() {
+    let (d, _) = doc_with_rect();
+    let (s, paint) = (Selection::default(), paint());
+    let c = cx(&d, &s, &paint);
+    let marquees = |t: &SelectionTool| -> Vec<bool> {
+        t.overlays(&c).iter().filter_map(|o| if let Overlay::SelectionMarquee { enclosed, .. } = o { Some(*enclosed) } else { None }).collect()
+    };
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Down, 50.0, 50.0));
+    let e = ToolKey::Letter('e');
+    assert!(t.claims_key(&c, e));
+    assert!(t.key(&c, e, Mods::default()).is_empty());
+    assert_eq!(marquees(&t), Vec::<bool>::new(), "no marquee before the drag");
+    t.pointer(&c, &ev(PointerKind::Drag, 150.0, 150.0));
+    assert_eq!(marquees(&t), vec![true], "only what lies inside");
+    let out = t.pointer(&c, &ev(PointerKind::Up, 150.0, 150.0));
+    assert_eq!(out, vec![Action::Exec("select.set".into(), json!({ "ids": [] }))], "the rect is not all inside");
 }
 
 /// Screen direction survives view rotation; near the press's x position, the last mode is kept.

@@ -1090,7 +1090,7 @@ fn sync_theme(app: &mut VectorcraftApp, d: &mut Fields) {
     let colors = match app.session.execute("recolor.pickTheme", &params) {
         Ok(r) => {
             if r["clipWorkLimited"].as_bool() == Some(true) {
-                app.status(crate::i18n::msg(tl!("Color theme is incomplete because checking the clipping paths takes too much work")));
+                app.status("Color theme is incomplete because checking the clipping paths takes too much work");
             }
             r["colors"].as_array().map(|a| a.iter().filter_map(color_value).collect::<Vec<_>>()).unwrap_or_default()
         }
