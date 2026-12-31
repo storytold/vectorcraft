@@ -27678,8 +27678,10 @@ reads the options of the Image Trace object and leaves those of the image. These
 An envelope, blend, Repeat, Repeater, Intertwine group, Live Paint group or compound path made of wrap objects takes
 their text wrap options when every shown object it is made of has the same ones, and area type wraps around it instead
 of them. When the options differ, or one of the objects has none, the new object has no text wrap and the objects in it
-keep theirs. Release gives the object's options to every shown object it gives back, with any change made to them since;
-when it has none, those objects have the ones they kept. `object.textWrap.release` on an object that has a text wrap
+keep theirs. Guides, and objects that hold only guides, do not count when there is artwork too: a compound path made of a
+shape with a text wrap and a guide without one has the text wrap of the shape. Release gives the object's options to every
+shown object it gives back, with any change made to them since; when it has none, those objects have the ones they kept. A
+guide among artwork keeps its own options, or none, when it is released, ungrouped, moved out or copied out. `object.textWrap.release` on an object that has a text wrap
 takes the options off the shown objects in it too, and off those in a live object or compound path among these. Hidden
 objects, the faces and edges of a Live Paint group, and what a plain group in it holds, keep their own options. An object moved out of it in the Layers panel,
 copied out of it, or put in a new group or live object outside it, takes its options, unless the object already has
@@ -27733,7 +27735,7 @@ of the layers, which is separate from the limit of the stored art. These rules a
 `object.ungroup`, `addon.cleanup.deepUngroup`, `addon.cleanup.releaseAll`, `layer.releaseToLayers` and `shaper.release`
 give the text wrap options of a group to the shown objects it held, so the lines of the type below stay where they were.
 The group's options replace those that a member has, because type uses the options of the outermost object; when the
-group has none, the members keep theirs. With Invert Wrap on, each object holds the type inside it, so two objects that
+group has none, the members keep theirs. A guide among artwork keeps its own. With Invert Wrap on, each object holds the type inside it, so two objects that
 lie apart leave the type no room. Type wraps around the clipping path of a clip group, so that path has the group's
 options and the art it clipped has none; when the path is hidden, the objects keep the options they have. The lines
 below can move in three more cases. With a negative offset and without Invert Wrap, type runs into the area of a whole

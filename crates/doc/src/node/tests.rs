@@ -2444,6 +2444,47 @@ fn guides_do_not_count_for_shared_text_wrap() {
     }
 }
 
+/// A guide among artwork keeps its own text wrap options, or none, when the object that holds both gives its
+/// options to what it is made of. A guide in an object that holds only guides takes them.
+#[test]
+fn an_object_gives_its_text_wrap_to_a_guide_only_when_it_holds_only_guides() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    for options in [None, Some(own)] {
+        let guide = as_guide(wrap_squares(3, 1, options).remove(0));
+        let square = wrap_squares(2, 1, None).remove(0);
+        for (children, want) in [(vec![square, guide.clone()], vec![Some(wrap), options]), (vec![guide], vec![Some(wrap)])] {
+            let live = Node::new(NodeId(1), NodeKind::Intertwine { children: children.clone() });
+            for mut holder in [live, Node::group(NodeId(1), children.clone())] {
+                holder.extras_mut().wrap = Some(wrap);
+                let name = format!("the guide has {options:?} in {:?}", holder.kind);
+                let wraps = |parts: &[Arc<Node>]| parts.iter().map(|n| n.extras().wrap).collect::<Vec<_>>();
+                assert_eq!(wraps(&holder.members_with_text_wrap()), want, "{name}");
+                assert_eq!(wraps(&holder.parts_with_text_wrap(children.clone())), want, "{name}");
+                let mut released: Vec<Node> = children.iter().map(|c| Node::clone(c)).collect();
+                holder.give_text_wrap(&mut released);
+                assert_eq!(released.iter().map(|n| n.extras().wrap).collect::<Vec<_>>(), want, "{name}");
+                let gives: Vec<bool> = children.iter().map(|c| holder.gives_text_wrap_to(c)).collect();
+                assert_eq!(gives, want.iter().map(|w| *w == Some(wrap)).collect::<Vec<_>>(), "{name}");
+            }
+        }
+    }
+}
+
+/// A guide in a group whose artwork is hidden, as the paths of a Live Paint group are, keeps its own text
+/// wrap options when it leaves with that artwork.
+#[test]
+fn a_guide_keeps_its_text_wrap_beside_artwork_that_was_hidden() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    let guide = as_guide(wrap_squares(3, 1, Some(own)).remove(0));
+    let square = wrap_squares(2, 1, None).remove(0);
+    let mut sources = Node::group(NodeId(4), vec![square.clone()]);
+    sources.visible = false;
+    let mut group = Node::group(NodeId(1), vec![Arc::new(sources), guide.clone()]);
+    group.extras_mut().wrap = Some(wrap);
+    let parts = group.parts_with_text_wrap(vec![square, guide]);
+    assert_eq!(parts.iter().map(|n| n.extras().wrap).collect::<Vec<_>>(), [Some(wrap), Some(own)]);
+}
+
 /// Objects with outlines past the limit together, larger than the live object's, keep their text wrap
 /// options in it, and it gives them none when it has options of its own. An object combined from
 /// others goes without theirs when its outline is past the limit and larger than theirs together.

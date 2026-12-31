@@ -1372,7 +1372,7 @@ impl Document {
         if let NodeKind::Text(t) = &mut n.kind
             && t.first_para_continues
         {
-            t.first_para_continues = false;
+            t.set_first_para_continues(false);
             t.cached_bounds = None;
             t.cached_baselines.clear();
             t.cached_ink = None;
@@ -1437,6 +1437,7 @@ fn keep_continued_paragraphs(from: &Node, copy: &mut Node) {
         && from.first_para_continues
     {
         copy.first_para_continues = true;
+        copy.first_para_lead = from.first_para_lead;
         copy.cached_bounds = from.cached_bounds;
         copy.cached_baselines.clone_from(&from.cached_baselines);
         copy.cached_ink = from.cached_ink;

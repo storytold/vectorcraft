@@ -797,12 +797,37 @@ impl Node {
         n
     }
 
-    /// Give the shown objects of `objects`, which take the place of this live object, compound path
-    /// or compound shape, its text wrap options ([`Self::text_wrap_to_give`]). They keep their own
-    /// when it has none to give. The boundary of a Repeater gets none.
+    /// Whether `n`, which leaves this object, takes its text wrap options when it has some to give: a shown
+    /// object does. A guide, or an object that holds only guides, takes them only from an object that holds
+    /// only guides too, and else keeps what it has.
+    pub fn gives_text_wrap_to(&self, n: &Node) -> bool {
+        counts_for_wrap(n, false) || n.visible && self.holds_only_guides()
+    }
+
+    /// `parts`, which leave this object together, each with its text wrap options
+    /// ([`Self::text_wrap_to_give`]) when it takes them ([`Self::gives_text_wrap_to`]), else as it is. A
+    /// guide beside artwork in `parts` does not take them, also when that was hidden in this object, as the
+    /// paths of a Live Paint group are.
+    pub fn parts_with_text_wrap(&self, mut parts: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+        if let Some(wrap) = self.text_wrap_to_give(parts.iter().map(Arc::as_ref)) {
+            let guides = shows_only_guides(&parts) && self.holds_only_guides();
+            for n in parts.iter_mut().filter(|n| counts_for_wrap(n, guides)) {
+                Arc::make_mut(n).extras_mut().wrap = Some(wrap);
+            }
+        }
+        parts
+    }
+
+    /// Give the objects of `objects`, which take the place of this live object, compound path or compound
+    /// shape, its text wrap options ([`Self::text_wrap_to_give`]) when they take them
+    /// ([`Self::gives_text_wrap_to`]). They keep their own when it has none to give. The boundary of a
+    /// Repeater gets none.
     pub fn give_text_wrap(&self, objects: &mut [Node]) {
-        let boundary = self.repeater_boundary();
-        let takes = |n: &Node| n.visible && Some(n.id) != boundary;
+        if self.extras().wrap.is_none() {
+            return;
+        }
+        let (boundary, guides) = (self.repeater_boundary(), self.holds_only_guides());
+        let takes = |n: &Node| counts_for_wrap(n, guides) && Some(n.id) != boundary;
         if let Some(wrap) = self.text_wrap_to_give(objects.iter().filter(|n| takes(n))) {
             for n in objects.iter_mut().filter(|n| takes(n)) {
                 n.extras_mut().wrap = Some(wrap);
@@ -812,33 +837,37 @@ impl Node {
 
     /// The members of this group or compound path, bottom first, each with whether it takes the text
     /// wrap options of the group: type wraps around the clipping path of a clip group, so only that
-    /// takes them.
+    /// takes them. In any other group, the guides take them only when it holds nothing else.
     fn members_by_text_wrap(&self) -> impl Iterator<Item = (bool, &Arc<Node>)> {
         let clip = self.clipping_path_index();
-        self.children().into_iter().flatten().enumerate().map(move |(i, c)| (clip.is_none_or(|clip| clip == i), c))
+        let guides = clip.is_none() && self.holds_only_guides();
+        let takes = move |i: usize, c: &Node| clip.map_or_else(|| guides || !c.holds_only_guides(), |clip| clip == i);
+        self.children().into_iter().flatten().enumerate().map(move |(i, c)| (takes(i, c), c))
     }
 
     /// The text wrap options this group or compound path gives its shown members when they take its
     /// place ([`Self::text_wrap_to_give`]). A clip group gives them to its clipping path, and has none to
     /// give when that is hidden.
     pub fn text_wrap_for_members(&self) -> Option<crate::TextWrap> {
+        self.extras().wrap?;
         let taking = || self.members_by_text_wrap().filter(|(takes, _)| *takes).map(|(_, n)| &**n);
         self.text_wrap_to_give(taking()).filter(|_| taking().any(|n| n.visible))
     }
 
     /// The members of this group or compound path as they are when they take its place: the shown ones
-    /// have its text wrap options, also in place of their own, so type goes on wrapping around them. In a
-    /// clip group only the clipping path has the options, and the shown art it clipped has none. The
-    /// members are as they were when it has none to give ([`Self::text_wrap_for_members`]). They stay in
-    /// their stacking order.
+    /// have its text wrap options, also in place of their own, so type goes on wrapping around them. A guide
+    /// among artwork keeps its own. In a clip group only the clipping path has the options, and the shown art
+    /// it clipped has none. The members are as they were when it has none to give
+    /// ([`Self::text_wrap_for_members`]). They stay in their stacking order.
     pub fn members_with_text_wrap(&self) -> Vec<Arc<Node>> {
         let Some(wrap) = self.text_wrap_for_members() else { return self.children().cloned().unwrap_or_default() };
+        let clips = self.clipping_path_index().is_some();
         let given = |(takes, n): (bool, &Arc<Node>)| {
             if takes {
                 return Self::with_text_wrap(n, Some(wrap));
             }
             let mut n = Arc::clone(n);
-            if n.shows_text_wrap() {
+            if clips && n.shows_text_wrap() {
                 Arc::make_mut(&mut n).clear_shown_text_wrap();
             }
             n

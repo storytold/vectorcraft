@@ -2382,6 +2382,38 @@ fn a_continued_frame_carries_the_character_a_repeat_mark_stands_for() {
     assert_eq!(tb.first_para_lead, vectorcraft_text::repeat_base(&ta.plain_text()));
 }
 
+/// A frame taken out of its thread starts its paragraph, without the character a repeat mark there stood
+/// for. So does type in no thread that a file gives only that character.
+#[test]
+fn a_frame_that_leaves_its_thread_has_no_repeat_mark_character() {
+    for command in ["text.thread.remove", "text.thread.releaseSelection", "edit.duplicate", "open"] {
+        let (mut s, a, b) = setup();
+        s.execute("text.thread.create", &json!({})).unwrap();
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let Some(NodeKind::Text(t)) = d.node_mut(NodeId(b)).map(|n| &mut n.kind) else { panic!("not text") };
+        assert!(t.first_para_continues);
+        t.first_para_lead = Some('時');
+        let mut left = b;
+        if command == "open" {
+            t.first_para_continues = false;
+            d.text_threads.clear();
+            s = Session::new();
+            s.add_document(d, None);
+        } else {
+            s.doc_mut().unwrap().doc = std::sync::Arc::new(d);
+            let ids = if command == "text.thread.remove" { vec![a, b] } else { vec![b] };
+            s.execute("select.set", &json!({ "ids": ids })).unwrap();
+            if command == "edit.duplicate" {
+                left = s.execute(command, &json!({"dx": 200})).unwrap()["ids"][0].as_u64().unwrap();
+            } else {
+                s.execute(command, &json!({})).unwrap();
+            }
+        }
+        let t = text_of(&s.doc().unwrap().doc, NodeId(left)).unwrap();
+        assert_eq!((t.first_para_continues, t.first_para_lead), (false, None), "{command}");
+    }
+}
+
 /// Two threaded frames of hyphenated Greek that hold `texts`, each as wide as `λέγον-` and two lines
 /// high.
 fn greek_thread(texts: [&str; 2]) -> (Session, [u64; 2]) {

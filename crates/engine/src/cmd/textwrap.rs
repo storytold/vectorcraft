@@ -326,7 +326,7 @@ pub(crate) fn stands_in_for_children(n: &Node) -> bool {
 /// from container `from` to container `to` (`None`: into no container of the document), before or
 /// after the move: those of the innermost live object or compound path it leaves that has some,
 /// looking out from `from` as far as the first plain group, layer or hidden object. The boundary of a
-/// Repeater takes none.
+/// Repeater takes none, and neither does a guide that leaves artwork ([`Node::gives_text_wrap_to`]).
 pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<TextWrap> {
     wrap_to_take_along_among(d, id, from, to, &mut HashMap::new())
 }
@@ -389,7 +389,11 @@ pub(crate) fn wrap_holder_left(d: &Document, id: NodeId, from: NodeId, to: Optio
                 return None;
             }
             if holder.extras().wrap.is_some() {
-                return Some(holder);
+                // The paths of a Live Paint group are artwork beside a guide drawn in it, also while its faces
+                // and edges are hidden.
+                let paints_art = || is_live_paint(holder) && sources(holder).is_some_and(|s| !s.holds_only_guides());
+                let takes = |n: &&Node| holder.gives_text_wrap_to(n) && !(n.holds_only_guides() && paints_art());
+                return d.node(id).filter(takes).map(|_| holder);
             }
             // Type does not wrap around what a hidden object holds, so the options of an object around
             // that one do not apply to it.

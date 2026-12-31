@@ -489,11 +489,16 @@ pub(super) fn fitted_frame(
 }
 
 /// Whether type `t` holds what only a frame of a thread has: a first paragraph that goes on from the frame
-/// before ([`TextObject::first_para_continues`]), numbered list paragraphs counted before it, or a first or
-/// last paragraph marked as polytonic Greek ([`TextObject::polytonic_ends`]). A copy in no thread has none
-/// of them.
+/// before ([`TextObject::first_para_continues`]) or the character a repeat mark there would stand for
+/// ([`TextObject::first_para_lead`]), numbered list paragraphs counted before it, or a first or last
+/// paragraph marked as polytonic Greek ([`TextObject::polytonic_ends`]). A copy in no thread has none of
+/// them.
 pub(super) fn holds_frame_state(t: &TextObject) -> bool {
-    t.first_para_continues || t.list_count != 0 || !t.list_level_counts.is_empty() || t.polytonic_ends != PolytonicEnds::default()
+    t.first_para_continues
+        || t.first_para_lead.is_some()
+        || t.list_count != 0
+        || !t.list_level_counts.is_empty()
+        || t.polytonic_ends != PolytonicEnds::default()
 }
 
 /// Type that is not a frame of a thread is a story of its own: its first paragraph starts in it, its
@@ -614,8 +619,7 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
 fn start_story(t: &mut TextObject) {
     t.list_count = 0;
     t.list_level_counts.clear();
-    t.first_para_continues = false;
-    t.first_para_lead = None;
+    t.set_first_para_continues(false);
     t.polytonic_ends = PolytonicEnds::default();
     t.cached_bounds = None;
     t.cached_baselines.clear();
@@ -1070,7 +1074,7 @@ pub(crate) fn leave_threads(d: &mut Document, was: &[(NodeId, TextObject)]) {
         if text_of(d, id).is_some_and(|t| t.first_para_continues != on || t.polytonic_ends != ends)
             && let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind)
         {
-            t.first_para_continues = on;
+            t.set_first_para_continues(on);
             t.polytonic_ends = ends;
             refresh_bounds(t);
         }
@@ -1175,7 +1179,7 @@ fn hold_story(d: &mut Document, id: NodeId, parts: &[&TextObject], continues: bo
     next.runs = vectorcraft_text::thread::story_placed(parts, was.xf);
     next.ruby = vectorcraft_text::thread::story_ruby(parts);
     next.set_paragraph_styles(vectorcraft_text::thread::story_paras(parts, &[]));
-    next.first_para_continues = continues;
+    next.set_first_para_continues(continues);
     let mut next = super::fileio::in_story_fonts(d, parts, was, next);
     refresh_bounds(&mut next);
     if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
@@ -1199,7 +1203,7 @@ fn empty_of_story<'a>(d: &mut Document, ids: impl IntoIterator<Item = &'a NodeId
         t.runs = vec![TextRun { text: String::new(), style, inline: None }];
         t.ruby.clear();
         t.set_all_paras(para.clone());
-        t.first_para_continues = false;
+        t.set_first_para_continues(false);
         refresh_bounds(t);
     }
 }
@@ -1443,7 +1447,7 @@ pub(crate) fn set_threads(d: &mut Document, threads: &[Vec<NodeId>]) -> std::res
         if !d.text_threads.iter().any(|t| t.contains(id))
             && let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind)
         {
-            t.first_para_continues = false;
+            t.set_first_para_continues(false);
         }
         touch(d, *id);
     }
@@ -1497,7 +1501,7 @@ fn remove(s: &mut Session, _: &Value) -> Result<Value> {
             if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind)
                 && t.first_para_continues
             {
-                t.first_para_continues = false;
+                t.set_first_para_continues(false);
                 refresh_bounds(t);
             }
         }
@@ -1612,7 +1616,7 @@ fn set_neighbor(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(NodeKind::Text(t)) = tail.first().and_then(|f| d.node_mut(*f)).map(|n| &mut n.kind)
                 && t.first_para_continues
             {
-                t.first_para_continues = false;
+                t.set_first_para_continues(false);
                 refresh_bounds(t);
             }
             Ok(())
