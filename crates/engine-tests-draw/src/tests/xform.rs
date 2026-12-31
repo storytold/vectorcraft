@@ -3927,4 +3927,12 @@ fn setting_the_anchors_a_path_has_records_no_undo_step() {
     assert_eq!(plain.0, live.0 + 1);
     s.execute("path.setAnchors", &moved).unwrap();
     assert_eq!(state(&s), plain, "the plain path");
+    // Selected anchors the path does not have leave the selection all the same, and the path with the last one.
+    for (anchors, objects, left) in [(json!([[0, 1], [0, 99]]), 1, vec![(0, 1)]), (json!([[0, 99]]), 0, vec![])] {
+        s.execute("select.anchors", &json!({"id": id, "anchors": anchors})).unwrap();
+        s.execute("path.setAnchors", &moved).unwrap();
+        let sel = &s.doc().unwrap().selection;
+        assert_eq!((sel.objects.len(), sel.anchors.values().flatten().copied().collect::<Vec<_>>()), (objects, left), "{anchors}");
+        assert_eq!(state(&s), plain, "{anchors}");
+    }
 }

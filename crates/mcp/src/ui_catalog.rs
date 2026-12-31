@@ -938,7 +938,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "view.smartGuides.rotationCtrlAxisLock",
         "Ctrl Locks the Rotation Line to an Axis",
         "",
-        "{} toggle Smart Guides › Ctrl Locks the Rotation Line to an Axis (the rotationCtrlAxisLock preference); it has no effect while view.smartGuides is off → true when on",
+        "{} toggle Smart Guides › Ctrl Locks the Rotation Line to an Axis (the rotationCtrlAxisLock preference); it has no effect while view.smartGuides or view.allowSnapping is off or view.pixelPreview is on → true when on",
     ),
     (
         "view.smartGuides.rotationTickStep",

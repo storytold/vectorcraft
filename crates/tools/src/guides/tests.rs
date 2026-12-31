@@ -3125,6 +3125,88 @@ fn a_drawn_point_names_the_object_it_landed_on() {
     }
 }
 
+/// Where a path's anchor lies on the artboard's center, the center gives the snap, so the point names no
+/// object, also when Shift slides it there. Snap to Point alone snaps to the anchor and names its path.
+#[test]
+fn a_point_on_the_artboards_center_names_no_path_that_ends_there() {
+    let center = Point::new(250.0, 250.0);
+    let (d, path) = with_path(Document::new(500.0, 500.0), craft_geom::shapes::line(center, Point::new(330.0, 290.0)));
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let anchors = ToolContext { smart_guides: false, ..c };
+    let level = Leave::segment(&c, Point::new(40.0, 250.0), true);
+    for (c, at, from, want) in [
+        (&c, Point::new(251.0, 251.0), None, None),
+        (&c, Point::new(248.0, 251.0), Some(&level), None),
+        (&anchors, Point::new(251.0, 251.0), None, Some(path)),
+    ] {
+        let mut snap = DrawSnap::default();
+        let q = snap.hover(c, at, &[], from);
+        assert!(q.distance(center) < 1e-9, "{q:?}");
+        assert_eq!(snap.hover_object(c, at).map(|h| h.id), want, "at {at:?}");
+    }
+}
+
+/// The landed point counts only while the pointer, the document and the snap settings are those of the
+/// hover, also where it landed on no object.
+#[test]
+fn a_landed_point_counts_only_for_the_hover_that_gave_it() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let (at, center) = (Point::new(251.0, 251.0), Point::new(250.0, 250.0));
+    let mut snap = DrawSnap::default();
+    assert_eq!(snap.landed(&c, at), None);
+    snap.hover(&c, at, &[], None);
+    assert_eq!((snap.landed(&c, at), snap.hover_object(&c, at)), (Some(center), None));
+    assert_eq!(snap.landed(&c, Point::new(253.0, 251.0)), None, "the pointer moved");
+    assert_eq!(snap.landed(&ToolContext { revision: (0, 1), ..c }, at), None, "the document changed");
+    assert_eq!(snap.landed(&ToolContext { snap_to_pixel: true, ..c }, at), None, "a snap setting changed");
+    snap.drag(&c, at, None);
+    assert_eq!(snap.landed(&c, at), None, "a drag");
+    snap.press(&c, at, &[], None);
+    assert_eq!(snap.landed(&c, at), Some(center), "a press");
+    snap.clear();
+    assert_eq!(snap.landed(&c, at), None, "cleared");
+}
+
+/// Current targets that hold all the art near a point rule out an anchor or a segment there. Others rule
+/// out none.
+#[test]
+fn only_current_and_complete_targets_rule_out_an_anchor() {
+    let (d, rect) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let (near, away) = (Point::new(203.0, 97.0), Point::new(320.0, 330.0));
+    let mut snap = DrawSnap::default();
+    assert!(snap.may_have_anchor_near(&c, away, 5.0), "no targets yet");
+    snap.hover(&c, away, &[], None);
+    let side = Point::new(203.0, 130.0);
+    assert_eq!([near, side, away].map(|q| snap.may_have_anchor_near(&c, q, 5.0)), [true, false, false]);
+    assert_eq!([near, side, away].map(|q| snap.may_have_segment_near(&c, q, 5.0, |_| true)), [true, true, false]);
+    assert!(!snap.may_have_segment_near(&c, side, 5.0, |id| id != rect), "a path that does not count");
+    let anchors = ToolContext { smart_guides: false, ..c };
+    let mut to_point = DrawSnap::default();
+    to_point.hover(&anchors, away, &[], None);
+    assert!(!to_point.may_have_anchor_near(&anchors, away, 5.0));
+    assert!(to_point.may_have_segment_near(&anchors, away, 5.0, |_| true), "Snap to Point gathers no segments");
+    let (many, _) = doc_with_rect_over_many_anchors();
+    let crowded = ToolContext { doc: &many, ..c };
+    let mut cut = DrawSnap::default();
+    cut.hover(&crowded, Point::new(20.0, 480.0), &[], None);
+    assert!(cut.may_have_anchor_near(&crowded, Point::new(20.0, 480.0), 5.0), "more anchors than the targets hold");
+    // Art just outside the window gives no targets.
+    let window = ToolContext { screen: turned_view(0.0), ..c };
+    snap.hover(&window, away, &[], None);
+    let edge = Point::new(2.0, 330.0);
+    assert_eq!([edge, away].map(|q| snap.may_have_anchor_near(&window, q, 5.0)), [true, false], "by the window's edge");
+    snap.hover(&c, away, &[], None);
+    assert!(snap.may_have_anchor_near(&ToolContext { revision: (0, 1), ..c }, away, 5.0), "another revision");
+    let scoped = ToolContext { snap_scope: SnapScope { artboard: None, isolated: Some(rect) }, ..c };
+    snap.hover(&scoped, away, &[], None);
+    assert!(snap.may_have_anchor_near(&scoped, away, 5.0), "a limited scope");
+}
+
 #[test]
 fn hiding_a_guide_preserves_the_visible_paths_snap_owners() {
     let shared = Point::new(300.0, 100.0);

@@ -287,7 +287,10 @@ impl Session {
         {
             self.restore_font_selection_after_failed_history_poll(poll);
         }
-        if let Some((uid, doc, picks)) = points_before {
+        // Each step of a batch that ran has unpicked what it renumbered itself, and the steps together say less: a
+        // point moved to where another one was looks like that one.
+        let steps_checked = id == "command.batch" && r.is_ok() && !self.previewing;
+        if let Some((uid, doc, picks)) = points_before.filter(|_| !steps_checked) {
             for (slot, picked) in picks.into_iter().enumerate() {
                 if let Some(picked) = picked {
                     self.keep_valid_mesh_picks(uid, &doc, picked, r.is_err(), slot);

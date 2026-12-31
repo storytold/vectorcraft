@@ -615,6 +615,42 @@ fn optical_center_uses_bounds_when_scatter_spacing_places_no_copy() {
     }
 }
 
+/// The strokes of a compound path follow its hidden members too, so a scatter copy that only a hidden
+/// member has the length for still draws, and the optical center counts.
+#[test]
+fn optical_center_counts_a_scatter_copy_on_a_hidden_compound_member() {
+    use craft_geom::{Point, Rect, shapes};
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    let place = |hidden: bool| {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+        run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let art = Node::path(NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        // The first copy sits 50 pt along: past the end of the 34 pt hole, and on the 258 pt triangle.
+        let brush = Brush { name: "Wide".into(), kind: BrushKind::Scatter(Scatter { art, spacing: (1000.0, 1000.0), ..Default::default() }) };
+        vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[brush]);
+        let triangle = id(run(&mut s, "path.create", json!({"d": "M0 0 V90 L60 0 Z"})));
+        let hole = id(run(&mut s, "path.create", json!({"d": "M5 5 V15 L15 5 Z"})));
+        run(&mut s, "select.set", json!({"ids": [triangle.0, hole.0]}));
+        let compound = id(run(&mut s, "object.compoundPath.make", json!({})));
+        let NodeKind::Compound { children, .. } = &mut node_mut(&mut s, compound).kind else { panic!("expected a compound path") };
+        let long = children.iter_mut().max_by(|a, b| a.geometric_bounds().unwrap().area().total_cmp(&b.geometric_bounds().unwrap().area()));
+        Arc::make_mut(long.unwrap()).visible = !hidden;
+        let node = node_mut(&mut s, compound);
+        node.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        node.appearance.stroke_mut().unwrap().brush = Some("Wide".into());
+        run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard", "bounds": "geometric"}));
+        em(&s, compound).center()
+    };
+    let (shown, hidden) = (place(false), place(true));
+    assert!(shown.distance(Point::new(300.0, 300.0)) > 1.0, "{shown:?}");
+    assert!(hidden.distance(shown) < 1e-6, "{hidden:?} is not {shown:?}");
+}
+
 #[test]
 fn optical_center_uses_bounds_for_sparse_scatter_with_an_effect_on_an_unpainted_fill() {
     use craft_geom::{Point, shapes};

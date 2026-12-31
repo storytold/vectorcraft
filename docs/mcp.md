@@ -7543,8 +7543,9 @@ through `$`:
   artboards, an assigned `printArea` prints the artboards an assigned `artboardRange` names, or each artboard without
   a range. With one of `horizontalScale` and `verticalScale` assigned, the other keeps its value in the settings
   `print` starts from. A scale assigned without `tiling` keeps the tiling of those settings, and otherwise prints at a
-  custom scale. With no scale or tiling assigned, `fitToPage = false` clears a base fit mode and preserves
-  other base scaling modes. An assigned `position` places an untiled job even when the base settings hold a placed
+  custom scale. A scale assigned with a `tiling` of full pages or imageable areas prints that tiling at the scale,
+  and one assigned with `PrintTiling.TILESINGLEFULLPAGE` prints at a custom scale. With no scale or tiling
+  assigned, `fitToPage = false` clears a base fit mode and preserves other base scaling modes. An assigned `position` places an untiled job even when the base settings hold a placed
   Print Tiling origin; the saved settings keep that origin. `print` throws before anything is written when an assigned `artboardRange` names an
   artboard the document does not have, also with `printAllArtboards` true, when `printPreset` or `flattenerPreset`
   is not a preset's name (any case), when `colorManagementOptions.name` is not an RGB or CMYK profile's name (any
@@ -21382,11 +21383,11 @@ params opens the dialog that asks for the step, and while `rotationAngleTicks` i
   still turns in the steps of `rotationShiftStep`. Off, a rotation drag shows no ticks and does not snap to them. A
   value other than `true` or `false` (a boolean or that string) is refused. With the Selection tool, Cmd/Ctrl pressed
   during the drag turns the snapping off as it does for a scale.
-- `rotationCtrlAxisLock` (Ctrl Locks the Rotation Line to an Axis, off by default): with Smart Guides on and this on,
-  holding Ctrl while dragging with the Rotate tool locks the line from the reference point to the pointer to the
-  nearest horizontal or vertical direction of the page, and the selection turns with it. On Windows and Linux, while
-  this option and Smart Guides are on, Ctrl with the Rotate tool locks the line and does not borrow the selection
-  tool. It takes precedence over Shift and over the angle ticks of `rotationAngleTicks` and the level guides of
+- `rotationCtrlAxisLock` (Ctrl Locks the Rotation Line to an Axis, off by default): with this, Smart Guides and
+  `allowSnapping` on and Pixel Preview off, holding Ctrl while dragging with the Rotate tool locks the line from the
+  reference point to the pointer to the nearest horizontal or vertical direction of the page, and the selection turns
+  with it. On Windows and Linux, under the same conditions, Ctrl with the Rotate tool locks the line and does not
+  borrow the selection tool. It takes precedence over Shift and over the angle ticks of `rotationAngleTicks` and the level guides of
   `rotationLevelGuides`. It applies to the Rotate tool alone, not to a bounding-box rotation with the Selection tool
   or to Free Transform. With this off, Ctrl does not change the rotation and Shift keeps its steps of
   `rotationShiftStep`. A value other than `true` or `false` (a boolean or that string) is refused.

@@ -51,7 +51,6 @@ impl Kind {
 /// guides).
 #[derive(Clone)]
 pub(super) struct GuideObjects {
-    point_owners: HashSet<NodeId>,
     points: Copies<PointKey>,
     xs: Copies<LineKey>,
     ys: Copies<LineKey>,
@@ -152,14 +151,18 @@ pub struct Targets {
     /// Smart Guides › Snap to Last Location: a move goes back to where it began when it comes near
     /// ([`Self::snap_back`]). Set only for moving the selection itself ([`Self::for_move`]).
     pub(super) last_location: bool,
+    /// Whether [`BUDGET`] ran out while the art's anchors and segments were gathered, so that some can
+    /// be missing.
+    pub(super) cut_short: bool,
     /// Owners of points, path segments, and box sides.
     pub(super) owners: Option<Box<TargetOwners>>,
 }
 
-/// Points are sorted by x. Segments and sides hold ordered index ranges into their target lists.
+/// Points hold the owner of each target point, in the same order; none for a point of an artboard, a
+/// bleed or a slice. Segments and sides hold ordered index ranges into their target lists.
 #[derive(Clone, Default)]
 pub(super) struct TargetOwners {
-    points: Vec<(Point, Kind, NodeId)>,
+    points: Vec<Option<NodeId>>,
     segments: Vec<(Range<usize>, NodeId)>,
     sides: Vec<(Range<usize>, NodeId)>,
 }
@@ -1006,16 +1009,21 @@ impl Targets {
         if let Some(at) = moved_target {
             self.push_anchor(at);
         }
+        self.cut_short |= anchors == 0 || (segments && segment_budget == 0);
     }
 
     /// Sort the targets so that [`within`] finds those near a point by bisection: the anchors
     /// and centres by x, the lines by where they run. Every constructor ends with it (the sort
     /// is stable: of targets alike, the first gathered still wins).
     fn index(mut self) -> Self {
-        self.points.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
         if let Some(owners) = &mut self.owners {
-            owners.points.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+            owners.points.resize(self.points.len(), None);
+            // The same stable sort as the points' own keeps each owner with its point.
+            let mut owned: Vec<(f64, Option<NodeId>)> = self.points.iter().map(|(p, _)| p.x).zip(owners.points.drain(..)).collect();
+            owned.sort_by(|a, b| a.0.total_cmp(&b.0));
+            owners.points = owned.into_iter().map(|(_, id)| id).collect();
         }
+        self.points.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
         self.xs.sort_by(|a, b| a.0.total_cmp(&b.0));
         self.ys.sort_by(|a, b| a.0.total_cmp(&b.0));
         self
@@ -1027,7 +1035,9 @@ impl Targets {
             return;
         }
         let owners = self.owners.get_or_insert_with(Box::default);
-        owners.points.extend(self.points[points..].iter().map(|&(p, kind)| (p, kind, id)));
+        // The points gathered since the last owner have none.
+        owners.points.resize(points, None);
+        owners.points.resize(self.points.len(), Some(id));
         if segments < self.segments.len() {
             owners.segments.push((segments..self.segments.len(), id));
         }
@@ -1594,10 +1604,10 @@ impl Targets {
                 from_guides.push((n.id, [points..t.points.len(), xs..t.xs.len(), ys..t.ys.len(), segments..t.segments.len(), sides..t.sides.len()]));
             }
         });
+        t.cut_short = [art_budgets.0, guide_budgets.0].into_iter().any(|(anchors, segments, pieces)| anchors == 0 || segments == 0 || pieces == 0);
         if !from_guides.is_empty() {
             let list = |k: usize| from_guides.iter().map(move |(_, r)| r[k].clone());
             t.guide_objects = Some(Box::new(GuideObjects {
-                point_owners: from_guides.iter().filter_map(|(id, r)| (!r[0].is_empty()).then_some(*id)).collect(),
                 points: copies(&t.points, list(0), point_key),
                 xs: copies(&t.xs, list(1), line_key),
                 ys: copies(&t.ys, list(2), line_key),
@@ -1608,11 +1618,20 @@ impl Targets {
         t.index()
     }
 
+    /// Of the points, only the anchors stay, each with its owner.
+    fn keep_anchors(&mut self) {
+        if let Some(owners) = &mut self.owners {
+            owners.points.resize(self.points.len(), None);
+            let mut kinds = self.points.iter().map(|(_, kind)| *kind);
+            owners.points.retain(|_| kinds.next() == Some(Kind::Anchor));
+        }
+        self.points.retain(|(_, k)| *k == Kind::Anchor);
+    }
+
     /// Only these targets' anchors pull (View → Snap to Point).
     pub(crate) fn anchors_only(mut self) -> Self {
-        self.points.retain(|(_, k)| *k == Kind::Anchor);
+        self.keep_anchors();
         if let Some(owners) = &mut self.owners {
-            owners.points.retain(|(_, kind, _)| *kind == Kind::Anchor);
             owners.segments.clear();
             owners.sides.clear();
         }
@@ -1629,9 +1648,8 @@ impl Targets {
     /// Only these targets' anchors and path segments pull, the middles of the segments, and where
     /// segments cross: no centers, bounds, turned boxes, lines up, extensions or glyph guides.
     pub(super) fn anchors_and_paths(mut self) -> Self {
-        self.points.retain(|(_, k)| *k == Kind::Anchor);
+        self.keep_anchors();
         if let Some(owners) = &mut self.owners {
-            owners.points.retain(|(_, kind, _)| *kind == Kind::Anchor);
             owners.sides.clear();
         }
         self.xs.clear();
@@ -1720,7 +1738,8 @@ impl Targets {
             self.boxes = boxes;
         }
         if let Some(g) = self.guide_objects.take() {
-            take_out(&mut self.points, &g.points, point_key);
+            let mut points: Vec<_> = std::mem::take(&mut self.points).into_iter().enumerate().collect();
+            take_out(&mut points, &g.points, |(_, p)| point_key(p));
             take_out(&mut self.xs, &g.xs, line_key);
             take_out(&mut self.ys, &g.ys, line_key);
             // Each piece that stays keeps its middle and owner at its new index.
@@ -1730,10 +1749,11 @@ impl Targets {
             let mut sides: Vec<_> = std::mem::take(&mut self.sides).into_iter().enumerate().collect();
             take_out(&mut sides, &g.sides, |(_, s)| segment_key(s));
             if let Some(owners) = &mut self.owners {
-                owners.points.retain(|(_, _, id)| !g.point_owners.contains(id));
+                owners.points = points.iter().map(|(old, _)| owners.points.get(*old).copied().flatten()).collect();
                 remap_owners(&mut owners.segments, segments.iter().map(|&(old, _)| old));
                 remap_owners(&mut owners.sides, sides.iter().map(|&(old, _)| old));
             }
+            self.points = points.into_iter().map(|(_, p)| p).collect();
             self.segments = segments.into_iter().map(|(_, s)| s).collect();
             self.sides = sides.into_iter().map(|(_, s)| s).collect();
         }
@@ -1881,10 +1901,9 @@ impl Targets {
         t.index()
     }
 
-    /// The first owner of a point at `q`.
-    fn object_at(&self, q: Point) -> Option<NodeId> {
-        let owners = self.owners.as_ref()?;
-        within(&owners.points, |entry| entry.0.x, q.x, 0.0).iter().find_map(|&(at, _, id)| (at == q).then_some(id))
+    /// The owner of the target point at `index`. None for one of an artboard, a bleed or a slice.
+    fn point_owner(&self, index: usize) -> Option<NodeId> {
+        self.owners.as_ref()?.points.get(index).copied().flatten()
     }
 
     /// The owner of the path segment at `index`.
@@ -1902,8 +1921,8 @@ impl Targets {
     /// [`Self::lined_up`]. None for a point only in line with a target.
     fn owner_on(&self, q: Point) -> Option<NodeId> {
         let on = |at: Point| at.distance(q) <= PIXEL_ALIGNED;
-        if let Some((at, _)) = self.nearest_point(q, 1e-9) {
-            return self.object_at(at);
+        if let Some((index, _)) = self.point_source(q, 1e-9) {
+            return self.point_owner(index);
         }
         if let Some((_, segment)) = self.crossing_source(q, 0.01, self).filter(|(at, _)| on(*at)) {
             return self.path_owner(segment?);
@@ -1958,8 +1977,8 @@ impl Targets {
                 None => (q, vec![], [false; 2], None),
             };
         }
-        if let Some((q, k)) = self.nearest_point(p, tol) {
-            return (q, self.landed_on(q, k.label(), q, None), [true; 2], self.object_at(q));
+        if let Some((index, (q, k))) = self.point_source(p, tol) {
+            return (q, self.landed_on(q, k.label(), q, None), [true; 2], self.point_owner(index));
         }
         if let Some((q, segment)) = self.crossing_source(p, tol, self) {
             return (q, self.landed_on(q, "intersect", q, None), [true; 2], segment.and_then(|i| self.path_owner(i)));
@@ -2182,6 +2201,13 @@ impl Targets {
         within(&self.points, |q| q.0.x, p.x, tol).iter().any(|(q, _)| q.distance(p) <= tol)
     }
 
+    /// Is a segment of one of the paths that `counts` among the targets within `tol` of `p`?
+    pub(super) fn has_segment_near(&self, p: Point, tol: f64, counts: impl Fn(NodeId) -> bool) -> bool {
+        self.segments.iter().enumerate().any(|(i, (b, seg))| {
+            b.inflate(tol, tol).contains(p) && seg.nearest(p, 1e-6).distance_sq <= tol * tol && self.path_owner(i).is_none_or(&counts)
+        })
+    }
+
     /// The point `p` a selection is held by, its bounds now `r`, on the anchor, box corner or center
     /// nearest it within `tol`, and its guides ([`Self::landed_on`]). None when none is in reach.
     pub(crate) fn snap_held_point(&self, p: Point, r: Rect, tol: f64) -> Option<(Point, Vec<Overlay>)> {
@@ -2191,12 +2217,19 @@ impl Targets {
 
     /// The anchor, box corner or centre nearest `p`, within `tol`.
     pub(super) fn nearest_point(&self, p: Point, tol: f64) -> Option<(Point, Kind)> {
+        self.point_source(p, tol).map(|(_, hit)| hit)
+    }
+
+    /// [`Self::nearest_point`], with its index among the points.
+    fn point_source(&self, p: Point, tol: f64) -> Option<(usize, (Point, Kind))> {
+        // Where the points that `within` returns start.
+        let first = self.points.partition_point(|q| q.0.x < p.x - tol);
         within(&self.points, |q| q.0.x, p.x, tol)
             .iter()
-            .copied()
-            .filter_map(|hit| {
+            .enumerate()
+            .filter_map(|(i, &hit)| {
                 let distance = hit.0.distance(p);
-                (distance <= tol).then_some((hit, distance))
+                (distance <= tol).then_some(((first + i, hit), distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(hit, _)| hit)

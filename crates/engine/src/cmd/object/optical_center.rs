@@ -216,13 +216,14 @@ fn brush_draws(doc: &Document, node: &Node, stroke: &StrokeLayer, brushes: &Brus
 }
 
 /// Checks the path length only if the object, the brushed stroke, and all enclosing groups and
-/// layers are free of visible effects. A compound path of plain paths counts each contour. All other
-/// cases count as placing a copy.
+/// layers are free of visible effects. A compound path of plain paths counts each contour, hidden
+/// members included, as its strokes follow them all ([`Node::stroke_path`]). All other cases count as
+/// placing a copy.
 fn scatter_places_copy(doc: &Document, node: &Node, brush: &Brush, art_width: f64, stroke: &StrokeLayer) -> bool {
     let contours: Vec<&PathData> = match &node.kind {
         NodeKind::Path { path, .. } => vec![path],
         NodeKind::Compound { children, .. } => {
-            let paths: Option<Vec<_>> = children.iter().filter(|member| member.visible).map(|member| plain_contour(member)).collect();
+            let paths: Option<Vec<_>> = children.iter().map(|member| plain_contour(member)).collect();
             let Some(paths) = paths else { return true };
             paths
         }

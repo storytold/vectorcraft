@@ -896,11 +896,33 @@ fn the_hover_object_is_none_where_the_snapped_press_closes_the_path() {
     assert!(at.distance(points[0]) > c.tol(5.0).max(c.point_tol()), "the pointer itself misses the anchor");
     let mut pen = PenTool { drawing: true, ..PenTool::default() };
     pen.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
-    assert_eq!(pen.snap.landed(), Point::new(100.0, 100.0));
+    assert_eq!(pen.snap.landed(&c, at), Some(Point::new(100.0, 100.0)));
     assert!(pen.snap.hover_object(&c, at).is_some());
     assert!(pen.hover_object(&c, at, Mods::default()).is_none());
     let acts = pen.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
     assert_eq!(acts.first(), Some(&Action::Begin("Close Path".into())));
+}
+
+/// The artboard's center, which belongs to no object, pulls the point within reach of a path end: the
+/// press continues that path, so the hover names it. Where the end is the first one of the path being
+/// drawn, the press closes that path and the hover names nothing.
+#[test]
+fn the_hover_object_follows_a_point_that_snaps_to_no_object() {
+    let points = [Point::new(254.0, 250.0), Point::new(354.0, 250.0), Point::new(354.0, 350.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&points, false));
+    let paint = paint();
+    let c = cx(&d, &s, &paint);
+    let at = Point::new(247.0, 250.0);
+    for (drawing, want) in [(false, Some(id)), (true, None)] {
+        let mut pen = PenTool { drawing, ..PenTool::default() };
+        pen.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert_eq!(pen.snap.landed(&c, at), Some(Point::new(250.0, 250.0)));
+        assert!(pen.snap.hover_object(&c, at).is_none());
+        assert_eq!(pen.hover_object(&c, at, Mods::default()).map(|h| h.id), want, "drawing: {drawing}");
+        let acts = pen.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        let first = if drawing { Action::Begin("Close Path".into()) } else { Action::Exec("path.reverse".into(), json!({"subpath": 0})) };
+        assert_eq!(acts.first(), Some(&first));
+    }
 }
 
 #[test]
@@ -1762,6 +1784,41 @@ fn clicking_a_selected_blend_spine_adds_a_point() {
     assert_eq!(a, vec![Action::Exec("object.blend.spine.addAnchor".into(), json!({"id": g.0, "x": 160.0, "y": 310.0}))]);
     // A key's own point is left alone (the click snaps to the spine line).
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 110.0, 310.0)), vec![]);
+}
+
+/// A path end near a selected blend's spine pulls the point within reach of the spine: the press adds
+/// an anchor to the spine, so the hover does not name the path.
+#[test]
+fn the_hover_object_is_none_where_the_snapped_press_edits_a_spine() {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let key = |id: NodeId, x: f64| {
+        let r = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 304.0, x + 4.0, 308.0));
+        std::sync::Arc::new(vectorcraft_doc::Node::path(id, r, vectorcraft_doc::Appearance::default_art()))
+    };
+    let (g, k1, k2, line) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let blend = NodeKind::Blend { children: vec![key(k1, 100.0), key(k2, 200.0)], spec: Default::default() };
+    d.insert(Some(l), 1, vectorcraft_doc::Node::new(g, blend)).unwrap();
+    let end = Point::new(160.0, 310.5);
+    let path = craft_geom::shapes::line(end, Point::new(160.0, 400.0));
+    d.insert(Some(l), usize::MAX, vectorcraft_doc::Node::path(line, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (mut s, p) = (Selection::default(), paint());
+    let at = Point::new(160.0, 313.5);
+    for (on_spine, want) in [(false, Some(line)), (true, None)] {
+        if on_spine {
+            s.set([g]);
+        }
+        let cx = cx(&d, &s, &p);
+        let mut pen = PenTool::default();
+        pen.pointer(&cx, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert_eq!(pen.snap.landed(&cx, at), Some(end));
+        assert_eq!(pen.cursor(&cx, at, Mods::default()), Cursor::PenContinue);
+        assert_eq!(pen.hover_object(&cx, at, Mods::default()).map(|h| h.id), want, "spine selected: {on_spine}");
+        if on_spine {
+            let acts = pen.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+            assert_eq!(acts, vec![Action::Exec("object.blend.spine.addAnchor".into(), json!({"id": g.0, "x": end.x, "y": end.y}))]);
+        }
+    }
 }
 
 fn click(t: &mut PenTool, cx: &ToolContext, x: f64, y: f64, m: Mods) -> Vec<Action> {

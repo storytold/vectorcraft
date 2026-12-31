@@ -762,26 +762,44 @@ pub struct DrawSnap {
     guides: Vec<Overlay>,
     /// Axes held by the last snap, even when it drew no guides.
     held: [bool; 2],
-    /// The object the last hover or press landed on; none after a drag.
+    /// What the last hover or press landed on; nothing after a drag.
     object: SnappedObject,
     /// Where the last snap put its point.
     landed: Point,
 }
 
-/// The object a point snapped to for Smart Guides › Object Highlighting.
+/// The object a point snapped to for Smart Guides › Object Highlighting, or that it snapped to none.
 #[derive(Default)]
-pub(crate) struct SnappedObject(Option<(Point, NodeId, (u64, u64), SnapSettings)>);
+pub(crate) struct SnappedObject(Option<Snapped>);
+
+/// One snap of a hover or a press: what it landed on, and what it holds for.
+struct Snapped {
+    /// Where the pointer was.
+    from: Point,
+    /// The owner of the target; none where the point landed on no object.
+    owner: Option<NodeId>,
+    /// The document's [`ToolContext::revision`].
+    revision: (u64, u64),
+    settings: SnapSettings,
+}
 
 impl SnappedObject {
-    /// The owner of the target hit at pointer position `p`.
+    /// The owner of the target hit at pointer position `p`; none where the point landed on no object.
     pub(crate) fn new(cx: &ToolContext, p: Point, owner: Option<NodeId>) -> Self {
-        Self(owner.map(|id| (p, id, cx.revision, SnapSettings::of(cx))))
+        Self(Some(Snapped { from: p, owner, revision: cx.revision, settings: SnapSettings::of(cx) }))
+    }
+
+    /// Whether a point snapped with the pointer at `p`, and the document revision and snap settings
+    /// still match.
+    fn is_current(&self, cx: &ToolContext, p: Point) -> bool {
+        let same = |s: &Snapped| s.revision == cx.revision && p.distance(s.from) <= cx.tol(0.5) && s.settings == SnapSettings::of(cx);
+        self.0.as_ref().is_some_and(same)
     }
 
     /// The snapped object if the pointer, document revision, and snap settings still match.
     pub(crate) fn at(&self, cx: &ToolContext, p: Point) -> Option<NodeId> {
-        let &(from, id, revision, ref settings) = self.0.as_ref()?;
-        (revision == cx.revision && p.distance(from) <= cx.tol(0.5) && *settings == SnapSettings::of(cx)).then_some(id)
+        let id = self.0.as_ref()?.owner?;
+        self.is_current(cx, p).then_some(id)
     }
 }
 
@@ -919,12 +937,44 @@ impl DrawSnap {
         self.object.at(cx, p).map(HoverTarget::object)
     }
 
-    /// Where the last snap put its point.
-    pub(crate) fn landed(&self) -> Point {
-        self.landed
+    /// Where the last hover or press put its point, on an object or not, while the pointer is at `p` and
+    /// the document and the snap settings are the same. None after a drag or [`Self::clear`].
+    pub(crate) fn landed(&self, cx: &ToolContext, p: Point) -> Option<Point> {
+        self.object.is_current(cx, p).then_some(self.landed)
     }
 
-    /// Forget the object the last snap landed on: the tool puts the point elsewhere.
+    /// Whether an anchor can lie within `reach` of `q`: false only where the gathered targets rule it
+    /// out, so that a hover away from anchors looks for no path end. True when the targets are out of
+    /// date or do not hold every anchor.
+    pub(crate) fn may_have_anchor_near(&self, cx: &ToolContext, q: Point, reach: f64) -> bool {
+        self.targets_around(cx, q, reach).is_none_or(|t| t.has_point_near(q, reach + 1e-6))
+    }
+
+    /// [`Self::may_have_anchor_near`] for a segment of one of the paths that `counts`. True also with
+    /// Smart Guides off, whose targets hold no segments.
+    pub(crate) fn may_have_segment_near(&self, cx: &ToolContext, q: Point, reach: f64, counts: impl Fn(NodeId) -> bool) -> bool {
+        self.targets_around(cx, q, reach).is_none_or(|t| !cx.smart_guides || t.has_segment_near(q, reach + 1e-6, counts))
+    }
+
+    /// The gathered targets, when they are up to date and none of the art within `reach` of `q` was
+    /// left out for the window, the Snapping Scope or the number of targets.
+    fn targets_around(&self, cx: &ToolContext, q: Point, reach: f64) -> Option<&Targets> {
+        let (Some(key), snap) = self.targets.as_ref()? else { return None };
+        let in_window = visible(cx).is_none_or(|window| window.inflate(-reach, -reach).contains(q));
+        if !in_window || key.scope != super::SnapScope::default() || !self.is_current(cx, &key.exclude) {
+            return None;
+        }
+        snap.shown(cx).map(|(t, _)| t).or_else(|| snap.pixel_targets(cx)).filter(|t| !t.cut_short)
+    }
+
+    /// Where a press at `p` can take a path end: at the pointer, then where the snap puts it. A place
+    /// without an anchor within `reach` is left out.
+    pub(crate) fn end_places(&self, cx: &ToolContext, p: Point, reach: f64) -> impl Iterator<Item = Point> {
+        let landed = self.landed(cx, p).filter(|q| *q != p);
+        std::iter::once(p).chain(landed).filter(move |q| self.may_have_anchor_near(cx, *q, reach))
+    }
+
+    /// Forget what the last snap landed on: the tool puts the point elsewhere.
     pub(crate) fn forget_object(&mut self) {
         self.object = SnappedObject::default();
     }

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::hit::{HitOptions, hit_test};
 use vectorcraft_doc::live::{self, EnvelopeMap};
 use vectorcraft_doc::{EnvelopeKind, Node, NodeKind};
+use vectorcraft_tools::meshedit::EditPoints;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::*;
@@ -1022,6 +1023,36 @@ fn points_numbered_anew_in_a_mesh_of_the_same_size_are_unpicked() {
     for (command, params) in [("object.mesh.movePoints", both), ("edit.undo", json!({}))] {
         s.execute(command, &params).unwrap();
         assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(g, 4)], "{command}");
+    }
+}
+
+/// A batch that moves a point to where another one was, and that one away, renumbers nothing: the picks stay, for a
+/// mesh through its Undo and Redo too. So they do when both ends of a line move to the ends of the next one.
+#[test]
+fn a_batch_that_only_moves_points_keeps_the_picks() {
+    let mut s = session();
+    let g = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 90})).unwrap());
+    s.execute("object.mesh.create", &json!({"ids": [g.0], "rows": 3, "cols": 1})).unwrap();
+    let e = in_top_object(&mut s);
+    s.select_tool("directSelection", ViewInfo::default()).unwrap();
+    let place = |s: &Session, id: NodeId, i: usize| EditPoints::of(&node(s, id)).unwrap().get(i).unwrap().0;
+    let picked = |s: &Session| s.tool_mesh_points().map(|points| points.iter().copied().collect::<Vec<_>>()).unwrap_or_default();
+    let step = |id: NodeId, i: usize, x: f64, y: f64| json!({"command": "object.mesh.movePoint", "params": {"id": id.0, "index": i, "x": x, "y": y}});
+    // Each point goes to where the point `step` numbers on is, and those there go down by 10.
+    for (id, points, by, undone) in [(g, vec![2], 2, true), (g, vec![2, 3], 2, false), (e, vec![1], 1, false)] {
+        let mut steps = Vec::new();
+        for &i in &points {
+            let to = place(&s, id, i + by);
+            steps.extend([step(id, i, to.x, to.y), step(id, i + by, to.x, to.y + 10.0)]);
+        }
+        s.set_tool_option("meshPoints", &json!([{"id": id.0, "index": points[0]}]));
+        s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        assert_eq!(picked(&s), [(id, points[0])], "{id:?} {points:?}");
+        for command in ["edit.undo", "edit.redo"].into_iter().filter(|_| undone) {
+            s.execute(command, &json!({})).unwrap();
+            assert_eq!(picked(&s), [(id, points[0])], "{command}");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
     }
 }
 
