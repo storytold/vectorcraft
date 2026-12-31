@@ -13051,7 +13051,9 @@ Luminosity: spot inks take these as Normal, so the paint still overprints them. 
 one of these six modes knock out, unless their own art overprints. The overprinting fills, strokes and characters of an object
 with a blend mode are marked, because they overprint before the object blends, and their grays and gradients are written in only
 the inks they put down. A gradient there without ink, other than a contour gradient, is a solid color without ink, through a soft
-mask where it has see-through stops; it knocks out, with a warning, where its soft mask can't be drawn. An object with a blend mode in the art of an overprinting brush stroke or in overprinting
+mask where it has see-through stops or freeform points; it knocks out, with a warning, where its soft mask can't be drawn.
+Such a gradient is written this way also when it is mixed around the hue wheel, or is a Perceptual one along or across a
+stroke, which otherwise knock out as listed below. An object with a blend mode in the art of an overprinting brush stroke or in overprinting
 pattern tiles blends in all its inks. Gradients with colors that are written in RGB or Lab, gradients in grays alone in
 an RGB document (unless its colors are converted to a CMYK destination and written as DeviceCMYK), contour gradients,
 ones mixed around the hue wheel, ones that print a spot ink (more than a 0% tint of it) and are exported as images or without that ink, Perceptual ones along or across a stroke, and gradients in a fill or stroke below 100% opacity that are drawn as

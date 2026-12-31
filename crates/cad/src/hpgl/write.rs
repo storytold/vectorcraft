@@ -306,7 +306,7 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
     let effects_kept = vectorcraft_effects::group_effects_kept() != effects_kept;
     let doc = baked.as_ref().unwrap_or(doc);
     // An effect that moves art could have put it in a region that shows none of the object without it.
-    let moved = effects_kept && holds_moving_effect(&doc.layers);
+    let moved = effects_kept && holds_moving_effect(&doc.layers, false);
     // Baking adds the symbols of placed files.
     let along_lines = left_out::document_with_center_lines(doc);
     let doc = along_lines.as_ref().unwrap_or(doc);
@@ -1991,12 +1991,13 @@ fn keeps_moving_effect(n: &Node) -> bool {
         && (vectorcraft_effects::has_geometry(&n.appearance.effects) || n.projection().is_some())
 }
 
-/// Is there a [`keeps_moving_effect`] object that is not hidden among `nodes` and what is in them?
-fn holds_moving_effect(nodes: &[Arc<Node>]) -> bool {
-    nodes
-        .iter()
-        .filter(|n| !skips_plot_paint(n, false))
-        .any(|n| keeps_moving_effect(n) || n.children().is_some_and(|members| holds_moving_effect(members)))
+/// Is there a [`keeps_moving_effect`] object that shows among `nodes` and what is in them? Hidden ones show
+/// in the steps of a blend, which `in_blend` tells of `nodes`.
+fn holds_moving_effect(nodes: &[Arc<Node>], in_blend: bool) -> bool {
+    nodes.iter().filter(|n| in_blend || !skips_plot_paint(n, false)).any(|n| {
+        let in_blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+        keeps_moving_effect(n) || n.children().is_some_and(|members| holds_moving_effect(members, in_blend))
+    })
 }
 
 /// Has `n` an opacity mask that applies?

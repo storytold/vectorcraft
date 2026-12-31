@@ -3060,21 +3060,28 @@ fn kept_effects_count_for_a_blend_and_a_clip_group_that_hold_them() {
 }
 
 /// A kept effect that moves art counts for the plots of all regions, also deep in a layer. One that combines
-/// the members where they are, and one of a hidden group, do not.
+/// the members where they are, and one of a hidden group, do not. A hidden key of a blend counts, as it shows
+/// in the steps.
 #[test]
 fn a_kept_effect_that_moves_art_is_told_from_one_that_combines_it() {
-    let holds = |id: &str, visible: bool| {
+    let holds = |id: &str, visible: bool, in_blend: bool| {
         let d = doc_with(|d| {
             let member = filled(d, rect(10.0, 10.0, 20.0, 20.0), Color::BLACK);
             let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
             group.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: serde_json::json!({}), visible: true });
             assert!(keeps_effects(&group), "{id}");
             group.visible = visible;
+            if in_blend {
+                let key = filled(d, rect(30.0, 10.0, 40.0, 20.0), Color::BLACK);
+                return vec![blend_of(d, vec![group, key], 1)];
+            }
             vec![Node::group(d.alloc_id(), vec![Arc::new(group)])]
         });
-        holds_moving_effect(&d.layers)
+        holds_moving_effect(&d.layers, false)
     };
-    assert_eq!([holds("distort.transform", true), holds("pathfinder.add", true), holds("distort.transform", false)], [true, false, false]);
+    let found = [holds("distort.transform", true, false), holds("pathfinder.add", true, false), holds("distort.transform", false, false)];
+    assert_eq!(found, [true, false, false]);
+    assert_eq!([holds("distort.transform", false, true), holds("pathfinder.add", false, true)], [true, false], "a hidden key");
 }
 
 /// A plot makes nothing of the art in opacity masks, which it leaves out: a group whose effect would move a
