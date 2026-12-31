@@ -381,6 +381,9 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
                 new_sel.push(c.id);
                 out.push(c);
             }
+            // The marks of a graph are not drawn again once it is ungrouped, so their symbol sets get densities.
+            let densities = d.graph_set_densities(n);
+            d.add_set_densities(densities);
             // The one object of a group used as a clipping path clips in its place.
             if let [only] = out.as_slice()
                 && clip_of(d, *id).is_some()

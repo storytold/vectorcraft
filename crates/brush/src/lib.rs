@@ -873,6 +873,17 @@ impl Brush {
         }
     }
 
+    /// Gives the symbol sets in the brush's art ids of their own in `doc`, which is about to store the brush,
+    /// with the Symbol Set Densities that `densities` holds under the ids they have
+    /// ([`Document::with_own_symbol_sets`]).
+    pub fn own_symbol_sets(&mut self, doc: &mut Document, densities: &std::collections::BTreeMap<NodeId, serde_json::Value>) {
+        for art in self.art_mut() {
+            if let Some(own) = doc.with_own_symbol_sets(art, densities) {
+                *art = own;
+            }
+        }
+    }
+
     /// The brush with an empty group for each piece of its art, and the pieces in the order of
     /// [`Brush::art_mut`], to compare apart.
     pub fn apart(&self) -> (Brush, Vec<Arc<Node>>) {
@@ -1952,6 +1963,21 @@ pub fn append(doc: &mut Document, added: &[Brush]) {
     if added.iter().any(|b| b.art().into_iter().any(stored_art::holds_files)) {
         stored_art::StoredArt::persist_ids(doc);
     }
+}
+
+/// [`Document::reid_drawn`] for `art` that the brushes of `doc` can have drawn. A symbol set in it takes the
+/// Symbol Set Density recorded for the set in the art of its brush while its instances are as far apart as
+/// there ([`Document::reid`]).
+pub fn reid_drawn(doc: &mut Document, art: Node) -> Node {
+    // The library is read only for art that holds an id with a density.
+    if !doc.mounted_art.is_empty() || !doc.unknown.contains_key(DOC_KEY) || doc.set_densities_of(std::slice::from_ref(&art)).is_empty() {
+        return doc.reid_drawn(art);
+    }
+    let brushes = library(doc);
+    doc.mounted_art = brushes.iter().flat_map(Brush::art).map(|n| (Arc::new(n.clone()), serde_json::Value::Null)).collect();
+    let copy = doc.reid_drawn(art);
+    doc.mounted_art.clear();
+    copy
 }
 
 /// The name that the random variation of `doc`'s brush `name` starts from: the one [`SEED_NAMES`] has
