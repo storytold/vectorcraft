@@ -5509,6 +5509,50 @@ fn a_dropped_fallback_on_a_perspective_plane_leaves_no_swatch_in_the_copy() {
     }
 }
 
+/// The type and bytes that a copied image of one pixel is written with, whose file is `bytes` labeled `mime`.
+fn copied_pixel(mime: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    let image =
+        ImageObject { key: "pic".into(), width: 1, height: 1, xf: Affine::scale(20.0), link: None, placement: Default::default(), pixels: None };
+    let clip = Clipboard {
+        nodes: vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image)))],
+        images: [("pic".into(), ImageBlob::new(mime, bytes.to_vec()))].into(),
+        ..Clipboard::default()
+    };
+    let payload = to_objects(&clip);
+    let CoKind::Image(copied) = &payload.nodes[0].kind else { panic!("{mime}: {:?}", payload.nodes[0].kind) };
+    assert_eq!((copied.width, copied.height), (1, 1), "{mime}");
+    let (_, asset) = payload.assets.iter().find(|(id, _)| *id == copied.asset).expect("the copied image");
+    (asset.mime.clone(), asset.bytes.clone())
+}
+
+#[test]
+fn a_bigtiff_labeled_png_or_jpeg_copies_as_png() {
+    use tiff::encoder::{TiffEncoder, colortype::RGB8};
+
+    let mut file = std::io::Cursor::new(Vec::new());
+    TiffEncoder::new_big(&mut file).unwrap().new_image::<RGB8>(1, 1).unwrap().write_data(&[20, 40, 60]).unwrap();
+    let bytes = file.into_inner();
+    for label in ["image/png", "image/jpeg"] {
+        let (mime, copied) = copied_pixel(label, &bytes);
+        assert_eq!((mime.as_str(), image::guess_format(&copied).unwrap()), ("image/png", image::ImageFormat::Png), "{label}");
+        assert_eq!(image::load_from_memory(&copied).unwrap().to_rgb8().get_pixel(0, 0).0, [20, 40, 60], "{label}");
+    }
+}
+
+/// A PNG that is labeled as a JPEG keeps its bytes, and so its 16 bits, and a JPEG labeled as a PNG keeps its own.
+#[test]
+fn a_png_or_jpeg_labeled_as_the_other_copies_as_it_is() {
+    let deep = image::DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(1, 1, image::Rgb([1000, 2001, 3002])));
+    let flat = image::DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(1, 1, image::Rgb([20, 40, 60])));
+    for (picture, format, own, label) in
+        [(deep, image::ImageFormat::Png, "image/png", "image/jpeg"), (flat, image::ImageFormat::Jpeg, "image/jpeg", "image/png")]
+    {
+        let mut bytes = vec![];
+        picture.write_to(&mut std::io::Cursor::new(&mut bytes), format).unwrap();
+        assert_eq!(copied_pixel(label, &bytes), (own.to_string(), bytes), "{label}");
+    }
+}
+
 /// A CMYK TIFF is copied as a PNG with the colors the canvas shows: those a fill of its inks has,
 /// or in an RGB document those of the profile it embeds when the image shows through that one. The
 /// metafile beside it follows the same rule.

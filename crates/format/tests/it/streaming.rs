@@ -186,6 +186,31 @@ fn entries_in_any_order_or_shared_read_back() {
 }
 
 #[test]
+fn a_restarted_stream_reads_the_last_byte_and_reports_a_missing_entry() {
+    let plain = save_with(&Document::new(10.0, 10.0), &SaveOptions::default()).unwrap();
+    for offset in [3, 4] {
+        let mut envelope: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        envelope["images"] = serde_json::json!({
+            "a": {"mime": "image/png", "blob": [1, 2]},
+            "b": {"mime": "image/png", "blob": [2, 1]},
+            "c": {"mime": "image/png", "blob": [offset, 1]}
+        });
+        let mut file = serde_json::to_vec(&envelope).unwrap();
+        file.extend_from_slice(BLOB_MAGIC);
+        file.extend_from_slice(&[0, 10, 20, 30]);
+        let result = load_file(&gzip(&file));
+        if offset == 3 {
+            let images = result.unwrap().doc.images;
+            assert_eq!(images["a"].bytes.as_slice(), &[10, 20]);
+            assert_eq!(images["b"].bytes.as_slice(), &[20]);
+            assert_eq!(images["c"].bytes.as_slice(), &[30]);
+        } else {
+            assert!(matches!(result, Err(FormatError::BadImage(key)) if key == "c"));
+        }
+    }
+}
+
+#[test]
 fn limits_apply_per_entry_and_to_all_entries() {
     let d = doc_with(&[("a", "image/png", INLINE_MAX), ("b", "image/png", INLINE_MAX)]);
     let plain = save_with(&d, &SaveOptions::default()).unwrap();

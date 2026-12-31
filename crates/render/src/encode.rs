@@ -717,12 +717,14 @@ impl BrushArt<'_> {
 
 /// What [`art_bounds_on`] measures objects with. Without `brushes`, a brushed stroke is measured by
 /// its width. `board` is the artboard that the bounds are for, and `None` while they are measured to be
-/// kept for every artboard.
+/// kept for every artboard. With `frames`, clips that draw nothing count by their frames
+/// ([`draws_by_frames`]).
 #[derive(Clone, Copy)]
 struct Measures<'a, 'd> {
     symbols: &'a SymbolBoxes<'d>,
     brushes: Option<&'a BrushArt<'a>>,
     board: Option<Rect>,
+    frames: bool,
 }
 
 impl Measures<'_, '_> {
@@ -763,13 +765,13 @@ impl Measures<'_, '_> {
         self.brushes.and_then(|b| b.of(n))
     }
 
-    /// [`drawn_bounds_with`] of `n` and its brush art.
+    /// [`drawn_bounds_as`] of `n` in an export, and its brush art.
     fn drawn(self, n: &Node, held: Option<&Arc<Node>>, renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
         let brush_art = match held {
             Some(a) if renderer.is_some() => self.brushes.and_then(|b| b.held(a)),
             _ => self.brush_art(n),
         };
-        craft_geom::union_opt(drawn_bounds_with(self.symbols, n, held, renderer), brush_art)
+        craft_geom::union_opt(drawn_bounds_as(self.symbols, n, held, renderer, true, self.frames), brush_art)
     }
 
     /// [`Self::drawn`] of `n`, or `None` when it [draws nothing on the artboard](Self::draws_off_board).
@@ -1117,6 +1119,7 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
         if n.opacity <= 0.0 {
             m.brushes = None;
         }
+        m.frames |= draws_by_frames(n);
         match &n.kind {
             NodeKind::Layer { template: false, clip, children, .. } if n.visible && (!*clip || tests_evaluated_art(n)) => {
                 // Each painted object in the layer's evaluated art is tested where the layer draws it.
@@ -1181,7 +1184,7 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
                     .fold(members, |acc, c| craft_geom::union_opt(acc, m.piece_bounds(c, keep, &mut measure)))
             }
             // The clip region and each object a clipping layer's Pathfinder result draws are tested
-            // against `rect` on their own, measured as `drawn_bounds_with` measures the layer.
+            // against `rect` on their own, measured as `drawn_bounds_as` measures the layer.
             NodeKind::Layer { template: false, clip: true, .. } if n.visible && crate::effects::has_pathfinder(n) && !fx::has_object_fx(n) => {
                 let items = match renderer.as_deref_mut() {
                     Some(r) => r.live_expanded(symbols, n, true),
@@ -1244,7 +1247,7 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
     let layers = || {
         fx::with_brush_art_bounds(&symbols, |measure, contours, work| {
             let brushes = BrushArt { measure, contours, kept: &kept, left: work.left, done: &done };
-            let measures = Measures { symbols: &symbols, brushes: Some(&brushes), board: Some(rect) };
+            let measures = Measures { symbols: &symbols, brushes: Some(&brushes), board: Some(rect), frames: false };
             doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, on(measures, l, &mut keep, renderer.as_deref_mut())))
         })
     };
@@ -1314,34 +1317,32 @@ fn contour_parts(c: &Node) -> Vec<Node> {
 /// Bounds of what an export draws of object `n` ([`art_bounds`]): `None` when `n` is hidden, a
 /// guide or a template layer. The hidden objects, guides and template layers in it are left out,
 /// except in a group or layer with effects of its own that keep all its members (`without_undrawn`
-/// lists them). Symbol instances are measured by their art in `symbols`.
+/// lists them). A clip group or clipping layer that draws nothing adds no bounds. Symbol instances are
+/// measured by their art in `symbols`.
 pub fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
-    fx::sharing_live_brushes(|| drawn_bounds_with(symbols, n, None, None))
+    fx::sharing_live_brushes(|| drawn_bounds_as(symbols, n, None, None, true, false))
 }
 
 /// [`drawn_bounds`] of `n` with type measured by its layout box, with room for the miters of its
-/// strokes, and with room for the brush art in live objects: the frame of a placed file. A placed file
-/// keeps the size it had when it was placed, and its art is scaled from this frame to that size each
-/// time it is read.
+/// strokes, with room for the brush art in live objects, and with the frames of clips that draw
+/// nothing: the frame of a placed file. A placed file keeps the size it had when it was placed, and
+/// its art is scaled from this frame to that size each time it is read.
 pub fn drawn_layout_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    drawn_bounds_as(symbols, n, None, None, false)
+    drawn_bounds_as(symbols, n, None, None, false, true)
 }
 
 /// [`drawn_bounds`] of `n` (`held`: `n` as held in its document, which `renderer` keeps what it
-/// measures by).
-fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
-    drawn_bounds_as(symbols, n, held, renderer, true)
-}
-
-/// [`drawn_bounds_with`], with type measured by its letters and the brush art in live objects by what
-/// it paints, or else both with the room culling leaves.
+/// measures by). With `letters`, type is measured by its letters and the brush art in live objects by
+/// what it paints, or else both with the room culling leaves. With `frames`, a clip that draws nothing
+/// ([`is_empty_clip`]) counts by its frame.
 fn drawn_bounds_as(
     symbols: &SymbolBoxes,
     n: &Node,
     held: Option<&Arc<Node>>,
     mut renderer: Option<&mut crate::Renderer>,
     letters: bool,
+    frames: bool,
 ) -> Option<Rect> {
     let piece = |c: &Node| if letters { fx::export_cull_bounds(symbols, c) } else { fx::effect_cull_bounds(symbols, c) };
     let clip = || if letters { fx::export_clip_bounds(symbols, n) } else { fx::plain_cull_bounds(symbols, n) };
@@ -1354,7 +1355,7 @@ fn drawn_bounds_as(
             let members = children
                 .iter()
                 .skip(usize::from(n.extras().shaper.is_some()))
-                .fold(None, |acc, c| craft_geom::union_opt(acc, drawn_bounds_as(symbols, c, Some(c), renderer.as_deref_mut(), letters)));
+                .fold(None, |acc, c| craft_geom::union_opt(acc, drawn_bounds_as(symbols, c, Some(c), renderer.as_deref_mut(), letters, frames)));
             // A Pathfinder result can draw past the visible members.
             if crate::effects::has_pathfinder(n) {
                 let items = match (renderer.as_deref_mut(), held) {
@@ -1371,6 +1372,7 @@ fn drawn_bounds_as(
                 members
             }
         }
+        NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. } if !frames && is_empty_clip(n) => None,
         NodeKind::Layer { clip: true, .. } if crate::effects::has_pathfinder(n) && !fx::has_object_fx(n) => {
             let items = match (renderer.as_deref_mut(), held) {
                 (Some(r), Some(a)) => r.live_expanded(symbols, a, true),
@@ -1381,11 +1383,11 @@ fn drawn_bounds_as(
             };
             crate::bounds::clipping_result_bounds_with(symbols, n, &items, clip(), |c| {
                 let painted = crate::bounds::painted_result_held(symbols.document(), c, renderer.as_deref_mut());
-                drawn_bounds_as(symbols, &painted, Some(&painted), renderer.as_deref_mut(), letters)
+                drawn_bounds_as(symbols, &painted, Some(&painted), renderer.as_deref_mut(), letters, frames)
             })
         }
         _ => {
-            let kept = without_undrawn(n);
+            let kept = without_undrawn(n, frames);
             // The renderer keeps the room it leaves for type and for the brush art in live objects to
             // cull by. An export's box ends where the letters and their strokes do, and that brush art.
             let letters = letters && fx::export_measures_paint(symbols, kept.as_ref().unwrap_or(n));
@@ -1417,11 +1419,14 @@ fn drawn_bounds_as(
 /// `n`, a group or layer that doesn't clip, without the hidden objects, guides and template layers
 /// in it and in the groups and layers in it that don't clip, or `None` when it holds none of them
 /// or is anything else. One whose own effects read them ([`fx::keeps_undrawn`]) keeps all its members.
-fn without_undrawn(n: &Node) -> Option<Node> {
+/// Without `frames`, the clips that draw nothing ([`is_empty_clip`]) are left out too, except in a
+/// group or layer that draws by their frames ([`draws_by_frames`]).
+fn without_undrawn(n: &Node, frames: bool) -> Option<Node> {
     if keeps_undrawn(n) {
         return None;
     }
-    let undrawn = |c: &Node| !c.visible || c.is_guide() || c.is_template();
+    let frames = frames || draws_by_frames(n);
+    let undrawn = |c: &Node| !c.visible || c.is_guide() || c.is_template() || (!frames && is_empty_clip(c));
     let mut changed = false;
     let kept: Vec<Arc<Node>> = n
         .children()?
@@ -1431,7 +1436,7 @@ fn without_undrawn(n: &Node) -> Option<Node> {
                 changed = true;
                 return None;
             }
-            let part = without_undrawn(c);
+            let part = without_undrawn(c, frames);
             changed |= part.is_some();
             Some(part.map_or_else(|| c.clone(), Arc::new))
         })
@@ -1442,6 +1447,41 @@ fn without_undrawn(n: &Node) -> Option<Node> {
     let mut out = n.clone();
     *out.children_mut()? = kept;
     Some(out)
+}
+
+/// Can the frame of a clip in `n` that draws nothing change what `n`, a group or layer, draws? It can when
+/// `n` paints the shapes of its members, and when an effect of `n` draws by the box around them, as a
+/// white Rasterize background does, or in their outlines, as an inner glow does. Drop shadows, outer
+/// glows, feathers, Gaussian blurs, color adjustments and a transparent Rasterize background do not.
+fn draws_by_frames(n: &Node) -> bool {
+    use crate::effects::{RASTERIZE, is_adjustment, paints_without_art};
+
+    let reads_frames = |e: &vectorcraft_doc::Effect| {
+        e.visible
+            && match e.id.as_str() {
+                RASTERIZE => paints_without_art(e),
+                "stylize.innerGlow" => true,
+                id => !fx::paints_near_each_object(id) && !is_adjustment(id),
+            }
+    };
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        && (n.appearance.paints_members() || n.appearance.effects.iter().any(reads_frames))
+}
+
+/// Is `n` a clip group or clipping layer that draws nothing: it shows no art apart from its frame
+/// ([`Node::shows_art`]), and neither it nor a group or layer it draws has a visible effect of its own
+/// other than a color adjustment? Such effects can draw around hidden art, as Crop Marks and a white
+/// Rasterize background do.
+fn is_empty_clip(n: &Node) -> bool {
+    fn has_effects(n: &Node) -> bool {
+        let shown = n.visible && !n.is_guide() && !n.is_template();
+        shown && (n.appearance.effects.iter().any(|e| e.visible && !crate::effects::is_adjustment(&e.id)) || holds_effects(n))
+    }
+    fn holds_effects(n: &Node) -> bool {
+        let clip = n.clipping_path();
+        n.drawn_children().filter(|c| clip.is_none_or(|clip| !Arc::ptr_eq(clip, c))).any(|c| has_effects(c))
+    }
+    n.clips() && !n.shows_art() && !has_effects(n)
 }
 
 /// Whether `n` is measured with the hidden objects in it ([`without_undrawn`]).
