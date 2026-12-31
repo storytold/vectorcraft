@@ -3369,6 +3369,266 @@ fn redefining_a_symbol_resizes_its_instances_in_stored_art() {
     assert_eq!(instances(&s), was);
 }
 
+/// An instance of symbol Dot at (100, 100), a square to the right of it, and a straight connector from the
+/// instance's right port to the square's left one.
+fn dot_wired_to_square(d: &mut Document) -> Vec<std::sync::Arc<Node>> {
+    use craft_geom::{Affine, Point, Vec2};
+    use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+    let xf = Affine::translate((100.0, 100.0)) * Affine::scale_non_uniform(0.4, 0.4);
+    let dot = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
+    let square = craft_geom::shapes::rectangle(Rect::new(200.0, 80.0, 240.0, 120.0));
+    let square = Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+    let route = Route::Straight.path(Point::new(120.0, 100.0), Point::new(200.0, 100.0), Vec2::ZERO, Vec2::ZERO);
+    let mut wire = Node::path(d.alloc_id(), route, vectorcraft_doc::Appearance::default_art());
+    wire.extras_mut().connector = Some(Connector {
+        route: Route::Straight,
+        start: Some(Binding { object: dot.id, port: Port::Right }),
+        end: Some(Binding { object: square.id, port: Port::Left }),
+        keep_copied_route: false,
+    });
+    [dot, square, wire].map(std::sync::Arc::new).into()
+}
+
+/// The first and last points of each connector of `s`: in the layers with their opacity masks, in the art of
+/// symbols, graph designs and patterns, and in brushes.
+fn wire_ends(s: &Session) -> Vec<[craft_geom::Point; 2]> {
+    let d = &s.doc().unwrap().doc;
+    let library = vectorcraft_brush::library(d);
+    let mut found = vec![];
+    for art in d.art_roots().map(|n| &**n).chain(library.iter().flat_map(vectorcraft_brush::Brush::art)) {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            if n.extras().connector.is_some() {
+                let anchors = &n.path_data().unwrap().subpaths[0].anchors;
+                found.push([anchors.first().unwrap().p, anchors.last().unwrap().p]);
+            }
+        });
+    }
+    found
+}
+
+/// A session with symbol Dot, a 40 × 40 square, and [`dot_wired_to_square`] on the layer, in two objects that
+/// share an opacity mask, and in the art of symbol Badge, a graph design, a pattern and a brush. In symbol
+/// Outer, a connector from a free point ends at the left port of an instance of Badge. Returns the instance on
+/// the layer and the two masked objects.
+fn stored_wires() -> (Session, NodeId, [NodeId; 2]) {
+    use craft_geom::{Affine, Point, Vec2};
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+    use vectorcraft_doc::{GraphDesign, OpacityMask, PatternDef, Symbol};
+    let mut s = session();
+    let dot = rect(&mut s, 20.0, 20.0, 40.0, 40.0);
+    s.execute("symbol.new", &json!({"name": "Dot", "ids": [dot.0]})).unwrap();
+    let masked = [100.0, 160.0].map(|x| rect(&mut s, x, 200.0, 40.0, 40.0));
+    let on_layer = s
+        .edit("Store Connectors", |d, _| {
+            let layer = d.layers[0].id;
+            let on_layer = dot_wired_to_square(d);
+            let instance = on_layer[0].id;
+            for part in on_layer {
+                d.insert(Some(layer), usize::MAX, Arc::unwrap_or_clone(part))?;
+            }
+            let [mask, badge, bar, spray] = std::array::from_fn(|_| {
+                let parts = dot_wired_to_square(d);
+                Node::group(d.alloc_id(), parts)
+            });
+            let mask = OpacityMask::new(mask, true);
+            for id in masked {
+                d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask.clone()));
+            }
+            let held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+            let route = Route::Straight.path(Point::new(0.0, 100.0), Point::new(80.0, 100.0), Vec2::ZERO, Vec2::ZERO);
+            let mut wire = Node::path(d.alloc_id(), route, vectorcraft_doc::Appearance::default_art());
+            let end = Some(Binding { object: held.id, port: Port::Left });
+            wire.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end, keep_copied_route: false });
+            let outer = Node::group(d.alloc_id(), vec![Arc::new(held), Arc::new(wire)]);
+            // Outer comes before the symbol whose size its connector depends on.
+            for (name, art) in [("Outer", outer), ("Badge", badge)] {
+                d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+            }
+            d.graph_designs.push(GraphDesign { name: "Bar".into(), art: Arc::new(bar) });
+            let tile = dot_wired_to_square(d);
+            vectorcraft_doc::pattern::add_pattern(d, PatternDef::new("Tile", tile));
+            let kind = BrushKind::Scatter(Scatter { art: spray, ..Default::default() });
+            vectorcraft_brush::store(d, &[Brush { name: "Spray".into(), kind }]);
+            Ok(instance)
+        })
+        .unwrap();
+    (s, on_layer, masked)
+}
+
+/// Every connector of [`stored_wires`] starts at the right port that the instance on the layer has now, and the
+/// one in Outer ends as far to the left of the instances' middle. Returns that port.
+fn assert_wires_on_ports(s: &Session, on_layer: NodeId) -> craft_geom::Point {
+    use vectorcraft_doc::connector::{Binding, Port};
+    let d = &s.doc().unwrap().doc;
+    let (right, _) = Binding { object: on_layer, port: Port::Right }.resolve(d, &d.symbol_boxes()).unwrap();
+    let wires = wire_ends(s);
+    assert_eq!(wires.len(), 8);
+    let mut outside = 0;
+    for (i, [start, end]) in wires.into_iter().enumerate() {
+        let free = start.x == 0.0;
+        outside += usize::from(free);
+        let left = craft_geom::Point::new(200.0 - right.x, right.y);
+        let wanted = if free { [craft_geom::Point::new(0.0, 100.0), left] } else { [right, craft_geom::Point::new(200.0, 100.0)] };
+        assert!(start.distance(wanted[0]) < 1e-6 && end.distance(wanted[1]) < 1e-6, "connector {i}: {start:?} to {end:?}, not {wanted:?}");
+    }
+    assert_eq!(outside, 1);
+    right
+}
+
+/// Redefine Symbol moves the ports of the symbol's instances, and the connectors attached to them follow in
+/// opacity masks, the art of other symbols, graph designs, patterns and brushes, as those on the layers do.
+/// A symbol that holds such an instance gets larger, and a connector to it follows too. Undo puts all of them
+/// back.
+#[test]
+fn redefining_a_symbol_routes_the_connectors_in_stored_art_again() {
+    let (mut s, on_layer, masked) = stored_wires();
+    let was = wire_ends(&s);
+    let before = assert_wires_on_ports(&s, on_layer);
+    let big = rect(&mut s, 300.0, 200.0, 90.0, 60.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+    let after = assert_wires_on_ports(&s, on_layer);
+    assert!(after.x > before.x + 1.0, "the wider art moves the port: {after:?}");
+    let [first, second] = masked.map(|id| node(&s, id).extras().mask.as_ref().unwrap().art.clone());
+    assert!(std::sync::Arc::ptr_eq(&first, &second), "the mask is still shared");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(wire_ends(&s), was);
+}
+
+/// An edit of a symbol's art in symbol editing mode takes the connectors in stored art along at once.
+#[test]
+fn editing_a_symbol_routes_the_connectors_in_stored_art_again() {
+    let (mut s, on_layer, _) = stored_wires();
+    let before = assert_wires_on_ports(&s, on_layer);
+    let placed = s.execute("symbol.place", &json!({"name": "Dot", "x": 300, "y": 250})).unwrap();
+    s.execute("symbol.edit", &json!({"id": placed["id"]})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let square = d.node(d.symbol_edit.as_ref().unwrap().layer).unwrap().children().unwrap()[0].id;
+    s.execute("object.scale", &json!({"ids": [square.0], "sx": 200, "sy": 100})).unwrap();
+    let after = assert_wires_on_ports(&s, on_layer);
+    assert!(after.x > before.x + 1.0, "the wider art moves the port: {after:?}");
+}
+
+/// In the art of a symbol, a connector attached to a compound path follows when the connector in that path
+/// follows a redefined symbol.
+#[test]
+fn a_connector_to_a_compound_path_follows_the_connector_in_it() {
+    use craft_geom::{Affine, Point, Vec2};
+    use std::sync::Arc;
+    use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+    let mut s = session();
+    let dot = rect(&mut s, 20.0, 20.0, 40.0, 40.0);
+    s.execute("symbol.new", &json!({"name": "Dot", "ids": [dot.0]})).unwrap();
+    s.edit("Store Connectors", |d, _| {
+        let wire = |id: NodeId, from: f64, to: f64, start: Option<Binding>, end: Option<Binding>| {
+            let route = Route::Straight.path(Point::new(from, 100.0), Point::new(to, 100.0), Vec2::ZERO, Vec2::ZERO);
+            let mut wire = Node::path(id, route, vectorcraft_doc::Appearance::default_art());
+            wire.extras_mut().connector = Some(Connector { route: Route::Straight, start, end, keep_copied_route: false });
+            Arc::new(wire)
+        };
+        let xf = Affine::translate((100.0, 100.0)) * Affine::scale_non_uniform(0.4, 0.4);
+        let dot = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
+        let to_dot = wire(d.alloc_id(), 20.0, 120.0, None, Some(Binding { object: dot.id, port: Port::Right }));
+        let kind = NodeKind::Compound { children: vec![to_dot], rule: craft_geom::FillRule::NonZero };
+        let compound = Node::new(d.alloc_id(), kind);
+        let to_compound = wire(d.alloc_id(), 120.0, 300.0, Some(Binding { object: compound.id, port: Port::Right }), None);
+        let hub = Node::group(d.alloc_id(), vec![Arc::new(dot), Arc::new(compound), to_compound]);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Hub".into(), art: Arc::new(hub), dynamic: false });
+        Ok(())
+    })
+    .unwrap();
+    let ends = |s: &Session| {
+        let wires = wire_ends(s);
+        let [first, second] = wires[..] else { panic!("two connectors: {wires:?}") };
+        assert_eq!([first[0].x, second[1].x], [20.0, 300.0], "the free ends stay");
+        assert!(first[1].distance(second[0]) < 1e-6, "{wires:?}");
+        first[1].x
+    };
+    let was = ends(&s);
+    let big = rect(&mut s, 300.0, 200.0, 90.0, 60.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+    let now = ends(&s);
+    assert!(now > was + 1.0, "the wider art moves the port: {was} to {now}");
+}
+
+/// Symbol Options with the type that the symbol already has adds no undo step and leaves a stored brush that
+/// shows the symbol as the file had it, here without one of the brush's settings.
+#[test]
+fn an_unchanged_symbol_type_leaves_the_stored_brushes_alone() {
+    use vectorcraft_brush::{Brush, BrushKind, DOC_KEY, Scatter};
+    fn without_spacing(v: &mut Value) {
+        match v {
+            Value::Object(fields) => {
+                fields.remove("spacing");
+                fields.values_mut().for_each(without_spacing);
+            }
+            Value::Array(items) => items.iter_mut().for_each(without_spacing),
+            _ => {}
+        }
+    }
+    let mut s = session();
+    let dot = rect(&mut s, 20.0, 20.0, 40.0, 40.0);
+    s.execute("symbol.new", &json!({"name": "Dot", "ids": [dot.0]})).unwrap();
+    s.edit("Store Brush", |d, _| {
+        let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut stored = json!([Brush { name: "Spray".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let written = stored.clone();
+        without_spacing(&mut stored);
+        assert_ne!(stored, written, "the setting is left out");
+        assert_eq!(json!([Brush::from_json(stored[0].clone()).unwrap()]), written, "and read as its default");
+        d.unknown.insert(DOC_KEY.into(), stored);
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("symbol.options", &json!({"name": "Dot", "type": "static"})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    assert_eq!(s.doc().unwrap().doc.unknown.get(DOC_KEY), before.unknown.get(DOC_KEY));
+}
+
+/// A curved connector in the art of a symbol made from art on the canvas gets the route that it has there,
+/// although a symbol stores its art scaled to a square.
+#[test]
+fn a_connector_in_a_symbol_is_routed_at_the_size_the_symbol_is_drawn() {
+    use craft_geom::{Affine, Point};
+    let mut s = session();
+    let dot = rect(&mut s, 80.0, 20.0, 40.0, 40.0);
+    let dot = s.execute("symbol.new", &json!({"name": "Dot", "ids": [dot.0]})).unwrap()["id"].clone();
+    let square = rect(&mut s, 300.0, 100.0, 40.0, 40.0);
+    let ends = json!({"start": {"object": dot, "port": "bottom"}, "end": {"object": square.0, "port": "left"}, "route": "curved"});
+    let wire = NodeId(s.execute("connector.create", &ends).unwrap()["id"].as_u64().unwrap());
+    s.execute("symbol.new", &json!({"name": "Badge", "ids": [dot, square.0, wire.0], "keepArt": true})).unwrap();
+    let points = |n: &Node| -> Vec<Point> { n.path_data().unwrap().subpaths[0].anchors.iter().flat_map(|a| [a.p, a.h_in, a.h_out]).collect() };
+    // The connector on the canvas, and the one in Badge at the size Badge has.
+    let routes = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let badge = d.symbols.iter().find(|y| y.name == "Badge").unwrap();
+        let (w, h) = vectorcraft_flatten::symbols::stored_natural_size(d, "Badge").unwrap();
+        let side = 2.0 * vectorcraft_doc::SYMBOL_HALF;
+        let drawn = Affine::scale_non_uniform(w / side, h / side);
+        let mut stored = vec![];
+        badge.art.walk(&mut |n| {
+            if n.extras().connector.is_some() {
+                stored.extend(points(n).into_iter().map(|p| drawn * p));
+            }
+        });
+        [points(d.node(wire).unwrap()), stored]
+    };
+    let [was, _] = routes(&s);
+    let big = rect(&mut s, 20.0, 200.0, 90.0, 60.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+    let [canvas, stored] = routes(&s);
+    assert_ne!(canvas, was, "the port moved");
+    assert_eq!(canvas.len(), stored.len());
+    // Both end at the square, which stayed where it was. The last anchor's point is third from the end.
+    let from = canvas[canvas.len() - 3] - stored[stored.len() - 3];
+    for (canvas, stored) in canvas.iter().zip(&stored) {
+        assert!(canvas.distance(*stored + from) < 1e-6, "{canvas:?} on the canvas, {:?} in the symbol", *stored + from);
+    }
+}
+
 /// Redefine Symbol refuses art that holds an instance of the symbol it redefines, directly, in a
 /// group, in an opacity mask, or through the art of another symbol it holds an instance of, and
 /// then changes nothing and adds no undo step. An instance of an unrelated symbol still redefines

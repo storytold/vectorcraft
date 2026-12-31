@@ -50,6 +50,12 @@ impl Binding {
         PortFrame::new(doc, doc.node(self.object)?, symbols, true)?.resolve(self.port)
     }
 
+    /// The position and outward direction of the port on `target`, the bound object in art that is not on
+    /// the layers, in the coordinates of that art.
+    pub fn resolve_on(self, target: &Node, symbols: &SymbolBoxes) -> Option<(Point, Vec2)> {
+        PortFrame::of(target, symbols)?.resolve(self.port)
+    }
+
     /// Resolve the ports on one object, measuring its frame once.
     pub fn on_object(doc: &Document, node: &Node, symbols: &SymbolBoxes) -> impl Iterator<Item = (Self, Point, Vec2)> {
         let object = node.id;
