@@ -179,7 +179,7 @@ pub use native::{
 };
 pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
 pub(crate) use native::{
-    data_effect_scaling, keep_steps_in_symbols, place_instances_by, place_instances_in, put_back_in_symbols, scale_read_symbols,
+    data_effect_scaling, keep_steps_in_symbols, place_instances_by, place_instances_in, put_back_in_symbols, scale_read_symbols, scale_symbol_art,
 };
 pub use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
 pub(crate) use text::document_font;

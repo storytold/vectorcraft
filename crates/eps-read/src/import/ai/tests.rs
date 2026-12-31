@@ -24590,6 +24590,40 @@ fn an_envelope_around_a_sliced_symbol_instance_opens_live() {
     }
 }
 
+/// The strokes of a symbol in a Large Canvas file are as many times wider as the file's art is larger:
+/// an envelope around an instance opens live where its drawn art has them that wide, and keeps drawn art
+/// with them as wide as the symbol's definition says in points of the document.
+#[test]
+fn an_envelope_around_a_stroked_symbol_in_a_large_canvas_file_is_checked_at_the_documents_scale() {
+    // A line across the middle of the dot, 10 pt wide whatever the scale of the instance.
+    let defs = symbol("Dot", &format!("{}1 1 0 0 0 0 1 XA\n10 w\n-1 0 m\n1 0 L\nS\n", dot()), 5);
+    let placed = instance("Dot", [30.0, 0.0, 0.0, -15.0, 100.0, 50.0]);
+    let whole = Rect::new(40.0, 20.0, 160.0, 80.0);
+    for (scale, width, live) in [(1.0, 10.0, true), (10.0, 1.0, false), (10.0, 10.0, true)] {
+        let line = drawn_box(&arc_bent(50.0), whole, Rect::new(70.0, 50.0 - width / 2.0, 130.0, 50.0 + width / 2.0)).replacen(RED, BLUE, 1);
+        let drawn = drawn_box(&arc_bent(50.0), whole, whole) + &line;
+        let body = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), &warp_keys(1, 0.5, 0.0, 0.0, 0), &placed, 1, &drawn);
+        let r = read_ok(&format!("%AI24_LargeCanvasScale: {scale}\n%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{}{}", symbols(&defs), layer(&body)));
+        let what = format!("scale {scale}, a line {width} wide");
+        let a = art(&r.doc);
+        assert_eq!(matches!(a[0].kind, NodeKind::Envelope { .. }), live, "{what}: {:?}", r.warnings);
+        assert_eq!(r.warnings.iter().filter(|w| *w == super::envelope::DRAWN).count(), usize::from(!live), "{what}: {:?}", r.warnings);
+        let mut widths = vec![];
+        r.doc.symbols[0].art.walk(&mut |n| widths.extend(n.appearance.stroke().map(|s| s.width)));
+        assert_eq!(widths.len(), 1, "{what}: {widths:?}");
+        assert!((widths[0] - 10.0 * scale).abs() < 1e-6, "{what}: {widths:?}");
+        if !live {
+            continue;
+        }
+        // The instance and the box the envelope maps from are where the file has them, once.
+        let source = vectorcraft_doc::live::envelope_source(&a[0]).expect("a source").bounds;
+        for got in [instance_box(&r.doc, &live_envelope(&a[0]).0[0]), source] {
+            let off = [got.x0 - 40.0 * scale, got.y0 - 20.0 * scale, got.x1 - 160.0 * scale, got.y1 - 80.0 * scale];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {got:?}");
+        }
+    }
+}
+
 /// The contents of a live envelope painted before any color operator, and the drawn art kept to
 /// check the envelope with, are both in the document's black. So are the contents of an envelope
 /// that waits for its type.

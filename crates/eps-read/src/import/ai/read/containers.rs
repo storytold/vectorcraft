@@ -5363,7 +5363,7 @@ impl<'a> Reader<'a> {
             self.keep_envelope_type(p.siblings);
         }
         let scale = self.space_scale();
-        let symbols_scaled = self.symbol_scale().is_some();
+        let symbol_scale = self.symbol_scale();
         let pages = self.pages_in_doc();
         let drawn = self.frames.last_mut().and_then(|f| {
             let at = only_kept(&f.children, p.siblings, &self.legacy_left_out)?;
@@ -5417,8 +5417,6 @@ impl<'a> Reader<'a> {
         envelope.kind = kind.clone();
         super::perspective::take_plane(&mut envelope, drawn);
         let (layer, mark) = (self.doc.alloc_id(), self.doc.alloc_id());
-        let patterns = marked_typed_tiles(&self.doc.patterns, mark);
-        let shared = crate::import::ai::envelope::Shared { patterns: &patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
         let mut shown = envelope.clone();
         (shown.visible, shown.opacity) = (true, 1.0);
         let mut plain = drawn.clone();
@@ -5431,7 +5429,11 @@ impl<'a> Reader<'a> {
         // The type of symbols isn't made yet either: an instance of one with type draws nothing here.
         let unmade = |art: &Node| holds_text_slot(art, 0) || masks_with_text_slot(art, 0);
         let both = [&shown, &plain];
-        let symbols = crate::import::ai::envelope_symbols::Shown::of(both, &self.doc, &self.symbol_guides, symbols_scaled, &unmade);
+        let scaled = symbol_scale.is_some();
+        let symbols = crate::import::ai::envelope_symbols::Shown::of(both, &self.doc, &self.symbol_guides, scaled, &unmade);
+        // [`Self::finish`] draws the art of a Large Canvas file's symbols larger, and places the instances
+        // by that. The two looks are compared as they are then; the instances kept here wait for it.
+        let symbols = symbols.and_then(|symbols| symbols.at_scale(symbol_scale, both, &mut self.doc, &self.drawn_steps, &unmade));
         // An instance that cannot be drawn prevents comparison of the two looks. Finding that out can
         // expand the blends and repeats of its symbol, so it takes a check.
         if symbols.is_none() && both.into_iter().any(crate::import::ai::envelope_symbols::holds_instance) {
@@ -5439,6 +5441,8 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::envelope::DRAWN);
             return;
         }
+        let patterns = marked_typed_tiles(&self.doc.patterns, mark);
+        let shared = crate::import::ai::envelope::Shared { patterns: &patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
         // Each way to draw it takes a check, until one draws alike or its effects need more than is left
         // for them: as its data gives it, mapped from the box of the symbols' art where it holds instances
         // and then from the box the document measures them by, each with the strokes of its paths at their

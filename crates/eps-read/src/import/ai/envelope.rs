@@ -3049,8 +3049,8 @@ pub(super) fn drawn_alike(
     drawn_alike_with(live, drawn, (layer, None), shared, pages, spent, most)
 }
 
-/// [`drawn_alike`] with the symbol instances in both drawn as the art of `symbols`. Without those, an
-/// instance draws nothing.
+/// [`drawn_alike`] with the symbol instances in both drawn as the art of `symbols`, placed as the opened
+/// document places them ([`Shown::placed`]). Without those, an instance draws nothing.
 pub(super) fn drawn_alike_with(
     live: &Node,
     drawn: &Node,
@@ -3060,6 +3060,8 @@ pub(super) fn drawn_alike_with(
     spent: &mut Spent,
     most: f64,
 ) -> Result<(), Option<f64>> {
+    let placed = symbols.map(|symbols| [symbols.placed(live), symbols.placed(drawn)]);
+    let (live, drawn) = placed.as_ref().map_or((live, drawn), |[live, drawn]| (&**live, &**drawn));
     let cost = match spent.begin(live, drawn, shared.patterns) {
         Ok(cost) => cost,
         Err(true) => return Ok(()),
