@@ -767,6 +767,7 @@ pub(crate) fn update(
     let name = job.name();
     let label = format!("Updating {name}");
     let notes = app.ui.status_notes.clone().filter(|(status, _)| keeps_notes && *status == app.ui.status);
+    let notes = notes.map(|(status, notes)| ShownNotes { status, notes, startup_text: app.ui.status_startup_note_text.clone() });
     let (notes_on_cancel, sets) = (notes.clone(), app.ui.status_sets);
     let read = move || {
         let read = job.read().map_err(|e| e.to_string())?;
@@ -871,12 +872,14 @@ fn finish_changed(app: &mut VectorcraftApp, p: &Pending, mut changed: ChangedLin
         return;
     }
     match r {
-        Ok(Read::Changed(read, mut followed)) => {
+        Ok(Read::Changed(mut read, mut followed)) => {
             let lost = read.links().map_or_else(BTreeSet::new, |links| app.session.links_lost(links));
             if !newer.is_disjoint(followed.objects()) {
                 app.session.look_again(&changed);
                 followed.leave_out(&newer);
             }
+            // Nor through another object that shows the same file.
+            read.leave_out(newer);
             app.session.hand_in_update(Some(*read));
             let r = app.session.update_changed_links(changed, &followed, &lost);
             app.session.hand_in_update(None);
@@ -890,12 +893,22 @@ fn finish_changed(app: &mut VectorcraftApp, p: &Pending, mut changed: ChangedLin
     }
 }
 
+/// A message of the status bar with its notes, to show again ([`show_notes_again`]).
+#[derive(Clone)]
+struct ShownNotes {
+    status: String,
+    notes: Vec<String>,
+    /// [`crate::state::UiState::status_startup_note_text`] of the notes.
+    startup_text: Vec<Option<crate::script_runs::StartupNoteText>>,
+}
+
 /// The status bar shows the message and notes of `notes` again, unless it shows another message. `sets` is
 /// [`crate::state::UiState::status_sets`] from when they were shown: what clears the message once it is
 /// out of date looks for it ([`crate::io::clear_notes_left`]).
-fn show_notes_again(app: &mut VectorcraftApp, notes: Option<(String, Vec<String>)>, sets: u64) {
-    if let Some((status, notes)) = notes.filter(|_| app.ui.status.is_empty()) {
+fn show_notes_again(app: &mut VectorcraftApp, notes: Option<ShownNotes>, sets: u64) {
+    if let Some(ShownNotes { status, notes, startup_text }) = notes.filter(|_| app.ui.status.is_empty()) {
         crate::io::show_with_notes(app, status, notes);
+        app.ui.status_startup_note_text = startup_text;
         app.ui.status_sets = sets;
     }
 }

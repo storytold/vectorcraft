@@ -63,7 +63,7 @@ pub(crate) fn page_search_words(app: &VectorcraftApp, lang: crate::i18n::Lang, e
                 words.push(crate::i18n::tr(lang, section.title));
             }
             let listed = section.keys.iter().filter(|key| drawing(id) || model::shown_here(app, key));
-            for label in listed.filter_map(|key| model::label_of(key)) {
+            for label in listed.flat_map(|key| model::labels_of(key)) {
                 words.push(label);
                 words.push(crate::i18n::tr(lang, label));
             }
@@ -161,9 +161,10 @@ pub(crate) fn settings_host(app: &VectorcraftApp) -> SettingsHost {
     }
 }
 
-/// Whether User Interface shows VectorCraft Title Bar on Every Desktop (`appTitleBar`): Linux and the
-/// BSDs, where the desktop may draw the window's frame. macOS and Windows never read it.
-const APP_TITLE_BAR_SHOWN: bool = cfg!(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")));
+/// Whether User Interface shows Title Bar, the one choice over `systemTitleBar` and `appTitleBar`: Linux and the BSDs,
+/// where the desktop may draw the window's frame. Windows shows the System Title Bar box; it and macOS never read
+/// `appTitleBar`.
+pub(crate) const TITLE_BAR_CHOICE: bool = cfg!(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")));
 
 /// The open Preferences window: the framework's page state, the draft being edited and the dialogs it opened.
 pub struct PrefsWindow {
@@ -444,6 +445,7 @@ pub(crate) fn switches() -> impl Iterator<Item = (&'static PrefSpec, &'static st
         matches!(spec.kind, PrefKind::Bool)
             && !matches!(spec.control, PrefControl::Always(_))
             && model::on_this_platform(spec.key)
+            && !(TITLE_BAR_CHOICE && matches!(spec.key, "systemTitleBar" | "appTitleBar"))
             // Only a page that hosts the web version hands files over.
             && (spec.key != "hostSaveInPlace" || cfg!(target_arch = "wasm32"))
     };
@@ -988,6 +990,7 @@ fn apply_prefs_resets_to(app: &mut VectorcraftApp, mut w: Option<&mut PrefsWindo
             w.read_external(key, &json!(value));
         }
     }
+    let window_open = w.is_some();
     // And the reset preferences, the groups with a reset of every category; Units ▸ General then leaves the open
     // document's units alone on OK.
     if let Some(w) = w {
@@ -1008,7 +1011,7 @@ fn apply_prefs_resets_to(app: &mut VectorcraftApp, mut w: Option<&mut PrefsWindo
     // The Edit Original row shows the app's Edit Original choice.
     if spec("editOriginalSystemDefaults").is_some_and(|s| in_reset(s.category)) {
         let before = app.ui.original_editor.clone();
-        crate::original_editor::reset_saved(app);
+        crate::original_editor::reset_saved(app, window_open);
         app.prefs_changed |= before != app.ui.original_editor;
     }
     true

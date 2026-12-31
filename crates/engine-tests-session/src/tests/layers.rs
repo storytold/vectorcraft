@@ -925,6 +925,23 @@ fn moves_are_validated() {
     assert_eq!(parent(&s, sub), None);
 }
 
+/// A move to the place the object has already, also by an index past the top, changes nothing and
+/// leaves no undo step.
+#[test]
+fn a_move_to_the_place_it_has_is_no_undo_step() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0), rect(&mut s, 30.0));
+    let layer = parent(&s, a).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "node.move", json!({"id": a.0, "parent": layer.0, "index": 0}));
+    run(&mut s, "node.move", json!({"id": b.0, "parent": layer.0, "index": 99}));
+    assert_eq!(children(&s, layer), [a, b]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    run(&mut s, "node.move", json!({"id": b.0, "parent": layer.0, "index": 0}));
+    assert_eq!(children(&s, layer), [b, a]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+}
+
 /// Moving ordinary art or the mask by index keeps the mask until it leaves the group.
 #[test]
 fn node_move_keeps_mask_identity_until_it_leaves_the_group() {
@@ -1930,6 +1947,338 @@ fn reverse_order_takes_top_level_layers() {
     assert_eq!((order(&s), undos(&s)), (vec![c, b, a], steps + 1));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(order(&s), [a, b, c]);
+}
+
+/// Layer 1 holding rectangles `a` and `b` below two ruler guides → (layer, [a, b], [lower guide, upper guide]).
+fn art_and_guides(s: &mut Session) -> (NodeId, [NodeId; 2], [NodeId; 2]) {
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let art = [rect(s, 0.0), rect(s, 50.0)];
+    for pos in [120, 140] {
+        run(s, "guide.add", json!({"layer": layer.0, "vertical": true, "pos": pos}));
+    }
+    let rows = children(s, layer);
+    let &[a, b, lower, upper] = rows.as_slice() else { panic!("two rectangles and two guides, not {rows:?}") };
+    assert_eq!([a, b], art);
+    assert_eq!([lower, upper].map(|g| node(s, g).is_ruler_guide()), [true, true]);
+    (layer, art, [lower, upper])
+}
+
+/// Reverse Order reverses a layer's ruler guides apart from its art, so they stay above it. One object
+/// and one guide are too few, and the panel does not offer the command for them.
+#[test]
+fn reverse_order_keeps_ruler_guides_above_the_art() {
+    let mut s = session();
+    let (layer, [a, b], [lower, upper]) = art_and_guides(&mut s);
+    let steps = undos(&s);
+    s.doc_mut().unwrap().layer_rows = vec![b, lower];
+    assert!(!crate::cmd::rows_taken(&s.doc().unwrap().doc, &[b, lower]).reverse);
+    assert!(s.execute("layer.reverse", &json!({})).is_err());
+    assert_eq!((children(&s, layer), undos(&s)), (vec![a, b, lower, upper], steps));
+    s.doc_mut().unwrap().layer_rows = vec![a, b, lower, upper];
+    run(&mut s, "layer.reverse", json!({}));
+    assert_eq!((children(&s, layer), undos(&s)), (vec![b, a, upper, lower], steps + 1));
+}
+
+/// Collect in New Layer puts the new sublayer below the ruler guides that stay in the layer, also when
+/// the topmost row it collects is a guide above one of them.
+#[test]
+fn collect_in_new_layer_keeps_ruler_guides_above_the_new_layer() {
+    for with_art in [false, true] {
+        let mut s = session();
+        let (layer, [a, b], [lower, upper]) = art_and_guides(&mut s);
+        let rows = if with_art { vec![b, upper] } else { vec![upper] };
+        s.doc_mut().unwrap().layer_rows.clone_from(&rows);
+        let new = id(&run(&mut s, "layer.collectInNew", json!({})));
+        assert_eq!(children(&s, new), rows);
+        assert_eq!(children(&s, layer), if with_art { vec![a, new, lower] } else { vec![a, b, new, lower] });
+    }
+}
+
+/// In a sublayer that is a clipping path, Release to Layers (Build) is refused, with no undo step, when a
+/// Pathfinder effect combines its objects: each copy would be one more object for the effect. Sequence is
+/// taken there, and so is Build without the effect or with one object, which needs no copy.
+#[test]
+fn building_layers_is_refused_in_a_clipping_path_that_a_pathfinder_effect_combines() {
+    for (effect, objects, taken) in [(true, 2, false), (false, 2, true), (true, 1, true)] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        for i in 0..objects {
+            rect(&mut s, 10.0 * f64::from(i));
+        }
+        run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+        rect(&mut s, 5.0);
+        clip_layer(&mut s, layer, sub);
+        if effect {
+            s.edit("t", |d, _| {
+                let effect = Effect { id: "pathfinder.exclude".into(), params: json!({}), visible: true };
+                d.node_mut(sub).unwrap().appearance.effects.push(effect);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let (before, steps) = (s.doc().unwrap().doc.clone(), undos(&s));
+        assert_eq!((crate::cmd::can_release_to_layers(&before, sub), crate::cmd::can_build_layers(&before, sub)), (true, taken));
+        for (command, params) in
+            [("layer.releaseToLayers", json!({"id": sub.0, "build": true})), ("layer.releaseToLayersBuild", json!({"id": sub.0}))]
+        {
+            assert_eq!(s.execute(command, &params).is_ok(), taken, "{command} effect {effect} objects {objects}");
+            if taken {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            assert_eq!((&s.doc().unwrap().doc.layers, undos(&s)), (&before.layers, steps), "{command}");
+        }
+        run(&mut s, "layer.releaseToLayers", json!({"id": sub.0}));
+        assert!(node(&s, sub).is_clipping_path());
+    }
+}
+
+/// In a sublayer that is a clipping path, Release to Layers (Build) is refused when a copy of area type would
+/// lie below a copy of an object that is below the type and has text wrap options: the copy would wrap around
+/// it. An object above the type wraps the copies as it wraps the type.
+#[test]
+fn building_layers_does_not_wrap_copied_type_in_a_clipping_path() {
+    for wrap_below in [true, false] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        let below = rect(&mut s, 20.0);
+        run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": "One two", "area": {"width": 150, "height": 60}}));
+        let above = rect(&mut s, 30.0);
+        rect(&mut s, 200.0);
+        run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+        rect(&mut s, 5.0);
+        clip_layer(&mut s, layer, sub);
+        s.edit("t", |d, _| {
+            let wraps = d.node_mut(if wrap_below { below } else { above }).unwrap();
+            wraps.extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 0.0, invert: false });
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(crate::cmd::can_build_layers(&s.doc().unwrap().doc, sub), !wrap_below, "wrap below {wrap_below}");
+        assert_eq!(s.execute("layer.releaseToLayersBuild", &json!({"id": sub.0})).is_ok(), !wrap_below, "wrap below {wrap_below}");
+    }
+}
+
+/// Area type in the current layer.
+fn area_type(s: &mut Session) -> NodeId {
+    id(&run(s, "text.create", json!({"x": 10, "y": 10, "text": "One two", "area": {"width": 150, "height": 60}})))
+}
+
+/// Gives `id` text wrap options.
+fn set_wrap(s: &mut Session, id: NodeId) {
+    s.edit("t", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 0.0, invert: false });
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Both Release to Layers commands take `id`, or refuse it with no undo step.
+fn assert_released(s: &mut Session, id: NodeId, taken: bool, case: &str) {
+    let (before, steps) = (s.doc().unwrap().doc.clone(), undos(s));
+    for command in ["layer.releaseToLayers", "layer.releaseToLayersBuild"] {
+        assert_eq!(s.execute(command, &json!({"id": id.0})).is_ok(), taken, "{command} {case}");
+        if taken {
+            run(s, "edit.undo", json!({}));
+        }
+        assert_eq!((&s.doc().unwrap().doc.layers, undos(s)), (&before.layers, steps), "{command} {case}");
+    }
+}
+
+/// In a sublayer that is a clipping path, Release to Layers is refused when an object with text wrap options
+/// and area type are on either side of a sublayer's edge: the released objects go below the sublayers.
+#[test]
+fn release_to_layers_keeps_the_wrap_of_type_in_a_clipping_path() {
+    for (clips, type_moves, wraps, above, taken) in [
+        (true, false, true, true, false),
+        (true, true, true, true, false),
+        (true, false, false, true, true),
+        (true, false, true, false, true),
+        (false, false, true, true, true),
+    ] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        let mut moved = NodeId(0);
+        for in_inner in [above, !above] {
+            if in_inner {
+                run(&mut s, "layer.newSublayer", json!({"parent": sub.0}));
+            }
+            let object = if in_inner == type_moves { rect(&mut s, 20.0) } else { area_type(&mut s) };
+            if in_inner == type_moves && wraps {
+                set_wrap(&mut s, object);
+            }
+            if !in_inner {
+                moved = object;
+            }
+            run(&mut s, "layer.setCurrent", json!({"id": sub.0}));
+        }
+        run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+        rect(&mut s, 5.0);
+        if clips {
+            clip_layer(&mut s, layer, sub);
+        }
+        assert_eq!(children(&s, sub).last() == Some(&moved), above);
+        assert_released(&mut s, sub, taken, &format!("clips {clips} type moves {type_moves} wraps {wraps} above {above}"));
+    }
+}
+
+/// In a sublayer that is a clipping path, Release to Layers of a group in another group is refused when its
+/// object with text wrap options would go above area type, or out of an outer group with such options.
+#[test]
+fn releasing_a_nested_group_keeps_the_wrap_of_type_in_a_clipping_path() {
+    for (type_above, outer_wraps, taken) in [(true, false, false), (false, false, true), (false, true, false)] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        let below = if type_above { rect(&mut s, 80.0) } else { area_type(&mut s) };
+        let wrapped = rect(&mut s, 20.0);
+        let inner = grouped(&mut s, &[wrapped], false);
+        let above = if type_above { area_type(&mut s) } else { rect(&mut s, 80.0) };
+        let outer = grouped(&mut s, &[inner, above], false);
+        set_wrap(&mut s, if outer_wraps { outer } else { wrapped });
+        run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+        rect(&mut s, 5.0);
+        clip_layer(&mut s, layer, sub);
+        assert_eq!((children(&s, sub), children(&s, outer)), (vec![below, outer], vec![inner, above]));
+        assert_released(&mut s, inner, taken, &format!("type above {type_above} outer wraps {outer_wraps}"));
+    }
+}
+
+/// In a sublayer that is a clipping path, Release to Layers of a group with text wrap options above area type
+/// gives each member the options. That is refused with Invert Wrap and with a negative offset, where separate
+/// shapes leave the type other room than the shape of the whole group, and for a group whose members have too
+/// many anchors to join, so that the type keeps out of the box around them.
+#[test]
+fn releasing_a_group_that_type_in_a_clipping_path_wraps_around_keeps_its_room() {
+    for (offset, invert, anchors, taken) in [
+        (0.0, false, 4, true),
+        (3.0, false, 4, true),
+        (0.0, true, 4, false),
+        (-3.0, false, 4, false),
+        (3.0, false, 100, true),
+        (3.0, false, 600, false),
+    ] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        let mask = area_type(&mut s);
+        let members = [rect(&mut s, 20.0), rect(&mut s, 60.0)];
+        let group = grouped(&mut s, &members, false);
+        s.edit("t", |d, _| {
+            d.node_mut(group).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset, invert });
+            for (member, x) in members.into_iter().zip([20.0, 60.0]) {
+                let corner = |i: u32| {
+                    let (sin, cos) = (f64::from(i) / f64::from(anchors) * std::f64::consts::TAU).sin_cos();
+                    craft_geom::Point::new(x + 10.0 * cos, 40.0 + 10.0 * sin)
+                };
+                let outline = craft_geom::SubPath::polyline(&(0..anchors).map(corner).collect::<Vec<_>>(), true);
+                *d.node_mut(member).unwrap().path_data_mut().unwrap() = craft_geom::PathData::new(vec![outline]);
+            }
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+        rect(&mut s, 5.0);
+        clip_layer(&mut s, layer, sub);
+        assert_eq!(children(&s, sub), [mask, group]);
+        assert_released(&mut s, group, taken, &format!("offset {offset} invert {invert} anchors {anchors}"));
+    }
+}
+
+/// Release to Layers of a layer that clips by area type is refused when an object with text wrap options is
+/// above that type and would go below it. Type that the layer clips can wrap in another way.
+#[test]
+fn releasing_a_clipping_layer_keeps_the_wrap_of_its_clipping_type() {
+    for (type_clips, wraps, below, taken) in
+        [(true, true, true, false), (true, false, true, true), (true, true, false, true), (false, true, true, true)]
+    {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        if below {
+            rect(&mut s, 80.0);
+        }
+        let (mask, object) = if type_clips { (area_type(&mut s), rect(&mut s, 20.0)) } else { (rect(&mut s, 20.0), area_type(&mut s)) };
+        if wraps {
+            set_wrap(&mut s, if type_clips { object } else { mask });
+        }
+        clip_layer(&mut s, layer, mask);
+        assert_eq!(children(&s, layer).iter().position(|c| *c == mask), Some(usize::from(below)));
+        assert_released(&mut s, layer, taken, &format!("type clips {type_clips} wraps {wraps} below {below}"));
+    }
+}
+
+/// Release to Layers of a layer is refused when an object with text wrap options is above a sublayer that
+/// clips by area type and would go below it.
+#[test]
+fn releasing_a_layer_keeps_the_wrap_of_type_that_clips_a_sublayer() {
+    for clips in [true, false] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        let mask = area_type(&mut s);
+        rect(&mut s, 80.0);
+        run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+        let object = rect(&mut s, 20.0);
+        set_wrap(&mut s, object);
+        if clips {
+            clip_layer(&mut s, sub, mask);
+        }
+        assert_eq!(children(&s, layer), [sub, object]);
+        assert_released(&mut s, layer, !clips, &format!("clips {clips}"));
+    }
+}
+
+/// In a sublayer that is a clipping path, Release to Layers (Build) is refused when it would copy a threaded
+/// text frame that continues a numbered list: the copy counts from 1, so its marker has another shape.
+#[test]
+fn building_layers_does_not_copy_a_frame_that_continues_a_numbered_list_in_a_clipping_path() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+    let lines = ["One"; 12].join("\n");
+    let a = id(&run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": lines, "area": {"width": 150, "height": 60}})));
+    let b = id(&run(&mut s, "shape.rectangle", json!({"x": 200, "y": 10, "width": 150, "height": 250})));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(&mut s, "text.thread.create", json!({}));
+    run(&mut s, "text.setFormat", json!({"ids": [a.0, b.0], "list": "number"}));
+    rect(&mut s, 0.0);
+    run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+    rect(&mut s, 5.0);
+    clip_layer(&mut s, layer, sub);
+    assert!(matches!(&node(&s, b).kind, NodeKind::Text(t) if t.list_count > 0 && !t.first_para_continues), "the frame starts with a whole item");
+    assert!(!crate::cmd::can_build_layers(&s.doc().unwrap().doc, sub));
+    assert!(s.execute("layer.releaseToLayersBuild", &json!({"id": sub.0})).is_err());
+}
+
+/// In a sublayer that is a clipping path, Release to Layers (Build) is refused when it would copy a threaded
+/// text frame that continues a paragraph: the copy starts one, so its type can have other shapes. As the
+/// top object, which is not copied, the frame can stay, and outside a clipping path it can be copied.
+#[test]
+fn building_layers_does_not_copy_a_continued_text_frame_in_a_clipping_path() {
+    for (clips, on_top, taken) in [(true, false, false), (true, true, true), (false, false, true)] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        let words = (1..=40).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let a = id(&run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": words, "area": {"width": 150, "height": 60}})));
+        let b = id(&run(&mut s, "shape.rectangle", json!({"x": 200, "y": 10, "width": 150, "height": 250})));
+        run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+        run(&mut s, "text.thread.create", json!({}));
+        if !on_top {
+            rect(&mut s, 0.0);
+        }
+        run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+        rect(&mut s, 5.0);
+        if clips {
+            clip_layer(&mut s, layer, sub);
+        }
+        assert!(matches!(&node(&s, b).kind, NodeKind::Text(t) if t.first_para_continues), "the second frame starts inside the paragraph");
+        assert_eq!(children(&s, sub).last() == Some(&b), on_top);
+        assert_eq!(crate::cmd::can_build_layers(&s.doc().unwrap().doc, sub), taken, "clips {clips} on top {on_top}");
+        assert_eq!(s.execute("layer.releaseToLayersBuild", &json!({"id": sub.0})).is_ok(), taken, "clips {clips} on top {on_top}");
+    }
 }
 
 #[test]

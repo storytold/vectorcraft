@@ -584,6 +584,67 @@ fn effects_in_a_symbols_art_have_their_size_in_each_instance() {
     }
 }
 
+/// What the canvas shows of each path of the opacity masks of the paths on the layers of `doc`, as
+/// [`path_shapes`].
+fn drawn_in_masks(doc: &Document) -> Vec<(Vec<Point>, usize)> {
+    let baked = baked(doc);
+    let mut all = vec![];
+    paths(&baked.as_ref().unwrap_or(doc).layers, &mut all);
+    let mut masks = Document::new(1.0, 1.0);
+    masks.layers = all.iter().filter_map(|n| n.extras().mask.as_ref()).map(|m| m.art.clone()).collect();
+    path_shapes(&masks)
+}
+
+/// An effect whose plug-in is missing gives one warning, on a path, in the art of a scaled instance and in
+/// an opacity mask with or without an art style on its owner. The effects after it are written as the
+/// canvas draws them. Without it there is no warning.
+#[test]
+fn an_effect_left_incomplete_gives_a_warning_and_the_effects_after_it_stay() {
+    let absent = || vectorcraft_doc::Effect { id: "plugin.test.eps.absent".into(), params: serde_json::json!({}), visible: true };
+    let offset = || fx("path.offsetPath", serde_json::json!({"offset": 10}));
+    let on_path = |effects: Vec<vectorcraft_doc::Effect>| {
+        let mut doc = one_swatch_document(300.0, 300.0);
+        let mut art = square(&mut doc, Rect::new(100.0, 100.0, 120.0, 120.0), LEAF);
+        art.appearance.effects = effects;
+        put(&mut doc, art);
+        doc
+    };
+    let in_instance = |effects: Vec<vectorcraft_doc::Effect>| {
+        let mut doc = shaped_badge(offset(), Affine::translate((150.0, 120.0)) * Affine::scale(4.0));
+        Arc::make_mut(&mut Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap()[0]).appearance.effects = effects;
+        doc
+    };
+    let in_mask = |effects: Vec<vectorcraft_doc::Effect>, styled| {
+        let mut doc = one_swatch_document(300.0, 300.0);
+        let mut mask = square(&mut doc, Rect::new(100.0, 100.0, 120.0, 120.0), Color::WHITE);
+        mask.appearance.effects = effects;
+        let mut art = square(&mut doc, Rect::new(90.0, 90.0, 130.0, 130.0), LEAF);
+        if styled {
+            art.appearance.effects.push(drop_shadow());
+        }
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+        put(&mut doc, art);
+        doc
+    };
+    let both = || [vec![absent(), offset()], vec![offset()]];
+    type Drawn = fn(&Document) -> Vec<(Vec<Point>, usize)>;
+    let cases: [(&str, [Document; 2], Drawn); _] = [
+        ("on a path", both().map(on_path), drawn_on_canvas),
+        ("in an instance", both().map(in_instance), drawn_on_canvas),
+        ("in a mask", both().map(|effects| in_mask(effects, false)), drawn_in_masks),
+        ("in a styled object's mask", both().map(|effects| in_mask(effects, true)), drawn_in_masks),
+    ];
+    for (what, [incomplete, whole], drawn) in cases {
+        for (doc, count) in [(&incomplete, 1), (&whole, 0)] {
+            let warnings = export_ai_editing(doc, &opts()).unwrap().warnings;
+            assert_eq!(warnings.iter().filter(|w| *w == writer::INCOMPLETE_EFFECTS).count(), count, "{what}: {warnings:?}");
+        }
+        let canvas = drawn(&incomplete);
+        assert_same_shapes(&canvas, &drawn(&whole), what);
+        assert_same_shapes(&drawn(&read_back(&incomplete)), &canvas, what);
+    }
+}
+
 /// A Warp follows the box of the art, so an instance that scales it evenly stays an instance. One that
 /// turns, mirrors or stretches it is written as its art.
 #[test]

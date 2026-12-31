@@ -2,21 +2,51 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use vectorcraft_doc::Document;
+use vectorcraft_engine_base::params::given;
 use vectorcraft_tools::meshedit::{EditPoints, MeshPointSelection};
 
 use super::{
     CommandSpec, DRAWS_SHAPE, DocState, EngineError, Interaction, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session,
     TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
+use crate::action_art::document_of;
 use crate::cmd::actionstudio::StrokeSelectionSnapshot;
 use crate::command_sets::{find_selects, only_finds};
 use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
+/// Add `warning` to the `warning` of a command's reply `fields`, and to its `warningDetails` when it lists
+/// some, unless it is there. False, changing nothing, when `warning` is no text.
+fn add_warning(fields: &mut serde_json::Map<String, Value>, warning: &str) -> bool {
+    match fields.get_mut("warning") {
+        Some(Value::String(existing)) => {
+            if !existing.contains(warning) {
+                if !existing.is_empty() {
+                    existing.push_str("; ");
+                }
+                existing.push_str(warning);
+            }
+        }
+        None | Some(Value::Null) => {
+            fields.insert("warning".into(), Value::String(warning.into()));
+        }
+        _ => return false,
+    }
+    if let Some(details) = fields.get_mut("warningDetails").and_then(Value::as_array_mut).filter(|list| !list.is_empty())
+        && !details.iter().any(|detail| detail.as_str() == Some(warning))
+    {
+        details.push(Value::String(warning.into()));
+    }
+    true
+}
+
+/// The keys whose noted value replaces the one the params give ([`Session::note_journal`]).
+const NOTE_WINS: [&str; 9] = ["defaultsOnly", "editing", "commands", "with", "follow", "meshPoints", "kerning", "kerningBefore", "story"];
+
 /// A command's result `r` with the warnings of the edits it made and of the previews that settling
-/// an interaction applied before it ran: `previewWarning` holds them, and `warning` too when the command gives none of its
-/// own, so the status bar shows the command's own warning when there is one. A null result becomes
-/// an object holding them; any other result that isn't an object is returned as it is.
+/// an interaction applied before it ran: `previewWarning` holds them joined. When the command gives no warning of its own,
+/// `warning` holds them too and `warningDetails` lists each one, so the status bar shows the command's own warning when
+/// there is one. A null result becomes an object holding them; any other result that isn't an object is returned as it is.
 fn with_settled_warnings(mut r: Value, settled: &[String]) -> Value {
     if settled.is_empty() {
         return r;
@@ -28,6 +58,7 @@ fn with_settled_warnings(mut r: Value, settled: &[String]) -> Value {
         let w = Value::String(settled.join("; "));
         if m.get("warning").is_none_or(Value::is_null) {
             m.insert("warning".into(), w.clone());
+            m.insert("warningDetails".into(), settled.into());
         }
         m.insert("previewWarning".into(), w);
     }
@@ -86,7 +117,8 @@ fn buffer_preview_command(
     it.preview_commands.push((id.to_string(), params));
 }
 
-/// IDs of picked objects whose point layouts differ between the two documents, or that are missing from either.
+/// IDs of picked objects whose points have other numbers in the second document ([`EditPoints::keeps_numbers`]), or that
+/// are missing from either.
 pub(crate) fn renumbered_mesh_picks(before: &Document, after: &Document, picked: &MeshPointSelection) -> Vec<NodeId> {
     if std::ptr::eq(before, after) {
         return Vec::new();
@@ -97,10 +129,13 @@ pub(crate) fn renumbered_mesh_picks(before: &Document, after: &Document, picked:
         Some(paths) => paths.get(&id).and_then(|p| before.node_at(p)),
         None => before.node_uncached(id),
     };
-    let layout = |n| EditPoints::of(n).map(|points| points.layout());
+    let renumbered = |old, new| match (EditPoints::of(old), EditPoints::of(new)) {
+        (Some(old), Some(new)) => !old.keeps_numbers(&new),
+        (old, new) => old.is_some() != new.is_some(),
+    };
     ids.into_iter()
         .filter(|id| match (old_node(*id), after.node(*id)) {
-            (Some(old), Some(new)) => old != new && layout(old) != layout(new),
+            (Some(old), Some(new)) => old != new && renumbered(old, new),
             _ => true,
         })
         .collect()
@@ -252,7 +287,10 @@ impl Session {
         {
             self.restore_font_selection_after_failed_history_poll(poll);
         }
-        if let Some((uid, doc, picks)) = points_before {
+        // Each step of a batch that ran has unpicked what it renumbered itself, and the steps together say less: a
+        // point moved to where another one was looks like that one.
+        let steps_checked = id == "command.batch" && r.is_ok() && !self.previewing;
+        if let Some((uid, doc, picks)) = points_before.filter(|_| !steps_checked) {
             for (slot, picked) in picks.into_iter().enumerate() {
                 if let Some(picked) = picked {
                     self.keep_valid_mesh_picks(uid, &doc, picked, r.is_err(), slot);
@@ -271,40 +309,22 @@ impl Session {
             r => r,
         };
         // A top-level command may have noticed a change to the available fonts before the
-        // window's next poll. Report the lost range to automation too, in replies to actual edits
-        // or font refreshes. Hybrid commands' query results may be used as dialog parameters,
-        // so even an object reply to a read must keep its exact schema.
+        // window's next poll. Report the lost range, and area type that kept its wrap shapes, to
+        // automation too, in replies to actual edits or font refreshes. Hybrid commands' query
+        // results may be used as dialog parameters, so even an object reply to a read must keep
+        // its exact schema.
         if self.depth == 0
-            && let Some(uid) = self.active().map(|st| st.uid)
-            && self.font_reflow_selection_lost.contains(&uid)
+            && let Some((uid, key)) = self.active().map(|st| (st.uid, document_of(st)))
+            && (self.font_reflow_selection_lost.contains(&uid) || self.type_wrap_warnings.contains_key(&key))
             && (crate::refreshes_fonts(id)
                 || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
             && let Ok(Value::Object(fields)) = &mut r
         {
-            let warning = cmd::FONT_REFLOW_SELECTION_WARNING;
-            let reported = match fields.get_mut("warning") {
-                Some(Value::String(existing)) => {
-                    if !existing.contains(warning) {
-                        if !existing.is_empty() {
-                            existing.push_str("; ");
-                        }
-                        existing.push_str(warning);
-                    }
-                    true
-                }
-                None | Some(Value::Null) => {
-                    fields.insert("warning".into(), Value::String(warning.into()));
-                    true
-                }
-                _ => false,
-            };
-            if reported {
-                if let Some(details) = fields.get_mut("warningDetails").and_then(Value::as_array_mut).filter(|list| !list.is_empty())
-                    && !details.iter().any(|detail| detail.as_str() == Some(warning))
-                {
-                    details.push(Value::String(warning.into()));
-                }
+            if self.font_reflow_selection_lost.contains(&uid) && add_warning(fields, cmd::FONT_REFLOW_SELECTION_WARNING) {
                 self.font_reflow_selection_lost.remove(&uid);
+            }
+            if self.type_wrap_warnings.get(&key).is_some_and(|warning| add_warning(fields, warning)) {
+                self.type_wrap_warnings.remove(&key);
             }
         }
         r
@@ -450,7 +470,7 @@ impl Session {
     pub(crate) fn names_its_target(&self, id: &str, params: &Value, has_given_ids: bool) -> bool {
         let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
         match id {
-            "edit.clear" => params.get("ids").is_some() || has("points") || has("meshPoints"),
+            "edit.clear" => params.get("ids").is_some() || ["points", "meshPoints"].iter().any(|key| given(params, key).is_some()),
             "edit.copy" | "edit.cut" => params.get("selectedArtboards").is_some(),
             "type.changeCase" => !has_given_ids && has("selectedText"),
             "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" | "object.mockup.release" => has("id"),
@@ -613,6 +633,9 @@ impl Session {
             })
             .map(|d| (d.selection.clone(), self.paint.clone()));
         let run = |s: &mut Session| {
+            // A step of an action takes the text that is selected now.
+            let on_selection = cmd::type_selection::resolved(s, id, run_params)?;
+            let run_params = on_selection.as_ref().unwrap_or(run_params);
             if let Some(ids) = &select_first {
                 s.execute("select.set", &serde_json::json!({ "ids": ids }))?;
             }
@@ -726,7 +749,7 @@ impl Session {
                 self.note_entry_art(&art_before, art_from);
                 // The Action Studio list records what the journal records, into the document
                 // the command leaves in front, bound to this exact journal entry slot.
-                let live = self.record_action_studio_after(id, &p, stroke_before, cmd::actionstudio::stroke_art(id, &r));
+                let live = self.record_action_studio_after(id, &p, stroke_before, cmd::actionstudio::stroke_art(id, &r), &art_before, Vec::new());
                 self.keep_take_back(live);
             }
         }
@@ -769,7 +792,7 @@ impl Session {
 
     /// Record `key: value` in the running top-level command's journal entry (or its interaction's
     /// preview, or its step in a batch) unless its params give `key`. A null gives nothing, and
-    /// noted `defaultsOnly`, `editing`, `commands` and `with` replace the params' own values.
+    /// a noted key of [`NOTE_WINS`] replaces the params' own value.
     pub fn note_journal(&mut self, key: &str, value: Value) {
         if self.depth == self.note_depth {
             self.journal_note.insert(key.to_string(), value);
@@ -913,7 +936,7 @@ impl Session {
     /// commands, which are not journaled anyway. Returns the take-back target bound to the
     /// journal slot.
     pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
-        self.record_action_studio_after(id, params, self.action_studio_stroke_selection(id), None)
+        self.record_action_studio_after(id, params, self.action_studio_stroke_selection(id), None, &[], Vec::new())
     }
 
     /// Capture the newest stroke's selection before the top-level command `id` runs.
@@ -925,13 +948,17 @@ impl Session {
         StrokeSelectionSnapshot::capture(st, &st.doc, &st.selection, id)
     }
 
-    /// Record a command with its starting stroke selection and any art it drew.
+    /// Record a command with its starting stroke selection and any art it drew. `art_before` holds the
+    /// next object ids from before it ran, and is empty when they are not known. `steps_made` is the
+    /// type that the steps of a `command.batch` made, for [`Session::made_with_type`].
     pub(crate) fn record_action_studio_after(
         &mut self,
         id: &str,
         params: &Value,
         stroke_before: Option<StrokeSelectionSnapshot>,
         stroke_art: Option<NodeId>,
+        art_before: &[crate::action_art::NextId],
+        steps_made: Vec<vectorcraft_doc::MadeArt>,
     ) -> Option<crate::journal::LiveTakeBack> {
         let is_xform = matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform" | "command.batch");
         if !self.action_studio_recording() || id.starts_with("actionStudio.") || Self::action_studio_silent(id) {
@@ -952,7 +979,10 @@ impl Session {
         let selecting = (self.drawn_by_hand && !unselected && !self.prefs.select_newly_drawn_objects)
             .then(|| crate::cmd::actionstudio::selecting_new_art(id, params.clone()));
         let (id, params) = selecting.as_ref().map_or((id, params), |(id, params)| (*id, params));
-        let (rec_id, recorded_params) = if id == "object.transform"
+        let (rec_id, recorded_params) = if self.updating_changed_links && id == "links.update" {
+            // Played back, it looks for what has changed then.
+            ("links.updateChanged", serde_json::json!({}))
+        } else if id == "object.transform"
             && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(params, rotate_rel)
         {
             ("object.rotate", rotated)
@@ -1046,9 +1076,10 @@ impl Session {
             prev_tb.undo(st);
         }
         let label = crate::cmd::find_command(rec_id).map(|spec| spec.label)?;
+        let made = self.made_with_type(id, params, art_before, steps_made);
         let st = self.active_mut()?;
         let ran_on_stroke = replaced_link.or_else(|| stroke_before.and_then(|snapshot| snapshot.entry_for(st, rec_id, &recorded_params)));
-        st.record_live_entry(label, rec_id, recorded_params, ran_on_stroke, stroke_art.filter(|_| unselected))
+        st.record_live_entry(label, rec_id, recorded_params, ran_on_stroke, stroke_art.filter(|_| unselected), made)
     }
 
     /// Whether `params` hold a non-empty PDF password anywhere in them (`openPassword`,
@@ -1133,6 +1164,7 @@ impl Session {
     /// The journal from entry `start` on, as an action records it: without the params that only
     /// pin a replay to the original run ([`REPLAY_ONLY`]) or skip file output already written before a save.
     /// Omit preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
+    /// A step on the Type tool's selection leaves its text out ([`cmd::type_selection`]).
     /// A step that names only art that earlier steps made while the journal was held
     /// ([`crate::Journal::hold`]) says which steps made it, next to the ids ([`crate::action_art`]).
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
@@ -1150,6 +1182,10 @@ impl Session {
             })
             .collect();
         crate::action_art::link(&self.journal, &mut steps);
+        // After the references: text that an earlier step made stays named.
+        for (_, (id, p)) in &mut steps {
+            cmd::type_selection::leave_out_step_targets(id, p);
+        }
         steps.into_iter().map(|(_, step)| step).collect()
     }
 
@@ -1242,7 +1278,9 @@ impl Session {
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
             // So do a noted `editing` (the text frame Select All selected) and `commands`
             // (the steps a batch preview or shape trail ran, with their resolved params), and `with`
-            // or `follow` (the paths a drag took along, without those locked or hidden during it).
+            // or `follow` (the paths a drag took along, without those locked or hidden during it),
+            // `kerning` and `kerningBefore` (the one that the caret's place takes), and `story`
+            // (the Type tool selected the whole story).
             // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
             // the drag changed.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
@@ -1260,9 +1298,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with" | "follow" | "meshPoints"))
-                        || !note.contains_key(k)
-                    {
+                    if (!v.is_null() && !NOTE_WINS.contains(&k.as_str())) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }
@@ -1373,7 +1409,24 @@ impl Session {
 mod tests {
     use serde_json::json;
 
-    use super::with_settled_warnings;
+    use super::{Session, with_settled_warnings};
+
+    #[test]
+    fn settled_preview_collects_warning_details_and_legacy_warning() {
+        let mut session = Session::new();
+        let (_, settled) = session.collect_settled_warnings(|s| {
+            s.note_settled_preview_warnings(&json!({"warning": "two warnings", "warningDetails": ["first", "second"]}));
+            s.note_settled_preview_warnings(&json!({"warning": "legacy; with punctuation"}));
+        });
+        assert_eq!(
+            with_settled_warnings(json!(null), &settled),
+            json!({
+                "warning": "first; second; legacy; with punctuation",
+                "warningDetails": ["first", "second", "legacy; with punctuation"],
+                "previewWarning": "first; second; legacy; with punctuation"
+            })
+        );
+    }
 
     /// The command's own warning stays the one the status bar shows, and the settled preview's is
     /// kept beside it; a null result holds the preview's; other results are left as they are.
@@ -1384,8 +1437,11 @@ mod tests {
             with_settled_warnings(json!({"ran": 1, "warning": "own"}), &settled),
             json!({"ran": 1, "warning": "own", "previewWarning": "a; b"})
         );
-        assert_eq!(with_settled_warnings(json!({"warning": null}), &settled), json!({"warning": "a; b", "previewWarning": "a; b"}));
-        assert_eq!(with_settled_warnings(json!(null), &settled[..1]), json!({"warning": "a", "previewWarning": "a"}));
+        assert_eq!(
+            with_settled_warnings(json!({"warning": null}), &settled),
+            json!({"warning": "a; b", "warningDetails": ["a", "b"], "previewWarning": "a; b"})
+        );
+        assert_eq!(with_settled_warnings(json!(null), &settled[..1]), json!({"warning": "a", "warningDetails": ["a"], "previewWarning": "a"}));
         assert_eq!(with_settled_warnings(json!([1]), &settled), json!([1]));
         assert_eq!(with_settled_warnings(json!({"ran": 1}), &[]), json!({"ran": 1}));
     }

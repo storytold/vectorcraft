@@ -40,7 +40,7 @@ pub(crate) use align::{PlacedAnchors, align_direction, align_shift, choice, plac
 pub(crate) use arrange::group_nodes;
 pub use arrange::selection_has_ungroup_target;
 pub(crate) use bounds::{add_flat_warning, bounds_rewrite, bounds_work_limit, object_bounds_transform, object_bounds_transform_keeping, refit_drawn};
-pub(crate) use clipping::{mark_replacement, refresh as refresh_clips};
+pub(crate) use clipping::{fit_released as fit_released_clips, mark_replacement, refresh as refresh_clips, released as released_clips};
 pub use commands::specs;
 pub use compound::selection_has_clipping_release_target;
 pub(super) use compound::{
@@ -53,9 +53,9 @@ pub(crate) use length::lengths_measured;
 pub(super) use length::paths_length;
 pub(super) use optical_center::brush_pieces_can_draw;
 pub(crate) use pixelgrid::{
-    align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, keep_aligned_in, keep_aligned_in_with, keep_compound_aligned,
-    keep_compound_aligned_drawn, keep_pixel_aligned, keep_symbol_instances_aligned, refresh as refresh_pixel_aligned, resnap, snap_if_aligned,
-    snap_symbol_art, snaps_after_edit,
+    align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, in_aligned_compound, keep_aligned_in, keep_aligned_in_with,
+    keep_compound_aligned, keep_compound_aligned_drawn, keep_pixel_aligned, keep_pixel_aligned_with, keep_symbol_instances_aligned,
+    refresh as refresh_pixel_aligned, resnap, snap_if_aligned, snap_if_aligned_with, snap_symbol_art, snaps_after_edit,
 };
 pub(crate) use props::check_props;
 pub(super) use shape::{needs_recut, recut, same_corner_anchor, same_pie_angles};

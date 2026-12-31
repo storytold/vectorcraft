@@ -131,13 +131,15 @@ impl VectorcraftApp {
 
     /// Shows the font folder warnings this window has not shown yet in the status bar, once each
     /// ([`Self::show_background_warnings`]). `warnings` is the whole list,
-    /// [`vectorcraft_text::font_folder_warnings`], whose earlier entries were shown before.
+    /// [`vectorcraft_text::font_folder_warnings`], whose earlier entries were shown before. The notes
+    /// of a save, an export or a startup script that the status bar shows stay after them.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn report_font_folder_warnings(&mut self, mut warnings: Vec<String>) {
         let count = warnings.len();
         if count > self.font_folder_warnings_shown {
-            drop(warnings.drain(..self.font_folder_warnings_shown));
-            self.show_background_warnings(warnings);
+            let earlier: Vec<String> = warnings.drain(..self.font_folder_warnings_shown).collect();
+            let others = self.ui.status_notes.as_ref().is_some_and(|(_, notes)| notes.iter().any(|note| !earlier.contains(note)));
+            self.show_background_warnings(warnings, others);
             self.font_folder_warnings_shown = count;
         }
     }
@@ -290,5 +292,48 @@ mod tests {
         app.report_font_folder_warnings(warnings);
         assert_eq!(app.ui.status, later);
         assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec![later.to_owned()])));
+    }
+
+    /// The warnings of a save shown when a font folder warning arrives stay in the hover after it, and a print failure
+    /// among them keeps its place in the list.
+    #[test]
+    fn a_font_folder_warning_keeps_the_notes_of_the_save_shown_before_it() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let saved = ["One gradient was changed", "Printing from a script failed: offline"].map(str::to_owned);
+        crate::io::save::show_with_notes(&mut app, "Saved art.svg".into(), saved.to_vec());
+        app.ui.script_print_failure_notes = vec![(1, 1)];
+
+        let warning = "A font folder warning".to_owned();
+        app.report_font_folder_warnings(vec![warning.clone()]);
+        assert_eq!(app.ui.status, warning);
+        let [first, second] = saved;
+        assert_eq!(app.ui.status_notes, Some((warning.clone(), vec![warning, first, second])));
+        assert_eq!(app.ui.script_print_failure_notes, [(1, 2)]);
+    }
+
+    /// Startup script notes that stay after a font folder warning are translated as before it: the script's name in them
+    /// stays as it is.
+    #[test]
+    fn a_font_folder_warning_keeps_the_script_names_of_the_startup_notes() {
+        use crate::i18n::{Lang, LangExt as _, message};
+
+        let swedish = Lang::from_code("sv").expect("Swedish is bundled");
+        let translated = |app: &VectorcraftApp| -> Vec<String> {
+            let (_, notes) = app.ui.status_notes.as_ref().expect("the status bar has notes");
+            let text = |i: usize| app.ui.status_startup_note_text.get(i).and_then(Option::as_ref);
+            notes.iter().enumerate().map(|(i, note)| text(i).map_or_else(|| message(swedish, note), |text| text.localized(swedish, note))).collect()
+        };
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let failed = serde_json::json!({"name": "script file read refused: demo.js", "error": "line 1, column 1: SyntaxError (syntax)"});
+        crate::script_runs::reply_notes(&mut app, &serde_json::json!({"failed": [failed], "truncated": true}));
+        let before = translated(&app);
+        assert_eq!(before.len(), 2);
+        assert_ne!(before[0], message(swedish, &app.ui.status), "the name is not translated");
+
+        let warning = "A font folder warning";
+        app.report_font_folder_warnings(vec![warning.to_owned()]);
+        let kept: Vec<bool> = app.ui.status_startup_note_text.iter().map(Option::is_some).collect();
+        assert_eq!(kept, [false, true, false]);
+        assert_eq!(translated(&app), [vec![message(swedish, warning)], before].concat());
     }
 }

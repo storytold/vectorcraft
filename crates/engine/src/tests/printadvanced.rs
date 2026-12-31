@@ -40,6 +40,48 @@ fn a_flattener_preset_flattens_transparency_before_printing() {
     assert!(s.execute("print.preview", &bad).is_err() && s.execute("file.print", &bad).is_err());
 }
 
+/// In the document that PostScript separations flatten, the group for a placed document inside a placed
+/// file has its Pathfinder effect only with a 3D effect, whose faces it combines.
+#[test]
+fn separations_combine_the_3d_faces_of_a_document_in_a_placed_file() {
+    use crate::cmd::printadvanced::{PreparedNotes, separation_source};
+    use crate::tests_links::{Folder, place, save, session};
+
+    const EXTRUDE: &str = "threeD.extrude";
+    const ADD: &str = "pathfinder.add";
+    let dir = Folder::new("placed-separation-faces");
+    let inner = dir.file("inner.vectorcraft");
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    save(&mut s, &inner);
+    let cases: [(&[&str], &[&str]); _] = [(&[EXTRUDE, ADD], &[EXTRUDE, ADD]), (&[ADD], &[])];
+    for (i, (effects, kept)) in cases.into_iter().enumerate() {
+        let mut s = session();
+        let id = place(&mut s, &inner);
+        s.edit("test", |d, _| {
+            let effect = |id: &&str| vectorcraft_doc::Effect { id: (*id).into(), params: json!({}), visible: true };
+            d.node_mut(id).unwrap().appearance.effects = effects.iter().map(effect).collect();
+            Ok(())
+        })
+        .unwrap();
+        let outer = dir.file(&format!("outer-{i}.vectorcraft"));
+        save(&mut s, &outer);
+        let mut s = session();
+        place(&mut s, &outer);
+        let set = settings(json!({"output": {"mode": "separations"}}));
+        let source = separation_source(doc(&s), &set, &crate::cmd::flatten::FlattenOptions::default(), &mut PreparedNotes::default()).unwrap();
+        assert!(!source.has_placed(), "{effects:?}");
+        let mut found: Vec<Vec<String>> = vec![];
+        source.walk(|n| {
+            if !n.appearance.effects.is_empty() {
+                found.push(n.appearance.effects.iter().map(|e| e.id.clone()).collect());
+            }
+        });
+        let want: Vec<&[&str]> = if kept.is_empty() { vec![] } else { vec![kept] };
+        assert_eq!(found, want, "{effects:?}");
+    }
+}
+
 #[test]
 fn a_flattener_preset_flattens_an_opacity_mask_in_a_symbol_instance() {
     let mut s = Session::new();
@@ -287,6 +329,34 @@ fn simulated_character_outlines_keep_the_knockout_of_a_blend_without_solids() {
         let prepared = &doc.layers[0].children().unwrap()[0];
         assert!(matches!(prepared.kind, NodeKind::Group { .. }), "the blend is evaluated");
         assert_eq!(prepared.knockout, want, "with an image: {with_picture}");
+    }
+}
+
+/// Discard White Overprint leaves no ink in the steps between two white keys, so the blend stays live
+/// and takes nothing of the artwork limit. A yellow key gives the steps ink.
+#[test]
+fn simulated_character_outlines_leave_a_blend_of_discarded_white_live() {
+    let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    for stroked in [false, true] {
+        for (last, discard, live) in [(&white, true, true), (&white, false, false), (&yellow, true, false)] {
+            let mut doc = Document::new(200.0, 100.0);
+            doc.setup.discard_white_overprint = discard;
+            let keys = [&white, last].map(|paint| {
+                let mut key = text(&mut doc, false, &[]);
+                let NodeKind::Text(t) = &mut key.kind else { panic!("expected text") };
+                let style = &mut t.runs[0].style;
+                (style.fill, style.stroke) = if stroked { (Paint::None, paint.clone()) } else { (paint.clone(), Paint::None) };
+                (style.stroke_width, style.overprint_fill, style.overprint_stroke) = (2.0, !stroked, stroked);
+                Arc::new(key)
+            });
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(2), ..Default::default() };
+            let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+            insert(&mut doc, blend);
+            let original = doc.clone();
+            let kept = outline_simulated_characters("file.print", &mut doc, 1000).map(|()| doc == original).unwrap();
+            assert_eq!(kept, live, "stroked={stroked} discard={discard} last={last:?}");
+        }
     }
 }
 
@@ -1206,7 +1276,7 @@ fn simulated_character_outlines_budget_row_effect_expansion() {
         define(&mut doc, "Placement", placed);
         let carrier = text(&mut doc, true, &["Placement"]);
         insert(&mut doc, carrier);
-        vectorcraft_pdf::printed_document(&doc, &settings(json!({"advanced": {"overprints": "simulate"}}))).into_owned()
+        doc
     };
 
     for inline in [false, true] {
@@ -1223,6 +1293,9 @@ fn simulated_character_outlines_budget_row_effect_expansion() {
         assert!(preserved, "hidden Repeat stays live with row effects active");
 
         let mut small = fixture(2, true, inline, false);
+        // Print bakes the art of inline graphics before it outlines the characters.
+        let set = settings(json!({"advanced": {"overprints": "simulate"}}));
+        let mut baked = vectorcraft_pdf::printed_document(&small, &set).into_owned();
         let mut combined = small.clone();
         let carrier = combined.layers[0].children().unwrap()[0].clone();
         let copy = combined.reid(&carrier);
@@ -1231,14 +1304,31 @@ fn simulated_character_outlines_budget_row_effect_expansion() {
         assert!(result.is_err_and(|error| error.to_string().contains("print artwork limit")), "both placements share the budget");
 
         outline_simulated_characters("file.print", &mut small, 20).unwrap();
-        let mut painted = 0;
+        let mut lefts = vec![];
         small.layers[0].walk(&mut |node| {
             if node.name.as_deref() == Some("Chip") {
                 assert_eq!(node.appearance.fill().unwrap().effects[0].id, "distort.transform");
-                painted += 1;
+                lefts.push(node.geometric_bounds().unwrap().x0);
             }
         });
-        assert_eq!(painted, 4);
+        assert_eq!(lefts.len(), 4);
+
+        outline_simulated_characters("file.print", &mut baked, 100).unwrap();
+        let mut moved = vec![];
+        baked.layers[0].walk(&mut |node| {
+            if node.name.as_deref() == Some("Chip") {
+                // The chip's outline without paint stays in its place beside the fill.
+                node.walk(&mut |part| {
+                    if part.appearance.fill().is_some_and(|fill| !fill.paint.is_none()) {
+                        moved.push(part.geometric_bounds().unwrap().x0);
+                    }
+                });
+            }
+        });
+        assert_eq!(moved.len(), 4, "inline: {inline}");
+        for (moved, left) in moved.iter().zip(&lefts) {
+            assert!((moved - left - 3.0).abs() < 1e-6, "inline: {inline}: a baked chip is at {moved}, from {left}");
+        }
 
         let mut plain = fixture(500, false, inline, false);
         outline_simulated_characters("file.print", &mut plain, 10).unwrap();
@@ -1852,11 +1942,14 @@ fn simulated_character_outlines_keep_the_stroke_of_warped_clipping_type() {
         let near = |a: f64, b: f64| (a - b).abs() < 0.05;
         assert!(near(printed.x0, drawn.x0) && near(printed.x1, drawn.x1), "{width} pt: {printed:?}, want {drawn:?}");
         assert!(near(printed.y0, drawn.y0) && near(printed.y1, drawn.y1), "{width} pt: {printed:?}, want {drawn:?}");
-        // The effect on the instance's fill moves the letters' fill 3 pt to the right, and that fill
-        // paints the whole region there.
-        let fill = moved_box(&doc, &members(&doc.layers[0])[1]);
-        assert!(near(fill.x0, printed.x0 + 3.0) && near(fill.x1, printed.x1 + 3.0), "{width} pt: the fill {fill:?} covers {printed:?}");
+        // The letters' fill paints the whole region where it is: it takes no effects of the instance's fill.
+        // The art that the letters clip does, which moves it 3 pt to the right.
+        let [_, fill, art] = members(&doc.layers[0]);
+        let fill = moved_box(&doc, &fill);
+        assert!(near(fill.x0, printed.x0) && near(fill.x1, printed.x1), "{width} pt: the fill {fill:?} covers {printed:?}");
         assert!(near(fill.y0, printed.y0) && near(fill.y1, printed.y1), "{width} pt: the fill {fill:?} covers {printed:?}");
+        let (still, moved) = (art.geometric_bounds().unwrap(), moved_box(&doc, &art));
+        assert!(near(moved.x0, still.x0 + 3.0) && near(moved.x1, still.x1 + 3.0), "{width} pt: the art moves from {still:?} to {moved:?}");
         canvas.push(drawn);
     }
     assert!(canvas[1].width() > canvas[0].width() + 3.0, "the region takes the width of the stroke: {canvas:?}");
@@ -2263,6 +2356,46 @@ fn simulated_character_outlines_add_the_effects_of_an_instance_to_the_bent_strok
     assert_eq!(taken, [["stylize.outerGlow"]]);
 }
 
+/// The Offset Path of an instance runs before the plane of the instance around it takes the art. The filled
+/// path that its envelope makes of a stroke first takes the glow on the stroke of the outer instance and not
+/// the shadow on its fill, also when the inner instance is in perspective.
+#[test]
+fn simulated_character_outlines_add_the_effects_of_an_instance_to_the_bent_strokes_of_one_with_an_effect() {
+    use vectorcraft_render::effects::new_effect;
+
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    for projected in [false, true] {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut line = patch(&mut doc, "Line", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        line.appearance = Appearance::basic(Paint::None, magenta.clone(), 4.0).into();
+        let bent = print_envelope(&mut doc, vec![Arc::new(line)], 30.0);
+        define(&mut doc, "Bent", bent);
+        let mut inner = instance(&mut doc, "Inner", "Bent", Affine::IDENTITY);
+        inner.appearance.effects.push(new_effect("path.offsetPath", &json!({"offset": 1})).unwrap());
+        if projected {
+            attach_projection(&mut inner, PRINT_PLANE.to_array());
+        }
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(inner)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+        placed.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+        placed.appearance.fill_mut().unwrap().effects.push(new_effect("stylize.dropShadow", &json!({})).unwrap());
+        placed.appearance.stroke_mut().unwrap().effects.push(new_effect("stylize.outerGlow", &json!({})).unwrap());
+        attach_projection(&mut placed, PRINT_PLANE.to_array());
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+        let mut taken = vec![];
+        doc.layers[0].walk(&mut |n| {
+            for i in n.appearance.items.iter().filter(|i| i.paint() == &magenta) {
+                taken.push((i.is_fill(), i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
+            }
+        });
+        assert_eq!(taken, [(true, vec!["stylize.outerGlow".to_string()])], "inner instance in perspective: {projected}");
+    }
+}
+
 fn check_the_effects_of_an_instance_on_a_plane() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId};
 
@@ -2432,6 +2565,302 @@ fn simulated_character_outlines_build_the_solids_of_a_blend_beside_the_type_from
     let (instance, group, flat) = (right(false, true), right(true, true), right(false, false));
     assert!((instance - group).abs() < 0.05, "{instance}, not {group}");
     assert!((flat - group).abs() > 1.0, "the plane moves the solid: {flat}, {group}");
+}
+
+/// A plane that takes a point at x to x / (1 + 0.005 x).
+const PRINT_PLANE: Homography = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]);
+
+fn offset_effect() -> vectorcraft_doc::Effect {
+    vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 10}), visible: true }
+}
+
+/// The geometry effects of a symbol instance beside the type run on its flat art before the plane of the
+/// instance around it takes it, and so do those of the instance in perspective itself. Those listed after
+/// a 3D effect stay with it, for the solid.
+#[test]
+fn simulated_character_outlines_run_the_effects_of_instances_before_the_plane() {
+    use vectorcraft_render::effects::{EXTRUDE, new_effect};
+
+    let offset = offset_effect().id;
+    for (what, holder, solid, left) in [
+        ("nested", "Nested", false, vec![]),
+        ("nested, 3D", "Nested", true, vec![EXTRUDE.to_string(), offset]),
+        ("in perspective", "Projected", false, vec![]),
+    ] {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        define(&mut doc, "Chip", chip);
+        let mut nested = instance(&mut doc, "Nested", "Chip", Affine::IDENTITY);
+        if holder == "Nested" {
+            nested.appearance.effects.push(offset_effect());
+        }
+        if solid {
+            nested.appearance.effects.extend([new_effect(EXTRUDE, &json!({})).unwrap(), offset_effect()]);
+        }
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(nested)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+        if holder == "Projected" {
+            placed.appearance.effects.push(offset_effect());
+        }
+        attach_projection(&mut placed, PRINT_PLANE.to_array());
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+        let chip = named(&doc.layers[0], "Chip").expect("the symbol art").geometric_bounds().unwrap();
+        // The offset takes the sides to 10 and 70, and the plane takes those to 10 / 1.05 and 70 / 1.35.
+        assert!((chip.x0 - 10.0 / 1.05).abs() < 0.05 && (chip.x1 - 70.0 / 1.35).abs() < 0.05, "{what}: {chip:?}");
+        let holder = named(&doc.layers[0], holder).expect("the art of the instance");
+        let effects: Vec<_> = holder.appearance.effects.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(effects, left, "{what}");
+    }
+}
+
+/// Type and blends of type in perspective print where the canvas draws their effects and copies.
+#[test]
+fn simulated_character_outlines_run_the_effects_of_type_and_blends_before_the_plane() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+    use vectorcraft_render::effects;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let mut lettering = text(&mut doc, true, &[]);
+    lettering.name = Some("Lettering".into());
+    lettering.appearance.effects.push(offset_effect());
+    attach_projection(&mut lettering, PRINT_PLANE.to_array());
+    let canvas = effects::reshape(Some(&doc), &lettering, None).unwrap().geometric_bounds().unwrap();
+    let mut shown = vec![("Lettering", canvas)];
+    insert(&mut doc, lettering);
+
+    let chip = patch(&mut doc, "Inline chip", Color::BLACK, Rect::new(0.0, 0.0, 30.0, 20.0));
+    define(&mut doc, "Chip", chip);
+    let mut copied = text(&mut doc, true, &["Chip"]);
+    let NodeKind::Text(t) = &mut copied.kind else { panic!("expected text") };
+    t.runs[1].inline.as_mut().unwrap().baseline_shift = 40.0;
+    copied.name = Some("Copied lettering".into());
+    copied.appearance.effects.extend([
+        Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"scaleH": 180, "scaleV": 160, "copies": 1}), visible: true },
+    ]);
+    attach_projection(&mut copied, PRINT_PLANE.to_array());
+    let canvas = effects::reshape(Some(&doc), &copied, None).unwrap();
+    let shadows = |art: &Node| {
+        let mut count = 0;
+        art.walk(&mut |n| count += n.appearance.effects.iter().filter(|e| e.visible && e.id == "stylize.dropShadow").count());
+        count
+    };
+    let canvas_shadows = shadows(&canvas);
+    assert!(canvas_shadows > 1, "the canvas gives each copy a shadow");
+    shown.push(("Copied lettering", canvas.geometric_bounds().unwrap()));
+    insert(&mut doc, copied);
+
+    let keys = [0.0, 80.0].map(|x| {
+        let mut key = text(&mut doc, true, &[]);
+        key.transform(Affine::translate((x, 0.0)), false);
+        Arc::new(key)
+    });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+    blend.name = Some("Blend".into());
+    blend.appearance.effects.push(offset_effect());
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(blend)]);
+    define(&mut doc, "Artwork", art.clone());
+    let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+    attach_projection(&mut placed, PRINT_PLANE.to_array());
+    let canvas = effects::reshape(Some(&doc), &placed, Some(&art)).unwrap();
+    shown.push(("Blend", named(&canvas, "Blend").expect("the blend").geometric_bounds().unwrap()));
+    insert(&mut doc, placed);
+
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    let copied = named(&doc.layers[0], "Copied lettering").expect("the printed copies");
+    assert_eq!(shadows(copied), canvas_shadows, "the printed copies keep the same shadows as the canvas");
+    for (what, shown) in shown {
+        let printed = named(&doc.layers[0], what).expect("the art").geometric_bounds().unwrap();
+        let near = |a: f64, b: f64| (a - b).abs() < 0.1;
+        assert!(near(printed.x0, shown.x0) && near(printed.x1, shown.x1), "{what}: {printed:?} in print, {shown:?} on the canvas");
+        assert!(near(printed.y0, shown.y0) && near(printed.y1, shown.y1), "{what}: {printed:?} in print, {shown:?} on the canvas");
+    }
+}
+
+/// A shadow before a scaling effect changes the reference box on the canvas and in print.
+#[test]
+fn simulated_character_outlines_scale_a_projected_instance_about_its_shadow_bounds() {
+    use vectorcraft_doc::Effect;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(40.0, 20.0, 80.0, 60.0));
+    let glyph = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(chip)]);
+    define(&mut doc, "Artwork", art.clone());
+    let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+    placed.appearance.effects.extend([
+        Effect { id: "stylize.dropShadow".into(), params: json!({"blur": 2, "x": 18, "y": -9}), visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"scaleH": 180, "scaleV": 160}), visible: true },
+    ]);
+    attach_projection(&mut placed, PRINT_PLANE.to_array());
+    let bounds = |art: &Node| named(art, "Chip").unwrap().geometric_bounds().unwrap();
+    let canvas = |n: &Node| bounds(&vectorcraft_render::effects::reshape(Some(&doc), n, Some(&art)).unwrap());
+    let shown = canvas(&placed);
+    let mut without_shadow = placed.clone();
+    without_shadow.appearance.effects[0].visible = false;
+    assert!((shown.x0 - canvas(&without_shadow).x0).abs() > 1.0, "the shadow shifts the scaling reference point");
+    insert(&mut doc, placed);
+
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    let printed = bounds(&doc.layers[0]);
+    for (a, b) in [(printed.x0, shown.x0), (printed.y0, shown.y0), (printed.x1, shown.x1), (printed.y1, shown.y1)] {
+        assert!((a - b).abs() < 0.05, "{printed:?} in print, {shown:?} on the canvas");
+    }
+}
+
+/// Print keeps the active fill's shadow on the same copies as the canvas.
+#[test]
+fn simulated_character_outlines_keep_a_projected_instances_fill_shadows() {
+    let mut doc = Document::new(300.0, 100.0);
+    let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+    define(&mut doc, "Chip", chip.clone());
+    let mut placed = instance(&mut doc, "Projected", "Chip", Affine::IDENTITY);
+    placed.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    placed.appearance.fill_mut().unwrap().effects.push(vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"blur": 2, "x": 2, "y": 2}),
+        visible: true,
+    });
+    placed.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: json!({"scaleH": 180, "scaleV": 160, "copies": 1, "strokes": true}),
+        visible: true,
+    });
+    attach_projection(&mut placed, PRINT_PLANE.to_array());
+    let shadows = |art: &Node| {
+        let mut count = 0;
+        art.walk(&mut |n| {
+            let rows = n.appearance.items.iter().flat_map(|item| item.effects());
+            count += n.appearance.effects.iter().chain(rows).filter(|e| e.visible && e.id == "stylize.dropShadow").count();
+        });
+        count
+    };
+    let canvas = vectorcraft_render::effects::reshape(Some(&doc), &placed, Some(&chip)).unwrap();
+    let canvas_shadows = shadows(&canvas);
+    assert!(canvas_shadows > 1, "the canvas gives the copies shadows");
+    let glyph = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(placed), Arc::new(glyph)]);
+    define(&mut doc, "Artwork", art);
+    let outer = instance(&mut doc, "Outer", "Artwork", Affine::IDENTITY);
+    insert(&mut doc, outer);
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    let printed = named(&doc.layers[0], "Projected").expect("the printed instance");
+    assert_eq!(shadows(printed), canvas_shadows);
+}
+
+/// The print limit counts a member's Transform copies when that member is drawn.
+#[test]
+fn simulated_character_outlines_charge_copies_of_visible_instance_members() {
+    for fill in [false, true] {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        let effects = if fill { &mut chip.appearance.fill_mut().unwrap().effects } else { &mut chip.appearance.effects };
+        effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 1, "copies": 200}), visible: true });
+        let glyph = text(&mut doc, true, &[]);
+        let grouped = |id, chip| Node::group(id, vec![Arc::new(chip), Arc::new(glyph.clone())]);
+        let id = doc.alloc_id();
+        define(&mut doc, "Artwork", grouped(id, chip.clone()));
+        let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+        placed.appearance.effects.push(offset_effect());
+        attach_projection(&mut placed, PRINT_PLANE.to_array());
+        insert(&mut doc, placed);
+
+        let mut hidden = doc.clone();
+        chip.visible = false;
+        hidden.symbols[0].art = Arc::new(grouped(id, chip));
+        outline_simulated_characters("file.print", &mut hidden, 100).unwrap();
+        let outlined = named(&hidden.layers[0], "Projected").unwrap();
+        assert!(matches!(outlined.kind, NodeKind::Group { .. }));
+
+        let before = doc.clone();
+        let error = outline_simulated_characters("file.print", &mut doc, 100).unwrap_err();
+        assert!(error.to_string().contains("print artwork limit"), "fill: {fill}: {error}");
+        assert!(doc == before, "a refused copy leaves the source intact");
+    }
+}
+
+/// Print charges the pieces a Warp effect cuts from a flat image after checking for Transform copies.
+#[test]
+fn flat_print_effects_charge_the_pieces_of_a_warped_image() {
+    use vectorcraft_doc::{Effect, ImageObject};
+    use vectorcraft_render::effects::run_effects_on_flat_art;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let image = ImageObject {
+        key: "Warped image".into(),
+        width: 30,
+        height: 20,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+    let flat = Node::group(doc.alloc_id(), vec![Arc::new(image)]);
+    let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+    placed.appearance.effects.push(Effect { id: "warp.arc".into(), params: json!({"bend": 30}), visible: true });
+    attach_projection(&mut placed, PRINT_PLANE.to_array());
+
+    let mut made = flat.clone();
+    let charges = std::cell::RefCell::new(Vec::new());
+    let reserve = |count| {
+        charges.borrow_mut().push(count);
+        true
+    };
+    assert!(run_effects_on_flat_art(&doc, &placed, &mut made, &reserve, false).is_some());
+    assert!(matches!(charges.into_inner().as_slice(), [0, added] if *added > 0));
+    assert!(made.count_with_masks() > flat.count_with_masks());
+
+    let mut refused = flat.clone();
+    assert!(run_effects_on_flat_art(&doc, &placed, &mut refused, &|count| count == 0, false).is_none());
+    assert_eq!(refused.count_with_masks(), flat.count_with_masks());
+}
+
+/// The copies that the Transform effect of a symbol instance makes before the plane takes them count
+/// toward the artwork limit.
+#[test]
+fn simulated_character_outlines_charge_the_copies_that_effects_make_before_the_plane() {
+    let subpaths = |art: &Node| {
+        let mut count = 0;
+        art.walk(&mut |n| count += n.path_data().map_or(0, |p| p.subpaths.len()));
+        count
+    };
+    let printed = |copies: u32| {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        define(&mut doc, "Chip", chip.clone());
+        let mut nested = instance(&mut doc, "Nested", "Chip", Affine::IDENTITY);
+        let params = json!({"moveH": 1, "copies": copies});
+        nested.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        let mut canvas_source = nested.clone();
+        attach_projection(&mut canvas_source, PRINT_PLANE.to_array());
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(nested)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+        attach_projection(&mut placed, PRINT_PLANE.to_array());
+        insert(&mut doc, placed);
+        let before = doc.clone();
+        let result = outline_simulated_characters("file.print", &mut doc, 100);
+        if result.is_ok() {
+            let canvas = vectorcraft_render::effects::reshape(Some(&before), &canvas_source, Some(&chip)).unwrap();
+            let got = named(&doc.layers[0], "Nested").expect("the printed symbol art");
+            assert_eq!(subpaths(got), subpaths(&canvas), "the printed symbol has the canvas's copies");
+            assert_eq!(subpaths(&canvas) > subpaths(&chip), copies > 0);
+        }
+        (result, doc == before)
+    };
+    assert!(matches!(printed(0), (Ok(()), false)));
+    assert!(matches!(printed(4), (Ok(()), false)));
+    let (result, unchanged) = printed(200);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("print artwork limit"), "{error}");
+    assert!(unchanged, "the refusal leaves the document unchanged");
 }
 
 #[test]
@@ -2632,6 +3061,754 @@ fn simulated_character_outlines_skip_contents_of_empty_glyph_clips_in_envelopes(
     let result = outline_simulated_characters("file.print", &mut doc, 250);
     assert!(result.is_ok(), "{result:?}");
     assert!(named(&doc.layers[0], "Inline chip").is_none(), "nothing shows through an empty glyph clip");
+}
+
+/// The frame of the type that [`crop_marked_text`] makes.
+const CROP_MARKED_FRAME: Rect = Rect::new(10.0, 10.0, 180.0, 90.0);
+
+/// Area type whose frame only Crop Marks draw.
+fn crop_marked_text(doc: &mut Document, overprints: bool) -> Node {
+    use vectorcraft_doc::{Effect, TextKind};
+
+    let mut framed = text(doc, overprints, &[]);
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("expected text") };
+    t.xf = Affine::IDENTITY;
+    t.kind = TextKind::Area { frame: shapes::rectangle(CROP_MARKED_FRAME) };
+    let marks = Effect { id: vectorcraft_render::effects::CROP_MARKS.into(), params: json!({}), visible: true };
+    t.type_path_paint = Some(Box::new(Appearance { effects: vec![marks], ..Default::default() }));
+    framed
+}
+
+/// Print takes framed type with a few copies, each with a shadow, and reports the artwork limit for type
+/// whose copies pass it, after a part of them, in the document and in the art of an instance whose fill
+/// has an effect.
+#[test]
+fn simulated_character_outlines_limit_the_copies_of_marked_type() {
+    use vectorcraft_doc::Effect;
+
+    for in_instance in [false, true] {
+        // The result, whether the document is unchanged, and how many objects the effects reserved.
+        let print = |copies: u32, remaining: usize| {
+            let mut doc = Document::new(2000.0, 200.0);
+            let mut framed = crop_marked_text(&mut doc, true);
+            let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+            framed.appearance.effects =
+                vec![effect("stylize.dropShadow", json!({})), effect("distort.transform", json!({"moveH": 1, "copies": copies}))];
+            if in_instance {
+                define(&mut doc, "Framed", framed);
+                framed = instance(&mut doc, "Copies", "Framed", Affine::IDENTITY);
+                let mut fill = vectorcraft_doc::FillLayer::new(Paint::None);
+                fill.effects.push(effect("distort.transform", json!({"moveH": 3})));
+                framed.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+            }
+            insert(&mut doc, framed);
+            let before = doc.clone();
+            let around = 1_000_000;
+            let mut left = around;
+            let printed = vectorcraft_doc::live::with_placement_work(&mut left, || {
+                (outline_simulated_characters("file.print", &mut doc, remaining).map_err(|error| error.to_string()), 0)
+            });
+            let (printed, _) = printed.expect("the limit around print takes all of this work");
+            (printed, doc == before, around - left)
+        };
+        let (printed, unchanged, reserved) = print(3, 1_000);
+        assert_eq!((printed, unchanged), (Ok(()), false), "in an instance: {in_instance}: outlined");
+        // Each copy holds at least one object.
+        assert!(reserved >= 3, "in an instance: {in_instance}: {reserved} objects reserved for three copies");
+        let (printed, unchanged, reserved) = print(1000, 100);
+        assert!(printed.is_err_and(|error| error.contains("print artwork limit")), "in an instance: {in_instance}");
+        assert!(unchanged, "in an instance: {in_instance}: the refused document stays as it was");
+        // Copies that cannot fit are refused before the first one is made, or after a part of them.
+        assert!(reserved < 1000, "in an instance: {in_instance}: {reserved} objects reserved for 1,000 copies");
+    }
+}
+
+/// `n` with the fills and effects of the groups in it as art.
+fn painted_groups(doc: &Document, n: &Node) -> Node {
+    let mut art = vectorcraft_render::effects::evaluate_container(Some(doc), n).unwrap_or_else(|| n.clone());
+    for c in art.children_mut().into_iter().flatten() {
+        *c = Arc::new(painted_groups(doc, c));
+    }
+    art
+}
+
+/// The number of marked frames in what `doc` prints, and the bounds of the paths that `fill` paints, with
+/// the fills and effects of the groups in it as art.
+fn printed_marks_and_fills(doc: &mut Document, fill: &Paint) -> (usize, Vec<Rect>) {
+    use vectorcraft_render::effects;
+
+    outline_simulated_characters("file.print", doc, 100_000).unwrap();
+    let (mut marked, mut fills) = (0, vec![]);
+    painted_groups(doc, &doc.layers[0]).walk(&mut |n| {
+        let Some(path) = n.path_data() else { return };
+        marked += usize::from(effects::has_crop_marks(n));
+        if n.appearance.fill().is_some_and(|own| own.paint == *fill) {
+            fills.extend(path.bounds());
+        }
+    });
+    (marked, fills)
+}
+
+/// The fill of a group in symbol art paints the letters of area type in it, or the region that they clip
+/// to, and not the frame that only Crop Marks draw. The frame keeps its marks, in clipping pieces that do
+/// not overlap too, but for clipping type without characters. The art of a repeat has a frame in each of
+/// its nine copies, and a repeat that stays live holds the one that it copies.
+#[test]
+fn simulated_character_outlines_leave_marked_type_frames_out_of_group_fills() {
+    use vectorcraft_doc::{Effect, RepeatSpec};
+
+    fn clip(doc: &mut Document, framed: Node) -> Node {
+        let clipped = patch(doc, "Clipped art", Color::BLACK, CROP_MARKED_FRAME);
+        let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(framed), Arc::new(clipped)]);
+        clip.set_clips(true);
+        clip
+    }
+    // The type and a square far from it have no region in common to clip to.
+    fn clip_apart(doc: &mut Document, framed: Node) -> Node {
+        let far = patch(doc, "Far piece", Color::BLACK, CROP_MARKED_FRAME.with_origin((900.0, 900.0)));
+        let mut pieces = Node::group(doc.alloc_id(), vec![Arc::new(framed), Arc::new(far)]);
+        pieces.extras_mut().clip_pieces = true;
+        pieces.extras_mut().clip_intersect = true;
+        clip(doc, pieces)
+    }
+    fn empty_clip(doc: &mut Document, mut framed: Node) -> Node {
+        let NodeKind::Text(t) = &mut framed.kind else { panic!("expected text") };
+        t.runs.clear();
+        clip(doc, framed)
+    }
+    fn blend(doc: &mut Document, framed: Node) -> Node {
+        Node::new(doc.alloc_id(), NodeKind::Blend { children: vec![Arc::new(framed)], spec: Default::default() })
+    }
+    fn effected_blend(doc: &mut Document, framed: Node, id: &str, params: Value) -> Node {
+        let mut blend = blend(doc, framed);
+        blend.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+        blend
+    }
+    fn moved_blend(doc: &mut Document, framed: Node) -> Node {
+        effected_blend(doc, framed, "distort.transform", json!({"moveH": 5}))
+    }
+    fn shadowed_blend(doc: &mut Document, framed: Node) -> Node {
+        effected_blend(doc, framed, "stylize.dropShadow", json!({}))
+    }
+    fn repeat(doc: &mut Document, framed: Node) -> Node {
+        Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(framed)], 0.0, 0.0)))
+    }
+    fn plain(_: &mut Document, framed: Node) -> Node {
+        framed
+    }
+    fn inline(doc: &mut Document, framed: Node) -> Node {
+        define(doc, "Inline type", framed);
+        text(doc, false, &["Inline type"])
+    }
+    type Member = fn(&mut Document, Node) -> Node;
+
+    // The member of the filled group, whether the instance's fill has an effect, whether the fill has
+    // nothing to paint, and how many marked frames print.
+    let cases: [(&str, Member, bool, bool, usize); _] = [
+        ("clipping type", clip, true, false, 1),
+        ("clipping type without characters", empty_clip, true, true, 0),
+        ("type in a transformed blend", moved_blend, true, false, 1),
+        ("type in a blend with a shadow", shadowed_blend, true, false, 1),
+        ("type in a blend", blend, true, false, 1),
+        ("type", plain, true, false, 1),
+        ("type in an instance without effects", plain, false, false, 1),
+        ("type in an inline graphic", inline, false, false, 1),
+        ("clipping pieces without a region", clip_apart, true, true, 1),
+        ("clipping pieces without a region in an instance without effects", clip_apart, false, true, 1),
+        ("type in a repeat", repeat, true, false, 9),
+        // The repeat copies the one frame in it.
+        ("type in a repeat that stays live", repeat, false, false, 1),
+    ];
+    let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
+    for (what, member, effected, empty, marks) in cases {
+        let mut doc = Document::new(300.0, 100.0);
+        let framed = crop_marked_text(&mut doc, false);
+        let member = member(&mut doc, framed);
+        let mut filled = Node::group(doc.alloc_id(), vec![Arc::new(member)]);
+        filled.appearance = Appearance::basic(blue.clone(), Paint::None, 0.0).into();
+        // A separate overprinting text object makes the instance enter the outline pass.
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(filled)]);
+        define(&mut doc, "Artwork", art);
+        let placed =
+            if effected { effected_print_instance(&mut doc, Affine::IDENTITY) } else { instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY) };
+        insert(&mut doc, placed);
+
+        let (marked, fills) = printed_marks_and_fills(&mut doc, &blue);
+        assert_eq!(marked, marks, "{what}: the marked frames");
+        assert_eq!(fills.is_empty(), empty, "{what}: the fill paints the letters: {fills:?}");
+        for fill in fills {
+            assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "{what}: the fill does not paint the frame: {fill:?}");
+        }
+    }
+}
+
+/// Outlining keeps the frame that only Crop Marks draw beside the letters, for type directly in the
+/// document and in symbol art. The fill of a group around the type does not paint the frame. A Pathfinder
+/// effect around the type leaves the frame out.
+#[test]
+fn simulated_character_outlines_keep_marked_type_frames_beside_the_letters() {
+    use vectorcraft_doc::Effect;
+
+    let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
+    let filled = Appearance::basic(blue.clone(), Paint::None, 0.0);
+    let pathfinder = Appearance { effects: vec![Effect { id: "pathfinder.add".into(), params: json!({}), visible: true }], ..Default::default() };
+    let cases = [
+        ("type in the document", false, Appearance::default(), 1),
+        ("type in a filled group in the document", false, filled, 1),
+        ("type in a Pathfinder group in the document", false, pathfinder.clone(), 0),
+        ("type in a symbol", true, Appearance::default(), 1),
+        ("type in a Pathfinder group in a symbol", true, pathfinder, 0),
+    ];
+    for (what, in_symbol, look, marks) in cases {
+        let mut doc = Document::new(300.0, 100.0);
+        let framed = crop_marked_text(&mut doc, true);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(framed)]);
+        group.appearance = look.into();
+        if in_symbol {
+            define(&mut doc, "Artwork", group);
+            group = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        }
+        insert(&mut doc, group);
+
+        let (marked, fills) = printed_marks_and_fills(&mut doc, &blue);
+        assert_eq!(marked, marks, "{what}: the marked frames");
+        for fill in fills {
+            assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "{what}: the fill does not paint the frame: {fill:?}");
+        }
+        assert!(!doc.any_node(|n| matches!(n.kind, NodeKind::Text(_))) || in_symbol, "{what}: the letters are outlines");
+    }
+}
+
+/// In a filled group in the document, the type of a blend's two keys and three steps keeps its marked frame,
+/// as on the canvas, also with a geometry effect of a group around the filled group.
+#[test]
+fn simulated_character_outlines_keep_marks_of_blends_in_filled_groups() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+
+    let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+    let cases = [
+        ("a plain group", vec![], false),
+        ("a group with a Transform effect", vec![moved.clone()], false),
+        ("a group with a Transform effect in a filled group", vec![moved], true),
+    ];
+    for (what, effects, in_filled) in cases {
+        let mut doc = Document::new(300.0, 100.0);
+        let keys = [(); 2].map(|()| Arc::new(crop_marked_text(&mut doc, true)));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+        let mut filled = Node::group(doc.alloc_id(), vec![Arc::new(blend)]);
+        filled.appearance = Appearance::basic(blue.clone(), Paint::None, 0.0).into();
+        let mut around = Node::group(doc.alloc_id(), vec![Arc::new(filled)]);
+        around.appearance.effects = effects;
+        if in_filled {
+            around = Node::group(doc.alloc_id(), vec![Arc::new(around)]);
+            around.appearance = Appearance::basic(blue.clone(), Paint::None, 0.0).into();
+        }
+        insert(&mut doc, around);
+
+        let (marked, fills) = printed_marks_and_fills(&mut doc, &blue);
+        assert_eq!(marked, 5, "the marked frames in {what}");
+        assert!(!fills.is_empty(), "the fill paints the letters in {what}");
+        for fill in fills {
+            assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "the fill does not paint the frame in {what}: {fill:?}");
+        }
+    }
+}
+
+/// The fill of a filled group becomes art with an id of its own, and its Transform effect with Random on
+/// keeps the values that it takes by the id of the group.
+#[test]
+fn simulated_character_outlines_keep_random_transforms_of_group_fills() {
+    use vectorcraft_doc::{Effect, random_transform::settle_own};
+
+    let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
+    let mut doc = Document::new(300.0, 100.0);
+    let framed = crop_marked_text(&mut doc, true);
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(framed)]);
+    group.appearance = Appearance::basic(blue.clone(), Paint::None, 0.0).into();
+    let random = Effect { id: "distort.transform".into(), params: json!({"moveH": 50, "random": true}), visible: true };
+    group.appearance.fill_mut().unwrap().effects.push(random.clone());
+    let mut settled = group.clone();
+    settle_own(&mut settled);
+    let expected = settled.appearance.fill().unwrap().effects.clone();
+    assert_ne!(expected, vec![random], "the effect takes values by the id of the group");
+    insert(&mut doc, group);
+
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    let mut fills = vec![];
+    doc.layers[0].walk(&mut |n| {
+        if let Some(fill) = n.appearance.fill().filter(|fill| n.path_data().is_some() && fill.paint == blue) {
+            fills.push(fill.effects.clone());
+        }
+    });
+    assert_eq!(fills, vec![expected; fills.len().max(1)]);
+}
+
+/// The copies that a Transform effect makes of type with a marked frame count toward the artwork limit.
+/// Without room for them print is refused, and the document stays as it is.
+#[test]
+fn simulated_character_outlines_count_the_copies_of_marked_type() {
+    use vectorcraft_doc::Effect;
+
+    let fixture = |copies: u32| {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut framed = crop_marked_text(&mut doc, true);
+        framed.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 1, "copies": copies}), visible: true });
+        insert(&mut doc, framed);
+        doc
+    };
+    outline_simulated_characters("file.print", &mut fixture(2), 200).unwrap();
+    let mut doc = fixture(300);
+    let before = doc.clone();
+    let error = outline_simulated_characters("file.print", &mut doc, 200).unwrap_err();
+    assert!(error.to_string().contains("print artwork limit"), "{error}");
+    assert!(doc == before, "a refused print leaves the artwork intact");
+}
+
+/// A patch that a Transform effect with Random on turns by a share of 40 degrees.
+fn randomly_turned(doc: &mut Document, name: &str) -> Node {
+    use vectorcraft_doc::Effect;
+
+    let mut node = patch(doc, name, Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
+    node.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"rotate": 40, "random": true}), visible: true });
+    node
+}
+
+/// The names of the objects in `node`, its opacity masks, the steps of its blends and the copies of its
+/// repeats that a Transform effect turns, each with the angle it draws at.
+fn drawn_turns(node: &Node) -> Vec<(Option<String>, f64)> {
+    use vectorcraft_doc::{live, random_transform::settle_own};
+
+    if live::is_live(node) {
+        return live::expand_live_hooks(node, live::Hooks::default()).iter().flat_map(drawn_turns).collect();
+    }
+    let mut settled = node.clone();
+    settle_own(&mut settled);
+    let effects = settled.appearance.effects.iter();
+    let mut turns: Vec<_> = effects.filter_map(|e| Some((node.name.clone(), e.params.get("rotate")?.as_f64()?))).collect();
+    if let Some(mask) = &node.extras().mask {
+        turns.extend(drawn_turns(&mask.art));
+    }
+    for child in node.children().into_iter().flatten() {
+        turns.extend(drawn_turns(child));
+    }
+    turns
+}
+
+/// Outlined type and symbol instances get new ids. The Transform effects with Random on in their art, in
+/// opacity masks, on the keys and steps of a blend and in the copies of a repeat keep the angles that they
+/// had.
+#[test]
+fn simulated_character_outlines_keep_random_transforms_in_masks_and_blends() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, OpacityMask, RepeatSpec};
+
+    fn masked(doc: &mut Document, node: Node, name: &str) -> Node {
+        let art = randomly_turned(doc, name);
+        node.with_mask(Some(Box::new(OpacityMask::new(art, false))))
+    }
+
+    let mut doc = Document::new(300.0, 100.0);
+    let letters = text(&mut doc, true, &[]);
+    let plain = randomly_turned(&mut doc, "Plain");
+    let covered = patch(&mut doc, "Covered", Color::BLACK, Rect::new(20.0, 0.0, 40.0, 20.0));
+    let covered = masked(&mut doc, covered, "Mask art");
+    let repeated = patch(&mut doc, "Repeated", Color::BLACK, Rect::new(20.0, 30.0, 40.0, 50.0));
+    let repeated = masked(&mut doc, repeated, "Mask art in a repeat");
+    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(repeated)], 0.0, 0.0)));
+    let keys = ["First key", "Second key"].map(|name| Arc::new(randomly_turned(&mut doc, name)));
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+    let art = Node::group(doc.alloc_id(), [letters, plain, covered, repeat, blend].map(Arc::new).into());
+    let word = text(&mut doc, true, &[]);
+    let word = masked(&mut doc, word, "Mask art of type");
+
+    let mut expected = drawn_turns(&art);
+    expected.extend(drawn_turns(&word));
+    assert_eq!(expected.len(), 15, "a plain object, two masks, nine in the repeat, two keys and a step: {expected:?}");
+    define(&mut doc, "Artwork", art);
+    let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+    insert(&mut doc, placed);
+    insert(&mut doc, word);
+
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    assert_eq!(drawn_turns(&doc.layers[0]), expected);
+}
+
+/// A blend that has a Transform effect with Random on in a key stays live in outlined symbol art when it is
+/// fully transparent, so its steps take none of the room for print artwork. It becomes a group when it
+/// draws, or when the fill of a group around it, in the symbol or around the instance, paints its shapes.
+#[test]
+fn simulated_character_outlines_keep_transparent_blends_live_unless_they_give_a_shape() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Filled {
+        Nothing,
+        InSymbol,
+        AroundInstance,
+    }
+    let fixture = |blend_opacity: f32, group_opacity: f32, filled: Filled| {
+        let mut doc = Document::new(300.0, 100.0);
+        let letters = text(&mut doc, true, &[]);
+        let keys = ["First key", "Second key"].map(|name| Arc::new(randomly_turned(&mut doc, name)));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(400), ..Default::default() });
+        let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+        blend.opacity = blend_opacity;
+        let mut around = Node::group(doc.alloc_id(), vec![Arc::new(blend)]);
+        around.opacity = group_opacity;
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(letters), Arc::new(around)]);
+        let blue = Appearance::basic(Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0)), Paint::None, 0.0);
+        if filled == Filled::InSymbol {
+            art.appearance = blue.clone().into();
+        }
+        define(&mut doc, "Artwork", art);
+        let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(placed)]);
+        if filled == Filled::AroundInstance {
+            group.appearance = blue.into();
+        }
+        insert(&mut doc, group);
+        doc
+    };
+    for (blend_opacity, group_opacity, filled, live) in [
+        (0.0, 1.0, Filled::Nothing, 1),
+        (1.0, 0.0, Filled::Nothing, 1),
+        (0.5, 1.0, Filled::Nothing, 0),
+        (0.0, 1.0, Filled::InSymbol, 0),
+        (0.0, 1.0, Filled::AroundInstance, 0),
+    ] {
+        let what = format!("a blend at {blend_opacity} in a group at {group_opacity}, filled: {filled:?}");
+        let mut doc = fixture(blend_opacity, group_opacity, filled);
+        let fits = outline_simulated_characters("file.print", &mut doc.clone(), 300).is_ok();
+        assert_eq!(fits, live == 1, "{what}: only a blend that stays live fits in the room");
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut blends = 0;
+        doc.layers[0].walk(&mut |n| blends += usize::from(matches!(n.kind, NodeKind::Blend { .. })));
+        assert_eq!(blends, live, "{what}");
+    }
+}
+
+/// The steps of a blend show the members of its keys that are hidden or at 0% opacity, with the opacity masks
+/// in them. The Transform effects with Random on in those masks keep the angles that they had.
+#[test]
+fn simulated_character_outlines_keep_random_transforms_in_masks_of_hidden_blend_members() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, OpacityMask};
+
+    for (visible, opacity) in [(false, 1.0), (true, 0.0)] {
+        let mut doc = Document::new(300.0, 100.0);
+        let companion = text(&mut doc, true, &[]);
+        // Type and a group do not morph into each other, so each step is a copy of the nearer one.
+        let shown = text(&mut doc, false, &[]);
+        let first = Node::group(doc.alloc_id(), vec![Arc::new(shown)]);
+        let covered = patch(&mut doc, "Covered", Color::BLACK, Rect::new(60.0, 10.0, 80.0, 30.0));
+        let covered = covered.with_mask(Some(Box::new(OpacityMask::new(randomly_turned(&mut doc, "Mask art"), false))));
+        let mut unseen = Node::group(doc.alloc_id(), vec![Arc::new(covered)]);
+        (unseen.visible, unseen.opacity) = (visible, opacity);
+        let second = Node::group(doc.alloc_id(), vec![Arc::new(unseen)]);
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() });
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: vec![Arc::new(first), Arc::new(second)], spec });
+        let expected = drawn_turns(&blend);
+        assert_eq!(expected.len(), 2, "the mask in the key and the one in the step nearer to it: {expected:?}");
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(blend)]);
+        define(&mut doc, "Artwork", art);
+        let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        insert(&mut doc, placed);
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        assert_eq!(drawn_turns(&doc.layers[0]), expected, "visible: {visible}, opacity: {opacity}");
+    }
+}
+
+/// A blend at 0% opacity beside outlined type, also in an opacity mask, prints nothing, so its steps do not
+/// count toward the print artwork limit. In a knockout group it removes what is below, unless its knockout
+/// shape follows its opacity, and its steps count as those of a visible blend do.
+#[test]
+fn simulated_character_outlines_do_not_expand_transparent_blends_with_random_keys() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Knockout, OpacityMask};
+
+    // The opacity of the blend, the knockout of the group around it, whether its knockout shape follows its
+    // opacity, whether it is in an opacity mask instead, and whether its steps count.
+    let cases = [
+        (0.0, Knockout::Neutral, false, false, false),
+        (0.5, Knockout::Neutral, false, false, true),
+        (0.0, Knockout::On, false, false, true),
+        (0.0, Knockout::On, true, false, false),
+        (0.0, Knockout::Neutral, false, true, false),
+        (0.5, Knockout::Neutral, false, true, true),
+    ];
+    for (opacity, knockout, follows, masking, counts) in cases {
+        let mut doc = Document::new(300.0, 100.0);
+        let letters = text(&mut doc, true, &[]);
+        let keys = ["First key", "Second key"].map(|name| Arc::new(randomly_turned(&mut doc, name)));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(400), ..Default::default() });
+        let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+        (blend.opacity, blend.knockout_shape) = (opacity, follows);
+        let beside = if masking {
+            let covered = patch(&mut doc, "Covered", Color::BLACK, Rect::new(60.0, 10.0, 80.0, 30.0));
+            covered.with_mask(Some(Box::new(OpacityMask::new(blend, false))))
+        } else {
+            blend
+        };
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(letters), Arc::new(beside)]);
+        art.knockout = knockout;
+        define(&mut doc, "Artwork", art);
+        let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        insert(&mut doc, placed);
+
+        let result = outline_simulated_characters("file.print", &mut doc, 200);
+        let case = format!("opacity {opacity}, {knockout:?}, follows its opacity: {follows}, in a mask: {masking}");
+        if counts {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("print artwork limit"), "{case}: {error}");
+        } else {
+            result.unwrap_or_else(|error| panic!("{case}: {error}"));
+            let mut type_left = false;
+            doc.layers[0].walk(&mut |n| type_left |= matches!(n.kind, NodeKind::Text(_)));
+            assert!(!type_left, "{case}: the type is outlined");
+        }
+    }
+}
+
+/// Print makes a group of the keys and steps of a blend that has a Transform effect with Random on in a
+/// key. The marks of the type of the keys and the steps stay apart from its shapes, and the fill of a group
+/// around the blend does not paint the frames.
+#[test]
+fn simulated_character_outlines_keep_the_marks_of_steps_of_converted_blends_apart() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
+    let mut doc = Document::new(300.0, 100.0);
+    let companion = text(&mut doc, true, &[]);
+    let keys = [(); 2].map(|()| {
+        let members = vec![Arc::new(randomly_turned(&mut doc, "Turned")), Arc::new(crop_marked_text(&mut doc, false))];
+        Arc::new(Node::group(doc.alloc_id(), members))
+    });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+    let mut filled = Node::group(doc.alloc_id(), vec![Arc::new(blend)]);
+    filled.appearance = Appearance::basic(blue.clone(), Paint::None, 0.0).into();
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(filled)]);
+    define(&mut doc, "Artwork", art);
+    let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+    insert(&mut doc, placed);
+
+    let (_, fills) = printed_marks_and_fills(&mut doc, &blue);
+    let (mut blends, mut type_kept, mut marked) = (0, 0, 0);
+    doc.layers[0].walk(&mut |n| {
+        blends += usize::from(matches!(n.kind, NodeKind::Blend { .. }));
+        // The type of the blend prints no simulated ink, so it is not outlined.
+        if let NodeKind::Text(t) = &n.kind {
+            type_kept += 1;
+            marked += usize::from(t.type_path_paint.as_ref().is_some_and(|look| look.has_crop_marks()));
+        }
+    });
+    assert_eq!((blends, type_kept, marked), (0, 5, 5), "the blend is a group of its keys and steps, whose type has its marks");
+    assert!(!fills.is_empty(), "the fill paints the letters");
+    for fill in fills {
+        assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "the fill does not paint the frame: {fill:?}");
+    }
+}
+
+/// The same inline graphic in the clipping type of two filled groups prints as pieces with ids of their
+/// own, and its Transform effect with Random on keeps the angle that it had.
+#[test]
+fn simulated_character_outlines_give_inline_graphics_in_clipping_type_their_own_ids() {
+    let mut doc = Document::new(300.0, 100.0);
+    let chip = randomly_turned(&mut doc, "Chip art");
+    let turn = drawn_turns(&chip).remove(0);
+    define(&mut doc, "Chip", chip);
+    for _ in 0..2 {
+        let mut clip = stroked_type_clip(&mut doc, &Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)));
+        let mask = Arc::make_mut(&mut clip.children_mut().unwrap()[0]);
+        let NodeKind::Text(t) = &mut mask.kind else { panic!("expected text") };
+        t.runs.push(TextRun::inline(InlineArt::new("Chip"), CharStyle { fill: Paint::None, ..Default::default() }));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
+        group.appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        insert(&mut doc, group);
+    }
+
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    assert_eq!(drawn_turns(&doc.layers[0]), [turn.clone(), turn], "one chip for each clip group");
+    let (mut ids, mut pieces) = (std::collections::HashSet::new(), 0);
+    doc.layers[0].walk(&mut |n| {
+        ids.insert(n.id);
+        pieces += 1;
+    });
+    assert_eq!(ids.len(), pieces, "each piece has an id of its own");
+}
+
+/// The fill of a group or layer in the document paints the region that clipping type in it clips to, and
+/// not the frame and the character strokes that the type paints beside its clip group. The outlines have
+/// ids of their own.
+#[test]
+fn simulated_character_outlines_leave_the_paint_of_clipping_type_out_of_group_fills() {
+    use vectorcraft_doc::{Effect, RepeatSpec};
+
+    fn blue() -> Paint {
+        Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0))
+    }
+    fn stroked_clip(doc: &mut Document) -> Node {
+        let mut clip = stroked_type_clip(doc, &Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)));
+        let mask = Arc::make_mut(&mut clip.children_mut().unwrap()[0]);
+        let NodeKind::Text(t) = &mut mask.kind else { panic!("expected text") };
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        clip
+    }
+    fn filled(doc: &mut Document, members: Vec<Node>) -> Node {
+        let mut group = Node::group(doc.alloc_id(), members.into_iter().map(Arc::new).collect());
+        group.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+        group
+    }
+    fn repeat(doc: &mut Document, member: Node) -> Node {
+        Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(member)], 0.0, 0.0)))
+    }
+    fn in_group(doc: &mut Document) -> Node {
+        let clip = stroked_clip(doc);
+        filled(doc, vec![clip])
+    }
+    fn in_layer(doc: &mut Document) -> Node {
+        Arc::make_mut(&mut doc.layers[0]).appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+        stroked_clip(doc)
+    }
+    fn in_instances(doc: &mut Document) -> Node {
+        let clip = stroked_clip(doc);
+        define(doc, "Clip symbol", clip);
+        let placed = ["First", "Second"].map(|name| instance(doc, name, "Clip symbol", Affine::IDENTITY));
+        filled(doc, placed.into())
+    }
+    fn in_repeated_group(doc: &mut Document) -> Node {
+        let group = in_group(doc);
+        repeat(doc, group)
+    }
+    fn in_repeated_moved_group(doc: &mut Document) -> Node {
+        let mut group = in_group(doc);
+        group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+        repeat(doc, group)
+    }
+    fn in_envelope(doc: &mut Document) -> Node {
+        let group = in_group(doc);
+        print_envelope(doc, vec![Arc::new(group)], 55.0)
+    }
+    fn in_repeat(doc: &mut Document) -> Node {
+        let clip = stroked_clip(doc);
+        let copies = repeat(doc, clip);
+        filled(doc, vec![copies])
+    }
+    type Art = fn(&mut Document) -> Node;
+
+    // The art, and how many regions its fill paints.
+    let cases: [(&str, Art, usize); _] = [
+        ("a filled group", in_group, 1),
+        ("a filled layer", in_layer, 1),
+        ("symbol instances in a filled group", in_instances, 2),
+        ("a filled group in a repeat", in_repeated_group, 1),
+        ("a filled group with a Transform effect in a repeat", in_repeated_moved_group, 1),
+        ("a filled group in an envelope", in_envelope, 1),
+        ("a repeat in a filled group", in_repeat, 9),
+    ];
+    for (what, art, regions) in cases {
+        let mut doc = Document::new(300.0, 100.0);
+        let art = art(&mut doc);
+        insert(&mut doc, art);
+
+        let (_, fills) = printed_marks_and_fills(&mut doc, &blue());
+        assert_eq!(fills.len(), regions, "{what}: the fill paints the region of each clip group: {fills:?}");
+        for fill in fills {
+            assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "{what}: the fill does not paint the frame: {fill:?}");
+        }
+        let (mut ids, mut pieces) = (std::collections::HashSet::new(), 0);
+        doc.layers[0].walk(&mut |n| {
+            ids.insert(n.id);
+            pieces += 1;
+        });
+        assert_eq!(ids.len(), pieces, "{what}: each piece has an id of its own");
+    }
+}
+
+/// A Transform effect that scales a group about the middle of its art.
+fn halved_width() -> vectorcraft_doc::Effect {
+    vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"scaleH": 50}), visible: true }
+}
+
+/// Are the sides of `a` and `b` at the same places?
+fn same_sides(a: Rect, b: Rect) -> bool {
+    (a.x0 - b.x0).abs() < 0.01 && (a.x1 - b.x1).abs() < 0.01
+}
+
+/// An effect of a group around a filled group with area type measures the letters and not the frame that only
+/// Crop Marks draw: the letters print where they do without that frame, which keeps its marks.
+#[test]
+fn simulated_character_outlines_keep_marked_type_frames_out_of_effect_bounds() {
+    let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
+    for in_symbol in [false, true] {
+        let [(marked, with), (_, without)] = [true, false].map(|framed| {
+            let mut doc = Document::new(300.0, 100.0);
+            let mut letters = crop_marked_text(&mut doc, true);
+            if !framed {
+                let NodeKind::Text(t) = &mut letters.kind else { panic!("expected text") };
+                t.type_path_paint = None;
+            }
+            let mut filled = Node::group(doc.alloc_id(), vec![Arc::new(letters)]);
+            filled.appearance = Appearance::basic(blue.clone(), Paint::None, 0.0).into();
+            let mut around = Node::group(doc.alloc_id(), vec![Arc::new(filled)]);
+            around.appearance.effects.push(halved_width());
+            if in_symbol {
+                define(&mut doc, "Artwork", around);
+                around = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+            }
+            insert(&mut doc, around);
+            printed_marks_and_fills(&mut doc, &blue)
+        });
+        assert_eq!(marked, 1, "in a symbol: {in_symbol}: the frame keeps its marks");
+        assert!(!with.is_empty(), "in a symbol: {in_symbol}: the fill paints the letters");
+        assert_eq!(with.len(), without.len(), "in a symbol: {in_symbol}");
+        for (with, without) in with.into_iter().zip(without) {
+            assert!(same_sides(with, without), "in a symbol: {in_symbol}: {with:?}, want {without:?}");
+        }
+    }
+}
+
+/// An effect on a clip group whose clipping type paints its frame, or on a group around it, measures the
+/// region that the type clips to, also after an effect that copies it: that region prints where it does when
+/// the frame has no paint.
+#[test]
+fn simulated_character_outlines_keep_the_frame_of_clipping_type_out_of_effect_bounds() {
+    fn region(n: &Node) -> Option<Rect> {
+        match n.clipping_path() {
+            Some(clip) => clip.geometric_bounds(),
+            None => n.children().into_iter().flatten().find_map(|c| region(c)),
+        }
+    }
+
+    let copying = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"copies": 1, "moveV": 40}), visible: true };
+    // Is the effect on the clip group, is that in a symbol, and does another effect copy it first?
+    let cases = [(false, false, false), (false, true, false), (true, false, false), (true, true, false), (true, false, true), (true, true, true)];
+    for (on_clip, in_symbol, copied) in cases {
+        let what = format!("the effect on the clip group: {on_clip}, in a symbol: {in_symbol}, after a copy: {copied}");
+        let [with, without] = [true, false].map(|framed| {
+            let mut doc = Document::new(300.0, 100.0);
+            let mut art = stroked_type_clip(&mut doc, &Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)));
+            if framed {
+                let NodeKind::Text(t) = &mut Arc::make_mut(&mut art.children_mut().unwrap()[0]).kind else { panic!("expected text") };
+                t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+            }
+            if !on_clip {
+                art = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+            }
+            art.appearance.effects.extend(copied.then(|| copying.clone()));
+            art.appearance.effects.push(halved_width());
+            if in_symbol {
+                define(&mut doc, "Artwork", art);
+                art = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+            }
+            insert(&mut doc, art);
+            outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+            region(&painted_groups(&doc, &doc.layers[0])).expect("the type clips")
+        });
+        assert!(same_sides(with, without), "{what}: {with:?}, want {without:?}");
+    }
 }
 
 #[test]

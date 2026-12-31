@@ -1103,12 +1103,13 @@ fn thrower(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<V
 
 /// `v` is a constructor: a function written in JavaScript other than an arrow function, generator
 /// function, async function or method, a built-in or registered host constructor, or a bound
-/// function whose target is one.
+/// function or proxy whose target is one.
 fn is_constructor(interp: &mut Interp, v: &Value) -> JsResult<bool> {
     let mut v = v.clone();
     loop {
         let func = match v.as_object().and_then(|o| interp.heap.object(o)).map(|o| &o.class) {
             Some(Class::Function(f)) => f.clone(),
+            Some(Class::Proxy(p)) => return Ok(p.constructor),
             _ => return Ok(false),
         };
         match func {

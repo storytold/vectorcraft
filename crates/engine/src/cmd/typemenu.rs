@@ -17,6 +17,7 @@ use vectorcraft_text::LineInfo;
 use super::edit::check_named_editable;
 use super::object::choice;
 use super::textedit::CharChange;
+use super::textstyles::PlainType;
 use super::threads::ThreadIndex;
 use super::typecmd::{area_text, block_gaps, needed_room, refresh_bounds};
 use super::{
@@ -31,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Case",
             ["Type", "Change Case"],
             None,
-            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused), selectedText?: {id, start, end}|{ids} (the journal records the Type tool's selection here, for a replay)} change the case of the named type. Without ids, id, start and end: of the characters the Type tool has selected, which stay selected, or of every frame of the story after Select All in threaded text, and with no characters selected of the selected type objects → {ids, end? (with a range: where the changed characters end)}",
+            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused), selectedText?: {id, start, end}|{ids} (the journal records the Type tool's selection here, for a replay), typeSelection?: bool = false (as text.setFormat)} change the case of the named type. Without ids, id, start and end: of the characters the Type tool has selected, which stay selected, or of every frame of the story after Select All in threaded text, and with no characters selected of the selected type objects → {ids, end? (with a range: where the changed characters end)}",
             has_selected_text,
             change_case
         ),
@@ -40,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Punctuation…",
             ["Type"],
             None,
-            "{fiLigatures?: false (ff, fi, ffi → the ligatures U+FB00, U+FB01, U+FB03), flLigatures?: false (ff, fl, ffl → U+FB00, U+FB02, U+FB04), quotes?: true (straight quotes become the Document Setup quotes, and ' between two Latin, Greek, Cyrillic or Armenian letters ’), spaces?: false (two or more spaces after a period → one), dashes?: true (-- → en dash, --- → em dash), ellipsis?: true (... → …), fractions?: false (1/2, 1/4, 3/4 and the other fractions Unicode encodes as one character, with no digit, slash or decimal point next to them, → ½, ¼, ¾ …), scope?: \"selection\"|\"document\"} the selected type, or every text object with scope document or nothing selected; a ligature or a fraction is written only where the run's font has a glyph for it. Nothing to replace records no undo step → {changed: text objects changed, replaced: {fiLigatures, flLigatures, quotes, spaces, dashes, ellipses, fractions}: how many of each were replaced}",
+            "{fiLigatures?: false (ff, fi, ffi → the ligatures U+FB00, U+FB01, U+FB03), flLigatures?: false (ff, fl, ffl → U+FB00, U+FB02, U+FB04), quotes?: true (straight quotes become the Document Setup quotes, and ' between two Latin, Greek, Cyrillic or Armenian letters, or after a Greek word that loses its last vowel, such as απ' and κι', ’), spaces?: false (two or more spaces after a period → one), dashes?: true (-- → en dash, --- → em dash), ellipsis?: true (... → …), fractions?: false (1/2, 1/4, 3/4 and the other fractions Unicode encodes as one character, with no digit, slash or decimal point next to them, → ½, ¼, ¾ …), scope?: \"selection\"|\"document\"} the selected type, or every text object with scope document or nothing selected; a ligature or a fraction is written only where the run's font has a glyph for it. Nothing to replace records no undo step → {changed: text objects changed, replaced: {fiLigatures, flLigatures, quotes, spaces, dashes, ellipses, fractions}: how many of each were replaced}",
             has_doc,
             smart_punctuation
         ),
@@ -58,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Point Type",
             ["Type"],
             None,
-            "{ids?|id? (area type that is hidden, locked or on a locked artboard is refused)} area type → point type; soft line wraps become line breaks, also the one before text that does not fit, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
+            "{ids?|id? (area type that is hidden, locked or on a locked artboard is refused)} area type → point type; soft line wraps, also the one before text that does not fit, become forced line breaks (U+2028), which keep their paragraphs as they are, the hyphens of hyphenated words become text, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
             |s| has_selected_text_kind(s, |kinds| kinds.area, "select area type"),
             to_point
         ),
@@ -121,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Character",
             ["Type"],
             None,
-            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), font?: font family of the inserted text (default: the font of the text it goes into; without `style`, its closest style to that text's), style?: font style of the inserted text, ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. The inserted text takes the size, color and other formatting of the text it goes into, whatever `font` is. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph → {ids, warning?: text (the font or style isn't available: the inserted text is drawn in the fallback font or the family's closest style)}",
+            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), font?: font family of the inserted text (default: the font of the text it goes into; without `style`, its closest style to that text's), style?: font style of the inserted text, ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. The inserted text takes the size, color and other formatting of the text it goes into, whatever `font` is. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph → {ids, warning?: text (the font or style isn't available: the inserted text is drawn in the fallback font or the family's closest style), warningDetails?: [each warning by itself]}",
             has_text_to_insert_in,
             insert_char
         ),
@@ -157,7 +158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste without Formatting",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{center?, artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?} paste as edit.paste; pasted text takes the default character style (one run) and leaves its character and paragraph styles behind, as do the labels of pasted graphs, which take a new graph's label character style and paragraph attributes (keeping their alignment); a pasted graph no longer keeps its labels' character and paragraph formats, so a later redraw sets them the same way → {ids, added, merged, renamed}",
+            "{center?, artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?} paste as edit.paste; pasted text takes the attributes of the document's [Normal Character Style] and [Normal Paragraph Style] (one run), in the document's language, and leaves its character and paragraph styles behind, as do the labels of pasted graphs, which take a new graph's label character style and paragraph attributes (keeping their alignment); a pasted graph no longer keeps its labels' character and paragraph formats, so a later redraw sets them the same way → {ids, added, merged, renamed}",
             has_clipboard,
             paste_plain
         ),
@@ -586,7 +587,7 @@ struct PunctCounts {
 #[derive(Default)]
 struct PunctState {
     /// The characters before the run, back to an inline graphic. Without Smart Quotes, only the last
-    /// two are kept.
+    /// ones are kept, and whether a quote opens is not read.
     before: QuoteContext,
     /// The number of spaces since the last period, while only spaces follow it.
     after_period: Option<usize>,
@@ -757,7 +758,7 @@ fn smarten(text: &str, style: &CharStyle, next: [Option<char>; 2], o: &Punct, st
         .is_some_and(|f| f.covers(c))
     };
     if o.fractions && s.contains('/') {
-        s = expert_fractions(&s, st.before.chars[1], next, &mut covers, &mut n.fractions);
+        s = expert_fractions(&s, st.before.last(), next, &mut covers, &mut n.fractions);
     }
     if (o.fi_ligatures || o.fl_ligatures) && s.contains('f') {
         s = ligatures(&s, o, &mut covers, n);
@@ -769,7 +770,7 @@ fn smarten(text: &str, style: &CharStyle, next: [Option<char>; 2], o: &Punct, st
             out
         }
         None => {
-            st.before.chars = s.chars().fold(st.before.chars, |[_, prev], c| [prev, Some(c)]);
+            s.chars().for_each(|c| st.before.push(c));
             s
         }
     }
@@ -827,7 +828,7 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
                     // Fractions and apostrophes; a quote after it still opens or closes by the
                     // character before it.
                     st.after_period = None;
-                    st.before.chars = [None; 2];
+                    st.before.chars = [None; _];
                     (old_at, new_at) = (old_at + len, new_at + len);
                     continue;
                 }
@@ -1347,18 +1348,6 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     Some(out)
 }
 
-/// (run, byte within the run) for a byte offset into the plain text.
-fn locate(runs: &[TextRun], byte: usize) -> Option<(usize, usize)> {
-    let mut off = 0;
-    for (i, r) in runs.iter().enumerate() {
-        if byte < off + r.text.len() {
-            return Some((i, byte - off));
-        }
-        off += r.text.len();
-    }
-    None
-}
-
 /// Where the text `plain` that does not fit its frame starts when `lay` wraps the line before it: past
 /// the spaces that end that line. `None` when all the text fits, no line does, or a paragraph return or a
 /// forced line break ends the last line.
@@ -1390,44 +1379,42 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             let fb = lay.line_xf.inverse().transform_rect_bbox(fb);
             let plain = t.plain_text();
             let baseline = lay.lines.first().map(|l| l.baseline).unwrap_or(fb.y0 + t.first_style().size * 0.8);
-            // Soft wraps → explicit breaks (replace the space before the wrap when there is one).
+            // Soft wraps → forced line breaks, in place of the spaces that hang past the wrap: before a
+            // forced line break they would count in the width of an aligned line and move it.
             // A line after a paragraph return or a forced line break (U+2028) already starts there.
             let hard = |b: usize| plain.get(..b).is_some_and(|s| s.ends_with(['\n', '\u{2028}']));
-            let mut breaks: Vec<usize> = lay.lines.iter().skip(1).map(|l| l.start).filter(|&b| b > 0 && !hard(b)).collect();
+            // Each wrap with the start of the line before it, which its spaces don't reach past.
+            let starts = lay.lines.iter().zip(lay.lines.iter().skip(1)).map(|(before, l)| (l.start, before.start));
+            let mut breaks: Vec<(usize, usize)> = starts.filter(|&(b, _)| b > 0 && !hard(b)).collect();
             // The first line that the frame has no room for is not among the lines.
-            breaks.extend(overflow_wrap(&lay, &plain));
+            breaks.extend(overflow_wrap(&lay, &plain).zip(lay.lines.last().map(|l| l.start)));
             breaks.sort_unstable();
-            breaks.dedup();
-            for b in breaks.into_iter().rev() {
-                // Each wrapped line becomes a paragraph with its paragraph's attributes.
-                if plain.as_bytes().get(b - 1) == Some(&b' ') {
-                    if let Some((ri, bi)) = locate(&t.runs, b - 1) {
-                        t.splice_paras(b - 1, b, "\n");
-                        t.runs[ri].text.replace_range(bi..bi + 1, "\n");
-                    }
-                } else if let Some((ri, bi)) = locate(&t.runs, b) {
-                    t.splice_paras(b, b, "\n");
-                    // Before a run's first character the break ends the run before, so that character
-                    // stays first and keeps its glyph choice. Never inside an inline graphic's run:
-                    // at the end of the run before it, or a run of its own (also after a graphic).
-                    let inline = t.runs.get(ri).is_some_and(|r| r.inline.is_some());
-                    match ri.checked_sub(1).and_then(|p| t.runs.get_mut(p)) {
-                        Some(prev) if bi == 0 && prev.inline.is_none() => prev.text.push('\n'),
-                        _ if inline || bi == 0 => {
-                            let mut style = t.runs.get(ri).map(|r| r.style.clone()).unwrap_or_default();
-                            style.glyph_alternate = None;
-                            t.runs.insert(ri, TextRun::new("\n", style));
-                        }
-                        _ => t.runs[ri].text.insert(bi, '\n'),
-                    }
-                    // The break is added here, not put in place of a space: ruby after it moves with the text.
-                    t.ruby_after_replace(b, b, 1);
-                }
+            breaks.dedup_by_key(|(b, _)| *b);
+            for (b, line_start) in breaks.into_iter().rev() {
+                // A forced line break keeps the line in its paragraph: no new list number, first-line
+                // indent or paragraph space.
+                // The spaces are those that hang at a wrap (`SGlyph::is_space`): none inside a warichu
+                // or, in vertical type, a tate-chu-yoko block, where only a tab is not set with the block.
+                let space = |c: char| matches!(c, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}');
+                let in_block = |byte: usize| {
+                    let mut end = 0;
+                    let run = t.runs.iter().find(|r| {
+                        end += r.text.len();
+                        byte < end
+                    });
+                    run.is_some_and(|r| r.style.warichu || (t.vertical && r.style.tate_chu_yoko))
+                };
+                let hangs = |(i, c): (usize, char)| space(c) && (c == '\t' || !in_block(line_start + i));
+                let a = plain
+                    .get(line_start..b)
+                    .map_or(b, |line| line_start + line.char_indices().rev().find(|&at| !hangs(at)).map_or(0, |(i, c)| i + c.len_utf8()));
+                vectorcraft_text::edit::replace_range(&mut t.runs, a, b, "\u{2028}");
+                t.ruby_after_replace(a, b, '\u{2028}'.len_utf8());
                 // A word hyphenated there keeps its hyphen, before the break, as text.
                 if lay.hyphenated_at(b) {
-                    vectorcraft_text::edit::replace_range(&mut t.runs, b, b, "-");
-                    vectorcraft_text::edit::clear_hyphen_spacing(&mut t.runs, b);
-                    t.ruby_after_replace(b, b, 1);
+                    vectorcraft_text::edit::replace_range(&mut t.runs, a, a, "-");
+                    vectorcraft_text::edit::clear_hyphen_spacing(&mut t.runs, a);
+                    t.ruby_after_replace(a, a, 1);
                 }
             }
             // Where the lines' room starts and ends in the frame.
@@ -1447,7 +1434,8 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             // where it was. After the conversion every line starts a paragraph or follows a forced
             // line break, so the lines of both layouts match one for one. A paragraph whose lines
             // differ (a forced line break after clipped spaces) keeps its indent, so its line with
-            // clipped spaces still moves by its share of them.
+            // clipped spaces still moves by its share of them. That includes the last line of a
+            // wrapped paragraph, as its soft wraps are now forced line breaks.
             let share = |j: Justify| match j {
                 Justify::Center | Justify::JustifyCenter => 0.5,
                 Justify::Right | Justify::JustifyRight => 1.0,
@@ -2324,13 +2312,11 @@ fn in_font(change: &CharChange, st: CharStyle) -> CharStyle {
     vectorcraft_text::edit::with_insert_font(st, fitted.font_family, fitted.font_style)
 }
 
-/// What `type.insert` returns: the objects it changed, and a warning when a font of `fonts`, which
+/// What `type.insert` returns: the objects it changed, and the warnings when a font of `fonts`, which
 /// it set the text in, isn't available.
 fn inserted(ids: &[NodeId], fonts: BTreeSet<super::fonts::UsedFont>) -> Value {
     let mut out = ids_json(ids);
-    if let Some(w) = super::fonts::set_font_warning(fonts) {
-        out["warning"] = json!(w);
-    }
+    super::fonts::warn_set_fonts(&mut out, fonts);
     out
 }
 
@@ -2688,23 +2674,24 @@ fn replace_one(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Paste without Formatting ----------
 
-fn strip_formatting(n: &mut vectorcraft_doc::Node) {
+/// Set the type in `n` in the attributes `plain`, in one run, but for its paints ([`PlainType::unpainted`]).
+fn strip_formatting(n: &mut vectorcraft_doc::Node, plain: &PlainType) {
     if let NodeKind::Text(t) = &mut n.kind {
         let text = t.plain_text();
-        t.runs = vec![TextRun { text, style: CharStyle::default(), inline: None }];
-        t.set_all_paras(Default::default());
+        t.runs = vec![TextRun { text, style: plain.unpainted(), inline: None }];
+        t.set_all_paras(plain.para.clone());
         refresh_bounds(t);
     }
     // A graph keeps its labels' character and paragraph formats for each redraw: they go with the
     // labels' own formatting, and the labels are set in a new graph's label formats. The graph's generated
     // bounds follow its changed labels, so the next redraw does not read them as a move.
     if n.extras().graph.is_some() {
-        super::graph::edit_graph_art(n, |n| super::graph::plain_labels(n, &strip_formatting));
+        super::graph::edit_graph_art(n, |n| super::graph::plain_labels(n, &|n| strip_formatting(n, plain)));
         return;
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
-            strip_formatting(std::sync::Arc::make_mut(c));
+            strip_formatting(std::sync::Arc::make_mut(c), plain);
         }
     }
 }
@@ -2720,13 +2707,19 @@ fn paste_plain(s: &mut Session, p: &Value) -> Result<Value> {
         let d = std::sync::Arc::clone(&st.doc);
         s.clipboard.show_merged_colors(&d, &choices, same_doc);
     }
-    for n in &mut s.clipboard.nodes {
-        strip_formatting(n);
-    }
     let paste = find_command("edit.paste").map(|c| c.run).ok_or_else(|| EngineError::Other("paste unavailable".into()))?;
-    s.clipboard.unformatted = true;
+    let d = std::sync::Arc::clone(&s.doc()?.doc);
+    let plain = PlainType::of(&d);
+    {
+        // Measured in the fonts of the document, for the place it is pasted at.
+        let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
+        s.clipboard.nodes.iter_mut().for_each(|n| strip_formatting(n, &plain));
+    }
+    // The paste edits the document without a copy.
+    drop(d);
+    s.clipboard.unformatted = Some(std::sync::Arc::new(plain));
     let r = paste(s, p);
-    s.clipboard.unformatted = false;
+    s.clipboard.unformatted = None;
     s.clipboard.nodes = saved;
     if r.is_ok()
         && let Some(e) = s.active_mut().and_then(|d| d.history.undo.last_mut())

@@ -326,6 +326,23 @@ impl LiveShape {
         *xf = Affine::translate((e, f)) * Affine::rotate(b.atan2(a)) * flip;
         *radius = r;
     }
+    /// Whether the shape has a corner radius that cuts its outline.
+    pub fn cuts_corners(&self) -> bool {
+        let radii: &[f64] = match self {
+            LiveShape::Rectangle { radii, .. } => radii,
+            LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } | LiveShape::Path { radii, .. } => radii,
+            LiveShape::Ellipse { .. } | LiveShape::Line { .. } => &[],
+        };
+        radii.iter().any(|r| *r > 0.0)
+    }
+    /// Whether the path of this shape, stretched by `a` as a whole, has corners that the shape cannot
+    /// have, which are not circular: `a` scales unevenly or shears, or the shape is a rectangle whose
+    /// `xf` still has an uneven scale ([`LiveShape::fold_scale`]). A move leaves the shape and its path
+    /// alike.
+    pub fn stretches_corners(&self, a: Affine) -> bool {
+        let uneven = |xf: Affine| keeps_right_angles(xf) && !crate::text::is_similarity(xf);
+        self.cuts_corners() && !moves_only(a) && (!crate::text::is_similarity(a) || matches!(self, LiveShape::Rectangle { xf, .. } if uneven(*xf)))
+    }
     /// Apply `a` to the shape. True when the shape is no longer `a` applied to the old path, so
     /// the caller must regenerate the path with [`LiveShape::to_path`].
     ///
@@ -651,6 +668,10 @@ pub struct Scaling {
     pub symbol_art_strokes: bool,
     /// Live corner radii keep their size.
     pub keep_corners: bool,
+    /// The cut corners of a live shape stretch with its outline, as in art that is drawn under a
+    /// placement: where they are no longer circular, the path stays without the live shape
+    /// ([`LiveShape::stretches_corners`]). Otherwise the shape cuts them again.
+    pub stretch_corners: bool,
     /// Pattern fills and strokes move with the art (Transform Patterns; General › Transform
     /// Pattern Tiles is its default): their tiles transform too, instead of staying put.
     pub patterns: bool,
@@ -678,6 +699,9 @@ pub struct Scaling {
     /// before top objects had them ([`crate::live::CornerAxes`]), turns with it from here on. Set for
     /// edits ([`Self::for_edit`]): art placed to be drawn, as a symbol's, keeps the look it had.
     pub start_corner_axes: bool,
+    /// The brushed strokes of placed files keep their [`crate::StrokeLayer::brush_space`]: a Transform
+    /// effect reshapes the paths, and the brush art is made along them afterwards.
+    pub keep_brush_spaces: bool,
 }
 
 impl Scaling {
@@ -689,6 +713,40 @@ impl Scaling {
     /// The same, with every Repeater scaled whole and none given a choice.
     pub fn with_repeaters_whole(self) -> Self {
         Self { repeater_extent: RepeaterExtent::Whole, repeater_choice: None, ..self }
+    }
+
+    /// Whether `other` scales the same as this, whatever the pattern frame and the stroke scale of
+    /// each. Effects are compared by the address of the function that scales them.
+    pub(super) fn same_choices(&self, other: &Self) -> bool {
+        let parts = |s: &Self| {
+            let Self {
+                strokes,
+                effects,
+                keep_type_strokes,
+                symbol_art_strokes,
+                keep_corners,
+                stretch_corners,
+                patterns,
+                pattern_frame: _,
+                keep_fit_when_flat,
+                repeater_extent,
+                repeater_choice,
+                stroke_scale: _,
+                keep_box_angle,
+                start_corner_axes,
+                keep_brush_spaces,
+            } = *s;
+            let sizes = [strokes, keep_type_strokes, symbol_art_strokes, keep_corners, stretch_corners];
+            let places = [patterns, keep_fit_when_flat, keep_box_angle, start_corner_axes, keep_brush_spaces];
+            (effects, (sizes, places, repeater_extent, repeater_choice))
+        };
+        let ((effects, rest), (other_effects, other_rest)) = (parts(self), parts(other));
+        let same_effects = match (effects, other_effects) {
+            (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same_effects && rest == other_rest
     }
 
     /// Map a stored geometry transform to the canvas for its pattern tiles.

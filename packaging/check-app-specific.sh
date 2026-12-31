@@ -34,9 +34,32 @@ print("VectorCraft scripting dictionary ok")
 from pathlib import Path
 AUTOMATIC = {"advisories.yml", "house-rules.yml", "nightly-check.yml", "nix.yml", "packaging-lint.yml", "release-rpm-smoke.yml"}
 STARTED = "(github.event_name != 'pull_request' || needs.start.outputs.run == 'true')"
-# The jobs of ci.yml that a push to a pull request starts, and the beginnings of the conditions no pull request meets.
+# The jobs of ci.yml that a push to a pull request starts.
 CI_JOBS = {"turn", "lint", "light-tests"}
-NOT_ON_PULL_REQUESTS = ("${{ !cancelled() && github.event_name != 'pull_request' && ", "github.event_name == 'schedule'")
+PUSH = "${{ !cancelled() && github.event_name != 'pull_request' && "
+
+def never_on_pull_requests(condition):
+    """Whether no pull request meets the whole condition of a job: with an `||` outside parentheses, one can."""
+    if condition == "github.event_name == 'schedule'":
+        return True
+    depth, outside = 0, ""
+    # Without the texts in quotes.
+    for char in "".join(condition.split("'")[::2]):
+        depth += (char == "(") - (char == ")")
+        outside += char if depth == 0 else ""
+    return condition.startswith(PUSH) and "||" not in outside
+
+for condition, never in (
+    ("github.event_name == 'schedule'", True),
+    ("github.event_name == 'schedule' || github.event_name == 'pull_request'", False),
+    (PUSH + "github.ref_name == 'main' }}", True),
+    (PUSH + "(needs.rest.result == 'success' || needs.rest.result == 'failure') }}", True),
+    (PUSH + "github.ref_name == 'main' || github.event_name == 'pull_request' }}", False),
+    (PUSH + "(a || b) || c }}", False),
+    (PUSH + "a != '(' || b != ')' }}", False),
+    (PUSH + "a != '||' }}", True),
+):
+    assert never_on_pull_requests(condition) is never, f"the check reads this condition wrongly: {condition}"
 found = 0
 for path in sorted(Path(".github/workflows").glob("*.y*ml")):
     workflow = yaml.safe_load(path.read_text())
@@ -53,7 +76,7 @@ for path in sorted(Path(".github/workflows").glob("*.y*ml")):
     assert jobs.get("start", {}).get("uses") == "./.github/workflows/start-ci.yml", f"{path} has no `start` job that calls start-ci.yml"
     for name, job in jobs.items():
         condition = " ".join(str(job.get("if", "")).split())
-        if name == "start" or path.name == "ci.yml" and (name in CI_JOBS or condition.startswith(NOT_ON_PULL_REQUESTS)):
+        if name == "start" or path.name == "ci.yml" and (name in CI_JOBS or never_on_pull_requests(condition)):
             continue
         needs = job.get("needs", [])
         others, joined, _ = condition.partition(" && " + STARTED + " }}")

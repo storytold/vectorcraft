@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_three_d::fold::raster::{Image, MAX_PIXELS, MAX_SIDE};
 
-use super::{PrintKey, Settings, Shown, View, inside_color, show, status};
+use super::{DRAG_TURN, PrintKey, Settings, Shown, View, inside_color, show, status};
 use crate::VectorcraftApp;
 use crate::thumb_worker::SETTLE_SECS;
 
@@ -404,6 +404,19 @@ impl Rig {
     /// A key event with no modifiers, as the keyboard reports a press or a release.
     fn key_event(key: Key, pressed: bool) -> Event {
         Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }
+    }
+}
+
+/// A press held past the longest click turns the view by a movement smaller than the click's slop. One that stays still
+/// turns nothing.
+#[test]
+fn a_slow_small_drag_turns_the_view() {
+    for by in [0.0, 2.0] {
+        let mut rig = Rig::front();
+        let at = rig.center();
+        rig.fx.drag_slowly_at(at, vec2(by, 0.0));
+        let turned = rig.settings().rotate_y;
+        assert!((turned - f64::from(by) * DRAG_TURN).abs() < 1e-3, "moved by {by}: turned by {turned}");
     }
 }
 

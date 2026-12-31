@@ -960,7 +960,9 @@ impl<'p> Builder<'p> {
     }
 
     /// `one` drawn through `mask`, when the mask is only the opacity of its gradient's stops
-    /// ([`fold_stop_opacity`]): it covers all of `one`, so its own shape hides none of it.
+    /// ([`fold_stop_opacity`]): it covers all of `one`, so its own shape hides none of it. Not over other art
+    /// of a knockout group: the opacity of a stop lessens what the object knocks out, and its opacity mask
+    /// does not. The color settings that weigh the mask's inks are noted only where the mask folds.
     fn stop_opacity(&mut self, one: &Node, mask: &OpacityMask) -> Option<Node> {
         // Whether the mask folds doesn't depend on the color settings that weigh its inks.
         let folded = fold_stop_opacity(one, mask)?;
@@ -972,6 +974,9 @@ impl<'p> Builder<'p> {
         if !super::cover::covers(&mask.art, one, clips.take(MAX_NESTED as usize), self.page, &self.page_boxes) {
             return None;
         }
+        if self.is_over_art(one) {
+            return None;
+        }
         match self.colors.mask_inks(&mask.art, &self.images) {
             Some(inks) => weighing(Some(inks), || fold_stop_opacity(one, mask)),
             None => Some(folded),
@@ -979,15 +984,14 @@ impl<'p> Builder<'p> {
     }
 
     /// The object `n` drawn through `mask`. A mask that is a gradient's opacity goes into its stops
-    /// ([`Self::stop_opacity`]), but not over other art of a knockout group: the opacity of a stop lessens
-    /// what the object knocks out, and its opacity mask does not.
+    /// ([`Self::stop_opacity`]).
     fn masked_object(&mut self, n: Node, mask: OpacityMask) -> Node {
         match self.stop_opacity(&n, &mask) {
-            Some(mut folded) if !self.is_over_art(&n) => {
+            Some(mut folded) => {
                 note_added_stops(&n, &mut folded, &mut self.colors);
                 folded
             }
-            _ => n.with_mask(Some(Box::new(mask))),
+            None => n.with_mask(Some(Box::new(mask))),
         }
     }
 
@@ -3032,7 +3036,9 @@ impl<'p> Builder<'p> {
         over.append(&mut line.strokes_apart);
         over.sort_unstable();
         let strokes = line.split_strokes();
-        if let Some((mut t, opacity, mut facts)) = line.finish() {
+        // Only type of a text object with text knockout on is compared by it.
+        let compared = glyphs.first().is_some_and(|g| g.text.object.is_some());
+        if let Some((mut t, opacity, mut facts)) = line.finish_told(compared) {
             let as_drawn = facts.as_drawn.take();
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {

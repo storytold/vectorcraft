@@ -262,8 +262,8 @@ fn carried_solid(n: &Node) -> Option<Fx<'_>> {
 /// [`resolve`] for the 3D effect `fx` that builds from `n`, `None` for the Revolve it carries.
 /// Rotate turns every fill, so each fill a clipping path cuts keeps its own place among the strokes. The other
 /// effects build from the top fill, and the fills cut go together in the top fill's place. The
-/// Pathfinder effects of a symbol instance do nothing on it, so the group holds them hidden: they
-/// keep their places in the list, by which callers name the 3D effect.
+/// Pathfinder effects of an object that they do nothing on ([`ignores_pathfinder`]) are hidden in the
+/// group: they keep their places in the list, by which callers name the 3D effect.
 pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>) -> Result<Cow<'a, Node>, String> {
     resolve_with(doc, n, label, fx, false, false)
 }
@@ -357,7 +357,7 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     out.extras_mut().shaper = None;
     out.extras_mut().compound_shape = false;
     out.kind = NodeKind::Group { children: children?, clip: false };
-    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+    if ignores_pathfinder(n) {
         for e in out.appearance.effects.iter_mut().filter(|e| is_pathfinder(&e.id)) {
             e.visible = false;
         }
@@ -378,10 +378,17 @@ fn without_originals(n: &Node) -> Cow<'_, Node> {
     Cow::Owned(out)
 }
 
+/// Do the Pathfinder effects of `n`, an object that a group stands for here, do nothing, on its 3D art
+/// either? Those of a clip group and a symbol instance do. Those of a clipping layer run on the layer, and
+/// those of a live object combine the faces of its 3D art ([`Node::has_faces`]).
+fn ignores_pathfinder(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::SymbolInstance { .. })
+}
+
 /// `art`, the art a 3D effect of `n` built from [`resolve_for`]'s group, without the Pathfinder
-/// effects of a symbol instance, which that group holds hidden.
-pub(crate) fn without_instance_pathfinder(n: &Node, mut art: Node) -> Node {
-    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+/// effects of an object that they do nothing on ([`ignores_pathfinder`]), which that group holds hidden.
+pub(crate) fn without_idle_pathfinder(n: &Node, mut art: Node) -> Node {
+    if ignores_pathfinder(n) {
         art.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     }
     art

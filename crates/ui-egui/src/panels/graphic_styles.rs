@@ -1601,6 +1601,7 @@ mod tests {
 
     #[test]
     fn thumbnails_are_versioned_by_look_and_change_when_a_style_changes() {
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
         let mut app = app();
         let mut panel = GraphicStylesPanel::default();
         let request = ThumbRequest::for_cell(40.0, 1.0);
@@ -1682,6 +1683,7 @@ mod tests {
 
     #[test]
     fn a_library_style_with_a_brushed_stroke_tracks_the_whole_brush_list() {
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
         let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
         let plain = GraphicStyle::new("Plain", Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() });
         stroke.brush = Some("Nib".into());

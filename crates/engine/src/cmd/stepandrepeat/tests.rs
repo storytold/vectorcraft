@@ -350,6 +350,22 @@ fn cut_bridges_use_fallback_only_for_a_profile_with_no_reach() {
     }
 }
 
+/// A misspelled setting of the bridges is an error, not left out. A saved step still leaves it out.
+#[test]
+fn cut_bridges_refuse_a_key_they_do_not_have() {
+    let (mut s, cut) = setup();
+    let steps = undo_steps(&s);
+    for key in ["placment", "gap"] {
+        let mut bridges = json!({"count": 4, "width": 2.25});
+        bridges[key] = json!("extremes");
+        let error = s.execute(CMD, &json!({"cutId": cut, "bridges": bridges})).unwrap_err().to_string();
+        assert!(error.contains(&format!("unknown key `{key}`")), "{error}");
+        let saved = crate::cmd::reading_saved_step(true, || super::bridge_params(&json!({"bridges": bridges}))).unwrap().unwrap();
+        assert!((saved.width - 2.25).abs() < 1e-9 && !saved.at_extremes, "{key}");
+    }
+    assert_eq!(undo_steps(&s), steps);
+}
+
 #[test]
 fn cut_bridges_leave_global_edit_matches_untouched() {
     let (mut s, cut) = setup();
@@ -3766,6 +3782,33 @@ fn fractional_gaps_are_exact_except_for_pixel_aligned_objects_which_stay_on_the_
     assert!((gap(false).0 - 0.5).abs() < 1e-9);
     let pitch = gap(true).1;
     assert!((pitch - pitch.round()).abs() < 1e-9);
+}
+
+/// An instance of a symbol that is aligned to the pixel grid snaps after a move as an aligned object
+/// does, so its cells are whole points apart too and it keeps its place against the art beside it.
+#[test]
+fn an_instance_of_a_pixel_aligned_symbol_keeps_its_place_in_every_copy() {
+    let (mut s, id) = setup();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let made = s.execute("symbol.new", &json!({"name": "Aligned", "alignToPixelGrid": true})).unwrap();
+    let instance = made["id"].as_u64().unwrap();
+    let beside = s.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 48, "height": 28})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [instance, beside]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let r = s.execute(CMD, &json!({"rows": 1, "columns": 3, "gapX": 0.6})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let inset = |id: &Value| {
+        let parts = d.node(NodeId(id.as_u64().unwrap())).unwrap().children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(parts.len(), 2);
+        let (a, b) = (d.bounds_of(&parts[..1], false).unwrap(), d.bounds_of(&parts[1..], false).unwrap());
+        b.x0 - a.x0
+    };
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!((ids.len(), &ids[0]), (3, &json!(group)));
+    let first = inset(&ids[0]);
+    for id in &ids[1..] {
+        assert!((inset(id) - first).abs() < 1e-9, "{} against {first}", inset(id));
+    }
 }
 
 #[test]

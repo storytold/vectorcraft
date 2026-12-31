@@ -1235,6 +1235,10 @@ pub(super) fn open_handoff_paths(taken: &[String], queued: &[String]) -> Vec<Str
     paths
 }
 
+/// How the name of a handoff file starts.
+#[cfg(any(target_os = "macos", test))]
+const OPEN_HANDOFF_PREFIX: &str = "vectorcraft-open-";
+
 /// Create a private handoff file in `dir` with each path ended by a NUL, which no path holds.
 #[cfg(any(target_os = "macos", test))]
 fn write_open_handoff(dir: &Path, paths: &[String]) -> std::io::Result<std::path::PathBuf> {
@@ -1245,7 +1249,7 @@ fn write_open_handoff(dir: &Path, paths: &[String]) -> std::io::Result<std::path
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     for attempt in 0..128 {
-        let path = dir.join(format!("vectorcraft-open-{}-{stamp}-{attempt}", std::process::id()));
+        let path = dir.join(format!("{OPEN_HANDOFF_PREFIX}{}-{stamp}-{attempt}", std::process::id()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1275,15 +1279,22 @@ fn write_open_handoff(dir: &Path, paths: &[String]) -> std::io::Result<std::path
 pub fn take_open_handoff() -> Result<Vec<String>, String> {
     let Some(f) = std::env::var_os(OPEN_HANDOFF_ENV) else { return Ok(Vec::new()) };
     let file = Path::new(&f);
-    read_open_handoff(file).map_err(|e| format!("{}: {e}", file.display()))
+    read_open_handoff(&std::env::temp_dir(), file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// The paths [`write_open_handoff`] wrote to `file`, which is then removed. None when `file`
-/// does not exist; any other read error is returned.
+/// The paths [`write_open_handoff`] wrote to `file` in `dir`, which is then removed. None when `file`
+/// does not exist; any other read error is returned. The name comes from the environment, so a file
+/// that function does not make, by its folder, its name or its kind, is refused and stays.
 #[cfg(any(target_os = "macos", test))]
-fn read_open_handoff(file: &Path) -> std::io::Result<Vec<String>> {
-    let bytes = match std::fs::read(file) {
-        Ok(bytes) => bytes,
+fn read_open_handoff(dir: &Path, file: &Path) -> std::io::Result<Vec<String>> {
+    let named = file.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(OPEN_HANDOFF_PREFIX));
+    let refused = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a list of files to open");
+    if !named || file.parent() != Some(dir) {
+        return Err(refused());
+    }
+    let bytes = match std::fs::symlink_metadata(file) {
+        Ok(found) if found.is_file() => std::fs::read(file)?,
+        Ok(_) => return Err(refused()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };

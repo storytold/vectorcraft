@@ -292,6 +292,26 @@ fn a_panel_button_hides_the_panel_it_shows() {
     assert!(visible(&panel, "layers"), "the second click shows Layers");
 }
 
+/// The hover text of a panel's button lists every shortcut of the panel, once.
+#[test]
+fn a_panel_buttons_hover_text_lists_every_shortcut() {
+    let keys = ["Cmd+Alt+Shift+F1", "Cmd+Alt+Shift+F2"];
+    let mut overrides = craft::keymap::Overrides::new();
+    assert!(overrides.insert(crate::keymap::stored_key("panel:layers"), keys.map(str::to_owned).to_vec()));
+    let mut panel = shown(&["panel:layers"], draw);
+    panel.app().ui.shortcut_sets.save_as("Mine", overrides, &crate::shortcut_editor::BUILTINS).unwrap();
+    crate::shortcut_editor::use_active_set(&mut panel.app());
+    panel.frame();
+    panel.frame();
+    panel.hover("Layers");
+    panel.advance(craft::ui::contract::tooltip::DELAY);
+    panel.frame();
+    panel.frame();
+    let written = keys.map(|key| Chord::parse(key).unwrap().display(crate::keymap::platform()));
+    let tip = format!("Window › Layers ({})", written.join(", "));
+    assert_eq!(panel.painted(&tip).len(), 1, "{tip} in {:?}", panel.texts());
+}
+
 /// The button of a "…" item with params of its own opens the dialog its menu item opens, and is
 /// dimmed while that item is.
 #[test]
@@ -748,7 +768,7 @@ fn the_icons_are_the_apps() {
         assert_eq!(craft::ui::primitives::check_icon_svg(&svg), Ok(()), "{prefix}: {name} does not draw");
         assert!(seen.insert(*name), "{name} is used twice");
     }
-    assert_eq!(icon(ALIGN_LEFT, ToolIcons::Current), Some("align-start-vertical"));
+    assert_eq!(icon(ALIGN_LEFT, ToolIcons::Current), Some("dc-bar-align-left"));
     assert_eq!(icon(r#"tool.select {"tool":"smartPen"}"#, ToolIcons::Current), crate::panels::command_icon("tool:smartPen", ToolIcons::Current));
     assert_eq!(icon("panel:layers", ToolIcons::Current), crate::state::rail_panel("layers").map(|p| p.2));
     // Type › Size › 12 pt.

@@ -280,6 +280,15 @@ impl SmartPenTool {
         seg.map_or(Hit::Nothing, |(id, si, seg, t)| Hit::Segment(id, si, seg, t))
     }
 
+    /// Whether a click on anchor `ai` of subpath `si` of a selected path draws on from it: an end of an
+    /// open subpath other than the one being drawn, without Alt or Shift ([`Self::press_up`]).
+    fn click_continues(&self, cx: &ToolContext, (id, si, ai): (NodeId, usize, usize), mods: Mods) -> bool {
+        !mods.alt
+            && !mods.shift
+            && self.active(cx).is_none_or(|(drawn, drawn_si, _)| (drawn, drawn_si) != (id, si))
+            && drawn::subpath(cx.doc, id, si).is_some_and(|sp| !sp.closed && (ai == 0 || ai + 1 == sp.anchors.len()))
+    }
+
     /// Where the anchor that a press at `p` takes is, if it takes one ([`Self::hit`]).
     fn anchor_under(&self, cx: &ToolContext, p: Point) -> Option<Point> {
         match self.hit(cx, p) {
@@ -623,6 +632,21 @@ impl Tool for SmartPenTool {
         match self.press.take() {
             Some(pr) if pr.begun => vec![Action::Commit],
             _ => vec![],
+        }
+    }
+
+    /// The path whose end or segment a press takes, otherwise the object a new anchor snaps to; none on
+    /// an anchor or a handle that a press edits, where Alt starts a marquee, and during a press.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<crate::HoverTarget> {
+        if self.busy() {
+            return None;
+        }
+        match self.hit(cx, p) {
+            Hit::Join(id, ..) | Hit::Continue(id, ..) | Hit::Segment(id, ..) => Some(crate::HoverTarget::object(id)),
+            Hit::Anchor(id, si, ai) if self.click_continues(cx, (id, si, ai), mods) => Some(crate::HoverTarget::object(id)),
+            Hit::Nothing if mods.alt && self.active(cx).is_none() => None,
+            Hit::Nothing => self.snap.hover_object(cx, p),
+            Hit::Close(..) | Hit::Handle(..) | Hit::Anchor(..) => None,
         }
     }
 

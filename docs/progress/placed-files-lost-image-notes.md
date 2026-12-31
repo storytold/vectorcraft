@@ -1,0 +1,3 @@
+Print and the exports note an image that a raster effect in a symbol or pattern of a placed file could not decode only where that symbol or pattern shows. A PDF names the placed document, and not an object of its file, in the warning about a reduced effect resolution when a geometry effect was applied to the placed document, and gives the warning only when the pages show it
+
+Tests: `a_loss_in_a_symbol_or_pattern_of_a_placed_file_is_noted_where_it_shows` in `crates/engine/src/cmd/rasterfx/lost.rs`; `a_piece_in_a_symbol_with_high_ids_is_reported_under_its_object` and `file_art_baked_into_the_document_is_reported_under_the_object_around_it` in `crates/engine/src/cmd/rasterfx/report.rs`

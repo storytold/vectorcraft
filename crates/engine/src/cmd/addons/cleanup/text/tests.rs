@@ -101,10 +101,12 @@ fn remove_breaks_goes_through_a_partly_named_story_once() {
     }
 }
 
-/// The export warning about missing fonts for the type `s`'s document writes.
+/// The export warning about missing fonts for the type `s`'s document writes; `None` without one.
 fn substitution_warning(s: &Session) -> Option<String> {
     let d = &s.doc().unwrap().doc;
-    crate::cmd::fonts::substitution_warning(d, &d.layers, None, crate::cmd::fileio::HiddenArtwork::Omitted)
+    let warnings = crate::cmd::fonts::export_font_warnings(d, &d.layers, None, crate::cmd::fileio::HiddenArtwork::Omitted);
+    assert!(warnings.len() < 2, "{warnings:?}");
+    warnings.into_iter().next()
 }
 
 #[test]
@@ -225,8 +227,8 @@ fn text_past_the_frame_starts_a_line_as_point_type() {
         select(&mut s, &[id]);
         s.execute("type.convertToPointType", &json!({})).unwrap();
         let converted = obj(&s, id).plain_text();
-        assert!(converted.ends_with(&format!("{}\n{left}", if in_word { "-" } else { "" })), "{height} pt: {converted:?}");
-        assert_eq!(converted.replace("-\n", "").replace('\n', " "), original, "{height} pt");
+        assert!(converted.ends_with(&format!("{}\u{2028}{left}", if in_word { "-" } else { "" })), "{height} pt: {converted:?}");
+        assert_eq!(converted.replace("-\u{2028}", "").replace('\u{2028}', " "), original, "{height} pt");
     }
     assert!(in_words > 0 && at_spaces > 0, "{in_words} frames end inside a word, {at_spaces} at a space");
     // A break of the text's own is the only one there, and the spaces after it stay.
@@ -333,6 +335,6 @@ fn a_wrap_after_an_inline_graphic_keeps_the_next_glyph_choice() {
     select(&mut s, &[id]);
     s.execute("type.convertToPointType", &json!({})).unwrap();
     let t = obj(&s, id);
-    assert_eq!(t.plain_text(), format!("{graphic}\nM"));
+    assert_eq!(t.plain_text(), format!("{graphic}\u{2028}M"));
     assert!(t.runs.iter().any(|r| r.text == "M" && r.style.glyph_alternate.is_some()), "{:?}", t.runs);
 }

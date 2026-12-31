@@ -500,6 +500,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("drawingSpacingGuides", "Smart Guides", "Display Options", "Drawing Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
     p!("rotationAngleTicks", "Smart Guides", "Display Options", "Angle Ticks While Rotating", bool),
+    p!("rotationCtrlAxisLock", "Smart Guides", "Display Options", "Ctrl Locks the Rotation Line to an Axis", bool),
     p!("rotationTickStep", "Smart Guides", "Display Options", "Angle Tick Step", num(rotation_step::MIN, rotation_step::MAX, "°")),
     p!("rotationShiftStep", "Smart Guides", "Display Options", "Shift Step While Rotating", num(rotation_step::MIN, rotation_step::MAX, "°")),
     p!("rotationLevelGuides", "Smart Guides", "Display Options", "Level Guides While Rotating", bool),

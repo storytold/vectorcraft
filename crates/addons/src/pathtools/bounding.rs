@@ -112,7 +112,7 @@ fn outline_points(n: &Node, symbols: &SymbolBoxes, out: &mut Gathered, depth: us
         }
         NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => {
             let clip = n.clipping_path();
-            if clip.is_some_and(|c| c.clips_by_overlap()) {
+            if clip.is_some_and(|c| c.holds_clip_overlap()) {
                 out.points.extend(n.geometric_bounds_with(symbols).map(corners).into_iter().flatten());
                 return;
             }

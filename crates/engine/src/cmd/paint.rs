@@ -1172,7 +1172,7 @@ pub(super) fn named_paint_count(p: &Value) -> usize {
 /// `paint`, given by the params `p`, as a graph keeps it for all of its labels of a kind: without a
 /// placement in the document, which each label drawn again would read in its own text space. A
 /// gradient has the aspect ratio and focal point it has on one label ([`super::gradient::paint_for_each`]).
-fn label_paint(paint: &Paint, p: &Value) -> Paint {
+pub(super) fn label_paint(paint: &Paint, p: &Value) -> Paint {
     match paint {
         Paint::Pattern { pattern, .. } if names_pattern(p) => vectorcraft_doc::pattern::pattern_paint(pattern),
         _ => super::gradient::paint_for_each(paint, p),
@@ -1694,6 +1694,8 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     let (took_opacity, characters_skipped) = (std::cell::RefCell::new(std::collections::BTreeSet::new()), std::cell::Cell::new(false));
     // The row each target took the opacity on, for what a graph keeps.
     let opacity_written = std::cell::RefCell::new(Vec::new());
+    // The opacity masks that follow a target's snap to the pixel grid.
+    let masks = std::cell::RefCell::new(vectorcraft_doc::TransformedMasks::default());
     let paint_one = |n: &mut Node, index: Option<usize>, paint: &Paint| -> Result<()> {
         if index.is_none() && matches!(n.kind, NodeKind::Text(_)) {
             characters.borrow_mut().push(n.id);
@@ -1753,7 +1755,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
             stroke.width = 0.0;
         }
         if !fill {
-            super::object::snap_if_aligned(n);
+            super::object::snap_if_aligned_with(n, &mut masks.borrow_mut());
         }
         let at = match index {
             Some(_) => n.appearance.item_of_kind(index, fill),

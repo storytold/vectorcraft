@@ -1091,6 +1091,51 @@ fn an_envelope_draws_a_compound_shape_where_its_moved_intertwine_group_is() {
     assert!(lum(part.pixel(5, 5)) < 100, "the area is drawn in a view of it alone");
 }
 
+/// A compound shape in an envelope with Distort Appearance has the area of its members' paths, as it has
+/// outside the envelope: the stroke and the fill effect of a member, or of the art of a symbol instance or
+/// a group among the members, and with Distort Pattern Fills the tiles of a member's pattern fill, add
+/// nothing to it on the canvas or in the baked document.
+#[test]
+fn an_envelope_with_distort_appearance_keeps_the_area_of_a_compound_shape() {
+    let square = |stroke: f64, offset: Option<f64>| {
+        let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), stroke);
+        let mut n = Node::path(NodeId(601), shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)), look);
+        if let Some(by) = offset {
+            let fill = n.appearance.items.iter_mut().find(|i| i.is_fill()).expect("a fill");
+            fill.effects_mut().push(fx("path.offsetPath", json!({"offset": by})));
+        }
+        n
+    };
+    let instance = Node::new(NodeId(602), NodeKind::SymbolInstance { symbol: "Stroked".into(), xf: Affine::IDENTITY });
+    // One tile covers the whole page.
+    let page = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let tile = Node::path(NodeId(604), page, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let mut tiled = square(0.0, None);
+    tiled.appearance.set_fill(pattern_paint("Tile"));
+    for (what, member) in [
+        ("a pattern fill", tiled),
+        ("a stroke", square(20.0, None)),
+        ("a fill effect", square(0.0, Some(10.0))),
+        ("a stroke in a group", Node::group(NodeId(603), vec![Arc::new(square(20.0, None))])),
+        ("a stroke in a symbol", instance),
+    ] {
+        let mut shape = Node::group(NodeId(600), vec![Arc::new(member)]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        let mut d = envelope_doc(shape, true);
+        d.symbols.push(Symbol { dynamic: false, name: "Stroked".into(), art: Arc::new(square(20.0, None)) });
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile.clone())]));
+        let id = d.layers[0].children().unwrap()[0].id;
+        let NodeKind::Envelope { options, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("an envelope") };
+        options.distort_pattern_fills = true;
+        for (output, d) in [("canvas", d.clone()), ("export", vectorcraft_effects::bake_document(&d).unwrap())] {
+            let img = render(&d);
+            assert!(lum(img.pixel(50, 50)) < 100, "{what}, {output}: the area is drawn");
+            assert_eq!(lum(img.pixel(24, 50)), WHITE, "{what}, {output}: nothing is drawn past the member's path");
+        }
+    }
+}
+
 /// The effects around an Intertwine group in an envelope reshape what its own effects draw: with a
 /// group scaled to 300% around a repeat of one that a Transform effect moves 20 points right, a view
 /// of the right end of the scaled art draws it.

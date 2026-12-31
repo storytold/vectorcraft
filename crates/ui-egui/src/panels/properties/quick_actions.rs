@@ -149,8 +149,8 @@ fn tool_shown(id: &str, lang: crate::i18n::Lang) -> Option<Shown> {
 /// The tools the Tools submenu of Add to Quick Actions lists, under the headings of the Add Tool… menu of a toolbar
 /// made with New Toolbar ([`crate::edit_toolbar::sections`]), each with whether
 /// Add to Quick Actions can add it: not while the Quick Actions show it or the kind holds [`MAX_ACTIONS`].
-fn tool_rows(app: &VectorcraftApp, shown: &[Shown]) -> Vec<(&'static str, Vec<(Shown, Offer)>)> {
-    let full = kind(app).and_then(|kind| app.ui.quick_actions.get(kind)).is_some_and(|list| list.len() >= MAX_ACTIONS);
+fn tool_rows(app: &mut VectorcraftApp, shown: &[Shown]) -> Vec<(&'static str, Vec<(Shown, Offer)>)> {
+    let full = is_full(app);
     let lang = crate::i18n::current();
     crate::edit_toolbar::sections()
         .iter()
@@ -391,7 +391,7 @@ pub(crate) enum MoreRow {
 /// Image Trace button runs counts as shown while the section shows that button.
 pub(crate) fn more_rows(app: &mut VectorcraftApp, shown: &[Shown]) -> Vec<MoreRow> {
     let has_type = has_selected_text(app);
-    let full = kind(app).and_then(|kind| app.ui.quick_actions.get(kind)).is_some_and(|list| list.len() >= MAX_ACTIONS);
+    let full = is_full(app);
     let addable = if full { Offer::Full } else { Offer::Addable };
     let mut seen = HashSet::new();
     let mut not_offered = HashSet::new();
@@ -587,13 +587,13 @@ fn action_icon(id: &str, tools: crate::icons::ToolIcons) -> Option<&'static str>
     }
     let icon = match id {
         "object.clippingMask.make" | "object.maskImage" => "dc-clipping-mask",
-        "object.isolate" => "frame",
+        "object.isolate" => "dc-isolate",
         "object.expandShape" => "dc-expand-shape",
         "livePaint.merge" => "dc-live-paint-merge",
         "ui.blendOptions" => "dc-blend",
         "object.repeat.options" => "dc-repeater",
         "ui.recolorDialog" => "dc-recolor-artwork",
-        "ui.retype" => "text-cursor-input",
+        "ui.retype" => "dc-retype",
         "ui.findAndReplace" => "search",
         "type.createOutlines" => "dc-outline-stroke",
         crate::panels::concept_vector::OPEN => "dc-concept-to-vector",
@@ -801,6 +801,25 @@ fn arranged(app: &mut VectorcraftApp, kind: &str) -> Vec<String> {
     }
 }
 
+/// `list` without the commands that are gone, such as one of a removed plug-in. A default Quick Action that the
+/// selection does not offer stays.
+fn available(app: &mut VectorcraftApp, mut list: Vec<String>) -> Vec<String> {
+    let defaults = super::default_actions(app);
+    let lang = crate::i18n::current();
+    list.retain(|kept| {
+        let kept = button_id(kept);
+        defaults.iter().any(|(action, _)| action.command == kept) || added(app, &kept, lang).is_some()
+    });
+    list
+}
+
+/// Whether the Quick Actions of the selection's kind hold [`MAX_ACTIONS`] commands. The commands that are gone do not
+/// count, as adding a command to a full list drops them.
+fn is_full(app: &mut VectorcraftApp) -> bool {
+    let list = kind(app).and_then(|kind| app.ui.quick_actions.get(kind)).filter(|list| list.len() >= MAX_ACTIONS).cloned();
+    list.is_some_and(|list| available(app, list).len() >= MAX_ACTIONS)
+}
+
 /// Keeps `list` for `kind`: a list that equals the default one is not kept, so the kind shows the default Quick
 /// Actions again. Returns the result of the `ui.quickActions.*` command that changed it.
 fn keep(app: &mut VectorcraftApp, kind: &'static str, list: Vec<String>) -> Value {
@@ -847,6 +866,9 @@ fn add(app: &mut VectorcraftApp, id: &str) -> Result<Value, String> {
         return Err(format!("the Image Trace button already runs `{id}`"));
     }
     let mut list = arranged(app, kind);
+    if list.len() >= MAX_ACTIONS {
+        list = available(app, list);
+    }
     if list.len() >= MAX_ACTIONS {
         return Err(format!("the Quick Actions hold at most {MAX_ACTIONS} commands"));
     }

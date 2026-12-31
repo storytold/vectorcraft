@@ -25,6 +25,7 @@ mod persp;
 mod place;
 mod plugin_tool;
 mod protocol;
+mod rotatectrl;
 mod shapewidgets;
 mod svg;
 
@@ -1982,9 +1983,15 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
         ("ui.render", json!({"traceViews": 1}), "traceViews"),
         ("ui.screenshot", json!({"data": "yes", "path": "x.png"}), "data"),
         ("ui.key", json!({"key": "Delete", "shift": "true"}), "shift"),
+        ("ui.key", json!({"key": "Delete", "shfit": true}), "shfit"),
+        ("ui.key", json!({"key": "Delete", "commnad": true}), "commnad"),
+        ("ui.key", json!({"key": "Delete", "cmd": "true", "command": false}), "cmd"),
+        ("ui.key", json!({"key": "Delete", "command": "true"}), "command"),
         ("ui.pointer", drag(json!({"shift": "yes"})), "mods"),
         ("ui.pointer", json!({"mods": 1, "events": []}), "mods"),
         ("ui.pointer", drag(json!([true])), "mods"),
+        ("ui.pointer", drag(json!({"shfit": true})), "shfit"),
+        ("ui.pointer", json!({"mods": {"command": true}, "events": []}), "command"),
         // A whole rectangle comes before the malformed event, and none of it is drawn.
         ("ui.pointer", after_rect(json!({"kind": "move", "x": "bad", "y": 0})), "x"),
         ("ui.pointer", after_rect(json!({"kind": "move", "x": 1})), "y"),

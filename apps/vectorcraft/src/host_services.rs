@@ -385,26 +385,35 @@ impl WindowsClipboardKeys {
             let bindings = vectorcraft_ui_egui::keymap::paste_bindings(keymap.as_deref(), craft::keymap::Platform::Windows);
             (bindings, craft::ui::runtime::env::Env::of_root(ctx))
         });
-        let mut follows_copy =
-            self.deferred.get(&viewport).is_some_and(|earlier| earlier.events.iter().any(|event| windows_clipboard_write(event).is_some()));
-        let mut pastes: Vec<_> = raw
-            .events
-            .iter()
-            .map(|event| {
-                let offer = native.next().flatten();
-                if windows_clipboard_write(event).is_some() {
-                    follows_copy = true;
-                    return None;
-                }
-                let text_paste = windows_text_paste_key(event);
-                (text_paste || canvas_pastes.as_ref().is_some_and(|(bindings, env)| canvas_paste_key(bindings, env.view().keyboard_layout(), event)))
-                    .then(|| PasteKey {
-                        offer: offer.map_or_else(|| captured.get_or_insert_with(&mut capture_offer).clone(), |offer| Some(Arc::new(offer))),
-                        follows_copy,
-                    })
-            })
-            .collect();
-        self.adopt_editor_copy(viewport);
+        // Copy and Cut under other keys than Windows' own put text on the clipboard as well. Under a paste key of
+        // Windows the event stays a paste, which a text field makes of it.
+        let copies = (canvas_pastes.is_some() || self.deferred.contains_key(&viewport)).then(|| {
+            let keymap = craft::ui::runtime::commands::keymap(ctx);
+            let bindings = vectorcraft_ui_egui::keymap::copy_bindings(keymap.as_deref(), craft::keymap::Platform::Windows);
+            (bindings, craft::ui::runtime::env::Env::of_root(ctx))
+        });
+        let writes = |event: &egui::Event| {
+            windows_clipboard_write(event).is_some()
+                || (!windows_text_paste_key(event)
+                    && copies.as_ref().is_some_and(|(bindings, env)| bound_key(bindings, env.view().keyboard_layout(), event)))
+        };
+        let mut follows_copy = self.deferred.get(&viewport).is_some_and(|earlier| earlier.events.iter().any(writes));
+        let mut paste_key = |event: &egui::Event| {
+            let offer = native.next().flatten();
+            if writes(event) {
+                follows_copy = true;
+                return None;
+            }
+            let text_paste = windows_text_paste_key(event);
+            (text_paste || canvas_pastes.as_ref().is_some_and(|(bindings, env)| bound_key(bindings, env.view().keyboard_layout(), event))).then(
+                || PasteKey {
+                    offer: offer.map_or_else(|| captured.get_or_insert_with(&mut capture_offer).clone(), |offer| Some(Arc::new(offer))),
+                    follows_copy,
+                },
+            )
+        };
+        let mut pastes: Vec<_> = raw.events.iter().map(&mut paste_key).collect();
+        self.adopt_editor_copy(viewport, writes);
         if let Some(mut earlier) = self.deferred.remove(&viewport) {
             earlier.events.append(&mut raw.events);
             earlier.pastes.append(&mut pastes);
@@ -453,7 +462,7 @@ impl WindowsClipboardKeys {
         let typing = typing(raw);
         // The box can have opened since the keys arrived, so this reads it as the Copy or Cut is delivered.
         let value_box = !typing && vectorcraft_ui_egui::VectorcraftApp::paste_origin(ctx).value_box;
-        if (typing || value_box) && raw.events.iter().any(|event| windows_clipboard_write(event).is_some()) {
+        if (typing || value_box) && raw.events.iter().any(writes) {
             self.editor_copies.insert(viewport, EditorCopy { value_box, offer: None });
         }
         let canvas_offer =
@@ -476,12 +485,13 @@ impl WindowsClipboardKeys {
     }
 
     /// Gives the clipboard an [`EditorCopy`] published to the waiting pastes that follow it: a text field's to its own
-    /// paste keys, the value box's to every paste binding, since the box also takes Paste without Formatting.
-    fn adopt_editor_copy(&mut self, viewport: egui::ViewportId) {
+    /// paste keys, the value box's to every paste binding, since the box also takes Paste without Formatting. `writes`
+    /// tells the events that put another copy there.
+    fn adopt_editor_copy(&mut self, viewport: egui::ViewportId, writes: impl Fn(&egui::Event) -> bool) {
         let Some(copy) = self.editor_copies.remove(&viewport) else { return };
         let Some(earlier) = self.deferred.get_mut(&viewport) else { return };
         for (event, paste) in earlier.events.iter().zip(&mut earlier.pastes) {
-            if windows_clipboard_write(event).is_some() {
+            if writes(event) {
                 break;
             }
             let Some(paste) = paste else { continue };
@@ -545,9 +555,9 @@ fn windows_text_paste_key(event: &egui::Event) -> bool {
     }
 }
 
-/// Finds paste bindings that could run after the preceding events settle focus.
+/// Whether `event` presses a chord of `bindings`, which could run after the preceding events settle focus.
 #[cfg(any(windows, test))]
-fn canvas_paste_key(bindings: &[craft::keymap::Binding], layout: &craft::keymap::Layout, event: &egui::Event) -> bool {
+fn bound_key(bindings: &[craft::keymap::Binding], layout: &craft::keymap::Layout, event: &egui::Event) -> bool {
     use craft::keymap::{KeyInput, Platform};
 
     let platform = Platform::Windows;

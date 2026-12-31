@@ -272,6 +272,139 @@ fn angles_configured_on_a_whole_shape_are_kept_for_a_later_arc_mode() {
     }
 }
 
+/// The angles and mode of the rectangle, ellipse, polygon or star `id`.
+fn arc_of(s: &Session, id: NodeId) -> ((f64, f64), shapes::EllipseMode) {
+    match shape_of(s, id) {
+        CustomShape::Rectangle { pie, arc_mode, .. } | CustomShape::Ellipse { pie, arc_mode, .. } | CustomShape::Polygon { pie, arc_mode, .. } => {
+            (pie, arc_mode)
+        }
+        other => panic!("expected a shape with an arc, got {other:?}"),
+    }
+}
+
+/// A cut shape made whole draws its full outline, and the next cut has the angles of the last one, also after a save.
+/// Reset drops them.
+#[test]
+fn a_cut_shape_made_whole_keeps_its_angles_for_the_next_cut() {
+    use shapes::EllipseMode::{Chord, Slice, Whole};
+
+    for (cmd, whole) in [
+        ("addon.shapes.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 60})),
+        ("addon.shapes.ellipse", json!({"x": 10, "y": 10, "width": 80, "height": 60})),
+        ("addon.shapes.polygon", json!({"cx": 50, "cy": 50, "radius": 40})),
+        ("addon.shapes.star", json!({"cx": 50, "cy": 50, "radius1": 40})),
+    ] {
+        let mut s = new_session();
+        let uncut = id_of(&mut s, cmd, whole.clone());
+        let mut cut = whole;
+        for (key, value) in [("startAngle", json!(30)), ("endAngle", json!(200)), ("arcMode", json!("pie"))] {
+            cut[key] = value;
+        }
+        let id = id_of(&mut s, cmd, cut);
+        let path = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+        let sliced = path(&s, id);
+
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "arcMode": "whole"})).unwrap();
+        assert_eq!(arc_of(&s, id), ((30.0, 200.0), Whole), "{cmd}");
+        assert_eq!(path(&s, id), path(&s, uncut), "{cmd}: the whole outline");
+        let steps = s.doc().unwrap().history.undo.len();
+        assert_eq!(s.execute("addon.shapes.configure", &json!({"ids": [id.0], "arcMode": "whole"})).unwrap()["updated"], 0, "{cmd}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{cmd}: whole again records no step");
+
+        let saved = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+        assert_eq!(CustomShape::read(saved.node(id).unwrap()), Some(shape_of(&s, id)), "{cmd}: saved");
+
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "arcMode": "pie"})).unwrap();
+        assert_eq!((arc_of(&s, id), path(&s, id)), (((30.0, 200.0), Slice), sliced), "{cmd}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(arc_of(&s, id), ((30.0, 200.0), Whole), "{cmd}: undone");
+
+        // One angle set on the whole shape cuts it with the other angle it kept.
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "startAngle": 50, "cutWhole": true})).unwrap();
+        assert_eq!(arc_of(&s, id), ((50.0, 200.0), Slice), "{cmd}: one angle set");
+
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "reset": true})).unwrap();
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "arcMode": "chord"})).unwrap();
+        assert_eq!(arc_of(&s, id), ((0.0, 270.0), Chord), "{cmd}: reset");
+    }
+}
+
+/// Angles that leave no gap are the full turn of a whole shape, however many turns apart they are, and the next cut is
+/// the first one.
+#[test]
+fn a_whole_shape_with_a_full_turn_keeps_no_cut() {
+    for (end, whole) in [(200, json!({"arcMode": "whole", "startAngle": 0, "endAngle": 360})), (720, json!({"arcMode": "whole"}))] {
+        let mut s = new_session();
+        let open = json!({"x": 0, "y": 0, "width": 80, "height": 60, "startAngle": 0, "endAngle": end, "arcMode": "arc"});
+        let id = id_of(&mut s, "addon.shapes.ellipse", open);
+        s.execute("addon.shapes.configure", &whole).unwrap();
+        assert_eq!(ellipse_arc(&s, id), ((0.0, 360.0), shapes::EllipseMode::Whole), "{end}");
+        s.execute("addon.shapes.configure", &json!({"arcMode": "pie"})).unwrap();
+        assert_eq!(ellipse_arc(&s, id), ((0.0, 270.0), shapes::EllipseMode::Slice), "{end}");
+    }
+}
+
+#[test]
+fn repeating_arc_mode_keeps_a_full_turn_until_an_angle_is_given() {
+    for end in [360.0, 720.0] {
+        let mut s = new_session();
+        let open = json!({"x": 0, "y": 0, "width": 80, "height": 60, "startAngle": 0, "endAngle": end, "arcMode": "arc"});
+        let id = id_of(&mut s, "addon.shapes.ellipse", open);
+        let steps = s.doc().unwrap().history.undo.len();
+
+        let result = s.execute("addon.shapes.configure", &json!({"ids": [id.0], "arcMode": "arc"})).unwrap();
+        assert_eq!(result["updated"], 0, "{end}");
+        assert_eq!(ellipse_arc(&s, id), ((0.0, end), shapes::EllipseMode::Arc));
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{end}");
+
+        s.execute("addon.shapes.configure", &json!({"ids": [id.0], "arcMode": "arc", "startAngle": 0})).unwrap();
+        assert_eq!(ellipse_arc(&s, id), ((0.0, 270.0), shapes::EllipseMode::Arc), "{end}");
+    }
+}
+
+/// Open keeps a very small gap.
+#[test]
+fn a_cut_with_a_narrow_gap_survives_open() {
+    let mut s = new_session();
+    let end = 359.999_999_9;
+    let cut = json!({"x": 0, "y": 0, "width": 80, "height": 60, "startAngle": 0, "endAngle": end, "arcMode": "pie"});
+    let id = id_of(&mut s, "addon.shapes.ellipse", cut.clone());
+    for (mode, expected) in [("whole", shapes::EllipseMode::Whole), ("pie", shapes::EllipseMode::Slice)] {
+        s.execute("addon.shapes.configure", &json!({"arcMode": mode})).unwrap();
+        assert_eq!(ellipse_arc(&s, id), ((0.0, end), expected), "{mode}");
+    }
+
+    let mut whole = cut;
+    whole["arcMode"] = json!("whole");
+    let id = id_of(&mut s, "addon.shapes.ellipse", whole);
+    assert_eq!(ellipse_arc(&s, id), ((0.0, end), shapes::EllipseMode::Whole));
+    s.execute("addon.shapes.configure", &json!({"ids": [id.0], "arcMode": "pie"})).unwrap();
+    assert_eq!(ellipse_arc(&s, id), ((0.0, end), shapes::EllipseMode::Slice));
+}
+
+/// A pie edited through the live shape replaces the cut that Open kept, and a turn of the ellipse leaves it.
+#[test]
+fn editing_the_live_pie_replaces_the_kept_cut() {
+    use shapes::EllipseMode::{Slice, Whole};
+
+    let mut s = new_session();
+    let cut = json!({"x": 0, "y": 0, "width": 80, "height": 60, "startAngle": 30, "endAngle": 200, "arcMode": "pie"});
+    let id = id_of(&mut s, "addon.shapes.ellipse", cut);
+    s.execute("addon.shapes.configure", &json!({"arcMode": "whole"})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 20})).unwrap();
+    assert_eq!(ellipse_arc(&s, id), ((30.0, 200.0), Whole));
+
+    s.execute("object.setLiveShape", &json!({"id": id.0, "ellipseAngle": 45})).unwrap();
+    assert_eq!(ellipse_arc(&s, id), ((30.0, 200.0), Whole));
+
+    s.execute("object.setLiveShape", &json!({"id": id.0, "pieStart": 0, "pieEnd": 120})).unwrap();
+    assert_eq!(ellipse_arc(&s, id), ((0.0, 120.0), Slice));
+    s.execute("object.setLiveShape", &json!({"id": id.0, "pieStart": 0, "pieEnd": 360})).unwrap();
+    assert_eq!(ellipse_arc(&s, id), ((0.0, 360.0), Whole));
+    s.execute("addon.shapes.configure", &json!({"arcMode": "pie"})).unwrap();
+    assert_eq!(ellipse_arc(&s, id), ((0.0, 270.0), Slice));
+}
+
 fn ellipse_arc(s: &Session, id: NodeId) -> ((f64, f64), shapes::EllipseMode) {
     let Some(CustomShape::Ellipse { pie, arc_mode, .. }) = CustomShape::read(s.doc().unwrap().doc.node(id).unwrap()) else {
         panic!("expected an ellipse");

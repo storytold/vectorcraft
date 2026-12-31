@@ -605,11 +605,19 @@ fn glyph_artboard_place(
     auto_space: bool,
     cmd: &'static str,
 ) -> crate::Result<(f64, f64, f64)> {
-    let rect = glyph_artboard_room(doc, source, artwork_bounds)?;
-    let width = glyph_copy_width(doc, source, rect, artwork_bounds);
     // Check the rectangle the artboard is stored with, which can round away from the requested size far from the origin.
-    let stored = Rect::new(rect.x0, rect.y0, rect.x0 + width, rect.y0 + source.height());
-    if !auto_space && !GLYPH_ADVANCE_RANGE.contains(&rounded_advance(stored.width(), stored.height())) {
+    let takes_advance = |rect: Rect| {
+        let width = glyph_copy_width(doc, source, rect, artwork_bounds);
+        let stored = Rect::new(rect.x0, rect.y0, rect.x0 + width, rect.y0 + source.height());
+        auto_space || GLYPH_ADVANCE_RANGE.contains(&rounded_advance(stored.width(), stored.height()))
+    };
+    let rect = match glyph_artboard_room_where(doc, source, artwork_bounds, takes_advance) {
+        Ok(rect) => rect,
+        // Without such a place, the error below says why, unless there is no place at all.
+        Err(_) => glyph_artboard_room(doc, source, artwork_bounds)?,
+    };
+    let width = glyph_copy_width(doc, source, rect, artwork_bounds);
+    if !takes_advance(rect) {
         return Err(bad(cmd, "Resize the source glyph artboard or turn on Fit margins to visible outlines."));
     }
     Ok((rect.x0, rect.y0, width))
@@ -694,6 +702,12 @@ pub(crate) fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
 /// Room for an artboard of the size of `source`, clear of the artboards and `artwork_bounds`: right of the last
 /// artboard at the height of `source`, else next to another artboard, else the nearest free place.
 pub(crate) fn glyph_artboard_room(doc: &Document, source: Rect, artwork_bounds: &[Rect]) -> crate::Result<Rect> {
+    glyph_artboard_room_where(doc, source, artwork_bounds, |_| true)
+}
+
+/// [`glyph_artboard_room`], passing over the places next to artboards that `accepts` refuses. An error when it refuses
+/// the nearest free place too.
+fn glyph_artboard_room_where(doc: &Document, source: Rect, artwork_bounds: &[Rect], accepts: impl Fn(Rect) -> bool) -> crate::Result<Rect> {
     let (width, height) = (source.width(), source.height());
     if !side_in_range(width) || !side_in_range(height) {
         return Err(side_error("artboard.new", doc.units));
@@ -703,9 +717,8 @@ pub(crate) fn glyph_artboard_room(doc: &Document, source: Rect, artwork_bounds: 
     let limit = doc.coord_limit();
     let canvas = Rect::new(-limit, -limit, limit, limit);
     obstacles.extend_from_slice(artwork_bounds);
-    let usable = |r: Rect| {
-        r.x0 >= canvas.x0 && r.y0 >= canvas.y0 && r.x1 <= canvas.x1 && r.y1 <= canvas.y1 && side_in_range(r.width()) && side_in_range(r.height())
-    };
+    let on_canvas = |r: Rect| r.x0 >= canvas.x0 && r.y0 >= canvas.y0 && r.x1 <= canvas.x1 && r.y1 <= canvas.y1;
+    let usable = |r: Rect| on_canvas(r) && side_in_range(r.width()) && side_in_range(r.height()) && accepts(r);
     let right = doc.artboards.iter().map(|board| board.rect.x1).reduce(f64::max).unwrap_or(source.x1);
     let preferred = at(right + ARTBOARD_GAP, source.y0);
     if usable(preferred) && obstacles.iter().all(|r| !(preferred.x0 < r.x1 && preferred.x1 > r.x0 && preferred.y0 < r.y1 && preferred.y1 > r.y0)) {
@@ -724,7 +737,8 @@ pub(crate) fn glyph_artboard_room(doc: &Document, source: Rect, artwork_bounds: 
         .or_else(|| {
             // Look within one glyph size and the usual gap of the source before sweeping the canvas.
             let nearby = source.inflate(width + ARTBOARD_GAP, height + ARTBOARD_GAP).intersect(canvas);
-            first_free_artboard_rect(&obstacles, nearby, width, height).or_else(|| first_free_artboard_rect(&obstacles, canvas, width, height))
+            let free = |area| first_free_artboard_rect(&obstacles, area, width, height).filter(|&r| accepts(r));
+            free(nearby).or_else(|| free(canvas))
         })
         .ok_or_else(|| crate::EngineError::Other("There is no room on the canvas for the glyph artboard.".into()))
 }
@@ -1304,18 +1318,20 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
     let text: String = sample.chars().take(80).collect();
     let bidi = unicode_bidi::BidiInfo::new(&text, None);
     let (positions, _) = shape_line(&face, &shaper, &data, &bidi, 0..text.len(), letters, features)?;
-    let mut left = 0.0_f32;
+    let (mut left, mut right) = (0.0_f32, 0.0_f32);
     let bounds = face.global_bounding_box();
     let mut top = f32::from(bounds.y_max.max(face.ascender()));
     let mut bottom = f32::from(bounds.y_min.min(face.descender()));
     for (glyph, origin, offset, _) in &positions {
         if let Some(b) = face.glyph_bounding_box(*glyph) {
             left = left.min(*origin + f32::from(b.x_min));
+            right = right.max(*origin + f32::from(b.x_max));
             top = top.max(*offset + f32::from(b.y_max));
             bottom = bottom.min(*offset + f32::from(b.y_min));
         }
     }
-    let scale = 140. / (top - bottom);
+    // The whole line shows: a long one is drawn smaller, inside the 12-pixel margins.
+    let scale = (140. / (top - bottom)).min(816. / (right - left).max(1.));
     if positions.iter().any(|(_, _, _, paint)| matches!(paint, vectorcraft_color::Paint::Gradient(_))) {
         return crate::font_gradients::render_proof(&face, positions, scale, left, top);
     }
@@ -3027,7 +3043,15 @@ fn spread_to_families<'a>(glyphs: &mut BTreeSet<char>, families: impl Iterator<I
     }
 }
 
-fn required_shared_glyphs(families: &[Vec<char>], sample: Option<&str>, auto_space: bool, features: &Features) -> BTreeSet<char> {
+/// The characters whose outlines the weight families of `sample` need. A family takes part in a shared
+/// metric only when all its characters are `mapped`.
+fn required_shared_glyphs(
+    families: &[Vec<char>],
+    sample: Option<&str>,
+    auto_space: bool,
+    features: &Features,
+    mapped: impl Fn(char) -> bool,
+) -> BTreeSet<char> {
     let required_families = families.iter().filter(|family| needs_shared_outline(family[0], sample));
     let mut required: BTreeSet<_> = required_families.clone().flatten().copied().collect();
     if !auto_space || sample.is_none() {
@@ -3037,9 +3061,10 @@ fn required_shared_glyphs(families: &[Vec<char>], sample: Option<&str>, auto_spa
     // A retained contour can trigger the visible-fill fallback for a required
     // custom origin through a shared metric. A standalone origin has no such dependency.
     let mut connected: BTreeSet<_> = required_families.filter(|family| features.glyph_metrics.contains_key(&family[0])).flatten().copied().collect();
+    let complete: Vec<_> = families.iter().filter(|family| family.iter().all(|ch| mapped(*ch))).collect();
     loop {
         let count = connected.len();
-        for family in families {
+        for &family in &complete {
             if family.iter().any(|ch| connected.contains(ch) && features.glyph_metrics.contains_key(ch)) {
                 connected.extend(family);
             }
@@ -3244,7 +3269,7 @@ pub(crate) fn collect_outlines(
     let ArtboardMapping { mut letters, boards, named_boards, sampled, mut families, master_boards } =
         map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
     let sample = sampled.as_deref();
-    let required_helpers = required_shared_glyphs(&families, sample, auto_space, features);
+    let required_helpers = required_shared_glyphs(&families, sample, auto_space, features, |ch| letters.contains_key(&ch));
     let required = |ch| sample.is_none_or(|sample| sample.contains(ch)) || required_helpers.contains(&ch);
     let mut shapes = if use_for.whole_font() {
         collect_named_and_nominal_shapes(doc, &mut letters, &boards, &named_boards, auto_space, margin)?
@@ -5516,6 +5541,40 @@ mod tests {
         check_kerning_with_unfinished_weight_base(base)
     }
 
+    /// A weight family with a master that has no artboard takes no part, so an open path in it is no error.
+    #[test]
+    fn kerning_skips_an_open_path_in_a_family_without_all_its_artboards() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let mut open = Rect::new(0., 0., 100., 200.).to_path(0.1);
+        open.truncate(open.elements().len() - 1);
+        let mut session = crate::Session::new();
+        let glyph = Rect::new(0., 0., 40., 200.).to_path(0.1);
+        session.add_document(metric_artboards([('A', glyph.clone()), ('B', open), ('V', glyph)])?, None);
+        let mut params = json!({"sample":"AA","autoSpace":true,"features":{
+            "weightMasters":"A=V","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}});
+        let alone = session.execute(command, &params)?;
+        params["features"]["weightMasters"] = "A=V, B=A".into();
+        params["features"]["intermediateMasters"] = json!({"650":"B=X"});
+        assert_eq!(session.execute(command, &params)?, alone);
+        Ok(())
+    }
+
+    /// A rule for a character without an artboard is not used, so its master is measured as any other glyph.
+    #[test]
+    fn kerning_reports_a_collapsed_master_of_an_unused_rule() -> crate::Result<()> {
+        let command = "document.suggestKerning";
+        let mut collapsed = Rect::new(0., 0., 40., 200.).to_path(0.1);
+        collapsed.extend(Rect::new(60.1, 0., 60.3, 200.).to_path(0.1));
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', Rect::new(0., 0., 40., 200.).to_path(0.1)), ('B', collapsed)])?, None);
+        let mut params = json!({"sample":"AB","features":{"glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}});
+        let alone = session.execute(command, &params).unwrap_err().to_string();
+        assert!(alone.contains("collapsed contours"), "{alone}");
+        params["features"]["weightMasters"] = "X=B".into();
+        assert_eq!(session.execute(command, &params).unwrap_err().to_string(), alone);
+        Ok(())
+    }
+
     #[test]
     fn kerning_keeps_standalone_fit_with_a_blank_unsampled_weight_base() -> crate::Result<()> {
         check_kerning_with_unfinished_weight_base(BezPath::new())
@@ -6348,7 +6407,8 @@ mod tests {
 
     #[test]
     fn glyph_artboards_check_the_advance_of_the_stored_rectangle() {
-        // Far from the origin, the stored height rounds away from the source's, and with it the advance.
+        // Far from the origin, the stored height rounds away from the source's, and with it the advance. Places where
+        // it leaves the range are passed over for one where it does not.
         for command in ["document.addGlyphArtboard", "document.addGlyphArtboards"] {
             let mut doc = Document::new(100., 100.);
             doc.artboards = vec![
@@ -6368,9 +6428,10 @@ mod tests {
             let result = session.execute(command, &params);
             let boards = &session.doc().unwrap().doc.artboards;
             let added: Vec<_> = boards[3..].iter().map(|board| (board.rect, rounded_advance(board.rect.width(), board.rect.height()))).collect();
-            let error = result.as_ref().err().map(ToString::to_string).unwrap_or_default();
-            assert!(error.contains("Resize the source glyph artboard"), "{command}: {result:?} stored {added:?}");
-            assert!(added.is_empty(), "{command}: the rejected command adds nothing: {added:?}");
+            assert!(result.is_ok(), "{command}: {result:?}");
+            let [(rect, advance)] = added.as_slice() else { panic!("{command}: {added:?}") };
+            assert!(GLYPH_ADVANCE_RANGE.contains(advance), "{command}: {added:?}");
+            assert_eq!((rect.x0, rect.y0), (120., 131_172.), "{command}: {added:?}");
         }
     }
 
@@ -6672,6 +6733,27 @@ mod tests {
         Ok(())
     }
 
+    /// The proof at an intermediate weight shows the drawing for that weight and no mix with the next one: at 407 it
+    /// paints what the proof of a font with that drawing alone paints.
+    #[test]
+    fn proof_shows_the_intermediate_drawing_at_its_weight() -> Result<(), String> {
+        let bar = |right| (craft_geom::Rect::new(100., 0., right, 700.).to_path(0.1), 600);
+        // D gives both fonts the same bounds, which the proof is scaled by.
+        let all = || (craft_geom::Rect::new(0., -200., 600., 800.).to_path(0.1), 600);
+        let painted = |first, features: &Features| {
+            let mut letters = Letters::from([('A', first), ('B', bar(120.)), ('C', bar(560.)), ('D', all())]);
+            features.apply(&mut letters)?;
+            let bytes = export(&letters, "Proof", "", "ttf")?;
+            proof(&bytes, "A", &letters, features).map(|image| image.data().to_vec())
+        };
+        let variable =
+            Features { weight_masters: "A=B".into(), intermediate_masters: [(407, "A=C".into())].into(), preview_weight: 407, ..Default::default() };
+        let expected = painted(bar(560.), &Features::default())?;
+        assert!(painted(bar(120.), &variable)? == expected, "the proof at 407 is the drawing for 407");
+        assert!(painted(bar(120.), &Features { preview_weight: 408, ..variable })? != expected, "a weight past it mixes in the heavy drawing");
+        Ok(())
+    }
+
     #[test]
     fn spacing_proof_follows_the_previewed_optical_size() -> Result<(), String> {
         let rect = |left, right| craft_geom::Rect::new(left, 0., right, 600.).to_path(0.1);
@@ -6720,6 +6802,28 @@ mod tests {
         let rows = spacing_proof(&bytes, "A", &letters, &features)?;
         assert_eq!((rows[0].left_bearing, rows[0].right_bearing), (20, 90));
         assert!(!rows[0].estimated_bearings);
+        Ok(())
+    }
+
+    /// The proof of a long line shows its last glyph inside the right margin. A short line keeps its size.
+    #[test]
+    fn proof_shows_the_end_of_a_long_line() -> Result<(), String> {
+        let block = Rect::new(20., 0., 480., 700.).to_path(0.1);
+        let mut letters = Letters::from([('A', (block.clone(), 500)), ('B', (block, 500))]);
+        let features = Features { layers: "B=B#FF0000".into(), ..Default::default() };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        // The columns that show the red of the last glyph.
+        let red = |sample: &str| -> Result<(usize, usize), String> {
+            let image = proof(&bytes, sample, &letters, &features)?;
+            let pixels = image.data().as_chunks::<4>().0;
+            let columns: Vec<usize> = pixels.iter().enumerate().filter(|(_, px)| **px == [255, 0, 0, 255]).map(|(at, _)| at % 840).collect();
+            columns.iter().copied().min().zip(columns.iter().copied().max()).ok_or_else(|| format!("{sample:?} shows no red"))
+        };
+        let (_, short) = red("AB")?;
+        let (first, last) = red(&format!("{}B", "A".repeat(79)))?;
+        assert!(first < last && (820..=828).contains(&last), "{first} to {last}");
+        assert!(short < 400, "{short}");
         Ok(())
     }
 

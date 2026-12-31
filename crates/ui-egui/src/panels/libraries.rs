@@ -1018,7 +1018,7 @@ impl<'a> View<'a> {
         let row = ListRow::new(name.to_string());
         match (kind, self.look(kind, key)) {
             (ItemKind::CharStyle | ItemKind::ParaStyle, _) => {
-                let icon = if kind == ItemKind::ParaStyle { "pilcrow" } else { "type" };
+                let icon = if kind == ItemKind::ParaStyle { "pilcrow" } else { "dc-char-styles-panel" };
                 row.icon(IconSpec::svg(IconId::new(icon))).tooltip(tl!("Click to apply to the selected type"))
             }
             (_, Some(Look::Color(color))) => {
@@ -1338,7 +1338,7 @@ fn header(ui: &mut Ui, libraries: &Libraries, current: &str, list_view: &mut boo
 fn footer(ui: &mut Ui, has_doc: bool, acts: &RefCell<Vec<Act>>) {
     let out = FooterBar::actions([
         FooterAction::new(IconId::new("plus"), tl!("Add Content")).enabled(has_doc).popup(PopupKind::Menu),
-        FooterAction::new(IconId::new("group"), tl!("New Group")),
+        FooterAction::new(IconId::new("dc-group"), tl!("New Group")),
     ])
     .show_footer(ui);
     if out.picked == Some(1) {

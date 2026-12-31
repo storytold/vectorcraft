@@ -11,6 +11,10 @@
 //! to it. A layer that is hidden, is a template, is inside such a layer or shows no art has no slice
 //! area, and keeps its slice options.
 //!
+//! The slice of an object inside another object covers the object as that one draws it: a member of a
+//! compound path or compound shape with the paint of the compound, a part of an envelope's contents
+//! where the envelope draws it, and a source of a Repeat in all of its copies.
+//!
 //! Slices are numbered left to right, top to bottom, auto slices included.
 
 use std::sync::Arc;
@@ -20,6 +24,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::marks::TrimMarks;
 use crate::{Document, Node, NodeId, NodeKind, SymbolBoxes};
+
+mod drawn;
+use drawn::{Around, drawn_box};
 
 /// Below this a slice edge or size is no edge or size (points).
 const EPS: f64 = 1e-6;
@@ -208,13 +215,14 @@ pub fn valid_rect(r: Rect) -> bool {
     [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) && r.width() > EPS && r.height() > EPS
 }
 
-/// The box an object slice of `n` covers: its visual bounds, and for a layer those of the art it
-/// shows (see the module docs). A clipping layer is measured by its clipping path, as its bounds are,
-/// and a symbol instance by its symbol's art.
-fn sliced_box(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+/// The box an object slice of `n` covers, `around` being the objects it is in, outermost first: the
+/// visual bounds of `n` as those draw it ([`drawn_box`]), and for a layer those of the art it shows
+/// (see the module docs). A clipping layer is measured by its clipping path, as its bounds are, and a
+/// symbol instance by its symbol's art.
+fn sliced_box(n: &Arc<Node>, around: &[Around], symbols: &SymbolBoxes) -> Option<Rect> {
     match n.is_layer().then(|| shown_art(n)).flatten() {
         Some(shown) => shown.visual_bounds_with(symbols),
-        None => n.visual_bounds_with(symbols),
+        None => drawn_box(n, around, symbols),
     }
 }
 
@@ -277,40 +285,55 @@ impl Document {
         }
     }
     /// The rectangle of slice `id` before clipping: a user slice's own, an object slice's object's
-    /// visual bounds, and a sliced layer's shown art's (`None` when it has no slice area, see the
-    /// module docs).
+    /// visual bounds as the objects it is in draw it, and a sliced layer's shown art's (`None` when it
+    /// has no slice area, see the module docs).
     pub fn slice_bounds(&self, id: NodeId) -> Option<Rect> {
         if let Some(s) = self.slice(id) {
             return Some(s.rect);
         }
-        let n = self.node(id).filter(|n| n.extras().slice.is_some())?;
-        let shown = |i: &NodeId| self.node(*i).is_some_and(|n| n.visible && !n.is_template());
-        if n.is_layer() && !self.ancestry(id)?.iter().all(shown) {
+        let path = self.index_path(id)?;
+        let mut nodes = &self.layers;
+        let mut around = Vec::with_capacity(path.len());
+        for step in path.windows(2) {
+            let [at, next] = step else { return None };
+            let node = nodes.get(*at)?;
+            around.push(Around::new(node, *next));
+            nodes = node.children()?;
+        }
+        let n = nodes.get(*path.last()?).filter(|n| n.extras().slice.is_some())?;
+        let shown = |n: &Node| n.visible && !n.is_template();
+        if n.is_layer() && !(shown(n) && around.iter().all(|a| shown(a.node))) {
             return None;
         }
-        sliced_box(n, &self.kept_symbol_boxes())
+        sliced_box(n, &around, &self.kept_symbol_boxes())
     }
-    /// The visible objects with slice options and their visual bounds, in paint order, with symbol
-    /// instances measured by their symbol's art. A layer comes with the box of the art it shows, and
-    /// is left out when it has no slice area (see the module docs).
+    /// The visible objects with slice options and their visual bounds as the objects they are in draw
+    /// them, in paint order, with symbol instances measured by their symbol's art. A layer comes with
+    /// the box of the art it shows, and an object without a slice area is left out (see the module
+    /// docs).
     pub fn object_slices(&self) -> Vec<(NodeId, Rect)> {
-        /// `template`: the nodes are in a template layer.
-        fn walk(nodes: &[Arc<Node>], template: bool, symbols: &SymbolBoxes, out: &mut Vec<(NodeId, Rect)>) {
-            for n in nodes.iter().filter(|n| n.visible) {
+        /// `template`: the nodes are in a template layer. `around`: the objects they are in.
+        fn walk<'a>(nodes: &'a [Arc<Node>], template: bool, around: &mut Vec<Around<'a>>, symbols: &SymbolBoxes, out: &mut Vec<(NodeId, Rect)>) {
+            for (i, n) in nodes.iter().enumerate().filter(|(_, n)| n.visible) {
+                if let Some(parent) = around.last_mut() {
+                    parent.child = i;
+                }
                 let template = template || n.is_template();
                 if n.extras().slice.is_some()
                     && !(template && n.is_layer())
-                    && let Some(b) = sliced_box(n, symbols)
+                    && let Some(b) = sliced_box(n, around, symbols)
                 {
                     out.push((n.id, b));
                 }
                 if let Some(ch) = n.children() {
-                    walk(ch, template, symbols, out);
+                    around.push(Around::new(n, 0));
+                    walk(ch, template, around, symbols, out);
+                    around.pop();
                 }
             }
         }
         let mut out = vec![];
-        walk(&self.layers, false, &self.kept_symbol_boxes(), &mut out);
+        walk(&self.layers, false, &mut vec![], &self.kept_symbol_boxes(), &mut out);
         out
     }
     /// Every slice id: the user slices, then the object slices.
@@ -413,25 +436,35 @@ pub fn auto_slices(region: Rect, cut: &[Rect]) -> Vec<Rect> {
         if region.x1 - x > EPS {
             free.push((x, region.x1));
         }
-        // Spans continuing an open slice extend it; the others close.
+        // Spans continuing an open slice extend it; the others close. The open slices are in
+        // left-to-right order and do not overlap, so the one a span continues is found by its
+        // left edge, not by looking at every open slice for every span.
         let mut next = Vec::with_capacity(free.len());
+        let mut continued = vec![false; open.len()];
+        let mut count = done.len() + open.len();
         for (a, b) in free {
-            if done.len() + open.len() + next.len() >= MAX_AUTO_SLICES {
-                break;
-            }
-            match open.iter().position(|r: &Rect| (r.x0 - a).abs() <= EPS && (r.x1 - b).abs() <= EPS) {
+            let from = open.partition_point(|r: &Rect| r.x0 < a - EPS);
+            let found = (from..open.len())
+                .take_while(|&i| open[i].x0 <= a + EPS)
+                .find(|&i| !continued[i] && (open[i].x1 - b).abs() <= EPS && (open[i].x0 - a).abs() <= EPS);
+            match found {
                 Some(i) => {
-                    let mut r = open.swap_remove(i);
+                    continued[i] = true;
+                    let mut r = open[i];
                     r.y1 = y1;
                     next.push(r);
                 }
-                None => next.push(Rect::new(a, y0, b, y1)),
+                None if count < MAX_AUTO_SLICES => {
+                    next.push(Rect::new(a, y0, b, y1));
+                    count += 1;
+                }
+                None => continue,
             }
         }
-        done.append(&mut open);
+        done.extend(open.iter().zip(&continued).filter(|(_, c)| !**c).map(|(r, _)| *r));
         open = next;
         // Crossing strips make a cell of every crossing: the layout stops, short, past a bound.
-        if done.len() + open.len() >= MAX_AUTO_SLICES {
+        if count >= MAX_AUTO_SLICES {
             break;
         }
     }

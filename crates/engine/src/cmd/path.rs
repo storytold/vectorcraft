@@ -16,7 +16,7 @@ use super::create::anchor_from_json;
 use super::draw2::usize_opt;
 use super::object::{PlacedAnchors, placed_anchors};
 use super::oncanvas::{holding, on_canvas, stored_move, stored_offset, stored_point, stored_transform};
-use super::pathops::{Beside, is_blend_key};
+use super::pathops::Beside;
 use super::{
     CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, finite_numbers, has_anchors, has_doc, has_selected_path,
     has_selection, ids_param, index_opt, number_or, object_param, ok, str_param, switch_or, targets,
@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchors",
             [],
             None,
-            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that. On area type or type on a path outside perspective it replaces the type path, in document coordinates: at least one subpath and at least two anchors in each, else an error; type that is hidden or locked, or on a locked artboard, is an error; the type flows again, a new height along the frame's own axes turns Auto Size off, and the geometry it has already records no undo step",
+            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that; the geometry the path has already records no undo step, and a live shape stays live. On area type or type on a path outside perspective it replaces the type path, in document coordinates: at least one subpath and at least two anchors in each, else an error; type that is hidden or locked, or on a locked artboard, is an error; the type flows again, a new height along the frame's own axes turns Auto Size off, and the geometry it has already records no undo step",
             has_doc,
             set_anchors
         ),
@@ -178,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cut Path at Selected Anchor Points",
             [],
             None,
-            "{} cut the paths at their direct-selected anchors (one undo step): a closed path opens there, an open one becomes one path per piece (a key of a blend stays one path, with a subpath per piece); one of each cut's two coincident anchors stays selected; the paths keep the source's fill and stroke settings except that every stroke's alignment becomes Center (in a path of several subpaths, the other subpaths' strokes too) → {ids}",
+            "{} cut the paths at their direct-selected anchors (one undo step): a closed path opens there, an open one becomes one path per piece (a clipping path or a key of a blend stays one path, with a subpath per piece); one of each cut's two coincident anchors stays selected; the paths keep the source's fill and stroke settings except that every stroke's alignment becomes Center (in a path of several subpaths, the other subpaths' strokes too) → {ids}",
             has_anchors,
             cut_at_anchors
         ),
@@ -258,10 +258,16 @@ fn remap_corner_anchors(sel: &mut Selection, id: NodeId, before: &[Vec<usize>], 
 
 /// Snap pixel-aligned path `id`, or the pixel-aligned compound path that holds it, to the pixel
 /// grid again, with `sel` following its anchors when the snap cuts its Live Corners again with a
-/// different layout ([`remap_corner_anchors`]).
-fn snap_keeping_selection(d: &mut Document, id: NodeId, sel: &mut Selection, before: Option<&[Vec<usize>]>) -> bool {
+/// different layout ([`remap_corner_anchors`]). `masks` is for all the paths of the edit.
+fn snap_keeping_selection(
+    d: &mut Document,
+    id: NodeId,
+    sel: &mut Selection,
+    before: Option<&[Vec<usize>]>,
+    masks: &mut vectorcraft_doc::TransformedMasks,
+) -> bool {
     let top = compound_or_self(d, id);
-    let snapped = d.node_mut(top).is_some_and(super::object::snap_if_aligned);
+    let snapped = d.node_mut(top).is_some_and(|n| super::object::snap_if_aligned_with(n, masks));
     if let (Some(before), Some(after)) = (before, corner_sources(d, id)) {
         remap_corner_anchors(sel, id, before, &after);
     }
@@ -1086,6 +1092,7 @@ fn transform_selected_in_frame(
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let delta = craft_geom::Vec2::new(c[4], c[5]);
     let mut snapped = false;
+    let mut masks = vectorcraft_doc::TransformedMasks::default();
     for id in &ids {
         match sel.anchors.get(id) {
             Some(set)
@@ -1094,7 +1101,7 @@ fn transform_selected_in_frame(
                     && let Some(before) = corner_sources(doc, *id)
                     && transform_live_corner_anchors(doc, *id, set, xf, interpolate).is_some() =>
             {
-                snapped |= snap_keeping_selection(doc, *id, live_sel, Some(&before));
+                snapped |= snap_keeping_selection(doc, *id, live_sel, Some(&before), &mut masks);
             }
             Some(set) => {
                 let path = path_mut(doc, *id)?;
@@ -1112,7 +1119,7 @@ fn transform_selected_in_frame(
                 // A pixel-aligned path, or the pixel-aligned compound path that holds it, snaps
                 // to the pixel grid again after its anchors move.
                 let top = compound_or_self(doc, *id);
-                snapped |= doc.node_mut(top).is_some_and(super::object::snap_if_aligned);
+                snapped |= doc.node_mut(top).is_some_and(|n| super::object::snap_if_aligned_with(n, &mut masks));
             }
             None => {
                 let frame = motion.frames.get(id).copied().unwrap_or(Affine::IDENTITY);
@@ -1120,9 +1127,9 @@ fn transform_selected_in_frame(
                     if let Some(placement) = motion.corners.get(id) {
                         n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
                     }
-                    snapped |= super::object::transform_node_in_frame(n, xf, motion.canvas, frame, sc, true);
+                    snapped |= super::object::transform_node_in_frame(n, xf, motion.canvas, frame, sc, true, &mut masks);
                 }
-                snapped |= super::object::keep_compound_aligned_drawn(doc, *id, sc, frame);
+                snapped |= super::object::keep_compound_aligned_drawn(doc, *id, sc, frame, &mut masks);
             }
         }
     }
@@ -2053,7 +2060,7 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // A pixel-aligned path, or the pixel-aligned compound path that holds it, snaps to the
             // pixel grid again, and the selection follows a path whose corners were cut again.
-            snap_keeping_selection(d, id, sel, kept.and(before.as_deref()));
+            snap_keeping_selection(d, id, sel, kept.and(before.as_deref()), &mut vectorcraft_doc::TransformedMasks::default());
             Ok(())
         },
         |_| Some(id),
@@ -2110,14 +2117,42 @@ fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
     if matches!(s.doc()?.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
         return set_type_anchors(s, id, &data);
     }
-    s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
-        *path_mut(d, id)? = data;
+    let set = |d: &mut Document| -> Result<()> {
+        *path_mut(d, id)? = data.clone();
         super::object::resnap(d, id);
+        Ok(())
+    };
+    // A path that has this geometry already, on the pixel grid when it is aligned to it, records no undo step. A live
+    // shape stays one, as after any edit that leaves its outline as it was.
+    let now = &s.doc()?.doc;
+    let mut then = Document::clone(now);
+    set(&mut then)?;
+    if let (Some(was), Some(n)) = (now.node(id), then.node_mut(id)) {
+        CustomShape::restore_unchanged(was, n);
+    }
+    if then.layers == now.layers {
+        let subs = now.node(id).and_then(Node::path_data).map(|path| path.subpaths.clone()).unwrap_or_default();
+        return deselect_lost_points(s, id, &subs);
+    }
+    s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
+        set(d)?;
         if let Some(path) = d.node(id).and_then(Node::path_data) {
             forget_lost_points(sel, id, &path.subpaths);
         }
         Ok(())
     })?;
+    ok()
+}
+
+/// The end of a `path.setAnchors` that leaves path `id` with the subpaths `subs` it has: what the
+/// selection names that is not in them leaves it ([`forget_lost_points`]), with no undo step.
+fn deselect_lost_points(s: &mut Session, id: NodeId, subs: &[SubPath]) -> Result<Value> {
+    let selected = &s.doc()?.selection;
+    let mut kept = selected.clone();
+    forget_lost_points(&mut kept, id, subs);
+    if kept != *selected {
+        s.select(|_, sel| *sel = kept)?;
+    }
     ok()
 }
 
@@ -2152,7 +2187,7 @@ fn set_type_anchors(s: &mut Session, id: NodeId, data: &PathData) -> Result<Valu
     }
     let NodeKind::Text(t) = &node.kind else { return Err(EngineError::NoNode(id)) };
     if t.type_path_outline().is_some_and(|now| same_outline(&now, data)) {
-        return ok();
+        return deselect_lost_points(s, id, &data.subpaths);
     }
     if data.subpaths.is_empty() || data.subpaths.iter().any(|sp| sp.anchors.len() < 2) {
         return Err(refused("needs at least two anchors in each subpath"));
@@ -4728,8 +4763,8 @@ fn cut_at_anchors(s: &mut Session, _: &Value) -> Result<Value> {
             // The paths a cut makes keep the source's appearance with every stroke centered.
             super::draw2::center_strokes(d, id);
             // A path of one subpath becomes one path per piece (the first keeps the id); the
-            // pieces of a compound shape, and of a key of a blend, stay subpaths of it.
-            if !is_blend_key(d, id) && d.node(id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.len() == 1) {
+            // pieces of a compound shape, of a clipping path and of a key of a blend stay subpaths of it.
+            if !super::draw2::keeps_pieces_in_one_path(d, id) && d.node(id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.len() == 1) {
                 let ids = super::draw2::replace_with_pieces(d, &mut cut, id, subs.into_iter().map(PathData::single).collect())?;
                 picked.extend(ids.iter().zip(&starts).filter(|(_, s)| **s).map(|(id, _)| (*id, (0, 0))));
                 all.extend(ids);

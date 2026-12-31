@@ -18,15 +18,16 @@ pub mod marks;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox, SymbolBoxes};
-use vectorcraft_render::effects;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox, Scaling, Selection, SymbolBoxes, TransformedMasks};
+use vectorcraft_render::effects::{self, preview::BrushBoxes};
 
 use super::super::appearance::series_children_in_paint_order;
 use super::super::colorcmds::{edit_if_changed, prepare_edit_if_changed};
@@ -35,10 +36,11 @@ use super::super::graph::{capture_series_object_opacity, series_groups_among};
 use super::super::menucmds::whole_or;
 use super::super::object::{
     aligned_symbol_transforms, aligned_symbols, bounds_work_limit, check_replacement_copies, choice, ensure_stayed_on_drawing_area,
-    keep_aligned_in_with, keep_pixel_aligned, keep_symbol_instances_aligned, object_bounds_transform, object_bounds_transform_keeping,
-    on_drawing_area, refit_drawn, scaling, snaps_after_edit, transform_node, transform_patterns,
+    in_aligned_compound, keep_aligned_in_with, keep_pixel_aligned_with, keep_symbol_instances_aligned, object_bounds_transform,
+    object_bounds_transform_keeping, on_drawing_area, refit_drawn, scaling, snaps_after_edit, transform_node, transform_patterns,
 };
 use super::super::objects_on_path;
+use super::super::textwrap_results::{warn_dropped, with_dropped};
 use super::super::typecmd::refresh_bounds_of;
 use super::super::{CommandSpec, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_multi, has_selection, number_or, switch_or};
 use crate::{EngineError, Result, Session};
@@ -108,7 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Match Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame after it is turned, with no smallest scale. The side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. A size that a target has no width or height to take, or that a stroke or an effect that does not scale keeps it from reaching, is refused, as are a size when the exact bounds of the source or a target exceed the measuring work limit and a stacking match whose targets are not already directly above the source and that would move a clipping path, restack into or out of a locked layer or group, take a target out of the blend input it is in (to restack the blend itself, select the whole blend), put a target where the Layers panel can't (a blend's inputs, for one) or move Live Paint art; a turned target with a live effect that moves it keeps its measured reference point in place, and with Use Preview Bounds, for a target the match turns that carries a visible geometry or 3D effect or a live compound shape on itself or inside it, or a visible geometry or 3D effect in a placed symbol's art, the match is refused when pixel snapping would move that target's reference point or change a dimension it was asked to match, as it is for a turned target that is pixel-aligned or holds pixel-aligned art or an instance of a pixel-aligned symbol, with or without Use Preview Bounds; to match places, use object.align {to: \"key\"} → {source, count}",
+            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame after it is turned, with no smallest scale. The side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. A size that a target has no width or height to take, or that a stroke or an effect that does not scale keeps it from reaching, is refused, as are a size when the exact bounds of the source or a target exceed the measuring work limit and a stacking match whose targets are not already directly above the source and that would move a clipping path, restack into or out of a locked layer or group, take a target out of the blend input it is in (to restack the blend itself, select the whole blend), put a target where the Layers panel can't (a blend's inputs, for one) or move Live Paint art; a turned target with a live effect that moves it keeps its measured reference point in place, and with Use Preview Bounds, for a target the match turns that carries a visible geometry or 3D effect or a live compound shape on itself or inside it, or a visible geometry or 3D effect in a placed symbol's art, the match is refused when pixel snapping would move that target's reference point or change a dimension it was asked to match, as it is for a turned target that is pixel-aligned, is a path of a pixel-aligned compound path, or holds pixel-aligned art or an instance of a pixel-aligned symbol, with or without Use Preview Bounds; to match places, use object.align {to: \"key\"} → {source, count, warning? (objects that left a live object lost text wrap options because wrapping text around them would take too much work)}",
             has_multi,
             match_objects
         ),
@@ -117,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group Overlapping Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{} group the selected objects (the top-level ones, at most 20000) wherever their visual bounds overlap or touch, chains included (when A overlaps B and B overlaps C, all three go in one group), as one undo step. Only objects in the same layer or group are grouped together, objects that overlap nothing stay as they are, and each new group goes where its frontmost member was in the stacking order; the new groups and the objects left alone stay selected → {groups: [id…], grouped (how many objects went into groups)}",
+            "{} group the selected objects (the top-level ones, at most 20000) wherever their visual bounds overlap or touch, chains included (when A overlaps B and B overlaps C, all three go in one group), as one undo step. Hidden members of a group don't count. The source image of an Image Trace object in the selection is an error. Only objects in the same layer or group are grouped together, objects that overlap nothing stay as they are, and each new group goes where its frontmost member was in the stacking order; the new groups and the objects left alone stay selected → {groups: [id…], grouped (how many objects went into groups)}",
             has_multi,
             group_overlapping
         ),
@@ -126,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group by Row",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\" when omitted; null is invalid)} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. Parameters must be an object. An object joins a row when its visual bounds overlap the row's extent across it. Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
+            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\" when omitted; null is invalid)} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. Parameters must be an object. An object joins a row when its visual bounds overlap the row's extent across it. Measurement includes strokes, the art that brushes draw along them, and vector effects, measures a clipping group by its mask, leaves out hidden members of a group, and excludes raster effects such as shadows, glows, and blurs, except those in the art of a brush. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, the source image of an Image Trace object, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
             has_multi,
             group_rows
         ),
@@ -207,12 +209,13 @@ fn transform_each(s: &mut Session, label: &str, p: &Value, strokes: bool, corner
     s.edit_with_mesh_transforms(label, |d, _, record| {
         let on_area_before = on_drawing_area(d, &ids);
         let placements = d.corner_placements(ids.iter().copied());
+        let mut masks = TransformedMasks::default();
         for (id, xf) in xfs {
             if let Some(n) = d.node_mut(*id) {
                 if let Some(placement) = placements.get(id) {
                     n.start_corner_axes(*placement, Some((*xf, sc.repeater_extent)));
                 }
-                transform_node(n, *xf, sc, true);
+                transform_node(n, *xf, sc, true, &mut masks);
                 record(*id, *xf, sc);
             }
         }
@@ -263,7 +266,9 @@ fn grid(s: &mut Session, p: &Value) -> Result<Value> {
     let center = switch_or(p, "centerOnArtboard", false, C)?;
     let roots = selected_roots(s)?;
     let d = &s.doc()?.doc;
-    let items: Vec<(NodeId, Rect)> = roots.iter().filter_map(|id| Some((*id, effects::preview::bounds_of(d, &[*id], true)?))).collect();
+    let brushes = BrushBoxes::default();
+    let items: Vec<(NodeId, Rect)> =
+        roots.iter().filter_map(|id| Some((*id, effects::preview::shown_bounds_of(d, &brushes, &[*id], true)?))).collect();
     let Some(all) = items.iter().map(|(_, b)| *b).reduce(|a, b| a.union(b)) else { return Ok(json!({ "count": 0 })) };
     let n = items.len();
     let cols = match layout {
@@ -320,10 +325,11 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
     let d = &s.doc()?.doc;
     // The objects in stacking order from the back, each with its leading and trailing edge along the direction.
+    let brushes = BrushBoxes::default();
     let mut items: Vec<(NodeId, f64, f64)> = roots
         .iter()
         .filter_map(|id| {
-            let b = effects::preview::bounds_of(d, &[*id], true)?;
+            let b = effects::preview::shown_bounds_of(d, &brushes, &[*id], true)?;
             Some(if row { (*id, b.x0, b.x1) } else { (*id, b.y0, b.y1) })
         })
         .collect();
@@ -359,6 +365,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         let mut changed = false;
         // One copy of the document, made at the first Objects on Path group, to measure the groups on.
         let mut scratch: Option<Document> = None;
+        let (mut masks, mut snapped_masks) = (TransformedMasks::default(), TransformedMasks::default());
         for (i, &(id, start, finish)) in items.iter().enumerate() {
             let shift = end.map_or(0.0, |e| e + gap - start);
             if shift.abs() <= 1e-9 {
@@ -368,10 +375,10 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let xf = Affine::translate(if row { Vec2::new(shift, 0.0) } else { Vec2::new(0.0, shift) });
             if let Some(n) = d.node_mut(id) {
-                transform_node(n, xf, sc, true);
+                transform_node(n, xf, sc, true, &mut masks);
                 placements.push((id, xf));
             }
-            keep_symbol_instances_aligned(d, id, &natural);
+            keep_symbol_instances_aligned(d, id, &natural, &mut snapped_masks);
             changed |= before.node(id) != d.node(id);
             if i < last {
                 // The edge of an Objects on Path group is measured as the edit leaves it, with its
@@ -390,7 +397,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     c
                 };
-                let now = effects::preview::bounds_of(m, &[id], true).map(|b| if row { b.x1 } else { b.y1 });
+                let now = effects::preview::shown_bounds_of(m, &brushes, &[id], true).map(|b| if row { b.x1 } else { b.y1 });
                 end = Some(now.unwrap_or(finish + shift));
             }
         }
@@ -470,10 +477,10 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         for (id, xf) in &xfs {
             let mut c = d.reid_with_connectors(&n);
             // Pixel-aligned shapes snap after the check of the connector ends: a connector follows the snap.
-            let sc = sc.for_edit();
-            c.transform(*xf, sc);
+            let (sc, mut masks) = (sc.for_edit(), TransformedMasks::default());
+            c.transform_with(*xf, sc, &mut masks);
             d.release_moved_connector_ends(&mut c);
-            keep_pixel_aligned(&mut c, sc);
+            keep_pixel_aligned_with(&mut c, sc, &mut masks);
             items.push((*id, vec![c]));
         }
         let out: Vec<NodeId> = items.iter().flat_map(|(_, c)| c.iter().map(|n| n.id)).collect();
@@ -581,6 +588,8 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let mut pinned: HashMap<NodeId, Point> = HashMap::new();
     // The turned targets whose reference point is checked after pixel snapping.
     let mut checked: HashMap<NodeId, Point> = HashMap::new();
+    // The targets sized by the width of their brushed strokes, whose brush art misses the size.
+    let mut by_strokes: HashSet<NodeId> = HashSet::new();
     let symbols = if rotate { aligned_symbols(&s.doc()?.doc) } else { HashMap::new() };
     let still = |xf: &Affine| xf.as_coeffs().iter().zip(Affine::IDENTITY.as_coeffs()).all(|(a, b)| (a - b).abs() <= 1e-9);
     for &id in &targets {
@@ -612,19 +621,39 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             xf = turned * xf;
             let preview = s.bounds_measure().preview;
             let d = &s.doc()?.doc;
-            if preview && d.node(id).is_some_and(|n| effects::preview::draws_geometry(&d.symbol_boxes(), n)) {
+            let boxes = d.symbol_boxes();
+            let reshaped = preview && d.node(id).is_some_and(|n| effects::preview::draws_geometry(&boxes, n));
+            // The nib and the copies of a brush do not all turn with the path either.
+            if reshaped || preview && d.node(id).is_some_and(|n| effects::preview::shows_brush_art(&boxes, n)) {
                 pinned.insert(id, at);
             }
             // Pixel snapping after the turn can move a pixel-aligned target: its point is checked
             // too, but not put back, since that would move its aligned art off the grid.
-            if pinned.contains_key(&id) || d.node(id).is_some_and(|n| snaps_after_edit(n, &symbols)) {
+            // A path of a pixel-aligned compound path moves with it as that snaps.
+            let snaps = d.node(id).is_some_and(|n| snaps_after_edit(n, &symbols));
+            if reshaped || snaps || d.index_path(id).is_some_and(|at| in_aligned_compound(d, &at)) {
                 checked.insert(id, at);
             }
         }
         if wanted.is_some() {
             let art_strokes = p.get("symbolArtStrokes").and_then(Value::as_bool);
-            let fit = Fit { at, refi: reference as usize, goal: match_goal(size, (w, h), b.rect), strokes, corners, art_strokes };
-            xf = fit_turned(s, id, (xf, turned), fit, C)?.ok_or_else(|| bad(C, format!("object {} can't take the requested size", id.0)))?;
+            let fit = Fit { at, refi: reference as usize, goal: match_goal(size, (w, h), b.rect), strokes, corners, art_strokes, by_strokes: false };
+            let mut fitted = fit_turned(s, id, (xf, turned), fit, C)?;
+            // The copies of a scatter brush change the size in steps, which can miss the size wanted.
+            // The stroke then takes that size, and its own reference point stays in place.
+            if fitted.is_none()
+                && let Some(b) = stroke_box(&s.doc()?.doc, id, s.bounds_measure())
+            {
+                let at = b.to_doc() * craft_geom::reference_point(b.rect, reference as usize);
+                let fit = Fit { at, goal: match_goal(size, (w, h), b.rect), by_strokes: true, ..fit };
+                fitted = fit_turned(s, id, (xf, turned), fit, C)?;
+                by_strokes.insert(id);
+                pinned.remove(&id);
+                if let Some(point) = checked.get_mut(&id) {
+                    *point = at;
+                }
+            }
+            xf = fitted.ok_or_else(|| bad(C, format!("object {} can't take the requested size", id.0)))?;
         }
         if still(&xf) {
             unchanged.push(id);
@@ -675,7 +704,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
         placed = crate::cmd::intertwine::Placed::leaving(d, &targets, parent);
         left = crate::cmd::intertwine::groups_of(d, &targets);
     }
-    let count = json!({ "source": source.0, "count": targets.len() });
+    let mut count = json!({ "source": source.0, "count": targets.len() });
     if xfs.is_empty() && !restack {
         return Ok(count);
     }
@@ -685,20 +714,21 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     sc.patterns = transform_patterns(s, &q, &ids)?;
     let measure = s.bounds_measure();
     let doc = &s.doc()?.doc;
-    let before = (!left.is_empty() || !checked.is_empty()).then(|| Arc::clone(doc));
-    s.edit_with_mesh_transforms("Match Objects", |d, _, record| {
+    let before = (crate::cmd::intertwine::Placed::needs_before(&placed, &left) || !checked.is_empty()).then(|| Arc::clone(doc));
+    let apply = |d: &mut Document, _: &mut Selection, record: &mut dyn FnMut(NodeId, Affine, Scaling)| {
         let on_area_before = on_drawing_area(d, &ids);
         for id in unchanged {
             record(id, Affine::IDENTITY, sc);
         }
         let placements = d.corner_placements(ids.iter().copied());
+        let mut masks = TransformedMasks::default();
         for &(id, xf) in &xfs {
             let mut applied = xf;
             if let Some(n) = d.node_mut(id) {
                 if let Some(placement) = placements.get(&id) {
                     n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
                 }
-                transform_node(n, xf, sc, true);
+                n.transform_with(xf, sc.for_edit(), &mut masks);
             }
             // A live effect that moves the art in page space (a Transform effect's offset) does
             // not turn with it: the measured reference point is put back where it was.
@@ -711,9 +741,13 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
                     && let Some(n) = d.node_mut(id)
                 {
                     let shift = Affine::translate(off);
-                    transform_node(n, shift, sc, true);
+                    n.transform_with(shift, sc.for_edit(), &mut masks);
                     applied = shift * applied;
                 }
+            }
+            // Pixel-aligned art snaps once, from its final place, as the rest of the object does not.
+            if let Some(n) = d.node_mut(id) {
+                keep_pixel_aligned_with(n, sc.for_edit(), &mut masks);
             }
             record(id, applied, sc);
         }
@@ -722,7 +756,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
                 let moved = d.remove_many(&targets)?;
                 d.insert_beside(vec![(source, moved.into_iter().map(Arc::unwrap_or_clone).collect())], false)?;
                 // Targets moved out of an Intertwine group leave it as ordinary art.
-                crate::cmd::intertwine::settle_members(d, &placed, &left, before.as_deref())
+                crate::cmd::intertwine::settle_members(d, &placed, &left)?.fit(before.as_deref(), d)
             })?;
         }
         ensure_stayed_on_drawing_area(d, &on_area_before)?;
@@ -732,7 +766,11 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             crate::cmd::refresh_pixel_aligned(before, &mut snapped);
             for (id, _) in &xfs {
                 let Some(at) = checked.get(id) else { continue };
-                let ob = effects::preview::oriented_bounds_with(&snapped, &[*id], measure);
+                let ob = if by_strokes.contains(id) {
+                    stroke_box(&snapped, *id, measure)
+                } else {
+                    effects::preview::oriented_bounds_with(&snapped, &[*id], measure)
+                };
                 let kept = ob.is_some_and(|b| (*at - b.to_doc() * craft_geom::reference_point(b.rect, reference as usize)).hypot() <= 1e-6);
                 let misses = !kept
                     || ob.is_none_or(|b| match size {
@@ -747,7 +785,9 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         Ok(())
-    })?;
+    };
+    let ((), wrap_dropped) = with_dropped(|| s.edit_with_mesh_transforms("Match Objects", apply))?;
+    warn_dropped(&mut count, wrap_dropped);
     Ok(count)
 }
 
@@ -764,6 +804,7 @@ fn match_goal(size: &str, (w, h): (f64, f64), b: Rect) -> [f64; 2] {
 }
 
 /// What [`fit_turned`] fits a target of Match Objects to.
+#[derive(Clone, Copy)]
 struct Fit {
     /// The target's reference point, which stays in place.
     at: Point,
@@ -777,17 +818,20 @@ struct Fit {
     corners: bool,
     /// The `symbolArtStrokes` value of the command's params, else the preference.
     art_strokes: Option<bool>,
+    /// Whether brushed strokes are measured by their width, without the brush art.
+    by_strokes: bool,
 }
 
 /// `xf`, which sizes and turns object `id`, made to give the object the size `fit.goal` (within
-/// 1e-9 of the larger of 1 and each side) as `object.setBounds` measures it in the frame the object
-/// ends in. When it misses, for example when a stroke or an effect does not turn with the art,
-/// scales in that frame are fitted with [`refit_drawn`] from the object turned by `turned` alone,
-/// and point `fit.refi` of the fitted box goes to `fit.at`. The object is measured before Align to
-/// Pixel Grid snaps it, as every transform snaps it after. `None` when no scale gives the size, and
+/// 1e-9 of the larger of 1 and each side, or what the coordinates measured can tell apart) as
+/// `object.setBounds` measures it in the frame the object ends in. When it misses, for example when a
+/// stroke or an effect does not turn with the art, scales in that frame are fitted with
+/// [`refit_drawn`] from the object turned by `turned` alone, and point `fit.refi` of the fitted box
+/// goes to `fit.at`. The object is measured before Align to Pixel Grid snaps it, as every transform
+/// snaps it after. `None` when no scale gives the size or there is too much brush art to measure, and
 /// an error of command `cmd` when the size can only be estimated.
 fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: Fit, cmd: &str) -> Result<Option<Affine>> {
-    let Fit { at, refi, goal, strokes, corners, art_strokes } = fit;
+    let Fit { at, refi, goal, strokes, corners, art_strokes, by_strokes } = fit;
     let mut q = json!({ "strokes": strokes, "corners": corners });
     if let Some(on) = art_strokes {
         q["symbolArtStrokes"] = json!(on);
@@ -810,19 +854,41 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
     let to_local = frame.to_doc().inverse();
     // Each has the whole work allowance, as the measurement of the object before the match has.
     let boxes = || d.symbol_boxes().with_exact_geometry();
+    let brushes = BrushBoxes::default();
     // Set by a measurement that reached the work limit: no size is taken from it or after it.
     let limited = Cell::new(false);
     let measure_with = |symbols: &SymbolBoxes, xf: Affine| {
         if limited.get() {
             return None;
         }
-        let b = effects::preview::bounds_in_with(symbols, &moved(xf), to_local, how);
+        let b = if by_strokes {
+            effects::preview::bounds_in_with(symbols, &moved(xf), to_local, how)
+        } else {
+            let b = effects::preview::shown_bounds_in_with(symbols, brushes.renew(), &moved(xf), to_local, how);
+            b.filter(|_| !brushes.spent())
+        };
         limited.set(symbols.bounds_work_limit_hit());
         b.filter(|_| !limited.get())
     };
     let measure = |xf: Affine| measure_with(&boxes(), xf);
-    let tolerances = goal.map(|side| 1e-9 * side.max(1.0));
-    let fits = |r: Rect| [r.width(), r.height()].into_iter().zip(goal).zip(tolerances).all(|((v, g), t)| (v - g).abs() <= t);
+    // The farthest coordinate measured along each side: an effect can draw the art so far out that the
+    // sides of its box come out coarser than the size is wanted. In a frame at a slant, both sides
+    // come from both coordinates.
+    let farthest = Cell::new([0.0_f64; 2]);
+    let upright = frame.angle.rem_euclid(90.0) == 0.0;
+    let reach = |b: Rect| {
+        let [x, y] = farthest.get();
+        let (x, y) = (x.max(b.x0.abs()).max(b.x1.abs()), y.max(b.y0.abs()).max(b.y1.abs()));
+        farthest.set(if upright { [x, y] } else { [x.max(y); 2] });
+    };
+    let tolerances = || {
+        let [x, y] = farthest.get();
+        [(goal[0], x), (goal[1], y)].map(|(side, far)| (1e-9 * side.max(1.0)).max(4.0 * f64::EPSILON * far))
+    };
+    let fits = |r: Rect| {
+        let t = tolerances();
+        (r.width() - goal[0]).abs() <= t[0] && (r.height() - goal[1]).abs() <= t[1]
+    };
     let keeps_angle = |xf: Affine| craft_geom::normalize_deg(angle_after(xf) - frame.angle).abs() <= 1e-6;
     let rp = frame.to_local(at);
     // The object turned by `turned`, then scaled by `sx` and `sy` in the frame about the reference point.
@@ -833,6 +899,7 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
     // or an effect that does not turn with the art moves it.
     let placed = |xf: Affine| -> Option<(Affine, Rect)> {
         let b = measure(xf)?;
+        reach(b);
         let correction = rp - craft_geom::reference_point(b, refi);
         if correction.x.abs() <= 1e-12 && correction.y.abs() <= 1e-12 {
             return Some((xf, b));
@@ -850,11 +917,37 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
         let start = (ratio(goal[0], now.width()), ratio(goal[1], now.height()));
         // The scales tried share one allowance, as those that `object.setBounds` tries do.
         let trials = boxes();
-        let (sx, sy, _) = refit_drawn(|sx, sy| measure_with(&trials, scaled(sx, sy)), refi, goal, start, [true, true], Some(tolerances))?;
+        let (sx, sy, _) = refit_drawn(|sx, sy| measure_with(&trials, scaled(sx, sy)), refi, goal, start, [true, true], Some(tolerances()))?;
         sized(scaled(sx, sy))
     };
     let fitted = sized(xf).or_else(refit);
     if limited.get() { Err(bounds_work_limit(cmd)) } else { Ok(fitted) }
+}
+
+/// The box of object `id` with its brushed strokes measured by their width, when Use Preview Bounds
+/// takes their brush art into its box. `None` for any other object.
+fn stroke_box(d: &Document, id: NodeId, how: effects::preview::Measure) -> Option<OrientedBox> {
+    let symbols = d.symbol_boxes().with_exact_geometry();
+    let n = d.node(id).filter(|n| how.preview && effects::preview::shows_brush_art(&symbols, n))?;
+    let frame = OrientedBox { angle: n.bbox_angle, rect: Rect::ZERO };
+    let rect = effects::preview::bounds_in_with(&symbols, n, frame.to_doc().inverse(), how)?;
+    (!symbols.bounds_work_limit_hit()).then_some(OrientedBox { rect, ..frame })
+}
+
+/// Object `id` without its hidden members, which don't count where its art is. A group whose members are
+/// all hidden has no box then and is grouped with nothing.
+fn shown_art(d: &Document, id: NodeId) -> Option<Cow<'_, Node>> {
+    let n = d.node(id)?;
+    Some(vectorcraft_doc::without_hidden_members(n, false).map_or(Cow::Borrowed(n), Cow::Owned))
+}
+
+/// Refuses `ids` when one of them is the source image that a live tracing keeps as its first
+/// member: in a group of its own it would leave that place, and the tracing would end.
+fn refuse_trace_source(d: &Document, ids: &[NodeId], c: &str) -> Result<()> {
+    match ids.iter().find(|id| crate::cmd::is_trace_source(d, **id)) {
+        Some(id) => Err(bad(c, format!("object {} is the source image of an Image Trace object, which it can't leave", id.0))),
+        None => Ok(()),
+    }
 }
 
 fn group_overlapping(s: &mut Session, _: &Value) -> Result<Value> {
@@ -864,8 +957,17 @@ fn group_overlapping(s: &mut Session, _: &Value) -> Result<Value> {
         return Err(bad(C, "too many objects selected (at most 20000)"));
     }
     let d = &s.doc()?.doc;
-    let items: Vec<(NodeId, (Option<NodeId>, Rect))> =
-        roots.iter().filter_map(|id| Some((*id, (d.parent_of(*id), effects::preview::bounds_of(d, &[*id], true)?)))).collect();
+    refuse_trace_source(d, &roots, C)?;
+    let (symbols, brushes) = (d.symbol_boxes(), BrushBoxes::default());
+    let preview = effects::preview::Measure { preview: true, glyphs: false };
+    let items: Vec<(NodeId, (Option<NodeId>, Rect))> = roots
+        .iter()
+        .filter_map(|id| {
+            let art = shown_art(d, *id)?;
+            let b = effects::preview::shown_bounds_in_with(&symbols.unmeasured(), brushes.renew(), &art, Affine::IDENTITY, preview)?;
+            Some((*id, (d.parent_of(*id), b)))
+        })
+        .collect();
     let keyed: Vec<(Option<NodeId>, Rect)> = items.iter().map(|(_, k)| *k).collect();
     let sets: Vec<Vec<NodeId>> = overlapping(&keyed).into_iter().map(|set| set.iter().filter_map(|i| Some(items.get(*i)?.0)).collect()).collect();
     group_each(s, "Group Overlapping Objects", &roots, sets)
@@ -885,6 +987,7 @@ fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "too many objects selected (at most 20000)"));
     }
     let d = &s.doc()?.doc;
+    refuse_trace_source(d, &roots, C)?;
     let editable_roots: Vec<_> = {
         let editable = d.editable();
         roots.iter().copied().filter(|id| editable(*id) && d.node(*id).is_some_and(|n| !n.is_layer())).collect()
@@ -908,6 +1011,7 @@ fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
     // Each object's row key (its parent and its artboard) and its extent across the rows.
     type Keyed = ((NodeId, usize), (f64, f64));
     let symbols = d.symbol_boxes();
+    let brushes = BrushBoxes::default();
     let mut clips = vectorcraft_doc::ClippingPathCache::default();
     let items: Vec<(NodeId, Keyed)> = editable_roots
         .iter()
@@ -916,7 +1020,8 @@ fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
             if clips.get(d, parent) == Some(*id) {
                 return None;
             }
-            let b = effects::preview::visual_bounds(&symbols.unmeasured(), d.node(*id)?)?;
+            let art = shown_art(d, *id)?;
+            let b = effects::preview::shown_visual_bounds(&symbols.unmeasured(), brushes.renew(), &art)?;
             let extent = if rows { (b.y0, b.y1) } else { (b.x0, b.x1) };
             Some((*id, ((parent, d.artboard_for_bounds(b)?), extent)))
         })

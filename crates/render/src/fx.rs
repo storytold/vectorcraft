@@ -75,6 +75,7 @@ mod placement;
 mod predicates;
 mod raster;
 mod renderer;
+mod row_images;
 mod work;
 
 pub use brush_reach::{
@@ -86,11 +87,12 @@ pub use placement::pinned_appearance_for_geometry_edit;
 pub use predicates::casts_alone;
 
 pub(crate) use bounds::{
-    LiveBrushes, SideBudget, brush_art_bounds_without, brush_art_meets_without, brushed_cull_bounds, cull_bounds, drawn_bounds, drawn_outline,
-    drawn_outline_in, drawn_outline_on_pixels, drawn_outlines, drawn_raster_effects, effect_cull_bounds, export_clip_bounds, export_cull_bounds,
-    export_measures_paint, instance_painted_brush, measuring_left_out, painted_brush_tip, painted_cull_bounds, painted_reach, painted_reach_without,
-    paints_in_without, paints_near_each_object, path_cull_bounds, placed_type_outline_on_pixels, plain_cull_bounds, rasterize_stage, reach_on_sides,
-    sharing_live_brushes, three_d_art_bounds, white_box_without, with_reach_around,
+    LiveBrushes, SideBudget, brush_art_bounds_without, brush_art_meets_without, brush_room_holds, brushed_cull_bounds, cull_bounds, drawn_bounds,
+    drawn_outline, drawn_outline_in, drawn_outline_on_pixels, drawn_outline_with, drawn_outlines, drawn_raster_effects, effect_cull_bounds,
+    export_clip_bounds, export_cull_bounds, export_measures_paint, instance_painted_brush, made_live_brush_art, made_live_brush_art_within,
+    made_live_brush_art_without, measuring_left_out, painted_brush_tip, painted_cull_bounds, painted_reach, painted_reach_without, paints_in_without,
+    paints_near_each_object, path_cull_bounds, path_outline_with_images, placed_type_outline_on_pixels, plain_cull_bounds, rasterize_stage,
+    reach_on_sides, sharing_live_brushes, symbol_art_is, three_d_art_bounds, white_box_without, with_reach_around,
 };
 #[cfg(test)]
 pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
@@ -128,6 +130,7 @@ pub use raster::{
 #[cfg(test)]
 pub(crate) use renderer::{PLACED_MEASURES, PLACED_OUTLINES, SHADOW_PIXEL_BUDGET, shape_bounds_measures, silhouettes};
 pub(crate) use renderer::{outline_type_art, own_image_grid};
+pub(crate) use row_images::{Rows, united};
 pub(crate) use work::{RepeatCharge, WorkAsked};
 #[cfg(test)]
 pub(crate) use {bounds::geometry_evaluations, renderer::FX_ARTS_MADE};

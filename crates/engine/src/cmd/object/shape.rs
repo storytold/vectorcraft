@@ -1,5 +1,5 @@
 use craft_geom::PathData;
-use vectorcraft_doc::{AnchorRef, Selection};
+use vectorcraft_doc::{AnchorRef, Selection, TransformedMasks};
 
 use super::spans::Span;
 use super::transform::{scaling_options, transform_patterns};
@@ -583,6 +583,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let sc = Scaling { patterns: !carried.is_empty() && transform_patterns(s, p, &carried)?, keep_corners: true, ..base };
     s.edit("Live Shape", |d, sel| {
+        let mut masks = TransformedMasks::default();
         // Each object once, however often `ids` or `items` names it.
         let placements = d.corner_placements(reshaped.keys().copied());
         for (id, (old, new)) in &reshaped {
@@ -593,7 +594,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 // The bounding box keeps its angle: a shape angle is the shape's own.
                 let bbox_angle = n.bbox_angle;
-                n.transform(xf, sc.for_edit());
+                n.transform_with(xf, sc.for_edit(), &mut masks);
                 n.bbox_angle = bbox_angle;
                 n.settle_port_frame();
             } else if matches!(old, LiveShape::Line { a, b } if a == b) && matches!(new, LiveShape::Line { a, b } if a != b) {
@@ -605,6 +606,9 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             if let NodeKind::Path { path, live, .. } = &mut n.kind {
                 *live = Some(Box::new(new.clone()));
                 *path = new.to_path();
+            }
+            if matches!((old, new), (LiveShape::Ellipse { pie: was, .. }, LiveShape::Ellipse { pie: now, .. }) if was != now) {
+                vectorcraft_tools::addons::box3d::CustomShape::forget_kept_cut(n);
             }
         }
         for id in &ids {
@@ -644,7 +648,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         // The snap to the pixel grid moves the patterns of a carried shape when the carry did.
         for id in &ids {
             let snap = Scaling { patterns: sc.patterns && carried.contains(id), ..Scaling::default() };
-            super::pixelgrid::resnap_with(d, *id, snap);
+            super::pixelgrid::resnap_with(d, *id, snap, &mut masks);
         }
         // A shape named in `ids` and not selected is not checked after the edit: one that a turn or
         // a new radius would take past the coordinate limit is an error here, and nothing changes.

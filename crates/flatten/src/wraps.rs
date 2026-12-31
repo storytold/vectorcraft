@@ -3,8 +3,9 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use serde_json::{Value, json};
-use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_members, wrap_outline_units};
+use vectorcraft_doc::text::{MAX_TAKEN_WRAP, clipping_wrap_members, wrap_members, wrap_outline_units};
 use vectorcraft_doc::{Node, NodeKind, TextWrap};
 
 use crate::Result;
@@ -17,6 +18,29 @@ pub const WRAPS_DROPPED: &str = "Text Wrap: wrapping text around the new art wou
 thread_local! {
     /// Whether [`note_dropped`] was called with `true` in the running [`with_dropped`].
     static DROPPED: Cell<bool> = const { Cell::new(false) };
+    /// Whether a [`with_dropped`] is running.
+    static REPORTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sets [`REPORTING`] until it is dropped, also when the run panics.
+struct Reporting(bool);
+
+impl Reporting {
+    fn start() -> Self {
+        Self(REPORTING.replace(true))
+    }
+}
+
+impl Drop for Reporting {
+    fn drop(&mut self) {
+        REPORTING.set(self.0);
+    }
+}
+
+/// Whether the running command reports losses of text wrap options ([`with_dropped`]), so its edit
+/// can take options off art that is too much work to wrap type around.
+pub fn reports_losses() -> bool {
+    REPORTING.get()
 }
 
 /// Note for [`with_dropped`] that art put in the document goes without its source's text wrap
@@ -29,6 +53,7 @@ pub fn note_dropped(dropped: bool) {
 /// also counts for a `with_dropped` around this one. When `run` fails, its edit is undone and its
 /// losses do not count.
 pub fn with_dropped<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, bool)> {
+    let _reporting = Reporting::start();
     let outer = DROPPED.replace(false);
     let out = run();
     let dropped = DROPPED.replace(outer);
@@ -111,23 +136,17 @@ pub fn shared_by_wrap_objects<'a>(art: impl IntoIterator<Item = &'a Node>) -> Op
 
 /// Whether type runs around all of the region that clipping path `n` clips to: around `n` itself,
 /// around each of its members that clip, or around one of them when `n` clips to where they overlap,
-/// which lies in each.
+/// which lies in each. The same goes for a group among the members ([`Node::holds_clip_overlap`]).
 pub fn wraps_clip_region(n: &Node) -> bool {
-    wraps_clip_part(n, n.clips_by_overlap())
-}
-
-/// [`wraps_clip_region`] of a clipping path or part of one. Only the members of a clipping path as a
-/// whole can clip to their `overlap`: groups inside it clip to all of theirs.
-fn wraps_clip_part(n: &Node, overlap: bool) -> bool {
     if !n.visible || is_wrap_object(n) || !holds_objects(n) {
         return n.visible && is_wrap_object(n);
     }
     let children = n.children().map(Vec::as_slice).unwrap_or_default();
     if n.clips() {
-        return n.clipping_path().is_some_and(|c| wraps_clip_part(c, overlap));
+        return n.clipping_path().is_some_and(|c| wraps_clip_region(c));
     }
-    let mut wraps = children.iter().filter(|c| c.visible && c.has_clip_shapes()).map(|c| wraps_clip_part(c, false));
-    if overlap { wraps.any(|w| w) } else { wraps.reduce(|all, w| all && w).unwrap_or(false) }
+    let mut wraps = children.iter().filter(|c| c.visible && c.has_clip_shapes()).map(|c| wraps_clip_region(c));
+    if n.clips_by_overlap() { wraps.any(|w| w) } else { wraps.reduce(|all, w| all && w).unwrap_or(false) }
 }
 
 /// How much the outlines that type takes from the wrap objects in `art` hold, in anchors and
@@ -152,7 +171,47 @@ const MAX_JOINED_UNITS: usize = 800;
 pub fn pieces_keep(wrap: TextWrap, pieces: &[Arc<Node>], source_units: usize) -> bool {
     let units = pieces.iter().fold(0usize, |sum, n| sum.saturating_add(wrap_outline_units(n)));
     let joins = || units <= MAX_JOINED_UNITS || pieces.iter().map(|n| wrap_members(n).len()).sum::<usize>() < 2;
-    units <= source_units.max(MAX_TAKEN_WRAP) && (!(wrap.invert || wrap.offset < 0.0) || joins())
+    units <= source_units.max(MAX_TAKEN_WRAP) && (!runs_inside(wrap) || joins())
+}
+
+/// Whether the pieces of `n` are few enough for type to run into, or inside, their joined area. A clipping
+/// path that clips to where members overlap wraps type by that area ([`clip_pieces_join`]).
+pub fn pieces_join(n: &Node) -> bool {
+    wrap_outline_units(n) <= MAX_JOINED_UNITS || (n.is_clipping_path() && clip_pieces_join(n)) || wrap_members(n).len() < 2
+}
+
+/// Whether `n` wraps type by one piece, or by few enough to join, where it is a clipping path, because it or
+/// a group in it clips to where its members overlap.
+pub fn clip_pieces_join(n: &Node) -> bool {
+    if !n.holds_clip_overlap() {
+        return false;
+    }
+    let pieces = clipping_wrap_members(&Arc::new(n.clone()));
+    let units = |piece: &PathData| piece.subpaths.iter().fold(piece.subpaths.len(), |sum, s| sum + s.anchors.len());
+    pieces.len() < 2 || pieces.iter().map(units).sum::<usize>() <= MAX_JOINED_UNITS
+}
+
+/// Whether type runs into, or inside, the joined area of `source` as its options ask, and cannot do so
+/// with `art`, which has the same options and too many pieces to join ([`pieces_join`]).
+pub fn stops_joining(source: &Node, art: &Node) -> bool {
+    art.extras().wrap.is_some_and(runs_inside) && !pieces_join(art) && pieces_join(source)
+}
+
+/// Whether type runs into the objects that have these options, or inside them.
+pub fn runs_inside(wrap: TextWrap) -> bool {
+    wrap.invert || wrap.offset < 0.0
+}
+
+/// [`Node::take_text_wrap`] of `from` for `art`, which also goes without the options when its pieces are
+/// too many to join for them ([`stops_joining`]). Returns whether a limit drops the options.
+#[must_use = "a command warns when a limit drops the options"]
+pub fn take_joinable_wrap(art: &mut Node, from: &Node) -> bool {
+    let too_large = art.take_text_wrap(from);
+    let unjoined = from.extras().wrap.is_some() && stops_joining(from, art);
+    if unjoined {
+        art.extras_mut().wrap = None;
+    }
+    too_large || unjoined
 }
 
 pub fn holds_wrap(n: &Node) -> bool {
@@ -183,4 +242,47 @@ pub(crate) fn clear_wraps(n: &mut Node) {
 /// Nothing in it has any: type does not run around the objects in the symbol of an instance.
 pub fn carry_wrap(source: &Node, plain: &mut Node) {
     set_wrap_alone(plain, own_wrap(source));
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::kurbo;
+    use vectorcraft_doc::{Appearance, NodeId};
+
+    use super::*;
+
+    /// A disk with 500 anchors: two of them have more than [`MAX_JOINED_UNITS`].
+    fn disk(id: u64, x: f64) -> Arc<Node> {
+        let mut path = kurbo::BezPath::new();
+        for i in 0..500 {
+            let (sin, cos) = (f64::from(i) * std::f64::consts::TAU / 500.0).sin_cos();
+            let p = kurbo::Point::new(x + 50.0 * cos, 50.0 * sin);
+            if i == 0 { path.move_to(p) } else { path.line_to(p) }
+        }
+        path.close_path();
+        Arc::new(Node::path(NodeId(id), craft_geom::PathData::from_bezpath(&path), Appearance::default()))
+    }
+
+    /// A clipping path wraps by one piece when all of it is one overlap, its own or that of the only group
+    /// in it. A second member makes two pieces, which join when what they clip to has few enough anchors. A
+    /// group that is no clipping path has all the anchors of its members.
+    #[test]
+    fn a_clipping_path_joins_where_all_of_it_is_one_overlap() {
+        let mut overlap = Node::group(NodeId(1), vec![disk(2, 0.0), disk(3, 30.0)]);
+        overlap.extras_mut().clip_intersect = true;
+        let inner = Arc::new(overlap.clone());
+        let small = craft_geom::shapes::rectangle(kurbo::Rect::new(200.0, 0.0, 210.0, 10.0));
+        let small = Node::path(NodeId(6), small, Appearance::default());
+        let cases = [
+            ("its own overlap", overlap, true),
+            ("a group in it", Node::group(NodeId(4), vec![Arc::clone(&inner)]), true),
+            ("a group and a small path", Node::group(NodeId(4), vec![Arc::clone(&inner), Arc::new(small)]), true),
+            ("a group and a path", Node::group(NodeId(4), vec![inner, disk(5, 200.0)]), false),
+        ];
+        for (case, mut n, joins) in cases {
+            assert!(!pieces_join(&n), "{case}: no clipping path");
+            n.set_clipping_path(true);
+            assert_eq!(pieces_join(&n), joins, "{case}");
+        }
+    }
 }

@@ -3,14 +3,213 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use vectorcraft_doc::{Document, Node, NodeId, TextWrap};
-use vectorcraft_flatten::wraps::holds_wrap;
+use serde_json::{Value, json};
+use vectorcraft_doc::text::wrap_outline_units;
+use vectorcraft_doc::{Document, LayerColor, Node, NodeId, NodeKind, Selection, TextWrap};
 pub(super) use vectorcraft_flatten::wraps::{
-    WRAPS_DROPPED, append_warning, holds_objects, is_wrap_object, note_dropped, pieces_keep, set_wrap_alone, shared_by_wrap_objects, warn_dropped,
-    with_dropped, wrapped_units, wraps_clip_region,
+    WRAPS_DROPPED, append_warning, holds_objects, is_wrap_object, note_dropped, pieces_keep, set_wrap_alone, shared_by_wrap_objects,
+    take_joinable_wrap, warn_dropped, with_dropped, wrapped_units, wraps_clip_region,
 };
+use vectorcraft_flatten::wraps::{clip_pieces_join, holds_wrap, on_copy, reports_losses, runs_inside, stops_joining};
 
+use super::intertwine::{fit_expanded_wraps, fit_freed_wraps, fit_freed_wraps_within};
+use super::repeater::{refresh_stored_wrap, same_stored_wrap_inputs, stored_wrap_stack};
 use super::textwrap::WrapRefreshBudget;
+use crate::{Result, Session};
+
+/// [`Session::edit`] for an `f` that reports the text wrap options its own art loses. Also returns whether
+/// other Global Edit members lost theirs ([`fit_spread_wraps`]).
+pub(super) fn edit_reporting_peer_losses<T>(
+    s: &mut Session,
+    label: &str,
+    f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+) -> Result<(T, bool)> {
+    let edit = |d: &mut Document, sel: &mut Selection| on_copy(|| with_dropped(|| f(d, sel)));
+    let ((out, own), peers) = with_dropped(|| s.edit(label, edit))?;
+    note_dropped(own);
+    Ok((out, peers))
+}
+
+/// After Global Edit gave the members `spread` the art that the edit from `before` to `d` made of another
+/// member: each object that is now of another kind, or has a larger outline, takes its own text wrap options
+/// again as that member does ([`take_joinable_wrap`]), and so do the groups around it
+/// ([`drop_unjoined_wraps`]). Then the largest outlines among `selected`, `spread`, and the objects newly
+/// exposed to type lose theirs as needed to fit the work limit ([`fit_freed_wraps`]). Only for a command
+/// that reports such losses ([`reports_losses`]).
+pub(super) fn fit_spread_wraps(before: &Document, d: &mut Document, selected: &[NodeId], spread: &[NodeId]) -> Result<()> {
+    if !reports_losses() {
+        return Ok(());
+    }
+    let mut remade = vec![];
+    for n in spread.iter().filter_map(|id| d.node(*id)).filter(|n| holds_wrap(n)) {
+        n.walk(&mut |c| {
+            let replaced = |from: &Node| {
+                if from.extras().wrap != c.extras().wrap {
+                    return false;
+                }
+                if std::mem::discriminant(&from.kind) != std::mem::discriminant(&c.kind) {
+                    return true;
+                }
+                from.kind != c.kind && wrap_outline_units(c) > wrap_outline_units(from)
+            };
+            if is_wrap_object(c) && before.node(c.id).is_some_and(replaced) {
+                remade.push(c.id);
+            }
+        });
+    }
+    for id in remade {
+        let Some(from) = before.node(id) else { continue };
+        let Some(n) = d.node_mut(id).filter(|n| is_wrap_object(n)) else { continue };
+        n.extras_mut().wrap = None;
+        note_dropped(take_joinable_wrap(n, from));
+    }
+    let unjoined = drop_unjoined_wraps(before, d, spread);
+    fit_freed_wraps(before, d, selected.iter().chain(spread).copied().chain(unjoined))
+}
+
+/// Fit the text wraps of the art `ids`, which the edit from `before` to `d` put in the place of other
+/// objects, and of the groups around it. The ones whose pieces are now too many to join for their options
+/// lose them ([`drop_unjoined_wraps`]). Then the largest outlines, including those newly exposed to type,
+/// lose theirs as needed to fit the work limit ([`fit_freed_wraps`]). So do the groups around the art whose
+/// outlines grew ([`grown_around`]).
+pub(super) fn fit_made_wraps(before: &Document, d: &mut Document, ids: impl IntoIterator<Item = NodeId>) -> Result<()> {
+    let ids: Vec<NodeId> = ids.into_iter().collect();
+    let unjoined = drop_unjoined_wraps(before, d, &ids);
+    let grown = grown_around(before, d, &ids);
+    fit_freed_wraps(before, d, ids.into_iter().chain(unjoined).chain(grown))
+}
+
+/// The objects around the objects `ids` of `d` that have text wrap options and a larger outline than in
+/// `before`. The own fills and strokes of a group that became paths add to its outline, also when that does
+/// not count the object in `ids`, such as one in a blend.
+fn grown_around(before: &Document, d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let mut seen = HashSet::new();
+    let paths = d.index_paths(ids.iter().copied());
+    let mut grown: Vec<NodeId> = ids.iter().filter_map(|id| d.ancestry_at(paths.get(id)?)).flatten().collect();
+    grown.retain(|around| seen.insert(*around) && d.node(*around).is_some_and(is_wrap_object));
+    // `before` lacks the objects that the edit made, and each one looked up on its own would search all of it.
+    let from = before.index_paths(grown.iter().copied());
+    grown.retain(|around| {
+        let from = from.get(around).and_then(|path| before.node_at(path));
+        d.node(*around).zip(from).is_some_and(|(n, from)| wrap_outline_units(n) > wrap_outline_units(from))
+    });
+    grown
+}
+
+/// Stored art `art`, the root of a symbol's, a pattern tile's, a brush's or an opacity mask's objects, which
+/// an edit changed from `before`, with its area type wrapped around the wrap objects that it has now. The
+/// art stays as it is when none of those objects changed. When that is more work than `budget` has left, the
+/// objects `made` and the groups around them that count them or grew ([`grown_around`]) lose their text wrap
+/// options, the largest outlines first, as needed to fit ([`fit_freed_wraps_within`]). When it does not fit
+/// without them, all options stay and so do the shapes of the type ([`WrapRefreshBudget::keep_shapes`]).
+pub(super) fn settle_stored_wraps(d: &Document, before: &Arc<Node>, art: Arc<Node>, made: &[NodeId], budget: &mut WrapRefreshBudget) -> Arc<Node> {
+    if same_stored_wrap_inputs(before, &art) {
+        return art;
+    }
+    if let Ok(settled) = refresh_stored_wrap(Arc::clone(&art), budget) {
+        return settled;
+    }
+    let mut taken = HashSet::new();
+    for root in [before, &art] {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+            taken.insert(n.id.0);
+        });
+    }
+    let next_id = taken.iter().fold(d.peek_next_id(), |next, id| next.max(id.saturating_add(1)));
+    let (old, mut fitted) = (on_a_layer(before, &taken, next_id), on_a_layer(&art, &taken, next_id));
+    let grown = grown_around(&old, &fitted, made);
+    let fits = with_dropped(|| {
+        fit_freed_wraps_within(&old, &mut fitted, made.iter().copied().chain(grown), budget.left())?;
+        budget.refresh_layers(&old, &mut fitted)
+    });
+    if fits.is_err() {
+        budget.keep_shapes();
+        return art;
+    }
+    let Some(stack) = fitted.layers.first().and_then(|layer| layer.children()).cloned() else { return art };
+    if !matches!(art.kind, NodeKind::Group { clip: false, .. }) {
+        return stack.into_iter().next().unwrap_or(art);
+    }
+    let mut root = Arc::unwrap_or_clone(art);
+    if let Some(members) = root.children_mut() {
+        *members = stack;
+    }
+    Arc::new(root)
+}
+
+/// A document whose one layer holds the objects of stored art `art` ([`stored_wrap_stack`]). The layer has the
+/// highest id below `next_id`, or `next_id` itself, that is not among `taken`. The document gives out ids from
+/// after `next_id`.
+fn on_a_layer(art: &Arc<Node>, taken: &HashSet<u64>, next_id: u64) -> Document {
+    let id = (0..=next_id).rev().find(|id| !taken.contains(id)).unwrap_or(next_id);
+    let mut layer = Node::layer(NodeId(id), "", LayerColor::Preset(0));
+    if let Some(objects) = layer.children_mut() {
+        *objects = stored_wrap_stack(art).to_vec();
+    }
+    let mut alone = Document::new(1.0, 1.0);
+    alone.raise_next_id(next_id.saturating_add(1));
+    alone.layers = vec![Arc::new(layer)];
+    alone
+}
+
+/// Take the text wrap options off the objects `ids` of `d`, those in them and the groups around them that
+/// had the same options in `before` and could be joined for them there, and now have too many pieces
+/// ([`stops_joining`]). Notes the loss ([`note_dropped`]) and returns the ids that lose their options.
+pub(super) fn drop_unjoined_wraps(before: &Document, d: &mut Document, ids: &[NodeId]) -> Vec<NodeId> {
+    drop_unjoined_wraps_unless(before, d, ids, |_, _| false)
+}
+
+/// [`drop_unjoined_wraps`] but for the objects that `keeps` picks.
+pub(super) fn drop_unjoined_wraps_unless(
+    before: &Document,
+    d: &mut Document,
+    ids: &[NodeId],
+    mut keeps: impl FnMut(&Document, &Node) -> bool,
+) -> Vec<NodeId> {
+    let mut checked = HashSet::new();
+    let mut unjoined = vec![];
+    let mut check = |n: &Node| {
+        if !is_wrap_object(n) || !n.extras().wrap.is_some_and(runs_inside) || !checked.insert(n.id) {
+            return;
+        }
+        let stops = |from: &Node| !std::ptr::eq(from, n) && from.extras().wrap == n.extras().wrap && stops_joining(from, n);
+        // Files keep no clipping mark on a group, and [`stops_joining`] goes by the mark.
+        let clips_overlap = || d.parent_of(n.id).and_then(|p| d.node(p)).is_some_and(|p| p.clips_by(n)) && clip_pieces_join(n);
+        if before.node(n.id).is_some_and(stops) && !clips_overlap() && !keeps(d, n) {
+            unjoined.push(n.id);
+        }
+    };
+    for id in ids {
+        for around in d.ancestry(*id).unwrap_or_default() {
+            if let Some(n) = d.node(around) {
+                check(n);
+            }
+        }
+        if let Some(n) = d.node(*id) {
+            n.walk(&mut |c| check(c));
+        }
+    }
+    unjoined.retain(|&id| {
+        let Some(n) = d.node_mut(id) else { return false };
+        n.extras_mut().wrap = None;
+        note_dropped(true);
+        true
+    });
+    unjoined
+}
+
+/// Puts `warning` in `reply`, and [`WRAPS_DROPPED`] after it when `dropped`. `warningDetails` lists them
+/// when `dropped`.
+pub(super) fn warn_then_dropped(reply: &mut Value, warning: Option<&str>, dropped: bool) {
+    if let Some(warning) = warning {
+        if dropped {
+            append_warning(reply, warning);
+        } else {
+            reply["warning"] = json!(warning);
+        }
+    }
+    warn_dropped(reply, dropped);
+}
 
 /// The options type runs around all the art of `objects` with. `None` when they differ or some of
 /// the art has none.
@@ -68,17 +267,54 @@ pub(super) fn drop_costly_wraps(before: &Document, d: &mut Document, made: &[Nod
     dropped
 }
 
+/// Takes text wrap options off flattened art, as far as the edit from `before` to `d` needs it to fit the
+/// work limit. A Repeat that became its copies is a group with the id and the options it had, and such
+/// groups lose theirs first. The objects `made` lose theirs only when the edit does not fit without those
+/// of the groups. The paths `covered`, which are there only for type to run around, go when the group
+/// around them has no options. Says whether an object among `made` lost its options.
+pub(super) fn fit_flattened_wraps(before: &Document, d: &mut Document, made: &[NodeId], covered: &HashSet<NodeId>) -> crate::Result<bool> {
+    let layers: Vec<NodeId> = before.layers.iter().map(|layer| layer.id).collect();
+    fit_expanded_wraps(before, d, &layers)?;
+    let dropped = drop_costly_wraps(before, d, made, covered);
+    if dropped {
+        fit_expanded_wraps(before, d, &layers)?;
+    }
+    if !covered.is_empty() {
+        remove_unused_wrap_paths(d, covered);
+    }
+    Ok(dropped)
+}
+
+/// Removes the paths `covered` from the groups that have no text wrap options.
+fn remove_unused_wrap_paths(d: &mut Document, covered: &HashSet<NodeId>) {
+    let mut around = Vec::new();
+    for layer in &d.layers {
+        layer.walk(&mut |n| {
+            if n.extras().wrap.is_none() && n.children().into_iter().flatten().any(|c| covered.contains(&c.id)) {
+                around.push(n.id);
+            }
+        });
+    }
+    for id in around {
+        if let Some(members) = d.node_mut(id).and_then(Node::children_mut) {
+            members.retain(|c| !covered.contains(&c.id));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
     use serde_json::{Value, json};
-    use vectorcraft_doc::text::{MAX_TAKEN_WRAP, MAX_WRAP_WORK, wrap_outline_units};
+    use vectorcraft_doc::live::mesh_piece_nodes;
+    use vectorcraft_doc::text::{MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, wrap_outline_units};
     use vectorcraft_doc::{Document, Node, NodeKind, TextWrap};
     use vectorcraft_flatten::wraps::on_copy;
 
     use super::{
-        WRAPS_DROPPED, drop_costly_wraps, note_dropped, pieces_keep, shared_by_all, shared_by_wrap_objects, warn_dropped, with_dropped, wraps_whole,
+        WRAPS_DROPPED, drop_costly_wraps, drop_unjoined_wraps, fit_flattened_wraps, note_dropped, pieces_keep, shared_by_all, shared_by_wrap_objects,
+        warn_dropped, with_dropped, wraps_whole,
     };
     use crate::cmd::textwrap::FitLimit;
     use crate::{NodeId, Session};
@@ -476,12 +712,16 @@ mod tests {
             clipped.set_clips(true);
             assert_eq!(shared_by_all([&clipped]), shared, "{clip:?} {inside:?}");
         }
-        // Inside another group, the members clip together whatever their group is set to.
-        let mut inner = group(None, vec![art(1, Some(NEAR)), art(2, None)]);
-        inner.extras_mut().clip_intersect = true;
-        let mut clipped = group(None, vec![group(None, vec![inner]), art(3, None)]);
-        clipped.set_clips(true);
-        assert_eq!(shared_by_all([&clipped]), None);
+        // Inside another group, the members also clip to where they overlap. A shape beside their group
+        // needs options of its own.
+        for (inside, beside, shared) in [(Some(NEAR), None, Some(NEAR)), (None, None, None), (Some(NEAR), Some(art(5, None)), None)] {
+            let mut inner = group(None, vec![art(1, inside), art(2, None)]);
+            inner.extras_mut().clip_intersect = true;
+            let shapes = std::iter::once(inner).chain(beside).collect();
+            let mut clipped = group(None, vec![group(None, shapes), art(3, None)]);
+            clipped.set_clips(true);
+            assert_eq!(shared_by_all([&clipped]), shared, "{inside:?}");
+        }
     }
 
     /// Adds `count` copies of area type `t` under it, as one edit.
@@ -715,7 +955,7 @@ mod tests {
         s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.extras().wrap).collect()
     }
 
-    /// Outline Stroke, Expand, Expand Appearance and Delete Brush with Expand Strokes warn once when
+    /// Outline Stroke, Expand, Expand Appearance, Expand Brush Strokes and Delete Brush with Expand Strokes warn once when
     /// the outlines of both selected objects are past the limit, and neither has the options.
     /// Within the limit both keep them, without a warning.
     #[test]
@@ -726,18 +966,789 @@ mod tests {
             ("object.path.outlineStroke", json!({}), stroked, 4500),
             ("object.expand", json!({"object": false, "fill": false}), stroked, 4500),
             ("effect.expandAppearance", json!({}), four_fills, 1300),
+            ("object.expandBrush", json!({}), filled, 4500),
             ("brush.delete", json!({"name": oval, "expandStrokes": true}), four_fills, 1300),
         ];
         for (command, params, art, past) in cases {
             for (count, kept) in [(10, true), (past, false)] {
                 let (mut s, ids) = wrapped(|d| [(); 2].map(|()| art(d, count)).into());
-                if command == "brush.delete" {
+                if ["object.expandBrush", "brush.delete"].contains(&command) {
                     run(&mut s, "brush.apply", json!({"name": oval, "ids": ids}));
                 }
                 let made = run(&mut s, command, params.clone());
                 assert_eq!(top_wraps(&s), [kept.then_some(NEAR); 2], "{command} {count}");
                 assert_warns(&made, !kept, &format!("{command} {count}"));
             }
+        }
+    }
+
+    /// Expand Brush Strokes moves the options of a path or compound shape to the group of its brush art,
+    /// which has them once. When wrapping the type below around the brush art is too much work, no object has
+    /// them, and the command warns.
+    #[test]
+    fn expanded_brush_strokes_have_the_text_wrap_of_their_object_once() {
+        for compound in [false, true] {
+            for (limit, kept) in [(MAX_WRAP_WORK, true), (20, false)] {
+                let case = format!("compound shape {compound}, {limit}");
+                let (mut s, t) = page();
+                let mut id = rectangle(&mut s, [0, 100, 100, 100], "#336699", false, None);
+                if compound {
+                    let other = rectangle(&mut s, [50, 100, 100, 100], "#336699", false, None);
+                    run(&mut s, "select.set", json!({"ids": [id, other]}));
+                    id = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+                    run(&mut s, "paint.setFill", json!({"color": "#336699", "ids": [id]}));
+                }
+                run(&mut s, "brush.apply", json!({"name": "10 pt. Oval", "ids": [id]}));
+                run(&mut s, "object.textWrap.make", json!({"ids": [id], "offset": NEAR.offset}));
+                let made = {
+                    let _limit = FitLimit::set(limit);
+                    run(&mut s, "object.expandBrush", json!({"ids": [id]}))
+                };
+                let group = node(&s, made["ids"][0].as_u64().unwrap());
+                assert!(group.children().is_some_and(|children| children.len() > 1), "{case}: the filled shape and its brush art");
+                let found: Vec<TextWrap> = wraps(&group).into_iter().map(|(wrap, _)| wrap).collect();
+                assert_eq!((group.extras().wrap, found), (kept.then_some(NEAR), if kept { vec![NEAR] } else { vec![] }), "{case}");
+                assert_eq!(starts(&s, t).is_empty(), !kept, "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
+    /// Expand Appearance and Delete Brush with Expand Strokes finish when wrapping the type below around the
+    /// brush art is too much work. The art then has no options, and the command warns.
+    #[test]
+    fn brush_art_of_expand_appearance_and_delete_brush_drops_a_text_wrap_past_the_work_limit() {
+        for command in ["effect.expandAppearance", "brush.delete"] {
+            for (limit, kept) in [(MAX_WRAP_WORK, true), (20, false)] {
+                let case = format!("{command}, {limit}");
+                let (mut s, t) = page();
+                let id = rectangle(&mut s, [0, 100, 100, 100], "#336699", false, None);
+                run(&mut s, "brush.apply", json!({"name": "10 pt. Oval", "ids": [id]}));
+                run(&mut s, "object.textWrap.make", json!({"ids": [id], "offset": NEAR.offset}));
+                let params = if command == "brush.delete" { json!({"name": "10 pt. Oval", "expandStrokes": true}) } else { json!({"ids": [id]}) };
+                let made = {
+                    let _limit = FitLimit::set(limit);
+                    run(&mut s, command, params)
+                };
+                let group = node(&s, id);
+                assert!(group.children().is_some_and(|children| children.len() > 1), "{case}: the filled shape and its brush art");
+                let found: Vec<TextWrap> = wraps(&group).into_iter().map(|(wrap, _)| wrap).collect();
+                assert_eq!(found, kept.then_some(NEAR).into_iter().collect::<Vec<_>>(), "{case}");
+                assert_eq!(starts(&s, t).is_empty(), !kept, "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
+    /// Type can only run closer to a group when its pieces are few enough to join. The commands that expand
+    /// brush strokes keep a negative offset up to that size and drop the options with a warning past it.
+    #[test]
+    fn expanded_brush_strokes_drop_a_negative_offset_when_their_pieces_are_too_many_to_join() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        let oval = "10 pt. Oval";
+        let commands = [
+            ("object.expandBrush", json!({})),
+            ("effect.expandAppearance", json!({})),
+            ("brush.delete", json!({"name": oval, "expandStrokes": true})),
+        ];
+        for (command, params) in commands {
+            // The art of 100 triangles is too large to join, and within the limit for keeping other options.
+            for (count, kept) in [(1, true), (100, false)] {
+                let case = format!("{command}, {count}");
+                let (mut s, ids) = wrapped(|d| vec![filled(d, count)]);
+                run(&mut s, "brush.apply", json!({"name": oval, "ids": ids}));
+                run(&mut s, "object.textWrap.options", json!({"ids": ids, "offset": wrap.offset, "invert": wrap.invert}));
+                let made = run(&mut s, command, params.clone());
+                let group = s.doc().unwrap().doc.layers[0].children().unwrap()[0].clone();
+                let children = group.children().unwrap();
+                assert!(children.len() > 1, "{case}: the filled triangles and their brush art");
+                let units = wrap_outline_units(&group);
+                assert!(units < MAX_TAKEN_WRAP, "{case}: {units}");
+                assert_eq!(units <= 800, kept, "{case}: {units}");
+                assert_eq!(top_wraps(&s), [kept.then_some(wrap)], "{case}");
+                assert_eq!(children.iter().filter(|child| child.holds_text_wrap()).count(), 0, "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
+    /// Expand Appearance with Global Edit on gives the art to the other members too. When wrapping the type
+    /// below around all of it is too much work, it finishes, members lose their options and the command warns.
+    #[test]
+    fn global_edit_peers_of_expanded_brush_art_drop_a_text_wrap_past_the_work_limit() {
+        for (limit, expected) in [(MAX_WRAP_WORK, Some(2)), (320, None), (160, None), (80, None), (40, None), (20, Some(0))] {
+            let (mut s, t) = page();
+            let ids = [0, 200].map(|x| rectangle(&mut s, [x, 100, 100, 100], "#336699", false, None));
+            run(&mut s, "brush.apply", json!({"name": "10 pt. Oval", "ids": ids}));
+            run(&mut s, "object.textWrap.make", json!({"ids": ids, "offset": NEAR.offset}));
+            run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{limit}");
+            let made = {
+                let _limit = FitLimit::set(limit);
+                run(&mut s, "effect.expandAppearance", json!({"ids": [ids[0]]}))
+            };
+            let groups = ids.map(|id| node(&s, id));
+            let pieces = groups.each_ref().map(|g| g.children().map_or(0, Vec::len));
+            assert!(pieces[0] > 1, "{limit}: the filled shape and its brush art");
+            assert_eq!(pieces[1], pieces[0], "{limit}: the other member has the same art");
+            let kept = groups.iter().filter(|g| g.extras().wrap == Some(NEAR)).count();
+            if let Some(expected) = expected {
+                assert_eq!(kept, expected, "{limit}");
+                assert_eq!(starts(&s, t).is_empty(), expected == 0, "{limit}");
+            }
+            assert_warns(&made, kept < 2, &format!("{limit}"));
+        }
+    }
+
+    /// Expand Appearance finishes when wrapping the type below around the art of both Global Edit members is
+    /// one unit past what an edit has room for: one member loses its options.
+    #[test]
+    fn expand_appearance_finishes_when_the_art_of_both_global_edit_members_is_too_much_work() {
+        let expand = |limit: usize| {
+            let (mut s, _) = page();
+            let ids = [0, 200].map(|x| rectangle(&mut s, [x, 100, 100, 100], "#336699", false, None));
+            run(&mut s, "brush.apply", json!({"name": "10 pt. Oval", "ids": ids}));
+            run(&mut s, "object.textWrap.make", json!({"ids": ids, "offset": NEAR.offset}));
+            run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{limit}");
+            let before = s.doc().unwrap().doc.clone();
+            let made = {
+                let _limit = FitLimit::for_edits(limit);
+                run(&mut s, "effect.expandAppearance", json!({"ids": [ids[0]]}))
+            };
+            let kept = ids.into_iter().filter(|id| node(&s, *id).extras().wrap == Some(NEAR)).count();
+            assert_warns(&made, kept < 2, &format!("{limit}"));
+            (kept, changed_wrap_copy_units(&before, &s.doc().unwrap().doc))
+        };
+        let (kept, both) = expand(MAX_WRAP_WORK);
+        assert_eq!(kept, 2);
+        assert_eq!([expand(both).0, expand(both - 1).0], [2, 1]);
+    }
+
+    /// Object > Expand takes the options off a group when a step after the one that expands its gradient mesh
+    /// makes its outline too much work to wrap type around. The pieces of the mesh then overlap, and they meet
+    /// while the group has the options. The other Global Edit member keeps its options, and its mesh or, when it
+    /// is expanded too, the pieces that meet.
+    #[test]
+    fn mesh_pieces_overlap_when_a_later_step_of_expand_takes_off_the_text_wrap() {
+        let expand = |both: bool, stroke: bool, limit: usize| {
+            let (mut s, _) = page();
+            let members = [0, 200].map(|x| {
+                let filled = rectangle(&mut s, [x, 100, 80, 80], "#336699", false, None);
+                let stroked = rectangle(&mut s, [x + 90, 100, 20, 80], "#336699", false, None);
+                run(&mut s, "paint.setFill", json!({"none": true}));
+                run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+                run(&mut s, "select.set", json!({"ids": [filled, stroked]}));
+                let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+                run(&mut s, "object.textWrap.make", json!({"ids": [group], "offset": NEAR.offset}));
+                (group, filled)
+            });
+            let [(group, mesh), (peer, _)] = members;
+            run(&mut s, "select.set", json!({"ids": [group]}));
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2);
+            run(&mut s, "select.set", json!({"ids": [mesh]}));
+            run(&mut s, "object.mesh.create", json!({"rows": 2, "cols": 2, "appearance": "center"}));
+            let cuts = members.map(|(_, mesh)| {
+                let NodeKind::Mesh(m) = node(&s, mesh).kind else { panic!("a gradient mesh") };
+                let [meeting, overlapping] = [m.pieces(8), m.overlapping_pieces(8)].map(|pieces| outlines(&mesh_piece_nodes(&m, pieces)));
+                assert_ne!(meeting, overlapping);
+                [meeting, overlapping]
+            });
+            run(&mut s, "select.set", json!({"ids": if both { vec![group, peer] } else { vec![group] }}));
+            let before = s.doc().unwrap().doc.clone();
+            let made = {
+                let _limit = FitLimit::for_edits(limit);
+                run(&mut s, "object.expand", json!({"fill": false, "stroke": stroke}))
+            };
+            let kept = members.map(|(group, _)| node(&s, group).extras().wrap == Some(NEAR));
+            let case = format!("both {both}, stroke {stroke}, {limit}");
+            assert_warns(&made, kept.contains(&false), &case);
+            assert!(both || kept[1], "{case}: the member that is not expanded");
+            for (at, ((_, mesh), [meeting, overlapping])) in members.into_iter().zip(cuts).enumerate() {
+                let n = node(&s, mesh);
+                assert_eq!(n.children().is_some(), both || at == 0, "{case}: member {at} is expanded");
+                if let Some(children) = n.children() {
+                    let pieces: Vec<Node> = children.iter().map(|c| (**c).clone()).collect();
+                    assert_eq!(outlines(&pieces), if kept[at] { meeting } else { overlapping }, "{case}: member {at}");
+                }
+            }
+            let units = changed_wrap_copy_units(&before, &s.doc().unwrap().doc);
+            run(&mut s, "edit.undo", json!({}));
+            assert!(matches!(node(&s, mesh).kind, NodeKind::Mesh(_)), "{case}: undone in one step");
+            (kept.into_iter().filter(|kept| *kept).count(), units)
+        };
+        for both in [false, true] {
+            let (kept, limit) = expand(both, false, MAX_WRAP_WORK);
+            assert_eq!(kept, 2, "both {both}");
+            let kept = [(false, limit), (true, MAX_WRAP_WORK), (true, limit)].map(|(stroke, limit)| expand(both, stroke, limit).0);
+            assert_eq!(kept, [2, 2, 1], "both {both}");
+        }
+    }
+
+    /// The outline of each of `pieces`.
+    fn outlines(pieces: &[Node]) -> Vec<craft_geom::PathData> {
+        pieces.iter().filter_map(|n| n.path_data().cloned()).collect()
+    }
+
+    /// A Global Edit member loses a negative offset with the art it gets when that art has too many pieces to
+    /// join, as the expanded member does.
+    #[test]
+    fn global_edit_peers_drop_a_negative_offset_when_the_pieces_are_too_many_to_join() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for (count, kept) in [(1, true), (100, false)] {
+            let (mut s, ids) = wrapped(|d| vec![filled(d, count), filled(d, count)]);
+            run(&mut s, "brush.apply", json!({"name": "10 pt. Oval", "ids": ids}));
+            run(&mut s, "object.textWrap.options", json!({"ids": ids, "offset": wrap.offset, "invert": wrap.invert}));
+            run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{count}");
+            let made = run(&mut s, "effect.expandAppearance", json!({"ids": [ids[0]]}));
+            assert_eq!(top_wraps(&s), [kept.then_some(wrap); 2], "{count}");
+            assert_warns(&made, !kept, &format!("{count}"));
+        }
+    }
+
+    /// Outline Stroke, Create Outlines, Break Link, Delete Symbol and Expand finish when the art they make in
+    /// a group with a text wrap is one unit past what an edit has room for. The group then has no options, and
+    /// the command warns.
+    #[test]
+    fn a_group_around_new_art_drops_a_text_wrap_past_the_work_limit() {
+        type Member = fn(&mut Session) -> u64;
+        let stroked: Member = |s| {
+            let id = rectangle(s, [100, 100, 40, 40], "#336699", false, None);
+            run(s, "paint.setFill", json!({"none": true}));
+            run(s, "paint.setStroke", json!({"color": "#000000"}));
+            id
+        };
+        let headline: Member = |s| run(s, "text.create", json!({"x": 140, "y": 200, "text": "HH", "size": 90}))["id"].as_u64().unwrap();
+        let instance: Member = |s| {
+            let ids = [100, 130].map(|x| rectangle(s, [x, 100, 20, 20], "#336699", false, None));
+            run(s, "symbol.new", json!({"ids": ids, "name": "Dot"}))["id"].as_u64().unwrap()
+        };
+        let cases: [(&str, Value, Member); _] = [
+            ("object.path.outlineStroke", json!({}), stroked),
+            ("object.expand", json!({"object": false, "fill": false}), stroked),
+            ("type.createOutlines", json!({}), headline),
+            ("object.expand", json!({"fill": false, "stroke": false}), headline),
+            ("symbol.breakLink", json!({}), instance),
+            ("symbol.delete", json!({"name": "Dot"}), instance),
+            ("object.expand", json!({"fill": false, "stroke": false}), instance),
+        ];
+        for (command, params, member) in cases {
+            let edit = |limit: usize| {
+                let (mut s, t) = page();
+                let filled = rectangle(&mut s, [0, 100, 50, 50], "#336699", false, None);
+                let other = member(&mut s);
+                run(&mut s, "select.set", json!({"ids": [filled, other]}));
+                let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+                run(&mut s, "object.textWrap.make", json!({"ids": [group], "offset": NEAR.offset}));
+                run(&mut s, "select.set", json!({"ids": [other]}));
+                let before = s.doc().unwrap().doc.clone();
+                let made = {
+                    let _limit = FitLimit::for_edits(limit);
+                    run(&mut s, command, params.clone())
+                };
+                let wrap = node(&s, group).extras().wrap;
+                let case = format!("{command} {params}, {limit}");
+                assert_warns(&made, wrap.is_none(), &case);
+                assert_eq!(starts(&s, t).is_empty(), wrap.is_none(), "{case}");
+                (wrap, changed_wrap_copy_units(&before, &s.doc().unwrap().doc))
+            };
+            let (kept, units) = edit(MAX_WRAP_WORK);
+            assert_eq!(kept, Some(NEAR), "{command} {params}");
+            assert_eq!([edit(units).0, edit(units - 1).0], [Some(NEAR), None], "{command} {params}");
+        }
+    }
+
+    /// Adds the object that `make` gives to the document of `s`.
+    fn insert(s: &mut Session, make: impl FnOnce(&mut Document) -> Node) -> u64 {
+        let add = |d: &mut Document, _: &mut vectorcraft_doc::Selection| -> crate::Result<NodeId> {
+            let n = make(d);
+            let layer = d.default_layer();
+            Ok(d.insert(layer, 0, n)?)
+        };
+        s.edit("Add", add).unwrap().0
+    }
+
+    /// The commands that make other art of one object keep a negative offset, of the object or of a group around
+    /// it, while the pieces are few enough to join. Past that size they drop it with a warning.
+    #[test]
+    fn new_art_with_too_many_pieces_to_join_drops_a_negative_offset_on_it_or_around_it() {
+        type Make = fn(&mut Session, bool) -> u64;
+        let stroked: Make = |s, many| {
+            insert(s, |d| {
+                let black = || vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                let look = vectorcraft_doc::Appearance::basic(black(), black(), 0.2);
+                Node::path(d.alloc_id(), triangles(if many { 100 } else { 1 }), look)
+            })
+        };
+        let fills: Make = |s, many| insert(s, |d| four_fills(d, if many { 60 } else { 1 }));
+        let headline: Make = |s, many| {
+            let text = if many { "word ".repeat(20) } else { "HH".into() };
+            run(s, "text.create", json!({"x": 0, "y": 20, "text": text, "size": 12}))["id"].as_u64().unwrap()
+        };
+        let instance: Make = |s, many| {
+            insert(s, |d| {
+                let parts = [(); 2].map(|()| std::sync::Arc::new(filled(d, if many { 101 } else { 1 })));
+                let art = Node::group(d.alloc_id(), parts.to_vec());
+                instance_of(d, art)
+            })
+        };
+        let repeat: Make = |s, many| {
+            let source = insert(s, |d| filled(d, if many { 100 } else { 1 }));
+            run(s, "select.set", json!({"ids": [source]}));
+            run(s, "object.repeat.grid", json!({"rows": 2, "cols": 2}));
+            s.doc().unwrap().selection.objects[0].0
+        };
+        let cases: [(&str, Value, Make); _] = [
+            ("object.path.outlineStroke", json!({}), stroked),
+            ("object.expand", json!({"object": false, "fill": false}), stroked),
+            ("effect.expandAppearance", json!({}), fills),
+            ("type.createOutlines", json!({}), headline),
+            ("symbol.breakLink", json!({}), instance),
+            ("symbol.delete", json!({"name": "Big"}), instance),
+            ("object.expand", json!({"fill": false, "stroke": false}), instance),
+            ("object.repeat.expand", json!({}), repeat),
+        ];
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for (command, params, make) in cases {
+            for (around, many) in [(false, false), (false, true), (true, false), (true, true)] {
+                let case = format!("{command} {params}, group around it {around}, many pieces {many}");
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                let id = make(&mut s, many);
+                let mut wrapped = id;
+                if around {
+                    let other = rectangle(&mut s, [500, 500, 20, 20], "#336699", false, None);
+                    run(&mut s, "select.set", json!({"ids": [id, other]}));
+                    wrapped = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+                }
+                run(&mut s, "object.textWrap.make", json!({"ids": [wrapped], "offset": wrap.offset}));
+                assert!(wrap_outline_units(&node(&s, wrapped)) <= 800, "{case}: the source can be joined");
+                run(&mut s, "select.set", json!({"ids": [id]}));
+                let made = run(&mut s, command, params.clone());
+                assert_eq!(top_wraps(&s), [(!many).then_some(wrap)], "{case}");
+                let top = s.doc().unwrap().doc.layers[0].children().unwrap()[0].clone();
+                assert_eq!(wrap_outline_units(&top) > 800, many, "{case}");
+                assert_warns(&made, many, &case);
+            }
+        }
+    }
+
+    #[test]
+    fn expand_appearance_fits_the_sibling_exposed_when_its_group_loses_a_negative_offset() {
+        let (mut s, _) = page();
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        let (group, member, sibling) = s
+            .edit("Add", |d, _| {
+                let member = four_fills(d, 60);
+                let mut sibling = filled(d, 1);
+                sibling.extras_mut().wrap = Some(NEAR);
+                let (member_id, sibling_id) = (member.id, sibling.id);
+                let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(member), std::sync::Arc::new(sibling)]);
+                group.extras_mut().wrap = Some(wrap);
+                let layer = d.default_layer();
+                let end = d.children(layer).unwrap().len();
+                Ok((d.insert(layer, end, group)?, member_id, sibling_id))
+            })
+            .unwrap();
+        run(&mut s, "select.set", json!({"ids": [member.0]}));
+        let made = {
+            let _limit = FitLimit::for_edits(0);
+            run(&mut s, "effect.expandAppearance", json!({}))
+        };
+        assert!(wrap_outline_units(&node(&s, group.0)) > 800);
+        assert_eq!(node(&s, group.0).extras().wrap, None);
+        assert_eq!(node(&s, sibling.0).extras().wrap, None);
+        assert_warns(&made, true, "Expand Appearance");
+    }
+
+    /// Deleting a symbol with the one nested in it expands the outer instance and then the inner one. The group
+    /// that the first round makes loses a negative offset when the second gives it too many pieces.
+    #[test]
+    fn deleting_nested_symbols_drops_a_negative_offset_of_the_group_between_them() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for (count, kept) in [(1, true), (101, false)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let id = insert(&mut s, |d| {
+                let parts = [(); 2].map(|()| std::sync::Arc::new(filled(d, count)));
+                let art = Node::group(d.alloc_id(), parts.to_vec());
+                let inner = instance_of(d, art);
+                let outer = Node::group(d.alloc_id(), vec![std::sync::Arc::new(filled(d, 1)), std::sync::Arc::new(inner)]);
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Outer".into(), dynamic: false, art: std::sync::Arc::new(outer) });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: craft_geom::Affine::IDENTITY })
+            });
+            run(&mut s, "object.textWrap.make", json!({"ids": [id], "offset": wrap.offset}));
+            let made = run(&mut s, "symbol.delete", json!({"names": ["Outer", "Big"]}));
+            let top = s.doc().unwrap().doc.layers[0].children().unwrap()[0].clone();
+            let units = wrap_outline_units(&top);
+            assert_eq!(units <= 800, kept, "{units}");
+            assert_eq!(top_wraps(&s), [kept.then_some(wrap)], "{count}");
+            assert_warns(&made, !kept, &format!("{count}"));
+        }
+    }
+
+    /// An instance of a new symbol named Outer, whose art is a group of `count` instances of the symbol Big, a
+    /// path of `triangles` triangles. The group has the options `own`. With `shared` it is in a group beside
+    /// another triangle with the same options.
+    fn outer_instance(d: &mut Document, [count, triangles]: [usize; 2], own: Option<TextWrap>, shared: bool) -> Node {
+        let art = filled(d, triangles);
+        let mut parts = vec![std::sync::Arc::new(instance_of(d, art))];
+        parts.extend((1..count).map(|_| std::sync::Arc::new(instance(d))));
+        let mut outer = Node::group(d.alloc_id(), parts);
+        outer.extras_mut().wrap = own;
+        if shared {
+            let mut single = filled(d, 1);
+            single.extras_mut().wrap = own;
+            outer = Node::group(d.alloc_id(), vec![std::sync::Arc::new(outer), std::sync::Arc::new(single)]);
+        }
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Outer".into(), dynamic: false, art: std::sync::Arc::new(outer) });
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: craft_geom::Affine::IDENTITY })
+    }
+
+    /// An instance counts five anchors and subpaths, and the triangle that takes its place four. Deleting a
+    /// symbol with the one nested in it goes by the triangles, also where the nested instances are too many
+    /// to join before they expand.
+    #[test]
+    fn deleting_nested_symbols_measures_the_art_that_is_left() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for place in ["instance", "group", "symbol", "members"] {
+            for (count, kept) in [(170, true), (201, false)] {
+                let case = format!("{place}, {count}");
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                insert(&mut s, |d| {
+                    let shared = place == "members";
+                    let mut n = outer_instance(d, [count, 1], shared.then_some(NEAR), shared);
+                    if matches!(place, "group" | "symbol") {
+                        n = Node::group(d.alloc_id(), vec![std::sync::Arc::new(filled(d, 1)), std::sync::Arc::new(n)]);
+                    }
+                    n.extras_mut().wrap = Some(wrap);
+                    if place != "symbol" {
+                        return n;
+                    }
+                    d.symbols.push(vectorcraft_doc::Symbol { name: "Host".into(), dynamic: false, art: std::sync::Arc::new(n) });
+                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Host".into(), xf: craft_geom::Affine::IDENTITY })
+                });
+                let made = run(&mut s, "symbol.delete", json!({"names": ["Outer", "Big"]}));
+                let d = &s.doc().unwrap().doc;
+                let host = d.symbols.iter().find(|symbol| symbol.name == "Host").map(|symbol| &symbol.art);
+                let art = host.unwrap_or(&d.layers[0].children().unwrap()[0]);
+                let mut instances = 0;
+                art.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+                assert_eq!(instances, 0, "{case}");
+                assert_eq!(wrap_outline_units(art) <= 800, kept, "{case}");
+                let found: Vec<TextWrap> = wraps(art).into_iter().map(|(wrap, _)| wrap).collect();
+                let expected = match (place, kept) {
+                    ("members", true) => vec![wrap, wrap],
+                    ("members", false) => vec![NEAR, wrap],
+                    (_, true) => vec![wrap],
+                    (_, false) => vec![],
+                };
+                assert_eq!(found, expected, "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
+    /// The outline limit goes by the art that is left too, whether nested instances have a larger outline or a
+    /// smaller one. Art that cannot follow the options of the instance keeps those that it has in the symbol.
+    #[test]
+    fn deleting_nested_symbols_gives_options_that_the_art_left_can_have() {
+        let inside = TextWrap { offset: -2.0, invert: false };
+        let cases = [
+            ([MAX_TAKEN_WRAP / 5 + 1, 1], None, NEAR, Some(NEAR)),
+            ([1, MAX_TAKEN_WRAP / 4 + 1], None, NEAR, None),
+            ([2, 100], Some(NEAR), inside, Some(inside)),
+            ([2, 101], Some(NEAR), inside, Some(NEAR)),
+        ];
+        for ([count, triangles], own, wrap, expected) in cases {
+            let case = format!("{count} instances of {triangles} triangles");
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            insert(&mut s, |d| {
+                let mut n = outer_instance(d, [count, triangles], own, false);
+                n.extras_mut().wrap = Some(wrap);
+                n
+            });
+            let made = run(&mut s, "symbol.delete", json!({"names": ["Outer", "Big"]}));
+            let top = s.doc().unwrap().doc.layers[0].children().unwrap()[0].clone();
+            assert_eq!(wrap_outline_units(&top), 4 * count * triangles, "{case}");
+            assert_eq!(top_wraps(&s), [expected], "{case}");
+            assert_warns(&made, expected != Some(wrap), &case);
+        }
+    }
+
+    /// Break Link keeps the options that the symbol's art has itself when it has too many pieces to join for
+    /// those of the instance. When both are the same, the art has none.
+    #[test]
+    fn symbol_art_with_its_own_options_keeps_them_when_it_cannot_follow_those_of_the_instance() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for (count, own, expected) in [(1, NEAR, Some(wrap)), (101, NEAR, Some(NEAR)), (1, wrap, Some(wrap)), (101, wrap, None)] {
+            let case = format!("{count}, {own:?}");
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let id = insert(&mut s, |d| {
+                let parts = [(); 2].map(|()| std::sync::Arc::new(filled(d, count)));
+                let mut art = Node::group(d.alloc_id(), parts.to_vec());
+                art.extras_mut().wrap = Some(own);
+                let mut n = instance_of(d, art);
+                n.extras_mut().wrap = Some(wrap);
+                n
+            });
+            run(&mut s, "select.set", json!({"ids": [id]}));
+            let made = run(&mut s, "symbol.breakLink", json!({}));
+            assert_eq!(top_wraps(&s), [expected], "{case}");
+            assert_warns(&made, count > 1, &case);
+        }
+    }
+
+    /// Type runs into one object of any size, and into the joined area of several only while they are small.
+    #[test]
+    fn one_large_piece_keeps_a_negative_offset_that_two_drop() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for (sizes, expected) in [(vec![300], Some(wrap)), (vec![150, 150], None)] {
+            let mut d = Document::new(600.0, 600.0);
+            let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(filled(&mut d, 1))]);
+            group.extras_mut().wrap = Some(wrap);
+            let layer = d.default_layer();
+            let id = d.insert(layer, 0, group).unwrap();
+            let before = d.clone();
+            let pieces = sizes.iter().map(|count| std::sync::Arc::new(filled(&mut d, *count))).collect();
+            *d.node_mut(id).unwrap().children_mut().unwrap() = pieces;
+            assert_eq!(wrap_outline_units(d.node(id).unwrap()), 1200);
+            let dropped = drop_unjoined_wraps(&before, &mut d, &[id]);
+            assert_eq!(dropped.is_empty(), expected.is_some(), "{sizes:?}");
+            assert_eq!(d.node(id).unwrap().extras().wrap, expected, "{sizes:?}");
+        }
+    }
+
+    /// Expand gives a group around the object more pieces: the art of its gradient or pattern fills, or the
+    /// paths of the group's own fill around a symbol instance. Past the size that can be joined, the group
+    /// loses a negative offset.
+    #[test]
+    fn a_group_drops_a_negative_offset_when_expand_adds_too_many_pieces_to_it() {
+        type Make = fn(&mut Document, usize) -> Node;
+        fn fills(d: &mut Document, count: usize, paint: vectorcraft_color::Paint) -> Node {
+            let mut n = filled(d, count);
+            n.appearance.set_fill(paint);
+            let fill = n.appearance.items[0].clone();
+            n.appearance.items = vec![fill; 4];
+            Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)])
+        }
+        let gradients: Make = |d, count| {
+            let paint = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+            fills(d, count, vectorcraft_color::Paint::Gradient(Box::new(paint)))
+        };
+        let patterns: Make = |d, count| {
+            let tile = std::sync::Arc::new(filled(d, 1));
+            d.patterns.push(vectorcraft_doc::PatternDef {
+                tile: craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0),
+                ..vectorcraft_doc::PatternDef::new("Triangles", vec![tile])
+            });
+            fills(d, count, vectorcraft_doc::pattern::pattern_paint("Triangles"))
+        };
+        let own_paint: Make = |d, count| {
+            let art = filled(d, count);
+            let parts = vec![std::sync::Arc::new(instance_of(d, art)), std::sync::Arc::new(filled(d, 1))];
+            let mut group = Node::group(d.alloc_id(), parts);
+            let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            group.appearance = vectorcraft_doc::Appearance::basic(black, vectorcraft_color::Paint::None, 0.0).into();
+            group
+        };
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        let fill = json!({"object": false, "stroke": false});
+        let object = json!({"fill": false, "stroke": false});
+        let cases: [(&str, &Value, Make, usize); _] =
+            [("gradient", &fill, gradients, 60), ("pattern", &fill, patterns, 60), ("own fill", &object, own_paint, 199)];
+        for (name, params, make, past) in cases {
+            for (count, kept) in [(1, true), (past, false)] {
+                let case = format!("{name}, {count}");
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                let id = insert(&mut s, |d| {
+                    let mut group = make(d, count);
+                    group.extras_mut().wrap = Some(wrap);
+                    group
+                });
+                let units = wrap_outline_units(&node(&s, id));
+                assert!(units <= 800, "{case}: {units}");
+                run(&mut s, "select.set", json!({"ids": [id]}));
+                let made = run(&mut s, "object.expand", params.clone());
+                assert_eq!(wrap_outline_units(&node(&s, id)) <= 800, kept, "{case}");
+                assert_eq!(top_wraps(&s), [kept.then_some(wrap)], "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
+    /// Deleting a symbol expands its instances in the art of other symbols too. A group there loses a negative
+    /// offset when it then has too many pieces, unless it clips to where its members overlap.
+    #[test]
+    fn deleting_a_symbol_drops_a_negative_offset_of_a_group_in_another_symbol() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for (count, overlap, kept) in [(1, false, true), (101, false, false), (101, true, true)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            insert(&mut s, |d| {
+                let parts = [(); 2].map(|()| std::sync::Arc::new(filled(d, count)));
+                let art = Node::group(d.alloc_id(), parts.to_vec());
+                let inner = instance_of(d, art);
+                let mut outer = Node::group(d.alloc_id(), vec![std::sync::Arc::new(filled(d, 1)), std::sync::Arc::new(inner)]);
+                outer.extras_mut().wrap = Some(wrap);
+                if overlap {
+                    outer.extras_mut().clip_intersect = true;
+                    let children = vec![std::sync::Arc::new(outer), std::sync::Arc::new(filled(d, 1))];
+                    outer = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+                }
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Outer".into(), dynamic: false, art: std::sync::Arc::new(outer) });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: craft_geom::Affine::IDENTITY })
+            });
+            let made = run(&mut s, "symbol.delete", json!({"name": "Big"}));
+            let symbols = &s.doc().unwrap().doc.symbols;
+            let outer = &symbols.iter().find(|symbol| symbol.name == "Outer").unwrap().art;
+            let wrapped = outer.clipping_path().unwrap_or(outer);
+            assert_eq!(wrap_outline_units(wrapped) > 800, count > 1);
+            assert_eq!(wrapped.extras().wrap, kept.then_some(wrap), "{count}, overlap {overlap}");
+            assert_warns(&made, !kept, &format!("{count}, overlap {overlap}"));
+        }
+    }
+
+    /// Break Link gives the objects that share options in a symbol the instance's instead. One of them with too
+    /// many pieces to join for a negative offset keeps its own, and the command warns.
+    #[test]
+    fn a_wrap_object_in_a_symbol_keeps_its_options_when_it_cannot_follow_those_of_the_instance() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for (count, taken) in [(1, true), (101, false)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let id = insert(&mut s, |d| {
+                let parts = [(); 2].map(|()| std::sync::Arc::new(filled(d, count)));
+                let mut pieces = Node::group(d.alloc_id(), parts.to_vec());
+                let mut single = filled(d, 1);
+                pieces.extras_mut().wrap = Some(NEAR);
+                single.extras_mut().wrap = Some(NEAR);
+                let art = Node::group(d.alloc_id(), vec![std::sync::Arc::new(pieces), std::sync::Arc::new(single)]);
+                instance_of(d, art)
+            });
+            run(&mut s, "object.textWrap.make", json!({"ids": [id], "offset": wrap.offset}));
+            run(&mut s, "select.set", json!({"ids": [id]}));
+            let made = run(&mut s, "symbol.breakLink", json!({}));
+            let top = s.doc().unwrap().doc.layers[0].children().unwrap()[0].clone();
+            let found: Vec<TextWrap> = wraps(&top).into_iter().map(|(wrap, _)| wrap).collect();
+            assert_eq!(found, [if taken { wrap } else { NEAR }, wrap], "{count}");
+            assert_warns(&made, !taken, &format!("{count}"));
+        }
+    }
+
+    /// The options stay on a clipping path that clips to where its members overlap, however many pieces its
+    /// members have: type wraps around that one area.
+    #[test]
+    fn an_overlap_clipping_path_keeps_a_negative_offset_with_many_pieces() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for (marked, expected) in [(true, Some(wrap)), (false, None)] {
+            let mut d = Document::new(600.0, 600.0);
+            let members = [(); 2].map(|()| std::sync::Arc::new(filled(&mut d, 1)));
+            let mut path = Node::group(d.alloc_id(), members.to_vec());
+            path.extras_mut().wrap = Some(wrap);
+            path.extras_mut().clip_intersect = marked;
+            let id = path.id;
+            let art = std::sync::Arc::new(filled(&mut d, 1));
+            let mut clip = Node::group(d.alloc_id(), vec![std::sync::Arc::new(path), art]);
+            if let NodeKind::Group { clip, .. } = &mut clip.kind {
+                *clip = true;
+            }
+            let layer = d.default_layer();
+            d.insert(layer, 0, clip).unwrap();
+            let before = d.clone();
+            let many = [(); 2].map(|()| std::sync::Arc::new(filled(&mut d, 101)));
+            *d.node_mut(id).unwrap().children_mut().unwrap() = many.to_vec();
+            let dropped = drop_unjoined_wraps(&before, &mut d, &[id]);
+            assert_eq!(dropped, if marked { vec![] } else { vec![id] });
+            assert_eq!(d.node(id).unwrap().extras().wrap, expected, "{marked}");
+        }
+    }
+
+    /// The group around a Global Edit member loses a negative offset with the group around the expanded member.
+    #[test]
+    fn groups_around_global_edit_members_drop_a_negative_offset_together() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for (count, kept) in [(1, true), (60, false)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let members = [(); 2].map(|()| {
+                let id = insert(&mut s, |d| four_fills(d, count));
+                let other = rectangle(&mut s, [500, 500, 20, 20], "#336699", false, None);
+                run(&mut s, "select.set", json!({"ids": [id, other]}));
+                let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+                run(&mut s, "object.textWrap.make", json!({"ids": [group], "offset": wrap.offset}));
+                (group, id)
+            });
+            run(&mut s, "select.set", json!({"ids": [members[0].0]}));
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{count}");
+            run(&mut s, "select.set", json!({"ids": [members[0].1]}));
+            let made = run(&mut s, "effect.expandAppearance", json!({"ids": [members[0].1]}));
+            let pieces = members.map(|(_, id)| node(&s, id).children().map_or(0, Vec::len));
+            assert_eq!(pieces, [4, 4], "{count}: both members are expanded");
+            assert_eq!(top_wraps(&s), [kept.then_some(wrap); 2], "{count}");
+            assert_warns(&made, !kept, &format!("{count}"));
+        }
+    }
+
+    /// Flatten Transparency of a Repeat, or of type that is a source of one, replaces the Repeat with its
+    /// copies when it outlines the type. The copies are in a group with the options of the Repeat, unless
+    /// wrapping the type below around all their outlines is too much work.
+    #[test]
+    fn a_flattened_repeat_drops_a_text_wrap_past_the_work_limit() {
+        for (limit, kept, whole) in [(MAX_WRAP_WORK, true, false), (60, false, false), (MAX_WRAP_WORK, true, true), (60, false, true)] {
+            let case = format!("{limit}, the whole Repeat {whole}");
+            let (mut s, _) = page();
+            let source = run(&mut s, "text.create", json!({"x": 20, "y": 120, "text": "a", "size": 12}))["id"].as_u64().unwrap();
+            let repeat = s
+                .edit("Add", |d, _| {
+                    let source = d.remove(NodeId(source))?;
+                    let spec = vectorcraft_doc::RepeatSpec::grid(vec![std::sync::Arc::new(filled(d, 10)), source], 5.0, 5.0);
+                    let mut repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+                    repeat.extras_mut().wrap = Some(NEAR);
+                    let layer = d.default_layer();
+                    Ok(d.insert(layer, usize::MAX, repeat)?.0)
+                })
+                .unwrap();
+            let made = {
+                let _limit = FitLimit::set(limit);
+                let id = if whole { repeat } else { source };
+                run(&mut s, "object.flattenTransparency", json!({"ids": [id], "textToOutlines": true}))
+            };
+            let group = node(&s, repeat);
+            assert!(matches!(group.kind, NodeKind::Group { .. }), "{case}");
+            assert_eq!(group.extras().wrap, kept.then_some(NEAR), "{case}");
+            assert_warns(&made, !kept, &case);
+        }
+    }
+
+    #[test]
+    fn covered_paths_go_with_wrap_options_dropped_inside_an_expanded_repeat() {
+        let (s, t) = page();
+        let mut before = Document::clone(&s.doc().unwrap().doc);
+        let (layer, at, _) = before.position(NodeId(t)).unwrap();
+        let [repeat, source] = [(); 2].map(|()| before.alloc_id());
+        let spec = vectorcraft_doc::RepeatSpec::grid(vec![square(source.0, None).into()], 5.0, 5.0);
+        before.insert(layer, at + 1, Node::new(repeat, NodeKind::Repeat(spec))).unwrap();
+
+        for (limit, kept) in [(MAX_WRAP_WORK, true), (0, false)] {
+            let mut d = before.clone();
+            let [covered, other, wrapped] = [(); 3].map(|()| d.alloc_id());
+            let mut around = group(Some(NEAR), vec![square(covered.0, None), square(other.0, None)]);
+            around.id = wrapped;
+            d.remove(repeat).unwrap();
+            d.insert(layer, at + 1, Node::group(repeat, vec![around.into()])).unwrap();
+
+            let _limit = FitLimit::set(limit);
+            let (_, dropped) = with_dropped(|| fit_flattened_wraps(&before, &mut d, &[wrapped], &HashSet::from([covered]))).unwrap();
+            assert_eq!(dropped, !kept);
+            assert_eq!(d.node(wrapped).unwrap().extras().wrap, kept.then_some(NEAR));
+            assert_eq!(d.node(covered).is_some(), kept);
+            assert!(d.node(other).is_some());
         }
     }
 

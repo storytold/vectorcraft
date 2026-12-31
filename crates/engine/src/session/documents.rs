@@ -2,8 +2,10 @@ use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Node, NodeId, TextObject, TextRun};
+use vectorcraft_doc::{ChangedMasks, Node, NodeId, TextObject, TextRun};
 use vectorcraft_render::effects::{stroke, whole_geometry_work};
+
+use crate::action_art::document_of;
 
 use super::{
     Arc, Clipboard, Color, CommandInfo, DocState, Document, DrawMode, EngineError, GradientPaint, Journal, NodeKind, PaintDefaults, Prefs, Result,
@@ -126,6 +128,7 @@ impl Session {
             copies: 0,
             clipboard_copied: false,
             clipboard_metafile: false,
+            region_paper: vectorcraft_pdf::Media::Letter,
             journal: Journal::default(),
             history_budget: crate::default_history_budget(),
             histories_seen: None,
@@ -136,6 +139,7 @@ impl Session {
             stop_pick: None,
             freeform_point_pick: None,
             held_input: Default::default(),
+            held_hover: None,
             input_count: 0,
             edit_started_by: None,
             settling_tool_edit: false,
@@ -159,6 +163,8 @@ impl Session {
             suppress_step_subject: false,
             replaying: false,
             drawn_by_hand: false,
+            updating_changed_links: false,
+            preview_effect_origins: Vec::new(),
             shape_drawn: false,
             prefs_resets: Vec::new(),
             setter: vectorcraft_doc::process_setting::Setter::unique(),
@@ -303,6 +309,7 @@ impl Session {
             port_marks: Default::default(),
             font_search: None,
             font_reflow_selection_lost: HashSet::new(),
+            type_wrap_warnings: HashMap::new(),
             link_search: None,
             search_rules: None,
             deferred_overlay_cache: None,
@@ -750,13 +757,11 @@ impl Session {
         // With the fonts and wrap shapes settled, type that keeps its file's lines can tell which
         // composer finds them, for when an edit lays it out again.
         let mut from_file = |t: &TextObject| t.source_lines.is_some();
-        for tree in text_trees_mut(doc) {
-            each_text_where(tree, &mut from_file, &mut |t| {
-                if vectorcraft_text::take_source_composer(vectorcraft_text::FontDb::global(), t) {
-                    cmd::typecmd::refresh_bounds_for_first_frame(t);
-                }
-            });
-        }
+        each_text_in_trees(text_trees_mut(doc), &mut from_file, &mut |t| {
+            if vectorcraft_text::take_source_composer(vectorcraft_text::FontDb::global(), t) {
+                cmd::typecmd::refresh_bounds_for_first_frame(t);
+            }
+        });
         warnings
     }
 
@@ -770,12 +775,10 @@ impl Session {
         // Inline graphics in text take their size from their symbols' art (not saved either).
         doc.resolve_inline_art();
         let mut uncached = |t: &TextObject| t.cached_bounds.is_none();
-        for tree in text_trees_mut(doc) {
-            if fonts_loaded {
-                remeasure_tree(tree);
-            } else {
-                each_text_where(tree, &mut uncached, &mut cmd::typecmd::refresh_bounds_for_first_frame);
-            }
+        if fonts_loaded {
+            remeasure_trees(text_trees_mut(doc));
+        } else {
+            each_text_in_trees(text_trees_mut(doc), &mut uncached, &mut cmd::typecmd::refresh_bounds_for_first_frame);
         }
         // The symbols' type is measured now: the inline graphics showing those symbols take their
         // art's measured size, a symbol's type before the type that shows that symbol inline.
@@ -929,6 +932,7 @@ impl Session {
         // forget pending warnings for documents that really closed.
         if self.batch_stash.is_none() {
             self.font_reflow_selection_lost.retain(|uid| self.docs.iter().any(|st| st.uid == *uid));
+            self.type_wrap_warnings.retain(|key, _| self.docs.iter().any(|st| document_of(st) == *key));
         }
         let (changed, waits, selection_lost) = self.poll_fonts_inner(true, remap_selection);
         self.note_font_reflow_selection_loss(selection_lost);
@@ -948,6 +952,14 @@ impl Session {
         let waits = self.poll_fonts();
         let selection_lost = self.active().map(|st| st.uid).is_some_and(|uid| self.font_reflow_selection_lost.remove(&uid));
         (waits, selection_lost.then_some(cmd::FONT_REFLOW_SELECTION_WARNING))
+    }
+
+    /// The warning, given once, that area type of the active document kept the wrap shapes it had when its
+    /// type was last measured in changed fonts, for the window's status bar and the replies of commands
+    /// that change the fonts.
+    pub fn take_type_wrap_warning(&mut self) -> Option<&'static str> {
+        let key = document_of(self.active()?);
+        self.type_wrap_warnings.remove(&key)
     }
 
     /// [`Session::poll_fonts`] without telling the active tool → (whether the type of the
@@ -1006,7 +1018,16 @@ impl Session {
             let Some(st) = self.docs.get_mut(index) else { continue };
             let kept = st.doc.clone();
             match crate::guard::catch_panic(|| measure_document(st, now)) {
-                Ok(changed) => active_changed |= changed && self.active == Some(index),
+                Ok((changed, warning)) => {
+                    active_changed |= changed && self.active == Some(index);
+                    let key = document_of(st);
+                    if let Some(warning) = warning {
+                        self.type_wrap_warnings.insert(key, warning);
+                    } else if changed && self.type_wrap_warnings.contains_key(&key) && cmd::textwrap::wrapped_now(&st.doc) {
+                        // Other changed type says nothing of the shapes that the warning is about.
+                        self.type_wrap_warnings.remove(&key);
+                    }
+                }
                 Err(_) => st.measuring_failed(kept, now),
             }
             drop(lent);
@@ -1109,12 +1130,10 @@ impl Session {
         if back {
             let mut names = cmd::compositefonts::names_in_use(self);
             names.extend(doc.composite_fonts.iter().map(|f| f.name.to_lowercase()));
-            for tree in text_trees_mut(&mut doc) {
-                each_text_where(tree, &mut |t| t.cached_bounds.is_some() && sets_in_any(t, &names), &mut |t| {
-                    t.cached_bounds = None;
-                    t.cached_baselines.clear();
-                });
-            }
+            each_text_in_trees(text_trees_mut(&mut doc), &mut |t| t.cached_bounds.is_some() && sets_in_any(t, &names), &mut |t| {
+                t.cached_bounds = None;
+                t.cached_baselines.clear();
+            });
         } else {
             // Pending tool work (typing, a drag) belongs to the content being thrown away.
             self.reset_tool_for_doc_switch();
@@ -1242,6 +1261,7 @@ impl Session {
         if self.batch_stash.is_none() {
             self.forget_concept_jobs(uid);
             self.font_reflow_selection_lost.remove(&uid);
+            self.type_wrap_warnings.retain(|key, _| key.0 != uid);
         }
         // Fonts from the document's own files that another open document is drawn in stay with that one.
         cmd::documentfonts::hand_over(&mut self.docs, index);
@@ -1334,29 +1354,30 @@ fn threads_pack_changes_reach(doc: &Document, threads_wait: bool) -> Vec<NodeId>
 /// Measure the type of `st`'s document in the fonts and with the Language packs now
 /// ([`Session::poll_fonts`]) → whether it changed. Only the type whose measuring differs is
 /// replaced, with the nodes on the way to it; when none differs and no thread flows again, the
-/// document is left as it is, marked measured.
-fn measure_document(st: &mut DocState, now: u64) -> bool {
+/// document is left as it is, marked measured. Also the warning of [`measure_type`].
+fn measure_document(st: &mut DocState, now: u64) -> (bool, Option<&'static str>) {
     // Outside a command, or for a document in the back, the limit set is not this document's.
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
     // The canvas redraws type in the fonts now either way: a face may draw differently in the
     // same measurements.
     st.revision += 1;
-    let mut changed = false;
+    let (mut changed, mut warning) = (false, None);
     let threads_wait = st.threads_wait_for_packs;
-    st.change_unsaved(|doc| changed = measure_type(doc, threads_wait));
+    st.change_unsaved(|doc| (changed, warning) = measure_type(doc, threads_wait));
     let sampled_changed = refresh_repeaters(st, cmd::repeater::RenderInputs::Fonts).unwrap_or_else(|e| {
         log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
         false
     });
     st.threads_wait_for_packs = false;
     st.doc.type_measured.set(now);
-    changed || sampled_changed
+    (changed || sampled_changed, warning)
 }
 
 /// Measure the type of `doc` in the fonts and with the Language packs now, with the font names it
 /// still has as its file gave them looked up first ([`Document::unresolved_fonts`]) → whether it
-/// changed ([`measure_document`]). `threads_wait` as in [`threads_pack_changes_reach`].
-fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
+/// changed ([`measure_document`]), and the warning when area type keeps the wrap shapes it had because
+/// wrapping it again takes too much work. `threads_wait` as in [`threads_pack_changes_reach`].
+fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> (bool, Option<&'static str>) {
     let resolves = !doc.unresolved_fonts.is_empty() && !vectorcraft_text::FontDb::global().answers_without_installed();
     if resolves {
         resolve_fonts(Arc::make_mut(doc));
@@ -1379,7 +1400,7 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     }
     let flowing = threads_pack_changes_reach(doc, threads_wait);
     if trees.is_empty() && original.is_empty() && flowing.is_empty() {
-        return resolves;
+        return (resolves, None);
     }
     let before = doc.clone();
     let d = Arc::make_mut(doc);
@@ -1402,13 +1423,12 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     // wrap objects measured in that art. Then the graphs fit their designs at the size these have now.
     let stored = cmd::textwrap::refresh_stored_after_measurement(&before, d);
     let (_, fitted) = cmd::graph::refit_measured_designs(&before, d, cmd::textwrap::refresh_stored_after_measurement);
-    if let Some(warning) = stored.or(fitted) {
-        log::warn!("{warning}");
-    }
     // As after an edit: area type follows its wrap objects within the limit on the wrap work, threads
     // with a frame that changed flow again, and the symbol or opacity mask being edited takes what
     // its editing layer has now.
-    if let Some(warning) = cmd::textwrap::refresh_layers_after_measurement(&before, d) {
+    let layers = cmd::textwrap::refresh_layers_after_measurement(&before, d);
+    let warning = stored.or(fitted).or(layers);
+    if let Some(warning) = warning {
         log::warn!("{warning}");
     }
     // A thread flows again when a frame of it is another node than in `before`.
@@ -1447,7 +1467,7 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     if d.mask_edit.is_some() {
         cmd::maskedit::sync(d);
     }
-    true
+    (true, warning)
 }
 
 impl DocState {
@@ -1718,8 +1738,17 @@ fn sample_repeaters(
     Ok(Some(sampled))
 }
 
-/// Measure the type in tree `n` (opacity mask art included) in the fonts now → whether any of it
-/// measured differently. Only that type and the nodes on the way to it are copied.
+/// Measure the type in `trees` (opacity mask art included) in the fonts now. Only the type that measures
+/// differently and the nodes on the way to it are copied, and an opacity mask that objects share once.
+pub(crate) fn remeasure_trees<'a>(trees: impl IntoIterator<Item = &'a mut Arc<Node>>) {
+    let mut masks = ChangedMasks::default();
+    for tree in trees {
+        change_text(tree, &mut masks, &mut remeasured);
+    }
+}
+
+/// [`remeasure_trees`] for one tree → whether any of its type measured differently.
+#[cfg(test)]
 pub(crate) fn remeasure_tree(n: &mut Arc<Node>) -> bool {
     change_text(n, &mut ChangedMasks::default(), &mut remeasured)
 }
@@ -1737,44 +1766,41 @@ fn measured_again(t: &TextObject) -> TextObject {
     measured
 }
 
-/// The art of the opacity masks that [`change_text`] has changed, for all the trees of one pass: the
-/// objects that shared a mask share the changed one, so the pass makes one copy of it however many
-/// objects have it. By the address of the art before the change, which is kept here so that no other
-/// art gets that address; `None` for art the change left as it was.
-#[derive(Default)]
-struct ChangedMasks(HashMap<*const Node, (Arc<Node>, Option<Arc<Node>>)>);
-
-impl ChangedMasks {
-    /// `art` after `change` ([`change_text`]), `None` when that leaves it as it is.
-    fn changed(&mut self, art: &Arc<Node>, change: &mut dyn FnMut(&TextObject) -> Option<TextObject>) -> Option<Arc<Node>> {
-        let shared = Arc::strong_count(art) > 1;
-        if shared && let Some((_, made)) = self.0.get(&Arc::as_ptr(art)) {
-            return made.clone();
-        }
-        let mut made = art.clone();
-        let made = change_text(&mut made, self, change).then_some(made);
-        if shared {
-            self.0.insert(Arc::as_ptr(art), (art.clone(), made.clone()));
-        }
-        made
-    }
-}
-
 /// Give the type in tree `n` (opacity mask art included) what `change` makes of it, `None` for type that
 /// stays → whether any changed. Only that type and the nodes on the way to it are copied. `change` gives
 /// equal type the same result: it sees the type in a mask that objects share once.
 fn change_text(n: &mut Arc<Node>, masks: &mut ChangedMasks, change: &mut dyn FnMut(&TextObject) -> Option<TextObject>) -> bool {
-    let mut changed = false;
-    if let NodeKind::Text(t) = &n.kind
-        && let Some(new) = change(t)
-    {
+    change_nodes(n, masks, &mut |n| {
+        let NodeKind::Text(t) = &n.kind else { return false };
+        let Some(new) = change(t) else { return false };
         if let NodeKind::Text(t) = &mut Arc::make_mut(n).kind {
             **t = new;
         }
-        changed = true;
+        true
+    })
+}
+
+/// Run `act` on the type of `n` itself when `pick` picks it → whether it did.
+fn edit_text(n: &mut Arc<Node>, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) -> bool {
+    if !matches!(&n.kind, NodeKind::Text(t) if pick(t)) {
+        return false;
     }
+    if let NodeKind::Text(t) = &mut Arc::make_mut(n).kind {
+        act(t);
+    }
+    true
+}
+
+/// Run `change` on each object of tree `n` (opacity mask art included), which it changes alone and says
+/// whether it did → whether any changed. Only those objects and the nodes on the way to them are copied.
+/// `change` gives equal objects the same result: it sees the art of a mask that objects share once.
+fn change_nodes(n: &mut Arc<Node>, masks: &mut ChangedMasks, change: &mut dyn FnMut(&mut Arc<Node>) -> bool) -> bool {
+    let mut changed = change(n);
     let art = match n.extras().mask.as_deref() {
-        Some(mask) => masks.changed(&mask.art, change),
+        Some(mask) => masks.changed(&mask.art, |art, masks| {
+            let mut art = art.clone();
+            change_nodes(&mut art, masks, change).then_some(art)
+        }),
         None => None,
     };
     if let Some(art) = art {
@@ -1786,7 +1812,7 @@ fn change_text(n: &mut Arc<Node>, masks: &mut ChangedMasks, change: &mut dyn FnM
     let mut children = vec![];
     for (i, c) in n.children().into_iter().flatten().enumerate() {
         let mut c = c.clone();
-        if change_text(&mut c, masks, change) {
+        if change_nodes(&mut c, masks, change) {
             children.push((i, c));
         }
     }
@@ -1824,25 +1850,52 @@ pub(crate) fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool
 }
 
 /// Run `act` on the type in tree `n` (opacity mask art included) that `pick` picks. Only the nodes
-/// on the way to such type are copied.
+/// on the way to such type are copied. The type in an opacity mask that objects share is changed once.
 pub(crate) fn each_text_where(n: &mut Arc<Node>, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
-    if has_text_where(n, pick) {
-        each_text_in(Arc::make_mut(n), pick, act);
+    each_text_with(n, &mut ChangedMasks::default(), pick, act);
+}
+
+/// [`each_text_where`] for each of `trees`, whose objects go on sharing their opacity masks.
+pub(crate) fn each_text_in_trees<'a>(
+    trees: impl IntoIterator<Item = &'a mut Arc<Node>>,
+    pick: &mut dyn FnMut(&TextObject) -> bool,
+    act: &mut dyn FnMut(&mut TextObject),
+) {
+    let mut masks = ChangedMasks::default();
+    for tree in trees {
+        each_text_with(tree, &mut masks, pick, act);
     }
 }
 
-/// [`each_text_where`] for a node that is already the caller's to change.
-pub(crate) fn each_text_in(n: &mut Node, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
+/// [`each_text_where`] for one tree of a pass over several, with `masks` for all of them.
+pub(crate) fn each_text_with(
+    n: &mut Arc<Node>,
+    masks: &mut ChangedMasks,
+    pick: &mut dyn FnMut(&TextObject) -> bool,
+    act: &mut dyn FnMut(&mut TextObject),
+) {
+    change_nodes(n, masks, &mut |n| edit_text(n, pick, act));
+}
+
+/// [`each_text_with`] for a node that is already the caller's to change.
+pub(crate) fn each_text_in(n: &mut Node, masks: &mut ChangedMasks, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
     if let NodeKind::Text(t) = &mut n.kind
         && pick(t)
     {
         act(t);
     }
+    let mut change = |n: &mut Arc<Node>| edit_text(n, pick, act);
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
-        each_text_where(&mut m.art, pick, act);
+        let art = masks.changed(&m.art, |art, masks| {
+            let mut art = art.clone();
+            change_nodes(&mut art, masks, &mut change).then_some(art)
+        });
+        if let Some(art) = art {
+            m.art = art;
+        }
     }
     for c in n.children_mut().into_iter().flatten() {
-        each_text_where(c, pick, act);
+        change_nodes(c, masks, &mut change);
     }
 }
 
@@ -1879,5 +1932,34 @@ mod tests {
         for art in &after[1..] {
             assert!(Arc::ptr_eq(art, after[0]));
         }
+    }
+
+    /// Passes over the type of several objects change the type in an opacity mask that they share once, and
+    /// they go on sharing it.
+    #[test]
+    fn type_in_a_shared_opacity_mask_is_laid_out_once_for_all_its_objects() {
+        let text = TextObject::point(craft_geom::Point::ZERO, "Mask", Default::default());
+        let mask = vectorcraft_doc::OpacityMask::new(Node::new(NodeId(100), NodeKind::Text(Box::new(text))), true);
+        let masked = |id: u64| Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone())));
+        let art = |n: &Node| n.extras().mask.as_deref().unwrap().art.clone();
+        let measured = |n: &Node| has_text_where(n, &mut |t| t.cached_bounds.is_some());
+
+        let mut trees = [200, 201, 202].map(|id| Arc::new(masked(id)));
+        remeasure_trees(&mut trees);
+        assert_eq!([0, 1, 2].map(|i| (measured(&trees[i]), Arc::ptr_eq(&art(&trees[i]), &art(&trees[0])))), [(true, true); 3]);
+
+        let changes = std::cell::Cell::new(0);
+        let mut change = |t: &mut TextObject| {
+            t.cached_bounds = None;
+            changes.set(changes.get() + 1);
+        };
+        each_text_in_trees(&mut trees, &mut |_| true, &mut change);
+        assert_eq!([0, 1, 2].map(|i| (measured(&trees[i]), Arc::ptr_eq(&art(&trees[i]), &art(&trees[0])))), [(false, true); 3]);
+        let (mut nodes, mut masks) = ([200, 201, 202].map(masked), ChangedMasks::default());
+        for n in &mut nodes {
+            each_text_in(n, &mut masks, &mut |_| true, &mut change);
+        }
+        assert_eq!([1, 2].map(|i| Arc::ptr_eq(&art(&nodes[i]), &art(&nodes[0]))), [true; 2]);
+        assert_eq!(changes.get(), 2, "one change for each pass");
     }
 }

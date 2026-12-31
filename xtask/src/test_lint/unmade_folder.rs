@@ -19,7 +19,7 @@
 //! from an `include!`, whose `new` can make folders in it.
 
 use super::flow::{arguments, callables, path_start, plain_let, receiver, unborrowed};
-use super::{File, Hit, Rule, TestFn, calls_at, contains, literals_in, norm, unescape, words};
+use super::{File, Hit, Rule, TestFn, block_close, calls_at, contains, literals_in, norm, unescape, words};
 
 /// The commands that write the document to their `path`.
 const SAVES: &[&str] = &["document.save", "file.save", "file.saveAs", "file.saveAsTemplate", "file.saveCopy"];
@@ -41,8 +41,8 @@ fn test_hits(file: &File, t: &TestFn, own_save_makes: bool) -> Vec<Hit> {
     let m = &file.exec;
     // A `Folder` that the file defines, or takes from an `include!`, can make folders in itself.
     let own_folder = contains(m, b"struct Folder") || contains(m, b"include!");
-    let mut fresh = fresh_folders(m, t);
-    fresh.retain(|(_, made, _)| !(own_folder && made.ends_with("Folder::new")));
+    let mut fresh = fresh_folders(file, t);
+    fresh.retain(|folder| !(own_folder && folder.made.ends_with("Folder::new")));
     if fresh.is_empty() {
         return vec![];
     }
@@ -54,12 +54,14 @@ fn test_hits(file: &File, t: &TestFn, own_save_makes: bool) -> Vec<Hit> {
             let (start, end) = receiver(m, part);
             let base = norm(&m[start..end]);
             let base = base.strip_suffix(".path()").unwrap_or(&base);
-            // The last one of the name that is bound before the save.
-            let Some((_, _, bound)) = fresh.iter().rfind(|(name, _, bound)| *name == base && bound < at) else { continue };
+            let Some(own) = named_at(&fresh, base, *at) else { continue };
             let [(text, text_end)] = arguments(m, part)[..] else { continue };
-            let Some(path) = literal(file, text, text_end) else { continue };
-            let Some((folder, _)) = path.rsplit_once('/') else { continue };
-            if !can_be_made(file, &calls, &fresh, (*bound, *at), base, folder) {
+            let Some(path) = literal(file, text, text_end).filter(|path| !path.starts_with('/')) else { continue };
+            // The way to `doc/../art.txt` goes through `doc`. After the `..` it can be in another folder.
+            let folders = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+            let folder = plain_path(&folders.split('/').take_while(|part| *part != "..").collect::<Vec<_>>().join("/"));
+            // The test folder itself is there.
+            if !folder.is_empty() && !can_be_made(file, &calls, &fresh, own, *at, &folder) {
                 hits.push(file.hit(part, Rule::UnmadeFolder, &t.name, format!("nothing makes the folder `{folder}` in the test folder `{base}`")));
             }
         }
@@ -67,23 +69,54 @@ fn test_hits(file: &File, t: &TestFn, own_save_makes: bool) -> Vec<Hit> {
     hits
 }
 
-/// The locals of the test that hold a folder made by one of [`FRESH`], each with the path of the call that
-/// made it and where its `let` ends.
-fn fresh_folders(m: &[u8], t: &TestFn) -> Vec<(String, String, usize)> {
+/// A local of a test that holds a folder made by one of [`FRESH`].
+struct Fresh {
+    name: String,
+    /// The path of the call that made it.
+    made: String,
+    /// Where its `let` ends, and where the block around it does.
+    scope: (usize, usize),
+    /// What `temp_dir` got. A later call in the process with the same tag gives the same folder, with what is in it.
+    tag: Option<String>,
+}
+
+impl Fresh {
+    /// Whether the two are one folder.
+    fn is(&self, other: &Self) -> bool {
+        self.scope == other.scope || self.tag.is_some() && self.tag == other.tag
+    }
+}
+
+/// The last folder of the name that is bound before `at`, in a block that is still open there.
+fn named_at<'a>(fresh: &'a [Fresh], name: &str, at: usize) -> Option<&'a Fresh> {
+    fresh.iter().rfind(|folder| folder.name == name && folder.scope.0 < at && at < folder.scope.1)
+}
+
+/// The path without its empty parts and those that are `.`.
+fn plain_path(path: &str) -> String {
+    path.split('/').filter(|part| !matches!(*part, "" | ".")).collect::<Vec<_>>().join("/")
+}
+
+/// The locals of the test that hold a folder made by one of [`FRESH`].
+fn fresh_folders(file: &File, t: &TestFn) -> Vec<Fresh> {
+    let m = &file.exec;
     let mut found = vec![];
-    for (name, (from, to)) in words(m, b"let", t.open, t.close).into_iter().filter_map(|at| plain_let(m, at)) {
+    for (at, (name, (from, to))) in words(m, b"let", t.open, t.close).into_iter().filter_map(|at| Some((at, plain_let(m, at)?))) {
         let calls = calls_at(m, from, to);
         // The folder itself, and not a part of it: `Folder::new("x").file("doc")`.
         if calls.iter().any(|(_, name, _)| matches!(name.as_str(), "file" | "join")) {
             continue;
         }
         // The system's temporary folder is shared. The testkit's `temp_dir` takes a name.
-        let paths = calls
+        let mut paths = calls
             .iter()
             .filter(|(at, name, method)| !method && (name != "temp_dir" || !arguments(m, *at).is_empty()))
-            .map(|(at, name, _)| norm(&m[path_start(m, *at)..*at]) + name);
-        if let Some(made) = paths.into_iter().find(|path| FRESH.iter().any(|fresh| path.ends_with(fresh))) {
-            found.push((name, made, to));
+            .map(|(at, name, _)| (*at, norm(&m[path_start(m, *at)..*at]) + name));
+        if let Some((call, made)) = paths.find(|(_, path)| FRESH.iter().any(|fresh| path.ends_with(fresh))) {
+            let tag = arguments(m, call).first().copied().filter(|_| made.ends_with("temp_dir"));
+            // As written, with the spaces in a text.
+            let tag = tag.map(|(from, to)| String::from_utf8_lossy(file.src[from..to].trim_ascii()).into_owned());
+            found.push(Fresh { name, made, scope: (to, block_close(m, at)), tag });
         }
     }
     found
@@ -114,26 +147,26 @@ fn literal(file: &File, from: usize, to: usize) -> Option<String> {
     literals_in(file.src, &file.exec, from, to).first().map(|text| unescape(&String::from_utf8_lossy(text)))
 }
 
-/// Whether the code in `from..to` can have made `folder` in the test folder `base`: it names the folder or a
-/// path in it, it gives `base` to a function, or it makes a folder whose path could be in `base`.
-fn can_be_made(
-    file: &File,
-    calls: &[(usize, String, bool)],
-    fresh: &[(String, String, usize)],
-    (from, to): (usize, usize),
-    base: &str,
-    folder: &str,
-) -> bool {
+/// Whether the code before `to` can have made `folder` in the test folder `own`: it names the folder or a path in it,
+/// it gives the test folder to a function, or it makes a folder whose path could be in it.
+fn can_be_made(file: &File, calls: &[(usize, String, bool)], fresh: &[Fresh], own: &Fresh, to: usize, folder: &str) -> bool {
     let m = &file.exec;
+    let from = fresh.iter().find(|other| other.is(own)).map_or(own.scope.0, |first| first.scope.0);
     let named = |from, to| {
         literals_in(file.src, m, from, to).iter().any(|text| {
-            let text = String::from_utf8_lossy(text);
+            let text = plain_path(&String::from_utf8_lossy(text));
             text.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         })
     };
-    let is_base = |arg: &str| {
-        let arg = arg.trim_start_matches('&');
-        arg == base || arg.strip_prefix(base).is_some_and(|rest| matches!(rest, ".path()" | ".clone()" | ".to_path_buf()" | ".as_path()"))
+    // The local that a path starts with, and the rest of the path.
+    let split = |path: &str| {
+        let end = path.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(path.len());
+        (path[..end].to_owned(), path[end..].to_owned())
+    };
+    let is_own = |name: &str, at: usize| named_at(fresh, name, at).map_or(name == own.name, |folder| folder.is(own));
+    let is_base = |arg: &str, at: usize| {
+        let (root, rest) = split(arg.trim_start_matches('&'));
+        is_own(&root, at) && matches!(rest.as_str(), "" | ".path()" | ".clone()" | ".to_path_buf()" | ".as_path()")
     };
     let mut text_from = from;
     for (at, name, _) in calls.iter().filter(|(at, _, _)| (from..to).contains(at)) {
@@ -145,9 +178,8 @@ fn can_be_made(
             && let Some(&span) = args.first()
         {
             let (start, end) = unborrowed(m, span);
-            let path = norm(&m[start..end]);
-            let root = path.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or_default();
-            if root != base && fresh.iter().any(|(name, _, bound)| name == root && bound < at) {
+            let (root, rest) = split(&norm(&m[start..end]));
+            if !is_own(&root, *at) && named_at(fresh, &root, *at).is_some() {
                 // Even a matching folder name inside this path belongs to the other test folder.
                 if named(text_from, start) {
                     return true;
@@ -155,11 +187,11 @@ fn can_be_made(
                 text_from = end;
                 continue;
             }
-            let part = path.strip_prefix(base).map(|part| part.strip_prefix(".path()").unwrap_or(part));
-            if !matches!(part, Some(".file(\"\")" | ".join(\"\")")) {
+            let part = rest.strip_prefix(".path()").unwrap_or(&rest);
+            if !is_own(&root, *at) || !matches!(part, ".file(\"\")" | ".join(\"\")") {
                 return true;
             }
-        } else if args.iter().any(|&(from, to)| is_base(&norm(&m[from..to]))) {
+        } else if args.iter().any(|&(from, to)| is_base(&norm(&m[from..to]), *at)) {
             return true;
         }
     }
@@ -246,6 +278,41 @@ mod tests {
         let made = "let dir = Folder::new(\"a\");\nwrite(&dir.file(\"doc/a.png\"), &blue);\nlet dir = Folder::new(\"b\");\n";
         assert_eq!(in_test(&format!("{made}save(&mut s, &dir.file(\"doc/art.vectorcraft\"));")), 1);
         assert_eq!(in_test(&format!("{made}write(&dir.file(\"doc/a.png\"), &blue);\nsave(&mut s, &dir.file(\"doc/art.vectorcraft\"));")), 0);
+        // One in a block that has ended is another folder.
+        let inner = "let dir = Folder::new(\"a\");\nMADE{\n    let dir = Folder::new(\"b\");\n    other(1);\n}\nsave(&mut s, &dir.file(\"doc/art.vectorcraft\"));";
+        assert_eq!(in_test(&inner.replace("MADE", "write(&dir.file(\"doc/a.png\"), &blue);\n")), 0);
+        assert_eq!(in_test(&inner.replace("MADE", "")), 1);
+    }
+
+    /// The `temp_dir` of the testkit gives one folder for one tag.
+    #[test]
+    fn a_folder_with_the_same_tag_keeps_what_is_in_it() {
+        for (first, second, count) in [("\"a\"", "\"a\"", 0), ("TAG", "TAG", 0), ("\"a\"", "\"b\"", 1), ("\"a b\"", "\"ab\"", 1)] {
+            for name in ["dir", "again"] {
+                let body = format!(
+                    "let dir = temp_dir({first});\nstd::fs::create_dir(dir.join(\"doc\")).unwrap();\nlet {name} = temp_dir({second});\n\
+                     std::fs::write({name}.join(\"doc/a.txt\"), b\"a\").unwrap();"
+                );
+                assert_eq!(in_test(&body), count, "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_that_names_no_folder_is_left_out_of_the_path() {
+        for (path, made, count) in [
+            ("./art.txt", "", 0),
+            (".//art.txt", "", 0),
+            ("/doc/art.txt", "", 0),
+            ("../doc/art.txt", "", 0),
+            ("./doc/art.txt", "", 1),
+            ("doc/../art.txt", "", 1),
+            ("doc/./art.txt", "std::fs::create_dir(dir.join(\"doc\")).unwrap();\n", 0),
+            ("doc/art.txt", "std::fs::create_dir(dir.join(\"./doc\")).unwrap();\n", 0),
+        ] {
+            let body = format!("let dir = TempDir::new(\"ahead\");\n{made}std::fs::write(dir.join(\"{path}\"), b\"a\").unwrap();");
+            assert_eq!(in_test(&body), count, "{body}");
+        }
     }
 
     #[test]

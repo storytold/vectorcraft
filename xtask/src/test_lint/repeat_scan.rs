@@ -22,7 +22,7 @@
 use super::flow::{Span, arguments, receiver};
 use super::loops::{checked_open, is_word};
 use super::name_scan::{GROWS, Scan, compares_name, scans, searched, text};
-use super::os_paths::grouping_paren;
+use super::os_paths::is_group;
 use super::{File, Hit, Rule, closure_body_start, closure_params_end, enclosing_open, is_ident, matching, skip_ws, statement_start, words};
 
 /// The ends of the names of lists of messages.
@@ -47,7 +47,13 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 /// the code that adds it, or a known one ends the pass.
 fn skips_repeats(m: &[u8], at: usize, name: &str, scan: &Scan) -> bool {
     let (from, to) = receiver(m, at);
-    let negated = m[..from].trim_ascii_end().ends_with(b"!");
+    let mut negated = m[..from].trim_ascii_end().ends_with(b"!");
+    // `!(list.contains(&item))`, `!(list.contains(&item) || full)`.
+    let mut inside = from;
+    while let Some(group) = enclosing_open(m, inside).filter(|&open| is_group(m, open)) {
+        negated ^= m[..group].trim_ascii_end().ends_with(b"!");
+        inside = group;
+    }
     let new = negated != (name == "all");
     let Some(ends) = ending_block(m, from, to) else { return new };
     // `if !ids.contains(&id) { continue; }` keeps the known ones, and a block that adds the item itself
@@ -61,7 +67,7 @@ fn skips_repeats(m: &[u8], at: usize, name: &str, scan: &Scan) -> bool {
 fn ending_block(m: &[u8], from: usize, to: usize) -> Option<Span> {
     let mut around = enclosing_open(m, from);
     let mut open = to;
-    while let Some(group) = around.filter(|&at| m[at] == b'(' && grouping_paren(m, at)) {
+    while let Some(group) = around.filter(|&at| is_group(m, at)) {
         open = matching(m, group)? + 1;
         around = enclosing_open(m, group);
     }
@@ -123,6 +129,11 @@ mod tests {
             ("for i in items {\n    if out.iter().any(|o| o.id == i.id) {\n        skipped += 1;\n        continue;\n    }\n    out.push(i);\n}", 3),
             ("for i in items {\n    if i.hidden || self.ids.contains(&i.id) {\n        continue\n    }\n    self.ids.push(i.id);\n}", 3),
             ("for i in items {\n    if (i.hidden || ids.contains(&i.id)) && !force {\n        continue;\n    }\n    ids.push(i.id);\n}", 3),
+            // Parentheses after the `!` and in front of it.
+            ("for i in items {\n    if !(ids.contains(&i.id)) {\n        ids.push(i.id);\n    }\n}", 3),
+            ("for i in items {\n    if (!ids.contains(&i.id)) {\n        ids.push(i.id);\n    }\n}", 3),
+            ("for i in items {\n    if !(i.hidden || (ids.contains(&i.id))) {\n        ids.push(i.id);\n    }\n}", 3),
+            ("for i in items {\n    if !(!ids.contains(&i.id)) {\n        continue;\n    }\n    ids.push(i.id);\n}", 3),
             // The braces of a pattern in the condition.
             ("for i in items {\n    if let Item::Path { id, .. } = i && ids.contains(id) {\n        continue;\n    }\n    ids.push(i.id());\n}", 3),
             // A new item is added and ends the pass.
@@ -162,7 +173,9 @@ mod tests {
             "for i in items {\n    if check((i.hidden || ids.contains(&i.id))) && !force {\n        continue;\n    }\n    ids.push(i.id);\n}",
             "for i in items {\n    if check(|| (i.hidden || ids.contains(&i.id))) && !force {\n        continue;\n    }\n    ids.push(i.id);\n}",
             "for i in items {\n    if out.iter().all(|o| o.id == i.id) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !(!ids.contains(&i.id)) {\n        repeats += 1;\n    }\n    ids.push(i.id);\n}",
             // Only a known item is added.
+            "for i in items {\n    if !(ids.contains(&i.id)) {\n        continue;\n    }\n    ids.push(i.id);\n}",
             "for i in items {\n    if !ids.contains(&i.id) {\n        continue;\n    }\n    ids.push(i.id);\n}",
         ] {
             assert_eq!(lines_of(body), Vec::<usize>::new(), "{body}");

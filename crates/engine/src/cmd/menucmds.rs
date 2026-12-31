@@ -12,8 +12,8 @@ use vectorcraft_doc::hit::{drawn_document, drawn_transform, drawn_transforms};
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::text::wrap_outline_units;
-use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RepeaterExtent, Scaling};
-pub(crate) use vectorcraft_flatten::art::{MAX_PIXELS, isolated_doc, unique_key};
+use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RepeaterExtent, Scaling, TransformedMasks};
+pub(crate) use vectorcraft_flatten::art::{MAX_PIXELS, isolated_doc, isolated_objects, unique_key};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
@@ -22,7 +22,7 @@ use super::newdoc::{side_error, side_in_range};
 use super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, pieces_keep};
 use super::{
     CommandSpec, EngineError, MaskPixels, Result, Session, at_least, bad, bool_or, check_numbers, check_switches, cmd, f64_or, f64_req, fileio,
-    find_command, has_doc, has_selected_member, has_selection, in_range, number_at_least, number_or, param_in, switch_or,
+    has_doc, has_selected_member, has_selection, in_range, number_at_least, number_or, param_in, switch_or,
 };
 
 /// Session-level (not saved) state owned by the menu commands.
@@ -223,8 +223,9 @@ pub(crate) fn whole_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<
 
 /// Run a command's implementation without the enablement check or journaling. A command with a
 /// parameter schema runs with its params checked ([`super::run_checked`]).
+#[cfg(test)]
 pub(crate) fn run_raw(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
-    let c = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
+    let c = super::find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
     super::run_checked(s, c, p)
 }
 
@@ -824,6 +825,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             if tiles_only { drawn_transforms(d, targets.iter().copied()).into_iter().collect() } else { HashMap::new() };
         let corners = d.corner_placements(targets.iter().copied().filter(|_| objects));
         let mut moves = vec![];
+        let mut masks = TransformedMasks::default();
         for ((id, b), own) in targets.iter().zip(boxes).zip(own) {
             let Some(b) = b else { continue };
             let own = own.unwrap_or(b);
@@ -874,7 +876,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 if let Some(placement) = corners.get(id) {
                     n.start_corner_axes(*placement, Some((m, sc.repeater_extent)));
                 }
-                super::object::transform_node(n, m, sc, objects);
+                super::object::transform_node(n, m, sc, objects, &mut masks);
                 if objects && stretch {
                     extent_targets.push(*id);
                 }
@@ -883,7 +885,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 }
             }
             if objects {
-                super::object::keep_compound_aligned(d, *id, sc);
+                super::object::keep_compound_aligned(d, *id, sc, &mut masks);
             }
         }
         if let Some(before) = before_extent {
@@ -1062,13 +1064,14 @@ pub(crate) fn rasterize_art(
     fine_images: bool,
     overprints: bool,
 ) -> Result<Rasterized> {
-    rasterize_art_showing(doc, nodes, None, p, cmd, inks, (fine_images, overprints))
+    rasterize_art_showing(doc, nodes, None, p, cmd, inks, (fine_images, overprints, false))
 }
 
 /// [`rasterize_art`] of `nodes`, using `shown` for the pixels when given. The image still uses `nodes`
 /// for its bounds and clipping outline. With `shown`, measuring the bounds may use incomplete effects
 /// ([`vectorcraft_render::effects::measuring_effects`]). The outline and pixels are still checked in an
-/// evaluation that requires whole effects.
+/// evaluation that requires whole effects. With `in_place`, `nodes` are objects of `doc` and knock each
+/// other out as the layers and groups around them say ([`isolated_objects`]).
 fn rasterize_art_showing(
     doc: &vectorcraft_doc::Document,
     nodes: Vec<Node>,
@@ -1076,7 +1079,7 @@ fn rasterize_art_showing(
     p: &Value,
     cmd: &str,
     inks: bool,
-    (fine_images, overprints): (bool, bool),
+    (fine_images, overprints, in_place): (bool, bool, bool),
 ) -> Result<Rasterized> {
     check_numbers(p, &["ppi"], cmd)?;
     let ppi = f64_or(p, "ppi", doc.raster_effects_ppi);
@@ -1213,7 +1216,7 @@ fn rasterize_art_showing(
         clip => (clip, None),
     };
     let nodes = shown.map_or(nodes, visible);
-    let mut tmp = isolated_doc(doc, nodes);
+    let mut tmp = if in_place { isolated_objects(doc, nodes) } else { isolated_doc(doc, nodes) };
     if let Some(rect) = clip_bounds {
         let children = tmp.layers.first_mut().and_then(|layer| Arc::make_mut(layer).children_mut()).map(std::mem::take).unwrap_or_default();
         let art = Node::group(tmp.alloc_id(), children);
@@ -1348,13 +1351,25 @@ const RASTERIZE_INCOMPLETE: &str = "Rasterize: a geometry effect could not be ap
 fn rasterize_whole_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Value, cmd: &str) -> Result<Rasterized> {
     use vectorcraft_render::effects;
 
-    if let Ok(image) = effects::try_whole_effects(|| rasterize_art(doc, nodes.clone(), p, cmd, true, false, false)) {
+    let draw = |nodes: Vec<Node>, shown: Option<Vec<Node>>| rasterize_art_showing(doc, nodes, shown, p, cmd, true, (false, false, true));
+    if let Ok(image) = effects::try_whole_effects(|| draw(nodes.clone(), None)) {
         return image;
     }
     let shown = super::flatten::shown_art(doc, &nodes);
-    effects::try_whole_effects(|| rasterize_art_showing(doc, nodes.clone(), Some(shown), p, cmd, true, (false, false)))
-        .map_err(|_| EngineError::Other(RASTERIZE_INCOMPLETE.into()))??;
-    rasterize_art(doc, nodes, p, cmd, true, false, false)
+    effects::try_whole_effects(|| draw(nodes.clone(), Some(shown))).map_err(|_| EngineError::Other(RASTERIZE_INCOMPLETE.into()))??;
+    draw(nodes, None)
+}
+
+/// The child of the innermost object or layer around all of `roots` that is, or holds, the first of them.
+fn under_common_holder(d: &vectorcraft_doc::Document, roots: &[NodeId]) -> Option<NodeId> {
+    let first = d.ancestry(*roots.first()?)?;
+    let mut shared = first.len().saturating_sub(1);
+    for id in roots {
+        let mut around = d.ancestry(*id)?;
+        around.pop();
+        shared = first.iter().zip(&around).take(shared).take_while(|(a, b)| a == b).count();
+    }
+    first.get(shared).copied()
 }
 
 /// Replace the source objects with their rendered image in the document.
@@ -1390,7 +1405,10 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
         // The image takes the place of the objects in text wrap when they share their options.
         let wrap_dropped = super::textwrap::share_wrap(d, &mut node, &roots);
         let image_id = image_in(&node);
-        let id = d.wrap(&roots, |_| node)?;
+        // The image holds the strokes and effects of the objects too. An envelope around only some of them
+        // maps from the box of what it holds then.
+        let held = under_common_holder(d, &roots);
+        let id = d.keep_envelope_sources(held.as_slice(), |d| d.wrap(&roots, |_| node))?;
         // Rasterized frames of threaded text leave their threads with the text they show.
         super::threads::leave_threads(d, &threaded);
         if given {
@@ -2519,12 +2537,13 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit_with_mesh_transforms("Rearrange Artboards", |d, _, record| {
         let on_area_before = super::object::on_drawing_area(d, &ids);
         let check_boards = !d.canvas.is_infinite();
+        let mut masks = TransformedMasks::default();
         for (id, dl) in &art {
             if let Some(n) = d.node_mut(*id) {
                 let xf = Affine::translate(*dl);
-                n.transform(xf, sc);
+                n.transform_with(xf, sc, &mut masks);
                 record(*id, xf, sc);
-                super::object::keep_pixel_aligned(n, sc);
+                super::object::keep_pixel_aligned_with(n, sc, &mut masks);
             }
         }
         super::object::ensure_stayed_on_drawing_area(d, &on_area_before)?;
