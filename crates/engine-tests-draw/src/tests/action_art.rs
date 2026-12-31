@@ -182,6 +182,27 @@ fn steps_that_name_new_art_in_their_own_params_play_on_the_art_of_the_run() {
     assert_eq!(bounds(&play, new).x0, bounds(&s, newest(&s)).x0);
 }
 
+/// The path whose edge a neighbor lies on is the one of the run too, so the neighbor follows the curve that bends.
+#[test]
+fn a_neighbor_on_the_edge_of_new_art_follows_the_edge_of_the_run() {
+    let (mut s, _) = seeded();
+    let steps = recorded(&mut s, |s| {
+        let mut make = |command: &str, params: Value| s.execute(command, &params).unwrap()["id"].as_u64();
+        let curve = make("path.create", json!({"d": "M100 100 C100 150 200 150 200 100"})).unwrap();
+        let line = make("path.create", json!({"d": "M150 137.5 L150 200"})).unwrap();
+        let handles = [(0, "out"), (1, "in")].map(|(anchor, which)| json!({"id": curve, "anchor": anchor, "which": which}));
+        let follow = json!([{"id": line, "onEdges": [[0, 0, curve, 0, 0]]}]);
+        make("path.moveHandles", json!({"handles": handles, "dx": 0, "dy": 40, "follow": follow}));
+    });
+    let end = |s: &Session| bounds(s, newest(s)).y0;
+    assert!((end(&s) - 167.5).abs() < 1e-6, "{}", end(&s));
+    let references = steps[picking(&steps)].1[PICKED_ART].as_object().unwrap();
+    assert!(references.contains_key("/follow/0/onEdges/0/2"), "{references:?}");
+    let (mut play, _) = other_document();
+    play.replay("command.batch", &batch(&steps)).unwrap();
+    assert!((end(&play) - 167.5).abs() < 1e-6, "{}", end(&play));
+}
+
 /// A dragged handle, a line that continues a path and a connector name their objects inside other
 /// params: playback acts on the ones of the run, not on the art with the recorded ids.
 #[test]

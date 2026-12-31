@@ -27,12 +27,20 @@ const LEGACY_MASK_KIND: &str = "opacity masks of text of an older format version
 thread_local! {
     /// The lines [`legacy_data_end`] has looked at on this thread: its work.
     static DATA_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The objects [`last_kept`] has looked at on this thread.
+    static KEPT_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`DATA_LINES`] of this thread.
 #[cfg(test)]
 pub(crate) fn legacy_data_lines() -> usize {
     DATA_LINES.get()
+}
+
+/// [`KEPT_LOOKS`] of this thread.
+#[cfg(test)]
+pub(crate) fn kept_looks() -> usize {
+    KEPT_LOOKS.get()
 }
 
 /// Is `f` such text's dictionary, or its art?
@@ -79,7 +87,25 @@ pub(super) fn legacy_data_end(rest: &[u8], section: Option<(&str, &str)>) -> usi
 
 /// The index of the last of `children` that isn't art left out ([`Reader::legacy_left_out`]).
 pub(super) fn last_kept(children: &[Node], left_out: &HashSet<NodeId>) -> Option<usize> {
-    children.iter().rposition(|n| !left_out.contains(&n.id))
+    children.iter().rposition(|n| {
+        #[cfg(test)]
+        KEPT_LOOKS.set(KEPT_LOOKS.get() + 1);
+        !left_out.contains(&n.id)
+    })
+}
+
+/// After objects at place `at` of `frame` left it: when that puts objects left out (`left_out`) side by
+/// side there, one of them stays, so that looking past those left out ([`last_kept`]) stays a short step.
+pub(super) fn join_left_out(frame: &mut Frame, at: usize, left_out: &HashSet<NodeId>) {
+    let Some(before) = at.checked_sub(1) else { return };
+    let is_left_out = |frame: &Frame, i: usize| frame.children.get(i).is_some_and(|n| left_out.contains(&n.id));
+    while is_left_out(frame, before) && is_left_out(frame, at) {
+        frame.children.remove(at);
+        frame.wraps.remove(at, at);
+        for clip in frame.clips.iter_mut().rev().take_while(|i| **i > at) {
+            *clip -= 1;
+        }
+    }
 }
 
 /// The index of the one object among `children` from `start` on, those left out not counted;

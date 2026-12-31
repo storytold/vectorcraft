@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use vectorcraft_color::cms;
 use vectorcraft_doc::Document;
-use vectorcraft_doc::placed_document::{reads_revision, unreadable_revision};
+use vectorcraft_doc::placed_document::{PlacedScan, reads_revision, unreadable_revision};
 use vectorcraft_engine::cancel::{self, CancelToken};
 use vectorcraft_engine::file_access::ScopeHandle;
 use vectorcraft_render::proof;
@@ -25,8 +25,8 @@ mod tests;
 pub(crate) struct PlateReads {
     /// At most one for each document. A canceled one stays until its job ends.
     running: Vec<Reading>,
-    /// The files asked for in each open document and whether each has been seen as read.
-    asked: HashMap<u64, HashMap<u64, bool>>,
+    /// The files asked for in each open document.
+    asked: HashMap<u64, HashMap<u64, Asked>>,
     /// The document last looked at, with its revision and [`files_revision`] then.
     seen: Option<(u64, u64, u64)>,
     /// The front document once its new read requests can be considered.
@@ -54,13 +54,28 @@ struct PlateLookup {
     catalog: Rc<proof::PlacedPlates>,
 }
 
+/// What is known of a file asked for.
+#[derive(Default)]
+struct Asked {
+    /// Whether it has been seen as read in full.
+    read: bool,
+    /// The most files, of it and those placed in it, that have been seen as read.
+    found: usize,
+    /// When its read left files out because of the limit on nested files: the revision of the document
+    /// read, and how many nested files came before it there.
+    cut: Option<(u64, usize)>,
+}
+
 struct Reading {
     document: u64,
+    /// The revision of the document that it reads the files of.
+    revision: u64,
     /// The files it reads.
     files: Vec<u64>,
     token: CancelToken,
-    /// The number of a file read in full, if any, and whether the placed-file cache revision changed.
-    brought: Receiver<(Option<u64>, bool)>,
+    /// The number of each file looked in, how its scan ended, and whether the placed-file cache revision
+    /// changed.
+    brought: Receiver<(u64, PlacedScan, bool)>,
 }
 
 impl PlateReads {
@@ -134,7 +149,7 @@ impl PlateReads {
         self.running.iter().any(|reading| reading.document == document && !reading.token.is_cancelled())
     }
 
-    /// Records files read in full, counts redraws, and removes readings that have ended.
+    /// Records how the files were read, counts redraws, and removes readings that have ended.
     /// Returns whether it counted a redraw.
     fn collect(&mut self) -> bool {
         let before = self.running.len();
@@ -143,11 +158,11 @@ impl PlateReads {
             let mut brought = false;
             let keep = loop {
                 match reading.brought.try_recv() {
-                    Ok((file, changed)) => {
-                        if let Some(file) = file
-                            && let Some(asked) = self.asked.get_mut(&reading.document).and_then(|asked| asked.get_mut(&file))
-                        {
-                            *asked = true;
+                    Ok((file, scan, changed)) => {
+                        if let Some(asked) = self.asked.get_mut(&reading.document).and_then(|asked| asked.get_mut(&file)) {
+                            asked.read |= scan.complete;
+                            asked.found = asked.found.max(scan.found);
+                            asked.cut = scan.limited.then_some((reading.revision, scan.after));
                         }
                         brought |= changed;
                     }
@@ -176,13 +191,30 @@ impl PlateReads {
         self.front = self.front.filter(|document| keep(*document));
     }
 
+    /// Forgets the unread files of `plates`, the list of `document`, that reading again can bring more of,
+    /// so that [`Self::ask`] asks for them again: those that the limit on nested files cut short, once an
+    /// edit leaves them more of it, and, when the document returns to the front, those of which more had
+    /// been read than is known now.
+    fn forget_readable(&mut self, document: u64, revision: u64, plates: &proof::PlacedPlates, shown_again: bool) {
+        let Some(asked) = self.asked.get_mut(&document) else { return };
+        for (file, scan) in plates.unread.iter().zip(&plates.unread_scans) {
+            let Some(known) = asked.get_mut(file) else { continue };
+            let freed = known.cut.is_some_and(|(read_at, after)| read_at != revision && scan.after < after);
+            let lost = shown_again && scan.found < known.found;
+            known.found = known.found.max(scan.found);
+            if freed || lost {
+                asked.remove(file);
+            }
+        }
+    }
+
     /// When a document returns to the front, ask again for previously read files that are now unread.
     /// Cancel and forget a running read if none of its files is unread. Wait for it to end before asking for more files.
     fn ask(&mut self, document: u64, unread: &[u64], shown_again: bool) -> Vec<u64> {
         let asked = self.asked.entry(document).or_default();
         let unread_files: HashSet<_> = unread.iter().copied().collect();
-        for (file, read) in asked.iter_mut() {
-            *read |= !unread_files.contains(file);
+        for (file, known) in asked.iter_mut() {
+            known.read |= !unread_files.contains(file);
         }
         if let Some(reading) = self.running.iter().find(|reading| reading.document == document) {
             if !reading.files.iter().any(|file| unread_files.contains(file)) {
@@ -196,14 +228,14 @@ impl PlateReads {
         // Keep a return pending while a read is running so its evicted files can be retried when the read ends.
         self.front = Some(document);
         if shown_again {
-            asked.retain(|_, read| !*read);
+            asked.retain(|_, known| !known.read);
         }
         unread
             .iter()
             .copied()
             .filter(|file| {
                 let Entry::Vacant(entry) = asked.entry(*file) else { return false };
-                entry.insert(false);
+                entry.insert(Asked::default());
                 true
             })
             .collect()
@@ -236,6 +268,8 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
     if app.plate_reads.seen == state {
         return;
     }
+    // The files of other documents that lose their inks here are asked for when those return to the front.
+    doc.trim_placed_scans();
     let plates = super::panel_plates(app, &doc, revision, true);
     if app.plate_reads.count_newly_read(document, revision, &plates, counted)
         && let Some(ctx) = &app.ui_ctx
@@ -248,13 +282,14 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
         // A switch away counts even when the new front document already has a read running.
         app.plate_reads.front = None;
     }
+    app.plate_reads.forget_readable(document, revision, &plates, shown_again);
     let files = app.plate_reads.ask(document, &plates.unread, shown_again);
     if files.is_empty() {
         return;
     }
     let (tx, brought) = channel();
     let token = CancelToken::new();
-    app.plate_reads.running.push(Reading { document, files: files.clone(), token: token.clone(), brought });
+    app.plate_reads.running.push(Reading { document, revision, files: files.clone(), token: token.clone(), brought });
     let scope = ScopeHandle::capture();
     let color = cms::active();
     let ctx = app.ui_ctx.clone();
@@ -263,13 +298,11 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
         Box::new(move || {
             let _ = vectorcraft_engine::guard::catch_panic(|| {
                 let mut previous = reads_revision();
-                let mut each = |id, complete: bool| {
+                let mut each = |id, scan: PlacedScan| {
                     let revision = reads_revision();
                     let changed = revision != previous;
                     previous = revision;
-                    if complete || changed {
-                        let _ = tx.send((complete.then_some(id), changed));
-                    }
+                    let _ = tx.send((id, scan, changed));
                     if changed && let Some(ctx) = &ctx {
                         ctx.request_repaint();
                     }

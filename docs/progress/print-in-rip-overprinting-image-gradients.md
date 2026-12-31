@@ -1,0 +1,3 @@
+# In-RIP Separations: overprinting freeform and contour gradients keep the inks below
+
+In-RIP Separations: a freeform or contour gradient set to overprint keeps the process inks below it where it has none of its own, as in Separations Preview. The page has one image for each process ink the gradient puts down, in that ink's Separation color space, without the pixels that have none of the ink (masked by color at PostScript Level 3, clipped at Level 2). One DeviceCMYK image, which these gradients had before, replaces all four process inks ([PostScript Language Reference](https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf), section 4.8.5). Gradients that do not overprint are still one image. Partly transparent pixels print over white, with a warning, as before.

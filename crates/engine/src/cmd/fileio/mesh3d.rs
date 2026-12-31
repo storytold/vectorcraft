@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::color::freeform::spread_scale;
 use vectorcraft_doc::color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, cancel};
-use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, MeshPaint, SolidMesh, SurfaceMap, SymbolArt, paths_reach, rendered};
+use vectorcraft_render::effects::{ColorMap, MappedGraphic, MeshGraphics, MeshPaint, SolidMesh, SurfaceMap, SymbolArt, paths_reach, rendered};
 
 mod library_materials;
 mod unrolled;
@@ -599,8 +599,8 @@ fn reaches(art: &Node, corners: &[Point], triangles: &[[u32; 3]], steps: &mut u6
 /// whose graphics, if it has any, draw nothing, and for a part with a library surface): the part's
 /// paint with its graphics drawn over it, flat and unshaded
 /// ([`vectorcraft_render::effects::mesh_graphics_art`]), over the bounds of the art points of its
-/// corners, `size` pixels along the longer side. Parts with the same paint,
-/// opacities, bounds and graphics on their face, whose symbols were read alike, share one picture. On
+/// corners, `size` pixels along the longer side. Parts with the same paint, opacities, bounds,
+/// color adjustments and graphics on their face, whose symbols were read alike, share one picture. On
 /// a side unrolled the paint is laid out as the side is ([`Layout`]), and the side has a picture of
 /// its own.
 /// `budget` counts what the pictures take, and every call of one export shares it
@@ -679,6 +679,7 @@ pub(crate) fn textures<'a, 'p>(
         let on_face: Vec<&MappedGraphic> = g.into_iter().flat_map(|g| g.graphics.iter().filter(|m| m.face == g.face)).collect();
         let map = g.and_then(mapped);
         let map_art = map.is_some();
+        let recolor = g.and_then(|g| g.recolor.clone());
         let (opacity, object) = g.map(|g| (g.opacity, g.object)).or(paint.map(|p| (p.opacity, p.object))).unwrap_or((1.0, 1.0));
         let colors = (part.color, opacity, object);
         let center = g.map_or(craft_geom::Point::ZERO, |g| g.center);
@@ -700,6 +701,7 @@ pub(crate) fn textures<'a, 'p>(
                 && d.center == center
                 && d.read == read
                 && d.map == map
+                && d.recolor == recolor
                 && d.graphics.iter().eq(on_face.iter().copied())
                 && d.paint.as_ref().map(|(p, fit, traced)| (p, *fit, traced.as_ref())) == paint
         };
@@ -716,7 +718,7 @@ pub(crate) fn textures<'a, 'p>(
             let made = face_picture(doc, &mut renderer, budget, (colors, paint, None, map_art), art, (frame, scale), (w, h))?;
             let graphics = on_face.into_iter().cloned().collect();
             let paint = paint.map(|(p, fit, traced)| (p.clone(), fit, traced.cloned()));
-            drawn.push(Drawn { colors, paint, frame, center, graphics, map, read, picture: made.clone() });
+            drawn.push(Drawn { colors, paint, frame, center, graphics, map, recolor, read, picture: made.clone() });
             made
         };
         match left {
@@ -1060,6 +1062,8 @@ struct Drawn {
     graphics: Vec<MappedGraphic>,
     /// The symbol Map Art maps onto the part's face ([`mapped`]).
     map: Option<(SurfaceMap, bool)>,
+    /// The object's color adjustments of the graphics or the map ([`MeshGraphics::recolor`]).
+    recolor: Option<Arc<ColorMap>>,
     /// Whether the symbol of each of `graphics`, or of `map`, was read ([`vectorcraft_render::effects::mesh_graphics_read`]).
     read: Vec<bool>,
     /// The PNG with its opacity map; `None` when nothing is drawn, or past the export's limits.

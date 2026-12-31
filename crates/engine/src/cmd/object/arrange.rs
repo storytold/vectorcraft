@@ -1,5 +1,6 @@
 use super::align::choice;
 use super::{Arc, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, json, object_param, ok, selected_roots};
+use crate::cmd::textwrap_results::{WRAPS_DROPPED, warn_dropped, with_dropped};
 
 pub(super) enum Arrange {
     Front,
@@ -88,32 +89,40 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
     }
     let placed = crate::cmd::intertwine::Placed::leaving(&st.doc, &ids, Some(layer));
     let left = crate::cmd::intertwine::groups_of(&st.doc, &ids);
-    let before = (!left.is_empty()).then(|| st.doc.clone());
-    s.edit("Send to Current Layer", |d, sel| {
-        d.keep_template_sources(&ids, |d| -> Result<()> {
-            let moved = d.remove_many(&ids)?;
-            let ch = d.children_mut(Some(layer))?;
-            let at = Node::guide_run_start(ch);
-            ch.splice(at..at, moved);
-            // Members sent out of an Intertwine group leave it as ordinary art.
-            crate::cmd::intertwine::settle_members(d, &placed, &left, before.as_deref())
-        })?;
-        sel.prune(d);
-        Ok(())
+    let before = crate::cmd::intertwine::Placed::needs_before(&placed, &left).then(|| Arc::clone(&st.doc));
+    let ((), wrap_dropped) = with_dropped(|| {
+        s.edit("Send to Current Layer", |d, sel| {
+            d.keep_template_sources(&ids, |d| -> Result<()> {
+                let moved = d.remove_many(&ids)?;
+                let ch = d.children_mut(Some(layer))?;
+                let at = Node::guide_run_start(ch);
+                ch.splice(at..at, moved);
+                // Members sent out of an Intertwine group leave it as ordinary art.
+                crate::cmd::intertwine::settle_members(d, &placed, &left)?.fit(before.as_deref(), d)
+            })?;
+            sel.prune(d);
+            Ok(())
+        })
     })?;
-    ok()
+    let mut reply = Value::Null;
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 pub(super) fn group(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
-    let gid = s.edit("Group", |d, sel| {
-        // The group goes where the topmost object was, which can be in an Intertwine group.
-        crate::cmd::intertwine::check_joining(d, &ids, "object.group")?;
-        let gid = group_nodes(d, &ids)?;
-        sel.set([gid]);
-        Ok(gid)
+    let (gid, wrap_dropped) = with_dropped(|| {
+        s.edit("Group", |d, sel| {
+            // The group goes where the topmost object was, which can be in an Intertwine group.
+            crate::cmd::intertwine::check_joining(d, &ids, "object.group")?;
+            let gid = crate::cmd::intertwine::joining_with_wraps_fitted(d, &ids, |d| group_nodes(d, &ids))?;
+            sel.set([gid]);
+            Ok(gid)
+        })
     })?;
-    Ok(json!({ "id": gid.0 }))
+    let mut reply = json!({ "id": gid.0 });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// `object.newGroup`: an empty group, or with `compound` an empty compound path, in a layer or a
@@ -246,12 +255,6 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
                 new_sel.push(c.id);
                 out.push(c);
             }
-            if let Some(parent) = d.parent_of(*id).and_then(|parent| d.node_mut(parent))
-                && let Some(bounds) = parent.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut())
-                && let Some(at) = bounds.paint.iter().position(|paint| paint == id)
-            {
-                bounds.paint.splice(at..=at, out.iter().map(|n| n.id));
-            }
             // The one object of a group used as a clipping path clips in its place.
             if let [only] = out.as_slice()
                 && clip_of(d, *id).is_some()
@@ -261,6 +264,8 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
             }
             ungrouped.push((*id, out));
         }
+        let left = ungrouped.iter().map(|(id, out): &(NodeId, Vec<Node>)| (*id, out.iter().map(|n| n.id).collect())).collect();
+        crate::cmd::addons::keep_clip_paint(d, &ids, &left);
         d.insert_beside(ungrouped, true)?;
         sel.set(new_sel);
         Ok(())
@@ -452,7 +457,23 @@ pub(super) fn show_all(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "count": ids.len() }))
 }
 
+/// The reply of `run`, with the Text Wrap warning when a Live Paint group that took the paths drawn in it
+/// ([`add_drawn_live_paint`]) lost its text wrap options.
+fn warning_of_drawn_paths(s: &mut Session, p: &Value, run: fn(&mut Session, &Value) -> Result<Value>) -> Result<Value> {
+    let (mut reply, wrap_dropped) = with_dropped(|| run(s, p))?;
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
+}
+
 pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
+    warning_of_drawn_paths(s, p, isolate_object)
+}
+
+pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
+    warning_of_drawn_paths(s, p, leave_isolation)
+}
+
+fn isolate_object(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", "object.isolate")?
         .or_else(|| s.active().and_then(|d| d.selection.objects.first().copied()))
         .or_else(|| {
@@ -529,21 +550,29 @@ pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
 /// in each Live Paint group that is `isolated` or holds it to that group, as `livePaint.merge` does,
 /// innermost group first, one undo step per group ([`crate::cmd::buildcmds::merge_drawn_in_isolation`]).
 /// A group that `next` is or is inside is skipped, since isolation stays in it. → the outermost group
-/// that paths were added to.
+/// that paths were added to. The groups done stay as they are when a later one fails, so the error then
+/// also says that they lost text wrap options.
 fn add_drawn_live_paint(s: &mut Session, isolated: NodeId, next: Option<NodeId>) -> Result<Option<NodeId>> {
     let d = &s.doc()?.doc;
     let stays = next.and_then(|n| d.ancestry(n)).unwrap_or_default();
     let left: Vec<NodeId> = crate::cmd::buildcmds::isolated_live_paints(d, isolated).into_iter().filter(|g| !stays.contains(g)).collect();
-    let mut added = None;
+    let (mut added, mut lost) = (None, false);
     for g in left {
-        if crate::cmd::buildcmds::merge_drawn_in_isolation(s, g)? {
-            added = Some(g);
+        match with_dropped(|| crate::cmd::buildcmds::merge_drawn_in_isolation(s, g)) {
+            Ok((merged, wrap_dropped)) => {
+                lost |= wrap_dropped;
+                if merged {
+                    added = Some(g);
+                }
+            }
+            Err(e) if lost => return Err(EngineError::Other(format!("{e}. {WRAPS_DROPPED}"))),
+            Err(e) => return Err(e),
         }
     }
     Ok(added)
 }
 
-pub(super) fn exit_isolation(s: &mut Session, p: &Value) -> Result<Value> {
+fn leave_isolation(s: &mut Session, p: &Value) -> Result<Value> {
     let key = "all";
     let all = match p.get(key) {
         None => false,

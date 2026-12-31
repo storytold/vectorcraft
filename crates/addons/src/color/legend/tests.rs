@@ -16,6 +16,7 @@ fn values_of_another_model_are_converted_through_the_profiles() {
     let defaults = Arc::new(cms::Cms::new(&cms::ColorSettings::default()).unwrap());
     cms::with_active(defaults, || {
         assert_eq!(line(blue, "cmyk"), "C=87 M=61 Y=19 K=0", "the default color settings, as docs/mcp.md gives them");
+        assert_eq!(line(Color::rgb8(255, 0, 0), "gray"), "K=49%", "the gray of the same L*, as in the Color panel");
     });
     let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() };
     let profiles = Arc::new(cms::Cms::new(&settings).unwrap());

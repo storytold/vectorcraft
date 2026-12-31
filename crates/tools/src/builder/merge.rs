@@ -79,7 +79,7 @@ pub fn merge_parts(doc: &Document, leaves: &[&Node], map: &BuilderMap, touched: 
         if covered && !how.painted {
             return None;
         }
-        clip_look(leaf, how.ends.into_iter().chain([po::interior_point(union)]).flatten())
+        clip_look(doc, leaf, how.ends.into_iter().chain([po::interior_point(union)]).flatten())
     });
     MergeParts { inputs, geometry, stroke_rests, style, place, clip_look }
 }
@@ -109,9 +109,9 @@ fn merge_place(doc: &Document, leaves: &[&Node], map: &BuilderMap, touched: &Tou
 
 /// The front-most filled path clip group `clip` shows at the first point of `at` that has one, else its
 /// front-most filled path, with the opacity of the groups around it in the clip group.
-fn clip_look(clip: &Node, at: impl Iterator<Item = Point>) -> Option<(NodeId, f32)> {
+fn clip_look(doc: &Document, clip: &Node, at: impl Iterator<Item = Point>) -> Option<(NodeId, f32)> {
     let mut shown = vec![];
-    shown_paths(clip, &mut shown);
+    shown_paths(doc, clip, &mut shown);
     shown.retain(|s| s.leaf.opacity * s.group_opacity > 0.0 && s.leaf.appearance.has_drawn_fill());
     let over = |q: Point| shown.iter().rev().find(|s| path_contains(&s.path, s.rule, q));
     at.into_iter().find_map(over).or(shown.last()).map(|look| (look.leaf.id, look.group_opacity))

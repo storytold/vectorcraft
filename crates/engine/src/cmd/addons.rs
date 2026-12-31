@@ -17,6 +17,7 @@ mod typetools;
 mod units;
 
 pub use cleanup::selection_has_releasable_container;
+pub(in crate::cmd) use cleanup::{keep_clip_paint, keep_out, layers_keeping_out};
 pub use pathtools::{CenterlineFound, CenterlineRun, selection_has_corner_target};
 pub use select::selection_has_edit_points_target;
 pub(super) use typetools::released_text;

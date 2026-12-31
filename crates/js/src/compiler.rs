@@ -311,6 +311,7 @@ impl<'a> FnCompiler<'a> {
             };
             match stmt {
                 Stmt::Var(decls) => decls.iter().flat_map(|d| self.ast.bound_names(&d.target)).for_each(|n| add_var(&mut out, key_of(&n.name))),
+                Stmt::EngineImport(list) => list.iter().filter_map(|i| i.name.as_ref()).for_each(|n| add_var(&mut out, key_of(&n.name))),
                 Stmt::Lexical(..) | Stmt::Class(_) => {}
                 Stmt::FunctionDecl(fid) => {
                     let Some(f) = self.ast.function(*fid) else { return internal("function out of range") };
@@ -413,6 +414,7 @@ impl<'a> FnCompiler<'a> {
                 | Stmt::Return(_)
                 | Stmt::Throw(_)
                 | Stmt::Debugger
+                | Stmt::EngineExport(_)
                 | Stmt::DefaultXmlNamespace(_) => {}
             }
         }
@@ -644,7 +646,33 @@ impl<'a> FnCompiler<'a> {
                 self.emit(Op::SetDefaultNamespace);
                 Ok(())
             }
+            Stmt::EngineExport(names) => {
+                for name in names {
+                    self.at(name.span.start);
+                    let n = self.name_key(key_of(&name.name));
+                    self.emit(Op::EngineExport(n));
+                }
+                Ok(())
+            }
+            Stmt::EngineImport(list) => {
+                list.iter().for_each(|import| self.engine_import(import));
+                Ok(())
+            }
         }
+    }
+
+    /// One item of an `import engine.name;` statement: the variable gets what the engine exports.
+    fn engine_import(&mut self, import: &crate::ast::EngineImport) {
+        self.at(import.engine.span.start);
+        let engine = self.name_key(key_of(&import.engine.name));
+        let Some(name) = &import.name else {
+            self.emit(Op::EngineImportAll(engine));
+            return;
+        };
+        let n = self.var_name(&name.name);
+        self.emit(Op::EngineImport { engine, name: n });
+        self.emit(Op::SetVar(n));
+        self.emit(Op::Pop);
     }
 
     /// A function declaration where it stands. One at the top of the body was instantiated on
@@ -677,7 +705,14 @@ impl<'a> FnCompiler<'a> {
                     Binding::Name(name) => self.named_expr(init, &name.name)?,
                     Binding::Pattern(_) => self.expr(init)?,
                 }
-                self.bind_to(&d.target, Mode::Var)?;
+                match &d.target {
+                    Binding::Name(name) if d.constant => {
+                        self.at(name.span.start);
+                        let n = self.var_name(&name.name);
+                        self.emit(Op::InitConstant(n));
+                    }
+                    target => self.bind_to(target, Mode::Var)?,
+                }
             }
         }
         Ok(())

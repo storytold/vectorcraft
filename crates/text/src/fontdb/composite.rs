@@ -277,15 +277,16 @@ impl FontDb {
 
     /// The fonts (family, style) composite font `name` sets `text` in: those of the parts its
     /// grapheme clusters fall in (each by its first character, as layout splits them), each once,
-    /// in the order first used; the Kanji part's for text without characters. `None` when `name` is
-    /// no composite font.
+    /// in the order first used; the Kanji part's for text without characters. Control characters, such
+    /// as line breaks, draw no glyph and don't count. `None` when `name` is no composite font.
     pub fn composite_fonts_for(&self, name: &str, text: &str) -> Option<Vec<(String, String)>> {
         let f = self.composite_font(name)?;
         let lookup = self.custom_lookup(&f);
         let mut classes: Vec<CompositeClass> = Vec::new();
-        for g in text.graphemes(true) {
+        let mut seen = std::collections::HashSet::new();
+        for g in text.graphemes(true).filter(|g| !g.chars().all(char::is_control)) {
             let c = g.chars().next().map_or(KANJI, |c| lookup.of(c));
-            if !classes.contains(&c) {
+            if seen.insert(c) {
                 classes.push(c);
             }
         }

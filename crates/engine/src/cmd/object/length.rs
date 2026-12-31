@@ -11,7 +11,7 @@ use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms};
-use vectorcraft_doc::{AnchorRef, AngledGuides, Document, Node, NodeId, NodeKind, Scaling, SegmentRef, Selection};
+use vectorcraft_doc::{AnchorRef, AngledGuides, Document, Node, NodeId, NodeKind, Scaling, SegmentRef, Selection, TransformedMasks};
 
 use super::pixelgrid::{in_aligned_compound, keep_compound_aligned_drawn, snap_crossing};
 use super::transform::{
@@ -393,9 +393,10 @@ impl<'a> Trial<'a> {
         let xf = about(self.origin, Affine::scale(scale));
         let mut after = self.doc.clone();
         let doc = Arc::make_mut(&mut after);
+        let mut masks = TransformedMasks::default();
         for (_, at, frame) in &self.objects {
             if let Some(n) = doc.node_mut_at(at) {
-                transform_node_in_frame(n, stored_transform_in(*frame, xf), xf, *frame, self.scaling, true);
+                transform_node_in_frame(n, stored_transform_in(*frame, xf), xf, *frame, self.scaling, true, &mut masks);
             }
         }
         if let Some(keys) = &self.copied_keys {
@@ -403,7 +404,7 @@ impl<'a> Trial<'a> {
         }
         for (id, at, frame) in &self.objects {
             if in_aligned_compound(doc, at) {
-                keep_compound_aligned_drawn(doc, *id, self.scaling, *frame);
+                keep_compound_aligned_drawn(doc, *id, self.scaling, *frame, &mut masks);
             }
         }
         let mut selection = self.selection.clone();

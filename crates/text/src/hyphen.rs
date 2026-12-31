@@ -84,11 +84,12 @@ pub(crate) fn has_polytonic_letter(text: &str) -> bool {
     bundled::has_polytonic_letter(text)
 }
 
-/// Keep combining marks and joiners in the same hyphenation word as their letters.
+/// Keep combining marks, joiners and apostrophes in the same hyphenation word as their letters.
 pub(crate) fn is_word_char(ch: char) -> bool {
     use unicode_general_category::{GeneralCategory, get_general_category};
     ch.is_alphabetic()
-        || matches!(ch, '\'' | '’' | '\u{200c}' | '\u{200d}')
+        || is_apostrophe(ch)
+        || matches!(ch, '\u{200c}' | '\u{200d}')
         || matches!(get_general_category(ch), GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark)
 }
 
@@ -399,9 +400,10 @@ pub(crate) fn points_for(word: &str, opts: &HyphenationOptions, language: Langua
     points
 }
 
-/// An apostrophe, a single closing quotation mark or the modifier letter apostrophe (U+02BC).
+/// An apostrophe, a single closing quotation mark, the modifier letter apostrophe (U+02BC) or a
+/// Greek psili by itself (U+1FBF), which the bundled Greek patterns name as an elision mark.
 fn is_apostrophe(c: char) -> bool {
-    matches!(c, '\'' | '’' | 'ʼ')
+    matches!(c, '\'' | '’' | 'ʼ' | '\u{1fbf}')
 }
 
 /// Whether every letter of `word` is a capital. Combining marks and apostrophes have no case, so a
@@ -715,6 +717,8 @@ mod tests {
             ("ἄνθρωπός", vec![2, 5]),
             // The apostrophe of an elision stays with the vowel after it.
             ("ἀπ’ὅλα", vec![4]),
+            // The same elision written with a psili by itself.
+            ("ἀπ\u{1fbf}ὅλα", vec![4]),
             // Combining marks, in the canonical order and not.
             ("α\u{313}\u{301}νθρωπος", vec![4, 7]),
             ("σχολει\u{342}ο", vec![3, 7]),
@@ -882,9 +886,13 @@ mod tests {
             ("uk", "здоров’я", vec![3]),
             ("uk", "Украі\u{308}нська", vec![4, 7]),
             ("el", "α\u{301}νθρωπος", vec![3, 6]),
+            // A psili by itself is an elision mark in monotonic spelling too.
+            ("el", "απ’όλους", vec![4]),
+            ("el", "απ\u{1fbf}όλους", vec![4]),
         ] {
             assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
         }
+        assert!(!has_polytonic_letter("απ\u{1fbf}όλους"), "a psili by itself makes no paragraph polytonic");
         for word in ["БУР'ЯН", "БУР’ЯН", "БУРʼЯН"] {
             assert!(hyphen_points_for_language(word, &open(), Some("uk")).is_empty(), "all capitals: {word}");
         }

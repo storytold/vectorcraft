@@ -23,11 +23,43 @@ impl TipRing {
     /// The outline at `at` as canvas feedback, black on a white halo as the pointer's ring is: for
     /// a tip that is not at the pointer, and a window that shows no painted pointer.
     pub fn overlays(self, at: Point) -> Vec<Overlay> {
-        let path = self.path(at);
-        vec![
-            Overlay::Path { path: path.clone(), color: [0xff, 0xff, 0xff], width: 3.0, dashed: false },
-            Overlay::Path { path, color: [0, 0, 0], width: 1.0, dashed: false },
-        ]
+        lines_on_halos(&[(self.path(at), false)])
+    }
+}
+
+/// Each path, dashed where its flag is set, as a black line on a white halo. Every halo comes
+/// before every line, so paths close together all stay whole.
+fn lines_on_halos(paths: &[(BezPath, bool)]) -> Vec<Overlay> {
+    [([0xff, 0xff, 0xff], 3.0), ([0, 0, 0], 1.0)]
+        .into_iter()
+        .flat_map(|(color, width)| paths.iter().map(move |(path, dashed)| Overlay::Path { path: path.clone(), color, width, dashed: *dashed }))
+        .collect()
+}
+
+/// The circle of a tool's brush about the pointer, in document units, drawn round the tool's own
+/// cursor: a tool gives it to the pointer ([`Tool::pointer_circle`](super::Tool::pointer_circle)),
+/// so the circle and the cursor move together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrushCircle {
+    /// The radius of the brush.
+    pub radius: f64,
+    /// The radius of a dashed circle inside it, which shows the brush's intensity. The
+    /// pointer draws one too small for three dashes solid.
+    pub intensity: Option<f64>,
+}
+
+impl BrushCircle {
+    /// A circle of `radius` with no intensity shown.
+    pub fn new(radius: f64) -> Self {
+        Self { radius, intensity: None }
+    }
+
+    /// The circles at `at` as canvas feedback, as [`TipRing::overlays`] draws a tip.
+    pub fn overlays(self, at: Point) -> Vec<Overlay> {
+        let circle = |radius| TipRing { radius, map: Affine::IDENTITY }.path(at);
+        let mut paths = vec![(circle(self.radius), false)];
+        paths.extend(self.intensity.map(|radius| (circle(radius), true)));
+        lines_on_halos(&paths)
     }
 }
 
@@ -335,7 +367,7 @@ impl Cursor {
     /// General › Use Precise Cursors: the drawing tools' pointers (the Pen's and the Quick Pen's in
     /// every state, the Anchor Point and Curvature tools', the Eyedropper's, the Slice and Blend tools', the Objects
     /// on Path tool's, the Live Paint tools', the line, arc, spiral and grid tools') become a plain
-    /// crosshair at the hotspot.
+    /// crosshair at the hotspot. A tool's [`TipRing`] stays round it.
     pub fn precise(self) -> Self {
         match self {
             Cursor::Pen

@@ -225,7 +225,7 @@ pub fn build_merged_file_font(info: &FileFontInfo, others: &[String], glyphs: &[
         s_cap_height: Some(0),
         us_default_char: Some(0),
         us_break_char: Some(32),
-        us_max_context: Some(ligatures.iter().map(|(chars, ..)| u16::try_from(chars.len()).unwrap_or(u16::MAX)).fold(1, u16::max)),
+        us_max_context: Some(ligatures.iter().map(|(chars, ..)| ligature_context(chars)).fold(1, u16::max)),
         ..Os2::default()
     };
     let post = Post {
@@ -344,26 +344,117 @@ fn ligature_glyphs(
 const REORDERED_SCRIPTS: [&[u8; 4]; 12] =
     [b"bng3", b"dev3", b"gjr3", b"gur3", b"khmr", b"knd3", b"mlm3", b"mym2", b"ory3", b"sinh", b"tel3", b"tml3"];
 
+/// The left part of the Khmer vowel signs in two parts.
+const KHMER_VOWEL_E: char = '\u{17C1}';
+
+/// Whether `c` is a Khmer vowel sign that the shaper sets as [`KHMER_VOWEL_E`] and itself, in a font
+/// that has a glyph for both.
+fn khmer_split_vowel(c: char) -> bool {
+    matches!(c, '\u{17BE}'..='\u{17C0}' | '\u{17C4}'..='\u{17C5}')
+}
+
+/// The most glyphs that a lookup matches for a ligature of `chars`.
+fn ligature_context(chars: &[char]) -> u16 {
+    u16::try_from(chars.len() + chars.iter().filter(|c| khmer_split_vowel(**c)).count()).unwrap_or(u16::MAX)
+}
+
+/// The characters `chars` of a ligature in the order the Khmer shaper has their glyphs in when it
+/// applies `ccmp` and `locl`: in each syllable a left-side vowel sign and a subjoined Ro come before
+/// the base letter (<https://learn.microsoft.com/en-us/typography/script-development/khmer>).
+/// `mapped`: whether the font has a glyph for a character. `None` when that is the order they are
+/// read in.
+fn khmer_drawn_order(chars: &[char], mapped: impl Fn(char) -> bool) -> Option<Vec<char>> {
+    const COENG: char = '\u{17D2}';
+    const RO: char = '\u{179A}';
+    let split = mapped(KHMER_VOWEL_E);
+    let mut drawn = Vec::with_capacity(chars.len());
+    for &c in chars {
+        if split && khmer_split_vowel(c) {
+            drawn.push(KHMER_VOWEL_E);
+        }
+        drawn.push(c);
+    }
+    let sign = |c| matches!(c, '\u{17B4}'..='\u{17D3}' | '\u{17DD}' | '\u{200C}'..='\u{200D}');
+    for syllable in drawn.chunk_by_mut(|&before, &c| before == COENG || sign(c)) {
+        let (mut i, mut subjoined) = (1, 0);
+        while i < syllable.len() {
+            // The shaper looks for the Ro among the first three subjoined letters.
+            if syllable[i] == COENG && subjoined <= 2 && i + 1 < syllable.len() {
+                subjoined += 1;
+                if syllable[i + 1] == RO {
+                    syllable[..i + 2].rotate_right(2);
+                    subjoined = 2;
+                }
+            } else if matches!(syllable[i], KHMER_VOWEL_E..='\u{17C3}') {
+                syllable[..=i].rotate_right(1);
+            }
+            i += 1;
+        }
+    }
+    (drawn != chars).then_some(drawn)
+}
+
 /// A `GSUB` table that draws each of `ligatures` (as [`ligature_glyphs`] gives them, numbered after
 /// `made`, the font's other glyphs, and `.notdef`) for its characters, in any script. In
 /// [`REORDERED_SCRIPTS`] the ligatures form with `ccmp` and `locl` too, while the characters are in
-/// the order they are read. Standard ligatures (`liga`) apply by default. A separate
-/// discretionary lookup (`dlig`) lets imported text preserve the boundary between adjacent
-/// ligatures. Each lookup tries the longest ligatures first.
+/// the order they are read. The Khmer shaper applies these after it moves the signs, so `khmr` has
+/// lookups of its own when a ligature holds a sign that moves ([`khmer_drawn_order`]). Standard
+/// ligatures (`liga`) apply by default. A separate discretionary lookup (`dlig`) lets imported text
+/// preserve the boundary between adjacent ligatures. Each lookup tries the longest ligatures first.
 fn ligature_table(made: &[(char, Glyph, u16)], ligatures: &[(Vec<char>, Glyph, u16)]) -> Option<write_fonts::tables::gsub::Gsub> {
-    use write_fonts::tables::gsub::{Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SubstitutionLookup, SubstitutionLookupList};
-    use write_fonts::tables::layout::{Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag, Script, ScriptList, ScriptRecord};
-    use write_fonts::types::GlyphId16;
+    use write_fonts::tables::gsub::{Gsub, SubstitutionLookupList};
+    use write_fonts::tables::layout::{Feature, FeatureList, FeatureRecord, LangSys, Script, ScriptList, ScriptRecord};
     let index: std::collections::HashMap<char, usize> = made.iter().enumerate().map(|(i, (c, ..))| (*c, i + 1)).collect();
+    let first = made.len() + 1;
+    let read = ligature_lookup(&index, first, ligatures.iter().map(|(chars, ..)| chars.as_slice()))?;
+    let drawn: Vec<Option<Vec<char>>> = ligatures.iter().map(|(chars, ..)| khmer_drawn_order(chars, |c| index.contains_key(&c))).collect();
+    let khmer = if drawn.iter().any(Option::is_some) {
+        ligature_lookup(&index, first, ligatures.iter().zip(&drawn).map(|((chars, ..), drawn)| drawn.as_deref().unwrap_or(chars)))
+    } else {
+        None
+    };
+    let script = |tag: &[u8; 4], features| ScriptRecord::new(Tag::new(tag), Script::new(Some(LangSys::new(features)), vec![]));
+    let feature = |tag: &[u8; 4], lookup| FeatureRecord::new(Tag::new(tag), Feature::new(None, vec![lookup]));
+    // Features by tag, as OpenType requires, with those of Khmer after the others' of the same tag.
+    let (features, lookups, [default, reordered, khmr]) = match khmer {
+        Some(khmer) => {
+            let pair = |tag, lookup| [feature(tag, lookup), feature(tag, lookup + 2)];
+            let features: Vec<_> = [pair(b"ccmp", 0), pair(b"dlig", 1), pair(b"liga", 0), pair(b"locl", 1)].into_iter().flatten().collect();
+            (features, vec![read.clone(), read, khmer.clone(), khmer], [vec![2, 4], vec![0, 2, 4, 6], vec![1, 3, 5, 7]])
+        }
+        None => {
+            let features = vec![feature(b"ccmp", 0), feature(b"dlig", 1), feature(b"liga", 0), feature(b"locl", 1)];
+            (features, vec![read.clone(), read], [vec![1, 2], vec![0, 1, 2, 3], vec![0, 1, 2, 3]])
+        }
+    };
+    let scripts = REORDERED_SCRIPTS.into_iter().map(|tag| script(tag, if tag == b"khmr" { khmr.clone() } else { reordered.clone() }));
+    Some(Gsub::new(
+        ScriptList::new(std::iter::once(script(b"DFLT", default)).chain(scripts).collect()),
+        FeatureList::new(features),
+        SubstitutionLookupList::new(lookups),
+    ))
+}
+
+/// The lookup that draws a ligature for each of `ligatures`, its characters in the order their glyphs
+/// are in: glyph `first` for the first of them, and so on. `index`: the glyph of each character.
+/// `None` without ligatures.
+fn ligature_lookup<'a>(
+    index: &std::collections::HashMap<char, usize>,
+    first: usize,
+    ligatures: impl Iterator<Item = &'a [char]>,
+) -> Option<write_fonts::tables::gsub::SubstitutionLookup> {
+    use write_fonts::tables::gsub::{Ligature, LigatureSet, LigatureSubstFormat1, SubstitutionLookup};
+    use write_fonts::tables::layout::{Lookup, LookupFlag};
+    use write_fonts::types::GlyphId16;
     let gid = |c: char| index.get(&c).and_then(|i| u16::try_from(*i).ok()).map(GlyphId16::new);
     // Each ligature: its first glyph, the rest of its characters' glyphs and its own glyph, by first
     // glyph and then longest first.
     let mut all: Vec<(GlyphId16, Vec<GlyphId16>, GlyphId16)> = vec![];
-    for (i, (chars, ..)) in ligatures.iter().enumerate() {
+    for (i, chars) in ligatures.enumerate() {
         let Some(glyphs) = chars.iter().map(|c| gid(*c)).collect::<Option<Vec<_>>>() else { continue };
-        let Some((first, rest)) = glyphs.split_first() else { continue };
-        let Ok(id) = u16::try_from(made.len() + 1 + i) else { continue };
-        all.push((*first, rest.to_vec(), GlyphId16::new(id)));
+        let Some((start, rest)) = glyphs.split_first() else { continue };
+        let Ok(id) = u16::try_from(first + i) else { continue };
+        all.push((*start, rest.to_vec(), GlyphId16::new(id)));
     }
     if all.is_empty() {
         return None;
@@ -394,15 +485,7 @@ fn ligature_table(made: &[(char, Glyph, u16)], ligatures: &[(Vec<char>, Glyph, u
             LigatureSubstFormat1::new(coverage, s.into_values().map(LigatureSet::new).collect())
         })
         .collect();
-    let lookup = SubstitutionLookup::Ligature(Lookup::new(LookupFlag::empty(), subtables));
-    let script = |tag: &[u8; 4], features| ScriptRecord::new(Tag::new(tag), Script::new(Some(LangSys::new(features)), vec![]));
-    let reordered = REORDERED_SCRIPTS.into_iter().map(|tag| script(tag, vec![0, 1, 2, 3]));
-    let feature = |tag: &[u8; 4], lookup| FeatureRecord::new(Tag::new(tag), Feature::new(None, vec![lookup]));
-    Some(Gsub::new(
-        ScriptList::new(std::iter::once(script(b"DFLT", vec![1, 2])).chain(reordered).collect()),
-        FeatureList::new(vec![feature(b"ccmp", 0), feature(b"dlig", 1), feature(b"liga", 0), feature(b"locl", 1)]),
-        SubstitutionLookupList::new(vec![lookup.clone(), lookup]),
-    ))
+    Some(SubstitutionLookup::Ligature(Lookup::new(LookupFlag::empty(), subtables)))
 }
 
 /// The largest coordinate of a glyph outline read from a file, in the file's units (thousandths of
@@ -907,6 +990,51 @@ mod tests {
         let got = laid_out(&letters, &ligatures, text, CharStyle::default());
         let advances: Vec<f64> = got.iter().map(|g| g.2).collect();
         assert_eq!(advances, [250.0, 650.0, 250.0, 450.0, 550.0], "the sign and the conjunct, the sign and Ka, then Ga with its sign: {got:?}");
+    }
+
+    /// A Khmer letter drawn as one glyph with its left-side vowel sign, with a vowel sign in two parts,
+    /// or with a subjoined Ro is that glyph in the font, though the shaper moves these signs before the
+    /// letter first. The same signs move before a letter without such a glyph.
+    #[test]
+    fn a_khmer_letter_is_one_glyph_with_the_signs_drawn_before_it() {
+        // Ka, Kha and the vowel sign E.
+        let letters = [boxed('\u{1780}', 400.0, 500.0), boxed('\u{1781}', 350.0, 500.0), boxed('\u{17C1}', 200.0, 700.0)];
+        let ligature = |text: &str, width: f64| FileLigature {
+            text: text.into(),
+            outline: Rect::new(0.0, 0.0, width, 700.0).to_path(0.1),
+            advance: width + 50.0,
+        };
+        let ligatures = [ligature("\u{1781}\u{17C1}", 500.0), ligature("\u{1780}\u{17C4}", 600.0), ligature("\u{1781}\u{17D2}\u{179A}", 700.0)];
+        let advances = |letters: &[FileGlyph], ligatures: &[FileLigature], text: &str| -> Vec<f64> {
+            laid_out(letters, ligatures, text, CharStyle::default()).iter().map(|g| g.2).collect()
+        };
+        assert_eq!(advances(&letters, &ligatures, "\u{1780}\u{17C1}"), [250.0, 450.0], "the sign, then Ka");
+        assert_eq!(advances(&letters, &ligatures, "\u{1781}\u{17C1}"), [550.0], "Kha with the sign");
+        assert_eq!(advances(&letters, &ligatures, "\u{1780}\u{17C4}"), [650.0], "Ka with the sign in two parts");
+        assert_eq!(advances(&letters, &ligatures, "\u{1781}\u{17D2}\u{179A}\u{17C1}"), [250.0, 750.0], "the sign, then Kha with its Ro");
+        // Without a glyph for its left part, the sign in two parts is not split.
+        assert_eq!(advances(&letters[..1], &ligatures[1..2], "\u{1780}\u{17C4}"), [650.0]);
+    }
+
+    /// Each row: the characters of a ligature, and their order in the shaper with a glyph for the vowel
+    /// sign E.
+    #[test]
+    fn khmer_signs_come_before_the_letters_of_their_own_syllable() {
+        for (read, drawn) in [
+            ("\u{1780}\u{17C1}", Some("\u{17C1}\u{1780}")),
+            ("\u{1780}\u{17D2}\u{178F}\u{17C2}", Some("\u{17C2}\u{1780}\u{17D2}\u{178F}")),
+            ("\u{1780}\u{17D2}\u{179A}\u{17C1}", Some("\u{17C1}\u{17D2}\u{179A}\u{1780}")),
+            ("\u{1780}\u{17C5}", Some("\u{17C1}\u{1780}\u{17C5}")),
+            ("\u{1781}\u{1780}\u{17C1}", Some("\u{1781}\u{17C1}\u{1780}")),
+            ("\u{17D2}\u{179A}", None),
+            ("\u{1780}\u{17B6}", None),
+            ("fi", None),
+        ] {
+            let chars: Vec<char> = read.chars().collect();
+            let got = khmer_drawn_order(&chars, |c| c == KHMER_VOWEL_E).map(|order| order.into_iter().collect::<String>());
+            assert_eq!(got.as_deref(), drawn, "{read:?}");
+        }
+        assert_eq!(khmer_drawn_order(&['\u{1780}', '\u{17C5}'], |_| false), None, "no glyph for the left part");
     }
 
     #[test]

@@ -1,0 +1,25 @@
+[package]
+name = "vectorcraft-testkit-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VectorCraft test helpers that do not need the engine: documents, hand-written files, render comparison, geometry assertions"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-geom = { workspace = true }
+craft-testkit = { workspace = true }
+vectorcraft-color = { workspace = true }
+vectorcraft-doc = { workspace = true }
+vectorcraft-format = { workspace = true }
+vectorcraft-render = { workspace = true }
+vectorcraft-svg = { workspace = true }
+# The fonts for every test that draws type.
+vectorcraft-text = { workspace = true, features = ["bundled-fonts"] }
+serde_json = { workspace = true }
+craft-image-codecs = { workspace = true }
+# A Group 4 encoder and the T.4 run codes, to write CCITT Group 3 TIFFs (`tiff::group3`).
+fax = "0.2"

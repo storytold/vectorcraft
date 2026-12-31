@@ -1745,7 +1745,8 @@ mod tests {
         other(&panel, "Poster", "proof", "Regular");
         other(&panel, "Heavy", "Proof", "Bold");
         other(&panel, "Plain", "Source Sans 3", "Regular");
-        panel.frame();
+        // A font scan while the other documents open can leave the footer offering Update until the comparison ends.
+        settle(&mut panel);
 
         let question = |panel: &Panel| crate::dialogs::confirm::open_question(&panel.app());
         let answer = |panel: &mut Panel, ok: bool| {
@@ -1757,7 +1758,10 @@ mod tests {
         let (message, detail, _) = question(&panel).expect("a font in use is removed after a question");
         assert_eq!(message, "Remove the installed font Proof Regular?");
         assert!(detail.ends_with("\nPoster"), "{detail}");
-        assert!(!updating(&panel), "nothing is removed before the answer");
+        // A scan during the click can also leave a canceled comparison waiting to report. No removal may have started.
+        assert!(!panel.app().ui.font_studio.as_ref().unwrap().install.busy());
+        finish_jobs(&mut panel);
+        assert!(!updating(&panel) && fonts.installed("Proof", Style::Regular), "nothing is removed before the answer");
         // A document that uses the font since the question is not in it.
         other(&panel, "Flyer", "Proof", "Regular");
         answer(&mut panel, true);
@@ -1788,7 +1792,7 @@ mod tests {
             }
             app.session.set_active(own);
         }
-        panel.frame();
+        settle(&mut panel);
         press(&mut panel, "Remove");
         let (_, detail, _) = crate::dialogs::confirm::open_question(&panel.app()).unwrap();
         assert!(detail.contains("Page0, ") && detail.ends_with(", …") && !detail.contains(&format!("Page{MAX_NAMED}")), "{detail}");

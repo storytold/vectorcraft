@@ -23,8 +23,14 @@ impl VectorcraftApp {
     /// runs it again with what they did. Commands fired by a menu, a button or the palette, the keys of a floating
     /// document's OS window, and keys that hit only disabled commands still run in the next [`Self::frame_input`].
     pub(super) fn run_key_fired_in_pass(&mut self, ctx: &egui::Context) {
+        self.run_keys_fired(ctx, take_leading_key_fired(ctx));
+    }
+
+    /// Runs `commands`, which keys of the running pass fired, and has egui run the pass again when one has something
+    /// to show ([`shows_again`]).
+    pub(crate) fn run_keys_fired(&mut self, ctx: &egui::Context, commands: impl IntoIterator<Item = Fired>) {
         let mut ran = false;
-        for fired in take_leading_key_fired(ctx) {
+        for fired in commands {
             let tool = self.session.tool_id().to_owned();
             shortcuts::run_fired(self, ctx, &fired);
             ran |= shows_again(&fired, self.session.tool_id() != tool);

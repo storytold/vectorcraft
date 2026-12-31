@@ -1167,6 +1167,7 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         "overflow",
         "data-vc-blend",
         "data-vc-glow-gain",
+        "data-vc-from-outline",
         "data-vc-face",
         // SVG Interactivity: event attributes, kept as text.
         "onclick",
@@ -6175,8 +6176,8 @@ proptest! {
     }
 
     /// A `.ai` whose legacy type is set in a CJK composite font (a predefined CMap the reader
-    /// carries, one it reads through another, one it decodes byte by byte, a Unicode CMap, or a
-    /// name that only looks like one), with any bytes in its strings.
+    /// carries, one it reads through another, one it can't read, a Unicode CMap, or a name that
+    /// only looks like one), with any bytes in its strings.
     #[test]
     fn ai_legacy_type_in_cjk_fonts_never_panics(
         cmap in prop::sample::select(vec![
@@ -8805,9 +8806,9 @@ proptest! {
 /// files, a dialog, menu commands, E4X, an operator and a message to another app.
 const SCRIPT_SAMPLE: &str = concat!(
     "#target acme_2-12-en_US\n",
+    "#targetengine session\n",
     "//@include \"lib/util.jsxinc\"\n",
     "#includepath \"lib;shared\"\n",
-    "#targetengine session\n",
     "var doc = app.activeDocument;\n",
     "var w = new Window(\"dialog { text: 'Tidy' }\");\n",
     "var f = File.saveDialog('Save'); f.open('w'); f.write(doc.acmeName); f.close();\n",
@@ -10030,6 +10031,14 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
         group.knockout = Knockout::On;
         group
     };
+    // An effect on the deepest object, so the export bakes it and places every symbol before it writes.
+    let around_an_effect = |doc: &mut Document, mut inner: Node| {
+        if matches!(inner.kind, NodeKind::Path { .. }) {
+            let offset = vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 1.0}), visible: true };
+            inner.appearance.effects.push(offset);
+        }
+        plain(doc, inner)
+    };
     // As many patterns in one another's tiles as are drawn, each one's art 29 groups around a square.
     let mut patterns = nested_document(1);
     for i in 1..=vectorcraft_doc::pattern::MAX_TILE_DEPTH {
@@ -10045,6 +10054,7 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
         ("instances", nested(0, &plain)),
         // Six symbols, each one's art 21 deep, under the layer and an instance: all 128 levels.
         ("groups", nested(20, &plain)),
+        ("groups around an effect", nested(20, &around_an_effect)),
         ("clipping groups", nested(20, &clipped)),
         ("knockout groups", nested(20, &knockout)),
         ("patterns", patterns),

@@ -117,8 +117,8 @@ pub(super) struct ArtSource {
     pub(super) open_filled_as_closed: bool,
     /// Another thread should read it.
     pub(super) heavy: bool,
-    /// What the outlines of the clipping paths depend on outside the document ([`outside_inputs`]);
-    /// None when every clipping path is plain.
+    /// What the outlines of the clipping paths, and for the Shape Builder which art is on a locked
+    /// artboard, depend on outside the document ([`outside_inputs`]); None when neither depends on it.
     outside: Option<(u64, u64)>,
 }
 
@@ -131,8 +131,15 @@ impl ArtSource {
 
     fn of(doc: &Document, roots: Vec<NodeId>, live: bool, open_filled_as_closed: bool) -> Self {
         let weight = Weight::of(doc, &roots, live);
-        let outside = weight.live_masks.then(outside_inputs);
+        // Live Paint faces do not depend on the artboards.
+        let locks = !live && doc.artboards.iter().any(|a| a.locked);
+        let outside = (weight.live_masks || locks).then(outside_inputs);
         Self { doc: doc.clone(), roots, live, open_filled_as_closed, heavy: weight.is_heavy(), outside }
+    }
+
+    /// Does what this reads depend on the fonts, the plug-ins and the placed files too?
+    pub(super) fn reads_outside(&self) -> bool {
+        self.outside.is_some()
     }
 
     /// Reads the inputs, cut to where the clipping masks around them show them.
@@ -158,8 +165,9 @@ impl ArtSource {
         let shared = a.layers.len() == b.layers.len() && a.layers.iter().zip(&b.layers).all(|(a, b)| Arc::ptr_eq(a, b));
         // Which objects are on a locked artboard depends on the art around them too.
         if a.artboards.iter().chain(&b.artboards).any(|x| x.locked) {
-            // So does which of them are new there, which changes in place with the selection.
-            return shared && a.artboards == b.artboards && a.new_art.get() == b.new_art.get();
+            // So does which of them are new there, which changes in place with the selection. A symbol
+            // instance is on the artboards that the art of its symbol reaches.
+            return shared && a.artboards == b.artboards && a.new_art.get() == b.new_art.get() && a.same_symbol_art(b);
         }
         let mut around = HashMap::new();
         shared || self.roots.iter().all(|id| same_place(a, b, *id, &mut around))
@@ -190,7 +198,7 @@ fn same_around(a: &Node, b: &Node) -> bool {
         }
         n
     };
-    let does = |n: &Node| (n.clips(), is_live_paint(n), vectorcraft_doc::open_fills::joins_members(n));
+    let does = |n: &Node| (n.clips(), is_live_paint(n), vectorcraft_doc::open_fills::joins_members(None, n));
     does(a) == does(b) && a.clipping_path() == b.clipping_path() && own(a) == own(b)
 }
 

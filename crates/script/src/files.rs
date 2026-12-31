@@ -147,6 +147,8 @@ pub const MAX_STORED_GRANTS: usize = 4096;
 const MAX_STORE_BYTES: usize = 4 << 20;
 /// The name of the grants file, beside the folder of the scripts' data folders.
 pub const GRANTS_FILE: &str = "Script Grants.json";
+/// The version of the grants file that is written, and the only one that is read.
+pub const GRANTS_VERSION: u64 = 1;
 /// The most distinct sources a run evaluates whose SHA-256 is kept; past them no kept grant is in
 /// force for the rest of the run, and the run's grants keep the sources counted before.
 pub const MAX_RUN_CODE: usize = 256;
@@ -281,11 +283,14 @@ pub struct Disk {
     held: Vec<(std::path::PathBuf, bool, bool)>,
     /// The kept grants in force: each is withdrawn once the run evaluates code it was not kept for.
     stored: Vec<Stored>,
-    /// The SHA-256 of each source other than the script itself that the run's code may run: what
-    /// it evaluated ([`code_hash`]) and what its named engine kept from earlier runs.
+    /// The SHA-256 of each source other than the script itself that the run's engines may run.
     ran: std::collections::BTreeSet<String>,
-    /// The run evaluated more distinct sources than [`MAX_RUN_CODE`]: no kept grant is in force.
+    /// The run's engines have more than [`MAX_RUN_CODE`] sources, so kept grants are withdrawn.
     ran_too_much: bool,
+    /// The source hashes of the run's own engine, other than the script itself.
+    engine_ran: std::collections::BTreeSet<String>,
+    /// The run's own engine has more than [`MAX_RUN_CODE`] sources.
+    engine_ran_too_much: bool,
     /// The grants this run kept with Always (path, write, folder), and how many sources `ran` held
     /// when they were last written to the grants file.
     kept: Vec<(std::path::PathBuf, bool, bool)>,
@@ -346,6 +351,8 @@ impl Disk {
             stored: Vec::new(),
             ran: std::collections::BTreeSet::new(),
             ran_too_much: setup.engine_code.1,
+            engine_ran: std::collections::BTreeSet::new(),
+            engine_ran_too_much: false,
             kept: Vec::new(),
             recorded: 0,
             exact: false,
@@ -354,8 +361,10 @@ impl Disk {
             cleared: HashMap::new(),
         };
         for hash in setup.engine_code.0 {
-            let _ = d.saw(hash);
+            let _ = Self::note_hash(&d.own, &mut d.engine_ran, &mut d.engine_ran_too_much, hash.clone());
+            let _ = Self::note_hash(&d.own, &mut d.ran, &mut d.ran_too_much, hash);
         }
+        d.engine_ran_too_much |= setup.engine_code.1;
         if let Some(f) = fenced {
             // A script's folder inside the settings folder stays open; the settings folder itself
             // does not, only the script's own file there.
@@ -386,7 +395,21 @@ impl Disk {
     /// Notes that the run evaluates the source `units` (`eval`, `Function`, `$.evalFile`), before
     /// it runs: the kept grants that were not kept for it are withdrawn.
     pub fn saw_code(&mut self, units: &[u16]) {
-        if self.saw(code_hash(units)) {
+        let hash = code_hash(units);
+        let _ = Self::note_hash(&self.own, &mut self.engine_ran, &mut self.engine_ran_too_much, hash.clone());
+        if Self::note_hash(&self.own, &mut self.ran, &mut self.ran_too_much, hash) {
+            self.withdraw();
+        }
+    }
+
+    /// Adds a called engine's code to the combined record and withdraws grants that do not cover it.
+    pub fn saw_engine_code<'a>(&mut self, code: impl IntoIterator<Item = &'a String>, more: bool) {
+        let mut new = more && !self.ran_too_much;
+        self.ran_too_much |= more;
+        for hash in code {
+            new |= Self::note_hash(&self.own, &mut self.ran, &mut self.ran_too_much, hash.clone());
+        }
+        if new {
             self.withdraw();
         }
     }
@@ -396,24 +419,22 @@ impl Disk {
         &self.own
     }
 
-    /// Adds the source with SHA-256 `hash` to what the run's code may run. → whether it was new.
-    fn saw(&mut self, hash: String) -> bool {
-        if self.ran_too_much || self.ran.contains(&hash) || self.own == hash {
+    /// Records a new source hash or marks the record full. Returns whether the record changed.
+    fn note_hash(own: &str, ran: &mut std::collections::BTreeSet<String>, too_much: &mut bool, hash: String) -> bool {
+        if *too_much || ran.contains(&hash) || own == hash {
             return false;
         }
-        if self.ran.len() >= MAX_RUN_CODE {
-            self.ran_too_much = true;
+        if ran.len() >= MAX_RUN_CODE {
+            *too_much = true;
         } else {
-            self.ran.insert(hash);
+            ran.insert(hash);
         }
         true
     }
 
-    /// What the run's code may run, for its named engine to keep: each source's SHA-256 (the
-    /// script's own included, also for a script given as text) and whether there was more than
-    /// [`MAX_RUN_CODE`].
+    /// The script's hash, the other hashes its own engine keeps, and whether that record overflowed.
     pub fn code(&self) -> (Vec<String>, bool) {
-        (std::iter::once(self.own.clone()).chain(self.ran.iter().cloned()).collect(), self.ran_too_much)
+        (std::iter::once(self.own.clone()).chain(self.engine_ran.iter().cloned()).collect(), self.engine_ran_too_much)
     }
 
     /// Withdraws each kept grant whose run did not evaluate every source this run has: its place
@@ -1106,7 +1127,7 @@ fn load_store(store: &Path, strict: bool) -> std::io::Result<Vec<serde_json::Val
         return Err(std::io::Error::other("the grants file is too large"));
     }
     let v = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(std::io::Error::other)?;
-    if v["version"] != 1 {
+    if v["version"] != GRANTS_VERSION {
         return Err(std::io::Error::other("the grants file has another version"));
     }
     let valid = |g: &serde_json::Value| {
@@ -1135,7 +1156,7 @@ pub static NEXT_PART: AtomicU32 = AtomicU32::new(0);
 /// and this write, which then takes its place. `Err`, with the file left as it was, when the grants
 /// take more than [`MAX_STORE_BYTES`] or the new file cannot be written or take its place.
 fn write_store(store: &Path, grants: Vec<serde_json::Value>) -> std::io::Result<()> {
-    let text = serde_json::to_vec_pretty(&serde_json::json!({"version": 1, "grants": grants})).map_err(std::io::Error::other)?;
+    let text = serde_json::to_vec_pretty(&serde_json::json!({"version": GRANTS_VERSION, "grants": grants})).map_err(std::io::Error::other)?;
     if text.len() > MAX_STORE_BYTES {
         return Err(std::io::Error::other("the grants file would be too large"));
     }
@@ -2918,6 +2939,19 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callee_code_does_not_fill_the_callers_record() {
+        let mut disk = Disk::new(&ScriptScope::default(), Setup::default());
+        let callee: Vec<String> = (0..MAX_RUN_CODE).map(|n| code_hash(&n.to_string().encode_utf16().collect::<Vec<_>>())).collect();
+        disk.saw_engine_code(&callee, false);
+
+        let source: Vec<u16> = "40 + 2".encode_utf16().collect();
+        disk.saw_code(&source);
+
+        assert!(disk.ran_too_much);
+        assert_eq!(disk.code(), (vec![disk.own().to_string(), code_hash(&source)], false));
+    }
 
     fn p(text: &str, base: &str, windows: bool) -> Pathname {
         let root = Pathname::root(windows);

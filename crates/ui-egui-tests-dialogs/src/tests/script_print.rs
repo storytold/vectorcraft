@@ -15,8 +15,8 @@ use crate::{Services, VectorcraftApp, menus};
 include!("../../../ui-egui/src/tests/support/tests/script_print.rs");
 
 /// In the frame that types the first text in the type a run left in edit, a Cmd+Alt chord (Ctrl+Alt off macOS) runs its
-/// command, whether it comes before or after the text. A character typed with AltGr goes to the type and runs nothing,
-/// and so does a key with Alt alone.
+/// command, whether it comes before or after the text, and so does a shortcut with Alt alone. A character typed with
+/// AltGr goes to the type and runs nothing.
 #[test]
 fn a_command_chord_with_alt_runs_in_the_frame_of_the_first_typed_text() {
     use egui::{Key, Modifiers};
@@ -33,16 +33,18 @@ fn a_command_chord_with_alt_runs_in_the_frame_of_the_first_typed_text() {
         ([tap(Key::A, none, Some("a")), vec![right_alt(true)], tap(Key::Y, cmd_alt, None)].concat(), "a two", true),
         ([tap(Key::A, none, Some("a")), vec![right_alt(true), right_alt(false)], tap(Key::Y, cmd_alt, None)].concat(), "a two", true),
         ([tap(Key::A, none, Some("a")), tap(Key::Y, cmd_alt, None), vec![right_alt(true), right_alt(false)]].concat(), "a two", true),
-        ([tap(Key::A, none, Some("a")), tap(Key::P, Modifiers::ALT, None)].concat(), "a two", false),
     ];
     if !crate::keymap::platform().is_mac() {
         // The text that comes with a chord that runs is the chord's, as in every other frame.
         cases.push(([tap(Key::Y, cmd_alt, Some("\u{fd}")), tap(Key::A, none, Some("a"))].concat(), "a two", true));
     }
-    for (events, text, runs) in cases {
-        let (mut app, id) = frame_of_first_text(events.clone(), |_, _| {});
+    let mut cases: Vec<_> = cases.into_iter().map(|(events, text, runs)| (events, text, runs, "type")).collect();
+    // Alt+P chooses the Quick Pen tool, which ends the edit and keeps its text.
+    cases.push(([tap(Key::A, none, Some("a")), tap(Key::P, Modifiers::ALT, None)].concat(), "a two", false, "quickPen"));
+    for (events, text, runs, tool) in cases {
+        let (mut app, id) = frame_of_first_text(|_| {}, events.clone(), |_, _| {});
         assert_eq!(app.ui.view.pixel_preview, runs, "{events:?}");
-        assert_eq!(app.session.tool_id(), "type", "{events:?}");
+        assert_eq!(app.session.tool_id(), tool, "{events:?}");
         app.session.keep_typing().unwrap();
         let st = app.session.active().unwrap();
         assert_eq!(st.doc.story_text(vectorcraft_doc::NodeId(id)), text, "{events:?}");

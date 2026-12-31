@@ -84,12 +84,23 @@ impl Parts {
     }
 }
 
+/// Whether `p` is a diamond gradient that may be drawn as four linear ones ([`Exporter::diamond`]). One that is
+/// drawn as pixels counts too.
+pub(super) fn in_quadrants(p: &Paint) -> bool {
+    matches!(p, Paint::Gradient(g) if g.gradient.kind == GradientKind::Diamond) && opaque_paint(p)
+}
+
 impl Exporter<'_> {
     /// The group that `n` needs at full opacity. `masked`: an opacity mask is opened for it, which makes
-    /// it a group that does not isolate. `knockout`: its members knock each other out.
+    /// it a group that does not isolate. `knockout`: its members knock each other out. A PDF 1.3 file has
+    /// no transparency groups: a group or layer that isolates blending is written without one where
+    /// nothing in it blends with or overprints what is below it.
     #[inline(never)]
     pub(super) fn object_group(&self, n: &Node, masked: bool, knockout: bool) -> Whole {
         if draws_members(n) {
+            if self.pdf13 && n.isolate && n.blend == BlendMode::Normal && !self.mixes_below(&Node { isolate: false, ..n.clone() }) {
+                return Whole::No;
+            }
             return if n.isolate || n.blend != BlendMode::Normal || knockout { Whole::Isolated } else { Whole::No };
         }
         if self.isolates_paints(n) {
@@ -309,9 +320,8 @@ impl Exporter<'_> {
     fn paint_parts(&self, p: &Paint, opacity: f32, parts: &mut Parts) {
         if !parts.several && opacity >= 1.0 {
             parts.several = match p {
-                Paint::Gradient(g) => g.gradient.kind == GradientKind::Diamond && opaque_paint(p),
                 Paint::Pattern { pattern, xf } => self.pattern_has_parts(pattern, *xf, parts),
-                _ => false,
+                _ => in_quadrants(p),
             };
         }
     }
@@ -320,13 +330,14 @@ impl Exporter<'_> {
     /// the blend mode of its stand-in paint ([`Self::one_paint_pattern`]).
     fn pattern_has_parts(&self, name: &str, xf: Affine, parts: &mut Parts) -> bool {
         let Some(def) = self.doc.pattern(name) else { return false };
-        if def.nests_too_deep(xf, self.pattern_depth) {
+        let tiling = writes_tiling(def, xf);
+        if def.nests_too_deep(xf, self.pattern_depth) || (tiling && self.may_be_one_paint(def)) {
             return !parts.spend(def.stand_in_work())
                 || def
                     .stand_in_paint(self.brush_plate.is_some(), &|st| self.brushes.stroke(self.doc, st).is_some())
                     .is_some_and(|found| !found.paint.is_none() && found.blend != BlendMode::Normal);
         }
-        !writes_tiling(def, xf)
+        !tiling
     }
 
     /// Adds what type object `n` (`t`) paints to `parts`: the type path, the fills and strokes of the
@@ -634,6 +645,27 @@ mod tests {
             ex.object_group(&n, false, false)
         };
         assert_eq!(["Screen", "Normal"].map(group), [Whole::Open, Whole::No]);
+    }
+
+    /// A pattern whose art crosses many of its tiles may be written as its stand-in, which keeps the
+    /// blend mode of the art.
+    #[test]
+    fn a_pattern_that_may_be_one_paint_keeps_its_own_blend() {
+        let mut d = Document::new(100.0, 100.0);
+        for (name, side, blend) in [("Wide", 0.1, BlendMode::Screen), ("Normal", 0.1, BlendMode::Normal), ("Near", 10.0, BlendMode::Screen)] {
+            let mut art = square();
+            art.appearance.fill_mut().unwrap().blend = blend;
+            let tile = Rect::new(0.0, 0.0, side, side);
+            d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, vec![Arc::new(art)]) });
+        }
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        let group = |name: &str| {
+            let mut n = Node { blend: BlendMode::Multiply, ..square() };
+            n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+            ex.object_group(&n, false, false)
+        };
+        assert_eq!(["Wide", "Normal", "Near"].map(group), [Whole::Open, Whole::No, Whole::No]);
     }
 
     #[test]

@@ -101,10 +101,12 @@ fn remove_breaks_goes_through_a_partly_named_story_once() {
     }
 }
 
-/// The export warning about missing fonts for the type `s`'s document writes.
+/// The export warning about missing fonts for the type `s`'s document writes; `None` without one.
 fn substitution_warning(s: &Session) -> Option<String> {
     let d = &s.doc().unwrap().doc;
-    crate::cmd::fonts::substitution_warning(d, &d.layers, None, crate::cmd::fileio::HiddenArtwork::Omitted)
+    let warnings = crate::cmd::fonts::export_font_warnings(d, &d.layers, None, crate::cmd::fileio::HiddenArtwork::Omitted);
+    assert!(warnings.len() < 2, "{warnings:?}");
+    warnings.into_iter().next()
 }
 
 #[test]

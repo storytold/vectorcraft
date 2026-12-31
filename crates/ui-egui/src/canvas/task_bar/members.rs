@@ -99,17 +99,19 @@ impl MemoProps for Live {
 }
 
 /// A generation of what the font family picker, the font style select and the Font Size field show and edit: the family
-/// and style, the picker's settings, filters and family sets, its sample text while a control outside the canvas has the
-/// keyboard focus (as an open picker has, the only one that shows it), the size with its unit and edit target, whether a
-/// hovered row previews, and the fonts. `None` with no type to show.
+/// and style that typed text takes and those shown, the families an empty story mixes, the picker's settings, filters
+/// and family sets, its sample text while a control outside the canvas has the keyboard focus (as an open picker has,
+/// the only one that shows it), the size with its unit and edit target, whether a hovered row previews, and the fonts.
+/// `None` with no type to show.
 fn type_shown(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
     let style = character::font_field_style(app)?;
     let hold = font_menu::hold(app);
     // A document in a window of its own shows its bar there.
     #[cfg(not(target_arch = "wasm32"))]
     crate::font_library::follow_menu(app, ctx);
+    let shown = (character::shown_font(app, &style), character::empty_story_families(app));
     let fonts = (
-        (style.font_family, style.font_style),
+        (style.font_family, style.font_style, shown),
         focus_off_canvas(app, ctx).then(|| font_menu::sample_text(app)),
         (hold.settings, hold.filters, hold.document, hold.recently_added, hold.library),
         app.session.prefs.font_preview,
@@ -345,5 +347,43 @@ pub(crate) mod runs {
     /// Makes this thread run the members in every pass with `on`, and only when what they show changed without it.
     pub(crate) fn run_in_every_pass(on: bool) {
         EVERY_PASS.with(|every| every.set(on));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::NodeId;
+
+    #[test]
+    fn another_empty_frames_family_changes_type_generation() {
+        if !crate::testing::in_own_process("canvas::task_bar::members::tests::another_empty_frames_family_changes_type_generation") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        let area = json!({"x": 10, "y": 10, "text": "", "font": "Source Sans 3", "area": {"width": 150, "height": 60}});
+        let first = app.run("text.create", area).unwrap()["id"].as_u64().expect("text.create answers the new type's id");
+        let second = app.run("text.thread.add", json!({"from": first, "rect": [200, 10, 150, 60]})).unwrap()["id"].as_u64();
+        let second = NodeId(second.expect("text.thread.add answers the new frame's id"));
+        app.run("select.set", json!({"ids": [first]})).unwrap();
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": first, "anchor": 0, "caret": 0}));
+        app.run("select.all", json!({})).unwrap();
+
+        let ctx = crate::testing::ui_context();
+        let generation_for = |app: &mut VectorcraftApp, family: &str| {
+            let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+            let NodeKind::Text(text) = &mut doc.node_mut(second).unwrap().kind else { panic!("not text") };
+            for run in &mut text.runs {
+                run.style.font_family = family.into();
+            }
+            assert_eq!(character::empty_story_families(app), ["Source Sans 3", family]);
+            type_shown(app, &ctx).expect("the task bar shows type controls")
+        };
+        let serif = generation_for(&mut app, "Source Serif 4");
+        let mono = generation_for(&mut app, "JetBrains Mono");
+        assert_ne!(mono, serif, "another family changes the generation");
+        assert_eq!(type_shown(&mut app, &ctx), Some(mono), "the same story keeps the generation");
     }
 }

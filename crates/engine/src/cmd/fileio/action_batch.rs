@@ -1020,8 +1020,8 @@ impl SameDocument {
     /// When the steps played on the document opened for the source file at `path` (`played`: the
     /// file's row), adds its art to the document as a group named after the file. The row then gives
     /// the group's id as `placed`. The file's document is closed without saving it either way.
-    /// `warnings` are those of opening the file.
-    fn place(&self, s: &mut Session, label: &str, path: &str, warnings: &[String], played: Result<Value>) -> Result<Value> {
+    /// `warnings` starts with the file's opening warnings and also collects placement warnings.
+    fn place(&self, s: &mut Session, label: &str, path: &str, warnings: &mut Vec<String>, played: Result<Value>) -> Result<Value> {
         const C: &str = "action.batch";
         let art = played.and_then(|row| {
             let file = s.documents().iter().find(|d| Some(d.uid) == self.source.get());
@@ -1037,7 +1037,9 @@ impl SameDocument {
         let placed = art.and_then(|(mut row, group)| {
             active?;
             let before = self.still_placed(s.doc()?);
-            let id = crate::cmd::place::add_group(s, label, group, &before, C)?;
+            let (id, mut added) = crate::cmd::place::add_group(s, label, group, &before, C)?;
+            added.retain(|warning| !warnings.contains(warning));
+            warnings.append(&mut added);
             self.placed.borrow_mut().push((id, super::file_name(path)));
             row["placed"] = json!(id.0);
             Ok(row)
@@ -1169,9 +1171,9 @@ fn play_folder(
         let (open, result) = process_one_file(s, &run, &places, path, (&mut picker, pick), guard, &mut written);
         picker.written.extend(written.iter().cloned());
         // A file that stays open shows its own missing links; a placed one is closed, failed or not.
-        let warnings = same.map(|_| open_warnings(&open)).unwrap_or_default();
+        let mut warnings = same.map(|_| open_warnings(&open)).unwrap_or_default();
         let result = match same {
-            Some(same) => same.place(s, run.label, path, &warnings, result),
+            Some(same) => same.place(s, run.label, path, &mut warnings, result),
             None => result,
         };
         let with_warnings = |mut row: Value| {
@@ -1278,13 +1280,19 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
         let lower = stem.to_lowercase();
         let reserved_folder = |name: &str| (name != lower && taken.contains(name)) || (reserved.contains(name) && !(name == lower && planned_folder));
         let mut pass = || process_one_dataset(s, &run, &places, key, name, (stem, &reserved_folder), &mut written);
-        let result = match &kept {
+        let (selected, result) = match &kept {
             Some(kept) => crate::file_access::with_write_guard(KeptFiles::guard(kept, own.as_deref()), pass),
             None => pass(),
         };
+        let with_warnings = |mut row: Value| {
+            if let Some(warnings) = selected.get("warnings") {
+                row["warnings"] = warnings.clone();
+            }
+            row
+        };
         match result {
             Ok(row) => {
-                processed.push(row);
+                processed.push(with_warnings(row));
                 if let Some(log) = log {
                     log.played();
                 }
@@ -1298,7 +1306,7 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
                 if run.captured.borrow().remaining.is_none() {
                     return Err(e);
                 }
-                processed.push(json!({"dataset": name, "error": error}));
+                processed.push(with_warnings(json!({"dataset": name, "error": error})));
                 if run.stop_on_error {
                     return Ok(json!({"processed": processed, "count": processed.len(), "failed": failed, "stopped": true}));
                 }
@@ -1309,22 +1317,27 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
 }
 
 /// Whether `a` and `b` name the same directory entry: the same name listed in the same folder
-/// ([`listed_entry`]). A file whose name differs from the other's only in case is another file on
+/// ([`listed_name`]). A file whose name differs from the other's only in case is another file on
 /// a case-sensitive file system, and a link to a file, hard or symbolic, is an entry of its own;
 /// two spellings of one name on a case-insensitive volume are the same entry.
 #[cfg(not(target_arch = "wasm32"))]
 fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
-    listed_entry(a).is_some_and(|a| listed_entry(b) == Some(a))
+    let (Some((dir, a)), Some((other, b))) = (named_entry(a), named_entry(b)) else { return false };
+    if dir != other {
+        return false;
+    }
+    // One name needs no listing, which the folder's permissions may refuse.
+    if a == b {
+        return dir.join(a).symlink_metadata().is_ok();
+    }
+    listed_name(&dir, a).is_some_and(|a| listed_name(&dir, b) == Some(a))
 }
 
-/// The folder that holds `path`, with its links followed, and the name that folder lists for the
-/// entry `path` names ([`listed_name`]); none when there is no such entry.
+/// The folder that holds `path`, with its links followed, and the name `path` gives in it.
 #[cfg(not(target_arch = "wasm32"))]
-fn listed_entry(path: &std::path::Path) -> Option<(std::path::PathBuf, std::ffi::OsString)> {
+fn named_entry(path: &std::path::Path) -> Option<(std::path::PathBuf, &std::ffi::OsStr)> {
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-    let dir = std::fs::canonicalize(dir).ok()?;
-    let name = listed_name(&dir, path.file_name()?)?;
-    Some((dir, name))
+    Some((std::fs::canonicalize(dir).ok()?, path.file_name()?))
 }
 
 /// The name the folder `dir` lists for the entry `name` names in it: `name` itself when the folder
@@ -1401,13 +1414,14 @@ impl KeptFiles {
             let dir = std::fs::canonicalize(dir).ok().map(crate::cmd::findfiles::plain);
             let Some(dir) = dir.filter(|dir| dir.starts_with(&self.folder)) else { continue };
             let key = dir.join(name);
+            // `own_target` has its links followed and `path` may not, so they are compared as entries.
+            let names = |file: &std::path::Path| file == target.as_path() || same_entry(&key, file);
             // A folder there, or a link to one, is not replaced: a write into it is checked on its own.
             match target.symlink_metadata() {
                 Err(_) => new.push(key),
                 Ok(meta) if meta.is_dir() || self.wrote(&key) => {}
                 Ok(meta) if meta.is_symlink() && std::fs::metadata(target).is_ok_and(|m| m.is_dir()) => {}
-                Ok(_) if own.is_some_and(|own| own == target.as_path() || same_entry(&key, own)) => {}
-                Ok(_) if own_target == Some(target.as_path()) => {}
+                Ok(_) if own.is_some_and(names) || own_target.is_some_and(names) => {}
                 Ok(_) => {
                     return Err(format!("{} was in the destination folder before the batch, which does not replace it", name.to_string_lossy()));
                 }
@@ -1800,7 +1814,7 @@ fn capture_keys(names: &[String]) -> Vec<String> {
 }
 
 /// Plays the steps on the data set named `name`, keeping its resolved values under `key`
-/// ([`capture_keys`]).
+/// ([`capture_keys`]). Returns the selection reply for its warnings, and the result of the pass.
 #[cfg(not(target_arch = "wasm32"))]
 fn process_one_dataset(
     s: &mut Session,
@@ -1810,13 +1824,19 @@ fn process_one_dataset(
     name: &str,
     (stem, reserved): (&str, &dyn Fn(&str) -> bool),
     written: &mut HashSet<String>,
-) -> Result<Value> {
-    s.execute("dataset.select", &json!({"name": name}))?;
-    let names = PassNames::new(s, stem, "vectorcraft", reserved);
-    let batch = play_steps(s, run, places, key, &names, written)?;
-    // Data sets share one open document: write each row out but leave it open for the next.
-    finish_destination(s, run, stem, "vectorcraft", key, false, written)?;
-    Ok(json!({"dataset": name, "result": batch}))
+) -> (Value, Result<Value>) {
+    let selected = match s.execute("dataset.select", &json!({"name": name})) {
+        Ok(selected) => selected,
+        Err(e) => return (Value::Null, Err(e)),
+    };
+    let mut pass = || -> Result<Value> {
+        let names = PassNames::new(s, stem, "vectorcraft", reserved);
+        let batch = play_steps(s, run, places, key, &names, written)?;
+        // Data sets share one open document: write each row out but leave it open for the next.
+        finish_destination(s, run, stem, "vectorcraft", key, false, written)?;
+        Ok(json!({"dataset": name, "result": batch}))
+    };
+    (selected, pass())
 }
 
 /// Writes the pass over `source` to the batch's destination: a file source, given by its path, is
@@ -2120,7 +2140,8 @@ fn web_output(run: &Run<'_>, params: &Value, doc: &vectorcraft_doc::Document) ->
 }
 
 /// The format a save or export step writes: its command's own, else its `format`. `None` when it
-/// gives none.
+/// gives none. A step whose command refuses its `format` gets the format that the command writes
+/// for it in a saved step ([`super::export::own_format`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn step_format<'a>(id: &str, step: &'a Value) -> Option<&'a str> {
     let format = step.get("params").and_then(|p| p.get("format")).and_then(Value::as_str).filter(|f| !f.is_empty());
@@ -3314,8 +3335,33 @@ mod tests {
         let path = path.to_string_lossy();
         s.execute("document.open", &json!({"path": path})).unwrap();
         same.source.set(Some(s.active().unwrap().uid));
-        let row = same.place(s, "Icons", &path, &[], Ok(json!({}))).unwrap();
+        let row = same.place(s, "Icons", &path, &mut vec![], Ok(json!({}))).unwrap();
         vectorcraft_doc::NodeId(row["placed"].as_u64().unwrap())
+    }
+
+    #[test]
+    fn batch_placing_reports_cross_layer_text_wrap_in_the_file_row() {
+        use crate::cmd::library::layers::FLOWS_BETWEEN_LAYERS;
+
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-wrap");
+        let mut source = target();
+        let area = json!({"x": 0, "y": 0, "text": "word ".repeat(100), "size": 12, "area": {"width": 200, "height": 200}});
+        source.execute("text.create", &area).unwrap();
+        source.execute("layer.new", &json!({"name": "Art"})).unwrap();
+        // The wrap changes the lines of its own layer's type, so it stays when the layers join.
+        source.execute("text.create", &area).unwrap();
+        let art = source.execute("shape.rectangle", &json!({"x": 50, "y": 60, "width": 60, "height": 60})).unwrap();
+        source.execute("object.textWrap.make", &json!({"ids": [art["id"]]})).unwrap();
+        let path = dir.join("wrap.vectorcraft");
+        source.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+
+        let reply = place_batch(&mut target(), &dir, json!({})).unwrap();
+        let row = &reply["processed"][0];
+        assert!(row["placed"].is_u64(), "{reply}");
+        assert!(row["warnings"].as_array().is_some_and(|warnings| warnings.contains(&json!(FLOWS_BETWEEN_LAYERS))), "{reply}");
+        for field in ["warning", "previewWarning"] {
+            assert!(!reply[field].as_str().is_some_and(|w| w.contains(FLOWS_BETWEEN_LAYERS)), "{reply}");
+        }
     }
 
     /// An object that took the id of a group that Undo removed is not selected with the groups
@@ -4231,6 +4277,81 @@ mod tests {
         assert_eq!(file_names(&dest), ["Alpha-2-A.svg", "Alpha-2-C.svg", "Alpha-A.svg", "proof.svg"]);
     }
 
+    /// A step may write the file the document's own link leads to when the destination folder is
+    /// given through a link as well.
+    #[cfg(unix)]
+    #[test]
+    fn batch_replaces_the_target_of_its_own_link_in_a_folder_behind_a_link() {
+        let base = vectorcraft_testkit::TempDir::new("batch-linked-folder");
+        std::fs::create_dir(base.join("real")).unwrap();
+        let dest = base.join("linked");
+        std::os::unix::fs::symlink(base.join("real"), &dest).unwrap();
+        let alias = dest.join("Alpha-A.svg");
+        let target = dest.join("proof.svg");
+        let mut s = batch_document_with_link(&alias, &target);
+        batch_export_after_link_write(&mut s, &dest, &target);
+        assert!(std::fs::symlink_metadata(&alias).unwrap().file_type().is_symlink());
+        assert_eq!(file_names(&dest), ["Alpha-2-A.svg", "Alpha-2-C.svg", "Alpha-A.svg", "proof.svg"]);
+    }
+
+    /// In a destination folder given through a link, a pass may replace the file its own link leads
+    /// to, and neither another link to that file, symbolic or hard, nor another file. The same holds
+    /// in a folder that may be written but not listed.
+    #[cfg(unix)]
+    #[test]
+    fn kept_files_in_a_folder_behind_a_link_allow_only_the_own_file() {
+        let base = vectorcraft_testkit::TempDir::new("batch-linked-folder-kept");
+        std::fs::create_dir(base.join("real")).unwrap();
+        let dest = base.join("linked");
+        std::os::unix::fs::symlink(base.join("real"), &dest).unwrap();
+        for name in ["proof.svg", "other.svg"] {
+            std::fs::write(dest.join(name), b"old").unwrap();
+        }
+        for name in ["own.svg", "second.svg"] {
+            std::os::unix::fs::symlink(dest.join("proof.svg"), dest.join(name)).unwrap();
+        }
+        std::fs::hard_link(dest.join("proof.svg"), dest.join("hard.svg")).unwrap();
+        let own = dest.join("own.svg");
+        let kept = std::rc::Rc::new(KeptFiles::of(dest.to_str()).unwrap());
+        let guard = KeptFiles::guard(&kept, own.to_str());
+        let checks = || {
+            [dest.clone(), base.join("real")]
+                .map(|folder| ["own.svg", "proof.svg", "second.svg", "hard.svg", "other.svg"].map(|name| guard(&folder.join(name)).is_ok()))
+        };
+        let listed = checks();
+        let mode = |mode| std::fs::set_permissions(base.join("real"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o300);
+        let unlisted = checks();
+        mode(0o700);
+        assert_eq!(listed, [[true, true, false, false, false]; 2]);
+        assert_eq!(unlisted, listed);
+    }
+
+    /// One name in one folder is the same entry only while the folder has it; a link that leads
+    /// nowhere is an entry.
+    #[cfg(unix)]
+    #[test]
+    fn same_entry_needs_an_entry() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-same-entry");
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join("dangling")).unwrap();
+        let same = |name: &str| same_entry(&dir.join(name), &dir.join(name));
+        assert_eq!(["missing", "dangling"].map(same), [false, true]);
+    }
+
+    /// The file the document's link leads to may be replaced when its real path is spelled
+    /// differently from the path written, as with the `\\?\` that following links adds on Windows.
+    #[test]
+    fn kept_files_allow_the_own_target_by_its_real_path() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-own-real-path");
+        for name in ["proof.svg", "other.svg"] {
+            std::fs::write(dest.join(name), b"old").unwrap();
+        }
+        let kept = KeptFiles::of(dest.to_str()).unwrap();
+        let own_target = std::fs::canonicalize(dest.join("proof.svg")).unwrap();
+        let allowed = |name: &str| kept.check(&dest.join(name), None, Some(&own_target)).is_ok();
+        assert_eq!(["proof.svg", "other.svg"].map(allowed), [true, false]);
+    }
+
     /// A redirected export skips a link whose target in a subfolder received a checked write.
     #[cfg(unix)]
     #[test]
@@ -4354,7 +4475,7 @@ mod tests {
     }
 
     #[test]
-    fn a_step_writes_the_format_of_its_command_whatever_format_it_gives() {
+    fn a_step_is_named_after_the_format_of_its_command_whatever_format_it_gives() {
         let format = |id: &str, params: Value| step_format(id, &json!({"command": id, "params": params})).map(str::to_string);
         for (id, given, want) in [
             ("document.exportPdf", "svg", "pdf"),

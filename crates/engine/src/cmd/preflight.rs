@@ -103,7 +103,7 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
         let pages = indices.iter().filter_map(|i| st.doc.artboards.get(*i).map(|a| (a.rect, craft_geom::Affine::IDENTITY))).collect();
         let warnings = if output == "pdf" { cmyk_document_warning(st, &indices, &statuses).into_iter().collect() } else { vec![] };
         super::print::PreflightContext {
-            art: std::borrow::Cow::Borrowed(&st.doc),
+            art: st.doc.without_edit_modes(),
             layers: vectorcraft_pdf::PrintLayers::Visible,
             bitmap: false,
             pages,
@@ -118,7 +118,7 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
     vectorcraft_pdf::keep_layers(&mut layers, context.layers);
     let typed = super::fonts::preflight_type(&doc, &layers, &areas, output == "print");
     let mut output_warnings = super::print::fallback_warnings(&typed.fallbacks);
-    output_warnings.extend(incomplete.map(str::to_owned));
+    output_warnings.extend(incomplete.filter(|_| typed.fallbacks.uninspected).map(str::to_owned));
     output_warnings.extend(context.warnings);
     let mut findings = vec![];
     let db = FontDb::global();

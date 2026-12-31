@@ -2259,7 +2259,7 @@ fn font_variation_settings_become_variable_font_settings() {
 
 /// `font-kerning: none` turns the font's pair kerning off, `auto` and `normal` inside it turn it on
 /// again, and it is inherited as CSS inherits it. As an attribute it does nothing, in browsers too:
-/// it is no presentation attribute.
+/// it is no presentation attribute. The `kern` of `font-feature-settings` takes precedence over it.
 #[test]
 fn font_kerning_none_leaves_the_letters_at_their_own_widths() {
     let open_text = |body: &str| only_text(&open(body)).clone();
@@ -2277,6 +2277,10 @@ fn font_kerning_none_leaves_the_letters_at_their_own_widths() {
         (inside("font-kerning:normal"), &kerned),
         (inside("font-kerning:initial"), &kerned),
         (r#"<text y="90" font-size="80" font-kerning="none">AVAX</text>"#.to_string(), &kerned),
+        (r#"<text y="90" font-size="80" style="font-feature-settings:'kern' 0">AVAX</text>"#.to_string(), &own),
+        (inside("font-kerning:normal;font-feature-settings:'kern' off"), &own),
+        (inside("font-feature-settings:'kern'"), &kerned),
+        (inside("font-feature-settings:'liga' 0"), &own),
     ] {
         let got = glyph_origins(&open_text(&body));
         assert!(got.len() == 4 && got.iter().zip(expected).all(|(a, b)| close(a.x, b.x, 1e-6)), "{body}: {got:?}, not {expected:?}");

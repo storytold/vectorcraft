@@ -281,6 +281,7 @@ fn keyed() -> usize {
 #[test]
 fn library_panels_serialise_and_hash_their_brushes_once() {
     const MANY: usize = 300;
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let dir = std::env::temp_dir().join(format!("vc-brush-many-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

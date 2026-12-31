@@ -53,8 +53,10 @@ fn export_pdf_overprint_is_preserved_or_discarded() {
     s.execute("object.setOverprint", &json!({"stroke": true})).unwrap();
     let overprints = |s: &mut Session, p: Value| {
         let v = s.execute("document.exportPdf", &p).unwrap();
-        assert!(warnings(&v).iter().all(|w| !w.contains("overprint")), "{:?}", warnings(&v));
-        String::from_utf8_lossy(&b64(&v)).matches("/OP true/op true/OPM 1").count()
+        let states = String::from_utf8_lossy(&b64(&v)).matches("/OP true/op true/OPM 1").count();
+        // The strokes are written in RGB, whose overprint leaves no process ink below, with one warning.
+        assert_eq!(warnings(&v).iter().filter(|w| w.contains("overprint")).count(), states, "{:?}", warnings(&v));
+        states
     };
     assert_eq!(overprints(&mut s, json!({"compression": {"compressText": false}})), 1);
     assert_eq!(overprints(&mut s, json!({"advanced": {"overprint": "discard"}})), 0);

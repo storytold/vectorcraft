@@ -1,15 +1,1 @@
-<!-- @license lucide-static v1.49.0 - ISC -->
-<svg
-  class="lucide lucide-folder-open"
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(-0.7495 -0.9171) scale(1.0476)" stroke-width="1.4318"><path d="M2.5 18.7V6a1.4 1.4 0 0 1 1.4-1.4h4.1a1.4 1.4 0 0 1 1 .4l2.1 2.1h8a1.4 1.4 0 0 1 1.4 1.4v1.35L5 11Z" fill="currentColor" stroke="none" fill-opacity="0.45"/><path d="M2.5 17.7V6a1.4 1.4 0 0 1 1.4-1.4h4.1a1.4 1.4 0 0 1 1 .4l2.1 2.1h8a1.4 1.4 0 0 1 1.4 1.4v1.1" stroke-width="1.2409"/><path d="M2.5 18.7 5 10.9A1.5 1.5 0 0 1 6.4 10h14.4a1 1 0 0 1 .95 1.3l-2.35 7.6A1.5 1.5 0 0 1 18 20H3.5a1 1 0 0 1-1-1.3Z" fill="currentColor" stroke="none" fill-opacity="0.22"/><path d="M3.03 17.3h16.86l-.49 1.6A1.5 1.5 0 0 1 18 20H3.5a1 1 0 0 1-1-1.3Z" fill="currentColor" stroke="none" fill-opacity="0.22"/><path d="M2.5 18.7 5 10.9A1.5 1.5 0 0 1 6.4 10h14.4a1 1 0 0 1 .95 1.3l-2.35 7.6A1.5 1.5 0 0 1 18 20H3.5a1 1 0 0 1-1-1.3Z"/><path d="M7.2 12.5h5.7" stroke-width="0.8591" opacity="0.7"/></g></svg>

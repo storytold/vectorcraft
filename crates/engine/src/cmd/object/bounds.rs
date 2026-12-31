@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms, placed_within};
-use vectorcraft_doc::{AnchorRef, RepeaterExtent, SymbolBoxes};
+use vectorcraft_doc::{AnchorRef, RepeaterExtent, SymbolBoxes, TransformedMasks};
 
 use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
@@ -622,7 +622,10 @@ fn snapped_art(
     };
     let at = || ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice);
     if xf != Affine::IDENTITY || copy {
-        transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, bool_or(p, "typeAreas", false));
+        let corners = after.corner_placements(ids.iter().copied());
+        // test-lint: allow ignored-type the command checked it with `check_switches` and `TRANSFORM_SWITCHES`
+        let areas = bool_or(p, "typeAreas", false);
+        transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, areas, &corners);
         if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
             return None;
         }
@@ -634,16 +637,27 @@ fn snapped_art(
 }
 
 /// Transform candidate bounds art, then re-snap any aligned compound paths enclosing it.
-fn transform_and_snap<'a>(d: &mut Document, at: impl Iterator<Item = &'a [usize]> + Clone, xf: Affine, sc: Scaling, areas: bool) {
+fn transform_and_snap<'a>(
+    d: &mut Document,
+    at: impl Iterator<Item = &'a [usize]> + Clone,
+    xf: Affine,
+    sc: Scaling,
+    areas: bool,
+    corners: &HashMap<NodeId, Affine>,
+) {
+    let mut masks = TransformedMasks::default();
     for q in at.clone() {
         if let Some(n) = d.node_mut_at(q)
             && !(areas && resize_type_area(n, xf, sc.patterns.then_some(xf)))
         {
-            transform_node(n, xf, sc, true);
+            if let Some(&placement) = corners.get(&n.id) {
+                n.start_corner_axes(placement, Some((xf, sc.repeater_extent)));
+            }
+            transform_node(n, xf, sc, true, &mut masks);
         }
     }
     for q in at {
-        keep_compound_aligned_at(d, q, sc);
+        keep_compound_aligned_at(d, q, sc, &mut masks);
     }
 }
 
@@ -805,6 +819,9 @@ fn fitted_size(
     } else {
         HashMap::new()
     };
+    // Older envelopes in keys measured where they are stored, which the edit turns from where they are
+    // drawn. With `drawn` the roots are measured where they are drawn.
+    let corner_placements = d.corner_placements(ids.iter().copied().filter(|_| !is_drawn(p)));
     let vs = if !s.prefs.use_preview_bounds {
         g
     } else if by_glyphs {
@@ -895,6 +912,7 @@ fn fitted_size(
         {
             let mut n = st.doc.node(root.id)?.clone();
             let stored = crate::cmd::oncanvas::stored_transform_in(placement, xf);
+            n.start_corner_axes(placement, Some((stored, sc.repeater_extent)));
             n.transform(stored, Scaling { pattern_frame: sc.patterns.then_some(placement), ..sc });
             rebuild_extent_outlines(&mut n, extent);
             return Some((n, placement));
@@ -903,6 +921,9 @@ fn fitted_size(
         if !(resize_areas && resize_type_area(&mut n, xf, sc.patterns.then_some(xf))) {
             if origin.is_some() && resize_areas && area_text(root).is_some() {
                 return None;
+            }
+            if let Some(&placement) = corner_placements.get(&root.id) {
+                n.start_corner_axes(placement, Some((xf, sc.repeater_extent)));
             }
             n.transform(xf, sc);
         }
@@ -913,10 +934,14 @@ fn fitted_size(
     };
     // Measure trial resizes before pixel snapping, reshaping area text as the edit does.
     // Pattern-only edits still measure the proposed art transform to find the scale for the tiles.
-    let measure_trial = |symbols: &SymbolBoxes<'_>, sx, sy| {
-        if symbols.bounds_work_limit_hit() {
+    let brushes = effects::preview::BrushBoxes::default();
+    // `out_of_brushes` is set by a trial whose brush art passes the work limit: its box is an estimate. The
+    // search samples another scale only while the size it has misses the one asked for, so the fit is not finished then.
+    let measure_trial = |symbols: &SymbolBoxes<'_>, out_of_brushes: &std::cell::Cell<bool>, sx, sy| {
+        if symbols.bounds_work_limit_hit() || out_of_brushes.get() {
             return None;
         }
+        let brushes = brushes.renew();
         #[cfg(test)]
         DRAWN_SIZE_SAMPLES.set(DRAWN_SIZE_SAMPLES.get() + 1);
         let (xf, sc) = trial_transform(sx, sy)?;
@@ -926,16 +951,19 @@ fn fitted_size(
             if placement != Affine::IDENTITY {
                 n.transform(placement, false);
             }
-            bounds = craft_geom::union_opt(bounds, effects::preview::bounds_in_with(symbols, &n, to_local, how));
-            if symbols.bounds_work_limit_hit() {
+            bounds = craft_geom::union_opt(bounds, effects::preview::shown_bounds_in_with(symbols, brushes, &n, to_local, how));
+            out_of_brushes.set(brushes.spent());
+            if symbols.bounds_work_limit_hit() || out_of_brushes.get() {
                 return None;
             }
         }
         bounds
     };
-    let measure = |sx, sy| measure_trial(&symbols, sx, sy);
-    let probe_symbols = std::cell::OnceCell::new();
-    let probe = |sx, sy| measure_trial(probe_symbols.get_or_init(|| d.symbol_boxes().with_exact_geometry()), sx, sy);
+    let out_of_brushes = std::cell::Cell::new(false);
+    let measure = |sx, sy| measure_trial(&symbols, &out_of_brushes, sx, sy);
+    // A probe past the limit only ends the search for a larger scale.
+    let (probe_symbols, probe_out_of_brushes) = (std::cell::OnceCell::new(), std::cell::Cell::new(false));
+    let probe = |sx, sy| measure_trial(probe_symbols.get_or_init(|| d.symbol_boxes().with_exact_geometry()), &probe_out_of_brushes, sx, sy);
     let validate = |sx, sy| {
         let Some((xf, sc)) = trial_transform(sx, sy) else { return false };
         sc.repeater_extent == RepeaterExtent::Whole
@@ -1117,7 +1145,7 @@ fn fitted_size(
             let keeps_copies = !mirrors.contains(&true) && (0..2).all(|axis| drawn_target[axis] != 0.0 || !scalable_axis(axis));
             let step_fit = whole_copies && keeps_copies;
             // An axis with nothing to scale has nothing to turn over.
-            let size = std::array::from_fn(|axis| if mirrors[axis] { drawn_target[axis] } else { drawn_target[axis].abs() });
+            let size: [f64; 2] = std::array::from_fn(|axis| if mirrors[axis] { drawn_target[axis] } else { drawn_target[axis].abs() });
             let fixed_stroke_needs_measure = || {
                 // Page sizing adds a drawn fit for fixed strokes whose margins can change.
                 page && !strokes
@@ -1136,13 +1164,20 @@ fn fitted_size(
             let stroke_only = stroke_axes.into_iter().any(|scales| scales);
             measure_art = reflows_area || preview_fit && (anchors.is_some() || stroke_only || drawn() || fixed_stroke_needs_measure()) || rebuild_fit;
             let fitted = if measure_art {
-                let free = std::array::from_fn(scalable_axis);
+                let free: [bool; 2] = std::array::from_fn(scalable_axis);
                 let oversized = if step_fit {
                     OversizedSide::ProbeLarger { measure: &probe, validate: &validate }
                 } else {
                     OversizedSide::TryMinimum { scale: least, kept: floors.map(|floor| floor.least), retry_empty: extent_grids && keeps_copies }
                 };
-                fit_drawn_size(measure, refi, size, v, free, oversized, closed)
+                // A level line has no height to scale, and the brush art of its scaled stroke changes its
+                // height with its width. When only the width is given, it is fitted alone. The same goes
+                // for the height of an upright line.
+                let follows = (0..2).find(|&axis| strokes && !free[axis] && free[1 - axis] && !given(p, SIDES[axis]));
+                let follows = follows.filter(|_| preview_fit && roots().any(|n| effects::preview::shows_brush_art(&symbols, n)));
+                let sample = |sx, sy| measure(sx, sy).map(|b| follows.map_or(b, |axis| with_side(b, axis, size[axis].abs())));
+                let fit = fit_drawn_size(sample, refi, size, v, free, oversized, closed);
+                referenced_as_drawn(fit, follows.is_some(), &measure, refi)
             } else if preview_fit {
                 spans()?.refit(rp, refi, size, closed)
             } else {
@@ -1229,7 +1264,7 @@ fn fitted_size(
         (kept, point)
     };
     let scale = about(rp, Affine::scale_non_uniform(kx, ky));
-    if symbols.bounds_work_limit_hit() {
+    if symbols.bounds_work_limit_hit() || out_of_brushes.get() {
         return Err(symbol_geometry_limit());
     }
     let xf = frame.conjugate(Affine::translate(to - new_rp) * scale);
@@ -1593,6 +1628,19 @@ fn refit_drawn_box(
     Some(best)
 }
 
+/// The scales and the reference point of `fit`. When one side `follows` the other, the fit measured
+/// that side with a set length, so the point is taken from the box that `measure` gives at those scales.
+fn referenced_as_drawn(fit: Option<(f64, f64, Point)>, follows: bool, measure: BoundsMeasure<'_>, refi: usize) -> Option<(f64, f64, Point)> {
+    let (sx, sy, at) = fit?;
+    let at = if follows { craft_geom::reference_point(measure(sx, sy)?, refi) } else { at };
+    Some((sx, sy, at))
+}
+
+/// `b` with the width (`axis` 0) or the height (`axis` 1) `side`.
+fn with_side(b: Rect, axis: usize, side: f64) -> Rect {
+    if axis == 0 { Rect { x1: b.x0 + side, ..b } } else { Rect { y1: b.y0 + side, ..b } }
+}
+
 /// `best`, or, while `best` misses a tolerance (`met`), a sample of `probes` that meets both
 /// tolerances or misses by less (`miss`).
 fn nearer_sample(
@@ -1676,7 +1724,7 @@ fn symbol_geometry_limit() -> EngineError {
 /// The error of command `cmd` when a size it needs can only be estimated
 /// ([`effects::preview::BoundsWorkLimit`]).
 pub(crate) fn bounds_work_limit(cmd: &str) -> EngineError {
-    bad(cmd, "the exact bounds exceed the work limit for transformed art or preview effects")
+    bad(cmd, "the exact bounds exceed the work limit for transformed art, preview effects or brush art")
 }
 
 /// The one scale that gives a side whose geometry is `geo` long the visual length `size`: `scaling` is the side's
@@ -1812,7 +1860,7 @@ fn reference_index(p: &Value) -> Result<usize> {
     if !reference.is_finite() || reference < 0.0 || reference.fract() != 0.0 {
         return Err(crate::cmd::bad("object.setBounds", "`reference` must be a whole number"));
     }
-    Ok(reference.min(8.0) as usize)
+    crate::cmd::in_range(reference, "reference", (0.0, 8.0), "object.setBounds").map(|n| n as usize)
 }
 
 /// The visual box of `ids` square to `frame`, as [`Document::oriented_bounds`] measures it: the

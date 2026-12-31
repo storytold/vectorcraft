@@ -392,6 +392,46 @@ fn rows_are_drawn_again_when_open_paths_stop_being_filled() {
     assert_eq!(layers(&on), layers(&on));
 }
 
+/// A row whose object is unchanged is drawn again, in the Layers and Links panels, when a definition the object draws by
+/// name changes. A new title draws nothing again.
+#[test]
+fn rows_are_drawn_again_when_a_definition_they_draw_changes() {
+    use vectorcraft_color::Swatch;
+    type Edit = (&'static str, fn(&mut Document));
+    let request = ThumbRequest::for_cell(24.0, 1.0);
+    let mut start = with_symbol("Badge", rect(900));
+    start.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Checks", vec![Arc::new(rect(901))]));
+    let ink = Swatch { name: "Ink One".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), global: true, spot: false };
+    start.swatches.push(ink);
+    let layer = start.layers.first().map(|l| l.id);
+    let id = start.alloc_id();
+    start.insert(layer, usize::MAX, instance(id.0, "Badge")).unwrap();
+    let start = Arc::new(start);
+    let edits: [Edit; _] = [
+        ("symbol art", |d| d.symbols[0].art = Arc::new(rect(902))),
+        ("pattern art", |d| d.patterns[0].art = vec![Arc::new(rect(903))]),
+        ("spot flag", |d| d.swatch_mut("Ink One").unwrap().spot = true),
+    ];
+    let row = LayerThumb::pixels(RowId::Node(id), craft::layers::ui::thumbs::ThumbContents::LayerBounds);
+    let ctx = egui::Context::default();
+    let layers = |doc: &Arc<Document>| LayerThumbs::new(&ctx, doc, None).revision(&row, &request);
+    let link = |doc: &Arc<Document>| NodeThumbs::new(doc, |id| node_arc(doc, id)).revision(&NodeThumb { uid: 1, node: id }, &request);
+    let edited = |edit: fn(&mut Document)| {
+        let mut doc = (*start).clone();
+        edit(&mut doc);
+        let doc = Arc::new(doc);
+        assert!(Arc::ptr_eq(&node_arc(&doc, id).unwrap(), &node_arc(&start, id).unwrap()), "the row's object is unchanged");
+        doc
+    };
+    for (what, edit) in edits {
+        let doc = edited(edit);
+        assert_ne!(layers(&doc), layers(&start), "the Layers row: {what}");
+        assert_ne!(link(&doc), link(&start), "the Links row: {what}");
+    }
+    let renamed = edited(|d| d.title = "Another".into());
+    assert_eq!((layers(&renamed), link(&renamed)), (layers(&start), link(&start)), "a title draws nothing");
+}
+
 /// A deferred picture retains its requested settings even when another frame changes them.
 #[test]
 fn deferred_thumbnails_keep_the_requested_color_settings() {

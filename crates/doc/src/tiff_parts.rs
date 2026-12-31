@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use crate::cmyk::{chunk_tables_fit, zeroed};
 use crate::source::{Source, SourceError};
-use crate::tiff_page::{MAX_DIRECTORIES, MAX_ENTRIES, MAX_SUB_IFDS, shown_page, type_size};
+use crate::tiff_page::shown_page;
 
 /// Most bytes of Photoshop layers (tag 37724) used to restore transparency. Larger layer data is
 /// unnecessary and is left out by [`shown_parts`].
@@ -21,12 +21,21 @@ const LEAST_GAP: u64 = 64 << 10;
 /// entries have fewer.
 const MOST_ENTRIES: usize = 1 << 20;
 
+/// Most directories a file read in parts has, those of the main chain and the ones its entries point
+/// to together.
+const MAX_DIRECTORIES: usize = 10_000;
+/// Most entries a directory may have.
+const MAX_ENTRIES: u64 = u16::MAX as u64;
+/// Most directories one entry may point to.
+const MAX_SUB_IFDS: u64 = 256;
+
 const PHOTOSHOP_LAYERS: u16 = 37724;
 /// The tags of the horizontal and the vertical resolution.
 const RESOLUTIONS: [u16; 2] = [282, 283];
 /// The tags that point to other directories: SubIFDs, Exif, GPS and Interoperability.
 const POINTERS: [u16; 4] = [330, 34665, 34853, 40965];
-/// The tags whose values [`shown_page`] reads: the two subfile types, the width, the height and SubIFDs.
+/// The tags whose values [`shown_page`] picks the image by: the two subfile types, the width, the height
+/// and SubIFDs.
 const SEARCHED: [u16; 5] = [254, 255, 256, 257, 330];
 
 /// Offsets in the file.
@@ -394,6 +403,17 @@ fn without(spans: &[Span], taken: &[Span]) -> Vec<Span> {
         }
     }
     left
+}
+
+/// The bytes one value of field type `ty` takes; `None` for unknown types.
+fn type_size(ty: u16) -> Option<u64> {
+    match ty {
+        1 | 2 | 6 | 7 => Some(1),
+        3 | 8 => Some(2),
+        4 | 9 | 11 | 13 => Some(4),
+        5 | 10 | 12 | 16..=18 => Some(8),
+        _ => None,
+    }
 }
 
 /// Whether `span` has a byte of `spans`, which are [`joined`].

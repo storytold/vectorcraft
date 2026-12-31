@@ -516,6 +516,39 @@ fn symbol_type_redraws_when_its_font_becomes_available() {
     assert_eq!(after, Renderer::new().render(&d, 300, 150, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
 }
 
+/// Feather and Inner Glow on a group clip the type in a symbol instance to the glyphs of a font that
+/// becomes available, whether the type is drawn between pixels or on whole ones.
+#[test]
+fn effects_on_a_group_clip_symbol_type_to_a_font_that_becomes_available() {
+    let _adding = adding_fonts();
+    const FAMILY: &str = "Outline Serif4";
+    let effects = [("stylize.feather", serde_json::json!({"radius": 1})), ("stylize.innerGlow", serde_json::json!({"color": "#ff0000", "blur": 2}))];
+    let mut kept = vec![];
+    for (id, params) in effects {
+        let mut d = Document::new(300.0, 150.0);
+        let style = CharStyle { size: 60.0, font_family: FAMILY.into(), ..Default::default() };
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(-140.0, 25.0), "Hamburg", style))));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Word".into(), art: Arc::new(text) });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Word".into(), xf: Affine::translate((150.3, 75.4)) });
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, group).unwrap();
+        for anti_alias in [AntiAlias::Art, AntiAlias::Type] {
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias, ..Default::default() };
+            let mut r = Renderer::new();
+            let before = r.render(&d, 300, 150, Affine::IDENTITY, &opts).pixels;
+            kept.push((format!("{id} with {anti_alias:?}"), d.clone(), opts, r, before));
+        }
+    }
+    assert!(vectorcraft_text::FontDb::global().add_font(serif_as(FAMILY)) > 0);
+    for (case, d, opts, r, before) in &mut kept {
+        let after = r.render(d, 300, 150, Affine::IDENTITY, opts).pixels;
+        assert_ne!(*before, after, "{case}: drawn in the font that arrived");
+        assert_eq!(after, Renderer::new().render(d, 300, 150, Affine::IDENTITY, opts).pixels, "{case}: as a new renderer draws it");
+    }
+}
+
 /// Type that a geometry effect outlines redraws in a font that becomes available: the art drawn for
 /// the effects of the type, of a group that holds it and of a symbol instance whose art holds it
 /// is made again when the fonts change.

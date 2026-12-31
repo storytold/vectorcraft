@@ -203,7 +203,7 @@ fn option_tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, open_key
             Grid::new(ROW_COLUMNS).indent(depth).fill_width().show(ui, |ui, _| {
                 if let Some(index) = group {
                     let output = Disclosure::new(Bind::given(expanded[index])).id_salt((key, path, "disclosure")).show(ui);
-                    output.response().clone().accessible_name(format!("{label} {}, {direction}", tl!("Options")));
+                    name_control(output.response(), format!("{label} {}, {direction}", tl!("Options")));
                     if let Some(&open) = output.value() {
                         expanded[index] = open;
                     }
@@ -229,10 +229,18 @@ fn option_tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, open_key
     });
 }
 
+/// Gives `shown`'s node in the accessibility tree the name `name`. A measuring run makes no node for a control, and a
+/// node made there for the name would stand outside the group that shows the control.
+fn name_control(shown: &egui::Response, name: String) {
+    if shown.ctx.has_accesskit_node(shown.id) {
+        shown.clone().accessible_name(name);
+    }
+}
+
 fn option_checkbox(ui: &mut egui::Ui, node: &mut Value, key: (&str, &str), label: &'static str, name: String) -> bool {
     let shown = state(node).map_or(Mixed::Mixed, Mixed::Same);
     let output = Checkbox::new(Bind::given(shown)).label(label).id_salt(key).show(ui);
-    output.response().clone().accessible_name(name);
+    name_control(output.response(), name);
     if let Some(&on) = output.value() {
         set_all(node, on);
         true

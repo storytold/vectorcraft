@@ -293,6 +293,11 @@ impl SGlyph {
         self.lead *= k;
     }
 
+    /// How far [`Turn::rise`] lifts the glyph, in font units.
+    pub(crate) fn pair_rise(&self) -> f64 {
+        self.turn.filter(|_| self.sy != 0.0).map_or(0.0, |t| t.rise / self.sy)
+    }
+
     /// A space between words. Spaces inside a tate-chu-yoko or warichu block are set with the block
     /// and take no part in justifying or breaking its line.
     pub fn is_space(&self) -> bool {

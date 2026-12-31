@@ -3449,6 +3449,12 @@ digits	Malayalam	Malayalam
 	Live curve fitting	Penyesuaian kurva langsung
 	The document has no colour swatches.	Dokumen tidak memiliki swatch warna.
 	Style Name:	Nama gaya:
+page-box	Art	Karya seni
+page-box	Bleed	Bleed
+page-box	Bounding Box	Kotak pembatas
+page-box	Crop	Area pangkas
+page-box	Media	Media
+page-box	Trim	Ukuran jadi
 	Crop To	Pangkas ke
 	e.g. 1-3, 5	mis. 1-3, 5
 	First Page	Halaman pertama
@@ -9419,7 +9425,7 @@ file-filter	Applications	Aplikasi
 @msg	the layer effects of {n} layers weren't drawn	efek lapisan dari {n} lapisan tidak digambar
 @msg	the vector masks of 1 layer weren't applied	masker vektor dari 1 lapisan tidak diterapkan
 @msg	the vector masks of {n} layers weren't applied	masker vektor dari {n} lapisan tidak diterapkan
-@msg	give color, none, swatch, gradient or opacity	berikan color, none, swatch, gradient, atau opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	berikan color, none, swatch, gradient, pattern, atau opacity
 @msg	the knockout of 1 layer wasn't applied	knockout dari 1 lapisan tidak diterapkan
 @msg	the knockout of {n} layers wasn't applied	knockout dari {n} lapisan tidak diterapkan
 @msg	1 layer was left out (hidden layers and the layers clipped to them)	1 lapisan tidak disertakan (lapisan tersembunyi dan lapisan yang dikliping padanya)

@@ -483,7 +483,7 @@ fn smudge_stick_leaves_the_raster_alone_when_a_setting_is_no_number() {
     let nan = f64::NAN;
     for (stroke, highlight, intensity) in [(nan, 0.0, 10.0), (2.0, nan, 10.0), (2.0, 0.0, nan)] {
         let mut out = src.clone();
-        PixelFx::SmudgeStick { stroke, highlight, intensity }.apply(&mut out, w, h, &space(w, h));
+        PixelFx::SmudgeStick { stroke, highlight, intensity, basis: Affine::IDENTITY }.apply(&mut out, w, h, &space(w, h));
         assert_eq!(out, src, "{stroke} {highlight} {intensity}");
     }
 }
