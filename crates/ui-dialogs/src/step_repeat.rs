@@ -43,9 +43,8 @@ impl Open {
         }
         let (uid, _) = self.document;
         if app.session().active().is_some_and(|doc| doc.uid == uid) {
-            let reason = tl!("The document was reverted. Reopen this dialog to continue.");
-            app.status(reason);
-            Some(reason.into())
+            app.status("The document was reverted. Reopen this dialog to continue.");
+            Some(tl!("The document was reverted. Reopen this dialog to continue.").into())
         } else if app.session().documents().iter().any(|doc| doc.uid == uid) {
             Some("switch back to the document where Step and Repeat was opened".into())
         } else {

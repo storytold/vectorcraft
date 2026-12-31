@@ -311,12 +311,15 @@ it fetches from beside the wasm, `startup` (before the app starts), `background`
 (only when the interface's text needs the face's script):
 
 - `crates/text/build.rs` turns the list into `vectorcraft_text::WEB_FONTS` (URL
-  `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest).
-- `cargo xtask web-fonts` (`xtask/src/web_fonts.rs`), the Trunk `post_build` hook, copies the files
-  there, checking each one's SHA-256. A listed face the checkout lacks is skipped with a warning, as
-  in `build.rs`, so an older craft-fonts just means fewer fonts.
-- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, logging `web font …` for any
-  that fail.
+  `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest) and `SERVED_FONTS` (the
+  `startup` and `demand` faces, with their URLs in `fonts/ui/`).
+- `cargo xtask web-fonts` (`xtask/src/web_fonts.rs`), the Trunk `post_build` hook, copies the files,
+  checking each one's SHA-256. The `startup` and `background` faces go to `fonts/<sha16>/`, and the
+  `startup` and `demand` faces to `fonts/ui/`. A listed face the checkout lacks is skipped with a
+  warning, as in `build.rs`, so an older craft-fonts just means fewer fonts.
+- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, for documents from the URLs in
+  `WEB_FONTS` (without the `demand` faces) and for the interface from those in `SERVED_FONTS`. It logs
+  `web font …` for any document font that fails.
 
 Try it: `cd apps/vectorcraft-web && CRAFT_FONTS_DIR=$PWD/../../../craft-fonts trunk serve`. To serve
 another craft-fonts face on the web, add a line to `web-fonts.txt`.
@@ -564,10 +567,11 @@ The lint also fails on a hit of `section-name`, which reports these calls when a
 
 ### Tests that depend on the runner
 
-The test runner decides the stack of a test's thread, and the machine decides where the temporary folder is. Two rules find tests whose result depends on them:
+The test runner decides the stack of a test's thread, and the machine decides where the temporary folder is. CI compiles the Windows tests on one machine and runs them on another. Three rules find tests whose result depends on this:
 
 - `deep-stack`: a test nests its input 200 levels deep or more (`"[".repeat(300)` with the closing `"]".repeat(300)`, or a helper such as `nested_groups(300)`) on the stack its thread happens to have. Frames are larger on Windows, so the same walk can overflow there. Run it with `vectorcraft_testkit::with_stack(1 << 20, || …)`, or on a `std::thread::Builder` with a `stack_size`. The rule does not report 20,000 levels or more: a walk that recurses once a level overflows every test's stack there. It does not report a test that sets a stack for only some of its walks.
 - `path-word`: a test that makes a temporary folder looks for a word that the folder's path can hold. `!status.contains("note")` fails on `Saved <folder>/Untitled-1.png` when the folder's path has `note` in it, and `error.contains("links")` passes on the name of the test's own folder `eps-links`. Compare the whole text, or look for a phrase with a space or punctuation (`"with 1 note"`).
+- `build-folder`: test code reads a file under `env!("CARGO_MANIFEST_DIR")`, the folder of the machine that compiled the test. Use `vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR"))`, which takes the folder that Cargo or nextest gives a running test. In a crate without that dependency, write `std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into())`. The rule does not report the macro in an `include_str!`, `include_bytes!` or `include!`, in a build script or in an example.
 
 ### Counts and pixels that vary
 
@@ -657,11 +661,13 @@ egui keeps the nodes of an accessibility tree in a hash map and lists them in th
 
 ### Values, messages and frames a test loses
 
-The lint also fails on a hit of these seven rules:
+The lint also fails on a hit of these nine rules:
 
+- `hidden-error`: `assert!(s.execute(id, &params).is_ok())` fails without the error, so a log from another system does not say what went wrong. Show it in the message, `assert!(r.is_ok(), "{:?}", r.err())`, or call `unwrap` where the test checks more. The rule reads `assert!`, `debug_assert!` and `prop_assert!`, and each operand of an outer `&&`. It does not report a message that shows the result by its name (the same call in the message runs again and can give another result), the result of `catch_unwind` or of the `join()` of a thread, whose panic is in the log already, or a test with `#[should_panic]`. A test that `only-weak` finds gets no second hit, also when a comment allows that one.
+- `either-outcome`: `assert!(matches!(r, Ok(_) | Err(TOO_LARGE)))` and `assert!(r.is_ok() || r.is_err())` pass when the call succeeds and when it fails, so a change from one to the other passes too. Assert the outcome that the code has for this input. The rule reports a `matches!` that takes an `Ok` and an `Err` when one of them takes any value, and an `||` of the two opposite answers about one expression. It does not report a pattern with an `if`, or one that names both values (`Ok(3) | Err(3)`).
 - `dropped-parse`: a test collects parsed values with `filter_map(|t| t.parse().ok())` or `flat_map(|t| t.parse())`. A value that the code wrote wrong, such as `12pt`, is then not in the list, and the assertions about the rest pass. Leave out what is no value by what it is, then `unwrap` each parse: `d.split(' ').filter(|t| !t.is_empty()).map(|t| t.parse::<f64>().unwrap())`. The rule also reads `from_str`, `from_str_radix`, a `.parse().ok()?` inside the closure, and a function or closure of the file that is passed by name. It does not report `find_map`, or a parse with a value to use instead (`.ok().unwrap_or(0)`).
 - `message-borrow`: the message of an `assert_eq!` or `assert_ne!` borrows or locks a value that a compared operand still holds, as in `assert_eq!(lefts(&panel.app()), [10.0], "{}", panel.app().ui.status)`. When the values differ, the test panics with `RefCell already mutably borrowed` instead of its message, and with a `Mutex` it hangs. Bind the compared value to a local first, or let a helper take the panel and borrow the app itself. `assert!` drops the values of its condition before it writes the message, so it is not reported.
-- `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`.
+- `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`. The rule also reports `ctx.run_ui(…).shapes`, and `let out = ctx.run_ui(…);` when the rest of the block reads only other fields of `out` or drops it: write `let mut out` and call `out.textures_delta.clear()`. Clearing both `out.textures_delta.set` and `out.textures_delta.free` counts too. An assignment to `out` drops the frame that it had, so clear that one first, unless the new value is made from it (`out = painted(out)`). An `out` that the test gives to a function or returns is not followed.
 - `idle-frame`: a test draws the app with `tick` or `app_frame` and expects a `repaint_delay` of `Duration::MAX`, so no more frames. The app scans the system's fonts in the background and asks for a frame when the scan ends, so the test fails when that happens during the frame. Call `vectorcraft_text::FontDb::global().wait_for_installed()` before the first frame. The rule follows the functions of the same file. A wait inside an `if` still counts. It does not report a comparison that ends a loop, or a test that calls a function of another file with `settle` or `steady` in its name.
 - `replaced-window`: a test opens a file or a dialog in its app and then calls `threaded(&mut app)` or `with_jobs(&mut app, …)` of the `background` test module. Both give the app a new window, and the open dialogs stay in the old one, so the test does not find them. Call `threaded_in_window(&mut app)`, which keeps the window, or give the app its jobs before the dialog opens. The rule follows the functions of the same file. It does not find a dialog that a command opens.
 - `unmade-folder`: a test saves a file to a path such as `dir.file("doc/art.vectorcraft")` in a test folder it has just made, and nothing before the save names the folder `doc`. The save fails, because it makes no folders. Call `std::fs::create_dir_all(dir.file("doc"))` first. The rule does not read a `Folder` that the file defines or gets from an `include!`.
@@ -690,6 +696,12 @@ When the test needs it so, write `// test-lint: allow <rule> <reason>` on the li
 `points.iter().map(off).fold(0.0, f64::max)` is 0.0 when there are no points, so `assert!(worst < 0.5)` passes when the code under test gives none. The lint also fails on a hit of `empty-maximum`, which reports an `assert!` that puts a number above such a maximum when the start value of the `fold` is already below that number. Assert the entries as well: `assert_eq!(points.len(), 8)` where the number is known, or `assert!(!points.is_empty())`.
 
 The rule follows the maximum through a local and through a function or a closure of the file. It does not report a collection whose entries the test writes out, such as an array or a range. It does not report a test that shows entries either: one where another assertion reads the collection or what it comes from, or that takes an entry with `points[0]` or `points.first().unwrap()`. A second upper bound, an `.all(…)`, `!points.iter().any(…)` and `worst.is_finite()` do not count, because they pass without entries. An assertion inside a function that the test calls is not checked. When the test may have no entries, write `// test-lint: allow empty-maximum <reason>` above the assertion.
+
+### Lengths that the type gives
+
+After `let kept = [first(), second()];`, `assert_eq!(kept.len(), 2)` passes whatever the two functions do, because `kept` is an array of 2. The lint also fails on a hit of `fixed-length`, which reports an assertion that only compares the length of such an array with a number, or that only checks `is_empty()`. Compare the array itself, `assert_eq!(kept, [a, b])`, or what is in its entries.
+
+The rule reads a local whose `let` gives it an array literal, a `.map(…)` of one, or a type such as `[T; 4]`. It does not report a comparison with a constant or another length, such as `assert_eq!(rows.len(), Kind::ALL.len())`, which shows that a written list is complete. It does not report a `vec![…]` or a slice either. `all-unguarded` does not count the length of an array for the lists inside it or for the items that a filter keeps: `assert!(kept.iter().flatten().all(…))` needs a check of an entry, such as `assert_eq!(kept[0].len(), 3)`. To keep the assertion, write `// test-lint: allow fixed-length <reason>` above it.
 
 ### Checks that some path is filled
 
@@ -1083,6 +1095,12 @@ The `label()` of a type outside the interface, such as `Dither::label`, gives an
 
 `english-label` reads the code of the interface crates (`crates/ui-*`) that ships. It reports a `label()` without `tl!` in the choices of `ParamKind::choice`, `ParamKind::radio` and `ParamKind::radio_with_details`, and in the label of `Entry::new`, also through a local that is the whole argument. It does not report a label that another function gets, or a file whose own `label` function translates with `tl!`. It does not find a label from a table of names, such as `TILES.iter().map(|(id, name)| Entry::new(*id, *name))`, so translate those with `tl!(*name)` as well. When the names are the same in every language, write `// test-lint: allow english-label <reason>` on the line above.
 
+### Status messages stored in the language of the interface
+
+The app stores a status message in English, and the status bar translates it when it draws. `app.status(tl!("No document"))` stores the translation. Agents, scripts and tests then read another text in each language, and the message stays in the old language when the language changes. Write `app.status("No document")`, or `app.status(i18n::fmt("{name} is open", &[("name", name)]))` for a message with a value. The translation of a status message is an `@msg` row. When the catalogs have a text only as a plain row, add it to `STATUS_ROWS` in `crates/ui-egui/src/i18n.rs`, and the status bar shows it by that row.
+
+`translated-status` reads the code of the interface crates (`crates/ui-*`) and of `apps` that ships. It reports a `tl!` in the argument of `app.status(…)` or `app.status_first(…)`, or in a value that is assigned to `ui.status`, also through a local that is the whole argument. It does not report a `tl_later!`, or a `status` of anything but the app. To keep the text, write `// test-lint: allow translated-status <reason>` on the line above.
+
 ### Linked files read on the UI thread
 
 `links.update`, `links.relink` and `links.embed` read and decode files, which freezes the window for a large file or a slow drive. In the interface, `placing::update`, `placing::relink`, `placing::relink_one` and `placing::embed` (`crates/ui-egui/src/placing.rs`) read the files on another thread first and then run the command.
@@ -1168,7 +1186,7 @@ Eight rules read the source for faults that the compiler, Clippy or a test finds
 - `dev-dependency` reports a `use`, an `extern crate` or a path of a crate in code that ships, when the `Cargo.toml` of the package has that crate only under `[dev-dependencies]`. The tests build with it, and the build without them does not find the crate. The rule reads all the code of the packages in `crates` and `apps` that have a changed source file or a changed `Cargo.toml`. A binding such as `use eframe::wgpu;` hides the crate name in relative paths, including when the binding comes from a file behind a `*` import. An `extern crate eframe as wgpu;` in the root of a library or a program hides it in all of its modules, also in `::wgpu`. A file outside `src` can be a module of the build script, so its uses of the crates of `[build-dependencies]` are not reported. It goes by the name in the manifest, so it misses a crate whose library has another name than its package.
 - `missing-param` reports a run of a command in a test that leaves out a parameter the command needs, such as `s.execute("graph.create", &json!({"type": "pie"})).unwrap()` without `x` and `y`. A command needs the keys that its function reads with a `…_req` function and a `?` before anything that can end it without an error. The rule reads the runs that `unlisted-param` reads, when the `json!` is written out.
 - `missing-field` reports a struct or a variant written without a field that the change adds to it, in any file of the workspace. Outside GitHub Actions it also compares the lines that the change adds with `upstream/main`, or with `origin/main` when there is no `upstream`: fetch that branch first, and merge it when the rule names a field that only it has. `--all` leaves this rule out.
-- `name-clash` reports a name that a module declares twice, imports twice, or both imports and declares, such as a second `use super::pathops::Beside;` or a second `fn sized`. It reads each file, each inline module, and each `impl` and `trait`, and counts a change of either of the two. The items of an `extern "C"` block count with those of the module around it. A module and a function can share a name, and so can two items under different `cfg` attributes. Two imports of the same path always count. An import such as `use a::size::{self};` brings a module or a type, so it also counts beside a declaration of one and beside another `{self}` import of that name. The text of any other import does not say whether it brings a type, a function or a macro, so the rule leaves it out: it does not report `struct Beside;` below `use super::pathops::Beside;`. It misses a clash that a macro makes, and one in the body of a function.
+- `name-clash` reports a name that a module declares twice, imports twice, or both imports and declares, such as a second `use super::pathops::Beside;` or a second `fn sized`. It reads each file, each inline module, and each `impl` and `trait`, and counts a change of either of the two. The items of an `extern "C"` block and the statics of a `thread_local!` count with those of the module around it. A module and a function can share a name, and so can two items under different `cfg` attributes. Two imports of the same path always count. An import such as `use a::size::{self};` brings a module or a type, so it also counts beside a declaration of one and beside another `{self}` import of that name. The text of any other import does not say whether it brings a type, a function or a macro, so the rule leaves it out: it does not report `struct Beside;` below `use super::pathops::Beside;`. It misses a clash that another macro makes, and one in the body of a function.
 
 To keep such code, write `// test-lint: allow <rule> <reason>` on the line above it. For `complex-type`, an `#[allow(clippy::type_complexity)]` on the item is enough, and for `test-only-fn` an `#[allow(dead_code)]`. Both also count on the `mod` that loads the file, and at the top of a file above it. An `allow` of a group that has the lint counts too, such as `clippy::all`, `unused` or `warnings`. When a change removes such an `allow` from a file above, neither rule reports the types and functions that the change leaves as they are.
 
@@ -1256,6 +1274,7 @@ crate counts as changed when it owns a changed file, or reads one that `[package
   then, and its result says how many of the tests passed. It fails when a test failed, and names it, or when the build
   had an error. A test that hangs fails when it reaches nextest's own limit of 30 minutes before that; otherwise the
   full CI finds it.
+- The result also counts the tests that ended early because something was missing, such as a font. The log names them.
 
 `cargo xtask ci changed origin/main` runs the same tests on your computer, for the committed and the uncommitted
 changes of tracked files. Run `git fetch origin main` first, so that it compares with the newest base. In a clone of
@@ -1272,6 +1291,10 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps. nextest ends a
   test that runs for 30 minutes as failed (`slow-timeout` in `.config/nextest.toml`); `cargo test` has
   no such limit.
+- Below each nextest run, `cargo xtask` lists the tests that passed but printed that they skip something
+  (a line with `SKIPPED:`), with that line. A plain `cargo nextest run` does not show what a passing test prints. In a
+  build with `CRAFT_FONTS_REQUIRED=1`, the run fails when a test misses a font of the build: its line says
+  `built without …` or names `craft-fonts` or `CRAFT_FONTS_DIR`.
 - On main, and on a pull request [once a label starts them](#when-ci-runs), CI builds the tests in
   one job for each group of crates in `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui`), `interface-tests` (its test
   crates), `engine` (`vectorcraft-engine`), `engine-tests` (its test crates and
@@ -1398,7 +1421,8 @@ macOS reads synchronously. Keep helper target gates aligned with their callers i
 dead-code warnings across the workspace.
 
 `Cargo.toml` denies these clippy lints for the whole workspace, and `cargo xtask ci` runs clippy with
-`-D warnings`. Its last step, `cargo xtask wasm`, runs clippy again for `wasm32-unknown-unknown`, which
+`-D warnings`. The step also fails when Cargo itself warns about the workspace, for example about a key in a manifest
+that it does not use. Its last step, `cargo xtask wasm`, runs clippy again for `wasm32-unknown-unknown`, which
 covers the web app and the code of the other crates that only the web build compiles. The gate targets the current stable Rust (`rust-version` in `Cargo.toml` is only the
 minimum that builds the app, and no toolchain is pinned): when a new stable adds lints, they are fixed
 in the code:

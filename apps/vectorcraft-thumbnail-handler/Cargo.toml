@@ -10,8 +10,10 @@ publish = false
 workspace = true
 
 # A COM server DLL that Explorer loads; on other systems it builds the parts the tests check.
+# `cargo test --doc` can't read the documentation of a cdylib.
 [lib]
 crate-type = ["cdylib"]
+doctest = false
 
 # PNG decoding of the picture `vectorcraft-cli thumbnail` writes. MIT OR Apache-2.0.
 [dependencies]

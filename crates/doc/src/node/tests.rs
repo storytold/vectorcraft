@@ -111,7 +111,7 @@ fn extras_are_written_flat_in_order() {
     let plain = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
     let back: Node = serde_json::from_value(serde_json::to_value(&plain).unwrap()).unwrap();
     assert!(back.extras_box().is_none());
-    // Clearing the last extra lets them go; clearing one a node doesn't have allocates none.
+    // Clearing the last extra lets them go; clearing one a node doesn't have leaves it without.
     n.extras_mut().mask = None;
     assert!(n.extras_box().is_some());
     *n.extras_mut() = NodeExtras::default();
@@ -119,6 +119,8 @@ fn extras_are_written_flat_in_order() {
     n.extras_mut().mask = None;
     assert!(n.extras_box().is_none());
     assert_eq!(n.extras(), &NodeExtras::default());
+    // Functions that call themselves for each level of objects hold the guard.
+    assert_eq!(size_of::<crate::ExtrasMut>(), size_of::<&mut Node>());
 }
 
 /// Scaling a path sets the axes of its ports, which no other part of the extras goes with.

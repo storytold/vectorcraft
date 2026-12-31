@@ -47,6 +47,13 @@ pub fn placed_within(n: &Node) -> Option<Node> {
         return own.map(|placed| (*placed).clone());
     }
     let mut out = here.clone();
+    // Steps are made from the keys as stored, also when the blend moves none of its own keys.
+    if let NodeKind::Blend { children, spec } = &mut out.kind
+        && spec.turns_steps()
+        && spec.stored_keys.is_empty()
+    {
+        spec.stored_keys.clone_from(children);
+    }
     let children = out.children_mut()?;
     for (i, c) in moved {
         if let Some(slot) = children.get_mut(i) {
