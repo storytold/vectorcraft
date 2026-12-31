@@ -1446,7 +1446,7 @@ null; a paper the driver gives no size for is left out), and Setup… in the Pri
 driver still being asked for its paper sizes after 3 seconds makes it an error. Desktop submission returns `{background: true, printed: false, printer, status}`
 while the spooler runs on a worker. `ui.inspect` lists it under `background`; completion or refusal
 appears in `ui.status`. Quit waits for submissions. PDF/PostScript export keeps its existing command
-result. The web build returns `{printed: false, dialogPending: true, pages, bytes, format, printer,
+result. For a job sent to the browser's print dialog, the web build returns `{printed: false, dialogPending: true, pages, bytes, format, printer,
 warnings}`: it asks the browser for its print dialog once the job has loaded, and the browser does not
 tell it whether the person prints or cancels there. A job that another one replaces before then fails. `ui.status` shows an error when the browser reports one. A browser that
 blocks dialogs, as in a sandboxed frame without `allow-modals`, opens none and may report no error.
@@ -1743,7 +1743,8 @@ the unread files would pass 512 MiB together. A save that replaces a file with t
 file when counting unread files and bytes. The page keeps a file larger than 512 MiB when no other file is unread.
 Read the kept files, then save again. A save replaces a read file of the same name. The oldest read files go when
 more than 16 files are kept. If an export fails, the page keeps the files it saved before the error. A retry
-starts from the first file, so split an export that exceeds the limits.
+starts from the first file, so split an export that exceeds the limits. When the browser has no memory for the
+`Uint8Array`, `readFile` throws its error and the file stays unread.
 
 Errors reject with an `Error` carrying the method's message. Requests run on the UI's next frame, so a
 hidden tab (whose frames the browser pauses) answers when it is shown again.

@@ -1,6 +1,9 @@
 //! What the page keeps of the app's saves (`api.rs`): `readFile` reads them back. A file the page has not
 //! read is never dropped: a later save of its name renames it, and a save past the limits is refused.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 /// Files kept in all, once the page has read some: the oldest read ones go first.
 pub const MAX_SAVED: usize = 16;
 
@@ -18,7 +21,8 @@ fn file_name(path: &str) -> &str {
 /// A kept file.
 struct SavedFile {
     name: String,
-    bytes: Vec<u8>,
+    /// Shared, so that they can be copied to the page while the store is not borrowed.
+    bytes: Rc<Vec<u8>>,
     /// Whether the page has read it.
     read: bool,
 }
@@ -40,7 +44,7 @@ impl SavedFiles {
     /// when it holds the same bytes; another one is renamed (`poster (1).png`). The store stays the same on error.
     pub fn keep(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
         let name = file_name(path);
-        let replaced = |f: &SavedFile| f.name == name && (f.read || f.bytes == bytes);
+        let replaced = |f: &SavedFile| f.name == name && (f.read || f.bytes.as_slice() == bytes);
         let (count, held) = self.files.iter().filter(|f| !f.read && !replaced(f)).fold((0, 0), |(n, sum), f| (n + 1, sum + f.bytes.len()));
         if count >= MAX_UNREAD || (count > 0 && held.saturating_add(bytes.len()) > self.max_unread_bytes) {
             return Err(format!(
@@ -54,7 +58,7 @@ impl SavedFiles {
         if let Some(at) = self.files.iter().position(|f| f.name == name) {
             self.files[at].name = self.free_name(name);
         }
-        self.files.push(SavedFile { name: name.to_string(), bytes: copy, read: false });
+        self.files.push(SavedFile { name: name.to_string(), bytes: Rc::new(copy), read: false });
         self.trim(name);
         Ok(())
     }
@@ -85,13 +89,20 @@ impl SavedFiles {
         });
     }
 
-    /// A kept file by its name, or by a path ending in it. A later save or read may drop it from then on.
-    pub fn read(&mut self, name: &str) -> Option<&[u8]> {
+    /// Where the file is that has this name, or that a path ends in.
+    fn position(&self, name: &str) -> Option<usize> {
+        let named = |wanted: &str| self.files.iter().position(|f| f.name == wanted);
         // A listed name can hold a separator (`odd/ (1)`).
-        let wanted = if self.files.iter().any(|f| f.name == name) { name } else { file_name(name) };
-        self.files.iter_mut().find(|f| f.name == wanted)?.read = true;
-        self.trim(wanted);
-        self.files.iter().find(|f| f.name == wanted).map(|f| f.bytes.as_slice())
+        named(name).or_else(|| named(file_name(name)))
+    }
+
+    /// Note that the page has the bytes of the file `name`. A later save or read may drop it from then on.
+    fn mark_read(&mut self, name: &str) {
+        if let Some(at) = self.position(name) {
+            self.files[at].read = true;
+            let current = self.files[at].name.clone();
+            self.trim(&current);
+        }
     }
 
     /// `(name, size, read)` of each kept file, oldest first.
@@ -100,9 +111,52 @@ impl SavedFiles {
     }
 }
 
+/// Hand the bytes of a kept file to `copy`, by the file's name or by a path ending in it; `None` when there is
+/// no such file. `saved` is not borrowed while `copy` runs, and the file stays unread when `copy` fails.
+pub fn read_file<T, E>(saved: &RefCell<SavedFiles>, name: &str, copy: impl FnOnce(&[u8]) -> Result<T, E>) -> Result<Option<T>, E> {
+    let found = {
+        let files = saved.borrow();
+        files.position(name).map(|at| Rc::clone(&files.files[at].bytes))
+    };
+    let Some(bytes) = found else { return Ok(None) };
+    let copied = copy(&bytes)?;
+    saved.borrow_mut().mark_read(name);
+    Ok(Some(copied))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl SavedFiles {
+        /// A file's bytes after a read that reached the page.
+        fn read(&mut self, name: &str) -> Option<&[u8]> {
+            self.mark_read(name);
+            self.position(name).map(|at| self.files[at].bytes.as_slice())
+        }
+    }
+
+    /// The browser can refuse the memory for the page's copy: the file then stays unread, so a later save of its
+    /// name renames it, and the store can be used during and after the failed copy.
+    #[test]
+    fn a_file_whose_copy_fails_stays_unread() {
+        let saved = RefCell::new(SavedFiles::default());
+        saved.borrow_mut().keep("poster.png", b"one").unwrap();
+        let failed: Result<Option<()>, &str> = read_file(&saved, "poster.png", |bytes| {
+            assert_eq!(bytes, b"one");
+            assert!(saved.try_borrow_mut().is_ok(), "the store is borrowed during the copy");
+            Err("no memory")
+        });
+        assert_eq!(failed, Err("no memory"));
+        assert_eq!(saved.borrow().list().collect::<Vec<_>>(), vec![("poster.png", 3, false)]);
+
+        saved.borrow_mut().keep("poster.png", b"three").unwrap();
+        assert_eq!(saved.borrow().list().collect::<Vec<_>>(), vec![("poster (1).png", 3, false), ("poster.png", 5, false)]);
+        let copy = |bytes: &[u8]| Ok::<_, &str>(bytes.to_vec());
+        assert_eq!(read_file(&saved, "exports/poster (1).png", copy), Ok(Some(b"one".to_vec())));
+        assert_eq!(read_file(&saved, "missing.png", copy), Ok(None));
+        assert_eq!(saved.borrow().list().collect::<Vec<_>>(), vec![("poster (1).png", 3, true), ("poster.png", 5, false)]);
+    }
 
     #[test]
     fn a_read_file_is_replaced_and_reads_back_by_path() {
