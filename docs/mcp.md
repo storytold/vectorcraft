@@ -2318,10 +2318,15 @@ whole cell or none of it, so a grayed cell can hold printable colors and a clear
 print. `{"harmony": true, "harmonyRule": "triad"}` puts a marker on the wheel's ring for each other
 color of a Color Guide harmony rule, as Show Harmony and Harmony Rule do; the wheel takes the 15 rules whose colors
 each have a hue of their own (not `monochromatic`, `shades`, `complementary2`, `triad2`, `triad3` or
-`highContrast2`). `"opacity": true` checks Show Opacity, as the panel menu does: a row under the wheel or the box
-with a slider and a percent field sets the opacity of the fill row (`paint.setFill {opacity}`), the stroke row
-(`paint.setStroke {opacity}`), the selected gradient stop or the selected freeform point (the first stop or point
-when none is selected), and `false` hides the row. The row is gray with nothing selected, for an object selected in
+`highContrast2`). For black, white and grays the markers show the harmony of their hue at full
+saturation and brightness.
+A hue picked on the ring or on the hue box's strip keeps the color's saturation and brightness; for black, white,
+a gray and None it is at full saturation and brightness. A tint too faint for an 8-bit color counts as gray. With Alt
+the color shown, not the one Alt sets, decides this.
+`"opacity": true` checks Show Opacity, as the panel menu does: a row under the wheel or the box with a slider and a
+percent field sets the opacity of the fill row (`paint.setFill {opacity}`), the stroke row (`paint.setStroke {opacity}`),
+the selected gradient stop or the selected freeform point (the first stop or point when none is selected), and
+`false` hides the row. The row is gray with nothing selected, for an object selected in
 a symbol instance, and when the fill or stroke row it would set is on type characters or missing.
 Keys left out keep their values, and so do keys given as `null`, except `contrastBackground`. Params that are not an object, another key or a value off
 the list return an error and change nothing. `{"contrast": true}` shows Show Contrast's row under the wheel or the
