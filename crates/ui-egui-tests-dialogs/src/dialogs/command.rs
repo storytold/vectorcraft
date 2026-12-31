@@ -1140,6 +1140,37 @@ mod tests {
         assert_eq!(fold_angle(&mut app, a), Some(30.0), "a dialog opened after the revert sets the angle");
     }
 
+    /// A dialog with a preview, opened on the selection, changes nothing in another document that became active.
+    #[test]
+    fn a_previewing_dialog_s_ok_changes_nothing_in_another_document() {
+        let command = crate::addons::pathtools::BOUNDING_RECTANGLE;
+        for previewed in [false, true] {
+            let (mut app, _) = prepared(command);
+            let first = app.session.doc().unwrap().doc.clone();
+            app.run("ui.paramDialog", json!({"command": command, "params": {"offset": 5}})).unwrap();
+            set(&mut app, "preview", json!(previewed));
+            app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+            app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap();
+            let (other, undo) = (app.session.doc().unwrap().doc.clone(), app.session.doc().unwrap().history.undo.len());
+            answer_ok(&mut app);
+            assert!(app.command_dialog_id().is_none(), "OK closes the dialog");
+            assert_eq!(app.session.doc().unwrap().doc, other, "previewed: {previewed}");
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+            assert!(app.session.set_active(0));
+            assert_eq!(app.session.doc().unwrap().doc, first, "previewed: {previewed}");
+            assert!(!app.session.in_interaction(), "previewed: {previewed}");
+        }
+    }
+
+    /// `ui.paramDialog` opens on a command that only a panel's menu lists.
+    #[test]
+    fn param_dialog_knows_the_commands_of_panel_menus() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.run("ui.paramDialog", json!({"command": "ui.artboards.duplicate", "label": "Duplicate Artboards"})).unwrap();
+        assert_eq!(app.command_dialog_label(), Some("Duplicate Artboards"));
+    }
+
     /// The dialogs `ui.inspect` lists, by id and key.
     fn inspected_kinds(app: &VectorcraftApp) -> Vec<Value> {
         let dialogs = app.dialogs().unwrap().with(|host| craft::automation::dialogs::inspect(host));

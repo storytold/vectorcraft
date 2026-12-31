@@ -72,13 +72,21 @@ fn proxy_ctor(interp: &mut Interp, _: Value, args: &[Value], constructing: bool)
     interp.proxy_create(&arg(args, 0), &arg(args, 1)).map(Value::Object)
 }
 
+/// At least the bytes that [`revocable`] adds to the heap besides the proxy: the two functions of
+/// `revoke` with their `length` and `name`, the slot and the result, with their properties. [`native`]
+/// counts the text of its function's name too, which is empty here.
+pub(crate) fn revocable_bytes() -> usize {
+    let names = ["length", "name", "length", "name", "proxy", "proxy", "revoke"];
+    4 * OBJECT_BYTES + names.iter().map(|name| crate::interp::binding_bytes(name.len())).sum::<usize>() + crate::heap::string_bytes(0)
+}
+
 /// `Proxy.revocable(target, handler)` (section 26.2.2.1): an object whose `proxy` is a new proxy
 /// and whose `revoke` function revokes it. The function's bound `this` holds a private slot
 /// whose proxy reference is cleared by the first call.
 fn revocable(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let p = interp.proxy_create(&arg(args, 0), &arg(args, 1))?;
     interp.rooted(&[Value::Object(p)], |interp| {
-        interp.reserve_heap(4 * OBJECT_BYTES + crate::interp::binding_bytes("proxy".len()))?;
+        interp.reserve_heap(revocable_bytes())?;
         let inner = native(interp, "", revoke, 0, NativeKind::Plain, false)?;
         let slot = interp.heap.alloc_object(Object::new(Class::Ordinary, None));
         interp.define(slot, key("proxy"), Prop::Data { value: Value::Object(p), flags: 0 })?;

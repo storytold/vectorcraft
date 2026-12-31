@@ -500,6 +500,73 @@ fn a_journaled_paint_of_mesh_points_changes_the_same_points() {
     assert_eq!(state(&s), plain);
 }
 
+/// The journal's step for a library color or a library swatch on mesh points names them, so it colors the same points
+/// when others are picked, and a step for a whole mesh fills the whole mesh. Both commands take a list of points too.
+#[test]
+fn a_journaled_library_color_on_mesh_points_colors_the_same_points() {
+    let mut s = session();
+    let lib = s.execute("library.create", &json!({})).unwrap()["id"].clone();
+    s.execute("swatch.new", &json!({"name": "Brand", "color": "#00ff00", "spot": true})).unwrap();
+    let mut item = |params: Value| s.execute("library.add", &params).unwrap()["name"].clone();
+    let plain_color = item(json!({"library": lib, "kind": "fillColor", "color": "#0000ff"}));
+    let spot_color = item(json!({"library": lib, "kind": "fillColor", "color": "#00ff00", "swatch": "Brand"}));
+    let m = rect(&mut s, json!("#ff0000"));
+    s.execute("object.mesh.create", &json!({"rows": 2, "cols": 2})).unwrap();
+    let state = |s: &Session| (mesh_colors(s, m), mesh_opacities(s, m), s.doc().unwrap().doc.node(m).unwrap().appearance.fill_paint());
+    let plain = state(&s);
+    let colored = |now: &[Color]| (0..now.len()).filter(|i| now[*i] != plain.0[*i]).collect::<Vec<_>>();
+    let steps = [
+        ("library.use", json!({"library": lib, "kind": "fillColor", "item": plain_color})),
+        ("library.use", json!({"library": lib, "kind": "fillColor", "item": spot_color})),
+        ("swatch.library.add", json!({"library": "web-safe-216", "names": ["#FF6600"], "apply": "fill"})),
+    ];
+    let pick = json!([{"id": m.0, "index": 1}, {"id": m.0, "index": 4}]);
+    for (command, params) in &steps {
+        for (points, listed, takes) in [(&pick, json!([{"id": m.0, "points": [1, 4]}]), vec![1, 4]), (&json!([]), json!([]), vec![])] {
+            let at = format!("{command} {params} on {points}");
+            s.select_tool("mesh", ViewInfo::default()).unwrap();
+            s.set_tool_option("meshPoints", points);
+            s.execute(command, params).unwrap();
+            let changed = state(&s);
+            assert_eq!(colored(&changed.0), takes, "{at}");
+            assert_eq!(changed.2 == plain.2, !takes.is_empty(), "{at}: the fill of the mesh object");
+            let (recorded, step) = s.journal.last().unwrap().clone();
+            assert_eq!((recorded.as_str(), &step["meshPoints"]), (*command, &listed), "{at}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(state(&s), plain, "{at}: undone");
+            // The other points are picked now.
+            s.set_tool_option("meshPoints", &json!([{"id": m.0, "index": 8}]));
+            s.replay(&recorded, &step).unwrap();
+            assert_eq!(state(&s), changed, "{at}: played");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let mut listed = params.clone();
+        listed["meshPoints"] = json!([{"id": m.0, "points": [2]}]);
+        s.execute(command, &listed).unwrap();
+        assert_eq!(colored(&state(&s).0), [2], "{command} {listed}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    // A list that the command can't use is refused before a swatch comes into the document.
+    let before = s.doc().unwrap().history.undo.len();
+    let points = json!([{"id": m.0, "points": [1]}]);
+    let placed = json!({"path": "missing.svg", "name": "Mark"});
+    for (command, params) in [
+        ("library.use", json!({"kind": "graphic", "place": "linked", "recorded": placed, "meshPoints": points})),
+        ("library.use", json!({"library": lib, "kind": "fillColor", "item": plain_color, "meshPoints": [{"id": m.0, "index": 1, "anchors": [2]}]})),
+        ("library.use", json!({"library": lib, "kind": "fillColor", "item": plain_color, "to": "stroke", "meshPoints": points})),
+        ("library.use", json!({"library": lib, "kind": "fillColor", "item": plain_color, "meshPoints": [{"id": m.0, "points": [9]}]})),
+        ("swatch.library.add", json!({"library": "web-safe-216", "names": ["#FF6600"], "meshPoints": points})),
+        ("swatch.library.add", json!({"library": "metallic-gradients", "names": ["Gold"], "apply": "fill", "meshPoints": points})),
+        ("swatch.library.add", json!({"library": "web-safe-216", "names": ["#FF6600"], "apply": "fill", "meshPoints": [{"id": m.0, "points": [9]}]})),
+    ] {
+        let refused = s.execute(command, &params);
+        assert!(matches!(&refused, Err(EngineError::BadParams { cmd, .. }) if cmd == command), "{command} {params}: {refused:?}");
+    }
+    let st = s.doc().unwrap();
+    assert_eq!((state(&s), st.history.undo.len()), (plain.clone(), before));
+    assert!(st.doc.swatch("#FF6600").is_none() && st.doc.swatch("Gold").is_none());
+}
+
 #[test]
 fn blend_moves_a_mesh_to_the_blended_colour() {
     let mut s = session();

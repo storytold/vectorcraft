@@ -71,10 +71,15 @@ struct OpenEnd {
     of: (NodeId, usize),
 }
 
+/// How near an open path end takes an end of the arc, in document units.
+fn end_reach(cx: &ToolContext) -> f64 {
+    cx.tol(END_PX).max(cx.point_tol())
+}
+
 /// The end of an open subpath of an editable path (not a guide) within reach of `p`. A path that a
 /// blend draws elsewhere or turned is passed over, as `shape.threePointArc`'s `join` does.
 fn open_end(cx: &ToolContext, p: Point) -> Option<OpenEnd> {
-    let tol = cx.tol(END_PX).max(cx.point_tol());
+    let tol = end_reach(cx);
     let editable = cx.doc.editable();
     // The nearest end; among ends equally near, as `shape.threePointArc`'s `join` picks among the
     // ends at a point: one in the selection first, then the last in paint order, and of one
@@ -480,6 +485,24 @@ impl Tool for ThreePointArcTool {
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.clear();
         vec![]
+    }
+
+    /// For the first two points only: the third can lie away from the snapped one. With `join` on, the
+    /// path whose end the point lands on comes first. None where the second point would land on the
+    /// first, and during a press.
+    fn hover_object(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Option<crate::HoverTarget> {
+        if self.end.is_some() || self.press.is_some() {
+            return None;
+        }
+        let at = self.snap.landed(cx, p).unwrap_or(p);
+        let near = self.join && self.snap.may_have_anchor_near(cx, at, end_reach(cx));
+        let found = if near { open_end(cx, at) } else { None };
+        let joined = found.filter(|&end| self.start.is_none() || self.can_join_end(cx, end));
+        let on_start = |q: Point| self.start.is_some_and(|start| q.distance(start) <= cx.tol(REACH_PX));
+        if on_start(at) || joined.is_some_and(|end| on_start(end.at)) {
+            return None;
+        }
+        joined.map(|end| crate::HoverTarget::object(end.of.0)).or_else(|| self.snap.hover_object(cx, p))
     }
 
     fn hover_ended(&mut self, _cx: &ToolContext) {

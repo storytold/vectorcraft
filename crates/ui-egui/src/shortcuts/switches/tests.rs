@@ -99,6 +99,16 @@ fn a_held_key_inverts_a_view_setting_until_it_is_let_go() {
 }
 
 #[test]
+fn a_held_key_shows_the_object_centers_until_it_is_let_go() {
+    let (mut app, ctx) = app_with_f(&held_view("view.objectCenters"));
+    assert!(!app.ui.view.object_centers);
+    press_f(&mut app, &ctx);
+    assert!(app.ui.view.object_centers, "{}", app.ui.status);
+    release_f(&mut app, &ctx);
+    assert!(!app.ui.view.object_centers);
+}
+
+#[test]
 fn a_held_key_inverts_a_preference_until_it_is_let_go() {
     let (mut app, ctx) = app_with_f(&held_preference("selectInsideUnfilledShapes"));
     let own = app.session.prefs.select_inside_unfilled_shapes;

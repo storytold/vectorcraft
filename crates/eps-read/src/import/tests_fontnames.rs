@@ -356,9 +356,13 @@ fn glyphshow_sets_the_character_its_name_says() {
     let set = "findfont 12 scalefont setfont 10 60 moveto";
     assert_eq!(shown(&format!("/SourceSans3-Regular {set} /Agrave glyphshow /A glyphshow /.notdef glyphshow /hyphen glyphshow")), ["À", "A", "-"]);
     assert_eq!(shown(&format!("/Symbol {set} /alpha glyphshow /perpendicular glyphshow")), ["α", "⊥"]);
+    assert_eq!(shown(&format!("/SourceSans3-Regular {set} /afii10049 glyphshow /ccaron glyphshow")), ["Я", "č"]);
     let (h, _) = super::tests_composite::glyph('H');
     let carried = super::tests_type42::font(&[h]);
     assert_eq!(shown(&format!("{carried} /Plain42 {set} /g1 glyphshow")), ["H"]);
+    // The Cyrillic letter that looks like it.
+    let cyrillic = carried.replace("/g1 ", "/afii10031 ");
+    assert_eq!(shown(&format!("{cyrillic} /Plain42 {set} /afii10031 glyphshow (\\001) show")), ["Н", "Н"]);
 }
 
 /// `glyphshow` of a name that says no character shows nothing in a font the file only names and doesn't move
