@@ -310,6 +310,34 @@ fn a_hold_begun_again_during_an_attach_preview_is_kept_on_commit_and_on_replay()
     }
 }
 
+/// A replay finds the points that the recorded step found, whatever the two options are by then, and the options can be
+/// given with the command.
+#[test]
+fn a_replay_of_the_inference_keeps_the_targets_it_was_recorded_with() {
+    let (mut s, id) = persp_session();
+    let start = s.journal.len();
+    let (anchor, _) = top_anchor(&s, id);
+    let at = json!({"at": [anchor.x, anchor.y], "tolerance": 0.01});
+    s.execute("perspective.plane.infer", &at).unwrap();
+    let held = grid(&s);
+    assert!(held.inferred.is_some());
+
+    let (mut replayed, _) = persp_session();
+    replayed.execute("perspective.widget.options", &json!({"anchorPoint": false})).unwrap();
+    for (cmd, p) in s.journal.iter().skip(start) {
+        replayed.replay(cmd, p).unwrap();
+    }
+    assert_eq!(grid(&replayed), held);
+
+    let (mut given, _) = persp_session();
+    let mut without = at.clone();
+    without["anchorPoint"] = json!(false);
+    assert!(given.execute("perspective.plane.infer", &without).unwrap().get("source").is_none());
+    assert_eq!(grid(&given).inferred, None);
+    without["anchorPoint"] = json!("no");
+    assert!(matches!(given.execute("perspective.plane.infer", &without), Err(EngineError::BadParams { .. })));
+}
+
 #[test]
 fn attaching_an_object_ends_it_and_the_object_sits_where_the_plane_was_held() {
     let (mut s, _, height) = held_session();

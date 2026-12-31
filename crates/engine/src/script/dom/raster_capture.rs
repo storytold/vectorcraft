@@ -38,6 +38,7 @@ use std::rc::Rc;
 use craft_geom::Rect;
 use serde_json::{Map, Value, json};
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
+use vectorcraft_script::dom::save_options::not_an_option;
 
 use super::{
     Answer, Described, Doc, Host, Link, MAX_LISTED, STALE_ITEM, arg, boolean, class, command, command_value, coordinate, current, frame, given,
@@ -158,7 +159,8 @@ fn rasterize_params(items: Option<&[(String, Data)]>) -> std::result::Result<Map
             "convertSpotColors" | "convertTextToOutlines" | "includeLayers" if boolean(v, &what)? => {
                 return Err(HostError::Error(format!("{what} is not available yet")));
             }
-            _ => {}
+            "typename" | "convertSpotColors" | "convertTextToOutlines" | "includeLayers" => {}
+            _ => return Err(not_an_option("RasterizeOptions", k)),
         }
     }
     let background = if clear {
@@ -267,7 +269,8 @@ fn capture_settings(items: Option<&[(String, Data)]>) -> std::result::Result<(f6
                 let Data::Object(c) = v else { return Err(HostError::Type(format!("{what} must be an RGBColor"))) };
                 color = [channel(c, "red")?, channel(c, "green")?, channel(c, "blue")?];
             }
-            _ => {}
+            "typename" => {}
+            _ => return Err(not_an_option("ImageCaptureOptions", k)),
         }
     }
     let background = if clear {
