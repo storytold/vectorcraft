@@ -29926,8 +29926,9 @@ are where the canvas draws the character, also for type in perspective and for t
 or turns, and there a drag and an arrow key are measured on the canvas. The arrow keys move the character left, right,
 up and down on the page, also in vertical type. A character moves along its line, whatever the line's angle on the page, only when
 the character before it in the text is on the same line and has the same reading direction; the first character of a
-line, and one where the reading direction changes, move only up from the line and down. An edit that changes the size
-of a blend key makes the blend place the key again, which moves all its characters. Escape lets go of the character. Each drag is one
+line, and one where the reading direction changes, move only up from the line and down. In a blend with a
+stored spine or Align to Path, an edit that changes the size of a key makes the blend place the key again, which can
+move all its characters. Escape lets go of the character. Each drag is one
 `text.touchType {id, start, dx?, dy?, hScale?, vScale?, rotation?}` and one undo step. `start` is the byte offset of the
 character; a ligature (one glyph for several characters) changes as a whole, and the reply's `start` and `end` give its
 bytes. `dx` (document points, in reading order) changes the kerning of the character before it on
