@@ -574,7 +574,7 @@ impl Writer<'_> {
         self.envelope_look = was;
         self.flat_gradients = flat;
         if !opened || outlines || gradient_art || self.left_out_since(charges) {
-            let retry = moved && self.left_out_objects() > charges.left_out - charges.left_out_anchors;
+            let retry = moved && self.left_out_since(charges);
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
             self.bound.truncate(bound);

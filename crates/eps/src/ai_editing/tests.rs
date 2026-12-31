@@ -20341,6 +20341,35 @@ fn type_in_an_instance_written_as_its_art_without_room_for_its_style_stays_type(
     assert_eq!(stroked, [(true, 0)]);
 }
 
+/// The guides of a 9-slice symbol are measured from the box of its art with its strokes. A stroke inside the
+/// characters stays the type's in a symbol whose larger square sets that box, and the guides come back. It is
+/// written on the characters where it would change the box as the object's stroke.
+#[test]
+fn a_stroke_beside_characters_leaves_the_guides_of_a_nine_slice_symbol() {
+    use vectorcraft_doc::StrokeAlign;
+    for larger in [true, false] {
+        let doc = typed_with(sided_characters(StrokeAlign::Inside), |doc, _| {
+            if larger {
+                let edge = square(doc, Rect::new(0.0, 20.0, 120.0, 90.0), Color::rgb(1.0, 0.0, 0.0));
+                put(doc, edge);
+            }
+        });
+        let mut doc = layer_as_symbol(doc, true);
+        doc.set_symbol_nine_slice("Badge", vectorcraft_doc::SymbolNineSlice::new(0.25, 0.1, 0.1, 0.25));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), !larger, "{:?}", out.warnings);
+        let back = read_back(&doc);
+        let typed = symbol_type(&back);
+        let [typed] = typed.as_slice() else { panic!("one type object: {:#?}", back.symbols) };
+        if larger {
+            assert_own_stroke(typed, StrokeAlign::Inside, 1.5, "in the square");
+            assert_eq!(slices(&back, "Badge"), Some([0.25, 0.1, 0.1, 0.25]));
+        } else {
+            assert_character_stroke(typed, SKY, 1.5);
+        }
+    }
+}
+
 /// Repeated ids in a symbol do not share a type object's art style, including ids in a mask.
 #[test]
 fn repeated_ids_in_a_symbol_do_not_share_type_strokes() {

@@ -892,7 +892,8 @@ fn holds(n: &Node, is: fn(&Node) -> bool) -> bool {
     }
 }
 
-/// Is `n` type, or a group holding any?
+/// Is `n` type, or does any object in it ([`Node::children`], at any depth) hold some? Opacity masks aren't
+/// looked at.
 pub(super) fn holds_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_)) || n.children().is_some_and(|c| c.iter().any(|c| holds_type(c)))
 }
@@ -4784,8 +4785,10 @@ impl Writer<'_> {
     /// `root`, the art of the symbol being defined, with the stroke that the characters of type have beside
     /// their outlines as a stroke of the object's own ([`texts::with_own_stroke`]), which that type's art
     /// style holds: it is among [`Self::styled`] and [`Self::own_strokes`] then. Type that baking changes
-    /// and type whose id another object of the art has are left as they are. `None` when there is none.
-    pub(super) fn own_symbol_strokes(&mut self, root: &Node) -> Option<Arc<Node>> {
+    /// and type whose id another object of the art has are left as they are, and so is all of it in a symbol
+    /// with 9-slice guides (`sliced`) when the art would have another box with its strokes, which the file
+    /// measures the guides from. `None` when there is none.
+    pub(super) fn own_symbol_strokes(&mut self, root: &Node, sliced: bool) -> Option<Arc<Node>> {
         if !holds_type(root) {
             return None;
         }
@@ -4802,6 +4805,13 @@ impl Writer<'_> {
             styled.push((n.id, Arc::new(texts::with_own_stroke(orig)?)));
             Some(own)
         })?;
+        if sliced {
+            let boxes = self.doc.symbol_boxes();
+            let drawn = |art: &[Arc<Node>]| art.first().and_then(|n| n.visual_bounds_with(&boxes));
+            if drawn(&root) != drawn(&art) {
+                return None;
+            }
+        }
         self.styled.extend(styled.into_iter().filter(|(id, _)| ids.contains(id)));
         self.own_strokes = ids;
         art.into_iter().next()

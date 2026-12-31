@@ -1094,7 +1094,8 @@ impl Writer<'_> {
             shown = a;
             &shown
         };
-        let own_strokes = self.own_symbol_strokes(root);
+        let sliced = self.symbol_grids.get(name).is_some_and(Result::is_ok);
+        let own_strokes = self.own_symbol_strokes(root, sliced);
         let root = own_strokes.as_deref().unwrap_or(root);
         // A definition holds a group: art of another kind, and a plain group of one object (which
         // the reader takes for that group), are written in one, and so is type written with an art
