@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::VectorcraftApp;
+use crate::testing::panel_harness::Panel;
 
 type Harness = egui_kittest::Harness<'static, VectorcraftApp>;
 
@@ -105,6 +106,59 @@ fn cancel_keeps_a_guide_added_outside_the_preview() {
 }
 
 #[test]
+fn preview_can_restart_after_an_outside_edit() {
+    let mut h = start();
+    let steps = undo_len(&h);
+    set(&mut h, "preview", json!(false));
+    assert_eq!((guides(&h), undo_len(&h)), ((0, 0), steps));
+    h.state_mut().run("guide.add", json!({"vertical": true, "pos": 33})).unwrap();
+    assert_eq!(guides(&h), (1, 0));
+    set(&mut h, "preview", json!(true));
+    assert_eq!((guides(&h), undo_len(&h)), ((7, 2), steps + 1));
+    cancel(&mut h);
+    let all = h.state().session.doc().unwrap().doc.ruler_guides();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].pos, 33.0);
+    assert_eq!(undo_len(&h), steps + 1);
+}
+
+#[test]
+fn ok_refuses_a_different_active_document() {
+    let mut h = start();
+    set(&mut h, "preview", json!(false));
+    let opening_steps = undo_len(&h);
+    h.state_mut().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let steps = undo_len(&h);
+    confirm(&mut h);
+    assert!(h.state().object_dialogs.guide_grid.is_some());
+    assert!(h.state().ui.status.contains("Return to the document"));
+    assert_eq!((guides(&h), undo_len(&h)), ((0, 0), steps));
+    let opening = &h.state().session.documents()[0];
+    assert!(opening.doc.ruler_guides().is_empty());
+    assert_eq!(opening.history.undo.len(), opening_steps);
+}
+
+#[test]
+fn ok_refuses_the_opening_document_after_revert() {
+    let dir = vectorcraft_testkit::TempDir::new("guide-grid-revert");
+    let mut app = document();
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+    app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 30, "height": 30})).unwrap();
+    let mut h = window(app);
+    h.state_mut().run("ui.menuDialog", json!({"command": CMD})).unwrap();
+    h.run_steps(3);
+    assert_eq!(guides(&h), (6, 2));
+    h.state_mut().run("file.revert", json!({"confirmed": true})).unwrap();
+    let steps = undo_len(&h);
+    confirm(&mut h);
+    assert!(h.state().object_dialogs.guide_grid.is_some());
+    assert!(h.state().ui.status.contains("document was reverted"));
+    assert_eq!((guides(&h), undo_len(&h)), ((0, 0), steps));
+}
+
+#[test]
 fn lock_guides_refreshes_the_replacement_preview() {
     let mut app = document();
     app.run("guide.add", json!({"vertical": true, "pos": 33, "artboard": 0})).unwrap();
@@ -147,6 +201,44 @@ fn a_preset_sets_the_fields_and_shows_the_rows_it_uses() {
 }
 
 #[test]
+fn preset_events_create_refuse_a_duplicate_rename_and_delete() {
+    let mut app = document();
+    app.session.prefs.guide_grid_presets = serde_json::from_value(json!([{"name": "Magazine", "columns": {"size": 0.0005}}])).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        if let Some(dialogs) = app.dialogs() {
+            dialogs.with(|host| host.run(ui));
+        }
+        pump(app, ui.ctx());
+        crate::dialogs::host::pump(app, ui.ctx());
+    });
+    panel.room(egui::vec2(900.0, 900.0));
+    panel.app().run("ui.menuDialog", json!({"command": CMD})).unwrap();
+    panel.frame();
+    let type_name = |panel: &mut Panel, name| {
+        panel.click("New…");
+        panel.type_text(name);
+    };
+    type_name(&mut panel, "Magazine");
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(panel.app().session.has_guide_grid_preset("Magazine"));
+    assert_eq!(panel.app().session.prefs.guide_grid_presets.len(), 1);
+
+    type_name(&mut panel, "Book");
+    // Save the name after the prompt has checked it, before it sends Create.
+    panel.app().run("guide.gridPresets.save", json!({"name": "Book", "columns": 2})).unwrap();
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(panel.app().ui.status.contains("A preset with that name exists."));
+    let saved = panel.app().session.guide_grid_presets();
+    assert_eq!(saved.iter().find(|p| p.name == "Book").unwrap().grid.columns.count, Some(2));
+
+    panel.rename_preset_row("Preset", "Magazine", "Journal");
+    assert!(panel.app().session.has_guide_grid_preset("Journal"));
+    assert!(!panel.app().session.has_guide_grid_preset("Magazine"));
+    panel.delete_preset_row("Preset", "Journal");
+    assert!(!panel.app().session.has_guide_grid_preset("Journal"));
+}
+
+#[test]
 fn the_preview_and_ok_use_the_artboard_the_dialog_opened_on() {
     let mut app = document();
     app.run("artboard.new", json!({"x": 1000, "y": 0, "width": 100, "height": 100})).unwrap();
@@ -185,9 +277,12 @@ fn hidden_guides_show_for_the_dialog_and_trim_view_refuses_it() {
     let mut h = window(document());
     h.state_mut().ui.view.guides = false;
     h.state_mut().ui.view.trim_view = true;
+    assert_eq!(crate::menus::shown_state(h.state(), CMD, &json!({})), Some((false, None)));
     assert_eq!(open(h.state_mut()).unwrap_err(), crate::menus::TRIM_VIEW_HIDES);
     assert!(h.state().object_dialogs.guide_grid.is_none() && !h.state().ui.view.guides);
+    assert_eq!(h.state_mut().run(CMD, json!({"columns": 2})).unwrap()["added"], 5);
     h.state_mut().ui.view.trim_view = false;
+    assert_eq!(crate::menus::shown_state(h.state(), CMD, &json!({})), Some((true, None)));
     open(h.state_mut()).unwrap();
     assert!(h.state().ui.view.guides_shown());
 }
@@ -228,6 +323,7 @@ fn closing_restores_hidden_guides_unless_applied_or_changed() {
 #[test]
 fn opening_without_a_document_is_an_error() {
     let mut h = window(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+    assert_eq!(crate::menus::shown_state(h.state(), CMD, &json!({})), Some((false, None)));
     assert!(open(h.state_mut()).is_err());
     assert!(h.state().object_dialogs.guide_grid.is_none());
 }

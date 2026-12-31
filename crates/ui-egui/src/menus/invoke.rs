@@ -52,6 +52,7 @@ pub(super) fn open_menu_dialog(app: &mut VectorcraftApp, id: &str) -> Option<Res
         return Some(Ok(Value::Null));
     }
     if id == crate::dialogs::guide_grid::CMD {
+        crate::shortcuts::switches::end_views(app, &["view.guides", "view.trimView"]);
         if app.ui.view.trim_view {
             return Some(Err(super::TRIM_VIEW_HIDES.into()));
         }

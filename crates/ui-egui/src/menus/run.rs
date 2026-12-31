@@ -292,7 +292,7 @@ pub(crate) fn hidden_guides_selected(app: &VectorcraftApp) -> bool {
 
 /// Drops the selection when it holds guides that no longer draw ([`hidden_guides_selected`]): their selection overlay
 /// would otherwise reveal the geometry just hidden.
-fn deselect_hidden_guides(app: &mut VectorcraftApp) {
+pub(crate) fn deselect_hidden_guides(app: &mut VectorcraftApp) {
     if hidden_guides_selected(app) {
         // Deselecting a document that is open cannot fail.
         let _ = app.run("select.none", json!({}));

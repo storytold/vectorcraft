@@ -57,7 +57,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Guide Grid",
             ["View", "Guides"],
             None,
-            "{area?: artboard|selection (default artboard; selection: the bounds of the selected art, as Fit to Selected Art measures them), artboard?: index (0-based whole number; default the active artboard, which the journal then records for a replay; not used when the selection's guides run across the canvas), scope?: artboard|canvas (whether the guides belong to that artboard or run across the canvas; default artboard for an artboard's grid, canvas for the selection's), columns?: 0..500, columnWidth?: pt more than 0, columnGutter?: pt ≥ 0 (default 0), alignColumns?: left|center|right (default left), rows?: 0..500, rowHeight?: pt more than 0, rowGutter?: pt ≥ 0 (default 0), alignRows?: top|center|bottom (default top), marginTop?: pt ≥ 0 (default 0), marginLeft?: pt ≥ 0 (default 0), marginBottom?: pt ≥ 0 (default 0), marginRight?: pt ≥ 0 (default 0), gridUnits?: 1..10000, gutterUnits?: 0..gridUnits (default 0), replace?: false} add ruler guides at the margins and at both sides of each gutter, as one undo step. `columns` alone makes that many equal columns between the margins, `columnWidth` alone as many whole columns of that width as fit, and both together exactly that many of that width, placed by `alignColumns`; with neither, or `columns` 0, there are only the guides at the margins. Rows work the same way. `gridUnits` divides the width, and separately the height, between the margins into that many parts and makes each gutter `gutterUnits` of them; it goes with `columns` and `rows`, not with sizes or gutter lengths. A shown guide already in a place is not added again. `replace: true` first deletes the other shown, unlocked ruler guides of the same scope (that artboard's, or the canvas's), and is an error while Lock Guides is on. New guides go on the current layer. It is an error when the margins leave no room and when the columns or rows do not fit. A run that changes nothing makes no undo step → {added, removed, columns, rows}",
+            "{area?: artboard|selection (default artboard; selection: the bounds of the selected art, as Fit to Selected Art measures them), artboard?: index (0-based whole number; default the active artboard, which the journal then records for a replay; ignored for a selection grid on the canvas), scope?: artboard|canvas (whether the guides belong to that artboard or run across the canvas; default artboard for an artboard's grid, canvas for the selection's), columns?: 0..500, columnWidth?: pt at least 0.001, columnGutter?: pt ≥ 0 (default 0), alignColumns?: left|center|right (default left), rows?: 0..500, rowHeight?: pt at least 0.001, rowGutter?: pt ≥ 0 (default 0), alignRows?: top|center|bottom (default top), marginTop?: pt ≥ 0 (default 0), marginLeft?: pt ≥ 0 (default 0), marginBottom?: pt ≥ 0 (default 0), marginRight?: pt ≥ 0 (default 0), gridUnits?: 1..10000, gutterUnits?: 0..gridUnits (default 0), replace?: false} add ruler guides at the margins and at both sides of each gutter, as one undo step. `columns` alone makes that many equal columns between the margins, `columnWidth` alone as many whole columns of that width as fit, and both together exactly that many of that width, placed by `alignColumns`; with neither, or `columns` 0, there are only the guides at the margins. Rows work the same way. `gridUnits` divides the width, and separately the height, between the margins into that many parts and makes each gutter `gutterUnits` of them; it goes with `columns` and `rows`, not with sizes or gutter lengths. A shown guide at the same position and with the same scope (the same artboard or the canvas) is not added again. `replace: true` first deletes the other shown, unlocked ruler guides of the same scope (that artboard's, or the canvas's), and is an error while Lock Guides is on. New guides go on the current layer. It is an error when the margins leave no room and when the columns or rows do not fit. A run that changes nothing makes no undo step → {added, removed, columns, rows}",
             has_doc,
             guide_grid
         ),
@@ -66,7 +66,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Guide Grid Presets",
             [],
             None,
-            "{} → {presets: [{name, builtIn, settings: {the preset's settings as guide.grid takes them}}]} the built-in presets first, then the saved ones",
+            "{} → {presets: [{name, builtIn, settings: {the preset's settings as guide.grid takes them}}]} the built-in presets first, then the valid saved presets",
             always,
             presets_list
         ),
@@ -91,11 +91,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// A guide grid's settings under a name.
+/// A named guide grid configuration. The area, scope, and replacement choice are set per run.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuideGridPreset {
+    /// The name shown in the preset list.
     pub name: String,
+    /// The column, row, gutter, and margin settings.
     #[serde(flatten)]
     pub grid: GuideGrid,
 }
@@ -104,8 +106,11 @@ pub struct GuideGridPreset {
 /// divides evenly by two to six columns.
 const GERSTNER: (usize, usize) = (58, 2);
 
-/// The presets every session has: a name, how many columns and rows, and the grid and gutter units.
-const BUILT_IN: [(&str, usize, usize, Option<(usize, usize)>); 9] = [
+/// A built-in preset: a name, how many columns and rows, and the grid and gutter units.
+type BuiltIn = (&'static str, usize, usize, Option<(usize, usize)>);
+
+/// The presets every session has.
+const BUILT_IN: [BuiltIn; 9] = [
     ("Rule of Thirds", 3, 3, None),
     ("2 Columns", 2, 0, None),
     ("3 Columns", 3, 0, None),
@@ -139,14 +144,19 @@ pub fn is_builtin(name: &str) -> bool {
 }
 
 impl Session {
-    /// Every guide grid preset: the built-in ones, then the saved ones.
+    /// The built-in presets, followed by saved presets that pass [`GuideGrid::check`].
     pub fn guide_grid_presets(&self) -> Vec<GuideGridPreset> {
-        built_in().chain(self.prefs.guide_grid_presets.iter().cloned()).collect()
+        built_in().chain(self.valid_saved_guide_grids().cloned()).collect()
     }
 
-    /// Whether a built-in or saved guide grid preset has the name `name`, in any case.
+    /// Whether a listed preset has the name `name`, in any case.
     pub fn has_guide_grid_preset(&self, name: &str) -> bool {
-        is_builtin(name) || self.saved_guide_grid(name).is_some()
+        is_builtin(name) || place_of_name(self.valid_saved_guide_grids().map(|p| p.name.as_str()), name.trim()).is_some()
+    }
+
+    /// The saved presets that can be listed.
+    fn valid_saved_guide_grids(&self) -> impl Iterator<Item = &GuideGridPreset> + Clone {
+        self.prefs.guide_grid_presets.iter().filter(|p| p.grid.check().is_ok())
     }
 
     /// The index of the saved preset `name`: an exact match first, then one in any case.
@@ -238,7 +248,7 @@ fn place(s: &mut Session, p: &Value) -> Result<(Rect, Option<u32>)> {
     let on_artboard = choice(p, C, "scope", &["artboard", "canvas"])?.map_or(!selection, |scope| scope == "artboard");
     let st = s.doc()?;
     let d = &st.doc;
-    let mut given = index_opt(p, "artboard", C)?;
+    let mut given = None;
     let mut board = None;
     if on_artboard || !selection {
         given = artboard_at(d, p, "artboard", C)?;

@@ -57,7 +57,7 @@ pub struct Open {
     document: (u64, u64),
     /// The id of the artboard that was active when the dialog opened: the preview and OK use it.
     artboard: Option<u32>,
-    /// The UI language and saved presets last given to the dialog.
+    /// The UI language and saved preferences used to build the preset list.
     listed: Option<(crate::i18n::Lang, Vec<GuideGridPreset>)>,
 }
 
@@ -91,11 +91,13 @@ impl Open {
         p.insert("area".into(), json!(area));
         p.insert("scope".into(), json!(scope));
         p.insert("replace".into(), json!(f.bool("replace").unwrap_or(false)));
-        let board = app.session().active().and_then(|doc| doc.doc.artboards.iter().position(|a| Some(a.id) == self.artboard));
-        if let Some(i) = board {
-            p.insert("artboard".into(), json!(i));
-        } else if self.artboard.is_some() && (area, scope) != ("selection", "canvas") {
-            return Err(tl!("The artboard Guide Grid was opened on was deleted. Reopen this dialog to continue.").into());
+        if (area, scope) != ("selection", "canvas") {
+            let board = app.session().active().and_then(|doc| doc.doc.artboards.iter().position(|a| Some(a.id) == self.artboard));
+            if let Some(i) = board {
+                p.insert("artboard".into(), json!(i));
+            } else if self.artboard.is_some() {
+                return Err(tl!("The artboard Guide Grid was opened on was deleted. Reopen this dialog to continue.").into());
+            }
         }
         Ok(Value::Object(p))
     }
@@ -407,23 +409,27 @@ fn edit(app: &mut VectorcraftApp, id: DialogId, command: &str, params: Value) ->
 mod tests {
     use super::*;
 
-    /// Every built-in preset comes back from the dialog's fields with the settings it has.
+    /// Every built-in preset and one of sizes come back from the dialog's fields with the settings
+    /// they have.
     #[test]
     fn the_fields_keep_the_settings_of_each_kind_of_grid() {
+        let mut presets = vectorcraft_engine::Session::new().guide_grid_presets();
+        assert!(!presets.is_empty());
         let size = Cells { size: Some(40.0), gutter: 6.0, align: vectorcraft_engine::cmd::guide_grid::Align::End, ..Cells::default() };
-        let count = Cells { count: Some(4), ..Cells::default() };
-        let units = GuideGrid { columns: count, rows: count, grid_units: Some(58), gutter_units: Some(2), ..GuideGrid::default() };
         let sized = GuideGrid { columns: size, rows: Cells { count: Some(2), ..size }, margin_left: 9.0, ..GuideGrid::default() };
-        for grid in [units, sized, GuideGrid { columns: Cells { gutter: 5.0, ..count }, ..GuideGrid::default() }] {
+        presets.push(GuideGridPreset { name: "Sizes".into(), grid: sized });
+        for GuideGridPreset { name, grid } in presets {
             let sent = settings(&grid_fields(&grid));
             let mut kept = grid.params();
-            // The dialog sends an alignment only where it has an effect.
-            for (key, cells) in [(COLUMNS.align, grid.columns), (ROWS.align, grid.rows)] {
+            for (keys, cells) in [(COLUMNS, grid.columns), (ROWS, grid.rows)] {
                 if cells.size.is_none() {
-                    kept.remove(key);
+                    kept.remove(keys.align);
+                }
+                if cells.count == Some(0) {
+                    kept.remove(keys.count);
                 }
             }
-            assert_eq!(sent, kept);
+            assert_eq!(sent, kept, "{name}");
         }
     }
 

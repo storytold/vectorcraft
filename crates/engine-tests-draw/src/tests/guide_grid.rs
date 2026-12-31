@@ -146,9 +146,8 @@ fn the_selection_gives_the_area_and_canvas_guides() {
     assert_eq!((places(&s, true), places(&s, false)), (vec![100.0, 140.0, 180.0], vec![60.0, 100.0]));
     let boards: Vec<_> = s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.artboard).collect();
     assert_eq!(boards, [None; 5]);
-    // The app passes the active artboard as 0 also in a document without artboards.
     std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc).artboards.clear();
-    assert_eq!(grid(&mut s, json!({"area": "selection", "columns": 1, "marginLeft": 5, "artboard": 0}))["added"], 1);
+    assert_eq!(grid(&mut s, json!({"area": "selection", "columns": 1, "marginLeft": 5, "artboard": "ignored"}))["added"], 1);
     refused(&mut s, "guide.grid", json!({"columns": 1}));
 }
 
@@ -200,6 +199,37 @@ fn replace_deletes_the_other_guides_of_its_scope_that_can_be_edited() {
 }
 
 #[test]
+fn canvas_replacement_only_deletes_the_extra_canvas_guide() {
+    let mut s = session();
+    grid(&mut s, json!({"scope": "canvas"}));
+    let canvas_grid = s.doc().unwrap().doc.ruler_guides();
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 33, "artboard": 0}));
+    let kept = s.doc().unwrap().doc.ruler_guides();
+    assert_eq!(kept.len(), canvas_grid.len() + 1);
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 33}));
+    let before = s.doc().unwrap().doc.ruler_guides();
+    let n = undo_len(&s);
+    let r = grid(&mut s, json!({"scope": "canvas", "replace": true}));
+    assert_eq!(r, json!({"added": 0, "removed": 1, "columns": 0, "rows": 0}));
+    assert_eq!((s.doc().unwrap().doc.ruler_guides(), undo_len(&s)), (kept, n + 1));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc.ruler_guides(), before);
+}
+
+#[test]
+fn replacement_without_an_editable_layer_leaves_the_guides_and_undo_alone() {
+    let mut s = session();
+    run(&mut s, "guide.add", json!({"vertical": true, "pos": 33, "artboard": 0}));
+    let layer = s.doc().unwrap().doc.default_layer().unwrap();
+    run(&mut s, "layer.setProps", json!({"ids": [layer.0], "locked": true}));
+    let before = s.doc().unwrap().doc.ruler_guides();
+    let n = undo_len(&s);
+    let error = s.execute("guide.grid", &json!({"replace": true})).unwrap_err();
+    assert!(error.to_string().contains("target layer"), "{error}");
+    assert_eq!((s.doc().unwrap().doc.ruler_guides(), undo_len(&s)), (before, n));
+}
+
+#[test]
 fn locked_guides_are_added_to_but_not_replaced() {
     let mut s = session();
     run(&mut s, "view.guides.lock", json!({"locked": true}));
@@ -214,22 +244,28 @@ fn settings_that_make_no_grid_are_errors() {
     let n = undo_len(&s);
     for (p, says) in [
         (json!({"columns": 501}), "columns"),
+        (json!({"columns": 2.5}), "columns"),
         (json!({"columns": 0, "columnWidth": 10}), "columnWidth"),
         (json!({"rowHeight": 0}), "rowHeight"),
+        (json!({"columnWidth": 0.0005}), "columnWidth"),
         (json!({"marginLeft": -1}), "marginLeft"),
         (json!({"marginLeft": 300, "marginRight": 280}), "margins"),
         (json!({"columns": 4, "columnGutter": 200}), "columns"),
         (json!({"gutterUnits": 2}), "gridUnits"),
         (json!({"gridUnits": 0}), "gridUnits"),
+        (json!({"gridUnits": 10001}), "gridUnits"),
         (json!({"gridUnits": 10, "gutterUnits": 11}), "gutterUnits"),
         (json!({"gridUnits": 10, "columnGutter": 0}), "columnGutter"),
         (json!({"gridUnits": 10, "rowHeight": 20}), "rowHeight"),
         (json!({"alignRows": "left"}), "alignRows"),
         (json!({"area": "page"}), "area"),
+        (json!({"scope": true}), "scope"),
+        (json!({"replace": "true"}), "replace"),
     ] {
         let msg = refused(&mut s, "guide.grid", p.clone());
         assert!(msg.contains(says), "{p}: {msg}");
     }
+    assert!(matches!(s.execute("guide.grid", &json!({"artboard": 1})), Err(EngineError::Other(msg)) if msg == "no such artboard"));
     assert_eq!((undo_len(&s), s.doc().unwrap().doc.ruler_guides()), (n, vec![]));
 }
 
@@ -285,6 +321,19 @@ fn presets_save_change_rename_and_delete() {
 }
 
 #[test]
+fn an_invalid_saved_preset_stays_unlisted_until_replaced() {
+    let mut s = session();
+    let built_in = names(&mut s);
+    s.prefs.guide_grid_presets = serde_json::from_value(json!([{"name": "Magazine", "columns": {"size": 0.0005}}])).unwrap();
+    assert_eq!(names(&mut s), built_in);
+    assert!(!s.has_guide_grid_preset("magazine"));
+    run(&mut s, "guide.gridPresets.save", json!({"name": "magazine", "columns": 2}));
+    assert!(s.has_guide_grid_preset("MAGAZINE"));
+    assert_eq!(s.prefs.guide_grid_presets.len(), 1);
+    assert_eq!(preset(&mut s, "Magazine")["columns"], 2);
+}
+
+#[test]
 fn built_in_and_taken_preset_names_are_refused() {
     let mut s = session();
     for name in ["One", "Two"] {
@@ -297,10 +346,12 @@ fn built_in_and_taken_preset_names_are_refused() {
         ("guide.gridPresets.save", json!({"name": "One", "newName": "two"})),
         ("guide.gridPresets.save", json!({"name": "New"})),
         ("guide.gridPresets.save", json!({"name": "  ", "columns": 2})),
+        ("guide.gridPresets.save", json!({"name": "x".repeat(4001), "columns": 2})),
         ("guide.gridPresets.save", json!({"columns": 2})),
         ("guide.gridPresets.save", json!({"name": "One", "columns": 0, "columnWidth": 5})),
         ("guide.gridPresets.delete", json!({"name": "3 Columns"})),
         ("guide.gridPresets.delete", json!({"name": "Three"})),
+        ("guide.gridPresets.delete", json!({})),
     ] {
         refused(&mut s, id, p);
     }

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_CELLS: usize = 500;
 /// The most parts [`GuideGrid::grid_units`] divides an area into.
 pub const MAX_UNITS: usize = 10_000;
-/// The least width of a column and height of a row that a count gives, in points.
+/// The minimum column width and row height, in points.
 const MIN_CELL: f64 = 0.001;
 /// Two guides nearer than this, in points, are one guide.
 pub(super) const SAME_PLACE: f64 = 1e-6;
@@ -19,6 +19,7 @@ pub enum Align {
     /// At the left or top margin.
     #[default]
     Start,
+    /// Centered between the margins.
     Center,
     /// At the right or bottom margin.
     End,
@@ -42,10 +43,11 @@ pub struct Cells {
     /// How many there are. Without a [`Self::size`] they fill the area between the margins.
     pub count: Option<usize>,
     /// The width of a column or the height of a row, in points. Without a [`Self::count`] there are
-    /// as many as fit.
+    /// as many as fit. The minimum is 0.001 points.
     pub size: Option<f64>,
     /// The space between two of them, in points.
     pub gutter: f64,
+    /// Where fixed-size cells sit if there is room left over.
     pub align: Align,
 }
 
@@ -53,16 +55,23 @@ pub struct Cells {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GuideGrid {
+    /// The vertical divisions of the grid.
     pub columns: Cells,
+    /// The horizontal divisions of the grid.
     pub rows: Cells,
+    /// The top inset in points.
     pub margin_top: f64,
+    /// The left inset in points.
     pub margin_left: f64,
+    /// The bottom inset in points.
     pub margin_bottom: f64,
+    /// The right inset in points.
     pub margin_right: f64,
     /// The parts the width, and separately the height, between the margins is divided into, for a
     /// gutter of [`Self::gutter_units`] of them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grid_units: Option<usize>,
+    /// The number of grid units in each gutter. Requires grid units and defaults to zero.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gutter_units: Option<usize>,
 }
@@ -70,7 +79,9 @@ pub struct GuideGrid {
 /// The guides of a grid.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Lines {
+    /// The number of columns that fit.
     pub(super) columns: usize,
+    /// The number of rows that fit.
     pub(super) rows: usize,
     /// The x of each vertical guide, ascending.
     pub(super) vertical: Vec<f64>,
@@ -85,8 +96,8 @@ impl GuideGrid {
             if cells.count.is_some_and(|n| n > MAX_CELLS) {
                 return Err(format!("`{key}` must be from 0 to {MAX_CELLS}"));
             }
-            if cells.size.is_some_and(|v| !(v.is_finite() && v > 0.0)) {
-                return Err(format!("`{size}` must be more than 0"));
+            if cells.size.is_some_and(|v| !valid_cell_size(v)) {
+                return Err(format!("`{size}` must be at least {MIN_CELL} pt"));
             }
             if cells.count == Some(0) && cells.size.is_some() {
                 return Err(format!("`{size}` needs `{key}` of 1 or more, or none"));
@@ -146,6 +157,11 @@ impl GuideGrid {
     }
 }
 
+/// Whether a cell size meets the minimum.
+fn valid_cell_size(size: f64) -> bool {
+    size.is_finite() && size >= MIN_CELL
+}
+
 /// How long `n` cells of `size` are with their gutters.
 fn length(n: usize, size: f64, gutter: f64) -> f64 {
     n as f64 * size + n.saturating_sub(1) as f64 * gutter
@@ -166,7 +182,7 @@ fn sides(lo: f64, hi: f64, cells: Cells, named: &str) -> Result<(usize, Vec<f64>
     if count > MAX_CELLS {
         return Err(format!("more than {MAX_CELLS} {named} fit"));
     }
-    if count == 0 || size < MIN_CELL || !fits(count, size) {
+    if count == 0 || !valid_cell_size(size) || !fits(count, size) {
         return Err(format!("the {named} do not fit between the margins"));
     }
     let start = lo + (extent - length(count, size, gutter)).max(0.0) * align.before();

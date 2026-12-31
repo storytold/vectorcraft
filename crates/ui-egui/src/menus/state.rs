@@ -232,6 +232,7 @@ pub(crate) fn shown_state_with(
     why_off: &mut dyn FnMut(&str) -> Option<Option<String>>,
 ) -> Option<(bool, Option<bool>)> {
     let en = why_off(id).is_none()
+        && (id != crate::dialogs::guide_grid::CMD || (document_shown(app) && !app.ui.view.trim_view))
         && (id != "ui.menuDialog"
             || if p.get("command").and_then(Value::as_str) == Some("addon.arrange.artboardGuides") {
                 why_off("addon.arrange.artboardGuides").is_none()

@@ -102,7 +102,11 @@ impl HostApp for VectorcraftApp {
     }
 
     fn set_guides_visible(&mut self, visible: bool) -> bool {
-        std::mem::replace(&mut self.ui.view.guides, visible)
+        let was_visible = std::mem::replace(&mut self.ui.view.guides, visible);
+        if !visible {
+            crate::menus::run::deselect_hidden_guides(self);
+        }
+        was_visible
     }
 
     fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
