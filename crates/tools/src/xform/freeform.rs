@@ -125,10 +125,10 @@ impl Annotator {
 
     /// The line index, active line and full topology after connecting `to` at `from` on `line`
     /// (the engine's `connect_on`), or `None` when the connection is not valid.
-    fn line_joining(&self, from: usize, to: usize, line: Option<usize>) -> Option<(usize, Vec<usize>, (usize, Vec<Vec<usize>>))> {
+    fn line_joining(&self, from: usize, to: usize, line: Option<usize>) -> Option<(usize, LineTopology)> {
         let mut f = self.freeform.clone();
         let next = f.connect_on(from, to, line)?;
-        Some((next, f.lines[next].clone(), (f.points.len(), f.lines)))
+        Some((next, LineTopology { point_count: f.points.len(), lines: f.lines }))
     }
 
     /// The line index and points after adding a point joined at `from` on `line`.
@@ -210,6 +210,13 @@ impl LineOwner {
     }
 }
 
+/// A freeform's point count and complete line topology at a known point in the gesture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LineTopology {
+    point_count: usize,
+    lines: Vec<Vec<usize>>,
+}
+
 /// The Gradient tool's freeform state between gestures: the line Lines mode is drawing.
 #[derive(Debug, Default)]
 pub(super) struct Lines {
@@ -224,7 +231,7 @@ pub(super) struct Lines {
     line_points: Option<Vec<usize>>,
     /// Point count and all lines when the active line was last synchronized. A point deletion can
     /// leave the active line's index and points unchanged while moving it onto another line.
-    topology: Option<(usize, Vec<Vec<usize>>)>,
+    topology: Option<LineTopology>,
     /// The paint `line` and `line_points` were last seen on; a different paint clears the active
     /// line even when its point indices happen to match.
     line_owner: Option<LineOwner>,
@@ -253,7 +260,7 @@ impl Lines {
         self.history_moved = false;
     }
 
-    fn restart(&mut self, owner: LineOwner, line: Option<usize>, points: Option<Vec<usize>>, topology: Option<(usize, Vec<Vec<usize>>)>) {
+    fn restart(&mut self, owner: LineOwner, line: Option<usize>, points: Option<Vec<usize>>, topology: Option<LineTopology>) {
         self.open = true;
         self.line = line;
         self.line_points = points;
@@ -315,7 +322,7 @@ impl Lines {
             self.clear_line();
             return;
         }
-        let topology = (point_count, lines.to_vec());
+        let topology = LineTopology { point_count, lines: lines.to_vec() };
         if self.topology.as_ref().is_some_and(|seen| seen != &topology) {
             self.clear_line();
             return;
@@ -355,7 +362,7 @@ struct Join {
     active: Option<Vec<usize>>,
     /// The point count and all lines after this connection, recorded before outside edits can
     /// renumber the points and make a different line look like `active`.
-    topology: Option<(usize, Vec<Vec<usize>>)>,
+    topology: Option<LineTopology>,
     /// A line already joins the two points directly: the release only selects and continues from
     /// it, without `connectPoints`.
     direct: bool,
@@ -598,11 +605,14 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, lines: &Lines, p: Point) ->
                     None => a.connect_target(from, lines.line),
                 };
                 let (active, topology) = match direct {
-                    Some(l) => (a.freeform.lines.get(l).cloned(), Some((a.freeform.points.len(), a.freeform.lines.clone()))),
+                    Some(l) => (
+                        a.freeform.lines.get(l).cloned(),
+                        Some(LineTopology { point_count: a.freeform.points.len(), lines: a.freeform.lines.clone() }),
+                    ),
                     None => match a.line_joining(from, i, line) {
-                        Some((l, points, topology)) => {
+                        Some((l, topology)) => {
                             debug_assert_eq!(l, next);
-                            (Some(points), Some(topology))
+                            (topology.lines.get(l).cloned(), Some(topology))
                         }
                         None => (None, None),
                     },
@@ -763,7 +773,12 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 if g.mode != FreeformMode::Lines {
                     lines.close();
                 } else if !(g.was_open && !lines.open) {
-                    lines.restart(g.owner, g.point_line.flatten(), g.point_line_active.clone(), Some((g.points.len(), g.lines.clone())));
+                    lines.restart(
+                        g.owner,
+                        g.point_line.flatten(),
+                        g.point_line_active.clone(),
+                        Some(LineTopology { point_count: g.points.len(), lines: g.lines.clone() }),
+                    );
                 }
                 vec![]
             }
@@ -1441,7 +1456,7 @@ mod tests {
         let owner = LineOwner { doc: 1, id: NodeId(2), item: Some(0), stroke: false };
         let lines = vec![vec![2, 1], vec![0, 1]];
         let mut state = Lines::default();
-        state.restart(owner, Some(1), Some(vec![0, 1]), Some((3, lines.clone())));
+        state.restart(owner, Some(1), Some(vec![0, 1]), Some(LineTopology { point_count: 3, lines: lines.clone() }));
         state.sync(owner, 3, &lines);
         assert_eq!(state.line, Some(1));
         for other in [
@@ -1452,7 +1467,7 @@ mod tests {
         ] {
             state.sync(other, 3, &lines);
             assert_eq!(state.line, None, "another paint clears the active line ({other:?})");
-            state.restart(owner, Some(1), Some(vec![0, 1]), Some((3, lines.clone())));
+            state.restart(owner, Some(1), Some(vec![0, 1]), Some(LineTopology { point_count: 3, lines: lines.clone() }));
             state.sync(owner, 3, &lines);
             assert_eq!(state.line, Some(1));
         }
