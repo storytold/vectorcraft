@@ -3511,7 +3511,8 @@ fn editing_a_symbol_routes_the_connectors_in_stored_art_again() {
 }
 
 /// A session with symbol Dot, a 40 × 40 square, and symbol Hub, which holds an instance of Dot with its right
-/// port at (120, 100) and the objects that `parts` makes for the id of that instance.
+/// port at (104, 100) and the objects that `parts` makes for the id of that instance. The edit that stores Hub
+/// routes its connectors to their ports.
 fn session_with_hub(parts: impl FnOnce(&mut Document, NodeId) -> Vec<std::sync::Arc<Node>>) -> Session {
     use craft_geom::Affine;
     let mut s = session();
@@ -3600,14 +3601,132 @@ fn a_long_chain_of_connectors_in_compound_paths_follows_to_its_end() {
     assert_eq!(behind, None, "each connector starts at the port of the instance");
 }
 
+/// An Objects on Path group of the one object `member`, which is placed at the start of the connector `guide`.
+fn on_path_of(d: &mut Document, guide: std::sync::Arc<Node>, member: Node) -> std::sync::Arc<Node> {
+    use vectorcraft_doc::objects_on_path::{CENTER, ObjectsOnPath};
+    let record = ObjectsOnPath::new(guide.id, &[&member], CENTER, 0.0);
+    let mut group = Node::group(d.alloc_id(), vec![guide, std::sync::Arc::new(member)]);
+    group.extras_mut().objects_on_path = Some(Box::new(record));
+    std::sync::Arc::new(group)
+}
+
+/// In the art of a symbol, the objects of an Objects on Path group whose path is a connector follow it when it
+/// follows a redefined symbol, and so does a connector attached to one of them.
+#[test]
+fn objects_on_a_connector_in_stored_art_follow_its_new_route() {
+    use vectorcraft_doc::connector::Port;
+    // Where the guide starts, with the square's middle there and the other connector at its right side.
+    let start = |s: &Session| {
+        let hub = &s.doc().unwrap().doc.symbol("Hub").unwrap().art;
+        let square = hub.children().unwrap()[1].children().unwrap()[1].geometric_bounds().unwrap();
+        let wires = wire_ends(s);
+        let [guide, other] = wires[..] else { panic!("two connectors: {wires:?}") };
+        assert!(square.center().distance(guide[0]) < 1e-6, "{square:?} on {guide:?}");
+        assert!((square.width() - 20.0).abs() < 1e-6 && (square.height() - 20.0).abs() < 1e-6, "{square:?} keeps its size");
+        assert!(other[0].distance(craft_geom::Point::new(square.x1, 100.0)) < 1e-6, "{other:?} at {square:?}");
+        assert!((guide[1].x - 300.0).abs() < 1e-6 && (other[1].x - 400.0).abs() < 1e-6, "the free ends stay: {wires:?}");
+        guide[0].x
+    };
+    // Hub is drawn at the size of its art, and three times as high.
+    for size in [(20.0, 20.0), (20.0, 60.0)] {
+        let mut s = session_with_hub(|d, dot| {
+            vectorcraft_flatten::symbols::set_natural_size(d, "Hub", Some(size));
+            let guide = level_wire(d, [120.0, 300.0], [Some((dot, Port::Right)), None]);
+            let square = craft_geom::shapes::rectangle(Rect::new(110.0, 90.0, 130.0, 110.0));
+            let square = Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+            let to_square = level_wire(d, [130.0, 400.0], [Some((square.id, Port::Right)), None]);
+            vec![on_path_of(d, guide, square), to_square]
+        });
+        let was = start(&s);
+        let big = rect(&mut s, 300.0, 200.0, 90.0, 60.0);
+        s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+        let now = start(&s);
+        assert!(now > was + 1.0, "{size:?}, the wider art moves the port: {was} to {now}");
+    }
+}
+
+/// In the art of a symbol, a connector that is placed along another connector goes back to its port when the
+/// other one follows a redefined symbol.
+#[test]
+fn a_connector_placed_on_a_connector_in_stored_art_stays_on_its_port() {
+    use vectorcraft_doc::connector::Port;
+    let mut s = session_with_hub(|d, dot| {
+        let guide = level_wire(d, [120.0, 300.0], [Some((dot, Port::Right)), None]);
+        let square = craft_geom::shapes::rectangle(Rect::new(90.0, 90.0, 110.0, 110.0));
+        let square = Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+        let member = level_wire(d, [110.0, 130.0], [Some((square.id, Port::Right)), None]);
+        vec![on_path_of(d, guide, std::sync::Arc::unwrap_or_clone(member)), std::sync::Arc::new(square)]
+    });
+    let was = wire_ends(&s);
+    let big = rect(&mut s, 300.0, 200.0, 90.0, 60.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+    let now = wire_ends(&s);
+    assert_eq!((was.len(), now.len()), (2, 2));
+    assert!(now[0][0].x > was[0][0].x + 1.0, "the wider art moves the port: {was:?} to {now:?}");
+    assert!((now[1][1].x - was[1][1].x).abs() > 1.0, "the other connector is placed again: {was:?} to {now:?}");
+    assert!((was[1][0].x - 110.0).abs() < 1e-6 && (now[1][0].x - 110.0).abs() < 1e-6, "on its port: {was:?} to {now:?}");
+}
+
+/// In the art of a symbol, a connector whose bound end and guide both follow a redefined symbol moves along the
+/// guide before its bound end is routed, so its free end moves as far as the guide does.
+#[test]
+fn a_connector_placed_on_a_connector_in_stored_art_moves_its_free_end_with_the_guide() {
+    use craft_geom::{Anchor, Point};
+    use vectorcraft_doc::connector::{Binding, Port};
+    let mut s = session_with_hub(|d, dot| {
+        let right = 100.0 + 0.4 * vectorcraft_doc::SYMBOL_HALF;
+        let guide = level_wire(d, [right, 300.0], [Some((dot, Port::Right)), None]);
+        let member = level_wire(d, [right, right + 10.0], [Some((dot, Port::Right)), None]);
+        let mut member = std::sync::Arc::unwrap_or_clone(member);
+        // The member doubles back so its center and its bound end both start at the port.
+        member.path_data_mut().unwrap().subpaths[0].anchors.insert(1, Anchor::corner(Point::new(right - 10.0, 100.0)));
+        vec![on_path_of(d, guide, member)]
+    });
+    let endpoints = |s: &Session| {
+        let wires = wire_ends(s);
+        let [guide, member] = wires[..] else { panic!("two connectors: {wires:?}") };
+        (guide[0], member)
+    };
+    let (guide_before, member_before) = endpoints(&s);
+    let big = rect(&mut s, 300.0, 200.0, 90.0, 60.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+    let (guide_after, member_after) = endpoints(&s);
+    let d = &s.doc().unwrap().doc;
+    let dot = &d.symbol("Hub").unwrap().art.children().unwrap()[0];
+    let (port, _) = Binding { object: dot.id, port: Port::Right }.resolve_on(dot, &d.symbol_boxes()).unwrap();
+    let shift = guide_after - guide_before;
+    assert!(shift.x > 1.0, "the wider art moves the port: {guide_before:?} to {guide_after:?}");
+    assert!(guide_after.distance(port) < 1e-6, "the guide starts at the port: {guide_after:?}, {port:?}");
+    assert!(member_after[0].distance(port) < 1e-6, "the bound end follows the port: {member_after:?}, {port:?}");
+    assert!(member_after[1].distance(member_before[1] + shift) < 1e-6, "the free end follows the guide: {member_before:?} to {member_after:?}");
+}
+
+/// A connector in stored art that is the path of an object it is attached to keeps its route, because it would
+/// move its own port.
+#[test]
+fn a_connector_attached_to_an_object_on_it_keeps_its_route_in_stored_art() {
+    use vectorcraft_doc::connector::Port;
+    let mut s = session_with_hub(|d, _| {
+        let xf = craft_geom::Affine::translate((100.0, 100.0)) * craft_geom::Affine::scale_non_uniform(0.4, 0.4);
+        let member = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
+        let guide = level_wire(d, [120.0, 300.0], [Some((member.id, Port::Right)), None]);
+        vec![on_path_of(d, guide, member)]
+    });
+    let was = wire_ends(&s);
+    let big = rect(&mut s, 300.0, 200.0, 90.0, 60.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+    assert_eq!(wire_ends(&s), was);
+}
+
 /// Connectors in two compound paths of a symbol, each attached to the other compound path, do not follow one
-/// another. The end on an instance still follows the redefined symbol.
+/// another. The end on an instance still follows the redefined symbol, and the other end stays where it is, here
+/// away from its port.
 #[test]
 fn connectors_attached_in_a_circle_follow_only_the_instance() {
     use vectorcraft_doc::connector::Port;
     let mut s = session_with_hub(|d, dot| {
         let (first, second) = (d.alloc_id(), d.alloc_id());
-        let to_second = level_wire(d, [120.0, 40.0], [Some((dot, Port::Right)), Some((second, Port::Left))]);
+        let to_second = level_wire(d, [120.0, 60.0], [Some((dot, Port::Right)), Some((second, Port::Left))]);
         let to_first = level_wire(d, [120.0, 40.0], [Some((first, Port::Right)), None]);
         vec![compound_of(first, to_second), compound_of(second, to_first)]
     });

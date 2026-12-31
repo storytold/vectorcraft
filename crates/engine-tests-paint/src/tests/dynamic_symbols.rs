@@ -49,6 +49,26 @@ fn a_dynamic_instance_paints_one_object_its_own_way_and_stays_linked() {
     assert!(svg.to_ascii_lowercase().contains("#ff0000") || svg.contains("rgb(255,0,0)"), "{svg}");
 }
 
+/// Instances show the first of two symbols of one name, as a file can have. When it becomes static, they drop their
+/// own changes, although the second is still dynamic.
+#[test]
+fn changes_go_when_the_first_symbol_of_a_repeated_name_becomes_static() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [1], "fill": "#ff0000"})).unwrap();
+    s.edit("Repeat Symbol", |d, _| {
+        let again = d.symbol("Pair").unwrap().clone();
+        d.symbols.push(again);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(overrides(&s, inst), 1);
+    s.execute("symbol.options", &json!({"name": "Pair", "type": "static"})).unwrap();
+    let types: Vec<bool> = s.doc().unwrap().doc.symbols.iter().filter(|symbol| symbol.name == "Pair").map(|symbol| symbol.dynamic).collect();
+    assert_eq!(types, [false, true]);
+    assert_eq!(overrides(&s, inst), 0);
+}
+
 /// A radial gradient given without a vector to an object selected in an instance fits that object with
 /// its aspect ratio and focal point.
 #[test]
