@@ -917,7 +917,8 @@ impl Renderer {
         #[cfg(test)]
         FRAME_DRAWS.set(FRAME_DRAWS.get().saturating_add(1));
         let (threads, opts) = (self.frame_threads(w, h), f.opts);
-        self.stats.threads = threads;
+        // The rasterizer of a web build has no worker threads, whatever is asked for.
+        self.stats.threads = if cfg!(target_arch = "wasm32") { 0 } else { threads };
         let kept = self.contexts.iter().position(|(t, c)| *t == threads && c.width() == w && c.height() == h);
         let mut ctx = match kept.map(|i| self.contexts.remove(i)) {
             Some((_, mut c)) => {
