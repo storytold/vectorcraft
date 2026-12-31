@@ -107,11 +107,13 @@ fn settle_random_parts(parts: &mut [Arc<Node>], remaining: &mut usize) -> bool {
     random_transform::settle_before_new_ids(parts, remaining, &vectorcraft_render::effects::has_adjustment)
 }
 
-/// Adds a warning once when a blend's random keys stayed live.
+/// The warning that a blend's random keys stayed live.
+pub const RANDOM_BLEND_REFUSED: &str = "a blend in a placed document could not keep the random values of its Transform effects";
+
+/// Adds [`RANDOM_BLEND_REFUSED`] once when a blend's random keys stayed live.
 pub fn note_random_blend_refused(notes: &mut Vec<String>, refused: bool) {
-    const WARNING: &str = "a blend in a placed document could not keep the random values of its Transform effects";
-    if refused && !notes.iter().any(|n| n == WARNING) {
-        notes.push(WARNING.into());
+    if refused && !notes.iter().any(|n| n == RANDOM_BLEND_REFUSED) {
+        notes.push(RANDOM_BLEND_REFUSED.into());
     }
 }
 
