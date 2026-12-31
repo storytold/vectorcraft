@@ -353,11 +353,19 @@ fn a_batch_checks_the_pucker_and_bloat_word_before_saving() {
         assert!(err.contains("`puckerBloatAmount` must be full or half"), "{err}");
         assert!(!path.exists(), "saved: {saved}");
     }
-    // An action set file has the word beside a new effect's amount too.
-    let apply = json!({"effect": "distort.puckerBloat", "ids": [id.0], "item": null, "params": {"amount": 45}, "puckerBloatAmount": "most"});
-    let err = s.replay("effect.apply", &apply).unwrap_err().to_string();
-    assert!(err.contains("`puckerBloatAmount` must be full or half"), "{err}");
-    assert_eq!(node(&s, id).appearance.effects.len(), 1);
+    // A saved step that applies the effect takes its amount as it is, so only `full` may be beside it.
+    for (command, name) in [("effect.apply", "effect"), ("appearance.addEffect", "id")] {
+        for word in ["most", "half"] {
+            let apply = json!({name: "distort.puckerBloat", "params": {"amount": 45}, "puckerBloatAmount": word});
+            let batch = json!({"commands": [batch["commands"][0], {"command": command, "params": apply}]});
+            let err = s.replay("command.batch", &batch).unwrap_err().to_string();
+            assert!(err.contains("`puckerBloatAmount` must be full"), "{command}, {word}: {err}");
+            assert!(!path.exists(), "{command}, {word}");
+        }
+    }
+    let shadow = json!({"effect": "stylize.dropShadow", "ids": [id.0], "item": null, "puckerBloatAmount": "most"});
+    s.replay("effect.apply", &shadow).unwrap();
+    assert_eq!(node(&s, id).appearance.effects.len(), 2, "another effect's step does not read the word");
 }
 
 /// The steps of an `action.batch` inside a batch are checked before the outer batch saves a file.

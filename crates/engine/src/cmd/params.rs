@@ -1253,6 +1253,17 @@ fn check_effect_value_words(id: &str, params: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Refuses a word other than `full` beside the amount of a saved step that applies a Pucker & Bloat.
+/// Reading an action set halves an amount from before and takes its word away, so the command takes
+/// every amount as it is.
+fn check_applied_amount_word(id: &str, params: &Value) -> Result<()> {
+    let word = params.get("puckerBloatAmount").filter(|word| !word.is_null() && *word != "full");
+    if word.is_some() && super::effectcmd::requested_effect(params) == Some(vectorcraft_doc::pucker_bloat::PUCKER_BLOAT) {
+        return Err(bad(id, "`puckerBloatAmount` must be full"));
+    }
+    Ok(())
+}
+
 /// Refuses an unknown `scribbleAngle` or `puckerBloatAmount` word in the saved step `(id, params)`, or
 /// in a step or the preview of a saved batch, before the first step runs: a batch that stops later
 /// leaves the files it wrote. Keys that a command no longer reads still pass, as in
@@ -1260,8 +1271,7 @@ fn check_effect_value_words(id: &str, params: &Value) -> Result<()> {
 pub(crate) fn check_saved_effect_value_words(id: &str, params: &Value) -> Result<()> {
     match id {
         "effect.setParams" => return check_effect_value_words(id, params),
-        // An action set file has the word beside the amount of a new Pucker & Bloat too.
-        "effect.apply" | "appearance.addEffect" => return pucker_bloat_amount_is_half(id, params).map(drop),
+        "effect.apply" | "appearance.addEffect" => return check_applied_amount_word(id, params),
         _ => {}
     }
     if !matches!(id, "command.batch" | "action.batch") {

@@ -82,24 +82,26 @@ fn applies(effect: &str, command: &str, params: &Value) -> bool {
 
 /// Whether earlier versions would play the step in the app with another look: it applies a Pucker &
 /// Bloat with an amount past 100% either way, or it edits an angle or an amount that counts as it does
-/// now. The edit names no effect, so one of any effect's angle or amount is meant.
+/// now. The edit names no effect, so one of any effect's angle or amount is meant. A Pucker & Bloat
+/// with an unknown word, which playback refuses here, would play there.
 pub(crate) fn needs_current_values(command: &str, params: &Value) -> bool {
     let edits = |value: &EditedValue| value.is_in(params) && params.get(value.word).is_none_or(|word| word != value.earlier);
-    applies(PUCKER_BLOAT, command, params) && params.get("params").is_some_and(is_past_full)
+    applies(PUCKER_BLOAT, command, params) && (has_unknown_word(params) || params.get("params").is_some_and(is_past_full))
         || command == "effect.setParams" && [SCRIBBLE_ANGLE, PUCKER_BLOAT_AMOUNT].iter().any(edits)
 }
 
-/// Converts the amount of a step that applies a Pucker & Bloat, in its `params`. A saved one past
-/// 100% has the word `full` beside it and stays as it is. So does one beside a word that is not one of
-/// the two, which playback refuses.
+/// Whether the word beside a Pucker & Bloat's amount in the step's `params` is neither of the two. A
+/// null one counts as `full`, as in an edit.
+fn has_unknown_word(params: &Value) -> bool {
+    let EditedValue { word, earlier, now, .. } = PUCKER_BLOAT_AMOUNT;
+    params.get(word).is_some_and(|given| !given.is_null() && given != earlier && given != now)
+}
+
+/// Converts the amount of a step that applies a Pucker & Bloat, in its `params`, whose word is not an
+/// unknown one. A saved amount past 100% has the word `full` beside it and stays as it is.
 fn convert_applied_amount(params: &mut Map<String, Value>, way: Way) {
     let EditedValue { word, earlier, now, .. } = PUCKER_BLOAT_AMOUNT;
-    let given = params.get(word);
-    if given.is_some_and(|given| !given.is_null() && given != earlier && given != now) {
-        return;
-    }
-    let is_full = given.is_some_and(|given| given != earlier);
-    params.remove(word);
+    let is_full = params.remove(word).is_some_and(|given| given != earlier);
     let Some(given) = params.get_mut("params") else { return };
     match way {
         Way::Save if is_past_full(given) => {
@@ -147,7 +149,9 @@ fn convert(command: &str, params: &mut Value, way: Way) {
         }
         return;
     }
-    let (scribbles, puckers) = (applies(SCRIBBLE, command, params), applies(PUCKER_BLOAT, command, params));
+    // An amount beside an unknown word stays as it is, for playback to refuse.
+    let puckers = applies(PUCKER_BLOAT, command, params) && !has_unknown_word(params);
+    let scribbles = applies(SCRIBBLE, command, params);
     let edits = [SCRIBBLE_ANGLE, PUCKER_BLOAT_AMOUNT].map(|value| (command == "effect.setParams" && value.is_in(params)).then_some(value));
     let Some(map) = params.as_object_mut() else { return };
     if scribbles {
@@ -403,13 +407,22 @@ mod tests {
         }
     }
 
-    /// A word that is neither `full` nor `half` stays beside its amount, for playback to refuse.
+    /// A saved amount beside `half` is halved as one without a word is, and one beside `full` or null
+    /// is not. Any other word stays beside its amount, for playback to refuse, in a file that earlier
+    /// versions refuse too.
     #[test]
-    fn an_applied_amount_with_an_unknown_word_stays_as_it_is() {
-        let params = json!({"effect": PUCKER_BLOAT, "params": {"amount": 150}, "puckerBloatAmount": "ful"});
-        for way in [Way::Read, Way::Save] {
-            assert_eq!(*converted("effect.apply", &params, way), params);
+    fn the_word_beside_an_applied_amount_says_how_it_is_read() {
+        let step = |amount: i64, word: Value| json!({"effect": PUCKER_BLOAT, "params": {"amount": amount}, "puckerBloatAmount": word});
+        let applied = |amount: i64| json!({"effect": PUCKER_BLOAT, "params": {"amount": amount}});
+        for (word, amount) in [(json!("half"), 40), (json!("full"), 80), (json!(null), 80)] {
+            assert_eq!(*converted("effect.apply", &step(80, word.clone()), Way::Read), applied(amount), "{word}");
         }
+        let unknown = step(40, json!("ful"));
+        for way in [Way::Read, Way::Save] {
+            assert_eq!(*converted("effect.apply", &unknown, way), unknown);
+        }
+        let file: Value = serde_json::from_str(&files::write_set("New", &[action(&[("effect.apply", unknown)])])).unwrap();
+        assert_eq!(file["version"], json!(15));
     }
 
     /// The preferences hold the amounts as the files do.
