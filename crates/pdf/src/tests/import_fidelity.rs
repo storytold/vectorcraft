@@ -3530,6 +3530,17 @@ fn text_becomes_point_type() {
     assert!(all(&r.document).iter().any(|n| n.name.as_deref() == Some("<Text Outlines>")));
 }
 
+/// Type kept as outlines is one path, also with round letters that its font draws with few long curves.
+#[test]
+fn a_line_with_round_letters_is_one_path_of_outlines() {
+    for text in ["Notice", "SOS @ 8&"] {
+        let content = format!("BT /F1 12 Tf 10 30 Td ({text}) Tj ET");
+        let r = open_with(&one_page(&content, HELVETICA, &[]), |o| o.text_as = TextAs::Outlines);
+        let paths = all(&r.document).iter().filter(|n| n.name.as_deref() == Some("<Text Outlines>")).count();
+        assert_eq!(paths, 1, "{text}");
+    }
+}
+
 #[test]
 fn character_spacing_does_not_become_spaces() {
     for size in [12.0, 13.0, 14.0, 15.0] {

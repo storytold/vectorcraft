@@ -56,7 +56,10 @@ authenticate before anything else is answered, with the token in `agent-control.
 the user only): `auth.challenge {clientNonce}` and then `auth {proof}`, which `vectorcraft-cli mcp` uses so the
 token never crosses the wire, or `auth {token}`. Every request on it runs inside the agent folders of
 Preferences › AI Integrations, as with `--automation-read-root` and `--automation-write-root`, and
-`prefs.agents` refuses to change them from there. See [Agents in the open window](mcp.md#agents-in-the-open-window).
+`prefs.agents` refuses to change them from there. While *Let agents use files outside their folders* is on, a request sent
+as `agent.anyFile {method, params}` runs `method` with any file instead; while it is off, the answer is an error and
+nothing runs, except `engine.execute` with `edit.undoGroup.end`, which still closes an open undo group. An app started with
+`--control` runs it in its own folders, or with any file when it has none. See [Agents in the open window](mcp.md#agents-in-the-open-window).
 
 ## AppleScript
 
@@ -177,6 +180,9 @@ Each root flag may be given more than once, a path inside any of its folders bei
 command line's folders of a kind replace its environment default. Missing or empty values and another
 option used as a value stop the desktop before it starts any services, even without `--control`. For a folder name starting with `-`, use `--flag=-folder`
 or the relative path `./-folder`.
+
+An app reached through `vectorcraft-cli mcp --connect` needs both root flags, except as
+[Files outside the agent folders](mcp.md#files-outside-the-agent-folders) says. Every folder the app has must lie inside a folder of the same kind given to `mcp`.
 
 What is confined: the requests themselves, the frames that carry input they inject (`ui.click`, `ui.key`,
 `ui.text`…, so a menu item an agent clicks is confined too), the background saves and exports they start,

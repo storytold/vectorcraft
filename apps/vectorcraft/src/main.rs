@@ -731,7 +731,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
 /// whole run and the link stays off. A nightly and a run without preferences have no link.
 fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<&Listening>) -> Option<vectorcraft_ui_egui::agents::Agents> {
     use craft::automation::agents::{AgentSwitch, remove_stale_connection};
-    use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, ReloadFn, SaveFn};
+    use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, ReloadFn, SaveFn, SaveOutsideFn};
     let dir = prefs_dir::prefs_dir()?;
     remove_stale_connection(&dir);
     let switch = AgentSwitch::watch(LAUNCHER_APP_ID, {
@@ -748,7 +748,20 @@ fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<
     // a revoke there stops this window's link too.
     let ((settings, connect_agents), reload) = agent_settings::read_and_follow(&dir);
     let reload: ReloadFn = Box::new(reload);
-    let agents = Agents::new(Some(dir.clone()), version, switch, settings, save).with_connect_agents(connect_agents).with_reload(reload);
+    let outside = std::rc::Rc::new(agent_settings::Follow::new(&dir, agent_settings::FILE_ACCESS_FILE, agent_settings::files_outside_folders));
+    let (save_dir, saved) = (dir.clone(), std::rc::Rc::clone(&outside));
+    let save_outside: SaveOutsideFn = Box::new(move |on| {
+        agent_settings::write_files_outside_folders(&save_dir, on)
+            .map(|()| saved.read_again())
+            .map_err(|e| format!("couldn't save the agent settings in {}: {e}", save_dir.display()))
+    });
+    let saved_dir = dir.clone();
+    let agents = Agents::new(Some(dir), version, switch, settings, save)
+        .with_connect_agents(connect_agents)
+        .with_reload(reload)
+        .with_files_outside_folders(outside.last(), save_outside, Box::new(move || outside.changed()), move || {
+            agent_settings::files_outside_folders(&saved_dir)
+        });
     // The port it listens on (the one the system picked for `--control 0`), none when it couldn't.
     Some(if control_port.is_some() { agents.launched_with_control(launched.map(|l| l.addr.port())) } else { agents })
 }
