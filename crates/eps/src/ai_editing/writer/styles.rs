@@ -954,7 +954,7 @@ fn outline_compared(n: &Node) -> bool {
 /// its fills and strokes live ([`crate::import::read_parsed_style`]'s `path_warp`) where it draws as
 /// its drawn look: a Warp on the object or effects on fills or strokes that paint, [`MAX_PATH_WARPS`]
 /// of them at most, those on fills and strokes of the kinds the reader takes there
-/// ([`crate::import::path_row_takes`]), and each Warp drawn with the map the reader gives every Warp;
+/// ([`crate::import::path_row_takes`]), and no Warp that the reader's map draws otherwise ([`warp_map_changes`]);
 /// solid colors but for one gradient fill at most, shown, neither repeated nor reflected, and one the
 /// data holds as a gradient ([`writable_gradient`]: not a freeform or contour one); no brushes, dashes
 /// aligned to corners and path ends, or arrowheads; and on the object no effect the drawn look is
@@ -962,7 +962,6 @@ fn outline_compared(n: &Node) -> bool {
 fn warped_path(n: &Node) -> bool {
     let ap = &n.appearance;
     let rows = || ap.items.iter().filter(|i| !i.paint().is_none());
-    let same_map = |e: &Effect| !is_warp(e) || vectorcraft_effects::map_version(&e.params) == vectorcraft_effects::WARP_NET;
     let held = |i: &AppearanceItem| match i {
         AppearanceItem::Fill(f) => match &f.paint {
             Paint::Gradient(g) => f.visible && !g.gradient.is_spread() && writable_gradient(&g.gradient),
@@ -984,7 +983,7 @@ fn warped_path(n: &Node) -> bool {
         && rows().next().is_some()
         && rows().all(|i| held(i) && i.effects().iter().all(taken))
         && rows().filter(|i| matches!(i.paint(), Paint::Gradient(_))).count() <= 1
-        && ap.effects.iter().chain(rows().flat_map(AppearanceItem::effects)).all(same_map)
+        && !ap.effects.iter().chain(rows().flat_map(AppearanceItem::effects)).any(warp_map_changes)
         && !ap
             .effects
             .iter()
@@ -3432,18 +3431,17 @@ impl Writer<'_> {
     }
 
     /// Does the reader give type `n` an art style of its appearance, as far as its fills, strokes and
-    /// effects go: without a Warp, on the object or on a fill or stroke that paints, drawn with another
-    /// map than the one the reader gives every Warp or beside dashes aligned to corners and path ends, or
-    /// a brush on a stroke that paints, unless it is one written live
+    /// effects go: without a Warp, on the object or on a fill or stroke that paints, that the map the
+    /// reader gives every Warp draws otherwise ([`warp_map_changes`]) or that is beside dashes aligned to
+    /// corners and path ends, or a brush on a stroke that paints, unless it is one written live
     /// ([`Self::live_brush`]), and an Art brush only where the reader compares it with the look
     /// ([`crate::import::art_strokes`], [`Self::art_reads`])? Not type in perspective: its text object
     /// is flat. [`Self::warp_reads`] says whether type under a Warp stays type, and
     /// [`Self::dashes_read`] whether type with dashes aligned to corners does.
     fn type_style_reads(&mut self, n: &Node) -> bool {
         let ap = &n.appearance;
-        let other_map = |e: &Effect| e.id.starts_with("warp.") && vectorcraft_effects::map_version(&e.params) != vectorcraft_effects::WARP_NET;
         let rows = ap.items.iter().filter(|i| !i.paint().is_none()).flat_map(AppearanceItem::effects);
-        if n.projection().is_some() || ap.effects.iter().chain(rows).any(other_map) {
+        if n.projection().is_some() || ap.effects.iter().chain(rows).any(warp_map_changes) {
             return false;
         }
         if brushed(n) {

@@ -306,6 +306,33 @@ fn a_shadowed_group_written_again_without_its_effect_stays_an_object_on_its_path
     }
 }
 
+/// A path with a Warp on its fill or on its stroke stays an object on its path, with the Warp live.
+#[test]
+fn a_warped_path_stays_an_object_on_its_path() {
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    let fill = || AppearanceItem::Fill(FillLayer::new(solid(LEAF)));
+    let stroke = || AppearanceItem::Stroke(StrokeLayer::new(solid(Color::BLACK), 1.0));
+    for (what, items) in [("on a fill", vec![with_effect(fill(), arc())]), ("on a stroke", vec![fill(), with_effect(stroke(), arc())])] {
+        let mut doc = Document::new(200.0, 200.0);
+        let path = spine(&mut doc, bend());
+        let mut members = tags(&mut doc);
+        members[1].appearance = Appearance { items, ..Appearance::default() }.into();
+        let bent = members[1].id;
+        let g = attached(&mut doc, path, members, CENTER, 0.0);
+        let at = record(&g).unwrap().members.iter().position(|m| m.id == bent).unwrap();
+        let doc = holding(doc, g);
+        assert!(!warns(&doc), "{what}");
+        let back = read_back(&doc);
+        let g = first(&back);
+        let rec = record(g).unwrap_or_else(|| panic!("{what}: a plain group"));
+        let read = child(g, rec.members[at].id);
+        assert!(matches!(read.kind, NodeKind::Path { .. }), "{what}: {read:?}");
+        let warps: Vec<&str> = read.appearance.items.iter().flat_map(|i| i.effects()).map(|e| e.id.as_str()).collect();
+        assert_eq!(warps, ["warp.arc"], "{what}");
+        assert_near(&along(g), &along(first(&doc)), what);
+    }
+}
+
 /// An Objects on Path group in a group with a drop shadow is written plain, with the warning, only
 /// where the shadow is kept: without room for that, it stays live and the warning is not given.
 #[test]

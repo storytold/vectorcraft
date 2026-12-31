@@ -31579,6 +31579,44 @@ fn an_image_with_a_warp_that_draws_the_same_with_either_map_stays_live() {
     }
 }
 
+/// A Warp of the earlier map that draws the same with the newest one stays live on a fill of a path and
+/// on type, and so does an envelope of such a warp around a path.
+#[test]
+fn a_warp_that_draws_the_same_with_either_map_stays_live_on_paths_type_and_envelopes() {
+    // GUARDS: the path and the envelope were written as their drawn look and the type as its outlines.
+    let flat = earlier_warp("warp.flag", serde_json::json!({"bend": 0.0}));
+    let hidden = vectorcraft_doc::Effect { visible: false, ..earlier_warp("warp.flag", serde_json::json!({"bend": 40.0})) };
+    for warp in [flat, hidden] {
+        let what = if warp.visible { "no bend" } else { "hidden" };
+        let fill = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), warp.clone());
+        let ap = Appearance { items: vec![fill], ..Appearance::default() };
+        let (n, warnings, _) = read_one(|doc| three_shapes(doc, &ap).into_iter().next().unwrap());
+        assert_eq!(warnings, Vec::<String>::new(), "{what}");
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{what}: {n:?}");
+        let [row] = n.appearance.items.as_slice() else { panic!("{what}: {:?}", n.appearance) };
+        let [read] = row.effects().as_slice() else { panic!("{what}: {:?}", n.appearance) };
+        assert_eq!((read.id.as_str(), read.visible), ("warp.flag", warp.visible), "{what}");
+
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut typed = label(&mut doc, 50.0, 60.0, "Straight");
+        let visible = warp.visible;
+        typed.appearance.effects = vec![warp];
+        put(&mut doc, typed);
+        let (_, back, warnings) = saved_as(&doc, AiVersion::default());
+        assert_eq!(warnings, Vec::<String>::new(), "{what}");
+        let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", lines(&back)) };
+        assert_eq!(type_in(std::slice::from_ref(n)), [("Straight".to_string(), true)], "{what}");
+        let [read] = n.appearance.effects.as_slice() else { panic!("{what}: {:?}", n.appearance) };
+        assert_eq!((read.id.as_str(), read.visible), ("warp.flag", visible), "{what}");
+    }
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let warp = |version: u32| EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version };
+    let (back, warnings, _) = envelope_back(&envelope_doc(warp(0), 50.0, false, EnvelopeOptions::NEW));
+    assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
+    let NodeKind::Envelope { kind, .. } = &back.kind else { panic!("{back:#?}") };
+    assert!(same_envelope_kind(&warp(vectorcraft_doc::live::WARP_NET), kind), "{kind:?}");
+}
+
 /// An image, embedded or linked, with a Warp under its opacity mask keeps the Warp, alone and with a
 /// shadow, a second Warp or a Transform with a copy, and draws as before. The mask is in the file once
 /// and covers the place it did, neither bent nor moved with the image, linked to the image or not.
