@@ -5398,6 +5398,13 @@ fn red_columns(doc: &Document) -> Option<(u32, u32)> {
     Some((*red.first()?, *red.last()?))
 }
 
+/// A 200 by 100 pt rectangle filled with a new pattern `name` that has `art` in a tile of that size.
+fn tiled(doc: &mut Document, name: &str, art: Node) -> Node {
+    let page = Rect::new(0.0, 0.0, 200.0, 100.0);
+    doc.patterns.push(vectorcraft_doc::PatternDef { tile: page, ..vectorcraft_doc::PatternDef::new(name, vec![Arc::new(art)]) });
+    shape(doc, shapes::rectangle(page), vectorcraft_doc::pattern::pattern_paint(name), Paint::None)
+}
+
 /// A visible effect.
 fn effect(id: &str, params: serde_json::Value) -> vectorcraft_doc::Effect {
     vectorcraft_doc::Effect { id: id.into(), params, visible: true }
@@ -5926,7 +5933,7 @@ fn without_red(doc: &Document) -> Document {
 #[test]
 fn a_pathfinder_effect_keeps_the_hidden_objects_in_its_group() {
     let modes = [HiddenObjects::Layer, HiddenObjects::Visible, HiddenObjects::Omit];
-    for (hidden, place) in modes.into_iter().flat_map(|mode| ["a layer", "a hidden layer", "a symbol"].map(|place| (mode, place))) {
+    for (hidden, place) in modes.into_iter().flat_map(|mode| ["a layer", "a hidden layer", "a symbol", "a tile"].map(|place| (mode, place))) {
         for (on_top, nested) in [(false, false), (true, false), (false, true), (true, true)] {
             let what = format!("{hidden:?}, {place}, on top: {on_top}, in a clipping group: {nested}");
             let mut doc = Document::new(200.0, 100.0);
@@ -5954,6 +5961,8 @@ fn a_pathfinder_effect_keeps_the_hidden_objects_in_its_group() {
             if place == "a symbol" {
                 doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "United".into(), art: Arc::new(group) });
                 group = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "United".into(), xf: Affine::IDENTITY });
+            } else if place == "a tile" {
+                group = tiled(&mut doc, "United", group);
             }
             doc.insert(Some(layer), 0, group).unwrap();
             let in_hidden = place == "a hidden layer";
@@ -6588,6 +6597,83 @@ fn an_effect_in_a_symbols_art_is_written_applied() {
         doc.insert(doc.default_layer(), 0, shown).unwrap();
         let back = crate::import(&write(&doc).bytes).unwrap().document;
         assert_eq!(red_columns(&back), Some((60, 119)), "visible root: {visible}");
+    }
+}
+
+/// The art of a pattern's tile is written with its effects applied and with the fill that a group in it
+/// has of its own, as is the art of a symbol in the tile. That holds also when only a hidden layer under a
+/// visible one shows the pattern and hidden objects are left out. The symbol is reported as written as its
+/// art.
+#[test]
+fn a_tiles_art_is_written_with_its_effects_and_the_fills_of_its_groups() {
+    for case in ["effect", "group fill", "symbol"] {
+        for in_hidden in [false, true] {
+            let mut doc = Document::new(200.0, 100.0);
+            let mut art = if case == "group fill" {
+                let square = shape(&mut doc, shapes::rectangle(Rect::new(60.0, 20.0, 120.0, 80.0)), Paint::None, Paint::None);
+                let mut group = Node::group(doc.alloc_id(), vec![Arc::new(square)]);
+                group.appearance.set_fill(red());
+                group
+            } else {
+                let mut square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+                square.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+                square
+            };
+            if case == "symbol" {
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(art) });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::IDENTITY });
+            }
+            let filled = tiled(&mut doc, "Tile", art);
+            doc.insert(doc.default_layer(), 0, filled).unwrap();
+            if in_hidden {
+                Arc::make_mut(&mut doc.layers[0]).visible = false;
+                doc.add_layer(Some("Shown"));
+            }
+            let out = write_with(&doc, LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() });
+            assert_eq!(out.warnings.iter().any(|w| w == LIVE), case == "symbol", "{case}, hidden: {in_hidden}: {:?}", out.warnings);
+            let mut back = crate::import(&out.bytes).unwrap().document;
+            back.layers.iter_mut().for_each(|l| Arc::make_mut(l).visible = true);
+            assert_eq!(red_columns(&back), Some((60, 119)), "{case}, hidden: {in_hidden}");
+        }
+    }
+}
+
+/// A symbol in the tile of a pattern that another pattern's tile shows is reported as written as its art.
+#[test]
+fn a_symbol_in_a_nested_tile_is_reported() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mut square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+    square.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(square) });
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::IDENTITY });
+    let inner = tiled(&mut doc, "Inner", instance);
+    let outer = tiled(&mut doc, "Outer", inner);
+    doc.insert(doc.default_layer(), 0, outer).unwrap();
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == LIVE), "{:?}", out.warnings);
+    assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((60, 119)));
+}
+
+/// A tile's art and its symbols keep their template layers in place under an effect, as a layer's do.
+#[test]
+fn an_effect_in_a_tile_leaves_a_template_layer_in_place() {
+    for in_symbol in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+            (*template, *children) = (true, vec![Arc::new(square)]);
+        }
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(sketch)]);
+        if in_symbol {
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketched".into(), art: Arc::new(art) });
+            art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketched".into(), xf: Affine::IDENTITY });
+        }
+        art.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+        let filled = tiled(&mut doc, "Tile", art);
+        doc.insert(doc.default_layer(), 0, filled).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((20, 79)), "in a symbol: {in_symbol}");
     }
 }
 
