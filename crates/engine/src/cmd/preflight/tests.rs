@@ -149,6 +149,50 @@ fn a_timestamp_less_link_is_rechecked_after_an_unchanged_settled_probe() {
     assert_eq!(check["links"][0]["status"], "missing", "{check}");
 }
 
+/// The Preflight panel passes a linked file that was read for the first time for the print, also when the
+/// link then keeps no time of the file. Screen output, which reads no such file, reports it as changed.
+#[test]
+fn a_file_read_first_for_the_print_passes_the_links_check() {
+    let dir = vectorcraft_testkit::TempDir::new("preflight-read-for-print");
+    let path = dir.join("photo.png");
+    let document = dir.join("poster.vectorcraft");
+    let picture = preview_png(ChannelLayout::Rgb, &[200, 50, 10]);
+    std::fs::write(&path, &picture).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    s.execute("file.place", &json!({"path": path.to_string_lossy(), "link": true})).unwrap();
+    s.execute("document.save", &json!({"path": document.to_string_lossy()})).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": document.to_string_lossy()})).unwrap();
+
+    // The link and its preview as a file that names a linked file without reading it leaves them.
+    let id = *super::super::links::statuses(s.doc().unwrap()).keys().next().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("an image") };
+    let link = im.link.as_mut().unwrap();
+    (link.hash, link.size, link.modified) = (None, None, None);
+    let (link, stored) = (link.clone(), im.key.clone());
+    let blob = doc.images.remove(&stored).unwrap();
+    assert!(blob.is_proxy());
+    let key = super::super::links::unread_preview_key(&link, &blob.bytes).unwrap();
+    doc.images.insert(key.clone(), blob);
+    if let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        im.key = key;
+    }
+
+    // A link keeps no time that lies ahead.
+    std::fs::write(&path, &picture).unwrap();
+    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(ahead).unwrap();
+    let links = ["screen", "print"].map(|output| {
+        let report = s.preflight_panel_report(&json!({"output": output})).unwrap();
+        let check = report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").unwrap();
+        format!("{} {}", check["status"].as_str().unwrap(), check["notChecked"])
+    });
+    assert_eq!(links, ["failed 0", "passed 0"]);
+}
+
 #[test]
 fn modified_preview_links_refresh_warnings_for_later_file_contents() {
     let exports = || CMYK_EXPORTS.with(std::cell::Cell::get);

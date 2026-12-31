@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_text::{FontDb, FontMatch};
 
-use super::links::{LinkBase, LinkContents, PlateChecks, Scanned, check_plate_links, document_statuses, plate_links};
+use super::links::{LinkBase, LinkContents, PlateChecks, Scanned, check_plate_links, document_statuses, plate_links, unread_links};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, number_or, text_param};
 
 const COMMAND: &str = "document.preflight";
@@ -69,12 +69,22 @@ impl Session {
     }
 }
 
-/// Adds the statuses of the links of the prepared `art` to `statuses`, those of the document it was prepared
-/// from. An object whose file was not compared for the art keeps its status in the document.
-fn add_art_statuses(statuses: &mut LinkStatuses, art: &Document, base: LinkBase, scanned: Scanned, uncompared: &mut BTreeSet<NodeId>) {
+/// Adds the statuses of the links of `art`, prepared from the document `doc`, to `statuses`, those of `doc`.
+/// An object whose file was not compared for the art keeps its status in the document, unless its file was
+/// read only for the art: the art then shows that file.
+fn add_art_statuses(
+    statuses: &mut LinkStatuses,
+    doc: &Document,
+    art: &Document,
+    base: LinkBase,
+    scanned: Scanned,
+    uncompared: &mut BTreeSet<NodeId>,
+) {
     let mut unknown = BTreeSet::new();
-    for (id, status) in document_statuses(art, base, Some(scanned), &mut unknown) {
-        if !unknown.contains(&id) {
+    let found = document_statuses(art, base, Some(scanned), &mut unknown);
+    let read_for_art = if unknown.is_empty() { BTreeSet::new() } else { unread_links(doc) };
+    for (id, status) in found {
+        if !unknown.contains(&id) || read_for_art.contains(&id) {
             statuses.insert(id, status);
         } else if let Entry::Vacant(new) = statuses.entry(id) {
             new.insert(status);
@@ -126,7 +136,7 @@ fn check_with_plates(
         let context = super::print::preflight_context(s, (!saved_scope).then_some(indices.as_slice()), cache, &checks.changed)?;
         // A placement reduced to its preview no longer carries a link in the prepared art.
         // Its original status still explains the fallback.
-        add_art_statuses(&mut statuses, &context.art, LinkBase::of(st), scanned, &mut uncompared);
+        add_art_statuses(&mut statuses, &st.doc, &context.art, LinkBase::of(st), scanned, &mut uncompared);
         context
     } else {
         let pages = indices.iter().filter_map(|i| st.doc.artboards.get(*i).map(|a| (a.rect, craft_geom::Affine::IDENTITY))).collect();

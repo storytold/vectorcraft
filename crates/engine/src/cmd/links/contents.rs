@@ -8,9 +8,13 @@ use vectorcraft_doc::{Document, NodeId};
 
 use super::{Found, Group, LinkBase, Status, compare_contents, find_file, groups_by_file, is_unread};
 
-/// How long the comparison of a file that the link watch does not hash itself counts while the size and
-/// time of the file stay the same.
+/// The shortest time that the comparison of a file that the link watch does not hash itself counts while the
+/// size and time of the file stay the same.
 const KEPT: Duration = Duration::from_secs(30);
+
+/// A comparison counts for this many times as long as it took. The link watch notices no other change while
+/// it reads the file.
+const KEPT_READS: u32 = 20;
 
 /// What the link watch's worker found, for a reply that reads no file.
 #[derive(Clone, Copy)]
@@ -47,6 +51,8 @@ struct Comparison {
     size: u64,
     modified: Option<u64>,
     at: Instant,
+    /// How long it took.
+    took: Duration,
 }
 
 impl Comparison {
@@ -57,7 +63,7 @@ impl Comparison {
 
     /// Whether this still counts for the file `f` after `age`. A file that could not be read is read again.
     fn counts_for(&self, f: &Found, age: Duration) -> bool {
-        self.status != Status::Missing && self.looks_like(f) && age < KEPT
+        self.status != Status::Missing && self.looks_like(f) && age < KEPT.max(self.took.saturating_mul(KEPT_READS))
     }
 }
 
@@ -86,8 +92,9 @@ impl LinkContents {
             let known = g.link.hash.as_ref().zip(now).map(|(kept, now)| if *kept == now { Status::Ok } else { Status::Modified });
             let kept = before.0.get(&of).filter(|c| known.is_none() && c.counts_for(&f, c.at.elapsed())).copied();
             let comparison = kept.unwrap_or_else(|| {
+                let start = Instant::now();
                 let status = known.unwrap_or_else(|| compare_now(g, f));
-                Comparison { status, size, modified, at: Instant::now() }
+                Comparison { status, size, modified, at: Instant::now(), took: start.elapsed() }
             });
             out.insert(of, comparison);
         }
@@ -115,17 +122,20 @@ mod tests {
     use super::super::found_at;
     use super::*;
 
-    /// A comparison counts for half a minute while the file looks the same, unless the file was unreadable.
+    /// A comparison counts for half a minute while the file looks the same, or longer when the file took long
+    /// to read, unless the file was unreadable.
     #[test]
     fn a_comparison_counts_while_its_file_looks_the_same() {
         let dir = crate::tests_links::Folder::new("link-comparison-age");
         let path = dir.file("photo.bin");
         std::fs::write(&path, b"first").unwrap();
         let mut f = found_at(path).unwrap();
-        let of = |status| Comparison { status, size: f.size, modified: f.modified, at: Instant::now() };
+        let of = |status| Comparison { status, size: f.size, modified: f.modified, at: Instant::now(), took: Duration::ZERO };
         let (same, unreadable) = (of(Status::Modified), of(Status::Missing));
         let soon = Duration::from_secs(29);
         assert_eq!([same.counts_for(&f, soon), same.counts_for(&f, KEPT), unreadable.counts_for(&f, soon)], [true, false, false]);
+        let slow = Comparison { took: Duration::from_secs(50), ..same };
+        assert_eq!([999, 1000].map(|age| slow.counts_for(&f, Duration::from_secs(age))), [true, false], "read for 50 seconds");
         f.modified = f.modified.map(|time| time + 1);
         assert!(!same.counts_for(&f, soon), "another time");
         (f.size, f.modified) = (f.size + 1, same.modified);

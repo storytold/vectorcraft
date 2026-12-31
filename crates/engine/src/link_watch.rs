@@ -565,7 +565,7 @@ impl Session {
             // Marks the look as ended when the worker returns or unwinds.
             let _ended = Ended(out.clone());
             let result = scope.run(|| {
-                crate::file_access::confine(crate::file_access::current().or(opened_by).as_ref(), || {
+                let mut result = crate::file_access::confine(crate::file_access::current().or(opened_by).as_ref(), || {
                     let base = LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
                     let stamps = collect_stamps(&links, base, &previous, asked);
                     let markers = marker_doc.map(|doc| {
@@ -594,9 +594,15 @@ impl Session {
                             content,
                         }
                     });
-                    let contents = content_doc.map(|(doc, before)| compare_contents(&doc, base, &stamps, &before));
-                    LinkScanResult { uid, stamps, markers, plates, contents, asked }
-                })
+                    LinkScanResult { uid, stamps, markers, plates, contents: None, asked }
+                });
+                // The views that show these look for the files with the access of whoever asks, not of the
+                // caller that opened the document.
+                result.contents = content_doc.map(|(doc, before)| {
+                    let base = LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
+                    compare_contents(&doc, base, &result.stamps, &before)
+                });
+                result
             });
             *out.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
         });

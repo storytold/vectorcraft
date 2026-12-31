@@ -6272,6 +6272,12 @@ pub(super) fn document_statuses(
     out
 }
 
+/// The objects of `doc` whose linked files have never been read ([`is_unread`]).
+pub(super) fn unread_links(doc: &Document) -> BTreeSet<NodeId> {
+    let groups = groups(doc, None);
+    groups.iter().filter(|g| is_unread(doc, &g.link, &g.key, g.document.is_some())).flat_map(Group::drawn_ids).collect()
+}
+
 /// A linked separated image with fingerprints for some of its external plates.
 #[derive(PartialEq)]
 pub(crate) struct PlateLink {
