@@ -4009,10 +4009,11 @@ A `security` password encrypts the file (RC4 40-bit at PDF 1.3, RC4 128-bit at 1
 Pattern fills and strokes are written as their tiles clipped to the area they paint (a stroke's outline, with its
 dashes, caps, profile, arrowheads and alignment). PDF export warns and uses one color from the tile art (gray
 when it cannot pick a color) when patterns are nested past the limit, need more tiles than a fill places, or
-would take the page past 10,000,000 objects and points in the tiles. When the object that the color comes from has
-Isolate Blending on, the blend mode and the overprint of its fills and strokes do not reach the art below that color. A
-pattern written as a PDF tiling pattern whose period holds at most 36 copies of the art doesn't count toward that number unless other tiles hold it.
-Other fills on the page that repeat the same tiling pattern in the same place take from as much room again before they
+would take the page past 10,000,000 objects and points in the tiles. When the object that the color comes from, or a group
+around it in the tile, has Isolate Blending on, the blend mode of its fills and strokes does not reach the art below that
+color. Neither does their overprint, except in PDF 1.3 and on flattened pages that keep overprinting as a setting. A
+pattern written as a PDF tiling pattern whose period holds at most 36 copies of the art doesn't count toward that
+number unless other tiles hold it. Other fills on the page that repeat the same tiling pattern in the same place take from as much room again before they
 count too. On a separation plate, it leaves out a pattern whose fallback supplies no color. Strokes in the tiles scale with the pattern. Tile art whose
 coordinates PDF cannot hold until the pattern shrinks it is written at its place on the page: when the pattern is
 stretched more in one direction, its strokes have an even width there, scaled by the geometric mean of the two scales,
