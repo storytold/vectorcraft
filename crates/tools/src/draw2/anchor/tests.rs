@@ -2515,6 +2515,53 @@ fn an_area_frame_corner_over_a_handle_end_leaves_it_to_anchor_point() {
     );
 }
 
+/// The hover object of the Scissors is the path that a click cuts, and none where the click cuts nothing.
+#[test]
+fn scissors_name_the_path_they_cut() {
+    let (mut d, rect) = doc_with_rect();
+    let line = d.alloc_id();
+    let path = craft_geom::shapes::line(Point::new(300.0, 300.0), Point::new(400.0, 300.0));
+    d.insert(Some(d.layers[0].id), 1, vectorcraft_doc::Node::path(line, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let (none, alt) = (Mods::default(), Mods { alt: true, ..Mods::default() });
+    for (at, want) in [
+        (Point::new(130.0, 101.0), Some(rect)),
+        (Point::new(330.0, 301.0), Some(line)),
+        // An open end cannot be cut.
+        (Point::new(300.0, 300.0), None),
+        (Point::new(500.0, 520.0), None),
+    ] {
+        let mut t = AnchorTool::new("scissors");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert_eq!(t.hover_object(&c, at, none).map(|h| h.id), want, "{at:?}");
+        assert_eq!(t.hover_object(&c, at, alt), None, "Alt adds an anchor: {at:?}");
+        t.hover_ended(&c);
+        assert_eq!(t.hover_object(&c, at, none), None, "the pointer left the canvas: {at:?}");
+    }
+}
+
+/// A path that the click no longer reaches is not named: a lower selection tolerance leaves out the segment,
+/// and a smaller anchor size the anchor.
+#[test]
+fn scissors_name_no_path_after_their_reach_changed() {
+    let (d, rect) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let base = || ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let c = base();
+    let (near, small) = (ToolContext { selection_tolerance: 1.0, ..base() }, ToolContext { anchor_size: 1, ..base() });
+    for (at, changed) in [(Point::new(150.0, 102.0), &near), (Point::new(96.0, 100.0), &small)] {
+        let mut t = AnchorTool::new("scissors");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert_eq!(t.hover_object(&c, at, Mods::default()).map(|h| h.id), Some(rect), "{at:?}");
+        assert_eq!(t.hover_object(changed, at, Mods::default()), None, "the reach changed: {at:?}");
+        let pressed = AnchorTool::new("scissors").pointer(changed, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        assert!(pressed.is_empty(), "the click cuts nothing: {at:?}");
+        t.pointer(changed, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert_eq!(t.hover_object(changed, at, Mods::default()), None, "hovered again: {at:?}");
+    }
+}
+
 /// A fresh or invalidated cursor computes the drawing snap just as a press does.
 #[test]
 fn scissors_cursor_without_hover_uses_the_press_snap() {

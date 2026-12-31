@@ -11,31 +11,33 @@
 //! [`check`] reads the code of [`CRATES`] that ships, and looks for calls of the functions of `std::fs`,
 //! for `File::open`, `File::create`, `File::create_new` and `File::options`, for `OpenOptions::new`, and
 //! for the methods of a path in [`METHODS`]. It finds one of [`WRITES`] also where it is passed on as a
-//! value. A call is fine when its function calls one of [`CHECKS`] before it. One that is not in
-//! [`WRITES`] is also fine inside an argument to `unconfined`. Every other call is in [`DIRECT`], or in
-//! [`DIRECT_WRITES`] when it is one of [`WRITES`], with the reason why it needs no check, or in a file of
-//! [`OWN_FILES`]. The lists only get shorter: [`check`] fails for a call that is not on them, and for a
-//! row that allows more calls than its function has.
+//! value. [`FORMAT_WRITES`], the writers of `vectorcraft_format`, count as writes under any path: another
+//! crate exports one of them again, and a `use` can bring each in. A call is fine when its function calls
+//! one of [`CHECKS`] before it. One that is no write is also fine inside an argument to `unconfined`. Every
+//! other call is in [`DIRECT`], or in [`DIRECT_WRITES`] when it is a write, with the reason why it needs no
+//! check, or in a file of [`OWN_FILES`]. The lists only get shorter: [`check`] fails for a call that is not
+//! on them, and for a row that allows more calls than its function has.
 //!
 //! The rule reads the names in the code. It does not compare the path that a function checks with the
 //! one it opens, or see whether a refusal stops the function. A file opened with `OpenOptions` may be
 //! written after a check for reading. The rule does not follow `use std::fs::read;` or
-//! `use std::fs::write;`. It leaves out `metadata()`, `is_file()` and `is_dir()`, which open files and
-//! directory entries have too.
+//! `use std::fs::write;`. A local or a parameter with the name of one of [`FORMAT_WRITES`] counts as a
+//! write where it is used, so give it another name. The rule leaves out `metadata()`, `is_file()` and
+//! `is_dir()`, which open files and directory entries have too.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::{
-    File, MAX_FILE, Target, build_targets, cfg_requires_test, cfg_value_in_build, cfgs_at, in_regions, is_scanned, item_at, matching, name_at,
-    parallel, read_small, skip_turbofish, skip_ws, statement_end, words,
+    File, MAX_FILE, Target, build_targets, cfg_requires_test, cfg_value_in_build, cfgs_at, in_regions, is_ident, is_scanned, item_at, matching,
+    name_at, parallel, read_small, skip_turbofish, skip_ws, statement_end, words,
 };
 
 /// What a problem asks for.
 const ADVICE: &str = "read and write through `fileio::read_file`, `fileio::write_file` and the like, or call `file_access::check_read` or \
                       `file_access::check_write` on the path first";
 
-/// What a problem with one of [`WRITES`] asks for.
+/// What a problem with a write asks for.
 const WRITE_ADVICE: &str = "write through `fileio::write_file`, `fileio::create_dir` and the like, or call `file_access::check_write` on the \
                             path first. The app's own folders need this too, inside `unconfined`";
 
@@ -46,7 +48,7 @@ const LIST: &str = "xtask/src/test_lint/direct_files.rs";
 const CRATES: &[&str] = &["crates/engine/src/", "crates/text/src/", "crates/ui-dialogs/src/", "crates/ui-egui/src/"];
 
 /// The functions that check a path, and whether for writing. A call after one of them in the same function
-/// is fine, except one of [`WRITES`] after a check for reading.
+/// is fine, except a write after a check for reading.
 const CHECKS: &[(&str, bool)] = &[
     ("check_read", false),
     ("check_read_real", false),
@@ -78,6 +80,9 @@ const WRITES: &[&str] = &[
     "write",
 ];
 
+/// The functions of `vectorcraft_format` that write a file without a check of its path.
+const FORMAT_WRITES: &[&str] = &["write_atomic", "write_atomic_checked", "write_atomic_with", "write_new_checked", "write_new_with"];
+
 /// The functions of `File` and `OpenOptions` that lead to an open file.
 const OPENERS: &[(&str, &[&str])] = &[("File", &["create", "create_new", "open", "options"]), ("OpenOptions", &["new"])];
 
@@ -88,10 +93,15 @@ const METHODS: &[&str] = &["canonicalize", "exists", "read_dir", "read_link", "s
 /// Calls that need no check: a file, its functions with the number of calls of each, and why.
 type Direct<'a> = (&'a str, &'a [(&'a str, usize)], &'a str);
 
-/// The calls of [`WRITES`] that need no check for writing. That a file is in the app's own folder is not
+/// The writes that need no check for writing before them. That a file is in the app's own folder is not
 /// enough for a row: a script that may not write there could still run the command. Lower a number when a
 /// call goes, and take a function off when its last call does.
 const DIRECT_WRITES: &[Direct<'_>] = &[
+    (
+        "crates/engine/src/cmd/fileio/access.rs",
+        &[("create_checked", 2), ("write_checked", 2)],
+        "the callers check the path, and the open folder is checked again",
+    ),
     ("crates/engine/src/cmd/links.rs", &[("copy_or_remove", 1), ("unembed_to_folder", 1)], "removes files that the same call wrote"),
     ("crates/engine/src/cmd/swatchlib.rs", &[("copy_to_user", 1)], "removes the file that the same call wrote"),
     ("crates/ui-egui/src/dialogs/proof_setup.rs", &[("list_saved", 1)], "removes an empty folder that the dialog made"),
@@ -228,7 +238,7 @@ type Found = BTreeMap<String, Vec<usize>>;
 /// The calls of a file without a check.
 #[derive(Default)]
 struct Unchecked {
-    /// Those of [`WRITES`].
+    /// Those that change what is on the disk ([`is_write`]).
     writes: Found,
     others: Found,
 }
@@ -311,7 +321,8 @@ fn differences(found: &BTreeMap<&str, &Found>, list: &List<'_>) -> Vec<String> {
 
 /// Whether the text has a name that [`calls`] looks for. Reading the code of a file takes much longer.
 fn may_call(text: &str) -> bool {
-    text.contains("fs") || OPENERS.iter().any(|(owner, _)| text.contains(owner)) || METHODS.iter().any(|name| text.contains(name))
+    let has_opener = OPENERS.iter().any(|(owner, _)| text.contains(owner));
+    text.contains("fs") || has_opener || METHODS.iter().chain(FORMAT_WRITES).any(|name| text.contains(name))
 }
 
 /// The direct calls without a check.
@@ -357,9 +368,9 @@ fn unchecked(file: &File) -> Unchecked {
     found
 }
 
-/// Whether the name is one of [`WRITES`].
+/// Whether the name is one of [`WRITES`] or [`FORMAT_WRITES`].
 fn is_write(m: &[u8], (from, to): (usize, usize)) -> bool {
-    WRITES.iter().any(|name| name.as_bytes() == &m[from..to])
+    WRITES.iter().chain(FORMAT_WRITES).any(|name| name.as_bytes() == &m[from..to])
 }
 
 /// Whether the place is in code that ships.
@@ -367,7 +378,7 @@ fn ships(file: &File, at: usize) -> bool {
     !in_regions(&file.regions, at) && !cfgs_at(&file.cfgs, at).iter().any(|(pred, _, _)| cfg_requires_test(pred.as_bytes()))
 }
 
-/// The places of the direct file calls, in order, and of [`WRITES`] that are passed on as values.
+/// The places of the direct file calls, in order, and of the writes that are passed on as values.
 fn calls(m: &[u8]) -> Vec<usize> {
     let functions = words(m, b"fs", 0, m.len()).into_iter().filter(|&at| is_std(m, at)).filter_map(|at| member(m, at + "fs".len()));
     let openers = OPENERS.iter().flat_map(|&(owner, names)| {
@@ -380,7 +391,15 @@ fn calls(m: &[u8]) -> Vec<usize> {
     let is_value = |name: (usize, usize)| is_write(m, name) && !in_regions(&imports, name.0);
     let named = functions.chain(openers).filter(|&(from, to)| opens_call(m, to).is_some() || is_value((from, to))).map(|(at, _)| at);
     let methods = METHODS.iter().flat_map(|name| called(m, name)).map(|(at, _)| at).filter(|&at| m[..at].trim_ascii_end().ends_with(b"."));
-    let mut places: Vec<usize> = named.chain(methods).collect();
+    let writers = FORMAT_WRITES.iter().flat_map(|name| words(m, name.as_bytes(), 0, m.len()));
+    // A field or a parameter with the name is no use of the function.
+    let is_typed = |at: usize| {
+        let end = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
+        let after = &m[skip_ws(m, end)..];
+        after.starts_with(b":") && !after.starts_with(b"::")
+    };
+    let writers = writers.filter(|&at| !in_regions(&imports, at) && !is_declared(m, at) && !is_typed(at));
+    let mut places: Vec<usize> = named.chain(methods).chain(writers).collect();
     places.sort_unstable();
     places
 }
@@ -401,13 +420,16 @@ fn member(m: &[u8], from: usize) -> Option<(usize, usize)> {
 
 /// The places where a function or a method is called by `name`, each with the opening parenthesis.
 fn called<'a>(m: &'a [u8], name: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
-    let is_call = |at: usize| {
-        // `fn r#check_read` declares `check_read` too.
-        let before = m[..at].strip_suffix(b"r#").unwrap_or(&m[..at]);
-        let end = before.trim_ascii_end().len();
-        words(m, b"fn", end.saturating_sub("fn".len()), end).is_empty()
-    };
-    words(m, name.as_bytes(), 0, m.len()).into_iter().filter(move |&at| is_call(at)).filter_map(move |at| Some((at, opens_call(m, at + name.len())?)))
+    let names = words(m, name.as_bytes(), 0, m.len()).into_iter().filter(move |&at| !is_declared(m, at));
+    names.filter_map(move |at| Some((at, opens_call(m, at + name.len())?)))
+}
+
+/// Whether the name at `at` is the one that a `fn` declares.
+fn is_declared(m: &[u8], at: usize) -> bool {
+    // `fn r#check_read` declares `check_read` too.
+    let before = m[..at].strip_suffix(b"r#").unwrap_or(&m[..at]);
+    let end = before.trim_ascii_end().len();
+    !words(m, b"fn", end.saturating_sub("fn".len()), end).is_empty()
 }
 
 /// The parenthesis that opens the arguments of the name ending at `to`.
@@ -515,6 +537,38 @@ mod tests {
     fn a_write_needs_a_check_for_writing() {
         assert_eq!(in_function("check_read(p)?;\nfs::write(p, b);\nFile::create(p);"), 2);
         assert_eq!(in_function("check_write(p)?;\nfs::write(p, b);\nfs::metadata(p);"), 0);
+    }
+
+    #[test]
+    fn a_writer_of_the_format_crate_is_a_direct_write() {
+        for body in [
+            "vectorcraft_format::write_new_with(p, |f| f.write_all(b));",
+            "vectorcraft_format::write_new_checked(p, fill, |opened| check_write(opened));",
+            "vectorcraft_format :: write_atomic_checked(p, fill, check);",
+            "fileio::write_atomic(p, b);",
+            "use vectorcraft_format::write_atomic_with;\nwrite_atomic_with(p, fill);",
+            "services.write = Some(Box::new(vectorcraft_format::write_atomic));",
+        ] {
+            assert_eq!(in_function(body), 1, "{body}");
+            assert_eq!(in_function(&format!("check_read(p)?;\n{body}")), 1, "after a check for reading: {body}");
+            assert_eq!(in_function(&format!("unconfined(|| {{ {body} }});")), 1, "in the app's own folder: {body}");
+            assert_eq!(in_function(&format!("check_write(p)?;\n{body}")), 0, "after a check for writing: {body}");
+        }
+        for body in [
+            "write_atomically(p, b);",
+            "fn write_atomic(p: &Path) {}",
+            "use vectorcraft_format::{sync_file, write_atomic};",
+            "struct Calls { write_atomic: bool }",
+        ] {
+            assert_eq!(in_function(body), 0, "{body}");
+        }
+        let calls = "fn f(p: &Path) {\n    write_new_with(p, fill);\n}\n";
+        let found = problems(&[(PATH, calls.to_owned())], &[], &[], &[]);
+        assert_eq!(
+            found,
+            [format!("{PATH}: direct writes in `f` without a check for writing before them: 1, 0 allowed (lines 2): {WRITE_ADVICE}")],
+            "a text without `fs` and `File` is read too"
+        );
     }
 
     #[test]

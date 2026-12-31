@@ -1057,6 +1057,24 @@ mod tests {
     }
 
     #[test]
+    fn an_import_that_starts_to_need_the_command_makes_a_new_hit() {
+        let (cmd, kit) = ("crates/engine/src/cmd/a.rs", "crates/testkit/src/fixtures.rs");
+        let spec = "pub fn specs() -> Vec<CommandSpec> {\n    vec![\n        cmd!(\"a.set\", \"Set\", [], None, \"{align?}\", ok, run),\n    ]\n}\n";
+        let helpers = "pub fn exec(s: &mut Session, id: &str, p: Value) -> Value {\n    s.execute(id, &p).unwrap()\n}\n\npub fn try_exec(s: &mut Session, id: &str, p: Value) -> Result<Value> {\n    s.execute(id, &p)\n}\n";
+        let test = |helper: &str| {
+            format!(
+                "use vectorcraft_testkit::fixtures::{helper} as run;\n\n#[test]\nfn sets() {{\n    let set = run(&mut s, \"a.set\", json!({{\"size\": 1}}));\n    assert_eq!(s.size(), 1);\n}}\n"
+            )
+        };
+        let (open, strict) = (test("try_exec"), test("exec"));
+        let edited = strict.replace("assert_eq!(s.size(), 1)", "assert_eq!(s.size(), 2)");
+        let [a, b] = [(cmd, spec), (kit, helpers)];
+        let found = since(&[a, b, (A, &open)], &[a, b, (A, &strict)]);
+        assert_eq!(found, [(A.to_owned(), 5, "unlisted-param")], "only the import changes");
+        assert_eq!(since(&[a, b, (A, &strict)], &[a, b, (A, &edited)]), [], "the import was there before");
+    }
+
+    #[test]
     fn words_that_become_a_message_with_the_move_make_a_new_hit() {
         let code = "crates/a/src/load.rs";
         let to = "crates/a/src/load/tests.rs";
