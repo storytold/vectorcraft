@@ -314,6 +314,10 @@ fn a_stretched_placed_document_keeps_its_stretched_strokes_as_objects() {
 /// whose outline would pass the object limit stays a stroke, with a warning.
 #[test]
 fn a_file_that_replaces_a_stretched_placed_document_keeps_its_stretched_strokes() {
+    // The object limit is the whole process's.
+    if !crate::tests::in_own_process("tests::flatten_placed_type::a_file_that_replaces_a_stretched_placed_document_keeps_its_stretched_strokes") {
+        return;
+    }
     let _g = settings_lock();
     let dir = Folder::new("replaced-stretched-strokes");
     let src = dir.file("frame.vectorcraft");

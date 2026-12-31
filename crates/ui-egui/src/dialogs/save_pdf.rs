@@ -360,9 +360,9 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         });
     } else if open.save_summary_for.as_ref().is_some_and(|pending| !pending.matches(app, open.option_generation)) {
         open.save_summary_for = None;
-        let message = tl!("Save Summary was canceled because the document or an option changed. Press Save Summary… again to save it.");
+        let message = "Save Summary was canceled because the document or an option changed. Press Save Summary… again to save it.";
         app.status(message);
-        announce(ctx, message, Politeness::Polite);
+        announce(ctx, crate::i18n::msg(message), Politeness::Polite);
         ctx.request_repaint();
     }
     let scope = open.save_summary_for.as_ref().map_or_else(ScopeHandle::capture, |pending| pending.scope.clone());

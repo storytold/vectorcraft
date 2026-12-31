@@ -1,0 +1,3 @@
+# All Assets in Export for Screens
+
+The Assets tab of Export for Screens has an All Assets check box above Use Artboard Size. It is checked while every asset is checked, mixed while only some are, and disabled when the document has no assets. A click checks every asset, 3D assets included, or unchecks them all when all are checked. The Layers tab has All Layers, which does the same for the layers and sublayers it lists. Both write the `assets` and `layers` fields of the dialog, as the check boxes of the items do. While Format Settings is open, it takes the place of these check boxes and the other export options. After All Assets, All Layers, Clear Selection or a pick in Select, the dialog announces the new counts of selected items and files to screen readers.

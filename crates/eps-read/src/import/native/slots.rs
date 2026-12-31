@@ -65,6 +65,7 @@ pub fn is_loss(note: &str) -> bool {
         || note == PAGE_TYPE_UNCHECKED
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
         || note.ends_with(ai::APPEARANCE_LEFT_OUT)
+        || note.ends_with(ai::STYLES_PAST_LIMIT)
         || note.ends_with(ai::DEFINITIONS_LEFT_OUT)
         || note.ends_with(ai::FONT_NAMES_CUT)
         || note.ends_with(ai::TYPE_CUT)
@@ -86,6 +87,10 @@ pub const MAX_TEXT: usize = 16 << 20;
 /// Most pairs of a text object and a piece of the page's type compared, and of a glyph the page
 /// kept as outlines and a node of the page's type.
 pub(super) const MAX_PAIRS: usize = 4_000_000;
+
+/// Most work of matching the page's type with the lines of the stories whose type isn't made
+/// ([`PageType::along`]).
+pub(super) const MAX_LINE_WORK: usize = 1 << 30;
 
 /// Most pairs of a text object whose type is made and a piece of the page's type weighed only by
 /// where each lies (a box against a box, far cheaper than matching the page's type with a text
@@ -757,37 +762,126 @@ pub(super) fn private_use(c: char) -> bool {
     matches!(u32::from(c), 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
 }
 
-/// Does `n` hold type that is where `story` lays one of its lines out: the line, or a piece of it
-/// (the page splits a line where its kerning or its styles change), on that line's baseline and
-/// after its start? How far from where the line starts it is, if so.
-pub(super) fn same_type(n: &Node, lines: &[(String, Point)]) -> Option<f64> {
-    let NodeKind::Text(t) = &n.kind else { return None };
-    let have = letters(&t.plain_text());
-    let [a, b, _, _, e, f] = t.xf.as_coeffs();
-    let len = a.hypot(b);
-    if have.is_empty() || len < 1e-9 {
-        return None;
+/// The lines of a story that the page's type is looked for in ([`lines_of_letters`]).
+pub(super) struct StoryLines {
+    /// The [`letters`] of each line and where it starts, from the top of the page down.
+    lines: Vec<(String, Point)>,
+    /// The bytes of the longest one.
+    longest: usize,
+}
+
+impl StoryLines {
+    /// Has the story no line with letters?
+    pub(super) fn is_empty(&self) -> bool {
+        self.lines.is_empty()
     }
-    let (ux, uy) = (a / len, b / len);
-    // About how far a character of it advances, to say how far along a line a piece may be.
-    let advance = n.visual_bounds().map_or(0.0, |r| r.width().max(r.height())) / have.len() as f64;
-    lines
+}
+
+/// The [`letters`] of a story's `lines`, each with the place it starts at. Lines without any are left out.
+pub(super) fn lines_of_letters(lines: &[(String, Point)]) -> StoryLines {
+    // A nonfinite start cannot give a finite distance or pass the across check.
+    let mut lines: Vec<_> = lines
         .iter()
-        .filter_map(|(text, at)| {
-            let line = letters(text);
-            let skipped = line.find(&have)?;
-            if skipped == 0 {
-                return Some(((at.x - e).powi(2) + (at.y - f).powi(2)).sqrt()).filter(|d| *d <= SAME_PLACE);
-            }
-            let (dx, dy) = (e - at.x, f - at.y);
+        .filter(|(_, at)| at.x.is_finite() && at.y.is_finite())
+        .map(|(text, at)| (letters(text), *at))
+        .filter(|(text, _)| !text.is_empty())
+        .collect();
+    lines.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+    let longest = lines.iter().map(|(text, _)| text.len()).max().unwrap_or_default();
+    StoryLines { lines, longest }
+}
+
+/// The work given to [`PageType::along`] ran out.
+#[derive(Debug, PartialEq)]
+pub(super) struct OutOfWork;
+
+/// How far, in points, rounding may take a place along or across a baseline past a limit.
+const ROUNDING: f64 = 1e-6;
+
+/// A piece of the page's type, as it is compared with the lines of stories.
+pub(super) struct PageType {
+    /// Its [`letters`].
+    have: String,
+    /// Where it starts.
+    start: Point,
+    /// The direction of its baseline, one unit long.
+    baseline: (f64, f64),
+    /// About how far a character of it advances, to say how far along a line a piece may be.
+    advance: f64,
+}
+
+impl PageType {
+    /// `None` when `n` isn't type, has no [`letters`] or is scaled to nothing.
+    pub(super) fn of(n: &Node) -> Option<Self> {
+        let NodeKind::Text(t) = &n.kind else { return None };
+        let have = letters(&t.plain_text());
+        let [a, b, _, _, e, f] = t.xf.as_coeffs();
+        let len = a.hypot(b);
+        if have.is_empty() || len < 1e-9 {
+            return None;
+        }
+        let advance = n.visual_bounds().map_or(0.0, |r| r.width().max(r.height())) / have.len() as f64;
+        Some(Self { have, start: Point::new(e, f), baseline: (a / len, b / len), advance })
+    }
+
+    /// The lines of `story` whose height on the page is one that this can lie on, for any direction of its
+    /// baseline.
+    fn line_window<'a>(&self, story: &'a StoryLines) -> &'a [(String, Point)] {
+        let (ux, uy) = self.baseline;
+        let reach = self.reach(story.longest);
+        let norm = ux * ux + uy * uy;
+        let pad = ROUNDING + (reach * uy).abs() * (8.0 * f64::EPSILON);
+        let across = (SAME_PLACE + pad) * ux.abs();
+        // Project both ends of the baseline range onto y, then widen it across the baseline.
+        let near = (-SAME_PLACE - pad) * uy;
+        let far = (reach + pad) * uy;
+        let low = (near.min(far) - across) / norm;
+        let high = (near.max(far) + across) / norm;
+        let lines = &story.lines;
+        if !(self.start.y.is_finite() && low.is_finite() && high.is_finite()) {
+            return lines;
+        }
+        let first = lines.partition_point(|(_, at)| self.start.y - at.y > high);
+        let lines = &lines[first..];
+        let last = lines.partition_point(|(_, at)| self.start.y - at.y >= low);
+        &lines[..last]
+    }
+
+    /// How far from the start of a line of `len` bytes a piece of it may start.
+    fn reach(&self, len: usize) -> f64 {
+        len as f64 * self.advance * 2.0 + 4.0
+    }
+
+    /// Is it a line of `story`, or a piece of one (the page splits a line where its kerning or its styles
+    /// change), on that line's baseline and after its start? How far from where the nearest such line starts
+    /// it is, if so. The window lookup and each line in it cost one unit of `work` each.
+    /// A search also costs the combined byte lengths of the line and the piece.
+    pub(super) fn along(&self, story: &StoryLines, work: &mut usize) -> Result<Option<f64>, OutOfWork> {
+        *work = work.checked_sub(1).ok_or(OutOfWork)?;
+        let (ux, uy) = self.baseline;
+        let lines = self.line_window(story);
+        *work = work.checked_sub(lines.len()).ok_or(OutOfWork)?;
+        let mut nearest: Option<f64> = None;
+        for (line, at) in lines {
+            let (dx, dy) = (self.start.x - at.x, self.start.y - at.y);
             let (along, across) = (dx * ux + dy * uy, (dx * uy - dy * ux).abs());
-            ((have.len() > 1 || skipped + 1 == line.len())
-                && across <= SAME_PLACE
-                && along >= -SAME_PLACE
-                && along <= line.len() as f64 * advance * 2.0 + 4.0)
-                .then_some(across + 0.001 * along)
-        })
-        .min_by(f64::total_cmp)
+            let reach = self.reach(line.len());
+            let apart = across > SAME_PLACE + ROUNDING || along < -SAME_PLACE - ROUNDING || along > reach + ROUNDING;
+            if apart || line.len() < self.have.len() {
+                continue;
+            }
+            *work = work.checked_sub(line.len() + self.have.len()).ok_or(OutOfWork)?;
+            let Some(skipped) = line.find(&self.have) else { continue };
+            let far = if skipped == 0 {
+                Some((dx.powi(2) + dy.powi(2)).sqrt()).filter(|d| *d <= SAME_PLACE)
+            } else {
+                ((self.have.len() > 1 || skipped + 1 == line.len()) && across <= SAME_PLACE && along >= -SAME_PLACE && along <= reach)
+                    .then_some(across + 0.001 * along)
+            };
+            nearest = far.into_iter().chain(nearest).min_by(f64::total_cmp);
+        }
+        Ok(nearest)
+    }
 }
 
 /// The page draws a line in pieces where its kerning or styles change ("swe", "ep"), and the file
@@ -800,6 +894,8 @@ pub(super) fn join_pieces(parts: &mut Vec<Arc<Node>>, lines: &[(String, Point)])
     if texts.len() > MAX_PIECES {
         return;
     }
+    // The letters of `lines`, once a group of pieces is looked for in them.
+    let mut spelled: Option<Vec<String>> = None;
     let mut taken = vec![false; parts.len()];
     // The first piece of each line to join, the others, and the spaces to put after each piece.
     let mut joins: Vec<(usize, Vec<usize>, Vec<String>)> = vec![];
@@ -831,7 +927,8 @@ pub(super) fn join_pieces(parts: &mut Vec<Arc<Node>>, lines: &[(String, Point)])
         if group.len() < 2 || !distinct || joined.is_empty() {
             continue;
         }
-        let Some((whole, _)) = lines.iter().find(|(text, _)| letters(text) == joined) else { continue };
+        let spelled = spelled.get_or_insert_with(|| lines.iter().map(|(text, _)| letters(text)).collect());
+        let Some((whole, _)) = spelled.iter().position(|line| *line == joined).and_then(|i| lines.get(i)) else { continue };
         // Where the line has spaces after a piece's last character that the page doesn't draw.
         let line_chars: Vec<char> = whole.chars().collect();
         let mut at = 0;

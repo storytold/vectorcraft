@@ -722,6 +722,13 @@ mod tests {
         AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), width))
     }
 
+    /// A stroke with a brush, whose art the test gives.
+    fn brushed(width: f64) -> AppearanceItem {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+        stroke.brush = Some("Marks".into());
+        AppearanceItem::Stroke(stroke)
+    }
+
     fn path(id: u64, path: PathData, items: Vec<AppearanceItem>) -> Node {
         Node::path(NodeId(id), path, Appearance { items, ..Default::default() })
     }
@@ -1160,9 +1167,7 @@ mod tests {
             let square = self::path(0, shapes::rectangle(Rect::new(b.x0, b.y0 - 30.0, b.x0 + 20.0, b.y0)), vec![fill()]);
             Some(vec![square, line(0, b.y0 + 30.0, vec![stroke(10.0)])])
         };
-        let mut brushed = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
-        brushed.brush = Some("Marks".into());
-        let o = art_outline(&Document::new(200.0, 200.0), &[line(1, 50.0, vec![AppearanceItem::Stroke(brushed)])], &art).unwrap();
+        let o = art_outline(&Document::new(200.0, 200.0), &[line(1, 50.0, vec![brushed(2.0)])], &art).unwrap();
         assert!(holds(&o, 10.0, 30.0) && holds(&o, 60.0, 83.0), "{:?}", o.0);
         assert!(!holds(&o, 60.0, 50.0), "the stroke itself is not drawn: {:?}", o.0);
     }
@@ -1208,13 +1213,14 @@ mod tests {
     #[test]
     fn a_brush_draws_along_the_whole_path() {
         let subpaths = std::cell::Cell::new(0);
-        let art = |path: &PathData, _: &StrokeLayer, _: &mut usize| {
+        let art = |path: &PathData, s: &StrokeLayer, _: &mut usize| {
+            s.brush.as_ref()?;
             subpaths.set(path.subpaths.len());
             Some(vec![self::path(0, shapes::rectangle(Rect::new(80.0, 70.0, 90.0, 90.0)), vec![fill()])])
         };
         let mut both = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
         both.subpaths.extend(shapes::line(Point::new(0.0, 80.0), Point::new(100.0, 80.0)).subpaths);
-        let o = art_outline(&Document::new(200.0, 200.0), &[path(1, both, vec![fill(), stroke(2.0)])], &art).unwrap();
+        let o = art_outline(&Document::new(200.0, 200.0), &[path(1, both, vec![fill(), brushed(2.0)])], &art).unwrap();
         assert_eq!(subpaths.get(), 2);
         assert!(holds(&o, 20.0, 20.0) && holds(&o, 85.0, 85.0), "{:?}", o.0);
     }
@@ -1267,14 +1273,15 @@ mod tests {
     fn a_brush_with_too_much_art_is_left_out() {
         let square = |y: f64| self::path(0, shapes::rectangle(Rect::new(0.0, y, 20.0, y + 20.0)), vec![fill()]);
         let room = std::cell::Cell::new(0);
-        let art = |_: &PathData, _: &StrokeLayer, left: &mut usize| {
+        let art = |_: &PathData, s: &StrokeLayer, left: &mut usize| {
+            s.brush.as_ref()?;
             room.set(*left);
             *left = left.saturating_sub(5);
             Some(vec![square(80.0)])
         };
         let within =
             |nodes: &[Node], elements| art_outline_within(&Document::new(200.0, 200.0), nodes, &art, (MOST_STROKES, elements), MOST_EVALUATED);
-        let brushed = line(1, 50.0, vec![stroke(2.0)]);
+        let brushed = line(1, 50.0, vec![brushed(2.0)]);
         let nodes = [square(0.0), brushed.clone()];
         for (elements, held) in [(100, true), (4, false)] {
             let o = within(&nodes, elements).unwrap();

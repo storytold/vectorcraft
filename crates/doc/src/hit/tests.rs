@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Appearance, Node};
+use crate::{Appearance, Node, Selection};
 use craft_geom::shapes;
 use std::sync::Arc;
 use vectorcraft_color::{Color, Paint};
@@ -52,6 +52,32 @@ fn stroked(d: &mut Document, points: &[(f64, f64)], closed: bool) -> NodeId {
 }
 
 const FRAME: [(f64, f64); 4] = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
+
+/// Transform Each needs two whole objects with no selected anchors or ruler guides.
+#[test]
+fn transform_each_key_needs_two_whole_objects() {
+    let mut d = Document::new(200.0, 200.0);
+    let other = stroked(&mut d, &FRAME, true);
+    let key = d.alloc_id();
+    let child = d.alloc_id();
+    let layer = d.layers[0].id;
+    let path = Node::path(child, shapes::rectangle(Rect::new(120.0, 120.0, 160.0, 160.0)), Appearance::default_art());
+    d.insert(Some(layer), 0, Node::group(key, vec![Arc::new(path)])).unwrap();
+    let guide = d.add_ruler_guide(&crate::Guide::new(false, 110.0));
+
+    let mut selection = Selection { objects: vec![key, other], key: Some(key), ..Selection::default() };
+    assert_eq!(transform_each_key(&d, &selection), Some(key));
+    selection.anchors.insert(other, [(0, 0)].into());
+    assert_eq!(transform_each_key(&d, &selection), None, "direct-selected anchor");
+    selection.anchors.clear();
+    selection.toggle_guide(guide);
+    assert_eq!(transform_each_key(&d, &selection), None, "selected ruler guide");
+    selection.toggle_guide(guide);
+    selection.objects = vec![key];
+    assert_eq!(transform_each_key(&d, &selection), None, "one object");
+    selection.objects.push(child);
+    assert_eq!(transform_each_key(&d, &selection), None, "one object and its child");
+}
 
 #[test]
 fn an_unfilled_closed_path_is_hit_inside_unless_by_path_only_or_in_outline() {
