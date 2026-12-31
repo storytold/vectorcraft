@@ -197,14 +197,20 @@ to the target triple, so host build scripts aren't affected.
   that may copy later, for example after another program closes a file or disk space is freed,
   are listed in `VectorCraftData\.settings-copy\pending.json`. Each later start on that user
   profile tries them again, and a file that the portable copy has saved itself is never replaced.
+  Each file is first copied to `.settings-copy.part` in its new folder and then renamed. On a volume
+  without a rename that keeps an existing file (Windows always has one), the file isn't copied or
+  tried again, and it stays in the old profile. Only one start copies at a time: it locks
+  `VectorCraftData\.settings-copy.lock`, and a start that finds it locked copies nothing. That file
+  stays there and says that the first copy is over, so it isn't done again when `VectorCraftData`
+  has no settings left.
   If that list can't be updated, the app removes it and doesn't try those files again, so a file
   deleted from `VectorCraftData` doesn't come back. Files that don't fit in the list (4 MiB)
   aren't tried again either. The log says so in both cases.
-  If `VectorCraftData` or the initial list can't be written, the app logs a warning and uses
-  `%APPDATA%`. Deleting `portable.txt` returns settings to the user profile (the `VectorCraftData`
-  folder is left as it is). The MSI has no marker. `VECTORCRAFT_CONFIG_DIR` still wins,
-  `VECTORCRAFT_NO_PREFS` never looks for the marker, and a portable copy skips the one-time read
-  of the old DrawCraft settings.
+  If `VectorCraftData` or the initial list can't be written, or the first start can't use the lock
+  file, the app logs a warning and uses `%APPDATA%`. Deleting `portable.txt` returns settings to the
+  user profile (the `VectorCraftData` folder is left as it is). The MSI has no marker.
+  `VECTORCRAFT_CONFIG_DIR` still wins, `VECTORCRAFT_NO_PREFS` never looks for the marker, and a
+  portable copy skips the one-time read of the old DrawCraft settings.
   The logic is in `apps/vectorcraft/src/profile.rs`. On the other platforms the marker goes where
   the user sees the app, never inside it: on macOS next to `VectorCraft.app` (nothing is written
   inside the signed bundle), for an AppImage next to the `.AppImage` file (`$APPIMAGE`; the mounted
