@@ -15766,7 +15766,8 @@ For the Grid layout it also edits `hexGrid`, `hexGap` (shown with a hex grid on,
 `fixedTileCount`, `verticalFirst`, `resizeChangesCount` and the four flips.
 The rows the panel dims are dimmed here too, and take no value while they are: `scaleMin` and `scaleMax` while `scaling` is `none`,
 `toneRotation` while `rotateByTone` is off, `angle` in Along Path with the Default shape, and `resizeChangesCount` for a
-Repeater that has a template.
+Repeater that has a template. The shape and the template are those the Repeater had when the dialog opened. In one
+`ui.dialog.set`, put `scaling` before the scale limits and `rotateByTone` before `toneRotation`.
 Use `object.repeater.options` for scripted settings on a Repeater.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing

@@ -128,6 +128,17 @@ fn the_repeaters_resize_option_opens_its_panel_by_either_name() {
     }
 }
 
+/// The Repeater panel's flip buttons and the settings it shares with Repeat Options are found by the panel's labels.
+#[test]
+fn the_repeaters_settings_are_found_by_the_panels_labels() {
+    let built = built_for(&listing());
+    for name in ["Flip", "Rotation", "Minimum Scale", "Maximum Scale", "Tone Rotation"] {
+        let id = format!("panel:repeater#{name}");
+        assert_eq!(label(&built, &id), format!("{name}, in Repeater"));
+        assert!(ranked(&built, &format!("{name} repeater")).contains(&id), "{name}");
+    }
+}
+
 /// A preference whose control is on a panel or in a dialog is found by its own name, which opens that panel or dialog
 /// and not Preferences.
 #[test]

@@ -387,21 +387,32 @@ mod tests {
     #[test]
     fn an_option_that_has_no_effect_is_dimmed_until_its_setting_uses_it() {
         let mut panel = adjusting(json!({}));
-        for (name, dimmed, key, value) in
-            [("Minimum Scale", "scaleMin", "scaling", json!("backdropContent")), ("Tone Rotation", "toneRotation", "rotateByTone", json!(true))]
-        {
+        for (name, dimmed, key, value, off) in [
+            ("Minimum Scale", "scaleMin", "scaling", json!("backdropContent"), json!("none")),
+            ("Maximum Scale", "scaleMax", "scaling", json!("backdropContent"), json!("none")),
+            ("Tone Rotation", "toneRotation", "rotateByTone", json!(true), json!(false)),
+        ] {
             assert!(!panel.enabled_role(name, Role::SPIN_BUTTON), "{name}");
-            let (before, ctx) = (option(&panel, dimmed), panel.ctx().clone());
-            let refused = panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog_id(KEY), dimmed, json!(30.0)));
-            assert!(refused.is_err(), "{name} takes no value while it is dimmed");
-            panel.frame();
-            assert_eq!(option(&panel, dimmed), before, "{name}");
+            assert_refused(&mut panel, dimmed, json!(30.0));
             set(&mut panel, key, value);
             assert!(panel.enabled_role(name, Role::SPIN_BUTTON), "{name}");
             set(&mut panel, dimmed, json!(30.0));
             assert_eq!(option(&panel, dimmed), json!(30.0), "{name}");
+            set(&mut panel, key, off);
         }
-        assert!(!adjusting(json!({ "geometry": "alongPath" })).enabled_role("Rotation", Role::SPIN_BUTTON));
+        let mut along_path = adjusting(json!({ "geometry": "alongPath" }));
+        assert!(!along_path.enabled_role("Rotation", Role::SPIN_BUTTON));
+        assert_refused(&mut along_path, "angle", json!(30.0));
+    }
+
+    /// Asserts that the dimmed row `key` takes no `value` and that the Repeater keeps its own.
+    fn assert_refused(panel: &mut Panel, key: &str, value: Value) {
+        let (before, ctx) = (option(panel, key), panel.ctx().clone());
+        assert_ne!(before, value, "{key}");
+        let set = panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog_id(KEY), key, value));
+        assert!(set.is_err(), "{key} takes no value while it is dimmed");
+        panel.frame();
+        assert_eq!(option(panel, key), before, "{key}");
     }
 
     /// Resize Changes Copy Count is dimmed for a Grid Repeater that has a template, and its tooltip gives the reason.
@@ -429,6 +440,8 @@ mod tests {
 
         let name = "Resize Changes Copy Count";
         assert!(!panel.enabled_role(name, Role::CHECK_BOX));
+        let on = option(&panel, "resizeChangesCount").as_bool().unwrap();
+        assert_refused(&mut panel, "resizeChangesCount", json!(!on));
         panel.hover(name);
         panel.advance(2.0);
         panel.frame();
