@@ -907,7 +907,8 @@ fn changed_document(app: &mut VectorcraftApp, path: &Path) {
     let rect = json!({"x": 10, "y": 10, "width": 20, "height": 20});
     app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
     app.run("shape.rectangle", rect.clone()).unwrap();
-    app.run("file.saveAs", json!({"path": s(path.to_path_buf())})).unwrap();
+    // With options, so that an SVG file asks for none and is written.
+    app.run("file.saveAs", json!({"path": s(path.to_path_buf()), "options": {}})).unwrap();
     later_frames(app);
     app.run("shape.rectangle", rect).unwrap();
 }
@@ -1618,7 +1619,7 @@ fn requests_keep_another_programs_version_of_the_documents_file() {
     for background in [false, true] {
         app.session.prefs.background_save = background;
         app.session.prefs.background_export = background;
-        // The first save has no comparison, and each write replaces the one before.
+        // Each write replaces the one before.
         for (method, params) in &writes {
             let r = request(&mut app, &tx, method, params.clone());
             assert_eq!(r["ok"], true, "{method} {params}: {r}");
@@ -1764,6 +1765,136 @@ fn an_export_that_fails_once_it_is_in_place_is_no_other_programs_version() {
         let reply = request(&mut app, &tx, "app.save", json!({"wait": true}));
         assert_eq!(reply["ok"], true, "{name}: {reply}");
     }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// A new document with two artboards, and the names an export to `out/doc.svg` in `base` gives their files.
+fn two_artboards(app: &mut VectorcraftApp, base: &Path) -> [PathBuf; 2] {
+    app.run("file.new", json!({"width": 100, "height": 50, "artboards": 2})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let names = fileio::artboard_file_names(&app.session.active().unwrap().doc, &[0, 1]);
+    <[String; 2]>::try_from(names).unwrap().map(|name| base.join(format!("out/doc-{name}.svg")))
+}
+
+/// An export of several artboards checks the files it writes, not the path that names them. One that writes the file at the
+/// path is refused, whichever option picks its artboard.
+#[test]
+fn an_export_of_several_artboards_checks_the_files_it_writes() {
+    const OTHER: &str = "another program's version";
+
+    let (mut app, tx, base) = confined("own-artboards");
+    let own = base.join("out/doc.svg");
+    let files = two_artboards(&mut app, &base);
+    app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
+    later_frames(&mut app);
+    assert!(app.session.active().unwrap().own_file().is_some(), "the document has the file");
+    std::fs::write(&own, OTHER).unwrap();
+    let export = |params: Value| json!({"command": "file.exportAs", "params": params});
+    for params in [json!({"path": own}), json!({"path": own, "artboards": [1]}), json!({"path": own, "useArtboards": true})] {
+        let reply = request(&mut app, &tx, "engine.execute", export(params.clone()));
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{params}: {reply}");
+        close_messages(&mut app);
+    }
+    assert_eq!(files.each_ref().map(|file| file.exists()), [false, false]);
+    let reply = request(&mut app, &tx, "engine.execute", export(json!({"path": own, "artboards": [0, 1]})));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(files.each_ref().map(|file| file.exists()), [true, true]);
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// A file of an automated export that is the document's own and that another program changed: the export writes no file while
+/// nobody can be asked. The person's OK of the question replaces the file, but not a version written after the OK.
+#[test]
+fn an_approved_file_of_an_export_is_replaced_and_a_later_version_is_kept() {
+    const OTHER: &str = "another program's version";
+    const LATER: &str = "a later version of the other program";
+
+    for (asks, later) in [(false, false), (true, false), (true, true)] {
+        let (mut app, tx, base) = confined("own-approved");
+        let [first, own] = two_artboards(&mut app, &base);
+        app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
+        later_frames(&mut app);
+        assert!(app.session.active().unwrap().own_file().is_some(), "the document has the file");
+        std::fs::write(&own, OTHER).unwrap();
+        if asks {
+            app.services.exists = Some(std::sync::Arc::new(|p: &str| Path::new(p).exists()));
+        }
+        if later {
+            let (first, own) = (first.clone(), own.clone());
+            app.services.write = Some(Box::new(move |p, b| {
+                vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string())?;
+                if Path::new(p) == first { std::fs::write(&own, LATER).map_err(|e| e.to_string()) } else { Ok(()) }
+            }));
+        }
+        let params = json!({"path": base.join("out/doc.svg"), "artboards": [0, 1]});
+        let reply = request(&mut app, &tx, "engine.execute", json!({"command": "file.exportAs", "params": params}));
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "{reply}");
+        assert!(!first.exists(), "no part of the export is written: {reply}");
+        if asks {
+            assert_eq!(reply["result"]["pending"], crate::dialogs::confirm::REPLACE_FILES, "{reply}");
+            person_confirms(&mut app, &[]);
+            assert!(first.exists(), "{}", app.ui.status);
+            let there = std::fs::read_to_string(&own).unwrap();
+            assert_eq!((there == LATER, there == OTHER), (later, false), "{there}");
+        } else {
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{reply}");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
+/// An engine save waits for a job that still writes the document's file, a save as well as a copy or an export over it, and
+/// not for an export to another file.
+#[test]
+fn an_engine_save_follows_the_background_write_of_its_file() {
+    let shared: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+    let (mut app, _tx, base) = confined_with("own-write-running", Some(shared));
+    let [_, own] = two_artboards(&mut app, &base);
+    app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
+    later_frames(&mut app);
+    app.session.prefs.background_save = true;
+    app.session.prefs.background_export = true;
+    let uid = app.session.active().unwrap().uid;
+    for (id, params, over_own) in [
+        ("file.save", json!({}), true),
+        ("file.saveCopy", json!({"path": own, "options": {}}), true),
+        ("file.exportAs", json!({"path": own}), true),
+        ("file.exportAs", json!({"path": base.join("out/doc.svg"), "artboards": [0, 1]}), true),
+        ("file.exportAs", json!({"path": base.join("out/other.svg"), "artboards": [0, 1]}), false),
+    ] {
+        let reply = crate::file_asks::as_automated(&mut app, true, |app| app.run(id, params.clone())).unwrap();
+        assert_eq!(reply["background"], true, "{id} {params}: {reply}");
+        assert_eq!(app.background.writes_own_file(uid), over_own, "{id} {params}");
+        app.run("document.save", json!({})).unwrap();
+        // A job counts as running until its result is applied, which only the wait does here.
+        assert_eq!(app.background.writes_for(uid), !over_own, "{id} {params}");
+        crate::background::wait_all(&mut app);
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// Queued work of another document that asks something comes to the front while a command waits for the files of its own
+/// document. The command still runs for the document that was in front.
+#[test]
+fn a_command_that_waits_for_its_files_keeps_its_document_in_front() {
+    use crate::background::{Kind, Waits, queue_for};
+    const OTHER: &str = "another program's version";
+
+    let (mut app, _tx, base) = confined("own-wait-front");
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    let asking = app.session.active().unwrap().uid;
+    let own = base.join("out/doc.vectorcraft");
+    changed_document(&mut app, &own);
+    let front = app.session.active().unwrap().uid;
+    std::fs::write(&own, OTHER).unwrap();
+    queue_for(&mut app, asking, Waits::Document, Kind::Save, String::new(), |_| Ok(json!({"pending": "question"})));
+    queue_for(&mut app, front, Waits::Document, Kind::Save, String::new(), |_| Ok(json!({})));
+    let saved = app.run("document.save", json!({}));
+    assert!(!app.background.writes_for(front), "the command waited");
+    assert_eq!(app.session.active().unwrap().uid, front);
+    assert!(saved.as_ref().is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{saved:?}");
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER);
     std::fs::remove_dir_all(base).unwrap();
 }
 
