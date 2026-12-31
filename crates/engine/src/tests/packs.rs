@@ -272,11 +272,11 @@ fn a_region_is_offered_its_own_pack_beside_the_pack_of_another() {
     }
     let root = folder("own-region");
     let _reset = Reset(root.clone());
-    let index = ["de", "de-at", "de-ch", "es", "es-ar", "es-mx", "es-ph", "es-us", "pt-br", "pt-pt", "qaa", "qaa-fi", "qaa-se", "qab", "qab-fi"]
-        .map(listed_pack);
+    let german_and_romance = ["de", "de-at", "de-ch", "es", "es-ar", "es-cl", "es-mx", "es-ph", "es-us", "it", "it-ch", "pt-br", "pt-pt"];
+    let index: Vec<Pack> = german_and_romance.into_iter().chain(["qaa", "qaa-fi", "qaa-se", "qab", "qab-fi"]).map(listed_pack).collect();
     let install = |locale: &str, word: &str| {
         write_pack(&root, locale, word, "a1b");
-        packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: index.to_vec() })));
+        packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: index.clone() })));
     };
     let remove = |locale: &str| std::fs::remove_dir_all(root.join(locale)).unwrap();
     let offered = |tags: &[&str]| {
@@ -291,6 +291,8 @@ fn a_region_is_offered_its_own_pack_beside_the_pack_of_another() {
     assert!(knows("qvorl", "qaa-FI") && !knows("qzarl", "qaa-FI"), "spelled from the other region's pack");
     assert_eq!(offered(&["qaa", "qaa-SE", "qaa_FI.UTF-8", "qaa-FI"]), [offer("qaa_FI.UTF-8", "qaa-fi")], "once, and only for the region");
     assert_eq!(offered(&["qaa-NO"]), [offer("qaa-NO", "qaa")], "a region without a pack takes the one of the language");
+    let replaces_pack: Vec<bool> = packs::missing_of(["qaa-FI", "qab-FI"]).iter().map(|m| m.replaces_pack).collect();
+    assert_eq!(replaces_pack, [true, false], "no pack spells qab-FI");
     install("qaa-fi", "qzarl");
     assert!(knows("qzarl", "qaa-FI") && !knows("qvorl", "qaa-FI"), "spelled from its own pack");
     assert_eq!(offered(&["qaa-FI", "qaa-SE"]), [], "both installed");
@@ -310,6 +312,7 @@ fn a_region_is_offered_its_own_pack_beside_the_pack_of_another() {
         ("es-AR", "es", "es-ar"),
         ("es-US", "es-ar", "es-us"),
         ("es-PH", "es-mx", "es"),
+        ("it-CH", "it", "it-ch"),
     ] {
         install(other, "qvorl");
         let by_other = knows("qvorl", tag);
@@ -320,6 +323,13 @@ fn a_region_is_offered_its_own_pack_beside_the_pack_of_another() {
         assert!(!by_other || (knows("qzarl", tag) && !knows("qvorl", tag)), "{tag} is spelled from {own}");
         remove(other);
         remove(own);
+    }
+    // A region's own pack, or another Latin American one for Peru, matches better than Germany's `de` or Spain's `es`,
+    // which would replace it.
+    for (tag, used) in [("de-AT", "de-at"), ("es-CL", "es-cl"), ("es-PH", "es-ph"), ("es-PE", "es-cl")] {
+        install(used, "qvorl");
+        assert_eq!(offered(&[tag]), [], "{tag} with only {used} installed");
+        remove(used);
     }
     // The pack of the region would leave the type spelled from the installed one.
     for (tag, used, own) in [("de-AT", "de", "de-at"), ("es-AR", "es-mx", "es-ar"), ("es-PH", "es", "es-ph")] {

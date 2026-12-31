@@ -409,6 +409,8 @@ pub struct Missing {
     pub pack: Option<Pack>,
     /// Whether hyphenation needs the pack too ([`needs_pack_to_hyphenate`]), not only spelling.
     pub hyphenation: bool,
+    /// Whether an installed pack spells the type now, which `pack` matches better and would replace.
+    pub replaces_pack: bool,
 }
 
 /// Whether type in the language `tag` hyphenates only once a Language pack is installed: it has
@@ -445,26 +447,34 @@ impl SpelledFrom {
 
     /// The pack of `index` for type tagged `tag` that names a region and is spelled from the installed
     /// pack of another one: the best of its [`pack_locales`] that would spell it once installed. `None`
-    /// where none would. Plain Portuguese is spelled from either pack, so it has none.
+    /// where none would, and where the pack in use is a better match for the tag (`de-at` for `de-AT`,
+    /// though craft-proof reads `de` before it). Spain's `es` and Germany's `de` are offered only for the types
+    /// that craft-proof looks for them by name to spell, so `es-PE` spelled from `es-co` is not offered `es`.
+    /// Plain Portuguese is spelled from either pack, so it has none.
     fn region_pack<'a>(&self, tag: &str, index: &'a [Pack]) -> Option<&'a Pack> {
         let locale = tag.trim().split(['.', '@']).next().unwrap_or("");
         if region_of(locale).is_none() || is_plain_portuguese(tag) {
             return None;
         }
-        let lists = |locale: &String| index.iter().find(|p| p.spelling && p.locale == *locale);
-        let not_installed = |p: &&Pack| !self.installed.iter().any(|i| i.locale == p.locale);
         let lang = craft_proof::ProofLang::from_tag(Some(tag));
         let named = read_first(lang);
+        let suits = |p: &&Pack| {
+            let region = pack_region(&p.locale);
+            region == p.locale || named.iter().any(|n| n == region)
+        };
+        let lists = |locale: &String| index.iter().find(|p| p.spelling && p.locale == *locale).filter(suits);
+        let not_installed = |p: &&Pack| !self.installed.iter().any(|i| i.locale == p.locale);
         let read_before = |p: &Pack, other: &str| read_rank(&named, &p.locale) < read_rank(&named, other);
         // Only an installed pack of the language that is read later can be the one to replace.
         let language = |locale: &str| locale.split('-').next().map(str::to_string);
         let replaces_one = |p: &&Pack| self.installed.iter().any(|i| language(&i.locale) == language(&p.locale) && read_before(p, &i.locale));
-        let better: Vec<&Pack> = pack_locales(tag).iter().filter_map(lists).filter(not_installed).filter(replaces_one).collect();
-        if better.is_empty() {
+        let locales = pack_locales(tag);
+        if !locales.iter().filter_map(lists).filter(not_installed).any(|p| replaces_one(&p)) {
             return None;
         }
         let used = self.pack_of(lang)?;
-        better.into_iter().find(|p| read_before(p, used))
+        let better = locales.iter().take_while(|locale| locale.as_str() != used);
+        better.filter_map(lists).filter(not_installed).find(|p| read_before(p, used))
     }
 }
 
@@ -481,19 +491,34 @@ fn read_first(lang: craft_proof::ProofLang) -> Vec<String> {
         ProofLang::Es419 => &["es-419", "es-us", "es-mx", "es-ar"],
         ProofLang::EsUy => &["es-uy", "es-ar", "es-419"],
         ProofLang::Pt => &["pt-br", "pt"],
-        _ => &[],
+        ProofLang::It => &["it-it", "it-ch", "it"],
+        ProofLang::Pl => &["pl-pl", "pl"],
+        ProofLang::Bg => &["bg-bg", "bg"],
+        ProofLang::Hr => &["hr-hr", "hr"],
+        ProofLang::Tr => &["tr-tr", "tr"],
+        ProofLang::Ru => &["ru-ru", "ru"],
+        ProofLang::Cs => &["cs-cz", "cs"],
+        ProofLang::Id => &["id-id", "id"],
+        ProofLang::Gu => &["gu-in", "gu"],
+        ProofLang::Hi => &["hi-in", "hi"],
+        ProofLang::En | ProofLang::EnGb | ProofLang::EnAu | ProofLang::EnCa | ProofLang::Other => &[],
     };
     locales.iter().map(ToString::to_string).collect()
 }
 
-/// Where the pack `locale` stands in the order craft-proof reads packs in, after the `named` ones of
-/// [`read_first`]. The packs `es` and `de` are Spain's and Germany's.
-fn read_rank<'a>(named: &[String], locale: &'a str) -> (usize, &'a str) {
-    let region = match locale {
+/// The locale that the pack `locale` stands for: the packs `es` and `de` are Spain's and Germany's.
+fn pack_region(locale: &str) -> &str {
+    match locale {
         "es" => "es-es",
         "de" => "de-de",
         other => other,
-    };
+    }
+}
+
+/// Where the pack `locale` stands in the order craft-proof reads packs in, after the `named` ones of
+/// [`read_first`].
+fn read_rank<'a>(named: &[String], locale: &'a str) -> (usize, &'a str) {
+    let region = pack_region(locale);
     (named.iter().position(|n| n == region).unwrap_or(named.len()), locale)
 }
 
@@ -544,7 +569,7 @@ pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
             out.remove(at);
         }
         let hyphenation = needs_pack_to_hyphenate(tag, pack.as_ref());
-        out.push(Missing { tag: tag.to_string(), pack, hyphenation });
+        out.push(Missing { tag: tag.to_string(), pack, hyphenation, replaces_pack: !missing });
         // Once this many keep their place, no later tag changes the list.
         if out.iter().filter(|m| !is_plain_portuguese(&m.tag)).count() >= MAX_MISSING {
             break;
