@@ -221,7 +221,7 @@ pub(super) fn lines(path: &PathData, close: bool, map: &dyn Fn(Point) -> Point, 
         for i in 0..sp.segment_count() {
             let curve = sp.segment(i);
             let q = map(curve.p3);
-            let span = Span { curve, t0: 0.0, t1: 1.0 };
+            let span = Span { curve, t0: 0.0, t1: 1.0, upright: false };
             if sp.segment_is_line(i) {
                 out.line_to(q);
             } else if let Some(curves) = piece(step, &span, 0.0, 1.0, (1.0, 0.0), p, q, None, budget) {

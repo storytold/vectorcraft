@@ -1793,6 +1793,254 @@ fn a_symbol_made_of_a_numbered_thread_keeps_its_numbers() {
     assert_eq!(doc.layers.iter().flat_map(|l| counts(l)).collect::<Vec<_>>(), [0, 0]);
 }
 
+/// What a frame has from its thread: its list count, the marks of polytonic Greek of its first and last
+/// paragraphs, and whether its first paragraph goes on from the frame before.
+type FrameState = (u32, (bool, bool), bool);
+
+/// The state of a story of its own.
+const OWN_STORY: FrameState = (0, (false, false), false);
+
+/// The [`FrameState`] of each type object in `n`, back to front, opacity masks left out.
+fn frame_states(n: &Node) -> Vec<FrameState> {
+    let mut states = vec![];
+    n.walk(&mut |n| {
+        if let NodeKind::Text(t) = &n.kind {
+            states.push((t.list_count, (t.polytonic_ends.first, t.polytonic_ends.last), t.first_para_continues));
+        }
+    });
+    states
+}
+
+/// The [`FrameState`] of each of the page's objects `ids`.
+fn states_of(s: &Session, ids: &[u64]) -> Vec<FrameState> {
+    let doc = &s.doc().unwrap().doc;
+    ids.iter().flat_map(|id| frame_states(doc.node(NodeId(*id)).unwrap())).collect()
+}
+
+/// The art of symbol `name`.
+fn symbol_art(s: &Session, name: &str) -> std::sync::Arc<Node> {
+    s.doc().unwrap().doc.symbols.iter().find(|x| x.name == name).unwrap().art.clone()
+}
+
+/// New Symbol, Redefine Symbol and Duplicate Symbol keep a paragraph that continues from the frame before,
+/// also in the art of an opacity mask that the symbol's art has.
+#[test]
+fn symbols_made_of_a_thread_keep_its_continued_paragraph() {
+    let (mut s, frames) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    let page = states_of(&s, &frames);
+    assert_eq!(page.last(), Some(&(0, (true, true), true)));
+    s.execute("symbol.new", &json!({"name": "Story", "ids": frames, "keepArt": true})).unwrap();
+    s.execute("symbol.duplicate", &json!({"name": "Story", "newName": "Twin"})).unwrap();
+    let square = new_id(s.execute("shape.rectangle", &json!({"x": 400, "y": 10, "width": 50, "height": 50})).unwrap());
+    s.execute("symbol.new", &json!({"name": "Other", "ids": [square], "keepArt": true})).unwrap();
+    s.execute("symbol.update", &json!({"name": "Other", "ids": frames, "keepArt": true})).unwrap();
+    for name in ["Story", "Twin", "Other"] {
+        assert_eq!(frame_states(&symbol_art(&s, name)), page, "{name}");
+    }
+    let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    let mut opened = Session::new();
+    opened.add_document(vectorcraft_format::load(&saved).unwrap(), None);
+    assert_eq!(frame_states(&symbol_art(&opened, "Story")), page, "saved and opened");
+    assert_eq!(states_of(&opened, &frames), page, "the thread, saved and opened");
+
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let story = Node::clone(&doc.symbols.iter().find(|x| x.name == "Story").unwrap().art);
+    let mask = vectorcraft_doc::OpacityMask::new(story, true);
+    doc.node_mut(NodeId(square)).unwrap().extras_mut().mask = Some(Box::new(mask));
+    s.execute("symbol.new", &json!({"name": "Masked", "ids": [square], "keepArt": true})).unwrap();
+    let layer = NodeId(s.execute("symbol.edit", &json!({"name": "Masked"})).unwrap()["layer"].as_u64().unwrap());
+    let masks_in = |n: &Node| {
+        let mut states = vec![];
+        n.walk(&mut |n| states.extend(n.extras().mask.iter().flat_map(|m| frame_states(&m.art))));
+        states
+    };
+    assert_eq!(masks_in(&symbol_art(&s, "Masked")), page, "in a mask of the symbol's art");
+    assert_eq!(masks_in(s.doc().unwrap().doc.node(layer).unwrap()), page, "in that mask on the editing layer");
+}
+
+/// Each copy of an opacity mask made of a thread keeps its continued paragraph: that of a duplicate, of an
+/// offset path and of a path released from a compound path.
+#[test]
+fn copies_of_an_opacity_mask_made_of_a_thread_keep_its_continued_paragraph() {
+    let (mut s, frames) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    let page = states_of(&s, &frames);
+    assert_eq!(page.last(), Some(&(0, (true, true), true)));
+    s.execute("symbol.new", &json!({"name": "Story", "ids": frames, "keepArt": true})).unwrap();
+    let mask_with_story = |s: &mut Session, id: u64| {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let story = Node::clone(&doc.symbols.iter().find(|x| x.name == "Story").unwrap().art);
+        doc.node_mut(NodeId(id)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(story, true)));
+    };
+    let square = |s: &mut Session, x: f64| new_id(s.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 50, "height": 50})).unwrap());
+    let masks = |s: &Session| {
+        let mut masks = vec![];
+        s.doc().unwrap().doc.walk(|n| masks.extend(n.extras().mask.iter().map(|m| frame_states(&m.art))));
+        masks
+    };
+    let one = square(&mut s, 10.0);
+    mask_with_story(&mut s, one);
+    s.execute("select.set", &json!({"ids": [one]})).unwrap();
+    s.execute("edit.duplicate", &json!({"dx": 0, "dy": 60})).unwrap();
+    assert_eq!(masks(&s), vec![page.clone(); 2], "a duplicate");
+    s.execute("object.path.offsetPath", &json!({"offset": 5})).unwrap();
+    assert_eq!(masks(&s), vec![page.clone(); 3], "an offset path");
+    let pair = [200.0, 300.0].map(|x| square(&mut s, x));
+    s.execute("select.set", &json!({"ids": pair})).unwrap();
+    let compound = new_id(s.execute("object.compoundPath.make", &json!({})).unwrap());
+    mask_with_story(&mut s, compound);
+    s.execute("object.compoundPath.release", &json!({"ids": [compound]})).unwrap();
+    assert_eq!(masks(&s), vec![page; 5], "the paths of a compound path");
+}
+
+/// A pattern tile and an opacity mask made of a thread keep what its frames took from it on the layer where
+/// they are edited, and after an edit there. A file saved during pattern editing opens with it on that layer,
+/// and Done puts it in the pattern.
+#[test]
+fn editing_a_pattern_or_a_mask_made_of_a_thread_keeps_what_its_frames_took_from_it() {
+    for edits_mask in [false, true] {
+        let (mut s, frames) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+        let page = states_of(&s, &frames);
+        assert_eq!(page.last(), Some(&(0, (true, true), true)));
+        if edits_mask {
+            let square = new_id(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 400, "height": 100})).unwrap());
+            s.execute("object.arrange.sendToBack", &json!({"ids": [square]})).unwrap();
+            s.execute("select.set", &json!({"ids": frames})).unwrap();
+            let group = new_id(s.execute("object.group", &json!({})).unwrap());
+            s.execute("select.set", &json!({"ids": [square, group]})).unwrap();
+            s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+            s.execute("transparency.editOpacityMask", &json!({"id": square})).unwrap();
+        } else {
+            s.execute("select.set", &json!({"ids": frames})).unwrap();
+            s.execute("object.pattern.make", &json!({"name": "Story"})).unwrap();
+        }
+        let edited = |s: &Session| {
+            let doc = &s.doc().unwrap().doc;
+            let layer = if edits_mask { doc.mask_edit.map(|e| e.layer) } else { doc.pattern_edit.as_ref().map(|e| e.layer) };
+            doc.node(layer.unwrap()).unwrap().clone()
+        };
+        assert_eq!(frame_states(&edited(&s)), page, "entering keeps it, in a mask: {edits_mask}");
+        s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        assert_eq!(frame_states(&edited(&s)), page, "an edit keeps it, in a mask: {edits_mask}");
+        if !edits_mask {
+            let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+            let mut opened = Session::new();
+            opened.add_document(vectorcraft_format::load(&saved).unwrap(), None);
+            assert_eq!(frame_states(&edited(&opened)), page, "saved and opened during pattern editing");
+            opened.execute("object.pattern.done", &json!({})).unwrap();
+            let tile = &opened.doc().unwrap().doc.pattern("Story").unwrap().art;
+            assert_eq!(tile.iter().flat_map(|n| frame_states(n)).collect::<Vec<_>>(), page, "in the pattern after Done");
+            // The last frame of a thread made on the layer whose other frames are gone.
+            let mut alone = vectorcraft_format::load(&saved).unwrap();
+            let last = edited(&s).children().unwrap().last().unwrap().id;
+            alone.text_threads = vec![vec![last]];
+            let mut opened = Session::new();
+            opened.add_document(alone, None);
+            assert_eq!(frame_states(&edited(&opened)).last(), Some(&OWN_STORY), "a frame left alone in its thread");
+        }
+    }
+}
+
+/// Type on the symbol editing layer that is converted to point type, or threaded there and taken out of
+/// that thread again, is a story of its own.
+#[test]
+fn type_on_the_symbol_editing_layer_that_leaves_a_thread_starts_its_own_story() {
+    let (mut s, frames) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    s.execute("symbol.new", &json!({"name": "Story", "ids": frames, "keepArt": true})).unwrap();
+    let layer = NodeId(s.execute("symbol.edit", &json!({"name": "Story"})).unwrap()["layer"].as_u64().unwrap());
+    let children = s.doc().unwrap().doc.node(layer).unwrap().children().unwrap();
+    let ids: Vec<u64> = children.iter().map(|n| n.id.0).collect();
+    let [_, second] = ids[..] else { panic!("two frames on the editing layer") };
+    assert_eq!(states_of(&s, &[second]), [(0, (true, true), true)]);
+    s.execute("type.convertToPointType", &json!({"ids": [second]})).unwrap();
+    assert_eq!(states_of(&s, &[second]), [OWN_STORY], "point type");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(states_of(&s, &[second]), [(0, (true, true), true)], "undone");
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert_eq!(states_of(&s, &[second]), [(0, (true, true), true)], "threaded on the layer");
+    s.execute("text.thread.remove", &json!({})).unwrap();
+    assert_eq!(states_of(&s, &[second]), [OWN_STORY], "out of that thread");
+}
+
+/// A frame moved from the symbol editing layer to a layer of the page starts its paragraph there, with its
+/// first-line indent. The frame has no list numbers and no Greek, only the continued paragraph.
+#[test]
+fn a_frame_moved_off_the_symbol_editing_layer_starts_its_paragraph() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "leftIndent": 0, "firstLineIndent": 24})).unwrap();
+    assert_eq!(states_of(&s, &[a, b]), [OWN_STORY, (0, (false, false), true)]);
+    let page = s.doc().unwrap().doc.parent_of(NodeId(a)).unwrap().0;
+    s.execute("symbol.new", &json!({"name": "Story", "ids": [a, b], "keepArt": true})).unwrap();
+    let layer = NodeId(s.execute("symbol.edit", &json!({"name": "Story"})).unwrap()["layer"].as_u64().unwrap());
+    let ids: Vec<u64> = s.doc().unwrap().doc.node(layer).unwrap().children().unwrap().iter().map(|n| n.id.0).collect();
+    let second = ids.into_iter().find(|id| continues(&s, *id)).expect("the second frame continues the paragraph on the layer");
+    assert_eq!(first_line(&s, second), (true, 0.0, 0));
+    s.execute("layer.move", &json!({"ids": [second], "target": page})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(NodeId(second)), Some(NodeId(page)));
+    assert_eq!(first_line(&s, second), (false, 24.0, 0));
+}
+
+/// A file can say that a paragraph of type in no thread continues from another frame. It opens as the start
+/// of a story, without the character a repeat mark would stand for.
+#[test]
+fn type_in_no_thread_opens_without_a_continued_paragraph() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "leftIndent": 0, "firstLineIndent": 24})).unwrap();
+    let mut d = (*s.doc().unwrap().doc).clone();
+    d.text_threads.clear();
+    let Some(NodeKind::Text(t)) = d.node_mut(NodeId(b)).map(|n| &mut n.kind) else { panic!("not text") };
+    assert!(t.first_para_continues);
+    t.first_para_lead = Some('時');
+    let read = vectorcraft_format::load(&vectorcraft_format::save(&d, false)).unwrap();
+    assert!(text_of(&read, NodeId(b)).unwrap().first_para_continues, "the file holds it");
+    let mut opened = Session::new();
+    opened.add_document(read, None);
+    assert_eq!(first_line(&opened, b), (false, 24.0, 0));
+    assert_eq!(text_of(&opened.doc().unwrap().doc, NodeId(b)).unwrap().first_para_lead, None);
+}
+
+/// The art of a symbol made of a thread keeps each frame's count, its marks of polytonic Greek and its
+/// continued paragraph on the symbol editing layer and after an edit there. A duplicate of a frame made on
+/// that layer is a story of its own.
+#[test]
+fn editing_a_symbol_made_of_a_thread_keeps_what_its_frames_took_from_it() {
+    let state = |n: &Node| frame_states(n).pop();
+    let (mut s, frames) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    s.execute("symbol.new", &json!({"name": "Story", "ids": frames, "keepArt": true})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = std::sync::Arc::make_mut(&mut doc.symbols.iter_mut().find(|x| x.name == "Story").unwrap().art);
+    let [_, second] = art.children_mut().unwrap().as_mut_slice() else { panic!("two frames") };
+    let NodeKind::Text(t) = &mut std::sync::Arc::make_mut(second).kind else { panic!("a frame") };
+    assert!(t.first_para_continues && t.cached_bounds.is_some(), "New Symbol keeps the continued paragraph and its layout");
+    t.list_count = 3;
+    let kept = (3, (true, true), true);
+    let stored = |s: &Session| -> Vec<FrameState> {
+        let symbol = s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Story").unwrap();
+        symbol.art.children().unwrap().iter().filter_map(|n| state(n)).collect()
+    };
+    assert_eq!(stored(&s).last(), Some(&kept));
+
+    let layer = NodeId(s.execute("symbol.edit", &json!({"name": "Story"})).unwrap()["layer"].as_u64().unwrap());
+    let edited = |s: &Session| -> Vec<(u64, FrameState)> {
+        let children = s.doc().unwrap().doc.node(layer).unwrap().children().unwrap();
+        children.iter().filter_map(|n| Some((n.id.0, state(n)?))).collect()
+    };
+    let entered = edited(&s);
+    let [(_, first), (id, second)] = entered.as_slice() else { panic!("two frames on the editing layer") };
+    assert_eq!(*second, kept, "entering keeps it");
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    assert_eq!(edited(&s), entered, "an edit on the layer keeps it");
+    assert_eq!(stored(&s), [*first, kept], "and so does the symbol");
+
+    let copy = s.execute("edit.duplicate", &json!({"dx": 0, "dy": 60})).unwrap()["ids"][0].as_u64().unwrap();
+    let after = edited(&s);
+    assert_eq!(after.iter().find(|(id, _)| *id == copy).map(|(_, state)| *state), Some(OWN_STORY));
+    assert!(after.contains(&entered[1]), "the frame it was made of keeps it");
+}
+
 /// New Symbol and Redefine Symbol on frames of threaded text replace them with an instance
 /// whose art holds the text they show, and the frames leave their thread: the other frames keep
 /// the text they hold, so each character is drawn once. Undo threads the frames again. When the
@@ -2132,6 +2380,38 @@ fn a_continued_frame_carries_the_character_a_repeat_mark_stands_for() {
     assert_eq!([ta.plain_text(), tb.plain_text()].concat(), "日時々す");
     assert!(tb.first_para_continues);
     assert_eq!(tb.first_para_lead, vectorcraft_text::repeat_base(&ta.plain_text()));
+}
+
+/// A frame taken out of its thread starts its paragraph, without the character a repeat mark there stood
+/// for. So does type in no thread that a file gives only that character.
+#[test]
+fn a_frame_that_leaves_its_thread_has_no_repeat_mark_character() {
+    for command in ["text.thread.remove", "text.thread.releaseSelection", "edit.duplicate", "open"] {
+        let (mut s, a, b) = setup();
+        s.execute("text.thread.create", &json!({})).unwrap();
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let Some(NodeKind::Text(t)) = d.node_mut(NodeId(b)).map(|n| &mut n.kind) else { panic!("not text") };
+        assert!(t.first_para_continues);
+        t.first_para_lead = Some('時');
+        let mut left = b;
+        if command == "open" {
+            t.first_para_continues = false;
+            d.text_threads.clear();
+            s = Session::new();
+            s.add_document(d, None);
+        } else {
+            s.doc_mut().unwrap().doc = std::sync::Arc::new(d);
+            let ids = if command == "text.thread.remove" { vec![a, b] } else { vec![b] };
+            s.execute("select.set", &json!({ "ids": ids })).unwrap();
+            if command == "edit.duplicate" {
+                left = s.execute(command, &json!({"dx": 200})).unwrap()["ids"][0].as_u64().unwrap();
+            } else {
+                s.execute(command, &json!({})).unwrap();
+            }
+        }
+        let t = text_of(&s.doc().unwrap().doc, NodeId(left)).unwrap();
+        assert_eq!((t.first_para_continues, t.first_para_lead), (false, None), "{command}");
+    }
 }
 
 /// Two threaded frames of hyphenated Greek that hold `texts`, each as wide as `λέγον-` and two lines
