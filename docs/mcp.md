@@ -28259,13 +28259,14 @@ These rules are VectorCraft's own.
 Create Outlines on a stroked letter whose glyph has contours that overlap gives the outside of the glyph. `type.retype` and
 `type.retypeFonts` compare stroked outlines that match no glyph exactly with the outsides of the glyphs of the first 96
 loaded fonts, exactly, at any `tolerance`. If an outside matches exactly, `type.retypeFonts` counts only exact hits for that
-shape. At most 131,072 glyphs, shared equally among the fonts, are drawn for it and
-4,096 attempts are made to compute glyph outsides, including failed attempts. `type.retypeFonts` sets `truncated` when either
+shape. At most an equal share of 131,072 glyphs, or 4,096 if that is more, is drawn of each font for it, 500,000 in all, and at
+most 4,096 attempts are made to compute glyph outsides, including failed attempts. `type.retypeFonts` sets `truncated` when either
 limit skips glyphs, unless every stroked outline in this comparison is read as united letters. `type.retype` sets
-`truncated` for those limits only if they skip glyphs and a stroked outline in this comparison still matches nothing.
-A search of the installed fonts compares the stroked outlines that still match no glyph exactly in the same way, and loads a font
-with a glyph whose outside one of them is. `type.retype` leaves an outline out of that search when it is the outside of a glyph
-of the first 96 loaded fonts. The search draws at most 4,096 glyphs of a font and 500,000 in all for this and makes at most
+`truncated` for those limits only if they skip glyphs and a stroked outline in this comparison still has no exact match.
+A search of the installed fonts for `type.retypeFonts` compares the stroked outlines without an exact match in the same way, and
+loads a font with a glyph whose outside one of them is. The search for `type.retype` does so only with the stroked outlines that
+match nothing in the loaded fonts: one with a near match within `tolerance`, or that is the outside of a glyph of the first 96
+loaded fonts, is left out. The search draws at most 4,096 glyphs of a font and 500,000 in all for this and makes at most
 4,096 attempts. A font that these limits leave incompletely compared counts in `skipped`.
 
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask

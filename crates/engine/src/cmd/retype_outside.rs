@@ -15,12 +15,13 @@ use super::super::Result;
 use super::installed::Sought;
 use super::{Piece, inks};
 
-/// The glyphs drawn to compare their hulls, at most, shared out equally among the fonts.
+/// The glyphs [`read`] draws to compare their hulls, shared out equally among the fonts. Each font has at least
+/// [`MAX_DRAWN_OF_FACE`] while fewer than [`MAX_DRAWN_IN_ALL`] are drawn.
 const MAX_DRAWN: usize = 1 << 17;
 
-/// The glyphs [`ByFace`] draws to compare their hulls, at most, in all: as many as one search of the installed fonts
-/// draws for its other comparisons.
-const MAX_DRAWN_BY_FACE: usize = 500_000;
+/// The glyphs [`ByFace`] or [`read`] draws to compare their hulls, at most, in all: as many as one search of the
+/// installed fonts draws for its other comparisons.
+const MAX_DRAWN_IN_ALL: usize = 500_000;
 
 /// Those it draws of one font, at most: a font of thousands of ideographs leaves some to the fonts after it.
 const MAX_DRAWN_OF_FACE: usize = 1 << 12;
@@ -136,7 +137,7 @@ pub(super) struct ByFace {
 impl ByFace {
     pub(super) fn new(shapes: &[Sought]) -> Self {
         let wanted = shapes.iter().enumerate().filter(|(_, s)| s.stroked && !is_plain(s.path)).filter_map(|(k, s)| Some((k, roundness(s.path)?)));
-        Self { wanted: wanted.collect(), drawn: MAX_DRAWN_BY_FACE, attempts: MAX_OUTSIDES }
+        Self { wanted: wanted.collect(), drawn: MAX_DRAWN_IN_ALL, attempts: MAX_OUTSIDES }
     }
 
     /// Which of `shapes` whose number is `open` are the outside of a glyph of `face`, by number, and whether every
@@ -192,11 +193,15 @@ fn read_with_outside_limit(
     let hulls: Vec<f64> = wanted.iter().map(|(_, _, own)| *own).collect();
     let mut limited = false;
     let mut attempts = max_outsides;
+    let mut left = MAX_DRAWN_IN_ALL;
     let mut outsides = vec![];
     for face in faces {
         vectorcraft_doc::cancel::check()?;
-        let mut drawn = MAX_DRAWN / faces.len();
+        // At least as many as a search draws of a font, which may have loaded this one for a late glyph.
+        let share = (MAX_DRAWN / faces.len()).max(MAX_DRAWN_OF_FACE).min(left);
+        let mut drawn = share;
         let (of_face, complete) = outsides_of(db, face, script, &hulls, &mut drawn, &mut attempts)?;
+        left -= share - drawn;
         outsides.extend(of_face);
         limited |= !complete;
     }

@@ -4,6 +4,7 @@ use kurbo::{Affine, BezPath, Rect, Shape as _};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::Appearance;
 use vectorcraft_render::effects::stroke_boundary;
+use vectorcraft_text::retype::MAX_FACES;
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, build_file_font};
 
 use super::super::Piece;
@@ -15,17 +16,26 @@ const FAMILY: &str = "Retype Outside";
 
 /// A font whose H is two stems and a crossbar above their middle that ends inside them.
 fn font() -> Vec<u8> {
+    font_of(FAMILY, &[letter_h()])
+}
+
+/// The H of [`font`].
+fn letter_h() -> FileGlyph {
     let bars = [Rect::new(80.0, 0.0, 210.0, 700.0), Rect::new(490.0, 0.0, 620.0, 700.0), Rect::new(170.0, 330.0, 530.0, 470.0)];
-    let outline: BezPath = bars.iter().flat_map(|bar| bar.to_path(0.1)).collect();
+    FileGlyph { ch: 'H', outline: bars.iter().flat_map(|bar| bar.to_path(0.1)).collect(), advance: 700.0 }
+}
+
+/// A font named `family` with these glyphs, in this order.
+fn font_of(family: &str, glyphs: &[FileGlyph]) -> Vec<u8> {
     let info = FileFontInfo {
-        family: FAMILY.into(),
+        family: family.into(),
         style: "Regular".into(),
-        postscript: "RetypeOutside-Regular".into(),
+        postscript: format!("{}-Regular", family.replace(' ', "")),
         ascent: 800.0,
         descent: -200.0,
         fs_type: None,
     };
-    build_file_font(&info, &[FileGlyph { ch: 'H', outline, advance: 700.0 }]).unwrap()
+    build_file_font(&info, glyphs).unwrap()
 }
 
 /// A database with [`font`] loaded.
@@ -106,6 +116,24 @@ fn a_limit_can_skip_glyphs_after_every_outline_matches() {
         let beside = |united: &[usize]| outsides.limited_beside(&united.iter().copied().collect());
         assert_eq!([beside(&[]), beside(&[1]), beside(&[0])], [true, true, false]);
     }
+}
+
+/// The H comes after more glyphs than an equal share of the glyphs drawn for as many fonts as one command compares.
+#[test]
+fn a_late_glyph_of_one_of_many_fonts_is_compared() {
+    let square = |ch: char| FileGlyph { ch, outline: Rect::new(0.0, 0.0, 500.0, 500.0).to_path(0.1), advance: 500.0 };
+    let before = super::MAX_DRAWN / MAX_FACES + 1;
+    let mut glyphs: Vec<FileGlyph> = ('\u{4E00}'..).take(before).map(square).collect();
+    glyphs.push(letter_h());
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(font_of("Retype Late", &glyphs)), 1);
+    assert_eq!(db.add_font(font_of("Retype Square", &[square('A')])), 1);
+    let [late, plain] = ["Retype Late", "Retype Square"].map(|family| db.face(family, "Regular").unwrap());
+    let mut faces = vec![plain; MAX_FACES - 1];
+    faces.push(late);
+    let outsides = read(&db, &[outline(&outside_of_h(), true)], |_| true, &faces, None).unwrap();
+    let matched: Vec<(&str, char)> = outsides.found.iter().flat_map(|(_, glyphs)| glyphs).map(|m| (m.face.family.as_str(), m.ch)).collect();
+    assert_eq!((matched, outsides.limited), (vec![("Retype Late", 'H')], false));
 }
 
 #[test]
