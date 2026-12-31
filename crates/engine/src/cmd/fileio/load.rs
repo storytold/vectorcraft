@@ -4703,17 +4703,15 @@ fn is_loss(note: &str) -> bool {
 
 /// [`is_loss`] for a note of a file of format `format`. EPS now has an ordinary Save path: its
 /// preview, partial-program and damaged-editing fallbacks must ask before overwriting the richer
-/// source they could not fully read. Every warning of a `.cdr` drawing or a `.cmx` file names
-/// content the import left out or changed. SVG import tells which of its warnings do.
+/// source they could not fully read, and so must those of a `.ai` file. Every warning of a `.cdr`
+/// drawing or a `.cmx` file names content the import left out or changed. SVG import tells which of
+/// its warnings do.
 pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
+    let program_cut = || note.starts_with("this file's PostScript couldn't be read") || note.starts_with("the file was read up to an error");
     is_loss(note)
         || match format {
             "cdr" | "cdt" | "cmx" => true,
-            "eps" => {
-                matches!(note, EDITING_DAMAGED | EDITING_STALE)
-                    || note.starts_with("this file's PostScript couldn't be read")
-                    || note.starts_with("the file was read up to an error")
-            }
+            "eps" | "ai" | "ait" => matches!(note, EDITING_DAMAGED | EDITING_STALE) || program_cut(),
             "svg" | "svgz" => {
                 matches!(note, EDITING_DAMAGED | EDITING_STALE) || note.starts_with(VARIABLE_DATA_UNREAD) || vectorcraft_svg::is_loss(note)
             }

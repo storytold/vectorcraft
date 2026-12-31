@@ -10005,6 +10005,17 @@ fn mixed_directions(attrs: &str, text: &str, warns: bool) -> (vectorcraft_doc::T
     (t, runs)
 }
 
+/// Saving over a file asks first when type of it opens in one writing direction, and not for a copy of the type on
+/// `%_` lines, which the document doesn't show.
+#[test]
+fn a_changed_writing_direction_is_a_loss_only_for_type_that_shows() {
+    let art = point_type("1 Tv\n(A) Tx\n0 Tv\n(12) Tx\n1 Tv\n(B) Tx\n0 Tv", "nine char");
+    let shown = legacy_read(&art).warnings;
+    assert_eq!(shown, [DIRECTION_CHANGE_LEFT_OUT]);
+    assert!(crate::is_loss(&shown[0]));
+    assert_eq!(legacy_read(&on_hidden_lines(&art)).warnings, Vec::<String>::new());
+}
+
 /// A text object whose writing direction (`Tv`, §15.3.4) changes opens vertical, with its short
 /// horizontal blocks set across the column as a Kumi block (`Ty`) is.
 #[test]
@@ -10584,6 +10595,30 @@ fn legacy_tab_definitions_skipped_capped_and_left_open() {
     let texts = legacy_texts(&point_type(&format!("36 1100 Xb\n{many}XB"), "C"));
     assert_eq!(positions(&texts[0]).len(), 1024);
     assert_eq!(positions(&texts[0]).last(), Some(&1023.0));
+    // Type set with that definition has a warning, also type in a later object, until another
+    // definition follows. A description that is skipped doesn't count.
+    let full: String = (0..1024).map(|i| format!("0 0 1 {i} Xe\n")).collect();
+    let over = format!("36 1100 Xb\n{many}XB");
+    let small = "36 1 Xb\n0 0 1 72 Xe\nXB";
+    // An empty paragraph takes the definition in force at the break that ends it, or where the text ends.
+    let ending = |rest: &str| point_type("", "A\\r").replace("TO\n", &format!("{rest}\nTO\n"));
+    for (art, warned) in [
+        (point_type(&format!("(A\\r) Tx\n{over}\n(\\r) TX\n{small}"), "B"), true),
+        (point_type(&format!("(A\\r) Tx\n{over}\n{small}\n(\\r) TX"), "B"), false),
+        (ending(&over), true),
+        (ending(&format!("{over}\n(\\r) TX\n{small}")), true),
+        (ending(&format!("{over}\n{small}")), false),
+        (point_type(&over, "C"), true),
+        (on_hidden_lines(&point_type(&over, "C")), false),
+        (format!("{}{}", point_type(&over, ""), point_type("", "C")), true),
+        (point_type(&format!("{over}\n36 1 Xb\n0 0 1 72 Xe\nXB"), "C"), false),
+        (point_type(&format!("36 1024 Xb\n{full}XB"), "C"), false),
+        (point_type(&format!("36 1025 Xb\n{full}0 0 9 90 Xe\nXB"), "C"), false),
+    ] {
+        let warnings = legacy_read(&art).warnings;
+        assert_eq!(warnings, vec!["tab stops past VectorCraft's limits were left out"; usize::from(warned)]);
+        assert!(warnings.iter().all(|w| crate::is_loss(w)), "writing over the file would lose them");
+    }
     let open = format!("{}{}", point_type("36 1 Xb\n0 0 1 72 Xe", "D"), point_type("0 0 1 90 Xe\nXB", "E"));
     let texts = legacy_texts(&open);
     assert!(texts[0].para_at(0).tabs.is_empty(), "an unended definition sets no stops");
@@ -17366,6 +17401,19 @@ fn symbols_read_beside_a_page_say_when_a_font_name_was_cut_short() {
     }
 }
 
+/// The symbols read for a file that opens from its page come with a note when a tab definition in them has more
+/// stops than are read.
+#[test]
+fn symbols_read_beside_a_page_say_when_tab_stops_are_past_the_limit() {
+    for (stops, notes) in [(1024, vec![]), (1025, vec!["tab stops past VectorCraft's limits were left out"])] {
+        let list: String = (0..stops).map(|i| format!("0 0 1 {i} Xe\n")).collect();
+        let art = point_type(&format!("36 {stops} Xb\n{list}XB"), "A");
+        let data = stream(&symbols(&symbol("Sign", &art, 5)));
+        let read = super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), &mut Names::default(), |_| None).expect("the symbol");
+        assert_eq!((read.symbols.len(), read.text_notes), (1, notes), "{stops} stops");
+    }
+}
+
 /// The symbols read for a file that opens from its page bring the swatch of an ink that only a
 /// separated image in a placed PDF has a plate for.
 #[test]
@@ -21308,7 +21356,9 @@ fn a_list_with_no_style_that_is_read_names_its_styles() {
     let library = graphic_styles(stream(&body).as_bytes(), false, &[], ColorMode::Rgb, None, true, &mut Names::default());
     assert_eq!(library.warning.as_deref(), Some(read::STYLES_UNREAD));
     let file = read_ok(&format!("{body}{}", layer("")));
-    let named: Vec<&String> = file.warnings.iter().filter(|n| crate::is_loss(n)).collect();
+    let (unread, named): (Vec<&String>, Vec<&String>) =
+        file.warnings.iter().filter(|n| crate::is_loss(n)).partition(|n| n.as_str() == read::STYLES_UNREAD);
+    assert_eq!(unread, [read::STYLES_UNREAD]);
     assert_eq!(named, library.notes.iter().collect::<Vec<_>>());
     assert!(matches!(named.as_slice(), [note] if note.ends_with(": `Lost`, `Gone`")), "{named:?}");
 }
@@ -22534,7 +22584,7 @@ fn a_member_kept_as_its_drawn_look_in_a_live_group_is_noted() {
     let a = art(&r.doc);
     assert_eq!(a.len(), 1, "{a:#?}");
     assert!(a[0].appearance.effects.iter().any(|e| e.id == "distort.zigZag"), "{a:#?}");
-    assert!(r.warnings.iter().any(|w| w.contains("came in as their drawn look (1)")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("came in as their drawn look (1)") && crate::is_loss(w)), "{:?}", r.warnings);
 }
 
 #[test]

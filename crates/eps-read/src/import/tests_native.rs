@@ -1865,7 +1865,8 @@ fn an_ai_image_past_the_target_size_is_reduced_and_keeps_the_layers() {
     });
     assert!(read, "{warnings:?}");
     assert_eq!(names(&d), ["Live", "Texture"]);
-    assert!(warnings.contains(&"an embedded image of 17 × 13 pixels was reduced to 5 × 4 pixels to keep the layers".to_string()), "{warnings:?}");
+    let reduced = "an embedded image of 17 × 13 pixels was reduced to 5 × 4 pixels to keep the layers";
+    assert!(warnings.iter().any(|w| w == reduced) && crate::is_loss(reduced), "{warnings:?}");
     let [image] = d.layers[1].children().unwrap().as_slice() else { panic!("{:?}", d.layers[1]) };
     let NodeKind::Image(im) = &image.kind else { panic!("{image:?}") };
     assert_eq!((im.width, im.height), (5, 4));
@@ -5016,7 +5017,7 @@ fn ai_variable_library_pdf_fallback() {
     // The objects the library binds aren't those of the page: none is bound, and the note counts
     // the library's three bindings.
     let bindings = "the file's variable bindings weren't all read (bindings skipped: 3): those objects aren't bound to their variables".to_string();
-    assert!(r.warnings.contains(&bindings), "{:?}", r.warnings);
+    assert!(r.warnings.contains(&bindings) && crate::is_loss(&bindings), "{:?}", r.warnings);
     assert!(r.document.variables.bindings.is_empty());
     let (d, warnings, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(warnings.contains(&bindings), "{warnings:?}");
@@ -9395,6 +9396,89 @@ fn page_type_without_outlines_or_beside_unread_art_keeps_the_pdf_part() {
         let (d, notes, read) = crate::layered_ai(&file, pdf_part_with_two_lines(), vec![], false, false, 1.0).unwrap();
         assert!(!read, "{what}: {notes:?}");
         assert_eq!((names(&d), all_texts(&d).len()), (vec!["Layer 1".into()], 2), "{what}: {notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.contains(PAGE_TYPE_ALONE)), "{what}: {notes:?}");
+    }
+}
+
+/// The page of a file whose pattern Words draws "Point" from (30, 60), as text, beside the lines `lines`
+/// of [`pdf_part_with_lines`].
+fn pdf_part_with_a_tiles_text(lines: &[f64]) -> Document {
+    pdf_part_with_text(lines, "Point", (30.0, 60.0))
+}
+
+/// The page [`pdf_part_with_lines`] gives for `lines`, with the text `spelled` of 8 points from `at`.
+fn pdf_part_with_text(lines: &[f64], spelled: &str, at: (f64, f64)) -> Document {
+    let mut page = pdf_part_with_lines(lines);
+    let layer = page.layers[0].id;
+    let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(at.0, at.1), spelled, style);
+    let id = page.alloc_id();
+    page.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    page
+}
+
+/// A box from (20, 30) to (70, 50) filled with the pattern Words.
+const WORDS_BOX: &str = "(Words) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n20 30 m\n70 30 L\n70 50 L\n20 50 L\nf\n";
+
+/// A file whose page has text that a painted pattern draws from its tile opens from its layers, also
+/// beside type that the layers have as outlines. Only the outlines are counted in the note.
+#[test]
+fn page_text_that_a_patterns_tile_draws_opens_from_the_layers() {
+    let doc = document_of(&[point_frame(30.0, 40.0)], &[story("Point\\r", &[0], "/0 0", "/1 8.0")]);
+    for (what, words, lines) in [("alone", String::new(), &[][..]), ("beside outlines", two_outlined_lines(), &[30.0, 40.0][..])] {
+        let body = square(10, 10) + "\n" + WORDS_BOX + &words;
+        let art = native_with_text(&(typed_tile(&text_object(0)) + &layer("Art", true, &body)), &doc);
+        let (d, notes, read) = crate::layered_ai(&private(&art), pdf_part_with_a_tiles_text(lines), vec![], false, false, 1.0).unwrap();
+        assert!(read, "{what}: {notes:?}");
+        assert_eq!((names(&d), all_texts(&d).len()), (vec!["Art".into()], 0), "{what}: {notes:?}");
+        assert_eq!(tile_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point"], "{what}: {notes:?}");
+        let counted: Vec<&String> = notes.iter().filter(|n| n.ends_with(PAGE_TYPE_AS_OUTLINES)).collect();
+        assert_eq!(counted.len(), usize::from(!lines.is_empty()), "{what}: {notes:?}");
+        assert!(counted.iter().all(|n| n.starts_with("2 ")), "{what}: {notes:?}");
+    }
+}
+
+/// A file whose page joins two repeats of a turned pattern's tile into one slanted text opens from its layers. With
+/// a word that the tile doesn't have in place of the second repeat, it keeps its PDF part.
+#[test]
+fn page_text_that_joins_two_repeats_of_a_turned_tile_opens_from_the_layers() {
+    // The type is at (2, 5) in a tile of 21 × 20, about as wide as the word and a space. The pattern is turned so
+    // that its lines rise by 3 for every 4 across.
+    let doc = document_of(&[point_frame(2.0, 5.0)], &[story("Point\\r", &[0], "/0 0", "/1 8.0")]);
+    let tile = typed_tile(&text_object(0)).replace("(Words) 0 0 100 100", "(Words) 0 0 21 20");
+    // The painted box is turned with it, from (21.5, 2) to (64, 18) in the pattern: the second and the third repeat.
+    let slanted = "(Words) 0 0 1 1 0 0 0 0 0 [0.8 0.6 -0.6 0.8 0 0] p\n16 14.5 m\n50 40 L\n40.4 52.8 L\n6.4 27.3 L\nf\n";
+    let art = native_with_text(&(tile + &layer("Art", true, &(square(10, 10) + "\n" + slanted))), &doc);
+    // The second repeat starts at (23, 5) in the pattern, which is (15.4, 17.8) in the art.
+    let on_page = craft_geom::Affine::new([0.8, -0.6, 0.6, 0.8, 15.4, 82.2]);
+    for (spelled, opens) in [("Point Point", true), ("Point Other", false)] {
+        let mut page = pdf_part_with_text(&[], spelled, (0.0, 0.0));
+        page.edit_nodes_where(|n| matches!(n.kind, NodeKind::Text(_)), |n| n.transform(on_page, false));
+        let (d, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+        assert_eq!(read, opens, "{spelled}: {notes:?}");
+        let left = if opens { vec![] } else { vec![spelled.to_string()] };
+        assert_eq!(all_texts(&d), left, "{spelled}: {notes:?}");
+    }
+}
+
+/// Page text keeps the file's PDF part where no pattern with its words paints an object that shows
+/// there, and beside art that wasn't read.
+#[test]
+fn page_text_that_no_shown_tile_draws_keeps_the_pdf_part() {
+    let shown = |art: &str| layer("Art", true, &(square(10, 10) + "\n" + art));
+    let unread = os1_group(&(square(50, 10) + "\nZZ"));
+    for (what, word, layers) in [
+        ("another word in the tile", "Points", shown(WORDS_BOX)),
+        ("the pattern paints nothing", "Point", shown("")),
+        ("the object is hidden", "Point", shown("") + &layer("Spare", false, WORDS_BOX)),
+        ("the object is elsewhere", "Point", shown(&words_square(70, 70))),
+        ("an object isn't read", "Point", shown(WORDS_BOX) + &layer("Notes", false, &unread)),
+    ] {
+        let doc = document_of(&[point_frame(30.0, 40.0)], &[story(&format!("{word}\\r"), &[0], "/0 0", "/1 8.0")]);
+        let art = native_with_text(&(typed_tile(&text_object(0)) + &layers), &doc);
+        let (d, notes, read) = crate::layered_ai(&private(&art), pdf_part_with_a_tiles_text(&[]), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{what}: {notes:?}");
+        assert_eq!((names(&d), all_texts(&d)), (vec!["Layer 1".into()], vec!["Point".to_string()]), "{what}: {notes:?}");
         assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.contains(PAGE_TYPE_ALONE)), "{what}: {notes:?}");
     }
 }

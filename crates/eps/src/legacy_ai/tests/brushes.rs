@@ -464,6 +464,80 @@ fn the_strokes_of_a_placed_file_are_written_with_its_brushes() {
     }
 }
 
+/// Whether the version 7 file of `doc` that leaves out hidden objects, or keeps them on a layer of their
+/// own, comes with the warning that data of objects is left out.
+fn warns_of_data(doc: &Document, hidden: HiddenObjects) -> bool {
+    let out = export_legacy_ai(doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+    out.warnings.iter().any(|w| w == crate::object_data::NOT_IN_LEGACY_FILES)
+}
+
+/// Data in the art of a placed file gives a warning where the file holds that art: not in a hidden object
+/// that is left out, nor in a hidden placed document that is.
+#[test]
+fn data_in_the_art_of_a_placed_file_gives_a_warning() {
+    for (what, noted, art_shows, file_shows, hidden, found) in [
+        ("no note", false, true, true, HiddenObjects::Omit, false),
+        ("a note", true, true, true, HiddenObjects::Omit, true),
+        ("a hidden object", true, false, true, HiddenObjects::Omit, false),
+        ("a hidden file left out", true, true, false, HiddenObjects::Omit, false),
+        ("a hidden file kept", true, true, false, HiddenObjects::Layer, true),
+    ] {
+        let mut source = with_nibs(&[("Nib", 8.0)]);
+        let mut frame = brushed(&mut source, "Nib", 20.0);
+        if noted {
+            frame.edit_attrs(|a| a.note = "Cut twice".into());
+        }
+        frame.visible = art_shows;
+        let plain = brushed(&mut source, "Nib", 100.0);
+        let mut doc = with_nibs(&[]);
+        let mut file = placed(&mut doc, source, vec![frame, plain], &format!("legacy-ai-noted-file-{what}"));
+        file.visible = file_shows;
+        put(&mut doc, file);
+        assert_eq!(warns_of_data(&doc, hidden), found, "{what}");
+    }
+}
+
+/// Data in the art of a brush gives a warning where a stroke that shows draws with that brush, in a placed
+/// file with the file's own brush too, but not for a brush that no stroke uses.
+#[test]
+fn data_in_the_art_of_a_brush_gives_a_warning_where_a_stroke_draws_it() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+
+    let with_ribbon = |noted: bool| {
+        let mut doc = with_nibs(&[]);
+        let mut tip = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+        if noted {
+            tip.edit_attrs(|a| a.note = "Tip".into());
+        }
+        let ribbon = Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art: tip, ..ArtBrush::default() }) };
+        vectorcraft_brush::store(&mut doc, &[ribbon]);
+        doc
+    };
+    for (what, noted, stroked, shows, found) in [
+        ("no note", false, true, true, false),
+        ("a stroke", true, true, true, true),
+        ("a hidden stroke", true, true, false, false),
+        ("no stroke", true, false, true, false),
+    ] {
+        let mut doc = with_ribbon(noted);
+        let mut frame = brushed(&mut doc, "Ribbon", 20.0);
+        let stroke = frame.appearance.stroke_mut().unwrap();
+        stroke.visible = shows;
+        if !stroked {
+            stroke.brush = None;
+        }
+        put(&mut doc, frame);
+        assert_eq!(warns_of_data(&doc, HiddenObjects::Omit), found, "{what}");
+    }
+    for noted in [false, true] {
+        let mut source = with_ribbon(noted);
+        let frame = brushed(&mut source, "Ribbon", 20.0);
+        let mut doc = with_nibs(&[]);
+        place(&mut doc, source, vec![frame], &format!("legacy-ai-noted-brush-{noted}"));
+        assert_eq!(warns_of_data(&doc, HiddenObjects::Omit), noted, "in a placed file, with a note: {noted}");
+    }
+}
+
 /// A brushed path in a pattern's tile is written as its brush's art, and those pieces count towards
 /// what a file's tiles may hold.
 #[test]
