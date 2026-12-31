@@ -16257,6 +16257,32 @@ fn non_native_art_is_drawn_from_its_pdf_fitted_to_its_bounds() {
     assert_ne!(paths[0].id, paths[1].id);
 }
 
+/// Non-native art that reaches past its PDF's page is drawn at its size, clipped to the page, whether
+/// `/Bounds` measures the art or the page. A 10 × 6 point rectangle starts 5 points left of a 10-point
+/// page: its box is at 5..15 across and 63..69 down in the document, and the page's at 10..20 and 60..70.
+#[test]
+fn non_native_art_past_its_page_is_drawn_at_its_size() {
+    let data = ascii85_comment_lines(&tiny_pdf(10.0, "1 0 0 rg -5 1 10 6 re f"));
+    for bounds in ["-5 1 5 7", "0 0 10 10"] {
+        let foreign = format!(
+            "/ForeignObject :\n1 /Version ,\n1 0 0 -1 0 50  /RTransform ,\n10 20  /Origin ,\n{bounds}  /Bounds ,\n/Data ,\n{data};\n0 0 Xd\n6 () XW\n0 Ae\n"
+        );
+        let s = read_ok(&layer(&foreign));
+        assert!(s.warnings.is_empty(), "{bounds}: {:?}", s.warnings);
+        let objects = art(&s.doc);
+        let [group] = &objects[..] else { panic!("{bounds}: {objects:?}") };
+        assert_eq!(group.name.as_deref(), Some(read::NON_NATIVE_ART), "{bounds}");
+        let clipped = &group.children().unwrap()[0];
+        let NodeKind::Group { children, clip: true } = &clipped.kind else { panic!("{bounds}: {clipped:?}") };
+        let boxes: Vec<Rect> = children.iter().filter_map(|c| c.geometric_bounds()).collect();
+        let [page, path] = boxes[..] else { panic!("{bounds}: {children:?}") };
+        for (got, want) in [(page, Rect::new(10.0, 60.0, 20.0, 70.0)), (path, Rect::new(5.0, 63.0, 15.0, 69.0))] {
+            let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].map(f64::abs);
+            assert!(off.into_iter().fold(0.0, f64::max) < 1e-6, "{bounds}: {got:?} for {want:?}");
+        }
+    }
+}
+
 /// The strokes of non-native art are kept within the range a document takes at the size the art is
 /// drawn at. The object's box is `scale` times 10 points: a 1-point square whose stroke stays on
 /// the PDF's 10-point page is drawn 10 times `scale` as large, and one whose stroke reaches past

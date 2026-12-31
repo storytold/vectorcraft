@@ -67,6 +67,26 @@ fn keeps_art(note: &str) -> bool {
     vectorcraft_pdf::is_outlines_note(note) || note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || vectorcraft_text::UnavailableFonts::is_note(note)
 }
 
+/// The box of `art`, a placed PDF's, that is fitted to `bounds`, the box the file measures of it: that
+/// of its paths. With `clipped`, objects that reach past the PDF's page come in clipped to it, and a
+/// clip measures as the page. The box is then that of the objects in those clips where that one is as
+/// large as `bounds` and that of the clips isn't, as a file can measure either.
+fn placed_box(art: &[Node], bounds: Rect, clipped: bool) -> Option<Rect> {
+    let sized = |b: &Rect| {
+        let same = |a: f64, b: f64| (a - b).abs() <= 0.01 + 0.001 * b;
+        b.width() > 0.0 && b.height() > 0.0 && same(b.width(), bounds.width()) && same(b.height(), bounds.height())
+    };
+    let shown = art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric_bounds()));
+    if !clipped || shown.as_ref().is_some_and(sized) {
+        return shown;
+    }
+    let inside = |n: &Node| match &n.kind {
+        NodeKind::Group { children, clip: true } if children.len() == 2 => children.last().and_then(|c| c.geometric_bounds()),
+        _ => n.geometric_bounds(),
+    };
+    art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, inside(n))).filter(sized).or(shown)
+}
+
 /// What the placed PDFs in symbols may still take in this read of the editing data.
 #[derive(Debug)]
 pub(super) struct SymbolPdfs {
@@ -363,7 +383,8 @@ impl<'a> Reader<'a> {
     /// `/Bounds` the art's box in a space measured from `/Origin` with y down, and `/RTransform`
     /// maps that space onto the art (both read off files: the box lands on the clipping paths
     /// around it). The PDF importer reads the PDF, and its art is fitted to the box, as one
-    /// group, with the patterns and spot inks it paints with ([`super::placed_pdf`]). Without data,
+    /// group, with the patterns and spot inks it paints with ([`super::placed_pdf`]). Art that the
+    /// PDF's page clips is measured without the page where the box is its size ([`placed_box`]). Without data,
     /// or with a PDF that can't be read or that takes the objects read past their room, nothing is
     /// drawn. What a pattern past [`MAX_PATTERNS`] paints isn't drawn either.
     ///
@@ -455,7 +476,8 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         let mut art: Vec<Node> = shown.layers.iter().filter_map(|l| l.children()).flatten().map(|n| n.as_ref().clone()).collect();
-        let bbox = art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric_bounds()));
+        let clipped = read.warnings.iter().any(|w| w == vectorcraft_pdf::PAST_PAGE_NOTE);
+        let bbox = placed_box(&art, bounds, clipped);
         // Nothing is drawn.
         let Some(bbox) = bbox.filter(|b| b.width() > 0.0 || b.height() > 0.0) else {
             self.left_out_of_symbol();
