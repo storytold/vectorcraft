@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
+use vectorcraft_doc::connector::Space;
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::random_transform::settled_to_compare;
 use vectorcraft_doc::swatches::walk_with_masks_once;
@@ -24,7 +25,7 @@ pub use vectorcraft_engine_art::each_mut;
 use vectorcraft_engine_art::each_mut_with;
 use vectorcraft_tools::distort::perspective::{attachment, release};
 
-use super::routes::{Measure, with_routes_of};
+use super::routes::with_routes_of;
 use crate::families::{CompositeImport, node_families, plan_import};
 use crate::loops::components;
 use crate::names::SymbolOptions;
@@ -478,7 +479,7 @@ fn variant_rebuilds_symbol(doc: &Document, variants: &VariantLookup, symbol: &Sy
     let rebuilt = variants.art_with_swaps(doc, &base.art, &variant.swaps);
     let size = doc.symbol_natural_xf(&base.name);
     let actual = if size.inverse().is_finite() { size } else { craft_geom::Affine::IDENTITY };
-    let rebuilt = with_routes_of(rebuilt, &symbol.art, Measure { symbols: &doc.symbol_boxes(), actual });
+    let rebuilt = with_routes_of(rebuilt, &symbol.art, Space { boxes: &variants.symbol_boxes(doc), actual });
     canon_linked(doc, std::slice::from_ref(&symbol.art)).same(&canon_linked(doc, std::slice::from_ref(&rebuilt)))
 }
 
@@ -3948,6 +3949,23 @@ mod naming_tests {
             children.push(fixed.clone());
         }
         assert_ordinary(&source);
+
+        // The base route ends off that port. The port does not move with a symbol, so the connector stays there.
+        let mut set_base_route = |x: f64| {
+            let art = &mut source.symbols.iter_mut().find(|s| s.name == "Card").unwrap().art;
+            let wire = &mut Arc::make_mut(art).children_mut().unwrap()[1];
+            *Arc::make_mut(wire).path_data_mut().unwrap() = route(x);
+            source.clone()
+        };
+        assert_ordinary(&set_base_route(60.0));
+
+        // With the same route in both, the symbol stays a variant.
+        let source = set_base_route(50.0);
+        let mut target = Document::new(20.0, 20.0);
+        let mut art = [instance("Card changed")];
+        adopt(&mut target, &source, &mut art, "file.place").unwrap();
+        let NodeKind::SymbolInstance { symbol, .. } = &art[0].kind else { panic!("an instance") };
+        assert_eq!(target.symbol_variant(symbol).map(|v| v.of), Some("Card".into()));
     }
 
     #[test]

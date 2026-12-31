@@ -2549,6 +2549,15 @@ fn a_connector_in_a_dynamic_symbol_goes_to_the_port_of_a_replacement() {
 
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(assert_attached(&s, &variant), small);
+
+    // Wider art in symbol editing mode moves the port too.
+    s.execute("symbol.edit", &json!({"name": "Star"})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let art = d.node(d.symbol_edit.as_ref().unwrap().layer).unwrap().children().unwrap()[0].id;
+    s.execute("object.scale", &json!({"ids": [art.0], "sx": 200, "sy": 100})).unwrap();
+    let edited = assert_attached(&s, &variant);
+    assert!(edited.x > small.x + 1.0, "the port moves with the wider art: {edited:?}, {small:?}");
+    assert_eq!(assert_attached(&s, "Wired"), own);
 }
 
 /// An instance in another symbol's art keeps its replacement there, and shows its symbol's own

@@ -238,6 +238,11 @@ pub fn is_objects_on_path(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { .. }) && n.extras().objects_on_path.is_some()
 }
 
+/// The path of `n` when it is an Objects on Path group.
+pub fn guide_of(n: &Node) -> Option<NodeId> {
+    n.extras().objects_on_path.as_deref().filter(|_| is_objects_on_path(n)).map(|on_path| on_path.path)
+}
+
 /// The path of `n` if it is a path object an Objects on Path group can attach objects to: a path
 /// (not a guide) whose first subpath has a length ([`path_length`]).
 pub fn attachable_path(n: &Node) -> Option<&PathData> {
