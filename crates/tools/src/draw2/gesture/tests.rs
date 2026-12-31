@@ -2370,7 +2370,8 @@ fn a_stroke_still_leaving_its_start_does_not_close() {
             (acts, t.cursor(&cx, Point::new(x, y), none))
         };
         at(PointerKind::Down, 310.0, 330.0);
-        for (x, y) in [(316.0, 334.0), (321.0, 330.0), (316.0, 324.0), (313.0, 333.0)] {
+        // 325 is exactly the distance away.
+        for (x, y) in [(316.0, 334.0), (325.0, 330.0), (316.0, 324.0), (313.0, 333.0)] {
             assert_eq!(at(PointerKind::Drag, x, y).1, own, "{tool}: still within the distance of the start");
         }
         let (acts, _) = at(PointerKind::Up, 313.0, 333.0);

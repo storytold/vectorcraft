@@ -146,8 +146,8 @@ pub struct GestureTool {
     /// A release where the pointer last dragged to would close the stroke because it ends near
     /// its start (Close Paths When Ends Are Within): the cursor shows the closing ring.
     near_start: bool,
-    /// The farthest the pointer has been from where the stroke would close (its start, or the other
-    /// end of the path it continues). The stroke can close there only once this is more than Close
+    /// The farthest the stroke's first point or the pointer has been from where the stroke would
+    /// close (its start, or the other end of the path it continues). The stroke can close there only once this is more than Close
     /// Paths When Ends Are Within, so the ring doesn't show while a stroke is still leaving its start.
     farthest: f64,
     /// A release where the pointer last dragged to would connect the continued path to another

@@ -11767,7 +11767,8 @@ already walks Image Trace. Short agent entry points:
   at every zoom. A stroke
   that continues a path (`extend`) closes it when `closed` is true: the Pencil and the Paintbrush send it when the
   stroke ends within Close Paths When Ends Are Within of the path's other end after it has been farther away (the cursor
-  shows the closing ring there), a straight Pencil line too, or with Alt held at the release. The stroke's end then joins the other end when it is
+  shows the closing ring there), a straight Pencil line too, when it ends on that end with Join to Open Path Ends on, or
+  with Alt held at the release. The stroke's end then joins the other end when it is
   within four times the Fidelity of it (at least 6 pt and at most 400 pt), and a straight segment closes the path from
   farther away. Without `closed`, the stroke closes the path when it ends within that four-times-Fidelity distance. The
   Blob Brush's `path.blob` Fidelity stays in points, 0.01 to 100 pt, and is
