@@ -980,8 +980,9 @@ pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, 
     outline_of(&app.canvas.hover_outline, app.session.active()?, id, view_hides(app), false)
 }
 
-/// The outline of the object whose anchor, center or path the click of a transform or drawing tool at `at` with `mods`
-/// snaps to ([`vectorcraft_engine::Session::hover_object`]), for Smart Guides › Object Highlighting, also when it is
+/// The outline of the object whose anchor, center or path the click of a transform tool, a drawing tool or the Dimension
+/// tool at `at` with `mods` snaps to, or of the path that the Scissors cut there
+/// ([`vectorcraft_engine::Session::hover_object`]), for Smart Guides › Object Highlighting, also when it is
 /// selected or locked, and while a transform tool's reference point is dragged. The tool answers from its own last snap,
 /// so [`HoverObjectKey`] does not apply. None under the conditions [`highlights`] names.
 fn snap_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, still: bool) -> Option<Hovered> {

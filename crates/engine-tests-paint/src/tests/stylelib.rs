@@ -162,6 +162,42 @@ fn painted_and_textured_styles_keep_their_colors_on_any_shape() {
     assert_eq!(seen, 3 * 15);
 }
 
+/// The weave of Pastel Heather is as light in each quarter of a shape as in the others.
+#[test]
+fn pastel_heather_weaves_evenly_across_any_shape() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 300, "height": 100}));
+    for (shape, place) in [
+        ("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80})),
+        ("shape.ellipse", json!({"x": 110, "y": 10, "width": 80, "height": 80})),
+        ("shape.star", json!({"cx": 250, "cy": 53, "radius1": 43, "radius2": 20, "points": 5})),
+    ] {
+        run(&mut s, shape, place);
+        run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "painted-sketched", "name": "Pastel Heather", "apply": true}));
+    }
+    let opts = vectorcraft_render::RenderOptions { background: None, ..Default::default() };
+    let drawn = vectorcraft_render::Renderer::new().render(doc(&s), 300, 100, craft_geom::Affine::IDENTITY, &opts);
+    for (shape, left, middle) in [("square", 0, 50), ("circle", 100, 50), ("star", 200, 53)] {
+        // The sum of each channel and the number of the pixels that the shape covers, by quarter.
+        let mut quarters = [([0.0; 3], 0.0); 4];
+        for (x, y) in (0..100).flat_map(|y| (left..left + 100).map(move |x| (x, y))) {
+            let [color @ .., alpha] = drawn.pixel(x, y);
+            if alpha == 255 {
+                let (sum, count) = &mut quarters[usize::from(x >= left + 50) + 2 * usize::from(y >= middle)];
+                sum.iter_mut().zip(color).for_each(|(sum, v)| *sum += f64::from(v));
+                *count += 1.0;
+            }
+        }
+        let fewest = quarters.iter().fold(f64::MAX, |fewest, (_, count)| fewest.min(*count));
+        assert!(fewest > 400.0, "{shape}: {quarters:?}");
+        let means = quarters.map(|(sum, count)| sum.map(|v| v / count));
+        for c in 0..3 {
+            let (least, most) = means.iter().fold((f64::MAX, f64::MIN), |(least, most), mean| (least.min(mean[c]), most.max(mean[c])));
+            assert!(most - least < 4.0, "{shape}, channel {c}: {means:?}");
+        }
+    }
+}
+
 #[test]
 fn painted_and_sketched_styles_set_every_effect_setting_and_reopen_applied() {
     let mut s = session();
@@ -176,7 +212,7 @@ fn painted_and_sketched_styles_set_every_effect_setting_and_reopen_applied() {
     let want = [
         ("Washed Blue", "#8ab9c9", "artistic.sponge"),
         ("Bristle Ochre", "#c4975a", "artistic.paintDaubs"),
-        ("Pastel Heather", "#a78ca5", "artistic.roughPastels"),
+        ("Pastel Heather", "#a78ca5", "texture.texturizer"),
         ("Charcoal Shade", "#666666", "sketch.graphicPen"),
         ("Ink Contour", "#d9e2df", "brushStrokes.inkOutlines"),
         ("Wet Ink", "#3a4b54", "artistic.smudgeStick"),
