@@ -557,13 +557,14 @@ fn unmoved(s: &Session, ids: &[NodeId], still: impl Fn(&PerspectiveGrid, Plane, 
 
 /// Remember `again` (`perspective.transform` params) for Object › Transform › Transform Again, once
 /// the drag that made it is committed. `edited`: the move changed the document, so the history
-/// state it made repeats it ([`crate::history::TransformAgain::record`]).
+/// state it made repeats it ([`crate::history::TransformAgain::record_step`]).
 fn record_again(s: &mut Session, again: Value, edited: bool) -> Result<()> {
+    let in_batch = s.batch_stash.is_some();
     let st = s.doc_mut()?;
-    match &mut st.interaction {
-        Some(it) => it.perspective_again = Some(again),
-        None => crate::history::TransformAgain::record(st, edited, None, Some(again)),
+    if let Some(it) = &mut st.interaction {
+        it.perspective_again = Some(again.clone());
     }
+    crate::history::TransformAgain::record_step(st, in_batch, edited, None, Some(again));
     Ok(())
 }
 

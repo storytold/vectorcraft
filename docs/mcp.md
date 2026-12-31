@@ -19052,6 +19052,11 @@ changes nothing. A move by 0 without `copy` keeps the transform before it. `artb
 objects before the artboard move instead, on the selection. The journal records `artboards: true`, which fails when
 the last transform was not an artboard move, and a saved step without it transforms objects.
 
+As a step of `command.batch` or of a played action, `object.transformAgain` repeats the last transform that the steps
+before it made, at every playback speed. When they made none, or with `inBatch: false`, it repeats the transform from
+before the batch. After the batch or action, `object.transformAgain` repeats what it did before it. Run in an open preview, it
+repeats the transform before the preview, and the journal notes `inBatch: false`.
+
 Character strokes in a symbol's art already scale with the instance's transform. Other strokes, including type path
 strokes, keep their weight by default. With the preference `scaleSymbolArtStrokes` on (General › Scale Strokes in
 Symbol Instances, off by default) and strokes on, a scale by k also multiplies the instance's own art stroke scale

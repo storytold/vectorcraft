@@ -485,13 +485,15 @@ pub struct ArtboardsAgain {
 }
 
 impl ArtboardsAgain {
-    /// The repeat of an artboard move with `params` that left the artboards `ids` in `st`.
-    pub(crate) fn new(st: &crate::DocState, ids: Vec<u32>, params: Value) -> Self {
-        let (objects, before) = match &st.last_transform {
+    /// The repeat of an artboard move with `params` that left the artboards `ids` in `st`. `in_batch`: a step of a
+    /// batch made the move ([`crate::DocState::transform_to_repeat`]).
+    pub(crate) fn new(st: &crate::DocState, in_batch: bool, ids: Vec<u32>, params: Value) -> Self {
+        let (last, perspective) = st.transform_to_repeat(in_batch);
+        let (objects, before) = match last {
             Some(LastTransform::Artboards(again)) => (again.objects.clone(), again.perspective.clone()),
-            last => (last.clone(), None),
+            last => (last.cloned(), None),
         };
-        Self { ids, params, objects, perspective: st.last_perspective.clone().or(before) }
+        Self { ids, params, objects, perspective: perspective.cloned().or(before) }
     }
 }
 

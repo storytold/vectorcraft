@@ -22,6 +22,7 @@ use super::{
     has_selection, ids_param, index_opt, number_or, object_param, ok, str_param, switch_or, targets,
 };
 use crate::EngineError;
+use crate::history::TransformAgain;
 
 mod edges;
 mod follow;
@@ -779,8 +780,9 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
     // Transform Again repeats a move that moved something; a drag records it when it commits. A
     // move that held segments' anchors, bent a curve or left other points of a mesh in place is not one
     // move of the selection.
+    let in_batch = s.batch_stash.is_some();
     let st = s.doc_mut()?;
-    if !held && bends.is_empty() && by_points.is_empty() && st.interaction.is_none() && (d.x != 0.0 || d.y != 0.0) {
+    if !held && bends.is_empty() && by_points.is_empty() && TransformAgain::keeps_step(st, in_batch) && (d.x != 0.0 || d.y != 0.0) {
         let mut options = json!({ "copy": false, "patterns": sc.patterns, "interpolate": interpolate });
         if drawn {
             options["drawn"] = json!(true);
@@ -794,7 +796,8 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         if by_guides != d {
             options[crate::history::GUIDE_STEP] = json!([by_guides.x, by_guides.y]);
         }
-        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Matrix(craft_geom::Affine::translate(d), options)), None);
+        let again = crate::LastTransform::Matrix(craft_geom::Affine::translate(d), options);
+        TransformAgain::record_step(st, in_batch, true, Some(again), None);
     }
     ok()
 }

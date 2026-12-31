@@ -972,20 +972,19 @@ pub(crate) fn repeats_artboards(command: &str) -> bool {
 /// last transform as it was. During a drag, the repeat waits until the drag is committed.
 pub(crate) fn repeat_artboards(s: &mut Session, index: &[usize], dv: Vec2, mut params: Value) -> Result<()> {
     let copy = super::switch_or(&params, "copy", false, "artboard.move")?;
-    let st = s.doc_mut()?;
-    let again = (dv != Vec2::ZERO || copy).then(|| {
-        (params["dx"], params["dy"]) = (json!(dv.x), json!(dv.y));
-        let ids = index.iter().filter_map(|i| st.doc.artboards.get(*i)).map(|a| a.id).collect();
-        crate::ArtboardsAgain::new(st, ids, params)
-    });
-    match &mut st.interaction {
-        _ if again.is_none() => {}
-        Some(it) => it.artboards_again = again,
-        None => {
-            let again = again.map(|again| crate::LastTransform::Artboards(Box::new(again)));
-            crate::history::TransformAgain::record(st, true, again, None);
-        }
+    if dv == Vec2::ZERO && !copy {
+        return Ok(());
     }
+    let in_batch = s.batch_stash.is_some();
+    let st = s.doc_mut()?;
+    (params["dx"], params["dy"]) = (json!(dv.x), json!(dv.y));
+    let ids = index.iter().filter_map(|i| st.doc.artboards.get(*i)).map(|a| a.id).collect();
+    let again = crate::ArtboardsAgain::new(st, in_batch, ids, params);
+    if let Some(it) = &mut st.interaction {
+        it.artboards_again = Some(again.clone());
+    }
+    let again = crate::LastTransform::Artboards(Box::new(again));
+    crate::history::TransformAgain::record_step(st, in_batch, true, Some(again), None);
     Ok(())
 }
 

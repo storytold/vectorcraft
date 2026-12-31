@@ -82,6 +82,7 @@ mod stored_path;
 mod tangent_line;
 mod targeting;
 mod three_point_arc;
+mod transform_again_batch;
 mod transform_again_history;
 mod turnedkeys;
 mod ungroup_keeps_clips;

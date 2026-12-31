@@ -38,6 +38,45 @@ pub(crate) const REPEAT_COMMITTED_TRANSFORM: &str = "repeatCommittedTransform";
 /// recent colors. A kept preview remembered only its last paint, as did every batch of an older version, so a replay of
 /// an entry without it does too. Only a replay reads it.
 pub(crate) const REMEMBERS_EACH_PAINT: &str = "remembersEachPaint";
+/// Journal metadata for a batch that plays on in an action that plays in several batches: its Transform Again steps can
+/// repeat a transform of the batches before it. Only a replay reads it.
+pub(crate) const CONTINUES_ACTION: &str = "continuesAction";
+
+/// Whether the batch with params `p` plays on in an action that an earlier batch began ([`Session::set_action_art`]),
+/// and a transform of an earlier batch is there to repeat.
+fn continues_action(s: &Session, p: &Value) -> bool {
+    s.docs.iter().any(|st| st.batch_transform_again.is_some())
+        && s.action_art.as_ref().map_or_else(|| s.replaying && p[CONTINUES_ACTION] == true, crate::action_art::ActionArt::has_played)
+}
+
+/// Notes in the journal entry of a batch whether it `continues` an action.
+fn note_continued_action(entry: &mut Value, continues: bool) {
+    if continues {
+        entry[CONTINUES_ACTION] = json!(true);
+    } else if let Some(o) = entry.as_object_mut() {
+        o.remove(CONTINUES_ACTION);
+    }
+}
+
+/// Sets aside the transforms that the steps of earlier batches made as a batch starts, unless it runs as a step of
+/// another one or `continues` their action: its Transform Again steps do not repeat them. Returns them with the
+/// document ([`DocState::uid`]) of each.
+fn set_aside_batch_transforms(s: &mut Session, continues: bool) -> Vec<(u64, crate::history::TransformAgain)> {
+    if s.batch_stash.is_some() || continues {
+        return Vec::new();
+    }
+    s.docs.iter_mut().filter_map(|st| Some((st.uid, st.batch_transform_again.take()?))).collect()
+}
+
+/// Puts back what [`set_aside_batch_transforms`] returned in the documents where the batch transformed nothing, for an
+/// action that was paused while the batch ran.
+fn put_back_batch_transforms(s: &mut Session, aside: Vec<(u64, crate::history::TransformAgain)>) {
+    for (uid, again) in aside {
+        if let Some(st) = s.docs.iter_mut().find(|st| st.uid == uid) {
+            st.batch_transform_again.get_or_insert(again);
+        }
+    }
+}
 
 /// The selection commands emitted when recording a restored selection.
 pub(crate) fn restores_selection(id: &str) -> bool {
@@ -254,6 +293,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let start = s.docs.clone();
     let graphic_saves = s.libraries.saves();
     let active = s.active;
+    let continues = continues_action(s, p);
+    let earlier_transforms = set_aside_batch_transforms(s, continues);
     // A font scan may reflow the Type selection into another frame. On error the old drawing
     // comes back, but the available fonts do not. Keep the original tool range for that rollback.
     let font_selection =
@@ -292,6 +333,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             if let Some(outer) = &mut s.batch_stash {
                 outer.include(stash);
             }
+            put_back_batch_transforms(s, earlier_transforms);
             s.notify_text_tool("batch.end");
             if !keep_shape_selection {
                 s.batch_steps = Some(grouped);
@@ -447,6 +489,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 o.remove(REMEMBERS_EACH_PAINT);
             }
         }
+        note_continued_action(&mut entry, continues);
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry.clone()));
         let art_before = crate::action_art::next_ids(&start);
