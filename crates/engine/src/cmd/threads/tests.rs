@@ -1859,7 +1859,8 @@ fn symbols_made_of_a_thread_keep_its_continued_paragraph() {
 }
 
 /// A pattern tile and an opacity mask made of a thread keep what its frames took from it on the layer where
-/// they are edited, and after an edit there.
+/// they are edited, and after an edit there. A file saved during pattern editing opens with it on that layer,
+/// and Done puts it in the pattern.
 #[test]
 fn editing_a_pattern_or_a_mask_made_of_a_thread_keeps_what_its_frames_took_from_it() {
     for edits_mask in [false, true] {
@@ -1886,6 +1887,15 @@ fn editing_a_pattern_or_a_mask_made_of_a_thread_keeps_what_its_frames_took_from_
         assert_eq!(frame_states(&edited(&s)), page, "entering keeps it, in a mask: {edits_mask}");
         s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
         assert_eq!(frame_states(&edited(&s)), page, "an edit keeps it, in a mask: {edits_mask}");
+        if !edits_mask {
+            let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+            let mut opened = Session::new();
+            opened.add_document(vectorcraft_format::load(&saved).unwrap(), None);
+            assert_eq!(frame_states(&edited(&opened)), page, "saved and opened during pattern editing");
+            opened.execute("object.pattern.done", &json!({})).unwrap();
+            let tile = &opened.doc().unwrap().doc.pattern("Story").unwrap().art;
+            assert_eq!(tile.iter().flat_map(|n| frame_states(n)).collect::<Vec<_>>(), page, "in the pattern after Done");
+        }
     }
 }
 

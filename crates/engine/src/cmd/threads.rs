@@ -545,26 +545,29 @@ fn editing_layers(d: &Document) -> impl Iterator<Item = NodeId> {
     [symbol, pattern, mask].into_iter().flatten()
 }
 
+/// The area type and type on a path in layer `layer` of `d` that holds what only a frame of a thread has
+/// ([`holds_thread_state`]).
+fn frames_on(d: &Document, layer: NodeId) -> std::collections::HashSet<NodeId> {
+    let mut ids = std::collections::HashSet::new();
+    if let Some(layer) = d.node(layer) {
+        layer.walk(&mut |n| {
+            if matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, TextKind::Point) && holds_thread_state(t)) {
+                ids.insert(n.id);
+            }
+        });
+    }
+    ids
+}
+
 /// The type on the editing layers of `doc` ([`editing_layers`]) that keeps the numbers and marks the art
 /// has from the thread it was made of: all of it in the edit that adds the layer, and then the type that had
 /// them there in `before` without being in a thread. Type converted to point type is left out.
 fn frames_of_edited_art(before: &Document, doc: &Document) -> std::collections::HashSet<NodeId> {
-    let holding = |d: &Document, layer: NodeId| {
-        let mut ids = std::collections::HashSet::new();
-        if let Some(layer) = d.node(layer) {
-            layer.walk(&mut |n| {
-                if matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, TextKind::Point) && holds_thread_state(t)) {
-                    ids.insert(n.id);
-                }
-            });
-        }
-        ids
-    };
     let mut all = std::collections::HashSet::new();
     for layer in editing_layers(doc) {
-        let mut kept = holding(doc, layer);
+        let mut kept = frames_on(doc, layer);
         if editing_layers(before).any(|was| was == layer) {
-            let mut had = holding(before, layer);
+            let mut had = frames_on(before, layer);
             for id in before.text_threads.iter().flatten() {
                 had.remove(id);
             }
@@ -578,7 +581,8 @@ fn frames_of_edited_art(before: &Document, doc: &Document) -> std::collections::
 /// [`restart_unthreaded_counts`] over every node of `doc`, for a document that no edit has
 /// checked yet (one that was just opened). Each type object it restarts is left unmeasured (no
 /// cached bounds), for the measuring that follows opening to lay it out and refresh the wrap
-/// shapes it gives.
+/// shapes it gives. The type on the editing layers of `doc` ([`frames_on`]) stays as it is: a file saved
+/// during pattern editing holds that layer.
 pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
     let mut stale = vec![];
     doc.walk(|n| {
@@ -601,7 +605,8 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
             threaded.extend(live);
         }
     }
-    stale.retain(|id| !threaded.contains(id));
+    let edited: std::collections::HashSet<NodeId> = editing_layers(doc).flat_map(|layer| frames_on(doc, layer)).collect();
+    stale.retain(|id| !threaded.contains(id) && !edited.contains(id));
     for id in stale {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
             start_story(t);
