@@ -1,0 +1,286 @@
+//! The symbols whose instances are in the contents of an envelope of the editing data
+//! ([`super::envelope`]), which the envelope is drawn with where it is compared with its drawn art.
+//!
+//! An envelope can hold symbol instances
+//! (<https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/distort-objects-with-envelopes.html>).
+//! The drawn art has the symbols' art bent from the box of that art. A document measures an instance
+//! in an envelope as a square of a fixed size instead, so the envelope is given the box it maps from
+//! ([`Shown::from_art`]).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use craft_geom::union_opt;
+use vectorcraft_doc::live::{EnvelopeSource, keep_envelope_source};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Symbol};
+
+use super::envelope::saved_margin;
+use super::obj::Obj;
+use crate::symbol_guides::{Grid, Options};
+
+/// The most objects that the instances in an envelope's contents may draw, those in the art of
+/// symbols inside symbols counted each time, for the envelope to be compared with them: VectorCraft's
+/// own limit. A few small symbols that hold instances of each other can draw any number.
+const MAX_DRAWN: usize = 10_000;
+/// How deep symbols may nest in the art of those instances.
+const MAX_NESTING: usize = 32;
+
+/// The symbols that the instances in an envelope's contents show, directly or in the art of other
+/// symbols, with their 9-slice guides.
+pub(super) struct Shown {
+    doc: Document,
+    art: HashMap<String, Arc<Node>>,
+}
+
+impl Shown {
+    /// Those that `envelope` and `drawn`, its drawn art, show of the symbols of `doc`, whose 9-slice
+    /// guides are read as `guides`. `None` when they have no instance, and when the instances can't be
+    /// drawn as the opened document draws them: one of a symbol that `doc` doesn't have, that holds itself
+    /// or that has art not made yet (`unmade`), one that a live object or a geometry effect repeats or
+    /// reshapes, and more than [`MAX_DRAWN`] objects.
+    /// With `scaled`, the art of the symbols is still to be drawn at another scale, which changes how
+    /// large the corners of a symbol with 9-slice guides come out, so such a symbol gives `None` too.
+    pub(super) fn of<'a>(
+        [envelope, drawn]: [&'a Node; 2],
+        doc: &'a Document,
+        guides: &[(String, Option<Grid>)],
+        scaled: bool,
+        unmade: &'a dyn Fn(&Node) -> bool,
+    ) -> Option<Self> {
+        let mut names = vec![];
+        if !instances_in(envelope, &mut names) || !instances_in(drawn, &mut names) || names.is_empty() {
+            return None;
+        }
+        let symbols = doc.symbols.iter().map(|s| (s.name.as_str(), s)).collect();
+        let mut drawn = Drawn { symbols, unmade, counts: HashMap::new() };
+        drawn.count_all(names, 0, 0)?;
+        let of_shown = |name: &str| drawn.counts.contains_key(name);
+        let guides: Vec<_> = guides.iter().filter(|(name, _)| of_shown(name)).cloned().collect();
+        if scaled && !guides.is_empty() {
+            return None;
+        }
+        let mut shown = Document::new(1.0, 1.0);
+        shown.symbols = doc.symbols.iter().filter(|s| of_shown(&s.name)).cloned().collect();
+        // Guides that can't be used are noted when the document gets its own.
+        crate::symbol_guides::settle(&mut shown, &guides);
+        let art = shown.symbols.iter().map(|s| (s.name.clone(), Arc::clone(&s.art))).collect();
+        Some(Self { doc: shown, art })
+    }
+
+    /// Gives `doc` the symbols, which it has none of.
+    pub(super) fn put_in(&self, doc: &mut Document) {
+        doc.symbols.clone_from(&self.doc.symbols);
+        for s in &self.doc.symbols {
+            Options::of(&self.doc, &s.name).give(doc, &s.name);
+        }
+    }
+
+    /// The art of the symbol of each instance in `n`, one for every instance.
+    pub(super) fn art_in<'a>(&'a self, n: &Node) -> Vec<&'a Arc<Node>> {
+        let mut found = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                found.extend(self.art.get(symbol));
+            }
+        });
+        found
+    }
+
+    /// Envelope `kind`, read from dictionary `o`, mapping from the box of the art that its contents
+    /// draw, with the margins of that art's strokes where the file saves its size with them
+    /// ([`saved_margin`]). `None` where it maps from that box already.
+    pub(super) fn from_art(&self, o: &Obj, kind: &NodeKind, scale: f64) -> Option<NodeKind> {
+        let NodeKind::Envelope { content, options, .. } = kind else { return None };
+        let boxes = self.doc.symbol_boxes();
+        let (mut stroked, mut plain) = (None, None);
+        for c in content {
+            stroked = union_opt(stroked, c.visual_bounds_with(&boxes));
+            plain = union_opt(plain, c.geometric_bounds_with(&boxes));
+        }
+        let (stroked, plain) = (stroked?, plain?);
+        let margin = if options.distort_appearance { saved_margin(o, stroked, plain, scale).unwrap_or_default() } else { [0.0; 4] };
+        let was = *options;
+        let mut envelope = Node::new(NodeId(0), kind.clone());
+        if let NodeKind::Envelope { options, .. } = &mut envelope.kind {
+            options.bounds_margin = margin;
+        }
+        keep_envelope_source(&mut envelope, Some(EnvelopeSource { bounds: plain, edit_margin: false }));
+        let moved = matches!(&envelope.kind, NodeKind::Envelope { options, .. } if *options != was);
+        moved.then_some(envelope.kind)
+    }
+}
+
+/// Whether an object of `content` or of the opacity masks in it is a symbol instance.
+pub(super) fn holds_instance(content: &[Arc<Node>]) -> bool {
+    let mut holds = false;
+    for c in content {
+        vectorcraft_doc::swatches::walk_with_masks(c, &mut |n| holds |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
+    }
+    holds
+}
+
+/// Adds the symbol of every instance in `n` and in the opacity masks there to `found`. Whether each one
+/// draws its symbol's art once: not where a live object or a geometry effect can copy or reshape it.
+fn instances_in<'a>(n: &'a Node, found: &mut Vec<&'a str>) -> bool {
+    let before = found.len();
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+        found.push(symbol);
+    }
+    if !n.children().into_iter().flatten().all(|c| instances_in(c, found)) {
+        return false;
+    }
+    let holds_once = matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Envelope { .. });
+    if found.len() > before && !holds_once {
+        return false;
+    }
+    if n.extras().mask.as_ref().is_some_and(|mask| !instances_in(&mask.art, found)) {
+        return false;
+    }
+    let reshaped = |effects: &[vectorcraft_doc::Effect]| vectorcraft_effects::has_geometry(effects);
+    found.len() == before || !(reshaped(&n.appearance.effects) || n.appearance.items.iter().any(|i| reshaped(i.effects())))
+}
+
+/// How many objects the instances of the symbols of a document draw.
+struct Drawn<'a> {
+    symbols: HashMap<&'a str, &'a Symbol>,
+    unmade: &'a dyn Fn(&Node) -> bool,
+    /// The objects one instance of a symbol draws and how many symbols deep it nests, itself included, by
+    /// the symbol's name; `None` while they are counted, which an instance of a symbol in its own art
+    /// finds, and where they can't be.
+    counts: HashMap<&'a str, Option<(usize, usize)>>,
+}
+
+impl<'a> Drawn<'a> {
+    /// `drawn` and the objects that an instance of each of `names` draws, in the art of `nesting` symbols,
+    /// and how many symbols deep the deepest of them nests.
+    fn count_all(&mut self, names: Vec<&'a str>, drawn: usize, nesting: usize) -> Option<(usize, usize)> {
+        names.into_iter().try_fold((drawn, 0), |(all, deepest), name| {
+            let (more, deep) = self.count(name, nesting)?;
+            let all = all.saturating_add(more);
+            (all <= MAX_DRAWN).then_some((all, deepest.max(deep)))
+        })
+    }
+
+    fn count(&mut self, name: &'a str, nesting: usize) -> Option<(usize, usize)> {
+        if let Some(known) = self.counts.get(name) {
+            return known.filter(|(_, deep)| nesting + deep <= MAX_NESTING);
+        }
+        self.counts.insert(name, None);
+        let symbol = *self.symbols.get(name)?;
+        let mut names = vec![];
+        if nesting >= MAX_NESTING || (self.unmade)(&symbol.art) || !instances_in(&symbol.art, &mut names) {
+            return None;
+        }
+        let counted = self.count_all(names, symbol.art.count_with_masks(), nesting + 1).map(|(all, deep)| (all, deep + 1));
+        self.counts.insert(name, counted);
+        counted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kurbo::Affine;
+
+    fn instance(id: u64, symbol: &str) -> Arc<Node> {
+        Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }))
+    }
+
+    /// A document with a symbol for each name, whose art is a group with an instance of each of the
+    /// symbols named beside it.
+    fn with_symbols(defs: &[(&str, &[&str])]) -> Document {
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, held) in defs {
+            let members = held.iter().map(|held| instance(1, held)).collect();
+            doc.symbols.push(Symbol { name: (*name).into(), art: Arc::new(Node::group(NodeId(2), members)), dynamic: false });
+        }
+        doc
+    }
+
+    /// The names of the symbols that `content` shows of `doc`.
+    fn shown(doc: &Document, content: &[Arc<Node>]) -> Option<Vec<String>> {
+        let (envelope, drawn) = (Node::group(NodeId(9), content.to_vec()), Node::group(NodeId(8), vec![]));
+        Shown::of([&envelope, &drawn], doc, &[], false, &|_| false).map(|shown| shown.doc.symbols.into_iter().map(|s| s.name).collect())
+    }
+
+    /// The symbols of the instances and those inside their art are found, and no others. Contents
+    /// without an instance have none, and neither has an instance of a symbol the document doesn't have
+    /// or of one that holds itself.
+    #[test]
+    fn the_symbols_that_an_envelopes_contents_show_are_found() {
+        let doc = with_symbols(&[
+            ("Inner", &[]),
+            ("Outer", &["Inner", "Inner"]),
+            ("Other", &[]),
+            ("Lost", &["Missing"]),
+            ("Loop", &["Back"]),
+            ("Back", &["Loop"]),
+        ]);
+        let grouped = |name| Arc::new(Node::group(NodeId(3), vec![instance(4, name)]));
+        assert_eq!(shown(&doc, &[instance(5, "Inner")]), Some(vec!["Inner".into()]));
+        assert_eq!(shown(&doc, &[grouped("Outer")]), Some(vec!["Inner".into(), "Outer".into()]));
+        assert_eq!(shown(&doc, &[Arc::new(Node::group(NodeId(3), vec![]))]), None);
+        for name in ["Missing", "Lost", "Loop"] {
+            assert_eq!(shown(&doc, &[instance(5, "Inner"), grouped(name)]), None, "{name}");
+        }
+    }
+
+    /// Art that isn't made yet has no look to compare, in a symbol inside another too. Neither have
+    /// 9-slice guides of art that is still to be scaled.
+    #[test]
+    fn symbols_with_art_that_is_still_to_change_are_not_drawn() {
+        let doc = with_symbols(&[("Inner", &[]), ("Outer", &["Inner"])]);
+        let (envelope, drawn) = (instance(5, "Outer"), Node::group(NodeId(8), vec![]));
+        let both: [&Node; 2] = [&envelope, &drawn];
+        let unmade = |art: &Node| art.children().is_none_or(Vec::is_empty);
+        assert!(Shown::of(both, &doc, &[], false, &unmade).is_none());
+        let guides = [("Inner".to_string(), Some([1.0, 3.0, 3.0, 1.0]))];
+        assert!(Shown::of(both, &doc, &guides, false, &|_| false).is_some());
+        assert!(Shown::of(both, &doc, &guides, true, &|_| false).is_none());
+        assert!(Shown::of(both, &doc, &[("Other".to_string(), None)], true, &|_| false).is_some());
+    }
+
+    /// Symbols nest 32 deep and no deeper, whichever of them the contents show first.
+    #[test]
+    fn the_nesting_limit_counts_symbols_seen_before() {
+        let names: Vec<String> = (0..=MAX_NESTING).map(|i| format!("S{i}")).collect();
+        let held: Vec<Vec<&str>> = (0..=MAX_NESTING).map(|i| names.get(i + 1).map(String::as_str).into_iter().collect()).collect();
+        let defs: Vec<(&str, &[&str])> = names.iter().map(String::as_str).zip(held.iter().map(Vec::as_slice)).collect();
+        let doc = with_symbols(&defs);
+        for first in ["S1", "S32"] {
+            assert_eq!(shown(&doc, &[instance(5, first), instance(6, "S0")]), None, "{first}");
+            assert_eq!(shown(&doc, &[instance(5, first), instance(6, "S1")]).map(|names| names.len()), Some(MAX_NESTING), "{first}");
+        }
+    }
+
+    /// Symbols that each hold two instances of the next draw twice as many objects at every level, so a
+    /// few levels are drawn and many aren't.
+    #[test]
+    fn symbols_that_draw_too_many_objects_are_not_drawn() {
+        let doubled = |levels: usize| {
+            let names: Vec<String> = (0..=levels).map(|i| format!("S{i}")).collect();
+            let held: Vec<Vec<&str>> = (0..=levels).map(|i| names.get(i + 1).map_or(vec![], |next| vec![next.as_str(); 2])).collect();
+            let defs: Vec<(&str, &[&str])> = names.iter().map(String::as_str).zip(held.iter().map(Vec::as_slice)).collect();
+            shown(&with_symbols(&defs), &[instance(5, "S0")]).map(|names| names.len())
+        };
+        assert_eq!(doubled(5), Some(6));
+        assert_eq!(doubled(20), None);
+    }
+
+    /// An instance that a Transform with copies draws again isn't drawn for the comparison, whether the
+    /// effect is the instance's or that of a group around it.
+    #[test]
+    fn instances_under_a_geometry_effect_are_not_drawn() {
+        let doc = with_symbols(&[("Inner", &[])]);
+        let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), visible: true, params: serde_json::json!({ "copies": 3 }) };
+        let affected = |mut n: Node| {
+            n.appearance.effects.push(effect.clone());
+            Arc::new(n)
+        };
+        let own = affected(Node::clone(&instance(5, "Inner")));
+        let around = affected(Node::group(NodeId(3), vec![instance(5, "Inner")]));
+        for (what, content) in [("its own", own), ("a group's", around)] {
+            assert_eq!(shown(&doc, &[content]), None, "{what}");
+        }
+    }
+}

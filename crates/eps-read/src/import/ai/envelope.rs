@@ -25,7 +25,9 @@
 //! place, the reader also tries moving its grid onto the drawn art. A top
 //! object's outline is the edge of its one-patch mesh. A warp's mesh is a grid of its shape: a warp
 //! of type whose own warp doesn't come out as drawn opens as a mesh envelope on that grid where that
-//! does. An envelope whose parts don't read, or that doesn't come out as drawn, keeps its drawn art.
+//! does. Symbol instances in the contents are drawn as their symbols' art, and the envelope maps from the
+//! box of that art where the drawn art does ([`super::envelope_symbols`]). An envelope whose parts don't
+//! read, or that doesn't come out as drawn, keeps its drawn art.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -44,6 +46,7 @@ use vectorcraft_doc::{
 use vectorcraft_effects::EffectWork;
 use vectorcraft_render::Rendered;
 
+use super::envelope_symbols::Shown;
 use super::image_look::without_raster_effects;
 use super::masked_type::{Around, InMask, compared_in_masks, fits, objects_in_masks, replace_in_masks, with_looks_in};
 use super::obj::{Obj, V};
@@ -457,18 +460,17 @@ pub(super) fn options(o: &Obj) -> Option<(EnvelopeOptions, f64)> {
     Some((options, fidelity))
 }
 
-/// The margins of `content` when the size the file saves for it (`AIDeformArtWidthKey`,
-/// `AIDeformArtHeightKey`) matches its bounds with its strokes within [`SAVED_SIZE_SLACK`] and lies
-/// nearer them than its geometric bounds. The saved size is in art space, and `scale` takes it to the
-/// contents' space (a Large Canvas copy read at its declared scale). None without that size, or for
-/// contents with neither a width nor a height.
-fn saved_margin(o: &Obj, content: &[Arc<Node>], scale: f64) -> Option<[f32; 4]> {
+/// The margins of contents with the bounds `plain`, and `stroked` with their strokes, when the size the
+/// file saves for them (`AIDeformArtWidthKey`, `AIDeformArtHeightKey`) matches `stroked` within
+/// [`SAVED_SIZE_SLACK`] and lies nearer it than `plain`. The saved size is in art space, and `scale`
+/// takes it to the contents' space (a Large Canvas copy read at its declared scale). None without that
+/// size, or for contents with neither a width nor a height.
+pub(super) fn saved_margin(o: &Obj, stroked: Rect, plain: Rect, scale: f64) -> Option<[f32; 4]> {
     let saved = |key: &str| match o.nums(key).as_slice() {
         [v] if v.is_finite() => Some(*v * scale).filter(|v| v.is_finite()),
         _ => None,
     };
     let (w, h) = (saved("AIDeformArtWidthKey")?, saved("AIDeformArtHeightKey")?);
-    let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY)?;
     let off = |r: Rect| (r.width() - w).abs() + (r.height() - h).abs();
     if off(stroked) > SAVED_SIZE_SLACK || off(stroked) >= off(plain) {
         return None;
@@ -920,12 +922,18 @@ pub(super) fn saved_grid(o: &Obj, before: &Option<Node>, inner: &[Node], scale: 
 
 /// Envelope `kind` with the strokes of its contents' paths at their own weight
 /// ([`EnvelopeOptions::keep_stroke_weight`]), as files draw them, for an envelope with Distort
-/// Appearance that holds a path with a stroke, itself or in an opacity mask; `None` otherwise.
+/// Appearance that holds a path with a stroke, itself or in an opacity mask, or a symbol instance,
+/// whose art can have one; `None` otherwise.
 pub(super) fn unbent_strokes(kind: &NodeKind) -> Option<NodeKind> {
     let NodeKind::Envelope { content, options, .. } = kind else { return None };
+    let can_stroke = |n: &Node| match n.kind {
+        NodeKind::Text(_) => false,
+        NodeKind::SymbolInstance { .. } => true,
+        _ => n.appearance.has_drawn_stroke(),
+    };
     let stroked = |c: &Arc<Node>| {
         let mut any = false;
-        vectorcraft_doc::swatches::walk_with_masks(c, &mut |n| any |= !matches!(n.kind, NodeKind::Text(_)) && n.appearance.has_drawn_stroke());
+        vectorcraft_doc::swatches::walk_with_masks(c, &mut |n| any |= can_stroke(n));
         any
     };
     if !options.distort_appearance || options.keep_stroke_weight || !content.iter().any(stroked) {
@@ -959,7 +967,8 @@ fn envelope_as(o: &Obj, before: Option<Node>, inner: Vec<Node>, on_grid: bool, s
         return None;
     }
     if options.distort_appearance {
-        options.bounds_margin = saved_margin(o, &content, scale).unwrap_or_default();
+        let boxes = envelope_content_boxes(&content, Affine::IDENTITY);
+        options.bounds_margin = boxes.and_then(|(stroked, plain)| saved_margin(o, stroked, plain, scale)).unwrap_or_default();
     }
     let kind = match (whole(o, "AIDeformStyle")??, on_grid) {
         (1, false) => warp(o)?,
@@ -1021,6 +1030,15 @@ fn alone(node: &Node, layer: NodeId, shared: &Shared<'_>) -> Document {
     }
     doc.layers = vec![Arc::new(l)];
     doc.patterns = shared.patterns.to_vec();
+    add_images(&mut doc, shared);
+    if !shared.brushes.is_empty() {
+        vectorcraft_brush::store(&mut doc, shared.brushes);
+    }
+    doc
+}
+
+/// Gives `doc` the shared images that it shows.
+fn add_images(doc: &mut Document, shared: &Shared<'_>) {
     let mut keys = vec![];
     doc.visit_images(|_, im| keys.push(im.key.clone()));
     for k in keys {
@@ -1028,8 +1046,14 @@ fn alone(node: &Node, layer: NodeId, shared: &Shared<'_>) -> Document {
             doc.images.insert(k, blob.clone());
         }
     }
-    if !shared.brushes.is_empty() {
-        vectorcraft_brush::store(&mut doc, shared.brushes);
+}
+
+/// [`alone`] with the symbols that the instances in `node` show.
+fn alone_with(node: &Node, layer: NodeId, shared: &Shared<'_>, symbols: Option<&Shown>) -> Document {
+    let mut doc = alone(node, layer, shared);
+    if let Some(symbols) = symbols {
+        symbols.put_in(&mut doc);
+        add_images(&mut doc, shared);
     }
     doc
 }
@@ -1359,6 +1383,18 @@ impl Spent {
                 cost = cost.plus(self.work.work_out(art)?);
                 pattern_names(art, &mut names);
             }
+        }
+        Some(cost)
+    }
+
+    /// What the geometry effects in the art of `symbols` that the instances in `n` draw take, for every
+    /// instance, with those of its tiles; spent as [`Self::begin`] spends it.
+    fn in_symbols(&mut self, n: &Node, symbols: &Shown, patterns: &[PatternDef]) -> Option<EffectWork> {
+        let mut cost = EffectWork::new(0, 0);
+        for art in symbols.art_in(n) {
+            let own = self.work.work_out(art).and_then(|own| Some(own.plus(self.tiles(art, patterns)?)));
+            self.refused = own.is_none();
+            cost = cost.plus(own?).plus(self.in_symbols(art, symbols, patterns)?);
         }
         Some(cost)
     }
@@ -2996,14 +3032,36 @@ pub(super) fn drawn_alike(
     spent: &mut Spent,
     most: f64,
 ) -> Result<(), Option<f64>> {
-    match spent.begin(live, drawn, shared.patterns) {
-        Ok(cost) => {
-            let measure = Measure { reach: live.visual_bounds(), cost, moved: None, weighed: None, most };
-            compared_within(live, drawn, &measure, layer, shared, pages, spent)
+    drawn_alike_with(live, drawn, (layer, None), shared, pages, spent, most)
+}
+
+/// [`drawn_alike`] with the symbol instances in both drawn as the art of `symbols`. Without those, an
+/// instance draws nothing.
+pub(super) fn drawn_alike_with(
+    live: &Node,
+    drawn: &Node,
+    (layer, symbols): (NodeId, Option<&Shown>),
+    shared: &Shared<'_>,
+    pages: &[Rect],
+    spent: &mut Spent,
+    most: f64,
+) -> Result<(), Option<f64>> {
+    let cost = match spent.begin(live, drawn, shared.patterns) {
+        Ok(cost) => cost,
+        Err(true) => return Ok(()),
+        Err(false) => return Err(None),
+    };
+    let (mut cost, mut reach) = (cost, live.visual_bounds());
+    if let Some(symbols) = symbols {
+        for n in [live, drawn] {
+            cost = cost.plus(spent.in_symbols(n, symbols, shared.patterns).ok_or(None)?);
+            // The art of an instance can reach past the square that measures it, and be drawn past the envelope.
+            let with_art = alone_with(n, layer, shared, Some(symbols));
+            reach = craft_geom::union_opt(reach, vectorcraft_render::drawn_bounds_with(&with_art.symbol_boxes(), n));
         }
-        Err(true) => Ok(()),
-        Err(false) => Err(None),
     }
+    let measure = Measure { reach, cost, moved: None, weighed: None, symbols, most };
+    compared_within(live, drawn, &measure, layer, shared, pages, spent)
 }
 
 /// The way to draw an envelope that came nearest its drawn art among those that didn't draw alike,
@@ -3536,17 +3594,18 @@ fn alike_within(
     pages: &[Rect],
     spent: &mut Spent,
 ) -> bool {
-    compared_within(live, drawn, &Measure { reach, cost, moved, weighed, most: MAX_ANY }, layer, shared, pages, spent).is_ok()
+    compared_within(live, drawn, &Measure { reach, cost, moved, weighed, symbols: None, most: MAX_ANY }, layer, shared, pages, spent).is_ok()
 }
 
 /// How [`compared_within`] measures an object: over the box `reach` with its drawn art, as a `moved`
-/// one or `weighed` by a stroke where given, each drawing for `cost` ([`alike_within`]), with at most
-/// the share `most` of the pixels differing at all.
+/// one or `weighed` by a stroke where given, each drawing for `cost` ([`alike_within`]), its symbol
+/// instances drawn as the art of `symbols`, with at most the share `most` of the pixels differing at all.
 struct Measure<'a> {
     reach: Option<Rect>,
     cost: EffectWork,
     moved: Option<f64>,
     weighed: Option<&'a WeighedStroke>,
+    symbols: Option<&'a Shown>,
     most: f64,
 }
 
@@ -3554,7 +3613,7 @@ struct Measure<'a> {
 fn compared_within(
     live: &Node,
     drawn: &Node,
-    &Measure { reach, cost, moved, weighed, most }: &Measure<'_>,
+    &Measure { reach, cost, moved, weighed, symbols, most }: &Measure<'_>,
     layer: NodeId,
     shared: &Shared<'_>,
     pages: &[Rect],
@@ -3565,7 +3624,7 @@ fn compared_within(
     if weighed.is_some_and(|w| !w.shows_at(scale)) {
         return Err(None);
     }
-    let (x, y) = (alone(live, layer, shared), alone(drawn, layer, shared));
+    let [x, y] = [live, drawn].map(|n| alone_with(n, layer, shared, symbols));
     #[cfg(test)]
     LAST_COMPARISON_PPI.set(Some(x.raster_effects_ppi));
     let (any, solid, inked) = differing(&x, &y, region, scale, moved.map(|_| MOVED_LEVELS)).ok_or(None)?;
