@@ -11285,13 +11285,15 @@ already walks Image Trace. Short agent entry points:
     from a placed file the one its file records, a set in a symbol, or that `symbol.breakLink` makes of one, the one
     of the set the symbol was made from, also in another document, a set in a brush, or that `brush.placeArt` places, the
     one of the set the brush was made from, a set in an ungrouped graph the one in its design, and a set in a copy that
-    an expanded Repeat becomes the one in the Repeat), and the `from`
+    an expanded Repeat becomes the one in the Repeat, apart from the cases below), and the `from`
     passed applies only to a set without one (a group named "Symbol Set" by hand); every set then has density `to`,
     also one whose instances do not move (one instance, or each locked). A locked or hidden instance stays where it
     is. It returns `{ids, count}`: the sets changed and the
     instances moved.
-  - Three cases leave a set without its density, so that `from` applies to it. `object.ungroup` gives none to a set in a
-    graph when sets with the same instances in the graph's designs have different densities. A set in a key of a blend
+  - Four cases leave a set without its density, so that `from` applies to it. `object.ungroup` gives none to a set in a
+    graph when sets with the same instances and the same spacing in the graph's designs have different densities. A set
+    in which every instance has zero width or height gets none in a mirrored, turned or scaled copy that an expanded
+    Repeat becomes, or in an ungrouped graph that draws it turned or scaled. A set in a key of a blend
     with random Transform effects keeps its id in a brush, and in a symbol or pattern that `edit.paste` brings. It gets
     no density when the document has another object with that id, and has the one recorded under that id when there is
     one. A set in a brush saved by an earlier version can share its id with the set on the layer. When the instances
@@ -11300,7 +11302,10 @@ already walks Image Trace. Short agent entry points:
   - A symbol, pattern or brush that `edit.paste` or `file.place` brings, or a graph design that `file.place` brings, is
     the document's own only when the sets in its art also have the same densities and its random Transform effects draw
     with the same values, which come from the ids of the objects in its art. Otherwise it comes in under a
-    numbered name. In a symbol whose graphs the paste draws again, the values in those graphs do not count. `edit.paste` keeps the document's graph design of a name, with the densities it has. `brush.options`
+    numbered name. In a symbol whose graphs the paste draws again, the values in those graphs do not count. A paste into
+    the document that the objects were copied from compares nothing when it does not convert colors: it uses the
+    document's symbol, pattern or brush of the same name as it is now, also one changed after Copy. `edit.paste` keeps
+    the document's graph design of a name, with the densities it has. `brush.options`
     with a pattern as a tile gives the tile the densities of the sets in that pattern.
   - A `method` or an attribute outside these values, a point's third number that isn't a number (in `symbol.spray`
     too, which does not use it), a `from` or `to` of `symbol.setDensity` or a `density` of `symbol.spray` outside
@@ -11405,7 +11410,7 @@ already walks Image Trace. Short agent entry points:
   once, and a change of one reaches those instances. An instance pasted into another document, a symbol library whose
   symbols hold such an instance, and an `.ai` file opened in another app show the replacement through an ordinary
   symbol of its own. An `.ai` file holds the instance as plain art instead when it cannot keep the instance as a symbol,
-  as with any symbol whose art is painted with a pattern. In three cases an instance looks the same but is no
+  as with any symbol whose art is painted with a pattern. In four cases an instance looks the same but is no
   longer linked, so later edits of the dynamic symbol do not reach it.
   First, when an `.ai` file is written from a symbol whose art has an empty path or an empty compound path before the
   replaced instance (or anywhere directly in that art when the instance is its only other object), or has the instance
@@ -11414,7 +11419,9 @@ already walks Image Trace. Short agent entry points:
   the replacement at another place or size than its record of the replacement gives. Third, when the last changed
   instance is cut and, before it is pasted back, the dynamic symbol is renamed or made static, objects of its art are
   added, removed or moved, a symbol that its art shows is redefined at another size, or the replacement symbol is
-  redefined to hold it.
+  redefined to hold it. Fourth, when `file.place` places a file in which a connector in the instance has a route that is
+  neither the one in the dynamic symbol nor the one an edit of a symbol gives it, or in which the new route of a
+  connector changes how area type wraps in the instance.
   `symbol.instance.reset {ids?|id?}` drops the selected instances' changes and brings their nested symbols back (the
   Properties panel's Reset). Without `ids` or `id` it is refused while an object of an instance's art is selected, as a
   nested instance selected with Direct Selection still is after `symbol.replace`: select the whole instance first, or

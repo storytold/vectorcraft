@@ -1140,6 +1140,8 @@ impl Clipboard {
     fn with_document(&self, d: &Document) -> Self {
         // `own_document` puts the objects in its one layer.
         let nodes = d.layers.first().and_then(|l| l.children()).map(|ch| ch.iter().map(|n| (**n).clone()).collect()).unwrap_or_default();
+        let brushes = vectorcraft_brush::library(d);
+        let [set_densities, stored_set_densities] = self.set_densities_from(d, &brushes);
         Self {
             nodes,
             text_threads: d.text_threads.clone(),
@@ -1151,7 +1153,7 @@ impl Clipboard {
             char_styles: d.char_styles.to_vec(),
             para_styles: d.para_styles.to_vec(),
             normal_type: self.normal_type.clone(),
-            brushes: vectorcraft_brush::library(d),
+            brushes,
             graph_designs: d.graph_designs.clone(),
             rewrapped_designs: self.rewrapped_designs.clone(),
             composite_fonts: d.composite_fonts.to_vec(),
@@ -1164,8 +1166,8 @@ impl Clipboard {
             copy_scope: self.copy_scope.clone(),
             artboards: self.artboards.clone(),
             guides: self.guides.clone(),
-            set_densities: self.set_densities.clone(),
-            stored_set_densities: self.stored_set_densities.clone(),
+            set_densities,
+            stored_set_densities,
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
             unformatted: self.unformatted.clone(),
@@ -1192,7 +1194,31 @@ impl Clipboard {
         d.symbols.truncate(self.symbols.len());
         // `measuring_document` puts the objects in its one layer.
         let nodes = d.layers.first().and_then(|l| l.children()).map(|ch| ch.iter().map(|n| (**n).clone()).collect()).unwrap_or_default();
-        Self { nodes, text_threads: d.text_threads, symbols: d.symbols, patterns: d.patterns, graph_designs: d.graph_designs, ..self.clone() }
+        let [set_densities, stored_set_densities] = self.set_densities_from(&d, &self.brushes);
+        Self {
+            nodes,
+            text_threads: d.text_threads,
+            symbols: d.symbols,
+            patterns: d.patterns,
+            graph_designs: d.graph_designs,
+            set_densities,
+            stored_set_densities,
+            ..self.clone()
+        }
+    }
+
+    /// [`Self::set_densities`] and [`Self::stored_set_densities`] by the ids that the symbol sets have in `d`, a
+    /// document made of this clipboard, and in `brushes`: [`Self::linked_document`] gives an object whose id is
+    /// taken a new one.
+    fn set_densities_from(&self, d: &Document, brushes: &[Brush]) -> [BTreeMap<NodeId, Value>; 2] {
+        let mut placed = d.layers.first().map(|layer| d.set_densities_of(std::slice::from_ref(&**layer))).unwrap_or_default();
+        // `d` has one record for both. An object on the layer can have the id that a stored set had here.
+        placed.retain(|id, _| self.set_densities.contains_key(id) || !self.stored_set_densities.contains_key(id));
+        let symbols = d.symbols.iter().map(|s| &*s.art);
+        let patterns = d.patterns.iter().flat_map(|p| p.art.iter().map(|art| &**art));
+        let designs = d.graph_designs.iter().map(|g| &*g.art);
+        let stored = d.set_densities_in(symbols.chain(patterns).chain(designs).chain(brushes.iter().flat_map(Brush::art)));
+        [placed, stored]
     }
 
     /// The clipboard with every color of its objects and of the resources it carries (swatches,
