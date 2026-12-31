@@ -1527,7 +1527,8 @@ fn place_art(layer: &mut Node, pages: &[Rect], moves: &[Vec2], page_of: &dyn Fn(
             place_art(Arc::make_mut(child), pages, moves, page_of);
             continue;
         }
-        let Some(i) = page_of(child).or_else(|| child.visual_bounds().and_then(|r| page_with_most(pages, r))) else { continue };
+        let known = page_of(child).filter(|i| *i < pages.len());
+        let Some(i) = known.or_else(|| child.visual_bounds().and_then(|r| page_with_most(pages, r))) else { continue };
         if let Some(v) = moves.get(i).filter(|v| **v != Vec2::ZERO) {
             Arc::make_mut(child).transform(Affine::translate(*v), PAGE_MOVE);
         }

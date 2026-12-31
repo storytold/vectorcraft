@@ -13,13 +13,14 @@ pub struct ArtPages {
 }
 
 impl ArtPages {
-    /// Pages whose objects have the ids from each of `starts`, in ascending order, up to the next one, and
-    /// up to `end` for the last.
+    /// Pages whose objects have the ids from each of `starts` up to the next one, and up to `end` for the
+    /// last. `starts` must be in ascending order. A page that drew nothing starts where the next one does.
     pub fn new(starts: Vec<NodeId>, end: NodeId) -> Self {
         Self { starts, end }
     }
 
-    /// The index of the page that drew `n`. A group made after the pages were read is on the page of the
+    /// The index of the page that drew `n`, which is that of the page's artboard in the imported document:
+    /// it differs from the page's place in the file when only some pages were imported. A group made after the pages were read is on the page of the
     /// objects in it. `None` when that isn't known, or when several pages drew them.
     pub fn page_of(&self, n: &Node) -> Option<usize> {
         let mut page = None;

@@ -18134,6 +18134,29 @@ fn a_pdf_part_with_its_own_layers_is_placed_by_its_pages_each_time() {
     // Without layers in the editing data, the pages stay in their row and only the active one is taken.
     let (doc, notes) = open(&named(native(TWO_BOARDS)));
     assert_eq!((boards(&doc), doc.opened_artboard), (boards(&page), Some(doc.artboards[1].id)), "{notes:?}");
+
+    // Artboards that aren't the pages give them nothing.
+    for data in [units_over_two_boards(), native(TWO_BOARDS)].map(named) {
+        let mut resized = page.clone();
+        resized.artboards[1].rect.x1 += 20.0;
+        let before = boards(&resized);
+        crate::put_back_on_layers(|| Some(data.into_bytes()), &mut resized, &art_pages, &mut vec![], 1.0, Default::default());
+        assert_eq!((boards(&resized), resized.opened_artboard), (before, None));
+    }
+}
+
+/// Art whose page number is past the pages, as from a longer import, moves with the page with most of it.
+#[test]
+fn art_of_a_page_that_isnt_there_moves_with_the_page_it_is_on() {
+    let [_, _, big] = UNIT_BOXES;
+    let page = page_layers(&[("Cover", true, &[]), ("Unit 1", false, &[]), ("Unit 2", true, &[big])]);
+    let first = vectorcraft_doc::NodeId(0);
+    let end = vectorcraft_doc::NodeId(page.layers[2].children().unwrap()[0].id.0 + 1);
+    let art_pages = vectorcraft_pdf::ArtPages::new(vec![first; 3], end);
+    let layers = crate::AiLayers::decode(&private(&units_over_two_boards())).with_art_pages(art_pages);
+    let (doc, notes, read) = crate::layered_ai_from(layers, page, vec![], false, false, 1.0, Default::default()).unwrap();
+    assert!(!read, "{notes:?}");
+    assert_eq!(doc.layers[2].children().unwrap()[0].visual_bounds(), Some(big + craft_geom::Vec2::new(-120.0, 150.0)), "{notes:?}");
 }
 
 #[test]
