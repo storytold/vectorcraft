@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use vectorcraft_doc::{Document, Node, NodeKind, PatternDef};
 
 use super::clipboard::SymbolOptions;
@@ -28,10 +29,12 @@ pub(crate) fn follow_edit(before: &Document, doc: &mut Arc<Document>) {
     }
 }
 
-/// [`follow_edit`] for a document that the edit already copied.
-pub(crate) fn follow_edit_in(before: &Document, d: &mut Document) {
+/// [`follow_edit`] for a document that the edit already copied → whether a tile changed.
+pub(crate) fn follow_edit_in(before: &Document, d: &mut Document) -> bool {
     let tiles = refitted(before, d, ArtChange::Edit);
+    let changed = !tiles.is_empty();
     put(d, tiles);
+    changed
 }
 
 /// Whether `doc` has a tile that [`follow_measuring`] can fit.
@@ -84,25 +87,25 @@ pub(crate) fn shows_measured_art(d: &Document, def: &PatternDef) -> bool {
     d.symbols.iter().any(|s| shown.contains(s.name.as_str()) && measured(&s.art))
 }
 
-/// Give `d` the patterns that [`refitted`] found.
-fn put(d: &mut Document, tiles: Vec<(Option<usize>, PatternDef)>) {
-    for (at, fitted) in tiles {
-        if let Some(i) = at {
-            if let Some(def) = d.patterns.get_mut(i) {
-                def.tile = fitted.tile;
-            }
-        } else if let Some(original) = d.pattern_edit.as_mut().and_then(|e| e.original.as_mut()) {
-            // Its type keeps the layout that the tile fits.
-            *original = fitted;
+/// Give the patterns of `d` the tiles that [`refitted`] found. The art of the pattern that canceling its editing brings
+/// back stays as it is: canceling lays its type out around the symbols it shows inline and wraps the type beside it.
+fn put(d: &mut Document, tiles: Vec<(Option<usize>, Rect)>) {
+    for (at, tile) in tiles {
+        let def = match at {
+            Some(i) => d.patterns.get_mut(i),
+            None => d.pattern_edit.as_mut().and_then(|e| e.original.as_mut()),
+        };
+        if let Some(def) = def {
+            def.tile = tile;
         }
     }
 }
 
-/// The patterns whose tiles fit their art no more since `change` made `d` of `before`, with the tiles that fit it
-/// now and their places in the document (`None`: the pattern as canceling its editing brings it back). Only patterns
+/// The places in the document of the patterns whose tiles fit their art no more since `change` made `d` of `before`
+/// (`None`: the pattern as canceling its editing brings it back), each with the tile that fits it now. Only patterns
 /// that `before` has too count. The tile of the pattern being edited fits the art in the layers when the editing
 /// ends. A tile is measured only when a symbol it shows changed, or after measuring type when its own art did.
-fn refitted(before: &Document, d: &Document, change: ArtChange) -> Vec<(Option<usize>, PatternDef)> {
+fn refitted(before: &Document, d: &Document, change: ArtChange) -> Vec<(Option<usize>, Rect)> {
     let edited = d.pattern_edit.as_ref().map(|e| e.pattern.as_str());
     let stored = d.patterns.iter().enumerate().filter(|(_, p)| p.size_tile_to_art && edited != Some(p.name.as_str()));
     let stored = stored.filter_map(|(i, p)| Some((Some(i), p, before.pattern(&p.name)?)));
@@ -135,17 +138,17 @@ fn refitted(before: &Document, d: &Document, change: ArtChange) -> Vec<(Option<u
         if same_art && shows_same() {
             continue;
         }
-        let def = fitted_to_art(d, now);
-        if def.tile == now.tile {
+        let tile = fitted_tile(d, now);
+        if tile == now.tile {
             continue;
         }
-        let tile_before = fitted_to_art(before, was).tile;
+        let tile_before = fitted_tile(before, was);
         let follows = match change {
-            ArtChange::Edit => tile_before != def.tile,
+            ArtChange::Edit => tile_before != tile,
             ArtChange::Measured => tile_before == was.tile,
         };
         if follows {
-            fitted.push((at, def));
+            fitted.push((at, tile));
         }
     }
     fitted
@@ -161,11 +164,11 @@ fn symbol_arts(d: &Document) -> HashMap<&str, &Arc<Node>> {
     d.symbols.iter().rev().map(|s| (s.name.as_str(), &s.art)).collect()
 }
 
-/// `def` with the tile that fits its art in `d`. The type of a pattern that canceling brings back is laid out
-/// around the symbols it shows inline only here.
-fn fitted_to_art(d: &Document, def: &PatternDef) -> PatternDef {
+/// The tile that fits the art of `def` in `d`. The type of a pattern that canceling brings back is laid out around the
+/// symbols it shows inline first.
+fn fitted_tile(d: &Document, def: &PatternDef) -> Rect {
     let mut def = def.clone();
     d.resolve_trees_inline_art_with(&mut def.art, &mut refresh_bounds);
     def.fit_tile_to_art(d);
-    def
+    def.tile
 }

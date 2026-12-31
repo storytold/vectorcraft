@@ -143,11 +143,11 @@ pub(super) fn refresh_repeater_dependents(
         let mask_changed = editing && cmd::maskedit::sync(doc);
         // Opening the editor can resample the placed copy. Only edits within that session write back.
         let symbol_changed = same_symbol_editor && cmd::symboledit::sync_text_layout(&before_inline, &laid_out, doc, wrap)?;
-        if !mask_changed && !symbol_changed && !stored_inline_changed && !route_changed {
+        // The next pass samples art painted with the tiles that show a changed symbol.
+        let tile_changed = cmd::tile_fit::follow_edit_in(&laid_out, doc);
+        if !mask_changed && !symbol_changed && !stored_inline_changed && !route_changed && !tile_changed {
             return Ok(());
         }
-        // The next pass samples art painted with the tiles that show a changed symbol.
-        cmd::tile_fit::follow_edit_in(&before_inline, doc);
         previous = Some(before_inline);
     }
     Ok(())
@@ -595,8 +595,7 @@ fn refresh_after_edit(
     refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
     // A connector that follows a new sample can be in a blend key.
     if !Arc::ptr_eq(&before_samples, doc) {
-        // The tiles fit the symbols of `before_samples`, not those of `before`.
-        cmd::tile_fit::follow_edit(&before_samples, doc);
+        // The tiles fit the symbols of `sampled`, not those of `before`.
         let sampled = doc.clone();
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
         cmd::refresh_symbol_variants(before, doc, &mut wrap)?;

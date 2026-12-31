@@ -1736,7 +1736,9 @@ fn sample_repeaters(
     if Arc::ptr_eq(&sampled, doc) {
         return Ok(None);
     }
+    let settled = sampled.clone();
     cmd::refresh_symbol_variants(doc, &mut sampled, &mut wrap)?;
+    cmd::tile_fit::follow_edit(&settled, &mut sampled);
     if let (Some(before), Some(after)) = (&doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
         after.changed = before.changed;
     }
