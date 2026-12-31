@@ -2598,6 +2598,8 @@ fn selected(s: &Session, p: &Value, path: Option<&str>) -> Result<Selected> {
     let links = LinkPaths::of(st);
     check_images_in(C, f.id, &d, links.base(), &p)?;
     let doc = for_format(C, f, &p, &d).unwrap_or(d);
+    let mut p = p;
+    name_for_exporter(f, &mut p, &export_reply_name(st, &doc, f.extensions[0]));
     Ok(Selected { f, params: p, doc, links, bounds, lobe_fallback, opened_clips, unused })
 }
 

@@ -183,8 +183,10 @@ fn the_exporter_is_given_its_parameters_and_the_file_it_writes() {
     let st = s.doc_mut().unwrap();
     st.recovered = true;
     std::sync::Arc::make_mut(&mut st.doc).title = "logo.svg".into();
-    let r = s.execute("document.export", &json!({"format": "plugin.test.params"})).unwrap();
-    assert_eq!(sent(&r)["_context"]["name"], "logo.svg");
+    for cmd in ["document.export", "document.exportSelection", "document.serialize"] {
+        let r = s.execute(cmd, &json!({"format": "plugin.test.params"})).unwrap();
+        assert_eq!(sent(&r)["_context"]["name"], "logo.svg", "{cmd}");
+    }
 
     // Given ones, clamped as a filter's are, and the path's extension when the exporter lists it.
     let path = dir.join("Poster.tsq");

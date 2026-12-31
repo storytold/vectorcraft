@@ -613,12 +613,13 @@ fn the_web_downloads_and_has_no_browser_preview() {
 fn preview_in_browser_opens_the_page() {
     let dir = vectorcraft_testkit::temp_dir("sfw-browser");
     let (mut app, _) = app(&dir, false);
+    std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).title = "project.v2".into();
     let r = app.run("file.saveForWeb.browser", json!({"format": "jpg"})).unwrap();
     let page = r["path"].as_str().unwrap().to_string();
-    assert!(page.ends_with("/Untitled-1.html"));
-    assert!(std::fs::read_to_string(&page).unwrap().contains("images/Untitled-1.jpg"));
+    assert!(page.ends_with("/project.v2.html"));
+    assert!(std::fs::read_to_string(&page).unwrap().contains("images/project.v2.jpg"));
     let urls = opened(&mut app);
-    assert!(urls.last().is_some_and(|u| u.starts_with("file://") && u.ends_with("Untitled-1.html")), "{urls:?}");
+    assert!(urls.last().is_some_and(|u| u.starts_with("file://") && u.ends_with("project.v2.html")), "{urls:?}");
 }
 
 /// Each preview has its own folder: a second one, from another app or the same one, leaves the
