@@ -304,33 +304,41 @@ fn bounded_marker_position(marker: IndentMarker, target: f64, span: f64, targets
 }
 
 /// The `text.setFormat` edit that moves an indent marker.
-enum IndentEdit<'a> {
-    /// The parameters every paragraph takes.
+enum IndentEdit {
+    /// The indents every paragraph takes.
     Shared(Value),
-    /// The undo step's name, and each paragraph's own left and first-line indents (`None`: as it is).
-    Each(&'static str, Vec<IndentChange<'a>>),
+    /// The marker's place on the ruler, from which `text.setFormat` gives each paragraph indents of its own. An action
+    /// that records it puts the marker there in the paragraphs selected when it plays.
+    Each {
+        /// The undo step's name.
+        label: &'static str,
+        params: Value,
+        /// Whether a paragraph's indents change.
+        changes: bool,
+    },
 }
 
-/// A paragraph and its new left and first-line indents (`None`: as it is).
-type IndentChange<'a> = (&'a IndentTarget, Option<f64>, Option<f64>);
+/// Whether [`IndentEdit::Each`] with `marker` at `target` changes the indents of `p`. An indent stops at 1296 pt either
+/// way, as `text.setFormat` keeps it.
+fn marker_moves(marker: IndentMarker, target: f64, p: &IndentTarget) -> bool {
+    let bound = |v: f64| v.clamp(-1296.0, 1296.0);
+    match marker {
+        IndentMarker::Upper => p.first_line != bound(target - p.left),
+        IndentMarker::Lower => p.left - p.level != bound(target - p.level),
+    }
+}
 
 /// The edit that puts `marker` at an absolute ruler position, kept in the paragraphs' bounds: one set
-/// of indents for them all, or each paragraph's own where they need values of their own.
-fn marker_edit<'a>(
-    marker: IndentMarker,
-    target: f64,
-    para: &ParaStyle,
-    span: f64,
-    targets: &'a [IndentTarget],
-    both: bool,
-) -> Option<IndentEdit<'a>> {
+/// of indents for them all, or the position where the paragraphs need values of their own.
+fn marker_edit(marker: IndentMarker, target: f64, para: &ParaStyle, span: f64, targets: &[IndentTarget], both: bool) -> Option<IndentEdit> {
     let target = bounded_marker_position(marker, target, span, targets, both)?;
+    let changes = || targets.iter().any(|p| marker_moves(marker, target, p));
     if marker == IndentMarker::Upper {
         if targets.iter().all(|p| p.left == para.left_indent) {
             return Some(IndentEdit::Shared(json!({"firstLineIndent": target - para.left_indent})));
         }
-        let changes = targets.iter().map(|p| (p, None, Some(target - p.left))).collect();
-        return Some(IndentEdit::Each(tl!("First-line Left Indent"), changes));
+        let params = json!({"firstLinePosition": target});
+        return Some(IndentEdit::Each { label: tl!("First-line Left Indent"), params, changes: changes() });
     }
     // The ruler shows each paragraph's left indent with its list level's added; the paragraph
     // keeps its own.
@@ -342,20 +350,23 @@ fn marker_edit<'a>(
             IndentEdit::Shared(json!({"leftIndent": target - level, "firstLineIndent": upper - target}))
         }
         _ => {
-            let changes = targets.iter().map(|p| (p, Some(target - p.level), (!both).then_some(p.left + p.first_line - target))).collect();
-            IndentEdit::Each(tl!("Left Indent"), changes)
+            let mut params = json!({"leftIndentPosition": target});
+            if both {
+                params["moveFirstLine"] = json!(true);
+            }
+            IndentEdit::Each { label: tl!("Left Indent"), params, changes: changes() }
         }
     })
 }
 
-/// Apply an absolute ruler position through paragraph-format commands. When the paragraphs need
-/// values of their own, one command sets each paragraph's ([`set_each_indent`]), and threaded text
-/// flows again once.
+/// Apply an absolute ruler position through one paragraph-format command, so threaded text flows
+/// again once. Where the paragraphs need values of their own, it is one undo step with the marker's
+/// name, and nothing is run when every paragraph keeps its indents.
 fn set_marker(app: &mut VectorcraftApp, marker: IndentMarker, target: f64, para: &ParaStyle, span: f64, targets: &[IndentTarget], both: bool) {
     match marker_edit(marker, target, para, span, targets, both) {
         Some(IndentEdit::Shared(params)) => run_on_targets(app, targets, params),
-        Some(IndentEdit::Each(label, changes)) => set_each_indent(app, label, changes),
-        None => {}
+        Some(IndentEdit::Each { label, params, changes: true }) => run_named_on_targets(app, targets, label, params),
+        Some(IndentEdit::Each { changes: false, .. }) | None => {}
     }
 }
 
@@ -378,41 +389,11 @@ fn run_on_targets(app: &mut VectorcraftApp, targets: &[IndentTarget], mut params
     }
 }
 
-/// The `paragraphIndents` entries of `text.setFormat` for `changes`, without the paragraphs that keep
-/// their indents unless `all`.
-fn indent_entries(changes: Vec<IndentChange<'_>>, all: bool) -> Vec<Value> {
-    // As `text.setFormat` keeps a paragraph's indents, within 1296 pt either way.
-    let bound = |v: Option<f64>| v.map(|v| v.clamp(-1296.0, 1296.0));
-    changes
-        .into_iter()
-        .filter_map(|(p, left, first_line)| {
-            let (left, first_line) = (bound(left), bound(first_line));
-            let own_left = p.left - p.level;
-            if !all && left.is_none_or(|v| v == own_left) && first_line.is_none_or(|v| v == p.first_line) {
-                return None;
-            }
-            let mut entry = json!({"id": p.id, "start": p.start});
-            if let Some(v) = left {
-                entry["leftIndent"] = json!(v);
-            }
-            if let Some(v) = first_line {
-                entry["firstLineIndent"] = json!(v);
-            }
-            Some(entry)
-        })
-        .collect()
-}
-
-/// Give each paragraph its own left and first-line indents in one `text.setFormat` with
-/// `paragraphIndents`, one undo step named `label`. When every paragraph keeps its indents nothing
-/// is run.
-fn set_each_indent(app: &mut VectorcraftApp, label: &str, changes: Vec<IndentChange<'_>>) {
-    let entries = indent_entries(changes, false);
-    if entries.is_empty() {
-        return;
-    }
-    let command = json!({"command": "text.setFormat", "params": {"paragraphIndents": entries}});
-    if let Err(e) = app.run("command.batch", json!({"label": label, "commands": [command]})) {
+/// [`run_on_targets`] as one undo step named `label`.
+fn run_named_on_targets(app: &mut VectorcraftApp, targets: &[IndentTarget], label: &str, mut params: Value) {
+    let ran = aim_at_targets(app, targets, &mut params)
+        .and_then(|()| app.run("command.batch", json!({"label": label, "commands": [{"command": "text.setFormat", "params": params}]})));
+    if let Err(e) = ran {
         app.status(e);
     }
 }
@@ -1209,16 +1190,16 @@ fn preview_position(app: &mut VectorcraftApp, start: &PositionStart, value: f64,
             "text.setFormat"
         }
         Some(item) => {
-            match marker_edit(indent_marker(*item)?, value, para, *span, targets, false)? {
-                IndentEdit::Shared(Value::Object(indents)) => indents.into_iter().for_each(|(key, indent)| params[key] = indent),
-                IndentEdit::Shared(_) => return None,
-                // Each paragraph is named with its indents. One back at its own indent is named too, so the preview of
-                // an earlier value goes.
-                IndentEdit::Each(label, changes) => {
+            // A position that changes nothing runs too, so the preview of an earlier value goes.
+            let indents = match marker_edit(indent_marker(*item)?, value, para, *span, targets, false)? {
+                IndentEdit::Shared(indents) => indents,
+                IndentEdit::Each { label, params, .. } => {
                     name = Some(label);
-                    params = json!({"paragraphIndents": indent_entries(changes, true)});
+                    params
                 }
-            }
+            };
+            let Value::Object(indents) = indents else { return None };
+            indents.into_iter().for_each(|(key, indent)| params[key] = indent);
             "text.setFormat"
         }
         None => {

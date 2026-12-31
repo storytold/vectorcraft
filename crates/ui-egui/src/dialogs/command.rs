@@ -708,7 +708,7 @@ fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Se
         "object.path.offsetPath" | "object.textWrap.make" | "addon.arrange.artboardGuides" => &["offset"],
         "object.path.simplify" => &["tolerance"],
         "object.rasterize" | "document.rasterEffectsSettings" => &["addAround"],
-        "text.setFormat" => &["leftIndent", "rightIndent", "firstLineIndent", "spaceBefore", "spaceAfter"],
+        "text.setFormat" => &["leftIndent", "rightIndent", "firstLineIndent", "leftIndentPosition", "firstLinePosition", "spaceBefore", "spaceAfter"],
         "object.repeat.radial" => &["radius"],
         "object.repeat.grid" => &["hSpacing", "vSpacing"],
         "object.repeat.mirror" => &["offset"],
