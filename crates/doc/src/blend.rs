@@ -2828,20 +2828,22 @@ fn common_stations(a: &SubPath, b: &SubPath) -> Option<Vec<f64>> {
 /// aligns them (or either has no length).
 fn open_station_union(p: &SubPath, q: &SubPath) -> Option<usize> {
     let (fp, fq) = (anchor_fractions(p)?, anchor_fractions(q)?);
-    let turned = |f: &[f64], turn: bool| {
-        let mut out: Vec<f64> = f.iter().map(|&x| if turn { 1.0 - x } else { x }).collect();
-        out.sort_by(f64::total_cmp);
-        out
-    };
     let mut most = None;
     for &tp in &[false, true] {
         for &tq in &[false, true] {
-            if let Some(stations) = station_list(&turned(&fp, tp), &turned(&fq, tq)) {
+            if let Some(stations) = station_list(&turn_fractions(&fp, tp), &turn_fractions(&fq, tq)) {
                 most = Some(most.map_or(stations.len(), |m: usize| m.max(stations.len())));
             }
         }
     }
     most
+}
+
+/// `f` with its fractions mirrored, as turning the contour does; sorted.
+fn turn_fractions(f: &[f64], turn: bool) -> Vec<f64> {
+    let mut out: Vec<f64> = f.iter().map(|&x| if turn { 1.0 - x } else { x }).collect();
+    out.sort_by(f64::total_cmp);
+    out
 }
 
 /// Whether a station-aligned pair is refined rather than left to the plain control-point blend: a
@@ -2868,8 +2870,9 @@ const REFINE_GROWTH: usize = 32;
 /// curve split at another anchor count, which takes the plain blend only as drawn and may refine
 /// after a turn. A pair that takes the plain control-point blend for good — a true corner, or
 /// straight segments — holds the station union. Any other pair grows to the larger count.
-/// [`most_step_anchors`] and [`PairGrowth`] share it, so the clipboard budget and the sharing
-/// estimate agree.
+/// [`most_step_anchors`] uses this worst case, because the clipboard budget cannot afford to learn
+/// the starts that decide how a pair turns; [`open_pair_anchors`] charges the count a pair really
+/// holds instead.
 ///
 /// Preparation may turn a key (a picked start, or the chord check in [`open_key_turns`]) before
 /// pairing, and turning mirrors its anchor fractions. The refined bound does not depend on that;
@@ -2896,6 +2899,41 @@ fn open_step_anchors(p: &SubPath, q: &SubPath) -> usize {
         Some(union) => union.max(longer).min(contours::MAX_ANCHORS),
         None => longer,
     }
+}
+
+/// The anchors a step between two open contours really holds, as [`pair_open_anchors`] makes it: the
+/// station union for a pair that takes the plain control-point blend, and the count
+/// [`refine_stations`] returns for a pair it refines. The largest count over the ways preparation may
+/// turn the keys, which mirror their anchor fractions, so the estimate stays an upper bound without
+/// knowing the starts. [`most_step_anchors`] keeps the worst-case bound instead.
+fn open_pair_anchors(p: &SubPath, q: &SubPath) -> usize {
+    let (m, n) = (p.anchors.len(), q.anchors.len());
+    let longer = m.max(n);
+    if m == n || m <= 1 || n <= 1 || m + n > contours::MAX_ANCHORS {
+        return longer;
+    }
+    let (Some(fp), Some(fq)) = (anchor_fractions(p), anchor_fractions(q)) else { return longer };
+    // Turning a contour does not change its turns, so whether the pair is refined is the same
+    // whichever way it goes; only the station count depends on the turn. A contour with no
+    // unstraight segment adds no station to `refine_stations`, so this matches `pair_open_anchors`,
+    // whose plain-blend branch ignores straightness.
+    let refines = (has_unstraight_segment(p) || has_unstraight_segment(q)) && refines_aligned(p, q);
+    let mut most = longer;
+    for &tp in &[false, true] {
+        for &tq in &[false, true] {
+            let Some(stations) = station_list(&turn_fractions(&fp, tp), &turn_fractions(&fq, tq)) else { continue };
+            let (mut sp, mut sq) = (p.clone(), q.clone());
+            if tp {
+                sp.reverse();
+            }
+            if tq {
+                sq.reverse();
+            }
+            let count = if refines { refine_stations(&sp, &sq, stations).len() } else { stations.len() };
+            most = most.max(count);
+        }
+    }
+    most
 }
 
 /// The diagonal of `sp`'s control hull: the scale its reconstruction error is measured against.
@@ -6111,9 +6149,9 @@ impl PairGrowth {
                 let longest = folded[0].0.max(folded[1].0);
                 // Two open contours of different anchor counts align by station; when their steps
                 // take the arc-length Hermite they are refined, which can grow each past the anchors
-                // needed to equalise their counts. [`open_step_anchors`] holds that check and its
-                // bound, and falls back to the larger count for every other pair.
-                let grown = if !folds && !p.closed && !q.closed { open_step_anchors(p, q) } else { longest };
+                // needed to equalise their counts. [`open_pair_anchors`] holds the count the pair
+                // really reaches, and falls back to the larger count for every other pair.
+                let grown = if !folds && !p.closed && !q.closed { open_pair_anchors(p, q) } else { longest };
                 self.anchors = self.anchors.saturating_add(grown.saturating_sub(p.anchors.len().saturating_add(q.anchors.len())));
                 work = work.saturating_add(growth_work(folded).max(growth_work(closed)));
             }
@@ -24306,10 +24344,10 @@ mod tests {
         }
     }
 
-    /// A two-anchor open curve blended with a group of 100 three-anchor members pairs member by
-    /// member, whether the members are cornered V paths, which take the plain blend, or smooth arcs,
-    /// which refine: the growth estimate counts refinement only for the pairs that refine, so neither
-    /// group is refused (#12166 review).
+    /// A two-anchor open curve blended with a group of 100 members pairs member by member, whether
+    /// the members are cornered V paths, which take the plain blend, or smooth arcs of three, four
+    /// or ten anchors, which refine: the growth estimate charges the count a pair really reaches,
+    /// so no group is refused (#12166 review).
     #[test]
     fn open_pairs_stay_shared_with_a_hundred_members() {
         let at = |p: (f64, f64)| Point::new(p.0, p.1);
@@ -24343,8 +24381,31 @@ mod tests {
                 ],
             )
         };
-        for (name, group) in [("cornered V paths", group_of((0..100).map(v).collect())), ("smooth arcs", group_of((0..100).map(arc).collect()))] {
-            for (a, b) in [(&group, &curve), (&curve, &group)] {
+        // A smooth circular arc of `n` anchors: the handles run along the tangent, so no anchor
+        // turns enough to be a true corner, however few anchors share the sweep.
+        let arc_of = |n: usize| {
+            let (radius, sweep) = (50.0, std::f64::consts::PI);
+            let at = |i: usize| sweep * (1.0 - i as f64 / (n - 1) as f64);
+            let arm = radius * sweep / (n - 1) as f64;
+            (0..n)
+                .map(|i| {
+                    let (x, y) = (radius * at(i).cos(), radius * at(i).sin());
+                    let (tx, ty) = (at(i).sin(), -at(i).cos());
+                    smooth((x, y), (x - tx * arm, y - ty * arm), (x + tx * arm, y + ty * arm))
+                })
+                .collect::<Vec<_>>()
+        };
+        let curve3 =
+            Node::path(NodeId(2), PathData::single(SubPath::new(arc_of(3), false)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let ten = arc_of(10);
+        let four = arc_of(4);
+        for (name, group, key) in [
+            ("cornered V paths", group_of((0..100).map(v).collect()), &curve),
+            ("smooth arcs", group_of((0..100).map(arc).collect()), &curve),
+            ("ten-anchor smooth paths", group_of((0..100).map(|i| member(i, ten.clone())).collect()), &curve),
+            ("four-anchor smooth paths", group_of((0..100).map(|i| member(i, four.clone())).collect()), &curve3),
+        ] {
+            for (a, b) in [(&group, key), (key, &group)] {
                 let Some((_, pairs)) = member_pairing(a, b) else { panic!("the {name} are shared with the curve") };
                 assert_eq!(pairs.len(), 100, "the {name} pair member by member");
             }
