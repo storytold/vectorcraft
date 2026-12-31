@@ -56,6 +56,8 @@ for line in stream:
         if looks == 3 and fault == "close-document":
             titles.clear()
         reply["result"] = {"ui": ui, "opening": [], "documents": [{"title": t} for t in titles]}
+        if looks == 3 and fault == "busy-later":
+            reply = {"id": request["id"], "ok": False, "error": "timeout: not run - no frame picked the request up"}
     elif method == "app.quit" and fault == "never-quit":
         stream.close()
         signal.pause()
@@ -110,6 +112,10 @@ class StartCheck(unittest.TestCase):
     def test_a_request_that_no_frame_took_is_sent_again(self):
         self.check("busy")
 
+    def test_a_request_after_opening_has_a_shorter_retry_limit(self):
+        with patch.object(start_check, "INSPECT_RETRY_SECONDS", 0):
+            self.assertIn("ui.inspect failed: timeout: not run", self.failure("busy-later"))
+
     def test_an_app_that_ends_is_reported_with_the_moment_and_the_code(self):
         self.assertIn("the app ended during start (exit code 7)", self.failure("crash-at-start"))
         self.assertIn("the app ended 2 s after a document opened (SIGKILL)", self.failure("crash-later"))
@@ -142,13 +148,18 @@ class StartCheck(unittest.TestCase):
 
     def test_a_linux_display_leads_the_app_to_xvfb_until_the_check_ends(self):
         xvfb = self.folder / "Xvfb"
-        env = {}
+        env = {"VECTORCRAFT_CONFIG_DIR": str(self.folder / "settings"), "VECTORCRAFT_CONTROL_TOKEN": "token"}
         with patch.object(start_check.sys, "platform", "linux"), patch.object(start_check.ctypes, "CDLL"), \
-                patch.dict(os.environ, {"PATH": f"{self.folder}{os.pathsep}{os.environ['PATH']}"}):
-            xvfb.write_text(f'#!/bin/sh\necho $$ > "{self.folder}/pid"\neval "echo 7 >&$2"\nexec sleep 600\n')
+                patch.dict(os.environ, {**env, "PATH": f"{self.folder}{os.pathsep}{os.environ['PATH']}", "APPLE_PASSWORD": "secret"}):
+            xvfb.write_text(
+                '#!/bin/sh\n'
+                'test -z "${APPLE_PASSWORD+x}${VECTORCRAFT_CONTROL_TOKEN+x}${VECTORCRAFT_CONFIG_DIR+x}" || '
+                '{ echo "unexpected environment variable" >&2; exit 1; }\n'
+                f'echo $$ > "{self.folder}/pid"\neval "echo 7 >&$2"\nexec sleep 600\n')
             xvfb.chmod(0o755)
+            expected = dict(env, DISPLAY=":7", XDG_RUNTIME_DIR=str(self.folder / "runtime"), LIBGL_ALWAYS_SOFTWARE="1")
             with DISPLAY(self.folder, env):
-                self.assertEqual(env, {"DISPLAY": ":7", "XDG_RUNTIME_DIR": str(self.folder / "runtime"), "LIBGL_ALWAYS_SOFTWARE": "1"})
+                self.assertEqual(env, expected)
                 pid = int((self.folder / "pid").read_text())
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
@@ -176,7 +187,7 @@ class StartCheck(unittest.TestCase):
                 patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             start_check.main()
-            self.assertRegex(output.getvalue(), "^::warning::skipped the start check of .*Xvfb and libXcursor")
+            self.assertRegex(output.getvalue(), "^::warning::skipped the start check of .*Xvfb and libX11-xcb")
             start_check.sys.argv += ["--save-settings", str(self.folder / "saved.toml")]
             with self.assertRaisesRegex(SystemExit, "no settings saved: Xvfb"):
                 start_check.main()

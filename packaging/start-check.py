@@ -30,8 +30,8 @@ import tempfile
 import time
 
 SETTINGS = Path(__file__).resolve().with_name("start-check-config.toml")
-# The libraries that the app loads for an X11 window. Its packages do not require them.
-WINDOW_LIBRARIES = ("libXcursor.so.1", "libxkbcommon-x11.so.0")
+# See X11_LIBS in apps/vectorcraft/src/xwayland.rs. The loader also checks their dependencies.
+WINDOW_LIBRARIES = ("libX11-xcb.so.1", "libXcursor.so.1", "libXi.so.6", "libxkbcommon-x11.so.0")
 DOCUMENT = "start-check.svg"
 DRAWING = ('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="140">'
            '<rect x="20" y="20" width="160" height="100" rx="12" fill="#2463eb"/>'
@@ -41,6 +41,7 @@ DISPLAY_SECONDS = 60
 START_SECONDS = 180
 OPEN_SECONDS = 90
 KEEP_OPEN_SECONDS = 10
+INSPECT_RETRY_SECONDS = 30
 QUIT_SECONDS = 60
 # How long an app that closed the channel takes to end.
 END_SECONDS = 10
@@ -81,9 +82,9 @@ class Channel:
             self.stream.close()
         self.socket.close()
 
-    def request(self, method, **params):
+    def request(self, method, *, retry_seconds=None, **params):
         """The app's result. A request that no frame took is dropped unrun after a moment, so it is sent again."""
-        deadline = time.monotonic() + START_SECONDS
+        deadline = time.monotonic() + (START_SECONDS if retry_seconds is None else retry_seconds)
         while True:
             reply = self.exchange(method, params)
             if reply.get("ok") is True:
@@ -173,10 +174,10 @@ def exercise(app, port, token, document, saved):
         for second in range(1, KEEP_OPEN_SECONDS + 1):
             time.sleep(1)
             when = f"{second} s after a document opened"
-            if document.name not in titles(ask(app, channel, "ui.inspect", when)):
+            if document.name not in titles(ask(app, channel, "ui.inspect", when, retry_seconds=INSPECT_RETRY_SECONDS)):
                 raise Failed(f"the document was gone {when}")
         # The reply can be lost when the app ends at once.
-        with contextlib.suppress(OSError, ValueError):
+        with contextlib.suppress(OSError):
             channel.request("app.quit")
     finally:
         channel.close()
@@ -188,8 +189,12 @@ def exercise(app, port, token, document, saved):
         raise Failed(f"the app quit with an error ({ending(code)})")
 
 
+def filtered_environment():
+    return {name: value for name, value in os.environ.items() if name.upper() in KEPT or name.startswith("LC_")}
+
+
 def app_environment(folder, token):
-    env = {name: value for name, value in os.environ.items() if name.upper() in KEPT or name.startswith("LC_")}
+    env = filtered_environment()
     env.update(VECTORCRAFT_CONFIG_DIR=str(folder / "settings"), VECTORCRAFT_CONTROL_TOKEN=token)
     return env
 
@@ -213,7 +218,7 @@ def display(folder, env):
     read, write = os.pipe()
     with (folder / "xvfb.log").open("wb") as log:
         server = subprocess.Popen(["Xvfb", "-displayfd", str(write), "-screen", "0", "1440x900x24", "-nolisten", "tcp"],
-                                  stdout=log, stderr=log, pass_fds=[write])
+                                  stdout=log, stderr=log, pass_fds=[write], env=filtered_environment())
     os.close(write)
     try:
         with os.fdopen(read) as numbers:

@@ -105,20 +105,23 @@ The build option is in
 
 At their end, `packaging/windows/package.ps1`, `packaging/macos/package.sh` and
 `packaging/linux/package.sh` run `packaging/start-check.py` on the app they packaged, when the machine
-can run that architecture. They do not install the packages first. The app starts in a settings folder of its own that holds
-`packaging/start-check-config.toml`, the settings VectorCraft 0.27.0 saved, and without
-`VECTORCRAFT_NO_PREFS`. The check opens a document over the control channel, waits until the app has
-answered for 10 more seconds, and quits it. The packaging fails when the app ends before that, does
-not read the settings, does not answer or quits with an error; the message names the moment and the
-exit code and shows the end of the app's output. Signing secrets are not passed to the app.
+can run that architecture. They do not install the packages first. The app starts in a settings folder
+of its own that holds `packaging/start-check-config.toml`, the settings VectorCraft 0.27.0 saved, and
+without `VECTORCRAFT_NO_PREFS`. The check opens a document over the control channel, waits until the app has
+answered for 10 more seconds, and quits it. After the document opens, each inspection can retry for
+up to 30 seconds while waiting for the window to draw. The packaging fails if the app ends early,
+fails to read the settings, stops answering, or quits with an error. The message names the moment
+and the exit code and shows the end of the app's output. Signing secrets are not passed to the app.
 
 - Windows: the check starts `vectorcraft.exe` from the folder in the portable zip. It needs `python`.
-  Without it the check is skipped, and on GitHub Actions the packaging fails. A start that a graphics
-  adapter fails counts as ended, because the app then starts again as another process.
+  If `python --version` cannot run successfully, the check is skipped, and on GitHub Actions the
+  packaging fails. A start that a graphics adapter fails counts as ended, because the app then
+  starts again as another process.
 - macOS: the check starts the signed `VectorCraft.app`. An Intel build on an Apple silicon Mac needs Rosetta.
 - Linux: the check starts the program of the deb, rpm and tar.gz, and the AppImage's `AppRun`, on an
-  Xvfb display with software rendering. Without Xvfb, `libXcursor.so.1` or `libxkbcommon-x11.so.0`
-  the check is skipped with a warning.
+  Xvfb display with software rendering. The check is skipped with a warning if Xvfb or any of
+  `libX11-xcb.so.1`, `libXcursor.so.1`, `libXi.so.6`, and `libxkbcommon-x11.so.0` is missing.
+  Xvfb also runs with a filtered environment that excludes signing secrets.
 
 A nightly build has no control channel, so the check does not run for it. The daily dry run of
 `release.yml` runs it for Windows and Linux on the same branch.

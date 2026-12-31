@@ -262,7 +262,14 @@ $HostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.
 if ($Arch -ne 'arm64' -or $HostArch -eq 'arm64') {
   Invoke-Native 'vectorcraft-cli --version' { & (Join-Path $Stage 'vectorcraft-cli.exe') --version }
   # Start the app from the folder in the portable zip, open a document and check that it keeps running.
-  if (Get-Command python -ErrorAction SilentlyContinue) {
+  # Without Python, `python` is either unknown or the Microsoft Store's alias, which ends with an error.
+  try {
+    python --version *> $null
+    $HasPython = $LASTEXITCODE -eq 0
+  } catch {
+    $HasPython = $false
+  }
+  if ($HasPython) {
     Invoke-Native 'start check' { python (Join-Path $Root 'packaging\start-check.py') (Join-Path $Portable 'vectorcraft.exe') }
   } elseif ($env:GITHUB_ACTIONS) {
     throw 'the start check needs Python'
