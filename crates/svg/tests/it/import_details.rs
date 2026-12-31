@@ -2125,6 +2125,48 @@ fn entities_repeated_in_element_content_are_refused_and_namespace_entities_impor
     assert_eq!(art(&d).len(), 1, "the rectangle");
 }
 
+/// Synthetic example from #16887, with the label inside a translated group.
+#[test]
+fn foreign_object_label_is_editable_multiline_text() {
+    let input = r##"<svg xmlns="http://www.w3.org/2000/svg" width="220" height="100" viewBox="0 0 220 100">
+  <rect x="10" y="10" width="200" height="80" fill="#cde"/>
+  <g transform="translate(30 28)">
+    <foreignObject width="160" height="44">
+      <div xmlns="http://www.w3.org/1999/xhtml" style="text-align:center">
+        <span><p style="margin:0">Check input<br/>Try again</p></span>
+      </div>
+    </foreignObject>
+  </g>
+</svg>"##;
+    let (doc, warnings) = import_with(input, &ImportOptions::default()).unwrap();
+    let labels = texts(&doc);
+    assert_eq!(labels.len(), 1, "{warnings:?}");
+    let t = labels[0];
+    assert_eq!(t.plain_text(), "Check input\nTry again");
+    assert_eq!(t.para.justify, vectorcraft_doc::Justify::Center);
+    assert_frame(t, Rect::new(30.0, 28.0, 190.0, 72.0));
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    assert_eq!(layout.lines.len(), 2);
+    assert!(!layout.overflow);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+fn texts(d: &Document) -> Vec<&vectorcraft_doc::TextObject> {
+    art(d)
+        .into_iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Text(t) => Some(t.as_ref()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_frame(t: &vectorcraft_doc::TextObject, expected: Rect) {
+    let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("expected area text") };
+    let bounds = t.xf.transform_rect_bbox(frame.bounds().unwrap());
+    assert!(bounds.origin().distance(expected.origin()) < 1e-5 && (bounds.size() - expected.size()).to_vec2().hypot() < 1e-5, "{bounds:?}");
+}
+
 /// The warnings about `<foreignObject>`s that importing `body` gives.
 fn foreign_notes(body: &str) -> Vec<String> {
     let (_, w) = import_with(&svg(body), &ImportOptions::default()).unwrap();
@@ -2138,11 +2180,88 @@ fn foreign(attributes: &str, html: &str) -> String {
 
 const LABEL: &str = r#"<div xmlns="http://www.w3.org/1999/xhtml">Label</div>"#;
 
+/// A diagram can use a narrower font than the one available when opening it.
+#[test]
+fn a_narrow_nowrap_label_still_draws_its_text() {
+    let label = |width: f64| {
+        let input = svg(&format!(
+            r#"<foreignObject width="{width}" height="22">
+          <div xmlns="http://www.w3.org/1999/xhtml" style="white-space:nowrap;font-size:16px">W</div>
+        </foreignObject>"#
+        ));
+        let (doc, _) = import_with_report(&input).unwrap();
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), texts(&doc)[0])
+    };
+    let wide = label(100.0);
+    let narrow = label(wide.glyphs[0].advance * 0.8);
+    assert_eq!(narrow.glyphs.len(), 1);
+    assert!(!narrow.overflow);
+}
+
+#[test]
+fn foreign_object_keeps_the_frame_and_styles_through_nested_transforms() {
+    let input = svg(r##"<g transform="translate(5 8)" font-size="12">
+      <g transform="scale(2)"><foreignObject x="3" y="4" width="70" height="48" transform="translate(2 1)">
+        <div xmlns="http://www.w3.org/1999/xhtml" style="text-align:right;color:#123456">
+          <p>One <span style="font-weight:bold;font-size:14px">two</span></p>
+          <p>Three<br/><br/>four</p>
+        </div>
+      </foreignObject></g></g>"##);
+    let (doc, warnings) = import_with_report(&input).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let labels = texts(&doc);
+    assert_eq!(labels.len(), 1);
+    let t = labels[0];
+    assert_eq!(t.plain_text(), "One two\nThree\n\nfour");
+    assert_frame(t, Rect::new(15.0, 18.0, 155.0, 114.0));
+    assert_eq!(t.para.justify, vectorcraft_doc::Justify::Right);
+    let bold = &t.runs.iter().find(|r| r.text.contains("two")).unwrap().style;
+    assert!(bold.font_style.to_ascii_lowercase().contains("bold"));
+    assert!((bold.size * t.xf.determinant().abs().sqrt() - 28.0).abs() < 1e-5);
+    assert_eq!(bold.fill, vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(0x12, 0x34, 0x56)));
+}
+
+#[test]
+fn foreign_object_imports_only_visible_text_without_a_drawn_fallback() {
+    let label = foreign("", LABEL);
+    let visible = foreign(
+        "",
+        r#"<div xmlns="http://www.w3.org/1999/xhtml">A<span hidden="">x</span><span style="display:none">y</span><span style="visibility:hidden">z</span>B</div>"#,
+    );
+    let html = foreign(r#"requiredExtensions="http://www.w3.org/1999/xhtml""#, LABEL);
+    let input = svg(&format!(
+        r#"
+        <g display="none">{label}</g><g opacity="0">{label}</g><g visibility="hidden">{label}</g>
+        <defs>{label}</defs>{visible}
+        <switch>{label}<text y="20">Fallback</text></switch>
+        <switch>{html}<rect width="8" height="8"/></switch>
+        <switch>{html}<text y="20" visibility="hidden">Nothing</text></switch>"#
+    ));
+    let (doc, warnings) = import_with_report(&input).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(texts(&doc).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["AB", "Fallback", "Label"]);
+}
+
+#[test]
+fn foreign_object_leaves_mixed_content_out_without_reading_links() {
+    let mixed = foreign("", r#"<div xmlns="http://www.w3.org/1999/xhtml">Partial<img src="x.png"/><script>bad()</script></div>"#);
+    let embedded = foreign("", r#"<svg><image href="x.png" width="10" height="10"/></svg>"#);
+    let input = svg(&format!("{mixed}{}{embedded}", foreign("", LABEL)));
+    let refuse = |_: &str| panic!("foreign content must never read a file");
+    let (doc, warnings) = import_with(&input, &ImportOptions { folder: Some("."), file: None, read: Some(&refuse) }).unwrap();
+    assert_eq!(texts(&doc).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Label"]);
+    assert!(warnings.iter().any(|w| w.starts_with("2 objects") && w.contains("foreignObject")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("inline scripts")), "{warnings:?}");
+    assert!(import_within(&svg(&foreign("", LABEL)), &ImportOptions::default(), 0).is_err());
+}
+
 /// #14054: HTML content that a browser shows and import leaves out is counted in a warning.
 #[test]
 fn html_content_left_out_is_reported() {
     let div = |style: &str| foreign("", &format!(r#"<div xmlns="http://www.w3.org/1999/xhtml" style="{style}"/>"#));
-    let label = foreign("", LABEL);
+    // Keep exercising the omission cases with a control, now that plain labels import.
+    let control = r#"<div xmlns="http://www.w3.org/1999/xhtml"><button>Label</button></div>"#;
+    let label = foreign("", control);
     let cases = [
         (label.clone(), 1),
         (format!("<g>{label}</g>{label}"), 2),
@@ -2155,7 +2274,7 @@ fn html_content_left_out_is_reported() {
         (div("border-top-style:dashed"), 1),
         (div("border-style:solid;border-width:0 5px 9px;border-color:transparent transparent red"), 1),
         // `fill` is for SVG only.
-        (foreign("", r#"<div xmlns="http://www.w3.org/1999/xhtml" style="fill:none">Label</div>"#), 1),
+        (foreign("", r#"<div xmlns="http://www.w3.org/1999/xhtml" style="fill:none"><button>Label</button></div>"#), 1),
         (div("position:absolute;inset:0;background:red"), 1),
         (div("box-shadow:0 0 4px rgba(0,0,0,0), 0 4px 8px red"), 1),
         // The box is as tall as the one in it.
@@ -2175,7 +2294,7 @@ fn html_content_left_out_is_reported() {
         (format!(r##"<symbol id="s">{label}</symbol><use href="#s"/><use href="#s" y="50"/>"##), 1),
         // A `<switch>` with nothing else, or nothing else that shows.
         (format!("<switch>{label}</switch>"), 1),
-        (format!("<switch>{}<g/></switch>", foreign(r#"requiredExtensions="http://www.w3.org/1999/xhtml""#, LABEL)), 1),
+        (format!("<switch>{}<g/></switch>", foreign(r#"requiredExtensions="http://www.w3.org/1999/xhtml""#, control)), 1),
         (format!(r#"<switch>{label}<text x="20" y="50" visibility="hidden">Label</text></switch>"#), 1),
         (format!(r#"<switch>{label}<g display="none"><text x="20" y="50">Label</text></g></switch>"#), 1),
         // Other art that usvg leaves out, or that draws nothing.

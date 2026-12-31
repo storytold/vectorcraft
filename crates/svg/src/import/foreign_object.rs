@@ -1,4 +1,4 @@
-//! The `<foreignObject>`s import leaves out. usvg doesn't read them, so the HTML in them (the labels
+//! The `<foreignObject>`s the text importer should try. usvg doesn't read them, so the HTML in them (the labels
 //! of many diagram tools) would be missing without a word (#14054). Only those a browser would show
 //! something of count: not one that is hidden or empty, or that stands in a `<switch>` whose other
 //! art import draws in its place. Where that is hard to tell, it counts.
@@ -65,11 +65,22 @@ fn visit() {
 /// The warning about the `<foreignObject>`s of `xml` that a browser shows and import leaves out;
 /// `None` when there are none.
 pub(super) fn note(xml: &roxmltree::Document) -> Option<String> {
+    warning(shown(xml).into_iter().filter(|v| *v).count())
+}
+
+/// Which objects need text or a warning, in document order. The prepass can change node ids
+/// and reveal hidden groups, so decide visibility before it runs.
+pub(super) fn shown(xml: &roxmltree::Document) -> Vec<bool> {
     if !xml.descendants().any(is_foreign) {
-        return None;
+        return vec![];
     }
     let shown = Shown { measure: Measure::new(xml), drawn: RefCell::default() };
-    match shown.foreign_objects(xml.root_element()) {
+    let found = shown.foreign_objects(xml.root_element());
+    xml.descendants().filter(|n| is_foreign(*n)).map(|n| found.contains(&n.id())).collect()
+}
+
+pub(super) fn warning(count: usize) -> Option<String> {
+    match count {
         0 => None,
         1 => Some("1 object with HTML content (foreignObject) was left out".into()),
         n => Some(format!("{n} objects with HTML content (foreignObject) were left out")),
@@ -82,7 +93,7 @@ pub(super) fn is_foreign(n: XNode) -> bool {
 }
 
 /// Is `v` an opacity of nothing?
-fn is_clear(v: &str) -> bool {
+pub(super) fn is_clear(v: &str) -> bool {
     v.trim().trim_end_matches('%').parse::<f64>().is_ok_and(|o| o <= 0.0)
 }
 
@@ -107,9 +118,9 @@ struct Shown<'a, 'i> {
 }
 
 impl<'a, 'i> Shown<'a, 'i> {
-    /// How many `<foreignObject>`s that import doesn't replace a browser shows, from `root` down.
+    /// The `<foreignObject>`s that import doesn't replace and a browser shows, from `root` down.
     /// Each element is looked at once for each [`Place`] it has, however many `<use>`s show it.
-    fn foreign_objects(&self, root: XNode<'a, 'i>) -> usize {
+    fn foreign_objects(&self, root: XNode<'a, 'i>) -> HashSet<roxmltree::NodeId> {
         let mut found = HashSet::new();
         let mut seen = HashSet::new();
         let mut todo = vec![(root, ROOT)];
@@ -139,7 +150,7 @@ impl<'a, 'i> Shown<'a, 'i> {
                 _ => {}
             }
         }
-        found.len()
+        found
     }
 
     /// The element `<use>` `u` shows: the one usvg copies, or a `<foreignObject>`.

@@ -708,14 +708,15 @@ pub(super) fn prepare<'s>(
     xml: &roxmltree::Document,
     original_xml: Option<&roxmltree::Document>,
     dpi: f64,
+    foreign: &[bool],
     warnings: &mut Vec<String>,
 ) -> (Cow<'s, str>, TextSlots) {
     let mut found = vec![];
-    let mut made = replaced(svg, xml, original_xml, dpi, true, &mut found);
+    let mut made = replaced(svg, xml, original_xml, dpi, foreign, true, &mut found);
     // The copies can take an SVG past the limits on what usvg makes of it: it opens without them.
     if made.1.has_copies && !is_within_limits(&made.0) {
         found = vec![copies::LIMIT.to_string()];
-        made = replaced(svg, xml, original_xml, dpi, false, &mut found);
+        made = replaced(svg, xml, original_xml, dpi, foreign, false, &mut found);
     }
     warnings.append(&mut found);
     made
@@ -750,6 +751,7 @@ fn replaced<'s>(
     xml: &roxmltree::Document,
     original_xml: Option<&roxmltree::Document>,
     dpi: f64,
+    foreign: &[bool],
     copying: bool,
     warnings: &mut Vec<String>,
 ) -> (Cow<'s, str>, TextSlots) {
@@ -807,11 +809,16 @@ fn replaced<'s>(
         slots.texts.push(text);
         inst.paints.push(paints);
     }
+    if !slots.texts.is_empty() {
+        clip_uses(svg, xml, style_xml, &cx, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
+        copies::text_uses(svg, xml, style_xml, &cx, copying, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
+    }
+    if foreign.contains(&true) {
+        warnings.extend(labels::replace(svg, xml, style_xml, &cx, foreign, &mut slots, &mut edits));
+    }
     if slots.texts.is_empty() {
         return (Cow::Borrowed(svg), slots);
     }
-    clip_uses(svg, xml, style_xml, &cx, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
-    copies::text_uses(svg, xml, style_xml, &cx, copying, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
     quote_for_entities(svg, &mut edits);
     (Cow::Owned(edited(svg, 0..svg.len(), edits)), slots)
 }
@@ -1270,7 +1277,11 @@ fn placeholder(
     if let Some(id) = t.attribute("id").filter(|_| with_id) {
         let _ = write!(out, " id=\"{}\"", xml_escape(id));
     }
-    conditions(out, t);
+    // The browser conditions have already been checked for an XHTML label. Its native
+    // replacement no longer needs the XHTML extension.
+    if !super::foreign_object::is_foreign(t) {
+        conditions(out, t);
+    }
     // The text's own non-inherited properties, overriding any rule that matches the `<g>`. The
     // transform too: a `transform` declaration in a rule or `style` beats the attribute.
     let transform = own_transform(css, style_t);
@@ -3428,5 +3439,6 @@ fn assemble(cells: &[Cell], breaks: &[Break]) -> (Runs, Vec<usize>) {
 }
 
 mod copies;
+mod labels;
 #[cfg(test)]
 mod tests;

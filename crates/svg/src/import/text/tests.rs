@@ -7,7 +7,7 @@ fn prepared(body: &str) -> (usize, u64, Vec<String>) {
     let xml = roxmltree::Document::parse(&svg).unwrap();
     let mut warnings = vec![];
     let before = TEXT_PATH_READS.get();
-    let (_, slots) = prepare(&svg, &xml, None, 96.0, &mut warnings);
+    let (_, slots) = prepare(&svg, &xml, None, 96.0, &[], &mut warnings);
     (slots.texts.len(), TEXT_PATH_READS.get() - before, warnings)
 }
 
@@ -174,7 +174,7 @@ fn copies_of_groups_with_text_stay_within_the_limits() {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"#);
         let xml = roxmltree::Document::parse(&svg).unwrap();
         let mut warnings = vec![];
-        let (src, slots) = prepare(&svg, &xml, None, 96.0, &mut warnings);
+        let (src, slots) = prepare(&svg, &xml, None, 96.0, &[], &mut warnings);
         (src.len() - svg.len(), slots.has_copies, warnings.iter().any(|w| w == copies::LIMIT))
     };
     let uses: String = (101..=140).map(|i| format!(r##"<use href="#g" font-size="{i}"/>"##)).collect();
@@ -203,7 +203,7 @@ fn uses_in_definitions_that_show_pass_their_properties_on() {
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><defs><g id="g"><text y="9">x</text></g></defs>{body}</svg>"##
         );
         let xml = roxmltree::Document::parse(&svg).unwrap();
-        prepare(&svg, &xml, None, 96.0, &mut vec![]).1.has_copies
+        prepare(&svg, &xml, None, 96.0, &[], &mut vec![]).1.has_copies
     };
     let shows = r##"<use href="#g" font-size="30"/>"##;
     let mask = format!(r#"<mask id="m">{shows}</mask>"#);
@@ -282,7 +282,7 @@ fn languages(body: &str) -> (Vec<Vec<Option<String>>>, u64) {
     let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"#);
     let xml = roxmltree::Document::parse(&svg).unwrap();
     let before = LANGUAGE_READS.get();
-    let (_, slots) = prepare(&svg, &xml, None, 96.0, &mut vec![]);
+    let (_, slots) = prepare(&svg, &xml, None, 96.0, &[], &mut vec![]);
     let runs = slots.texts.iter().map(|t| t.obj.runs.iter().map(|r| r.style.language.clone()).collect()).collect();
     (runs, LANGUAGE_READS.get() - before)
 }
@@ -319,7 +319,7 @@ fn id_walks(body: &str) -> u64 {
     let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"#);
     let xml = roxmltree::Document::parse(&svg).unwrap();
     let before = ID_WALKS.get();
-    prepare(&svg, &xml, None, 96.0, &mut vec![]);
+    prepare(&svg, &xml, None, 96.0, &[], &mut vec![]);
     ID_WALKS.get() - before
 }
 

@@ -73,6 +73,15 @@ pub fn svg_patterns(n: usize) -> Vec<u8> {
     svg(&format!("<defs>{patterns}</defs>{rects}"))
 }
 
+/// A diagram with `n` editable two-line labels.
+pub fn svg_html_labels(n: usize) -> Vec<u8> {
+    svg(&list(n, |i| {
+        format!(
+            r#"<foreignObject width="100" height="40"><div xmlns="http://www.w3.org/1999/xhtml"><span>{i}</span><br/>Label</div></foreignObject>"#
+        )
+    }))
+}
+
 /// One text object of `n` spans, each with its own size.
 pub fn svg_text_spans(n: usize) -> Vec<u8> {
     svg(&format!("<text y=\"20\">{}</text>", list(n, |i| format!("<tspan font-size=\"{}\">ab</tspan>", 5 + i % 7))))
