@@ -1508,6 +1508,7 @@ impl<'a> Reader<'a> {
         sub.type_cut_work = self.type_cut_work;
         (sub.member_looks.left, sub.member_looks.paint_left) = (self.member_looks.left, self.member_looks.paint_left);
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
+        self.placed_images.hold(std::mem::take(&mut self.doc.images));
         std::mem::swap(&mut sub.placed_images, &mut self.placed_images);
         std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
         sub.straight_previews = self.straight_previews;
@@ -1564,6 +1565,7 @@ impl<'a> Reader<'a> {
         (self.member_looks.left, self.member_looks.paint_left) = (sub.member_looks.left, sub.member_looks.paint_left);
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
         std::mem::swap(&mut sub.placed_images, &mut self.placed_images);
+        self.doc.images = self.placed_images.give_back();
         std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
     }
 
@@ -2436,6 +2438,30 @@ mod tests {
             let warned = reader.warnings.iter().any(|w| w.starts_with(super::super::types::NON_NATIVE_ART_UNREAD));
             assert_eq!(warned, !kept, "{:?}", reader.warnings);
             assert_eq!(reader.placed_images.bytes > 0, kept);
+        }
+    }
+
+    /// A placed PDF in a pattern whose image a symbol already keeps needs no more memory and is kept. One with
+    /// another image is left out.
+    #[test]
+    fn a_placed_pdf_in_a_pattern_reuses_the_image_of_a_symbol() {
+        use crate::import::ai::tests::{placed_pdf, tiny_pdf};
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+        let pdf = |samples: &str| tiny_pdf(10.0, &format!("q 4 0 0 6 1 2 cm BI /W 2 /H 1 /BPC 8 /CS /RGB /F /AHx ID {samples}> EI Q"));
+        let (first, second) = (pdf("FF000000FF00"), pdf("0000FFFF0000"));
+        let mut reader = Reader::new(b"");
+        reader.placed_images.free_of_checks = 0;
+        reader.template = Some([100.5, 50.5, 100.5, 50.5]);
+        reader.define_symbol(symbol_section("Mark", &placed_pdf(&first, -8104.0, 8257.0)).as_bytes());
+        reader.template = None;
+        assert_eq!((reader.doc.symbols.len(), reader.doc.images.len(), reader.placed_images.bytes), (1, 1, 0));
+        for (name, pdf, without) in [("Same", &first, false), ("Other", &second, true)] {
+            let art = format!("0 A\n0 Xw\n0 Ae\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n{}", placed_pdf(pdf, 0.0, 30.0));
+            let section = format!("({name}) 0 0 20 20\n{art}E\n");
+            with_free(Some(SPARE_MEMORY - 1), None, || reader.define_pattern(section.as_bytes()));
+            let left_out = reader.warnings.iter().any(|w| w.starts_with(super::super::types::NON_NATIVE_ART_UNREAD));
+            assert_eq!(left_out, without, "{name}: {:?}", reader.warnings);
+            assert_eq!((reader.doc.images.len(), reader.placed_images.bytes), (1, 0), "{name}");
         }
     }
 
