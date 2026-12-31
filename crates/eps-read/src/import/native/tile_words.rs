@@ -12,21 +12,39 @@ use super::compare::{non_printing_in, on_page};
 use super::slots::{MAX_PAIRS, OUTLINE_REACH};
 use super::{Affine, Arc, Document, Node, NodeKind, Rect};
 
-/// How much [`TilePlaces`] looks at: the objects passed, those in symbols once for each instance, and
-/// the size of those that a pattern paints.
+/// How much [`TilePlaces`] looks at: the objects passed with their paints, effects and runs of type
+/// ([`cost_of`]), those in symbols once for each instance, and the size of the clipping paths and of
+/// the objects that a pattern paints.
 const MAX_TILE_SEARCH: usize = 4_000_000;
+
+/// The bytes of a name or a word that count as much as an object in a limit.
+const BYTES_AS_ONE: usize = 64;
 
 /// The most that text of the page is higher or wider than the type of a tile that draws it, as a
 /// multiple: their fonts can differ.
 const MAX_LARGER: f64 = 1.5;
 
-/// The most positions of a tile looked at around the middle of a text of the page.
+/// The most positions of a tile looked at for a text of the page.
 const MAX_REPEATS: f64 = 10_000.0;
 
 /// Type that shows in a tile: its words ([`whole_words`]) and its box in the tile's art.
 struct TileText {
     words: HashSet<String>,
     bounds: Rect,
+    /// The type's space → the tile's art.
+    xf: Affine,
+    /// Its lines run down.
+    vertical: bool,
+}
+
+impl TileText {
+    /// Do the lines of this type run across the page, rather than up or down it, where `at` places the
+    /// pattern?
+    fn runs_across(&self, at: Affine) -> bool {
+        let [a, b, c, d, ..] = (at * self.xf).as_coeffs();
+        let (x, y) = if self.vertical { (c, d) } else { (a, b) };
+        x.abs() >= y.abs()
+    }
 }
 
 /// A pattern whose tile has type that shows.
@@ -88,8 +106,8 @@ struct TilePlaces<'a> {
 
 impl<'a> TilePlaces<'a> {
     /// The places on `doc`'s layers, on a page that draws the layers that don't print where
-    /// `non_printing`; `None` when no tile has type that shows.
-    fn of(doc: &'a Document, non_printing: bool) -> Option<Self> {
+    /// `non_printing`, found by looking at `left` at most; `None` when no tile has type that shows.
+    fn of(doc: &'a Document, non_printing: bool, left: usize) -> Option<Self> {
         // Paints name the first of the patterns with one name.
         let named: HashMap<&str, &PatternDef> = doc.patterns.iter().rev().map(|p| (p.name.as_str(), p)).collect();
         let tiles: HashMap<&str, Tile<'_>> = named.into_iter().filter_map(|(name, p)| Some((name, Tile::of(p)?))).collect();
@@ -100,7 +118,7 @@ impl<'a> TilePlaces<'a> {
         for s in &doc.symbols {
             symbols.entry(s.name.as_str()).or_insert(&*s.art);
         }
-        let mut found = Self { tiles, symbols, boxes: doc.symbol_boxes(), places: vec![], left: MAX_TILE_SEARCH };
+        let mut found = Self { tiles, symbols, boxes: doc.symbol_boxes(), places: vec![], left };
         for l in &doc.layers {
             found.look(l, Affine::IDENTITY, (non_printing, None), 0);
         }
@@ -111,23 +129,27 @@ impl<'a> TilePlaces<'a> {
     /// art `n` is in, `non_printing` follows [`on_page`], and `clip` is the box that the clips around `n`
     /// have in common in the document. The art of a symbol that `n` gives other paints isn't looked at.
     fn look(&mut self, n: &'a Node, at: Affine, (non_printing, clip): (bool, Option<Rect>), depth: usize) {
-        if depth > MAX_PLACED_DEPTH || self.left == 0 || !on_page(n, non_printing) || !draws(n) {
+        if depth > MAX_PLACED_DEPTH || self.left == 0 || !spend(&mut self.left, cost_of(n)) || !on_page(n, non_printing) || !draws(n) {
             return;
         }
-        self.left -= 1;
         let cut = |b: Rect| {
             let b = at.transform_rect_bbox(b);
             clip.map_or(b, |clip| clip.intersect(b))
         };
         let painting = self.painting(n);
         if !painting.is_empty() {
-            self.left = self.left.saturating_sub(painting.len().saturating_add(art_size(n)));
+            if !spend(&mut self.left, painting.len().saturating_add(art_size(n))) {
+                return;
+            }
             if let Some(bounds) = n.visual_bounds_with(&self.boxes).map(cut).filter(|b| !b.is_zero_area()) {
                 self.places.extend(painting.into_iter().map(|(pattern, xf)| Place { bounds, pattern, at: at * xf }));
             }
         }
         let inside = match n.clipping_path() {
             Some(path) => {
+                if !spend(&mut self.left, art_size(path)) {
+                    return;
+                }
                 let Some(own) = path.geometric_bounds() else { return };
                 Some(cut(own))
             }
@@ -163,7 +185,7 @@ impl<'a> TilePlaces<'a> {
             }
             NodeKind::Text(t) => {
                 drawn_paints(&n.appearance).for_each(|p| add(p, Affine::IDENTITY));
-                if let Some(path) = t.type_path_paint.as_deref() {
+                if let Some(path) = t.type_path_appearance() {
                     drawn_paints(path).for_each(|p| add(p, Affine::IDENTITY));
                 }
                 // The characters' patterns are placed in the type's own space.
@@ -179,59 +201,132 @@ impl<'a> TilePlaces<'a> {
         found
     }
 
-    /// Does a pattern draw page text with the words `words` and the box `b`: is a repeat of type in its
-    /// tile that has every one of them there, on the object it paints? `false` once `work`, the
-    /// comparisons left, runs out.
+    /// Does a pattern draw page text with the words `words` and the box `b` on the object it paints, as one
+    /// repeat of type in its tile ([`drawn_alone`]) or as several on a line ([`drawn_together`])?
+    /// `false` once `work`, the comparisons left, runs out.
     fn draws(&self, words: &[String], b: Rect, work: &mut usize) -> bool {
-        let middle = Rect::from_center_size(b.center(), (0.0, 0.0)).inflate(OUTLINE_REACH, OUTLINE_REACH);
-        let mut spend = |cost: usize| match work.checked_sub(cost) {
-            Some(left) => {
-                *work = left;
-                true
-            }
-            None => {
-                *work = 0;
-                false
-            }
-        };
+        let compared = words.iter().map(|w| bytes_cost(w)).fold(0, usize::saturating_add);
         for place in &self.places {
-            if !spend(1) {
+            if !spend(work, 1) {
                 return false;
             }
             if place.bounds.intersect(b).is_zero_area() {
                 continue;
             }
             let Some(tile) = self.tiles.get(place.pattern) else { continue };
-            if !spend(words.len().saturating_mul(tile.texts.len())) {
+            if !spend(work, compared.saturating_mul(tile.texts.len())) {
                 return false;
             }
-            let texts: Vec<Rect> = tile.texts.iter().filter(|t| words.iter().all(|w| t.words.contains(w))).map(|t| t.bounds).collect();
-            if texts.is_empty() {
+            let texts: Vec<&TileText> = tile.texts.iter().filter(|t| words.iter().any(|w| t.words.contains(w))).collect();
+            if words.iter().any(|w| !texts.iter().any(|t| t.words.contains(w))) {
                 continue;
             }
-            let Some(cost) = tile.search_cost(place.at, middle) else { continue };
-            if !spend(cost) {
-                return false;
-            }
-            let repeats = tile.def.offsets_placed(place.at, middle);
-            if !spend(repeats.len().saturating_mul(texts.len())) {
-                return false;
-            }
-            let there = |drawn: Rect| {
-                drawn.inflate(OUTLINE_REACH, OUTLINE_REACH).contains(b.center())
-                    && b.width() <= drawn.width() * MAX_LARGER
-                    && b.height() <= drawn.height() * MAX_LARGER
-                    && !drawn.intersect(place.bounds).is_zero_area()
-            };
-            if repeats.iter().any(|o| {
-                let at = place.at * tile.def.instance_xf(*o);
-                texts.iter().any(|t| there(at.transform_rect_bbox(*t)))
-            }) {
+            if drawn_alone((tile, place), &texts, (words, b), work) || drawn_together((tile, place), &texts, (words, b), work) {
                 return true;
             }
         }
         false
     }
+}
+
+/// Is a repeat of one of `texts` that has every one of `words` where the page has them, in the box `b`,
+/// and about as large?
+fn drawn_alone(on: (&Tile<'_>, &Place<'_>), texts: &[&TileText], (words, b): (&[String], Rect), work: &mut usize) -> bool {
+    let whole: Vec<&TileText> = texts.iter().copied().filter(|t| words.iter().all(|w| t.words.contains(w))).collect();
+    let middle = Rect::from_center_size(b.center(), (0.0, 0.0)).inflate(OUTLINE_REACH, OUTLINE_REACH);
+    let mut found = false;
+    each_repeat(on, &whole, middle, work, |_, drawn| found |= about_there(b, drawn));
+    found
+}
+
+/// Do two or more repeats of `texts` whose middles are in the box `b` have every one of `words` between
+/// them, and take up about as much as `b`, which is one line of them? The page can have the repeats
+/// on a line as one text.
+fn drawn_together(on: (&Tile<'_>, &Place<'_>), texts: &[&TileText], (words, b): (&[String], Rect), work: &mut usize) -> bool {
+    let at = on.1.at;
+    // Type that runs as the first of them does makes the line, and is as thick as one repeat of it.
+    let across = texts.first().is_some_and(|t| t.runs_across(at));
+    let thickness = |r: Rect| if across { r.height() } else { r.width() };
+    let (mut joined, mut all, mut thickest) = (0_usize, None::<Rect>, 0.0_f64);
+    let mut used: Vec<Option<bool>> = texts.iter().map(|t| (t.runs_across(at) == across).then_some(false)).collect();
+    each_repeat(on, texts, b, work, |i, drawn| {
+        if let Some(Some(used)) = used.get_mut(i)
+            && b.contains(drawn.center())
+        {
+            *used = true;
+            joined += 1;
+            all = Some(all.map_or(drawn, |all| all.union(drawn)));
+            thickest = thickest.max(thickness(drawn));
+        }
+    });
+    joined > 1
+        && thickness(b) <= thickest * MAX_LARGER
+        && all.is_some_and(|all| about_there(b, all))
+        && words.iter().all(|w| texts.iter().zip(&used).any(|(t, used)| *used == Some(true) && t.words.contains(w)))
+}
+
+/// Is the middle of the page text's box `b` in `drawn`, and is `b` not much larger ([`MAX_LARGER`])?
+fn about_there(b: Rect, drawn: Rect) -> bool {
+    drawn.inflate(OUTLINE_REACH, OUTLINE_REACH).contains(b.center())
+        && b.width() <= drawn.width() * MAX_LARGER
+        && b.height() <= drawn.height() * MAX_LARGER
+}
+
+/// Calls `f` with the index and the box of each repeat of `texts`, type in the tile, that shows on the
+/// object at the place and whose tile can reach `region`. Calls it for none when `work` runs out or
+/// [`Tile::search_cost`] gives nothing.
+fn each_repeat((tile, place): (&Tile<'_>, &Place<'_>), texts: &[&TileText], region: Rect, work: &mut usize, mut f: impl FnMut(usize, Rect)) {
+    if texts.is_empty() {
+        return;
+    }
+    let Some(cost) = tile.search_cost(place.at, region) else { return };
+    if !spend(work, cost) {
+        return;
+    }
+    let repeats = tile.def.offsets_placed(place.at, region);
+    if !spend(work, repeats.len().saturating_mul(texts.len())) {
+        return;
+    }
+    for o in repeats {
+        let at = place.at * tile.def.instance_xf(o);
+        for (i, text) in texts.iter().enumerate() {
+            let drawn = at.transform_rect_bbox(text.bounds);
+            if !drawn.intersect(place.bounds).is_zero_area() {
+                f(i, drawn);
+            }
+        }
+    }
+}
+
+/// Takes `cost` off `left`. `false`, with nothing left, when it is more than that.
+fn spend(left: &mut usize, cost: usize) -> bool {
+    let rest = left.checked_sub(cost);
+    *left = rest.unwrap_or(0);
+    rest.is_some()
+}
+
+/// What reading the name or the word `text` counts in a limit.
+fn bytes_cost(text: &str) -> usize {
+    1 + text.len() / BYTES_AS_ONE
+}
+
+/// What looking at `n` counts in [`MAX_TILE_SEARCH`], without the objects in it: the object, its fills,
+/// strokes, effects and runs of type, and the names of its patterns and its symbol.
+fn cost_of(n: &Node) -> usize {
+    let paint = |p: &Paint| if let Paint::Pattern { pattern, .. } = p { bytes_cost(pattern) } else { 1 };
+    let look = |a: &Appearance| {
+        let rows = a.items.iter().map(|i| paint(i.paint()).saturating_add(i.effects().len()));
+        rows.fold(a.effects.len(), usize::saturating_add)
+    };
+    let own = match &n.kind {
+        NodeKind::Text(t) => {
+            let runs = t.runs.iter().map(|r| paint(&r.style.fill).saturating_add(paint(&r.style.stroke)));
+            runs.fold(t.type_path_paint.as_deref().map_or(0, look), usize::saturating_add)
+        }
+        NodeKind::SymbolInstance { symbol, .. } => bytes_cost(symbol),
+        _ => 0,
+    };
+    look(&n.appearance).saturating_add(own).saturating_add(1)
 }
 
 /// Does `n` show where its own settings and place say: visible, not fully transparent, without an
@@ -261,14 +356,14 @@ fn shown_texts(n: &Node, clip: Option<Rect>, depth: usize, out: &mut Vec<TileTex
     if depth > MAX_PLACED_DEPTH || !draws(n) {
         return;
     }
-    if matches!(n.kind, NodeKind::Text(_))
+    if let NodeKind::Text(t) = &n.kind
         && paint_shows(n) == Some(true)
         && let Some(bounds) = n.visual_bounds()
         && clip.is_none_or(|clip| !clip.intersect(bounds).is_zero_area())
     {
         let words: HashSet<String> = whole_words(n).into_iter().collect();
         if !words.is_empty() {
-            out.push(TileText { words, bounds });
+            out.push(TileText { words, bounds, xf: t.xf, vertical: t.vertical });
         }
     }
     let inside = match n.clipping_path() {
@@ -291,19 +386,19 @@ fn whole_words(n: &Node) -> Vec<String> {
 
 /// Takes the page's type that patterns' tiles draw on `doc`'s layers out of `objects`, the page's text
 /// objects moved there: text where an object that shows is painted with a repeat of type that has
-/// every word of the text. The rest of a text object that also has other type stays. `non_printing`
+/// every word of the text, or with several on a line that have them together. The rest of a text object that also has other type stays. `non_printing`
 /// follows [`on_page`]. Patterns in the art of brushes and in the tiles of other patterns aren't looked
 /// for. Nothing more is taken past [`MAX_PAIRS`] comparisons.
 pub(super) fn take_tile_words(objects: &mut Vec<Vec<Arc<Node>>>, doc: &Document, non_printing: bool) -> Vec<Vec<Arc<Node>>> {
-    take_within(objects, doc, non_printing, MAX_PAIRS)
+    take_within(objects, doc, non_printing, (MAX_TILE_SEARCH, MAX_PAIRS))
 }
 
-/// [`take_tile_words`] with at most `work` comparisons.
-fn take_within(objects: &mut Vec<Vec<Arc<Node>>>, doc: &Document, non_printing: bool, mut work: usize) -> Vec<Vec<Arc<Node>>> {
+/// [`take_tile_words`] that looks at `search` of the layers and does `work` comparisons at most.
+fn take_within(objects: &mut Vec<Vec<Arc<Node>>>, doc: &Document, non_printing: bool, (search, mut work): (usize, usize)) -> Vec<Vec<Arc<Node>>> {
     if objects.is_empty() {
         return vec![];
     }
-    let Some(tiles) = TilePlaces::of(doc, non_printing).filter(|t| !t.places.is_empty()) else { return vec![] };
+    let Some(tiles) = TilePlaces::of(doc, non_printing, search).filter(|t| !t.places.is_empty()) else { return vec![] };
     let mut taken = vec![];
     for object in std::mem::take(objects) {
         let (mut drawn, mut rest, mut type_left) = (vec![], vec![], false);
@@ -336,7 +431,7 @@ mod tests {
 
     use vectorcraft_color::Color;
     use vectorcraft_doc::pattern::pattern_paint;
-    use vectorcraft_doc::{CharStyle, OpacityMask, Symbol, TextObject};
+    use vectorcraft_doc::{CharStyle, Effect, OpacityMask, Symbol, SymbolOverride, TextKind, TextObject, TextRun};
 
     /// The text `spelled` in black, of `size` points, from (`x`, `y`).
     fn sized(spelled: &str, size: f64, x: f64, y: f64) -> Arc<Node> {
@@ -461,8 +556,19 @@ mod tests {
                 f.visible = false;
             }
         }
-        let changes: [(&str, Change, bool); 6] = [
+        fn warp(n: &mut Node, visible: bool) {
+            n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible });
+        }
+        fn make_guide(n: &mut Node) {
+            if let NodeKind::Path { guide, .. } = &mut n.kind {
+                *guide = true;
+            }
+        }
+        let changes: [(&str, Change, bool); _] = [
             ("as it is", |_| {}, true),
+            ("a guide", make_guide, false),
+            ("warped", |n| warp(n, true), false),
+            ("with a hidden warp", |n| warp(n, false), true),
             ("hidden", |n| n.visible = false, false),
             ("fully transparent", |n| n.opacity = 0.0, false),
             ("its fill hidden", hide_fill, false),
@@ -485,6 +591,129 @@ mod tests {
             let painted = members(&mut doc).remove(0);
             members(&mut doc).push(clipped(painted, 5.0, 85.0, right, 105.0));
             assert_eq!(taken(typed("Words", 10.0, 100.0), &doc), found, "clipped at {right}");
+        }
+    }
+
+    /// Template layers draw nothing on the page, and layers with Print off only on a page that holds them.
+    #[test]
+    fn page_text_is_a_tiles_only_on_layers_that_the_page_has() {
+        for (is_template, prints, non_printing, found) in
+            [(false, true, false, 1), (true, true, true, 0), (false, false, false, 0), (false, false, true, 1)]
+        {
+            let mut doc = plain();
+            if let NodeKind::Layer { template, printable, .. } = &mut Arc::make_mut(&mut doc.layers[0]).kind {
+                (*template, *printable) = (is_template, prints);
+            }
+            let mut left = vec![vec![typed("Words", 10.0, 100.0)]];
+            let taken = take_tile_words(&mut left, &doc, non_printing);
+            assert_eq!(taken.len(), found, "template: {is_template}, prints: {prints}, page with such layers: {non_printing}");
+        }
+    }
+
+    /// The patterns of type are placed from the type's own origin, and those of its type path from the
+    /// document's. Point type has no type path to paint.
+    #[test]
+    fn page_text_is_a_tiles_on_type_and_type_paths() {
+        type Change = fn(&mut TextObject);
+        fn style(t: &mut TextObject) -> &mut CharStyle {
+            &mut t.runs[0].style
+        }
+        fn frame(t: &mut TextObject) {
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, -40.0, 150.0, 0.0)) };
+        }
+        fn paint_path(t: &mut TextObject) {
+            t.type_path_paint = Some(Box::new(Appearance::basic(pattern_paint("Words"), Paint::None, 0.0)));
+        }
+        let changes: [(&str, Change, [bool; 2]); _] = [
+            ("nothing", frame, [false, false]),
+            (
+                "the characters' fill",
+                |t| {
+                    frame(t);
+                    style(t).fill = pattern_paint("Words");
+                },
+                [false, true],
+            ),
+            (
+                "the characters' stroke",
+                |t| {
+                    frame(t);
+                    (style(t).stroke, style(t).stroke_width) = (pattern_paint("Words"), 1.0);
+                },
+                [false, true],
+            ),
+            (
+                "the type path",
+                |t| {
+                    frame(t);
+                    paint_path(t);
+                },
+                [true, false],
+            ),
+            ("the type path of point type", paint_path, [false, false]),
+        ];
+        for (what, change, found) in changes {
+            let mut doc = plain();
+            // The type's origin is at (5, 105): the tile's words are at (15, 85) from there.
+            let mut text = TextObject::point(craft_geom::Point::new(5.0, 105.0), "WWWW", CharStyle { size: 40.0, ..Default::default() });
+            change(&mut text);
+            *members(&mut doc) = vec![Arc::new(Node::new(NodeId(906), NodeKind::Text(Box::new(text))))];
+            assert_eq!([(10.0, 100.0), (15.0, 85.0)].map(|(x, y)| taken(typed("Words", x, y), &doc)), found, "{what}");
+        }
+    }
+
+    /// A tile that repeats along a line can be several texts of the page, or one with the words of some
+    /// of the repeats, or of several texts of the tile.
+    #[test]
+    fn repeats_on_a_line_are_the_tiles_apart_and_as_one_text() {
+        let width = |spelled: &str| typed(spelled, 0.0, 0.0).visual_bounds().unwrap().width();
+        // As far from each other as the words of one text.
+        let step = width("Words Words") - width("Words");
+        let repeated = |art: Vec<Arc<Node>>, across: f64| {
+            let mut doc = tiled(art, &|_| {});
+            doc.patterns[0].tile = Rect::new(0.0, 0.0, across, 12.0);
+            doc
+        };
+        let one = repeated(vec![typed("Words", 10.0, 40.0)], step);
+        let two = repeated(vec![typed("Words", 10.0, 40.0), typed("Other", 10.0 + step, 40.0)], step * 2.0);
+        let long = repeated(vec![typed("Words of the tile", 10.0, 40.0)], width("Words of the tile "));
+        for (what, text, doc, found) in [
+            ("the second repeat", typed("Words", 10.0 + step, 100.0), &one, true),
+            ("two repeats", typed("Words Words", 10.0, 100.0), &one, true),
+            ("three repeats", typed("Words Words Words", 10.0, 100.0), &one, true),
+            ("another word after a repeat", typed("Words Other", 10.0, 100.0), &one, false),
+            ("repeats past the box", typed("Words Words", 10.0, 160.0), &one, false),
+            ("over the repeats of several lines, larger", sized("Words", 24.0, 10.0, 104.0), &one, false),
+            ("over several lines of long type, larger", sized("Words", 24.0, 10.0, 104.0), &long, false),
+            ("two texts of the tile", typed("Words Other", 10.0, 100.0), &two, true),
+        ] {
+            assert_eq!(taken(text, doc), found, "{what}");
+        }
+        // The box, its pattern and the text of the page turned together: the line runs down.
+        let turn = craft_geom::rotate_deg(90.0);
+        let mut turned = one.clone();
+        let mut painted = Node::clone(&members(&mut turned)[0]);
+        painted.transform(turn, false);
+        let placed = Paint::Pattern { pattern: "Words".into(), xf: turn };
+        painted.appearance = Appearance::basic(placed, Paint::None, 0.0).into();
+        *members(&mut turned) = vec![Arc::new(painted)];
+        for (what, text, found) in [
+            ("two repeats down", typed("Words Words", 10.0, 100.0), true),
+            ("over several lines down, larger", sized("Words", 24.0, 10.0, 104.0), false),
+        ] {
+            let mut text = Node::clone(&text);
+            text.transform(turn, false);
+            assert_eq!(taken(Arc::new(text), &turned), found, "{what}");
+        }
+    }
+
+    /// Tiles so small that a great many of them reach the text aren't searched.
+    #[test]
+    fn a_tile_with_too_many_repeats_is_not_searched() {
+        for (side, found) in [(60.0, true), (0.1, false)] {
+            let mut doc = plain();
+            doc.patterns[0].tile = Rect::new(0.0, 0.0, side, side);
+            assert_eq!(taken(typed("Words", 10.0, 100.0), &doc), found, "a tile of {side} points");
         }
     }
 
@@ -538,6 +767,68 @@ mod tests {
         }
     }
 
+    /// The art of a symbol instance that gives its symbol other colors isn't looked at.
+    #[test]
+    fn an_instance_that_changes_its_symbols_colors_is_not_looked_at() {
+        type Change = fn(&mut Node);
+        let changes: [(&str, Change, bool); _] = [
+            ("as it is", |_| {}, true),
+            (
+                "a part in another color",
+                |n| n.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(Paint::solid(Color::BLACK)), ..Default::default() }),
+                false,
+            ),
+            ("a color of a repeater", |n| n.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK))), false),
+        ];
+        for (what, change, found) in changes {
+            let mut doc = plain();
+            let mut instance = Node::new(NodeId(904), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+            change(&mut instance);
+            let art = std::mem::replace(members(&mut doc), vec![Arc::new(instance)]).remove(0);
+            doc.symbols.push(Symbol { name: "Badge".into(), art, dynamic: true });
+            assert_eq!(taken(typed("Words", 10.0, 100.0), &doc), found, "{what}");
+        }
+    }
+
+    /// The search of the layers counts what it reads of an object each time a symbol places it: the
+    /// anchors of a clipping path, the runs of type, and fills with their effects. Past the limit it finds
+    /// nothing more.
+    #[test]
+    fn the_search_of_the_layers_is_bounded() {
+        const MANY: u32 = 1000;
+        let group = |children: Vec<Arc<Node>>, clip: bool| Arc::new(Node::new(NodeId(907), NodeKind::Group { children, clip }));
+        let place = |symbol: String| {
+            let xf = Affine::IDENTITY;
+            Arc::new(Node::new(NodeId(904), NodeKind::SymbolInstance { symbol, xf }))
+        };
+        let round = craft_geom::shapes::polygon(craft_geom::Point::new(50.0, 50.0), 40.0, MANY, 0.0);
+        let mut clip = Node::path(NodeId(908), round, Appearance::default());
+        clip.set_clipping_path(true);
+        let mut runs = TextObject::point(craft_geom::Point::new(10.0, 20.0), "", CharStyle::default());
+        runs.runs = (0..MANY).map(|_| TextRun::new("a", CharStyle::default())).collect();
+        let mut fills = rectangle(0.0, 0.0, 9.0, 9.0);
+        let hidden = Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: false };
+        fills.appearance.effects = vec![hidden; MANY as usize];
+        for (what, art) in [
+            ("a clipping path", group(vec![Arc::new(clip)], true)),
+            ("runs of type", Arc::new(Node::new(NodeId(909), NodeKind::Text(Box::new(runs))))),
+            ("effects", Arc::new(fills)),
+        ] {
+            let mut doc = plain();
+            // Each symbol places the one before it twice, so that the last one has 256 of the first.
+            doc.symbols.push(Symbol { name: "0".into(), art, dynamic: false });
+            for i in 1..=8 {
+                let art = group(vec![place((i - 1).to_string()), place((i - 1).to_string())], false);
+                doc.symbols.push(Symbol { name: i.to_string(), art, dynamic: false });
+            }
+            members(&mut doc).insert(0, place("8".to_string()));
+            for (search, found) in [(100_000, 0), (MAX_TILE_SEARCH, 1)] {
+                let mut left = vec![vec![typed("Words", 10.0, 100.0)]];
+                assert_eq!(take_within(&mut left, &doc, false, (search, MAX_PAIRS)).len(), found, "{what}, {search} at most");
+            }
+        }
+    }
+
     /// No text is taken to be a tile's once the comparisons run out, and text found before stays taken.
     #[test]
     fn the_search_for_a_tiles_words_is_bounded() {
@@ -552,7 +843,7 @@ mod tests {
         let one = vec![typed("Words", 10.0, 100.0)];
         for (work, found) in [(0, 0), (5000, 0), (6000, 1), (MAX_PAIRS, 2)] {
             let mut left = vec![one.clone(), one.clone()];
-            assert_eq!(take_within(&mut left, &doc, false, work).len(), found, "{work} comparisons");
+            assert_eq!(take_within(&mut left, &doc, false, (MAX_TILE_SEARCH, work)).len(), found, "{work} comparisons");
             assert_eq!(left.len(), 2 - found, "{work} comparisons");
         }
     }
