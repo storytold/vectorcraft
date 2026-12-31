@@ -175,14 +175,16 @@ impl FontDb {
     /// corresponding entry in `faces`. If an entry in `read` is missing, use the face from `faces`.
     /// Under the same lock, check both files for changes in size or modification time and for
     /// unreadable metadata. Also check for a different face of the same family, style and version
-    /// already loaded or earlier in `faces`. If any check fails, return the affected indices in
-    /// `faces` without loading any faces. Faces that are already loaded stay loaded.
+    /// already loaded or earlier in `faces`, and that a face used in place of the one in `read` is still
+    /// loaded. If any check fails, return the affected indices in `faces` without loading any faces.
+    /// Faces that are already loaded stay loaded.
     pub fn load_faces_as_read(&self, faces: &[Arc<FontFace>], read: &[Arc<FontFace>]) -> Result<(), Vec<usize>> {
         let mut loaded = self.write_faces();
         let mut stale = vec![];
         for (at, face) in faces.iter().enumerate() {
             let read = read.get(at).unwrap_or(face);
-            let read_changed = !Arc::ptr_eq(read, face) && !read.file_unchanged();
+            // A loaded face used in place of the one read must still be loaded: a rescan can have dropped it.
+            let read_changed = !Arc::ptr_eq(read, face) && (!read.file_unchanged() || !loaded.iter().any(|f| Arc::ptr_eq(f, face)));
             let other = |f: &&Arc<FontFace>| !Arc::ptr_eq(f, face) && same_names(f, face);
             if read_changed || !face.file_unchanged() || loaded.iter().chain(&faces[..at]).any(|f| other(&f)) {
                 stale.push(at);
@@ -314,6 +316,24 @@ mod tests {
         // Once loaded, the family is no longer listed.
         assert!(db.face("Inter", "Regular").is_some_and(|f| f.family == "Inter"));
         assert!(!db.unloaded_installed_faces().iter().any(|f| f.family == "Inter" && f.style == "Regular"));
+    }
+
+    /// A loaded face stands in for the one read from the same file only while it is loaded. One that a rescan dropped
+    /// is reported, and is not loaded again.
+    #[test]
+    fn a_stand_in_dropped_by_a_rescan_is_not_loaded_again() {
+        let db = inter_unloaded();
+        let list = db.unloaded_installed_faces();
+        let regular = list.iter().find(|f| f.family == "Inter" && f.style == "Regular").expect("Inter is installed");
+        let read = db.read_unloaded_file(&regular.path, regular.len).faces;
+        let read = read.iter().find(|f| f.style == "Regular").expect("the file has the face").clone();
+        let loaded = db.face("Inter", "Regular").expect("Inter Regular loads from its file");
+        assert!(!Arc::ptr_eq(&loaded, &read));
+        let load = || db.load_faces_as_read(std::slice::from_ref(&loaded), std::slice::from_ref(&read));
+        assert_eq!(load(), Ok(()));
+        db.write_faces().retain(|f| !Arc::ptr_eq(f, &loaded));
+        assert_eq!(load(), Err(vec![0]));
+        assert!(!db.loaded_faces().iter().any(|f| Arc::ptr_eq(f, &loaded)));
     }
 
     /// A face read from a file whose size and modification time could not be read then is loaded

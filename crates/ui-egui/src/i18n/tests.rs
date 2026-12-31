@@ -2099,6 +2099,7 @@ fn toggled_labels() -> Vec<String> {
         "view.livePaintGaps",
         "view.curvatureComb",
         "view.fontMetricGuides",
+        "view.objectCenters",
         "view.artboards",
         "view.template",
         "view.rulers",

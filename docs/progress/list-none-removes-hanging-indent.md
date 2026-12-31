@@ -1,0 +1,1 @@
+None in the Paragraph panel's Bullets and Numbered List presets and in Bullets and Numbering sets the 18 pt left indent and -18 pt first-line indent of a list back to 0, so lines after a forced line break start where the first line does. Other indents stay. Headline numbers unchanged.

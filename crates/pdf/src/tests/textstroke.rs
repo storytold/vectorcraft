@@ -1346,7 +1346,7 @@ fn a_knockout_group_past_the_pages_edge_is_clipped_to_the_page() {
     let part = "0 Tr (A) Tj 2 Tr (B) Tj";
     let lines = "2 Tr (A) Tj 0 12 Td (B) Tj";
     for (show, objects, grouped, count) in [(whole, 3, true, 2), (whole, 2, false, 2), (part, 3, true, 2), (lines, 5, true, 4)] {
-        let content = format!("/G gs 1 0 0 rg 0 0 1 RG 2 w BT /F1 20 Tf 1 0 0 1 10 1 Tm {show} 0 Tr ET");
+        let content = format!("/G gs 1 0 0 rg 0 0 1 RG 2 w BT /F1 20 Tf 1 0 0 1 10 0.5 Tm {show} 0 Tr ET");
         let bytes = crate::tests::reader_compat::text_pdf_with("/ca 1 /CA 0.5", &content);
         let old = crate::import::TEST_MAX_OBJECTS.replace(objects);
         let r = crate::import::read(&bytes, &ImportOptions::default());
@@ -3067,7 +3067,7 @@ fn slanted_translucent_type_is_one_object_where_the_files_pen_is_round() {
 #[test]
 fn translucent_type_past_the_pages_edge_is_one_object_clipped_to_the_page() {
     const HALF: f32 = 128.0 / 255.0;
-    for (y, clipped) in [(20.0, false), (5.5, true), (1.0, true)] {
+    for (y, clipped) in [(20.0, false), (5.5, false), (0.5, true), (-1.0, true)] {
         let content = format!("/G gs 1 0 0 rg 0 0 1 RG 2 w BT /F1 20 Tf 2 Tr 1 0 0 1 10 {y} Tm (AB) Tj 0 Tr ET");
         let d = import(&crate::tests::reader_compat::text_pdf_with("/ca 0.5 /CA 0.5", &content)).unwrap();
         assert_eq!(type_looks(&d), [one_opacity("AB", HALF)], "{content}");
