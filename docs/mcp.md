@@ -32739,7 +32739,7 @@ matches every pair again, and a start picked in `object.blend.options` matches t
 Closed contours with a picked start keep the places they were split at too. Closed contours with different anchor counts
 whose stored match comes from a file written before they were matched by position are matched again, if both have 20,000
 anchors or fewer.
-Valid stored equal-count matches without splits keep their original rotation, so opening an older blend does not silently change its correspondence. Newly generated equal-count splits are stored and reused like unequal-count splits; malformed splits or incompatible growth parts are matched again.
+Valid stored equal-count matches without splits keep their original rotation when a file opens. A blend whose file stores no match is matched again when it opens, and can show other steps than the version that saved it did. Newly generated equal-count splits are stored and reused like unequal-count splits; malformed splits or incompatible growth parts are matched again.
 When both keys consist entirely
 of open contours, each key runs one way as a whole: a picked end sets its key's direction,
 the other key turns to match unless its end was picked too or its stroke prevents automatic turning. With no

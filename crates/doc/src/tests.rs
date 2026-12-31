@@ -2443,6 +2443,31 @@ fn mask_edit_naming_art_leaves_it() {
     assert_eq!(d.mask_edit, None);
 }
 
+/// A copy whose nodes were written again with the values they had is unchanged. A change of a layer's art, a
+/// change of the state beside the layers, an ID taken and a link given again count.
+#[test]
+fn a_document_is_unchanged_while_every_value_is_the_same() {
+    let (before, a, _) = doc_with_rects();
+    let mut d = before.clone();
+    d.node_mut(a).unwrap().locked = false;
+    assert!(!Arc::ptr_eq(&d.layers[0], &before.layers[0]) && d.unchanged_since(&before));
+
+    let mut moved = d.clone();
+    moved.node_mut(a).unwrap().locked = true;
+    assert!(!moved.unchanged_since(&before));
+    let mut retitled = d.clone();
+    retitled.title = "Other".into();
+    assert!(!retitled.unchanged_since(&before));
+    let mut unresolved = d.clone();
+    unresolved.unresolved_fonts.insert(("Gone".into(), "Regular".into()));
+    assert!(!unresolved.unchanged_since(&before));
+    let mut numbered = d.clone();
+    numbered.alloc_id();
+    assert!(!numbered.unchanged_since(&before));
+    d.link_given.set(a, links::LinkGiven::new());
+    assert!(!d.unchanged_since(&before));
+}
+
 /// The debug text of a document leaves out the counts of font and plug-in changes it was last
 /// evaluated at, and still shows a change of its content.
 #[test]

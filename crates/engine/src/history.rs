@@ -134,8 +134,10 @@ impl TransformAgain {
 
     /// Update the live repeat state. A plain transform replaces both values, and a perspective
     /// transform alone leaves the plain transform intact. When the edit adds or extends a history
-    /// step, that state now repeats the new transform. Otherwise, keep its previous repeat value.
+    /// step, that state now repeats the new transform. Otherwise, also when the edit left the document
+    /// as it was, keep its previous repeat value.
     pub(crate) fn record(st: &mut crate::DocState, edited: bool, transform: Option<crate::LastTransform>, perspective: Option<serde_json::Value>) {
+        let edited = edited && st.unchanged_step.is_none();
         st.history_transform_again = (!edited).then(|| Self::at(st));
         if transform.is_some() {
             st.last_transform = transform;

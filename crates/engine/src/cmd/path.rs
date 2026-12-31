@@ -3757,14 +3757,21 @@ fn convert_anchors(s: &mut Session, p: &Value) -> Result<Value> {
 fn convert_points(s: &mut Session, targets: &AnchorTargets, blends: &[NodeId], smooth: bool) -> Result<()> {
     s.edit("Convert Anchor Points", |d, _| {
         for (id, v) in targets {
+            // Every point is worked out from the path as it was, so the order does not matter.
+            let changed: Vec<(usize, usize, Anchor)> = d.node(*id).and_then(Node::path_data).map_or_else(Vec::new, |path| {
+                let to = |&(si, ai): &(usize, usize)| {
+                    let sp = path.subpaths.get(si)?;
+                    converted_point(sp, ai, smooth).filter(|to| sp.anchors.get(ai) != Some(to)).map(|to| (si, ai, to))
+                };
+                v.iter().filter_map(to).collect()
+            });
+            // A live shape whose points all stay as they are stays live.
+            if changed.is_empty() {
+                continue;
+            }
             let path = path_mut(d, *id)?;
-            // Every point is worked out from the path as it was, so the order does not matter. The
-            // copy shares its anchors with the document's undo state.
-            let before = path.clone();
-            for &(si, ai) in v {
-                if let Some(to) = before.subpaths.get(si).and_then(|sp| converted_point(sp, ai, smooth))
-                    && let Some(a) = path.subpaths.get_mut(si).and_then(|sp| sp.anchors.get_mut(ai))
-                {
+            for (si, ai, to) in changed {
+                if let Some(a) = path.subpaths.get_mut(si).and_then(|sp| sp.anchors.get_mut(ai)) {
                     *a = to;
                 }
             }
