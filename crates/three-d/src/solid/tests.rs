@@ -577,6 +577,13 @@ fn inflate_refuses_graphics_on_a_cell_with_too_many_corners() {
 }
 
 #[test]
+fn sanitizes_the_upright_hole_width_limit() {
+    for (width, expected) in [(f64::NAN, 0.0), (f64::INFINITY, 0.0), (-1.0, 0.0), (1e9, 1e8)] {
+        assert_eq!(Extrude { upright_holes: width, ..Extrude::default() }.sanitized().upright_holes, expected);
+    }
+}
+
+#[test]
 fn malformed_and_degenerate_input_is_bounded() {
     let (p, b) = shape(&square(0.0, 0.0, 100.0));
     for r in [Rect::new(f64::NAN, 0.0, 1.0, 1.0), Rect::new(0.0, 0.0, 1e9, 1.0)] {

@@ -1,6 +1,6 @@
 use craft_geom::{BezPath, FillRule, PathData, Point, Rect};
 
-use super::super::{Bevel, BevelShape, Extrude, View, extrude, extrude_side_size, extrude_surfaces};
+use super::super::{Bevel, BevelShape, Extrude, SurfaceKind, View, extrude, extrude_side_size, extrude_surfaces};
 use super::{across_steps, along_ring, longest};
 use crate::mesh::{MeshPart, extrude_meshed};
 
@@ -40,6 +40,31 @@ fn the_bevel_surfaces_of_an_upright_hole_leave_out_its_flat_parts() {
     let faces = extrude(&path, FillRule::NonZero, bounds, Extrude { hidden: true, ..o }, view).unwrap();
     let down = faces.iter().filter_map(|f| f.cell.as_ref()).filter(|c| c.surface >= 14).flat_map(|c| &c.uv).map(|q| q.y).fold(0.0, f64::max);
     assert!(near(down, 4.0), "{down}");
+}
+
+#[test]
+fn an_upright_hole_with_flat_bevels_has_numbered_side_walls() {
+    let (bounds, hole) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(49.0, 25.0, 51.0, 75.0));
+    let path = square(bounds, Some(hole));
+    let bevel = Bevel { width: 6.0, height: 0.0, inside: true, both_sides: true, ..Bevel::default() };
+    let o = Extrude { depth: 40.0, bevel: Some(bevel), map_surfaces: true, upright_holes: 2.0, ..Extrude::default() };
+    let view = View { rotation_x: 0.0, rotation_y: 0.0, rotation_z: 0.0, perspective: 0.0, ..View::default() };
+    let surfaces = extrude_surfaces(&path, FillRule::NonZero, bounds, o).unwrap();
+    let (mesh, cells) = extrude_meshed(&path, FillRule::NonZero, bounds, o, view).unwrap().mesh_numbered().unwrap();
+    assert_eq!(mesh.triangles.len(), cells.len());
+    let mut wall = 0;
+    for ((triangle, part), cell) in mesh.triangles.iter().zip(&mesh.parts).zip(&cells) {
+        let points = triangle.map(|i| mesh.positions[i as usize]);
+        if points.iter().all(|q| (q[0] + 1.0).abs() < 1e-6) && points.iter().any(|q| q[2] < 0.0) && points.iter().any(|q| q[2] > 0.0) {
+            wall += 1;
+            assert_eq!(*part, MeshPart::Side);
+            let (surface, uv) = cell.as_ref().expect("the hole's wall has map cells");
+            assert_eq!(surfaces[*surface].kind, SurfaceKind::Wall);
+            assert!((surfaces[*surface].height - o.depth).abs() < 1e-6);
+            assert!(uv.iter().any(|p| p.y.abs() < 1e-6) && uv.iter().any(|p| (p.y - o.depth).abs() < 1e-6));
+        }
+    }
+    assert!(wall > 0);
 }
 
 /// x is 0 at the top of the middle line and grows clockwise on the page; the side is cut at the

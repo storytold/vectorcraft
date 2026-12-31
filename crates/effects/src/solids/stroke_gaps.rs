@@ -155,9 +155,12 @@ impl ClosedShape {
 mod tests {
     use serde_json::json;
     use vectorcraft_doc::color::{Color, Paint};
-    use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer};
+    use vectorcraft_doc::{LineCap, LineJoin, NodeId, StrokeLayer};
 
-    use super::super::{CLASSIC_EXTRUDE, EXTRUDE, MAX_OBJECT_FACES, Profile, beveled_parts, built_solids, region, union_bounds};
+    use super::super::{
+        CLASSIC_EXTRUDE, Cast, EXTRUDE, MAX_OBJECT_FACES, Profile, beveled_parts, built_solids, built_solids_cast, cast_built, cast_shadow, region,
+        shadow, solid_parts, union_bounds,
+    };
     use super::*;
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> SubPath {
@@ -203,6 +206,71 @@ mod tests {
 
     fn near(a: Rect, b: Rect) -> bool {
         [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 0.01)
+    }
+
+    #[test]
+    fn the_gap_search_retries_a_scan_through_a_retraced_edge() {
+        // The first scan crosses the retraced edge between the two filled areas.
+        let points = [(0.0, 0.0), (0.4, 0.0), (0.6, 0.0), (1.0, 0.0), (1.0, 0.25), (0.6, 0.25), (0.6, 0.0), (0.4, 0.0), (0.4, 0.25), (0.0, 0.25)];
+        let outline = PathData::new(vec![SubPath::polyline(&points.map(Point::from), true)]).to_bezpath();
+        let p = point_within(&outline).expect("a later line crosses the filled area");
+        assert!(p.x > 0.0 && p.x < 0.4 && outline.winding(p) != 0, "{p:?}");
+    }
+
+    #[test]
+    fn a_contour_without_area_has_no_inside_point() {
+        let outline = PathData::new(vec![SubPath::polyline(&[Point::ZERO, Point::new(1.0, 0.0)], true)]).to_bezpath();
+        assert_eq!(point_within(&outline), None);
+    }
+
+    #[test]
+    fn a_bevel_at_zero_depth_spends_no_work_on_gaps() {
+        let shapes = [Profile::new(PathData::new(vec![stem(0.0)]), FillRule::EvenOdd, vec![stroke(StrokeAlign::Center)])];
+        let bounds = union_bounds(&shapes).unwrap();
+        let before = vectorcraft_three_d::geometry_work();
+        solid_parts(&shapes, bounds);
+        let outlining = vectorcraft_three_d::geometry_work() - before;
+        for id in [EXTRUDE, CLASSIC_EXTRUDE] {
+            let work = |depth| {
+                let p = crate::merged_params(id, &json!({"depth": depth, "bevel": "classic"}));
+                let before = vectorcraft_three_d::geometry_work();
+                let (parts, _) = beveled_parts(id, &p, &shapes, bounds);
+                (vectorcraft_three_d::geometry_work() - before, parts[0].6)
+            };
+            assert_eq!(work(0.0), (outlining, 0.0));
+            let (steps, limit) = work(20.0);
+            assert!(steps > outlining && limit > 0.0, "{id}: {steps}, {limit}");
+        }
+    }
+
+    #[test]
+    fn both_shadow_builds_keep_the_gap_left_by_a_stroke() {
+        let shapes = [Profile::new(PathData::new(vec![stem(0.0)]), FillRule::EvenOdd, vec![stroke(StrokeAlign::Center)])];
+        let p = crate::merged_params(
+            EXTRUDE,
+            &json!({"depth": 20.0, "bevel": "classic", "bevelWidth": 0.5, "bevelHeight": 3.0, "bevelInside": false,
+                "rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "lightHeight": 90.0, "shadow": true}),
+        );
+        let fallback = union_bounds(&shapes).unwrap();
+        let (parts, bounds) = beveled_parts(EXTRUDE, &p, &shapes, fallback);
+        let built_shadow = |parts: &[_]| {
+            let built = built_solids_cast(EXTRUDE, &p, parts, bounds, MAX_OBJECT_FACES, true, false, None)
+                .map(|r| r.unwrap().and_then(|(_, faces)| faces))
+                .collect();
+            cast_built(EXTRUDE, &p, &shapes, built).unwrap().unwrap()
+        };
+        let path = |(caster, settings, cast): Cast<'_>| {
+            let art = shadow::scoped_art(NodeId(1), &caster, settings, cast, false);
+            art[0].path_data().unwrap().clone()
+        };
+        let alone = path(cast_shadow(EXTRUDE, &p, &shapes).unwrap().unwrap());
+        assert_eq!(alone, path(built_shadow(&parts)));
+        let (unlimited, _) = solid_parts(&shapes, fallback);
+        let beveled = path(built_shadow(&unlimited));
+        // The outside bevel narrows the gap in silhouette.
+        let edge_of_gap = Point::new(6.25, 50.0);
+        assert_eq!(alone.to_bezpath().winding(edge_of_gap), 0);
+        assert_ne!(beveled.to_bezpath().winding(edge_of_gap), 0);
     }
 
     /// A fill closes an open contour, so an open slot in a frame is a hole of the art.

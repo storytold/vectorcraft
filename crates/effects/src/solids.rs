@@ -440,7 +440,10 @@ fn side_carrier(id: &str, p: &Value, parts: &[Part<'_>], bounds: Rect) -> Option
     parts
         .iter()
         .enumerate()
-        .filter_map(|(k, (_, _, area, rule, ..))| vectorcraft_three_d::extrude_side_size(area, *rule, bounds, options).map(|(w, ..)| (k, w)))
+        .filter_map(|(k, (_, _, area, rule, _, _, upright_holes))| {
+            let options = Extrude { upright_holes: *upright_holes, ..options };
+            vectorcraft_three_d::extrude_side_size(area, *rule, bounds, options).map(|(w, ..)| (k, w))
+        })
         .fold(None, |best: Option<(usize, f64)>, (k, w)| if best.is_some_and(|(_, top)| top >= w) { best } else { Some((k, w)) })
         .map(|(k, _)| k)
 }
@@ -449,11 +452,14 @@ fn side_carrier(id: &str, p: &Value, parts: &[Part<'_>], bounds: Rect) -> Option
 /// `shapes` that [`side_carrier`] picks, with parameters `p`, as wide as the part of it about x = 0
 /// that does not reach its cut and as tall as the length across its bevels and walls.
 fn side_size(p: &Value, shapes: &[Profile]) -> Option<(f64, f64)> {
-    let (parts, bounds) = solid_parts(shapes, union_bounds(shapes)?);
+    let (parts, bounds) = beveled_parts(EXTRUDE, p, shapes, union_bounds(shapes)?);
     let options = extrude_options(p);
     parts
         .iter()
-        .filter_map(|(_, _, area, rule, ..)| vectorcraft_three_d::extrude_side_size(area, *rule, bounds, options))
+        .filter_map(|(_, _, area, rule, _, _, upright_holes)| {
+            let options = Extrude { upright_holes: *upright_holes, ..options };
+            vectorcraft_three_d::extrude_side_size(area, *rule, bounds, options)
+        })
         .fold(None, |best: Option<(f64, f64, f64)>, size| if best.is_some_and(|top| top.0 >= size.0) { best } else { Some(size) })
         .map(|(_, height, span)| (span, height))
 }
@@ -1293,17 +1299,25 @@ fn solid_parts(shapes: &[Profile], fallback: Rect) -> (Vec<Part<'_>>, Rect) {
 /// unbeveled ([`stroke_gaps::width_limit`]) when it has a bevel.
 fn beveled_parts<'a>(id: &str, p: &Value, shapes: &'a [Profile], fallback: Rect) -> (Vec<Part<'a>>, Rect) {
     let (mut parts, bounds) = solid_parts(shapes, fallback);
-    let bevel = match id {
-        EXTRUDE => extrude_options(p).bevel,
-        CLASSIC_EXTRUDE => classic_extrude_options(p).bevel,
-        _ => None,
+    set_gap_limits(id, p, shapes, &mut parts);
+    (parts, bounds)
+}
+
+/// Sets the bevel gap limit for parts that keep their painted area.
+fn set_gap_limits<'a, 'p>(id: &str, p: &Value, shapes: &[Profile], parts: impl IntoIterator<Item = &'p mut Part<'a>>)
+where
+    'a: 'p,
+{
+    let options = match id {
+        EXTRUDE => extrude_options(p),
+        CLASSIC_EXTRUDE => classic_extrude_options(p),
+        _ => return,
     };
-    if bevel.is_some_and(|b| b.width > 0.0) {
-        for (item, _, area, _, _, member, upright_holes) in &mut parts {
+    if options.depth > 0.0 && options.bevel.is_some_and(|b| b.width > 0.0) {
+        for (item, _, area, _, _, member, upright_holes) in parts {
             *upright_holes = shapes.get(*member).map_or(0.0, |s| stroke_gaps::width_limit(&s.path, s.rule, item, area));
         }
     }
-    (parts, bounds)
 }
 
 #[cfg(test)]

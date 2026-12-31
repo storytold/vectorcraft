@@ -941,27 +941,29 @@ fn extrude_profile(path: &PathData, rule: FillRule, size: f64, o: &Extrude) -> R
     Ok((steps, rings))
 }
 
-/// The numbers of the steps of `steps` that a ring has its bands between: all of them, or on an
-/// `upright` ring those deeper than every step before them. Its walls run straight, so a flat part
-/// of the bevel has no band there, and a part that runs back toward the front would cover a wall
-/// again.
-fn steps_on(upright: bool, steps: &[Step]) -> Vec<usize> {
-    let Some(end) = steps.last().filter(|_| upright) else { return (0..steps.len()).collect() };
-    let mut deepest = f64::NEG_INFINITY;
-    let mut out = vec![];
-    for (k, s) in steps.iter().enumerate() {
-        if k + 1 == steps.len() || (s.t > deepest + 1e-12 && s.t < end.t - 1e-12) {
-            deepest = s.t;
-            out.push(k);
+/// The steps and their outline numbers for a ring. Upright rings keep only steps that go deeper.
+fn ring_steps(upright: bool, steps: &[Step]) -> Vec<(usize, Step)> {
+    if !upright {
+        return steps.iter().copied().enumerate().collect();
+    }
+    let Some((first, rest)) = steps.split_first() else { return vec![] };
+    let end = rest.last().unwrap_or(first);
+    let mut deepest = first.t;
+    let mut out = vec![(0, Step { inset: 0.0, ..*first })];
+    for (k, s) in rest.iter().enumerate() {
+        let deeper = s.t > deepest + 1e-12;
+        deepest = deepest.max(s.t);
+        if !deeper {
+            continue;
         }
+        if s.t >= end.t - 1e-12 {
+            // The first step at the back supplies the face. The last supplies the cap's curves.
+            out.push((rest.len(), Step { inset: 0.0, t: end.t, face: s.face }));
+            break;
+        }
+        out.push((k + 1, Step { inset: 0.0, ..*s }));
     }
     out
-}
-
-/// The steps of `steps` with the numbers `on` ([`steps_on`]) as a ring takes them: not inset on an
-/// `upright` ring.
-fn steps_of(upright: bool, steps: &[Step], on: &[usize]) -> Vec<Step> {
-    on.iter().filter_map(|k| steps.get(*k)).map(|s| Step { inset: if upright { 0.0 } else { s.inset }, ..*s }).collect()
 }
 
 /// The face a band between steps `s0` and `s1` borders: +1 between two front bevel steps, -1 when
@@ -1230,8 +1232,7 @@ pub(crate) fn extrude_surface_faces(
     let part_of = |s0: &Step, s1: &Step| band_part(band_face(s0, s1));
     for (r, ((ring, traced), pieces)) in rings.iter().zip(&traced).zip(&pieces).enumerate() {
         let unrolled = unrolled.as_ref().filter(|(k, ..)| *k == r);
-        let on = steps_on(traced.upright, &steps);
-        let steps = steps_of(traced.upright, &steps, &on);
+        let (on, steps): (Vec<_>, Vec<_>) = ring_steps(traced.upright, &steps).into_iter().unzip();
         let placed: Vec<Vec<V3>> = steps.iter().map(|s| ring_at(traced, s)).collect();
         let u = along_ring(ring);
         // The texture coordinate across the side at each step.
@@ -1441,7 +1442,8 @@ pub fn extrude_surfaces(path: &PathData, rule: FillRule, bounds: Rect, options: 
     }
     let sides = sides(&traced, wall_inset(&o));
     let beveled = band_spans(&steps, o.depth);
-    let straight = band_spans(&steps_of(true, &steps, &steps_on(true, &steps)), o.depth);
+    let straight: Vec<_> = ring_steps(true, &steps).into_iter().map(|(_, step)| step).collect();
+    let straight = band_spans(&straight, o.depth);
     let across = |bevel: bool, upright: bool| {
         let spans = if upright { &straight } else { &beveled };
         spans.iter().flatten().filter(|s| s.0 == bevel).map(|s| s.2).fold(0.0, f64::max)

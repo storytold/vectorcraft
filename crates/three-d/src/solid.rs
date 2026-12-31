@@ -319,8 +319,8 @@ pub struct Extrude {
     /// contour carry a [`Facet::surface`]. Off by default, which leaves the facets without one.
     pub map_surface: bool,
     /// The bevel leaves the edges of the holes narrower than this on average (twice their area
-    /// over their perimeter) as they are, so it neither widens nor closes them. 0 bevels every
-    /// hole.
+    /// over their perimeter) as they are, so it neither widens nor closes them. Zero bevels every
+    /// hole. Nonfinite and negative values count as zero. Values above 1e8 are clamped to 1e8.
     pub upright_holes: f64,
 }
 
