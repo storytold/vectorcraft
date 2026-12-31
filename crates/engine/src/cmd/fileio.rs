@@ -140,15 +140,16 @@ pub(crate) use load::source;
 pub(crate) use load::wait_for_native_type_fonts;
 pub use load::{
     FileBytes, KEPT_LINKS, Loaded, OLD_INK_COLORS, RasterImage, ReadFile, ReadFrom, TemplatePrefs, check_opens_placeholder,
-    check_opens_without_pdf_part, detect, file_name, gives_import_options, load, load_with, open_bytes, open_bytes_with, open_read, open_template,
-    raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_input_for_open, read_input_for_template,
-    read_open_file_for_open, read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file, texture_image, trimmed,
+    check_opens_without_pdf_part, detect, detects_readable, file_name, gives_import_options, load, load_with, open_bytes, open_bytes_with, open_read,
+    open_template, raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_input_for_open,
+    read_input_for_template, read_open_file_for_open, read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file,
+    texture_image, trimmed,
 };
 pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
-pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
+pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite};
 pub(crate) use load::{PSD_KEEP_SPOTS, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
 pub(crate) use load::{image_to_place, listed_losses, page_to_place, psd_image, recognized};
-pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
+pub use load::{losses_summary, lossy_source, overwrite_losses, same_file, source_overwrite_losses};
 pub use losses::{FileLosses, LossySource, MAX_ACKNOWLEDGED, MAX_OTHER_FILES, OtherLosses, check_acknowledge_loss};
 #[cfg(test)]
 pub(crate) use mesh3d::MAX_TEXTURE_PIXELS;

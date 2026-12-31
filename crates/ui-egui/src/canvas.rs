@@ -178,6 +178,7 @@ pub(crate) fn pause_home_previews(app: &mut VectorcraftApp, ui: &Ui) {
 /// Releases the marks of the closed document, for a pass with no document open.
 pub(crate) fn release_document_marks(app: &mut VectorcraftApp, ui: &Ui) {
     app.canvas.selection_marks = None;
+    app.canvas.object_centers = None;
     app.canvas.pane_memos.clear();
     app.canvas.window_memos.clear();
     marks::release_text_marks(app);
@@ -740,6 +741,7 @@ fn show_body(
     paint_into(ui, marks, |ui| {
         marks::with_memos_of(app, win, |app| {
             selection::show_outline_registrations(app, ui, space, win);
+            selection::show_object_centers(app, ui, space, win, kind);
             selection::show(app, ui, space, win, kind);
         });
     });
@@ -769,6 +771,20 @@ pub(crate) fn held_mods(ctx: &egui::Context) -> vectorcraft_tools::Mods {
     tool_adapter::held_tool_mods(m, craft::keymap::egui::platform(ctx), space)
 }
 
+/// The keys held now for the app's active tool, matching the modifiers a press hands it
+/// ([`tool_adapter::pointer_event`]): with Rotate's Ctrl axis lock active, off macOS Ctrl is folded into Cmd by the
+/// keymap, so Cmd is cleared as it is for the press. With the pref or Smart Guides off, Cmd stays and Ctrl still
+/// borrows the last-used selection tool.
+pub(crate) fn held_mods_for(app: &VectorcraftApp, ctx: &egui::Context) -> vectorcraft_tools::Mods {
+    let mut mods = held_mods(ctx);
+    let view = app.view_info();
+    if mods.ctrl && tool_adapter::uses_physical_ctrl(app.session.tool_id(), &app.session.prefs, &view) && !craft::keymap::egui::platform(ctx).is_mac()
+    {
+        mods.cmd = false;
+    }
+    mods
+}
+
 /// The tool whose marks and widgets the canvas draws with the keys held now: while Cmd is held, the selection tool
 /// a press at the pointer borrows ([`find_shown_tool`]), else the active tool. The Hand, which has none, while the
 /// Retype panel's scan mode takes the presses.
@@ -776,7 +792,7 @@ pub(crate) fn shown_tool(app: &VectorcraftApp, ctx: &egui::Context) -> &'static 
     if crate::panels::retype::scan::runs_on_canvas(app) {
         return "hand";
     }
-    app.session.hover_tool_id(&held_mods(ctx))
+    app.session.hover_tool_id(&held_mods_for(app, ctx))
 }
 
 /// Finds the tool whose marks and widgets the canvas draws this frame for the pointer where it is now
@@ -787,7 +803,7 @@ fn find_shown_tool(app: &mut VectorcraftApp, ctx: &egui::Context, space: &Canvas
     if wait.is_some() {
         return;
     }
-    let held = held_mods(ctx);
+    let held = held_mods_for(app, ctx);
     let named = app.session.shown_tool_id(&held);
     let at = ctx.input(|i| i.pointer.hover_pos()).filter(|p| space.view.rect.contains(*p)).map(|p| space.view.to_doc(p));
     let view = app.view_info();

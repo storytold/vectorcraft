@@ -423,6 +423,9 @@ pub struct SymbolBoxes<'a> {
     brush_plate: bool,
     /// Set in boxes made by [`Self::with_darkened_characters`], and in those of the files placed in them.
     darkens_characters: bool,
+    /// Whether a placed document whose file has not been read counts as not blending
+    /// ([`ReadDocument::art_blends`](crate::placed_document::ReadDocument::art_blends)).
+    skips_unread: bool,
     /// Whether the art of each symbol checked so far draws a turned or stretched Repeat in an inline
     /// graphic, by how the art is shown and symbol name ([`Self::draws_inline_repeat`]).
     inline_repeats: RefCell<HashMap<InlineUse, HashMap<String, bool>>>,
@@ -433,6 +436,8 @@ pub struct SymbolBoxes<'a> {
     /// Checked sizing also measures through axis-aligned instances whose cached art box
     /// contains conservative bounds for a rotated or slanted nested placement.
     exact_geometry: bool,
+    /// Set in boxes made by [`Self::beside_brush_art`], and in those made from them for a measure of theirs.
+    beside_brush_art: bool,
     /// Set in boxes made by [`Self::with_brush_art`], and cleared while symbol art is measured
     /// ([`Self::scaled_brush_pad`]).
     brush_art: Cell<Option<BrushReach>>,
@@ -1026,9 +1031,11 @@ impl Document {
             host_discards_white: None,
             brush_plate: self.brush_plate.as_ref().is_some_and(|plate| !plate.is_postscript()),
             darkens_characters: false,
+            skips_unread: false,
             inline_repeats: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,
+            beside_brush_art: false,
             brush_art: Cell::new(None),
             art_strokes: Cell::new(true),
             frames: Cell::new(false),
@@ -1322,6 +1329,7 @@ impl<'a> SymbolBoxes<'a> {
         // Layouts seldom read symbols, so they make the index when they do.
         let mut boxes = if pooled == Pooled::Layout && self.pooled.is_none() { self.unmeasured_without_index() } else { self.unmeasured() };
         boxes.pooled = Some(pooled);
+        boxes.beside_brush_art = self.beside_brush_art;
         boxes.pool = OnceCell::from(Arc::clone(self.pool.get_or_init(Arc::default)));
         if pooled == Pooled::Apart {
             boxes.exact_geometry = true;
@@ -1585,6 +1593,18 @@ impl<'a> SymbolBoxes<'a> {
     pub fn with_brush_art(self, reach: BrushReach) -> Self {
         self.brush_art.set(Some(reach));
         self
+    }
+
+    /// Makes these boxes, which have measured nothing yet, leave no room for the miter spikes of the brushed
+    /// strokes in live objects and symbol art: the caller adds the brush art, which these strokes draw in
+    /// place of their line. For art in which the document has the brush of every brushed stroke.
+    pub fn beside_brush_art(self) -> Self {
+        SymbolBoxes { beside_brush_art: true, ..self }
+    }
+
+    /// Whether these boxes were made by [`Self::beside_brush_art`].
+    pub(crate) fn measures_beside_brush_art(&self) -> bool {
+        self.beside_brush_art
     }
 
     /// Whether these boxes were made by [`Self::with_brush_art`].
@@ -1862,7 +1882,10 @@ impl<'a> SymbolBoxes<'a> {
         let linear = [a, b, c, d];
         let sliced = art.sliced || self.slice_map(name, xf).is_some();
         let strokes = self.art_strokes();
-        if (!strokes || art.reach == 0.0) && !sliced && keeps_axes(linear) && !art.needs_transformed_geometry(linear) {
+        // Without strokes that reach past it, the art can still be drawn past its geometric box: by an
+        // envelope that draws symbol art past its surface.
+        let boxed = art.reach == 0.0 && art.visual == art.geometric;
+        if (!strokes || boxed) && !sliced && keeps_axes(linear) && !art.needs_transformed_geometry(linear) {
             return Some(xf.transform_rect_bbox(art.geometric));
         }
         // Quick stroke estimates can differ from the outline even for a translated symbol.

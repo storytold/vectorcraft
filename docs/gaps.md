@@ -481,7 +481,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Implemented (#6470):** Scissors hover and cuts use the Pen's path, alignment, intersection and anchor snapping, following the existing Smart Guides, Snap to Point, Snap to Pixel and Snap to Grid options. Alt still adds an anchor without cutting, and a cut still leaves one new endpoint selected. Headless regressions are in `crates/tools/src/draw2/anchor/tests.rs`; broader G11 scope and estimates unchanged.
 
-- **Export-only improvement (#6309):** PDF export keeps harakat and zero-advance Noto Arabic dot glyphs in one compatible batch per layout line, with per-glyph vertical offsets (#6309). `crates/pdf/src/tests/realtext.rs` (`mark_text_*`) checks decoded cluster mappings, mixed Arabic/Latin/digits, contour placement against outline export, vertical columns, differing path rotations and PDF/X-1a/3/4. Editable-text import preserves authored ActualText separately (#6165), divided over the lines and styles its glyphs cover; separately styled or differently rotated clusters and external viewer search/copy remain outside this export-only evidence. Broader G11 scope, scores and estimates unchanged.
+- **Export-only improvement (#6309):** PDF export keeps harakat and zero-advance Noto Arabic dot glyphs in one compatible batch per layout line, with per-glyph vertical offsets (#6309). `crates/pdf/src/tests/realtext.rs` (`mark_text_*`) checks decoded cluster mappings, mixed Arabic/Latin/digits, contour placement against outline export, vertical columns, differing path rotations and PDF/X-1a/3/4. Editable-text import preserves authored ActualText separately (#6165), divided over the lines and styles its glyphs cover. A cluster whose glyphs are turned differently along a path, or have another style, is also read once (`mark_text_on_a_curved_path_is_read_once`, `a_mark_of_another_color_is_read_with_its_letter`); external viewer search/copy remains outside this export-only evidence. Broader G11 scope, scores and estimates unchanged.
 
 - **Done (#3380):** selecting a path segment draws filled endpoint markers and represents the selection as segment-only in the canvas overlay. The document's editable anchor selection includes both endpoints (`select.segments`), so anchor-only edits can consume them. Deleting anchors or segments that disconnect an ordinary contour creates independent selected path objects, preserving appearance, baked transforms, sibling order and one-step Undo/Redo. Existing multi-subpath paths and compound members stay intact. A second Delete removes all selected survivors. Bounds-fitted gradients keep their original placement on the new objects; already placed gradients stay unchanged. Broader G11 scope, scores and estimates are unchanged. Evidence: `selected_segments_render_endpoint_markers_without_overlay_anchor_selection`, `clicking_a_segment_selects_its_endpoint_anchors_in_the_document` and `the_anchor_marks_paint_what_the_bezier_overlay_paints` in `crates/ui-egui/src/canvas/selection/tests.rs`, `crates/engine/tests/it/delete_path_pieces.rs` and the Delete/Backspace frame regression in `crates/ui-egui-tests-canvas/src/tests/removeanchors.rs`.
 
@@ -590,9 +590,13 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   each glyph is its largest strike's PNG, placed and transformed with the type, its fill and stroke ignored; PDF writes
   it in the font's Type 3 glyphs (or as an image), SVG as an image when type is outlined (live text leaves emoji to the
   viewer, and their fonts aren't embedded), EPS and legacy `.ai` as images, and Create Outlines makes embedded images.
-  Fonts with bitmaps but no outlines (Noto Color Emoji) are now found among the installed fonts. Limits: `sbix`
-  duplicate, flipped, JPEG and TIFF glyphs and `CBDT` BGRA and mask data draw nothing, nor do emoji in ruby or in
-  enveloped or warped type; estimate unchanged.
+  Fonts with bitmaps but no outlines (Noto Color Emoji) are now found among the installed fonts. `sbix`
+  duplicate and flipped glyphs draw the picture of the glyph they name, mirrored when flipped (a glyph with
+  a PNG of its own draws that one, and a named glyph must have one); PDF with real text writes these as images over
+  invisible text. In PDF with real text, a glyph with an oversized PNG or unreadable COLR layers is left out of the text
+  with a warning. Its outline, if it has one, is drawn where the text has paint. Tagged files
+  spell out its characters if the type draws anything. Envelopes and Warp effects bend bitmap glyphs as images.
+  Limits: `sbix` JPEG and TIFF glyphs, `CBDT` BGRA and mask data, and emoji in ruby draw nothing; estimate unchanged.
 - **Done:** COLR colour fonts (v0 and v1): a glyph's layers are vector art (solid colours, linear and radial
   gradients, clips, blend modes, palette 0, the foreground colour from the run's fill), placed with the type, drawn on
   the canvas, written as paths in SVG, EPS, legacy `.ai` and PDF with outlined text, as text in PDF, and editable

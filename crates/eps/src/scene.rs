@@ -6,13 +6,14 @@ use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::Shape;
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::cms::lab::{D50, Lab, XYZ_TO_SRGB, lab_to_roots, lab_to_srgb, roots_to_lab};
-use vectorcraft_color::gradient::RunColors;
+use vectorcraft_color::gradient::{RunColors, cut_stops};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::image_quad::max_stretch;
@@ -95,6 +96,11 @@ pub(crate) const PATTERN_TILES: &str = "pattern fills with more tiles than a fil
 const PATTERN_OFF_PLATE: &str =
     "pattern fills with more tiles than a fill places are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
 const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
+/// The warning for symbol instances past [`vectorcraft_doc::MAX_SYMBOL_NODES`], in legacy `.ai` files too.
+pub(crate) const SYMBOLS_LEFT_OUT: &str =
+    "symbol instances are left out where the art of all the symbol instances written would pass 16,000,000 objects";
+/// The warning for symbol instances past [`MAX_NEST`].
+pub(crate) const NESTED: &str = "symbols nested more than 8 deep in symbols and brush art are left out";
 const TOO_LARGE: &str = "the artwork is too large for EPS: what follows 256 MB of PostScript was left out";
 /// The most PostScript the page body may grow to: symbols and patterns that hold one another
 /// expand into every instance, so nesting depth alone doesn't bound the output. An image placed
@@ -364,6 +370,18 @@ impl GradientSpace {
 type Stops = Vec<(f64, Vec<f32>)>;
 /// A gradient's stops before their offsets are put in order and run from 0 to 1.
 type RawStops = Vec<(f32, Vec<f32>)>;
+/// The color space and raw stops of a gradient.
+type InkStops = (GradientSpace, RawStops);
+
+/// The inks of the slices of a gradient with a spot ink along or across a stroke ([`Scene::slice_inks`]).
+struct SliceInks {
+    /// The gradient the slices have pieces of.
+    gradient: vectorcraft_color::Gradient,
+    /// The space and stops of the whole gradient, when one space holds its inks.
+    whole: Option<InkStops>,
+    /// Without `whole`: the stops around the slice written last, and their space and stops.
+    part: Option<(RangeInclusive<usize>, Option<InkStops>)>,
+}
 
 /// A colour as written: in a process space (its first [`Space::n`] components) or a tint of a
 /// spot colour space defined in the setup.
@@ -692,6 +710,8 @@ pub(crate) struct Scene<'a> {
     cut_short: bool,
     /// Symbols and brush art being written inside one another.
     nest: u32,
+    /// Objects that the symbol instances written held, together ([`Self::symbol_art`]).
+    symbol_nodes: u64,
     /// Pattern tiles being written inside one another ([`Self::tiles`]).
     pattern_depth: u32,
     /// How many paths, compound paths, type objects and images the page holds so far, a clipping
@@ -727,6 +747,9 @@ pub(crate) struct Scene<'a> {
     /// that mixes a spot ink with colors written in RGB, or with one named for a process ink, is
     /// written in the colors it shows, without the ink ([`Self::ink_stops`]).
     process_rgb_mixes: bool,
+    /// The stops in spot inks of the slice of a gradient along or across a stroke that is filled next
+    /// ([`Self::gradient_slices`]).
+    slice_stops: Option<(GradientSpace, Stops)>,
     /// Overprinting is on in the page's graphics state ([`Self::overprint_on`]).
     overprinting: bool,
     /// The art being drawn inherits overprint from its brush stroke on a composite or In-RIP page
@@ -782,6 +805,7 @@ impl<'a> Scene<'a> {
             left_out: 0,
             cut_short: false,
             nest: 0,
+            symbol_nodes: 0,
             pattern_depth: 0,
             painted: 0,
             undistorted_groups: false,
@@ -795,6 +819,7 @@ impl<'a> Scene<'a> {
             keep_below: false,
             tiles_keep_below: false,
             process_rgb_mixes: false,
+            slice_stops: None,
             overprinting: false,
             brush_overprints: false,
             fonts: None,
@@ -827,6 +852,13 @@ impl<'a> Scene<'a> {
     #[cfg(test)]
     pub fn with_tile_work(mut self, limit: usize) -> Self {
         self.tile_work = TileWork::with_limit(limit);
+        self
+    }
+
+    /// This scene with `used` objects of symbol instances written already.
+    #[cfg(test)]
+    pub fn with_symbol_nodes(mut self, used: u64) -> Self {
+        self.symbol_nodes = used;
         self
     }
 
@@ -1281,10 +1313,7 @@ impl<'a> Scene<'a> {
                 }
             }
             NodeKind::SymbolInstance { symbol, xf } => {
-                if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
-                    && self.nest < MAX_NEST
-                    && let Some(art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf)
-                {
+                if let Some(art) = self.symbol_art(n, symbol, *xf) {
                     self.nest += 1;
                     self.node(&art, true);
                     self.nest -= 1;
@@ -1330,6 +1359,36 @@ impl<'a> Scene<'a> {
             self.forget_paint_warnings(warnings);
             self.warn(TOO_LARGE);
         }
+    }
+
+    /// The art of `n`, an instance of `symbol` placed by `xf`, within the objects that the symbol
+    /// instances of the page may hold together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]). `None`, with a
+    /// warning, past that and past [`MAX_NEST`]. An instance that does not fit takes nothing from what
+    /// the later ones have left. One whose PostScript is taken back at the page limit stays counted:
+    /// the count also bounds how many instances are tried. The symbols in cut tiles
+    /// ([`Self::tile_cuts`]) are bounded by the search for the cuts and by [`Self::tile_work`].
+    fn symbol_art(&mut self, n: &Node, symbol: &str, xf: Affine) -> Option<Node> {
+        let doc = self.doc;
+        if self.symbol_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES {
+            self.warn(SYMBOLS_LEFT_OUT);
+            return None;
+        }
+        let sym = doc.symbols.iter().find(|s| s.name == symbol)?;
+        if self.nest >= MAX_NEST {
+            self.warn(NESTED);
+            return None;
+        }
+        let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+        let most = doc.symbol_slice_map(symbol, xf).map_or_else(|| art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
+        let placed = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
+            let placed = doc.place_symbol_art(symbol, &art, xf);
+            let count = placed.as_ref().map_or(0, |a| a.count_with_masks() as u64);
+            (placed, count)
+        });
+        if placed.is_none() {
+            self.warn(SYMBOLS_LEFT_OUT);
+        }
+        placed.flatten()
     }
 
     /// The art that live object or distorted image `n` is written as, with the fills and strokes of
@@ -1849,19 +1908,12 @@ impl<'a> Scene<'a> {
                     if ws.simplified {
                         self.warn(SPREAD_SIMPLIFIED);
                     }
-                    // Only a slice that ends at a stop has that stop's swatch.
-                    if let Paint::Gradient(g) = &st.paint {
-                        self.warn_registration(&g.gradient);
-                    }
                     self.line("q");
                     self.push_path(&ws.clip);
                     self.body.push_str(clip_op(FillRule::NonZero));
-                    // The slices meet at colors that are no ink's.
-                    let outer = std::mem::replace(&mut self.process_rgb_mixes, true);
-                    for (shape, paint) in &ws.slices {
-                        self.fill(shape, FillRule::NonZero, paint, shape.bounding_box(), overprint);
+                    if let Some(g) = st.path_gradient() {
+                        self.gradient_slices(&g.gradient, &ws, overprint);
                     }
-                    self.process_rgb_mixes = outer;
                     self.line("Q");
                 }
             }
@@ -2165,6 +2217,12 @@ impl<'a> Scene<'a> {
                 (GradientSpace::Process(space), raw)
             }
         };
+        let stops = Self::written_stops(&space, raw);
+        (space, stops)
+    }
+
+    /// The stops `raw` in `space` as [`Self::gradient_stops`] gives them.
+    fn written_stops(space: &GradientSpace, raw: RawStops) -> Stops {
         let mut out: Stops = vec![];
         let mut last = 0.0f64;
         for (o, c) in raw {
@@ -2183,7 +2241,82 @@ impl<'a> Scene<'a> {
             }
             _ => out = vec![(0.0, vec![0.0; space.n()]), (1.0, vec![0.0; space.n()])],
         }
-        (space, out)
+        out
+    }
+
+    /// Fill the slices `ws` of gradient `g`, which runs along or across a stroke, each in the spot inks of
+    /// the whole gradient ([`Self::slice_inks`]) or else in the colors of its own piece.
+    fn gradient_slices(&mut self, g: &vectorcraft_color::Gradient, ws: &stroke::WrittenSlices, overprint: bool) {
+        // The slices that no space holds meet at colors that are no ink's.
+        let outer = std::mem::replace(&mut self.process_rgb_mixes, true);
+        let mut inks = self.slice_inks(g);
+        self.process_rgb_mixes = outer;
+        // Otherwise only a slice that ends at a stop has that stop's swatch.
+        if !(self.in_rip && inks.as_ref().is_some_and(|inks| inks.whole.is_some())) {
+            self.warn_registration(g);
+        }
+        self.process_rgb_mixes = true;
+        for ((shape, paint), span) in ws.slices.iter().zip(&ws.spans) {
+            self.slice_stops = inks.as_mut().and_then(|inks| self.stops_of_slice(inks, *span));
+            let see_through = matches!(paint, Paint::Gradient(piece) if piece.gradient.stops.iter().any(|s| s.opacity < 1.0));
+            if see_through && self.slice_stops.is_some() {
+                self.warn(TRANSPARENCY);
+            }
+            self.fill(shape, FillRule::NonZero, paint, shape.bounding_box(), overprint);
+        }
+        self.slice_stops = None;
+        self.process_rgb_mixes = outer;
+    }
+
+    /// The inks of the slices of gradient `g`, which runs along or across a stroke. `None` when it names no
+    /// spot ink or mixes by a method that spot inks are not kept in.
+    fn slice_inks(&mut self, g: &vectorcraft_color::Gradient) -> Option<SliceInks> {
+        let (names, plate_named) = self.gradient_spots(g, &g.reached_stops());
+        if !g.method.is_classic() || (names.is_empty() && !plate_named.contains(&true)) {
+            return None;
+        }
+        let (unrolled, _) = g.unrolled_simplified(run_colors(g));
+        let gradient = unrolled.into_owned().into_parts()?;
+        // The RGB colors of several spot inks at Level 2 are for the slices between two of them alone.
+        let warnings = self.warnings.len();
+        let whole = match self.kept_ink_stops(&gradient) {
+            Some((GradientSpace::Overprint(_), _)) => {
+                self.warnings.truncate(warnings);
+                None
+            }
+            whole => whole,
+        };
+        Some(SliceInks { gradient, whole, part: None })
+    }
+
+    /// [`Self::ink_stops`] of all or a part of a gradient along or across a stroke. Without them, the
+    /// warnings are left to the slices written in process colors.
+    fn kept_ink_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<InkStops> {
+        let warnings = self.warnings.len();
+        let inks = self.ink_stops(g);
+        if inks.is_none() {
+            self.warnings.truncate(warnings);
+        }
+        inks
+    }
+
+    /// The stops of the slice whose piece of the gradient runs from `from` to `to`, in the space of the whole
+    /// gradient, or else in one of the stops around that piece alone. `None` when neither keeps the spot inks.
+    fn stops_of_slice(&mut self, inks: &mut SliceInks, (from, to): (f64, f64)) -> Option<(GradientSpace, Stops)> {
+        let (from, to) = (from as f32, to as f32);
+        let (space, stops) = match &inks.whole {
+            Some(whole) => whole,
+            None => {
+                let around = inks.gradient.stops_around(from, to)?;
+                if inks.part.as_ref().is_none_or(|(part, _)| *part != around) {
+                    let part = inks.gradient.part(around.clone());
+                    inks.part = Some((around, self.kept_ink_stops(&part)));
+                }
+                inks.part.as_ref()?.1.as_ref()?
+            }
+        };
+        let mix = |a: &Vec<f32>, b: &Vec<f32>, v: f32| -> Vec<f32> { a.iter().zip(b).map(|(a, b)| a + (b - a) * v).collect() };
+        Some((space.clone(), Self::written_stops(space, cut_stops(stops, from, to, mix))))
     }
 
     /// Does stop `s` print its tint in every ink of the gradient's space: is it linked to
@@ -2292,7 +2425,7 @@ impl<'a> Scene<'a> {
     /// when spot inks can't be kept or when the gradient mixes by the Perceptual method or around the hue wheel. At Level 2,
     /// also with a warning, spot inks that would share an RGB alternate at Level 3 give their tints
     /// to be written in RGB ([`GradientSpace::Overprint`]), so both levels have the same colors.
-    fn ink_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<(GradientSpace, RawStops)> {
+    fn ink_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<InkStops> {
         let reached = g.reached_stops();
         let (mut names, plate_named) = self.gradient_spots(g, &reached);
         let named = !names.is_empty();
@@ -2606,6 +2739,9 @@ impl<'a> Scene<'a> {
     /// both levels; a diamond: four linear gradients, [`Self::diamond_quadrants`]). Overprinting
     /// on a plate, it is clipped to the levels where it puts ink down ([`Self::inked_spans`]).
     fn gradient(&mut self, g: &GradientPaint, bounds: Rect, area: Rect) {
+        if let Some((space, stops)) = self.slice_stops.take() {
+            return self.gradient_in_inks(g, &g.resolve(bounds), area, &space, &stops);
+        }
         // Smooth PostScript shadings need a nonzero interval for the color that they pad.
         let padded = if self.smooth_gradients() { g.with_hard_padding(bounds, 1e-5) } else { None };
         let g = padded.as_ref().unwrap_or(g);
@@ -2650,21 +2786,34 @@ impl<'a> Scene<'a> {
             return self.gradient(&paint, bounds, area);
         }
         let (space, stops) = self.gradient_stops(&g.gradient);
+        self.gradient_in_inks(g, &geom, area, &space, &stops);
+    }
+
+    /// [`Self::gradient_in`], one ink at a time where it overprints on a page that the output device
+    /// separates.
+    fn gradient_in_inks(
+        &mut self,
+        g: &GradientPaint,
+        geom: &vectorcraft_color::GradientGeom,
+        area: Rect,
+        space: &GradientSpace,
+        stops: &[(f64, Vec<f32>)],
+    ) {
         if !(self.in_rip && self.overprinting) {
-            return self.gradient_in(g, &geom, area, &space, &stops);
+            return self.gradient_in(g, geom, area, space, stops);
         }
         // Overprinting on a page that the output device separates, it leaves the ink below where
         // it puts none down, as on a plate.
         let keep = std::mem::replace(&mut self.keep_below, true);
         if space.n() == 1 {
-            self.gradient_in(g, &geom, area, &space, &stops);
+            self.gradient_in(g, geom, area, space, stops);
         }
         // In each ink it puts down alone: DeviceCMYK replaces all four process inks, and a DeviceN
         // space all of its own.
         for i in (0..space.n()).filter(|&i| space.n() > 1 && stops.iter().any(|(_, c)| c.get(i).is_some_and(|v| *v > 0.0))) {
-            let Some(ink) = self.ink_space(&space, i) else { continue };
+            let Some(ink) = self.ink_space(space, i) else { continue };
             let amounts: Stops = stops.iter().map(|(o, c)| (*o, vec![c.get(i).copied().unwrap_or(0.0)])).collect();
-            self.gradient_in(g, &geom, area, &ink, &amounts);
+            self.gradient_in(g, geom, area, &ink, &amounts);
         }
         self.keep_below = keep;
     }

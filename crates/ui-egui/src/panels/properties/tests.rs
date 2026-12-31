@@ -288,6 +288,63 @@ fn several_paths_offer_group_clipping_mask_and_unite() {
     assert!(panel.shows("Group") && !panel.shows("Unite"), "path and type");
 }
 
+#[test]
+fn the_unite_quick_action_names_the_shortcut_for_a_permanent_unite() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = new_app();
+    let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 40.0, 40.0, 40.0, 40.0));
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| super::selection_sections::quick_actions(app, ui, false));
+    panel.app().run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
+    let named = crate::keymap::with_keys("Unite", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+    for (compound, mods, expected) in [(false, Modifiers::NONE, true), (true, Modifiers::NONE, false), (true, Modifiers::ALT, true)] {
+        panel.app().ui.shape_modes_compound = compound;
+        panel.frame_with(vec![Event::ModifiersChanged(mods)]);
+        panel.hover("Unite");
+        panel.advance(2.0);
+        panel.frame();
+        panel.frame();
+        assert_eq!(!panel.painted(&named).is_empty(), expected, "{:?}", panel.texts());
+    }
+}
+
+#[test]
+fn the_more_quick_actions_unite_row_shows_the_shortcut_for_a_permanent_unite() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = new_app();
+    let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 40.0, 40.0, 40.0, 40.0));
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    let command = quick_actions::UNITE;
+    app.run("ui.quickActions.remove", json!({"command": command})).unwrap();
+    let mut panel = Panel::new(app, quick_action_buttons);
+    panel.app().run("shortcuts.set", json!({"id": command, "shortcut": "Shift+F11", "force": true})).unwrap();
+    panel.click("More Quick Actions");
+    let shortcut = crate::keymap::chord_text("Shift+F11");
+    for (compound, mods, expected) in [
+        (false, Modifiers::NONE, Some(shortcut.as_str())),
+        (false, Modifiers::ALT, None),
+        (true, Modifiers::ALT, Some(shortcut.as_str())),
+        (true, Modifiers::NONE, None),
+    ] {
+        panel.app().ui.shape_modes_compound = compound;
+        panel.frame_with(vec![Event::ModifiersChanged(mods)]);
+        assert_eq!(panel.menu_item_shortcut("Unite").as_deref(), expected, "compound {compound}, modifiers {mods:?}");
+    }
+
+    panel.key(Key::Escape, Modifiers::NONE);
+    let members: Vec<_> = {
+        let mut app = panel.app();
+        app.ui.shape_modes_compound = false;
+        app.run("object.compoundShape.make", json!({"mode": vectorcraft_doc::ShapeMode::Subtract.name()})).unwrap();
+        let st = app.session.active().unwrap();
+        st.doc.node(st.selection.objects[0]).unwrap().children().unwrap().iter().map(|node| node.id.0).collect()
+    };
+    panel.app().run("select.set", json!({"ids": members})).unwrap();
+    assert_eq!(vectorcraft_engine::cmd::selected_member_modes(&panel.app().session).len(), 2);
+    panel.click("More Quick Actions");
+    assert_eq!(panel.menu_item_shortcut("Unite"), None);
+}
+
 /// #6333: the Unite Quick Action is the Pathfinder panel's Shape Mode. A click unites the paths;
 /// Alt-click makes a compound shape; the Compound Shapes setting swaps the two; selected members of
 /// a compound shape take Add.
@@ -760,6 +817,28 @@ fn quick_actions_follow_the_selection() {
             },
             &[],
             &["livePaint.merge"],
+        ),
+        (
+            "a Live Paint group and a path without an outline to merge",
+            |app| {
+                let (group, art, _) = live_paint(app);
+                let mask = rect(app, 400.0, 30.0, 20.0, 20.0);
+                app.run("select.set", json!({"ids": [art, mask]})).unwrap();
+                let hidden = app.run("object.clippingMask.make", json!({})).unwrap()["id"].clone();
+                app.run("select.set", json!({"ids": [group, hidden]})).unwrap();
+            },
+            &[],
+            &["livePaint.merge"],
+        ),
+        (
+            "a group that holds type",
+            |app| {
+                let (_, path, text) = live_paint(app);
+                app.run("select.set", json!({"ids": [path, text]})).unwrap();
+                app.run("object.group", json!({})).unwrap();
+            },
+            &["type.createOutlines"],
+            &["ui.findAndReplace"],
         ),
         (
             "two plain paths",

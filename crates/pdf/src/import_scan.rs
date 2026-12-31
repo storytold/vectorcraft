@@ -994,14 +994,19 @@ impl Compositing {
         }
     }
 
-    /// Can the builder keep the art of `form`, drawn in this state, as one group on one layer? Only a
+    /// When the builder can keep the art of `form`, drawn in this state, as one group on one layer: for a
     /// transparency group that isolates, knocks out, or is composited as a whole. The art of any other
     /// form goes to its own layers.
-    fn keeps_group(self, form: &Dict<'_>) -> bool {
-        let Some(group) = form.get::<Dict<'_>>(b"Group") else { return false };
+    fn keeps_group(self, form: &Dict<'_>) -> Keeps {
+        let Some(group) = form.get::<Dict<'_>>(b"Group") else { return Keeps::Loose };
         let isolates = group.get::<bool>(b"I") == Some(true);
-        let knocks_out = group.get::<bool>(b"K") == Some(true);
-        isolates || knocks_out || self.see_through || self.blends || self.masked
+        if isolates || self.see_through || self.blends || self.masked {
+            Keeps::Whole
+        } else if group.get::<bool>(b"K") == Some(true) {
+            Keeps::Elements
+        } else {
+            Keeps::Plain
+        }
     }
 
     /// The state that the content of `form` starts in. That of a transparency group starts opaque, in Normal
@@ -1057,6 +1062,9 @@ fn sets_a_blend_mode(state: &Dict<'_>) -> bool {
 struct HiddenState {
     /// The text rendering mode.
     text_mode: i64,
+    /// Whether hidden content selected a font whose glyphs are outlines, not a Type 3 font. False for
+    /// a font that was selected outside of it.
+    outline_font: bool,
     compositing: Compositing,
     /// How many states are saved round the form.
     saves: usize,
@@ -1115,6 +1123,21 @@ impl Claim {
     }
 }
 
+/// When the builder keeps the art of a clip or form as one group on one layer.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Keeps {
+    /// Never: a clip, or a form that is no transparency group. Its art is that of the group round it.
+    #[default]
+    Loose,
+    /// Never: a transparency group that shows as its art does without it. It is one element of a knockout
+    /// group round it.
+    Plain,
+    /// A knockout group: unless one group that is not kept is all its art, which leaves nothing to knock out.
+    Elements,
+    /// Always: a transparency group that isolates or is composited as a whole.
+    Whole,
+}
+
 /// A clip or form open in the walk, whose art the builder gathers.
 #[derive(Default)]
 struct ReopenFrame {
@@ -1128,9 +1151,48 @@ struct ReopenFrame {
     hidden_art: bool,
     /// Some of that art is visible in the file and is drawn on a visible layer.
     shown_art: bool,
-    /// The form is one the builder can keep as one group on one layer ([`Compositing::keeps_group`]).
-    /// The art of a clip, and of any other form, goes to its own layers.
-    one_group: bool,
+    /// When the builder keeps the form as one group on one layer ([`Compositing::keeps_group`]).
+    keeps: Keeps,
+    /// It has an object in no transparency group in it, or a transparency group that is kept.
+    loose: bool,
+    /// How many transparency groups that are not kept it has, not those in one another.
+    plain_groups: usize,
+    /// How many clips and forms with objects are nested in it.
+    depth: usize,
+    /// It has a clip, or a form that is no transparency group, with nothing in it.
+    empty_clip: bool,
+}
+
+impl ReopenFrame {
+    /// Is the art kept as one group on one layer? The builder doesn't cut clips nested deeper than
+    /// [`MAX_NESTING`] in a knockout group by layer.
+    fn is_kept(&self) -> bool {
+        match self.keeps {
+            Keeps::Loose | Keeps::Plain => false,
+            Keeps::Elements => self.loose || self.plain_groups != 1 || self.depth > MAX_NESTING + 1,
+            Keeps::Whole => true,
+        }
+    }
+
+    /// Adds the objects of the frame `inner`, which ends in this one. One clip in another with nothing else in
+    /// it counts as an object: the builder reads two of one open path as a path that isn't painted, and the
+    /// paths are not compared here.
+    fn add_objects(&mut self, inner: &Self) {
+        let unpainted = !inner.loose && inner.plain_groups == 0;
+        if unpainted && !inner.empty_clip {
+            self.empty_clip |= inner.keeps == Keeps::Loose;
+            return;
+        }
+        self.depth = self.depth.max(inner.depth.saturating_add(1));
+        if inner.keeps == Keeps::Loose {
+            self.loose |= inner.loose || unpainted;
+            self.plain_groups = self.plain_groups.saturating_add(inner.plain_groups);
+        } else if inner.is_kept() {
+            self.loose = true;
+        } else {
+            self.plain_groups = self.plain_groups.saturating_add(1);
+        }
+    }
 }
 
 /// The path being built, as far as it tells what the interpreter draws of it.
@@ -1710,8 +1772,20 @@ impl<'p> Walker<'_, 'p> {
                 frame.first_art.merge(claim);
             }
             frame.art = true;
+            frame.loose = true;
             frame.hidden_art |= hidden;
             frame.shown_art |= !hidden && layer_on;
+        }
+    }
+
+    /// Record invisible text that an all-on copy draws: it paints nothing, but the builder adds it as an
+    /// object of the group it is in.
+    fn reopen_unpainted(&mut self) {
+        if self.check_reopen
+            && self.reopen_level().0
+            && let Some(frame) = self.frames.last_mut()
+        {
+            frame.loose = true;
         }
     }
 
@@ -1724,9 +1798,9 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
-    /// A clip or a form begins. `one_group`: the builder can keep the art drawn in it as one group
-    /// on one layer.
-    fn open_frame(&mut self, one_group: bool) {
+    /// A clip or a form begins. `keeps`: when the builder keeps the art drawn in it as one group on one
+    /// layer.
+    fn open_frame(&mut self, keeps: Keeps) {
         if !self.check_reopen {
             return;
         }
@@ -1735,7 +1809,7 @@ impl<'p> Walker<'_, 'p> {
             self.reopen_unsafe = true;
             return;
         }
-        self.frames.push(ReopenFrame { one_group, ..ReopenFrame::default() });
+        self.frames.push(ReopenFrame { keeps, ..ReopenFrame::default() });
     }
 
     /// Whether the form `dict`, drawn next, is that of a layer this app wrote ([`crate::forms::LAYER_FORM`]),
@@ -1758,7 +1832,7 @@ impl<'p> Walker<'_, 'p> {
             }
             let on = frame.claim.on || frame.first_art.on;
             let off = frame.claim.off || frame.first_art.off;
-            self.reopen_unsafe |= frame.one_group && ((frame.hidden_art && on) || (frame.shown_art && off));
+            self.reopen_unsafe |= frame.is_kept() && ((frame.hidden_art && on) || (frame.shown_art && off));
             if let Some(outer) = self.frames.last_mut() {
                 // Art no tag routes settles nothing.
                 let claim = Claim { on, off, settled: frame.art && (on || off) };
@@ -1766,6 +1840,7 @@ impl<'p> Walker<'_, 'p> {
                 if claim.settled {
                     outer.first_art.merge(claim);
                 }
+                outer.add_objects(&frame);
                 outer.art |= frame.art;
                 outer.hidden_art |= frame.hidden_art;
                 outer.shown_art |= frame.shown_art;
@@ -2016,7 +2091,7 @@ impl<'p> Walker<'_, 'p> {
                 }
                 // The interpreter sets no clip for an empty path.
                 if std::mem::take(&mut clip) && begun {
-                    self.open_frame(false);
+                    self.open_frame(Keeps::Loose);
                 }
             }
             match op {
@@ -2047,20 +2122,25 @@ impl<'p> Walker<'_, 'p> {
                     if let Some(d) = inner.get_ext_g_state(gs.0) {
                         self.note_parameters(form_saves + saved.len(), &d);
                         state.compositing.set(&d);
+                        if let Some(font) = state_font(&d) {
+                            state.outline_font = is_outline_font(&font);
+                        }
                     }
                 }
                 TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => clip = true,
                 TypedInstruction::BeginText(_) => text_clip.begin(),
-                TypedInstruction::EndText(_) if text_clip.end() => self.open_frame(false),
+                TypedInstruction::EndText(_) if text_clip.end() => self.open_frame(Keeps::Loose),
                 TypedInstruction::TextRenderingMode(mode) => state.text_mode = mode.0.as_i64(),
-                TypedInstruction::Shading(_) => self.reopen_drawn(),
+                TypedInstruction::TextFont(t) => state.outline_font = inner.get_font(t.0).is_some_and(|font| is_outline_font(&font)),
+                // As in the page's walk, a shading that is missing from the resources draws nothing.
+                TypedInstruction::Shading(s) if inner.get_shading(s.0).is_some() => self.reopen_drawn(),
                 TypedInstruction::ShowText(_)
                 | TypedInstruction::ShowTexts(_)
                 | TypedInstruction::NextLineAndShowText(_)
                 | TypedInstruction::ShowTextWithParameters(_)
                     if self.reopen_level().0 && shows_glyphs(&op) =>
                 {
-                    self.follow_hidden_text(&mut text_clip, state.text_mode);
+                    self.follow_hidden_text(&mut text_clip, state);
                 }
                 TypedInstruction::InlineImage(i) => self.reopen_drawn_xobject(i.0.dict()),
                 TypedInstruction::XObject(x) => {
@@ -2074,11 +2154,13 @@ impl<'p> Walker<'_, 'p> {
         blank_tail(data.get(iter.committed()..).unwrap_or_default())
     }
 
-    fn follow_hidden_text(&mut self, text_clip: &mut TextClip, mode: i64) {
-        text_clip.show(mode);
-        match mode {
-            3 => {}
-            // The hidden walk does not track fonts. Type 3 glyphs can paint in mode 7.
+    fn follow_hidden_text(&mut self, text_clip: &mut TextClip, state: HiddenState) {
+        text_clip.show(state.text_mode);
+        match state.text_mode {
+            3 => self.reopen_unpainted(),
+            // The glyphs only clip.
+            7 if state.outline_font => {}
+            // Type 3 glyphs can paint in mode 7, and so can those of a font the walk does not know.
             7 => self.reopen_unsafe = true,
             _ => self.reopen_drawn(),
         }
@@ -2196,8 +2278,8 @@ impl<'p> Walker<'_, 'p> {
     }
 
     /// A clip is set in the current state, or a form's box clips its content ([`Self::open_frame`]).
-    fn open_state_frame(&mut self, one_group: bool) {
-        self.open_frame(one_group);
+    fn open_state_frame(&mut self, keeps: Keeps) {
+        self.open_frame(keeps);
         let frames = self.frames.len();
         if let Some(state) = self.states.last_mut() {
             state.frames = frames;
@@ -2256,7 +2338,9 @@ impl<'p> Walker<'_, 'p> {
         {
             let mode = state.images.text_mode;
             text_clip.show(mode);
-            if mode != 3 && (mode != 7 || state.images.font.is_some()) {
+            if mode == 3 {
+                self.reopen_unpainted();
+            } else if mode != 7 || state.images.font.is_some() {
                 self.reopen_drawn();
             }
         }
@@ -3039,7 +3123,12 @@ impl<'p> Walker<'_, 'p> {
 
     fn walk_xobject(&mut self, s: &Stream<'p>, res: &Resources<'p>, depth: u32) {
         if !self.is_visible() {
-            let state = HiddenState { text_mode: self.state().images.text_mode, compositing: self.compositing(), saves: self.states.len() };
+            let state = HiddenState {
+                text_mode: self.state().images.text_mode,
+                outline_font: false,
+                compositing: self.compositing(),
+                saves: self.states.len(),
+            };
             self.hidden_xobject(s, res, depth, state);
             return;
         }
@@ -3154,7 +3243,7 @@ impl<'p> Walker<'_, 'p> {
                 // The interpreter sets no clip for an empty path.
                 if clips && self.path.ended.is_some() {
                     self.layer_begins = false;
-                    self.open_state_frame(false);
+                    self.open_state_frame(Keeps::Loose);
                 }
             }
             if let Some((stroke, selection)) = Self::pattern_selection(&op, res)
@@ -3196,7 +3285,7 @@ impl<'p> Walker<'_, 'p> {
                 }
                 TypedInstruction::LineCap(cap) => self.set_round_caps(cap.0.as_i64() == 1),
                 TypedInstruction::BeginText(_) => text_clip.begin(),
-                TypedInstruction::EndText(_) if text_clip.end() => self.open_state_frame(false),
+                TypedInstruction::EndText(_) if text_clip.end() => self.open_state_frame(Keeps::Loose),
                 TypedInstruction::Transform(t) => self.concat(cm_matrix(&t)),
                 TypedInstruction::SaveState(_) => self.save(),
                 TypedInstruction::RestoreState(_) => self.restore_in_stream(),
@@ -3480,6 +3569,11 @@ fn state_font<'p>(state: &Dict<'p>) -> Option<Dict<'p>> {
     let dict = entries.next()?.into_dict()?;
     entries.next()?.into_number()?;
     Some(dict)
+}
+
+/// Whether font `f` names a type other than Type 3, whose glyphs are content streams.
+fn is_outline_font(f: &Dict<'_>) -> bool {
+    f.get::<Name<'_>>(b"Subtype").is_some_and(|kind| kind.as_ref() != b"Type3")
 }
 
 /// The PostScript name of font `f`: its `BaseFont`. A composite (Type 0) font's `BaseFont` is its

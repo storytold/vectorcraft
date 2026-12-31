@@ -18,12 +18,14 @@ use craft::theme::Srgba;
 use craft::ui::canvas::{CanvasSpace, canvas_space};
 use craft::ui::canvas_controls::{HoverOutline, HoverShape, SelectionOutline, line_run, path_runs};
 use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, PaintUi, Props as _, Role, Show as _, Styled as _};
+use craft::ui::runtime::env::Env;
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx};
-use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, SubPath, Vec2};
+use craft_geom::{Affine, AnchorKind, BezPath, PathData, PathEl, Point, SubPath, Vec2};
 use egui::{Color32, Rect, Response, Shape, Stroke, StrokeKind, vec2};
-use vectorcraft_doc::hit::drawn_object;
-use vectorcraft_doc::{Document, NodeId, NodeKind};
+use vectorcraft_doc::hit::{drawn_object, placed_within};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes, artboard_holds};
 use vectorcraft_engine::{DocState, Prefs, ViewInfo};
+use vectorcraft_render::RenderOptions;
 use vectorcraft_tools::{HoverTarget, Mods};
 
 use crate::caches::{HoverOutlineCache, HoverOutlineKey, Hovered};
@@ -265,6 +267,256 @@ pub(super) fn show_outline_registrations(app: &VectorcraftApp, ui: &egui::Ui, sp
             }
         }
     }
+}
+
+/// The most centers View › Show Object Centers paints without leaving any out ([`centers_in_view`]).
+const MOST_OBJECT_CENTERS: usize = 20_000;
+
+/// Centers and layer colors for visible art, scoped to `root` when given.
+fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: &RenderOptions) -> Vec<(Point, Color32)> {
+    centers_by_object(doc, root, hides, opts).into_iter().map(|(_, at, color)| (at, color)).collect()
+}
+
+/// [`object_centers`], each with its object.
+fn centers_by_object(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: &RenderOptions) -> Vec<(NodeId, Point, Color32)> {
+    fn shows_child_centers(node: &Node, opts: &RenderOptions) -> bool {
+        // Envelopes and repeats draw evaluated art. A source-only trace draws no traced shapes.
+        let view = opts.trace_view(node);
+        (view.shows_result() || view.shows_outlines()) && !matches!(node.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_))
+    }
+
+    /// The Outline state of each pass that draws the members of `node`: on by the layer's options or as the traced
+    /// shapes of a view that shows their outlines. A view that shows the result under the outlines draws them twice.
+    fn outlines_inside(node: &Node, opts: &RenderOptions) -> &'static [bool] {
+        let view = opts.trace_view(node);
+        match (opts.layer_outline(node), view.shows_result(), view.shows_outlines()) {
+            (true, ..) | (false, false, true) => &[true],
+            (false, true, true) => &[false, true],
+            (false, _, false) => &[false],
+        }
+    }
+
+    fn with_outline(opts: &RenderOptions, outline: bool) -> std::borrow::Cow<'_, RenderOptions> {
+        if outline == opts.outline { std::borrow::Cow::Borrowed(opts) } else { std::borrow::Cow::Owned(RenderOptions { outline, ..opts.clone() }) }
+    }
+
+    /// Drops the centers from `start` on of an object that has the same one since then: the passes of one view share
+    /// most of them. Other objects keep theirs, also at the same place.
+    fn drop_repeats(centers: &mut Vec<(NodeId, Point, Color32)>, start: usize) {
+        let mut seen = std::collections::HashSet::new();
+        let found = centers.split_off(start);
+        centers.extend(found.into_iter().filter(|(id, at, color)| seen.insert((*id, at.x.to_bits(), at.y.to_bits(), *color))));
+    }
+
+    // Each split excludes its source rectangle from the traced art.
+    type SourceClips = Vec<(Affine, craft_geom::Rect)>;
+    fn walk(
+        node: &Node,
+        color: Color32,
+        symbols: &SymbolBoxes<'_>,
+        hides: ViewHides,
+        opts: &RenderOptions,
+        clips: &mut SourceClips,
+        out: &mut Vec<(NodeId, Point, Color32)>,
+    ) {
+        let color = if let NodeKind::Layer { color, .. } = &node.kind { c32(color.rgb()) } else { color };
+        let split = opts.trace_split_source(node).map(|(xf, rect)| (xf.inverse(), rect));
+        let mut mark = |node: &Node, part: Option<&(Affine, craft_geom::Rect)>| {
+            let inside = |at: Point, (to_source, rect): &(Affine, craft_geom::Rect)| rect.contains(*to_source * at);
+            if node.shows_center()
+                && let Some(at) = node.center_point_with(symbols)
+                && !clips.iter().any(|clip| inside(at, clip))
+                && part.is_none_or(|part| inside(at, part))
+            {
+                out.push((node.id, at, color));
+            }
+        };
+        mark(node, None);
+        // A trace view draws the source image apart from the traced shapes, in a split on its own side.
+        let source = opts.trace_view_source(node);
+        if let Some(source) = source {
+            mark(source, split.as_ref());
+        }
+        if !shows_child_centers(node, opts) {
+            return;
+        }
+        let clip_count = clips.len();
+        clips.extend(split);
+        let source = source.map(|source| source.id);
+        // The object's own view can keep a trace's hidden source among the children while Outline draws the result.
+        let every_child = matches!(node.kind, NodeKind::Compound { .. });
+        let start = out.len();
+        let passes = outlines_inside(node, opts);
+        for &outline in passes {
+            let opts = with_outline(opts, outline);
+            for child in hides.children(node).filter(|child| (child.visible || every_child) && source != Some(child.id)) {
+                walk(child, color, symbols, hides, &opts, clips, out);
+            }
+        }
+        if passes.len() > 1 {
+            drop_repeats(out, start);
+        }
+        clips.truncate(clip_count);
+    }
+    let shown = |node: &Node| node.visible && !node.hidden_by_view(hides.templates, hides.guides);
+    let symbols = doc.symbol_boxes();
+    let mut out = Vec::new();
+    if let Some(id) = root {
+        let Some(path) = doc.ancestry(id) else { return out };
+        // The passes that draw the object, each with the splits around it: at most one in Preview, and those in Outline
+        // that differ in their splits.
+        let mut passes: Vec<(bool, SourceClips)> = vec![(opts.outline, Vec::new())];
+        for ancestor in path {
+            let Some(node) = doc.node(ancestor).filter(|node| shown(node)) else { return out };
+            if ancestor == id {
+                continue;
+            }
+            let mut inside: Vec<(bool, SourceClips)> = Vec::new();
+            for (outline, mut clips) in passes {
+                let opts = with_outline(opts, outline);
+                if !shows_child_centers(node, &opts) {
+                    continue;
+                }
+                if let Some((xf, rect)) = opts.trace_split_source(node) {
+                    let placed = vectorcraft_doc::hit::drawn_transform(doc, ancestor) * xf;
+                    clips.push((placed.inverse(), rect));
+                }
+                for &outline in outlines_inside(node, &opts) {
+                    // test-lint: allow repeat-scan-in-loop the list holds at most one pass for each trace around the object
+                    if !inside.contains(&(outline, clips.clone())) {
+                        inside.push((outline, clips.clone()));
+                    }
+                }
+            }
+            passes = inside;
+        }
+        if let Some(node) = drawn_object(doc, id) {
+            for (outline, mut clips) in passes {
+                walk(&node, c32(doc.layer_color(id)), &symbols, hides, &with_outline(opts, outline), &mut clips, &mut out);
+            }
+            drop_repeats(&mut out, 0);
+        }
+        return out;
+    }
+    let mut clips = Vec::new();
+    for layer in doc.layers.iter().filter(|layer| shown(layer)) {
+        let placed = placed_within(layer);
+        walk(placed.as_ref().unwrap_or(layer), Color32::BLACK, &symbols, hides, opts, &mut clips, &mut out);
+    }
+    out
+}
+
+/// Artboard bounds split by their centers along the wider axis.
+enum CenterArtboards {
+    Board(craft_geom::Rect),
+    Branch(craft_geom::Rect, Box<[Self; 2]>),
+}
+
+impl CenterArtboards {
+    fn new(rects: &mut [craft_geom::Rect]) -> Option<Self> {
+        let bounds = rects.iter().copied().reduce(|a, b| a.union(b))?;
+        if rects.len() == 1 {
+            return Some(Self::Board(bounds));
+        }
+        let axis = |rect: &craft_geom::Rect| if bounds.width() >= bounds.height() { rect.center().x } else { rect.center().y };
+        let mid = rects.len() / 2;
+        rects.select_nth_unstable_by(mid, |a, b| axis(a).total_cmp(&axis(b)));
+        let (left, right) = rects.split_at_mut(mid);
+        Some(Self::Branch(bounds, Box::new([Self::new(left)?, Self::new(right)?])))
+    }
+
+    fn contains(&self, at: Point) -> bool {
+        match self {
+            Self::Board(rect) => artboard_holds(*rect, at),
+            Self::Branch(bounds, children) => artboard_holds(*bounds, at) && children.iter().any(|child| child.contains(at)),
+        }
+    }
+}
+
+/// The `centers` whose marks, `side` points across, show in `view`. Of more than [`MOST_OBJECT_CENTERS`], the first in
+/// each square of the page as big as a mark, so that the marks painted are limited by the size of the canvas. The
+/// squares stay in place on the page while the view pans.
+fn centers_in_view(centers: &[(Point, Color32)], view: &CanvasView, side: f32) -> Vec<(Point, Color32)> {
+    let near = view.rect.expand(side / 2.0);
+    let to_screen = view.affine();
+    let in_view = |at: Point| {
+        let on_screen = to_screen * at;
+        near.contains(egui::pos2(on_screen.x as f32, on_screen.y as f32))
+    };
+    let mut shown: Vec<(Point, Color32)> = centers.iter().filter(|(at, _)| in_view(*at)).copied().collect();
+    if shown.len() > MOST_OBJECT_CENTERS {
+        let mut taken = HashSet::new();
+        let square = |v: f64| (v * view.zoom / f64::from(side)).floor() as i64;
+        shown.retain(|(at, _)| taken.insert((square(at.x), square(at.y))));
+    }
+    shown
+}
+
+/// One window's cached object center positions and layer colors.
+pub(crate) struct ObjectCenters {
+    doc: Weak<Document>,
+    stamp: u64,
+    centers: Vec<(Point, Color32)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CENTERS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Draws and describes the visible object center marks in `win`.
+pub(super) fn show_object_centers(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, win: Win, kind: BodyKind) {
+    let flags = &app.ui.view;
+    if !flags.object_centers || !flags.edges || app.ui.presenting() || (super::shows_current(app, win) && super::revolve_editing(app)) {
+        return;
+    }
+    let Some(st) = app.session.documents().get(win.0).filter(|st| !hidden(app, st)) else { return };
+    let hides = view_hides(app);
+    let root = match &st.doc.pattern_edit {
+        Some(edit) => Some(st.isolation.filter(|id| st.doc.ancestry(*id).is_some_and(|path| path.contains(&edit.layer))).unwrap_or(edit.layer)),
+        None => st.isolation,
+    };
+    let (outline, trace_source) = super::raster::canvas_trace_inputs(app, (kind == BodyKind::Pane).then_some(win));
+    let opts = super::raster::trace_options(outline, trace_source);
+    let mut stamp = DefaultHasher::new();
+    let trim = flags.trim_view && !st.doc.artboards.is_empty();
+    (st.revision, root, hides.templates, hides.guides, trim, vectorcraft_text::shared_layout_inputs()).hash(&mut stamp);
+    (opts.outline, &opts.trace_source).hash(&mut stamp);
+    let stamp = stamp.finish();
+    let memo = &mut app.canvas.object_centers;
+    if memo.as_ref().is_none_or(|memo| memo.doc.as_ptr() != Arc::as_ptr(&st.doc) || memo.stamp != stamp) {
+        #[cfg(test)]
+        CENTERS_BUILT.with(|count| count.set(count.get() + 1));
+        let mut centers = object_centers(&st.doc, root, hides, &opts);
+        if trim {
+            let mut rects: Vec<_> = st.doc.artboards.iter().map(|board| board.rect).collect();
+            if let Some(artboards) = CenterArtboards::new(&mut rects) {
+                centers.retain(|(at, _)| artboards.contains(*at));
+            }
+        }
+        *memo = Some(ObjectCenters { doc: Arc::downgrade(&st.doc), stamp, centers });
+    }
+    let grow = grow(&app.session.prefs);
+    let side = selection_dot_side(Env::of(ui).tokens.tokens().size.handle.sm, grow);
+    let centers = centers_in_view(memo.as_ref().map_or(&[], |memo| memo.centers.as_slice()), &space.view, side);
+    if !centers.is_empty() {
+        describe_centers(ui, space.view.rect, centers.len(), super::canvas_id(win));
+        let dots = Dots { centers, grow, ..Dots::default() };
+        SelectionDots { common: Common::new(), dots: &dots, registrations_visible: false }.label("Object centers").show_at(ui, space.view.rect);
+    }
+}
+
+/// Tells screen readers that the canvas `canvas`, at `rect`, shows the marks of `count` object centers.
+fn describe_centers(ui: &egui::Ui, rect: Rect, count: usize, canvas: egui::Id) {
+    let id = canvas.with("object centers");
+    ui.ctx().register_accesskit_parent(id, canvas);
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::GraphicsObject);
+        node.set_label(tl!("Object Centers"));
+        node.set_value(count.to_string());
+        node.set_read_only();
+        node.set_bounds(egui::accesskit::Rect { x0: rect.min.x.into(), y0: rect.min.y.into(), x1: rect.max.x.into(), y1: rect.max.y.into() });
+    });
 }
 
 /// The mark rules do not apply to document `st`: it is the current one, and Halftone Preview selects its dots, whose
@@ -621,19 +873,26 @@ fn by_key<K: Copy + Eq + Hash, V>(listed: impl IntoIterator<Item = (K, Vec<V>)>)
     out
 }
 
+/// Whether Smart Guides › Object Highlighting outlines anything: not while the view moves (`still` false), under Snap
+/// to Grid or Pixel Preview, or with Smart Guides, Allow Snapping or the option off.
+fn highlights(app: &VectorcraftApp, still: bool) -> bool {
+    let (view, prefs) = (&app.ui.view, &app.session.prefs);
+    still && prefs.allow_snapping && view.smart_guides && prefs.object_highlighting && !view.snap_to_grid && !view.pixel_preview
+}
+
 /// The outline of the object under the pointer at document point `at`, at view `zoom`, for Smart Guides › Object
-/// Highlighting: the object a click of the selection tools would pick, unless the click keeps the selection (the
+/// Highlighting:the object a click of the selection tools would pick, unless the click keeps the selection (the
 /// object, or with the Selection tool selected art inside it, is selected) or the object has too many points.
 /// None while the view moves (`still` false), under Snap to Grid or Pixel Preview, with a tool that is busy or is not
 /// a selection tool, and with the preference off. Shared Points, whose click picks no object, marks the edges under the
 /// pointer itself. `tool` is the tool whose marks show ([`super::shown_tool`]): while
 /// Cmd is held, the selection tool a press borrows.
 pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, zoom: f64, still: bool) -> Option<Hovered> {
-    let (view, prefs) = (&app.ui.view, &app.session.prefs);
-    if !still || !prefs.allow_snapping || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
-        return None;
-    }
-    if app.session.tool_busy() || tool == vectorcraft_tools::shared::ID || !vectorcraft_tools::catalog::is_selection_tool(tool) {
+    if !highlights(app, still)
+        || app.session.tool_busy()
+        || tool == vectorcraft_tools::shared::ID
+        || !vectorcraft_tools::catalog::is_selection_tool(tool)
+    {
         return None;
     }
     let hit = selection_hit_at(app, at, zoom)?;
@@ -666,8 +925,8 @@ fn outline_of(cache: &HoverOutlineCache, st: &DocState, id: NodeId, hides: ViewH
 /// The hover outline the canvas shows at document point `at` with the keys `held`: none while Space lends the view
 /// tools, since a press then pans the view; with the Eyedropper, the object its click there acts on
 /// ([`eyedropper_hover`]); with a Type tool, the type its click there edits or the path it sets type in or along
-/// ([`type_hover`]); else the selection tools' outline ([`hover`]). With it comes the arrow to the side of the path that
-/// type along it takes. `tool`, `zoom` and `still` are as [`hover`] takes them.
+/// ([`type_hover`]); with a selection tool, the object its click picks ([`hover`]); else the object the tool's click
+/// snaps to ([`snap_hover`]). With it comes the arrow to the side of the path that type along it takes. `tool`, `zoom` and `still` are as [`hover`] takes them.
 pub(super) fn hover_target(
     app: &mut VectorcraftApp,
     tool: &str,
@@ -684,6 +943,9 @@ pub(super) fn hover_target(
     }
     if tool == "eyedropper" {
         return eyedropper_hover(app, at, held, still).map(|h| (h, None));
+    }
+    if !vectorcraft_tools::catalog::is_selection_tool(tool) {
+        return snap_hover(app, at, held, still).map(|h| (h, None));
     }
     let st = app.session.active()?;
     hover(app, st, tool, at, zoom, still).map(|h| (h, None))
@@ -710,19 +972,26 @@ fn type_hover(app: &mut VectorcraftApp, at: Point, mods: Mods) -> Option<(Hovere
 /// selection's attributes, and with Shift the object the color comes from. A selected object is outlined too, since a
 /// click on it still acts on it. None under the conditions [`hover`] names.
 pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, still: bool) -> Option<Hovered> {
-    let (view, prefs) = (&app.ui.view, &app.session.prefs);
-    if !still
-        || !prefs.allow_snapping
-        || !view.smart_guides
-        || !prefs.object_highlighting
-        || view.snap_to_grid
-        || view.pixel_preview
-        || app.session.tool_busy()
-    {
+    if !highlights(app, still) || app.session.tool_busy() {
         return None;
     }
     let info = app.view_info();
     let id = hover_object_at(app, at, mods, info)?.id;
+    outline_of(&app.canvas.hover_outline, app.session.active()?, id, view_hides(app), false)
+}
+
+/// The outline of the object whose anchor, center or path the click of a transform tool, a drawing tool or the Dimension
+/// tool at `at` with `mods` snaps to, or of the path that the Scissors cut there
+/// ([`vectorcraft_engine::Session::hover_object`]), for Smart Guides › Object Highlighting, also when it is
+/// selected or locked, and while a transform tool's reference point is dragged. The tool answers from its own last snap,
+/// so [`HoverObjectKey`] does not apply. None under the conditions [`highlights`] names.
+fn snap_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, still: bool) -> Option<Hovered> {
+    if !highlights(app, still) {
+        return None;
+    }
+    app.session.active()?;
+    let info = app.view_info();
+    let id = app.session.hover_object(at, mods, info)?.id;
     outline_of(&app.canvas.hover_outline, app.session.active()?, id, view_hides(app), false)
 }
 
@@ -868,7 +1137,7 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
     out
 }
 
-/// The look of [`SelectionDots`]: the anchor square's side and the medium line.
+/// The base square size and key anchor stroke for [`SelectionDots`].
 #[derive(Clone, Debug, PartialEq, ComponentStyle)]
 struct DotsStyle {
     #[style(metrics)]
@@ -877,6 +1146,10 @@ struct DotsStyle {
     side: f32,
     /// The width of the key anchor's frame.
     heavy: f32,
+}
+
+fn selection_dot_side(handle_side: f32, grow: f32) -> f32 {
+    handle_side + grow
 }
 
 /// The dots of the selection, painted over the canvas: no pointer, key or accessibility node.
@@ -912,7 +1185,7 @@ impl Component for SelectionDots<'_> {
         let (view, dots, style) = (space.view, self.dots, &cx.style);
         let painter = ui.content_painter(cx);
         let square = |at: Point, side: f32| Rect::from_center_size(view.to_screen(at), vec2(side, side));
-        let side = style.side + dots.grow;
+        let side = selection_dot_side(style.side, dots.grow);
         for &(at, color) in &dots.centers {
             painter.painter.add(Shape::rect_filled(square(at, side), 0.0, color));
         }
@@ -1648,7 +1921,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         if let Some(secs) = wait {
             ui.ctx().request_repaint_after_secs(secs as f32);
         }
-        app.hover_doc.and_then(|at| hover_target(app, tool, at, super::held_mods(ui.ctx()), space.view.zoom, wait.is_none()))
+        app.hover_doc.and_then(|at| hover_target(app, tool, at, super::held_mods_for(app, ui.ctx()), space.view.zoom, wait.is_none()))
     } else {
         None
     };
