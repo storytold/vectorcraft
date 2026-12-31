@@ -5,7 +5,7 @@
 //! payloads intact. Also exposes `edit.search` (live match query) and `edit.searchSelect`
 //! (select all or cycle to a single match without recording an undo step).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use craft_geom::PathData;
@@ -1358,7 +1358,15 @@ fn fit_transform(from: craft_geom::Rect, to: craft_geom::Rect) -> Option<craft_g
     }
     let sx = if sw > NUM_EPS { tw / sw } else { 1.0 };
     let sy = if sh > NUM_EPS { th / sh } else { 1.0 };
-    let s = if sw > NUM_EPS && sh > NUM_EPS { sx.min(sy) } else { sx.max(sy) };
+    // A line-like template (one zero dimension) scales by its nonzero dimension alone: the
+    // fallback 1.0 for the zero dimension must not win over the real ratio.
+    let s = if sw > NUM_EPS && sh > NUM_EPS {
+        sx.min(sy)
+    } else if sw > NUM_EPS {
+        sx
+    } else {
+        sy
+    };
     if !s.is_finite() || s <= NUM_EPS {
         return None;
     }
@@ -1367,12 +1375,34 @@ fn fit_transform(from: craft_geom::Rect, to: craft_geom::Rect) -> Option<craft_g
     Some(craft_geom::Affine::translate((tc.x, tc.y)) * craft_geom::Affine::scale(s) * craft_geom::Affine::translate((-fc.x, -fc.y)))
 }
 
-fn reassign_descendant_ids(node: &mut Node, d: &mut Document) {
+fn reassign_descendant_ids(node: &mut Node, d: &mut Document, renamed: &mut HashMap<NodeId, NodeId>) {
     if let Some(children) = node.children_mut() {
         for child in children {
             let child_mut = std::sync::Arc::make_mut(child);
+            let old_id = child_mut.id;
             child_mut.id = d.alloc_id();
-            reassign_descendant_ids(child_mut, d);
+            renamed.insert(old_id, child_mut.id);
+            reassign_descendant_ids(child_mut, d, renamed);
+        }
+    }
+}
+
+/// Points a copied tree's id references at the copies: an Objects on Path record names its path
+/// and members by id, and fitted text names the path it follows. References to objects outside
+/// the copied tree keep their ids.
+fn remap_copied_refs(node: &mut Node, renamed: &HashMap<NodeId, NodeId>) {
+    if let Some(on_path) = node.extras_if_any().and_then(|e| e.objects_on_path.as_mut()) {
+        on_path.rename(renamed);
+    }
+    if let NodeKind::Text(t) = &mut node.kind
+        && let Some(fitted) = &mut t.fitted
+        && let Some(new_path) = renamed.get(&fitted.path)
+    {
+        fitted.path = *new_path;
+    }
+    if let Some(children) = node.children_mut() {
+        for child in children {
+            remap_copied_refs(std::sync::Arc::make_mut(child), renamed);
         }
     }
 }
@@ -1417,13 +1447,20 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
             let mut replacement = template.clone();
             let mut masks = TransformedMasks::default();
             transform_node(&mut replacement, xf, Scaling::default(), true, &mut masks);
-            reassign_descendant_ids(&mut replacement, d);
+            let mut renamed = HashMap::new();
+            reassign_descendant_ids(&mut replacement, d, &mut renamed);
             if let Some(target) = d.node_mut(info.id) {
                 replacement.id = target.id;
                 replacement.visible = target.visible;
                 replacement.locked = target.locked;
-                *target = replacement;
-                updated += 1;
+                renamed.insert(template.id, target.id);
+                remap_copied_refs(&mut replacement, &renamed);
+                // An identical replacement changes nothing: leave the object and the undo
+                // history alone instead of counting an update.
+                if *target != replacement {
+                    *target = replacement;
+                    updated += 1;
+                }
             }
         }
         Ok(updated)
@@ -2370,11 +2407,31 @@ mod tests {
             }],
             ..Default::default()
         };
+        // The targets already hold the fitted template: repeating the replacement changes
+        // nothing, counts no updates and adds no undo step. The template itself is skipped.
+        let undo_before_repeat = s.doc().unwrap().history.undo.len();
         let self_res = execute_search_replace(&mut s, &q_self, &ReplaceAction::Shape(template.0)).unwrap();
-        assert_eq!(self_res.updated, 2, "only r1 and r2 replaced, template itself skipped");
+        assert_eq!(self_res.updated, 0, "identical leaf replacements are not updates");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo_before_repeat, "identical replacements record no undo step");
 
         s.execute("edit.undo", &json!({})).unwrap();
-        s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().doc.node(r1).unwrap().appearance.fill_paint().color(), Color::from_hex("#ff0000"));
+    }
+
+    #[test]
+    fn fit_transform_scales_a_line_template_by_its_nonzero_dimension() {
+        // Horizontal template 20 x 0 into a 10 x 40 target: scale by width alone (0.5), so the
+        // fitted copy stays 10 wide instead of keeping the template's 20.
+        let xf = fit_transform(craft_geom::Rect::new(0.0, 0.0, 20.0, 0.0), craft_geom::Rect::new(0.0, 0.0, 10.0, 40.0)).unwrap();
+        let end = xf * craft_geom::Point::new(20.0, 0.0);
+        assert!((end.x - 10.0).abs() < 1e-9, "fitted end x is {end:?}");
+        // Vertical template 0 x 20 into a 40 x 10 target: scale by height alone (0.5).
+        let xf = fit_transform(craft_geom::Rect::new(0.0, 0.0, 0.0, 20.0), craft_geom::Rect::new(0.0, 0.0, 40.0, 10.0)).unwrap();
+        let end = xf * craft_geom::Point::new(0.0, 20.0);
+        assert!((end.y - 10.0).abs() < 1e-9, "fitted end y is {end:?}");
+        // Both dimensions nonzero keep the minimum ratio.
+        let xf = fit_transform(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0), craft_geom::Rect::new(0.0, 0.0, 10.0, 40.0)).unwrap();
+        let end = xf * craft_geom::Point::new(20.0, 20.0);
+        assert!((end.x - 10.0).abs() < 1e-9 && (end.y - 25.0).abs() < 1e-9, "fitted end is {end:?}");
     }
 }

@@ -423,6 +423,9 @@ pub struct SearchReplaceUi {
     pub replace_name: String,
     pub replace_shape_id: Option<u64>,
     pub replace_shape_label: Option<String>,
+    /// Document uid the Shape capture came from. Object ids are per-document, so a capture is
+    /// only valid in that document.
+    pub replace_shape_doc: Option<u64>,
     pub find_cursor: usize,
     pub last_found_id: Option<u64>,
     /// Selection captured when entering Selection scope (or when the user changes selection),
@@ -460,6 +463,7 @@ impl Default for SearchReplaceUi {
             replace_name: String::new(),
             replace_shape_id: None,
             replace_shape_label: None,
+            replace_shape_doc: None,
             find_cursor: 0,
             last_found_id: None,
             selection_roots: None,
@@ -741,6 +745,11 @@ fn sync_selection_roots(app: &mut VectorcraftApp) {
         panel.selection_roots = None;
         panel.last_panel_selection = None;
         panel.cache = None;
+        // A captured Shape names an object of the previous document; the same id in the new
+        // document is a different object, so the capture and its label do not carry over.
+        panel.replace_shape_id = None;
+        panel.replace_shape_label = None;
+        panel.replace_shape_doc = None;
     }
     if panel.scope != ScopeChoice::Selection {
         panel.selection_roots = None;
@@ -1525,7 +1534,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let footer_err = preview_err.or(replace_err);
     let replace_ready = match app.ui.search_replace_panel.replace_field {
         ReplaceField::None => false,
-        ReplaceField::Shape => app.ui.search_replace_panel.replace_shape_id.is_some(),
+        ReplaceField::Shape => {
+            app.ui.search_replace_panel.replace_shape_id.is_some() && app.ui.search_replace_panel.replace_shape_doc == Some(doc_uid)
+        }
         _ => true,
     };
     let can_replace = preview.is_ok() && footer_err.is_none() && match_count > 0 && replace_ready;
@@ -1736,6 +1747,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             let panel = &mut app.ui.search_replace_panel;
             panel.replace_shape_id = Some(node.id.0);
             panel.replace_shape_label = Some(label);
+            panel.replace_shape_doc = Some(doc_uid);
             panel.status = None;
             repaint = true;
         }
