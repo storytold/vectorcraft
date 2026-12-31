@@ -141,6 +141,12 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     detect_with(name, bytes, vectorcraft_freehand::has_drawing_structure)
 }
 
+/// Whether the start `head` of the file `name` shows a format ([`detect`]) that this build reads itself.
+/// A DWG drawing in a build without its decoder is left to an importer plug-in.
+pub fn detects_readable(name: &str, head: &[u8]) -> bool {
+    detect(name, head).is_some_and(super::formats::reads)
+}
+
 /// While reading a prefix, a PICT frame cannot rule out a FreeHand drawing
 /// whose dictionary or record list is still arriving.
 pub(super) fn detect_prefix(name: &str, bytes: &[u8]) -> Option<&'static Format> {
@@ -4781,8 +4787,9 @@ fn real_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::canonicalize(at).ok()
 }
 
-/// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
-pub(crate) fn same_file(a: &str, b: &str) -> bool {
+/// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)? When one
+/// of them does not lead to a file that is there, they do only if their text is the same.
+pub fn same_file(a: &str, b: &str) -> bool {
     ResolvedFile::new(a).is(b)
 }
 

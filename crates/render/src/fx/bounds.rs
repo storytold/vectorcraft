@@ -177,14 +177,14 @@ pub(crate) fn effected_path_carrying(doc: &Document, n: &Node, bp: &BezPath) -> 
     apply_carrying(&n.appearance.effects, bp, &GeomContext { doc: Some(doc), ..GeomContext::of(n) })
 }
 
-/// `n`, a path, compound path, type, image or symbol instance whose own Rasterize effect is followed
+/// `n`, a path, a compound path or an object that [`stages_art`] finds, whose own Rasterize effect is followed
 /// by Transform effects that move or copy its image ([`effects::rasterize_stage`]), with those Transform effects
 /// hidden, and the maps they place the image by, the lowest first ([`effects::stage_maps`]): the
 /// image is made of that node's art on its own pixel grid, then drawn through each map. `None` for
 /// any other object, when a path without those Transform effects is drawn through its art
 /// ([`has_object_fx`]: Crop Marks, a 3D effect…), other than a [`effects::placed_image_group`] or art of
 /// separate objects such as copies ([`effects::images_transform_art`]), for
-/// type, images and instances that [`effects::art_stage_maps`] gives no places, and when the art before the
+/// the other objects that [`effects::art_stage_maps`] gives no places, and when the art before the
 /// Transform effects is empty.
 pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Affine>)> {
     let art = stages_art(n);
@@ -210,8 +210,9 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     Some((stage, maps))
 }
 
-/// Is `n` type, an image, a symbol instance or a group of the reshaped art of one, whose Rasterize image
-/// ([`rasterize_stage`]) is made of its art ([`Renderer::fx_art`]) instead of a path?
+/// Is `n` type, an image, a symbol instance, or a group, layer or live object with a Rasterize effect, whose
+/// image ([`rasterize_stage`]) is made of its art ([`Renderer::fx_art`]) instead of a path
+/// ([`effects::places_art_images`])?
 pub(super) fn stages_art(n: &Node) -> bool {
     effects::places_art_images(n)
 }
@@ -2573,7 +2574,16 @@ fn measured_cull_bounds_in(
     if work.letters.get() && (outline_view() || sizes_image(n)) {
         return work.without_letters(|| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work));
     }
-    if let Some(b) = live_brush_bounds(symbols, n, after_reshape, painted_results, work) {
+    // A group, layer, live object or symbol instance whose Rasterize image its Transform effects place is
+    // measured in those places: the arms below measure the art that the Transform effects move.
+    if (is_container(n) || vectorcraft_doc::live::is_live(n) || matches!(n.kind, NodeKind::SymbolInstance { .. }))
+        && stages_art(n)
+        && let Some(b) = staged_cull_bounds(symbols, n, &|stage| cull_bounds_in(symbols, stage, after_reshape, brush, painted_results, work))
+    {
+        return b;
+    }
+    let special = live_brush_bounds(symbols, n, after_reshape, painted_results, work);
+    if let Some(b) = special.or_else(|| past_crop_bounds(symbols, n, after_reshape, painted_results, work)) {
         return b;
     }
     let inner = |c: &Node| cull_bounds_in(symbols, c, after_reshape, false, painted_results, work);
@@ -2606,14 +2616,6 @@ fn measured_cull_bounds_in(
         {
             let around = around.as_deref().unwrap_or_else(|| effects::outer_effects(n));
             bounds.map(|b| with_reach_around(symbols, around, n.id, b))
-        }
-        // A group of the reshaped art of type, an image or a symbol instance, whose image its Transform
-        // effects place.
-        _ if is_container(n)
-            && stages_art(n)
-            && let Some(b) = staged_cull_bounds(symbols, n, &|n| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work)) =>
-        {
-            b
         }
         // The evaluated art (its fills, strokes and geometry effects) and the raster effects' reach.
         _ if effects::has_container_appearance(n) => container_cull_bounds(symbols, n, after_reshape, brush, painted_results, work),
@@ -2670,12 +2672,6 @@ fn measured_cull_bounds_in(
             if crate::placed_document::LayerMode::now().is_some_and(|m| m.outline) =>
         {
             children.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, member(c)))
-        }
-        // Measured as [`stages_art`] below: the arms for instances measure the art the Transform effects move.
-        NodeKind::SymbolInstance { .. }
-            if let Some(b) = staged_cull_bounds(symbols, n, &|n| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work)) =>
-        {
-            b
         }
         // External art has its own Pathfinder operations. Filter after the instance's geometry
         // runs so Transform keeps the same reference box for painted and unpainted pieces.
@@ -2791,7 +2787,7 @@ fn measured_cull_bounds_in(
     }
 }
 
-/// How far type, an image or a symbol instance `n` reaches with its Rasterize image in the places that the Transform
+/// How far `n`, an object that [`stages_art`] finds, reaches with its Rasterize image in the places that the Transform
 /// effects after it put it in ([`rasterize_stage`]), with the raster effects that paint around them
 /// ([`effects::placed_image_group`]); `measure` measures the object in the image, or the group.
 /// `None` when no Transform effect places an image of `n`.
@@ -3116,6 +3112,37 @@ fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, 
         });
     let bounds = craft_geom::union_opt(frame, extent)?;
     placement_extent_bounds(symbols, n, bounds, after_reshape, work)
+}
+
+/// Does the art of the symbol named `name`, or of a symbol it shows, hold a placed document whose file's
+/// art draws past its box ([`crate::placed_document::painted_past_crop`])? None does in Outline view.
+fn draws_past_crop(symbols: &SymbolBoxes, name: &str) -> bool {
+    let doc = symbols.document();
+    // The answer for Preview is kept for `symbols`, which an outline frame can use too.
+    if crate::placed_document::LayerMode::now().is_some_and(|m| m.outline) {
+        return false;
+    }
+    let past = |c: &Node| matches!(&c.kind, NodeKind::PlacedDocument(p) if crate::placed_document::painted_past_crop(doc, p).is_some());
+    !doc.images.is_empty() && symbol_art_holds(symbols, name, "past crop", &past)
+}
+
+/// What culling leaves for placed document `n` whose file's art draws past its box
+/// ([`crate::placed_document::painted_past_crop`]), with the reach of its own effects. `None` for other
+/// objects, for one whose effect draws other art, which is measured by that art, and in the measures of
+/// output, which look at the art itself.
+fn past_crop_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Option<Rect>> {
+    let NodeKind::PlacedDocument(p) = &n.kind else { return None };
+    let other_art = effects::has_outer_crop_marks(n)
+        || effects::has_vector_bevel(n)
+        || effects::addons::halftone::has_halftone(n)
+        || effects::has_revolve(n)
+        || effects::has_solid(n);
+    if painted_results || work.drawn || work.letters.get() || other_art {
+        return None;
+    }
+    let past = crate::placed_document::painted_past_crop(symbols.document(), p)?;
+    let bounds = plain_cull_bounds(symbols, n).map_or(past, |b| b.union(past));
+    Some(placement_extent_bounds(symbols, n, bounds, after_reshape, work))
 }
 
 fn placement_extent_bounds(symbols: &SymbolBoxes, n: &Node, bounds: Rect, after_reshape: bool, work: &OutputWork) -> Option<Rect> {
@@ -5214,7 +5241,8 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
         };
     }
     // In Preview too, a layer in the art whose own Preview is off draws the members of its clips whole.
-    if !symbols.has_effects(symbol) && !draws_clips_whole(symbols, n) {
+    // A file placed in the art can draw past its box ([`past_crop_bounds`]).
+    if !symbols.has_effects(symbol) && !draws_clips_whole(symbols, n) && !(culls && draws_past_crop(symbols, symbol)) {
         return 0.0;
     }
     let measure = |strokes: f64, linear: [f64; 4]| {
@@ -5239,7 +5267,10 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
 /// ([`reach_past_scaled_art`]). The art made of the symbol instances in it counts toward the limit of the
 /// measure around it ([`object_cull_bounds`]). An instance past that limit is measured where it is
 /// placed, with its own effects and the reach kept for its symbol, so a reach kept after the limit was
-/// passed still leaves room for what the art paints.
+/// passed still leaves room for what the art paints. When `culls`, art with a file that draws past its box
+/// is also measured as the symbol's 9-slice guides place it ([`SymbolBoxes::place_for_reach`]), where the
+/// file can be larger than the instance's transform makes it. Past the limit on placed objects that reach is
+/// estimated from the art as it is stored.
 fn art_reach_past(symbols: &SymbolBoxes, symbol: &str, overrides: &[SymbolOverride], strokes: f64, [m0, m1, m2, m3]: [f64; 4], culls: bool) -> f64 {
     let _shared = effects::SharedSymbolArt::enter();
     let xf = Affine::new([m0, m1, m2, m3, 0.0, 0.0]);
@@ -5247,7 +5278,29 @@ fn art_reach_past(symbols: &SymbolBoxes, symbol: &str, overrides: &[SymbolOverri
         let drawn = if culls { cull_bounds(symbols, shown) } else { unspiked_bounds(symbols, shown) };
         boxes.iter().map(|n| past_box(drawn, n.visual_bounds_with(symbols))).fold(0.0, f64::max)
     };
-    measuring_kept_art(|| symbols.measure_art(symbol, |art| reach_past_scaled_art(art, overrides, strokes, xf, past))).unwrap_or(0.0)
+    let map = if culls && draws_past_crop(symbols, symbol) { symbols.slice_map(symbol, xf) } else { None };
+    let reach = |art: &Arc<Node>| {
+        let whole = reach_past_scaled_art(art, overrides, strokes, xf, past);
+        let Some(map) = &map else { return whole };
+        let past_limit = std::cell::Cell::new(false);
+        let sliced = |shown: &Node, boxes: &[&Node]| {
+            let place = |n: &Node| if past_limit.get() { None } else { symbols.place_for_reach(map, n) };
+            match (place(shown), boxes.iter().map(|n| place(n)).collect::<Option<Vec<Node>>>()) {
+                (Some(shown), Some(boxes)) => past(&shown, &boxes.iter().collect::<Vec<_>>()),
+                _ => {
+                    past_limit.set(true);
+                    0.0
+                }
+            }
+        };
+        let placed = reach_past_scaled_art(art, overrides, strokes, Affine::IDENTITY, sliced);
+        if past_limit.get() {
+            let stored = reach_past_scaled_art(art, overrides, strokes, Affine::IDENTITY, past);
+            return whole.max(stored * std::f64::consts::SQRT_2 * symbols.placed_stretch(symbol, xf).max(1.0));
+        }
+        placed.max(whole)
+    };
+    measuring_kept_art(|| symbols.measure_art(symbol, reach)).unwrap_or(0.0)
 }
 
 /// Whether the art of the symbol named `name`, or the art of a symbol an instance in it shows, at
@@ -5283,7 +5336,8 @@ fn paints_past_measure(n: &Node) -> bool {
 /// effects of `n` that `r` carries, by [`cull_bounds_in`] with `after_reshape` false: the effects in
 /// the art of an instance in it are measured before that instance's own geometry effects run. With
 /// `culls`, the art is measured with the room culling leaves, and art that holds type that paints
-/// past its box ([`placed_type_reach`]) is measured too.
+/// past its box ([`placed_type_reach`]) or a file that draws past its box ([`draws_past_crop`]) is measured
+/// too.
 fn reshaped_art_effects_reach(symbols: &SymbolBoxes, n: &Node, r: &Node, culls: bool) -> f64 {
     fn holds_effected_instance(n: &Node) -> bool {
         let shown = n.children().into_iter().flatten().filter(|c| c.visible);
@@ -5293,7 +5347,9 @@ fn reshaped_art_effects_reach(symbols: &SymbolBoxes, n: &Node, r: &Node, culls: 
     }
     let measured = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => {
-            symbols.has_effects(symbol) || draws_clips_whole(symbols, n) || (culls && placed_type_reach(symbols, n) > 0.0)
+            symbols.has_effects(symbol)
+                || draws_clips_whole(symbols, n)
+                || (culls && (draws_past_crop(symbols, symbol) || placed_type_reach(symbols, n) > 0.0))
         }
         _ => vectorcraft_doc::live::is_live(n) && holds_effected_instance(r),
     };

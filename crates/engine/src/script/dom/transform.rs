@@ -266,6 +266,11 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
     }
     let c = xf.as_coeffs();
     let identity = xf == Affine::IDENTITY;
+    // A matrix whose products are past the range of a number has no scale, and the strokes would stay as
+    // they are without a word. An object with points is past the canvas by then; one without is not.
+    if opts.strokes && xf.determinant().is_nan() {
+        return Err(HostError::Range("the transformation has a value too large for a number".into()));
+    }
     // Every stroke layer's weight is checked with the factor `object.transform` applies.
     let factor = if opts.strokes { vectorcraft_doc::Scaling::factor(xf) } else { None };
     if let Some(k) = factor

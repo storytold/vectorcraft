@@ -13,7 +13,7 @@ mod tests {
     }
 
     #[test]
-    fn actual_radius_and_circle_edits_control_preview_cancel_and_ok() {
+    fn actual_diameter_and_circle_edits_control_preview_cancel_and_ok() {
         use crate::tests::panel_harness::Panel;
         use craft::ui::contract::Role;
         use craft::ui::patterns::form_dialogs::HostedParamDialog;
@@ -66,11 +66,14 @@ mod tests {
             panel.click_role("Preview", Role::CHECK_BOX);
             assert!(!previewing(&panel.app()));
             assert_eq!(panel.app().session.active().unwrap().doc, original);
-            panel.click_role("Radius", Role::SPIN_BUTTON);
-            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-            panel.type_text("20 pt");
-            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
-            assert_eq!(read(&panel.app(), id, |fields| fields.number("radius")), Some(20.0));
+            // Each of the two size fields updates the other.
+            for (field, typed, sizes) in [("Radius", "15 pt", (Some(30.0), Some(15.0))), ("Diameter", "40 pt", (Some(40.0), Some(20.0)))] {
+                panel.click_role(field, Role::SPIN_BUTTON);
+                panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+                panel.type_text(typed);
+                panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+                assert_eq!(read(&panel.app(), id, |fields| (fields.number("diameter"), fields.number("radius"))), sizes, "{field}");
+            }
             assert_eq!(count(&panel.app()), 2, "editing with Preview off keeps the originals");
             panel.click_role("Preview", Role::CHECK_BOX);
             assert!(previewing(&panel.app()));
@@ -113,11 +116,12 @@ mod tests {
         menus::invoke(&mut app, super::COMMAND, Value::Null);
         let dialog = dialog_id(&app);
         let count = |app: &VectorcraftApp| app.session.doc().unwrap().doc.layers[0].children().unwrap().len();
-        // Preview is on from the start: radius 36 gives eight circles, and the choice lists them.
+        // Preview is on from the start: a 72 pt diameter gives eight circles, and the choice lists them.
         frame(&mut app);
+        assert_eq!(read(&app, dialog, |f| f.number("diameter")), Some(72.0));
         assert_eq!(count(&app), 10, "previewed on opening: {}", app.ui.status);
         assert_eq!(read(&app, dialog, |f| f.int("found")), Some(8));
-        set(&app, dialog, "radius", json!(20));
+        set(&app, dialog, "diameter", json!(40));
         frame(&mut app);
         // Six circles of radius 20 touch both: all previewed.
         assert_eq!(count(&app), 8, "previewed: {}", app.ui.status);
@@ -128,8 +132,8 @@ mod tests {
         // A pick past the circles found is refused: the choice holds only the circles it lists.
         let past = json!(u64::MAX.to_string());
         assert!(app.dialogs().unwrap().with(|h| h.set_json_field(&ctx(&app), dialog, "circle", past)).is_err());
-        // Radius 2 cannot reach across the 10 pt gap: no circles are found, and the choice goes back to All.
-        set(&app, dialog, "radius", json!(2));
+        // A 4 pt diameter cannot reach across the 10 pt gap, so the choice goes back to All.
+        set(&app, dialog, "diameter", json!(4));
         frame(&mut app);
         assert_eq!(
             read(&app, dialog, |f| (f.int("found"), f.text("circle").map(str::to_string))),
@@ -144,11 +148,52 @@ mod tests {
         menus::invoke(&mut app, super::COMMAND, Value::Null);
         let dialog = dialog_id(&app);
         let n = app.session.doc().unwrap().history.undo.len();
-        set(&app, dialog, "radius", json!(5));
+        set(&app, dialog, "diameter", json!(10));
         assert!(confirm(&app, dialog), "OK is on");
         frame(&mut app);
         assert_eq!(app.session.doc().unwrap().history.undo.len(), n + 1);
-        // Radius 5: the one circle in the gap.
+        // A 10 pt diameter fits the gap exactly.
         assert_eq!(count(&app), 3);
+    }
+
+    #[test]
+    fn setting_the_diameter_or_the_radius_updates_the_other() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let ids = [100.0, 130.0, 160.0].map(|x| circle(&mut app, x, 100.0, 10.0));
+        app.run("select.set", json!({"ids": ids[..2]})).unwrap();
+        menus::invoke(&mut app, super::COMMAND, Value::Null);
+        let dialog = dialog_id(&app);
+        let sizes = |app: &VectorcraftApp| read(app, dialog, |f| (f.number("diameter"), f.number("radius")));
+        assert_eq!(sizes(&app), (Some(72.0), Some(36.0)));
+        // The largest value of each field is the same circle.
+        for (key, value, now) in [
+            ("diameter", json!(40), (Some(40.0), Some(20.0))),
+            ("radius", json!(5), (Some(10.0), Some(5.0))),
+            ("diameter", json!(2e6), (Some(2e6), Some(1e6))),
+            ("radius", json!(0.01), (Some(0.02), Some(0.01))),
+        ] {
+            set(&app, dialog, key, value);
+            assert_eq!(sizes(&app), now, "{key}");
+        }
+        for (key, value) in [
+            ("diameter", json!(2_000_002)),
+            ("diameter", json!(0.01)),
+            ("radius", json!(1_000_001)),
+            ("diameter", json!("40")),
+            ("radius", json!("20")),
+        ] {
+            assert!(app.dialogs().unwrap().with(|h| h.set_json_field(&ctx(&app), dialog, key, value)).is_err(), "{key}");
+            assert_eq!(sizes(&app), (Some(0.02), Some(0.01)), "{key}");
+        }
+        cancel(&app, dialog);
+        frame(&mut app);
+        // Three shapes set the size themselves: neither field takes a value.
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        menus::invoke(&mut app, super::COMMAND, Value::Null);
+        let dialog = dialog_id(&app);
+        for key in ["diameter", "radius"] {
+            assert!(app.dialogs().unwrap().with(|h| h.set_json_field(&ctx(&app), dialog, key, json!(20))).is_err(), "{key}");
+        }
     }
 }

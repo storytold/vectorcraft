@@ -1576,6 +1576,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         }
         "ui.find" => find_control(ctx, method, p),
         "ui.set" => set_ui(app, p),
+        "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" if !p.is_object() && !p.is_null() => err("params must be an object"),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
             // Create Object Mosaic and Width Point convert against the selection as it is now, and Transform Each limits its
             // moves by the canvas as it is now.

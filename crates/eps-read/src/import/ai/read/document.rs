@@ -45,7 +45,7 @@ fn has_wrap_outline(n: &Node) -> bool {
         NodeKind::Path { path, guide: false, .. } => path.subpaths.iter().any(|sp| sp.closed || sp.anchors.len() > 2),
         NodeKind::Compound { children, .. } | NodeKind::Group { children, clip: false } => children.iter().any(|c| c.visible && has_wrap_outline(c)),
         NodeKind::Group { clip: true, .. } => vectorcraft_doc::text::wrap_outline_units(n) != 0,
-        _ => n.geometric_bounds().is_some(),
+        _ => !n.holds_only_guides() && n.geometric_bounds().is_some(),
     }
 }
 
@@ -4237,6 +4237,25 @@ fn read_variable_sets(sets: &Obj) -> VariableRead {
 
 #[cfg(test)]
 mod tests {
+    /// A guide with text wrap options is no wrap object, on its own or as all that a live object holds.
+    #[test]
+    fn a_guide_is_no_wrap_object() {
+        use super::*;
+
+        let square = |id| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default());
+        let mut guide = square(1);
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        let holding = |n: &Node| Node::new(NodeId(9), NodeKind::Intertwine { children: vec![std::sync::Arc::new(n.clone())] });
+        let wraps = |mut n: Node| {
+            n.extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+            is_wrap_object(&n)
+        };
+        assert_eq!([wraps(holding(&guide)), wraps(holding(&square(2)))], [false, true]);
+        assert_eq!([wraps(guide), wraps(square(2))], [false, true]);
+    }
+
     #[test]
     fn a_large_linked_gradient_keeps_a_placement_beyond_file_rounding() {
         use super::*;

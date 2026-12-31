@@ -273,33 +273,43 @@ fn an_export_warns_once_of_an_effect_left_incomplete_in_the_art_it_holds() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A document of 200 by 100 pt with a distorted Repeater at each of `places` across.
+fn distorted_repeaters(places: &[i32]) -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    for x in places {
+        let [boundary, art] = [50, 10].map(|side| {
+            let made = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": side, "height": side})).unwrap();
+            made["id"].as_u64().unwrap()
+        });
+        s.execute("effect.apply", &json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 20}})).unwrap();
+        s.execute("object.repeater.make", &json!({"ids": [boundary, art], "boundary": boundary, "distorted": true})).unwrap();
+    }
+    s
+}
+
+/// How many warnings of an incomplete effect an export gives when it may distort `limit` objects.
+fn incomplete_warnings(s: &mut Session, (command, params): (&str, &Value), limit: usize) -> usize {
+    let out = vectorcraft_doc::live::with_max_generated(limit, || s.execute(command, params).unwrap());
+    let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+    warnings.filter(|w| **w == vectorcraft_render::effects::INCOMPLETE_EFFECTS).count()
+}
+
+/// The least limit at which the export of `alone`, which has one distorted Repeater, gives no warning.
+fn limit_of_one_repeater(alone: &mut Session, export: (&str, &Value)) -> usize {
+    assert_eq!(incomplete_warnings(alone, export, 0), 1, "a Repeater past the limit is incomplete");
+    (1..1000).find(|limit| incomplete_warnings(alone, export, *limit) == 0).expect("a limit that one Repeater fits in")
+}
+
 /// Two Repeaters share the limit of the distorted copies of one export. The one on the artboard is
 /// incomplete only when the other is distorted before it.
 #[test]
 fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first() {
-    use vectorcraft_doc::live::with_max_generated;
-    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
-
-    let document = |places: &[i32]| {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
-        for x in places {
-            let [boundary, art] = [50, 10].map(|side| {
-                let made = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": side, "height": side})).unwrap();
-                made["id"].as_u64().unwrap()
-            });
-            s.execute("effect.apply", &json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 20}})).unwrap();
-            s.execute("object.repeater.make", &json!({"ids": [boundary, art], "boundary": boundary, "distorted": true})).unwrap();
-        }
-        s
-    };
-    let warned = |s: &mut Session, limit: usize| {
-        let out = with_max_generated(limit, || s.execute("document.export", &json!({"format": "cmx", "useArtboards": true})).unwrap());
-        out["warnings"].as_array().into_iter().flatten().filter(|w| **w == INCOMPLETE_EFFECTS).count()
-    };
+    let document = distorted_repeaters;
+    let cmx = json!({"format": "cmx", "useArtboards": true});
+    let warned = |s: &mut Session, limit: usize| incomplete_warnings(s, ("document.export", &cmx), limit);
     let mut alone = document(&[10]);
-    assert_eq!(warned(&mut alone, 0), 1, "a Repeater past the limit is incomplete");
-    let limit = (1..1000).find(|limit| warned(&mut alone, *limit) == 0).expect("a limit that one Repeater fits in");
+    let limit = limit_of_one_repeater(&mut alone, ("document.export", &cmx));
     assert_eq!(warned(&mut document(&[10, 400]), limit), 0, "the Repeater on the artboard is distorted first");
     assert_eq!(warned(&mut document(&[400, 10]), limit), 1, "the other one takes the limit");
     // The file leaves hidden art out, so a hidden Repeater takes nothing. The last one is incomplete beside the artboard.
@@ -324,6 +334,7 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
             below.execute("object.clippingMask.make", &json!({"ids": [file, clip]})).unwrap();
         }
         // At `limit` the art of the file is as large as the limit, so the export leaves it out and it takes nothing.
+        assert_eq!(warned(&mut below, limit), 0, "the file is left out, clipped: {clipped}");
         assert_eq!(warned(&mut below, 2 * limit - 1), 1, "a placed file beside the artboard takes the limit, clipped: {clipped}");
         assert_eq!(warned(&mut below, 2 * limit), 0, "room for both, clipped: {clipped}");
     }
@@ -338,6 +349,184 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
     let group = grouped.execute("object.group", &json!({"ids": [beside, file]})).unwrap()["id"].clone();
     grouped.execute("effect.apply", &json!({"ids": [group], "effect": "distort.transform", "params": {"moveH": 5}})).unwrap();
     assert_eq!(warned(&mut grouped, limit), 0, "the Repeater in a group with an effect is distorted last");
+}
+
+/// The art of a placed file is distorted before the layers also when a symbol shows it beside the artboard. The
+/// Repeater that the symbol has besides is distorted after the one on the artboard, so it takes nothing from it.
+#[test]
+fn an_export_warns_of_the_limit_that_a_file_in_a_later_symbol_takes() {
+    let cmx = json!({"format": "cmx", "useArtboards": true});
+    let export = ("document.export", &cmx);
+    let mut alone = distorted_repeaters(&[10]);
+    let limit = limit_of_one_repeater(&mut alone, export);
+    let dir = crate::tests_links::Folder::new("symbol-effect-limit");
+    let src = dir.file("repeater.vectorcraft");
+    alone.execute("file.saveCopy", &json!({"path": src})).unwrap();
+
+    let mut s = distorted_repeaters(&[10, 700]);
+    let beside = s.doc().unwrap().doc.layers[0].children().unwrap()[1].id.0;
+    let file = s.execute("file.place", &json!({"path": src, "at": [400, 10]})).unwrap()["ids"][0].clone();
+    s.execute("symbol.new", &json!({"ids": [beside, file], "name": "Both"})).unwrap();
+    // One Repeater has room beside the file's, and with one object less it does not.
+    assert_eq!(incomplete_warnings(&mut s, export, 2 * limit - 1), 1, "the file takes the limit");
+    assert_eq!(incomplete_warnings(&mut s, export, 2 * limit), 0, "only the Repeater of the symbol is incomplete");
+}
+
+/// Two placed files share the limit in the order of the layers. The one on the artboard is incomplete only when
+/// the other comes first, also where the one on the artboard is placed again beside it.
+#[test]
+fn an_export_warns_of_the_limit_that_one_placed_file_takes_from_another() {
+    let cmx = json!({"format": "cmx", "useArtboards": true});
+    let export = ("document.export", &cmx);
+    let dir = crate::tests_links::Folder::new("two-files-effect-limit");
+    let [shown, other] = [("shown.vectorcraft", 10), ("other.vectorcraft", 30)].map(|(name, x)| {
+        let src = dir.file(name);
+        distorted_repeaters(&[x]).execute("file.saveCopy", &json!({"path": src})).unwrap();
+        src
+    });
+    let limit = limit_of_one_repeater(&mut distorted_repeaters(&[10]), export);
+    // Each with where its center lies across.
+    let (on_page, beside, again) = ((&shown, 100), (&other, 400), (&shown, 700));
+    for (files, want) in
+        [(vec![on_page, beside], 0), (vec![on_page, beside, again], 0), (vec![beside, on_page], 1), (vec![beside, on_page, again], 1)]
+    {
+        let mut s = distorted_repeaters(&[]);
+        for (src, x) in &files {
+            s.execute("file.place", &json!({"path": src, "at": [x, 50]})).unwrap();
+        }
+        assert_eq!(incomplete_warnings(&mut s, export, 2 * limit - 1), want, "{files:?}");
+        assert_eq!(incomplete_warnings(&mut s, export, 2 * limit), 0, "room for both, {files:?}");
+    }
+
+    let mut s = distorted_repeaters(&[10]);
+    for (src, x) in [(&shown, 400), (&other, 700)] {
+        s.execute("file.place", &json!({"path": src, "at": [x, 50]})).unwrap();
+    }
+    assert_eq!(incomplete_warnings(&mut s, export, 2 * limit - 1), 1, "the Repeater on the artboard is incomplete");
+    assert_eq!(incomplete_warnings(&mut s, export, 3 * limit), 0, "room for all three");
+}
+
+#[test]
+fn an_export_warns_when_an_earlier_file_leaves_a_nested_repeater_incomplete() {
+    let cmx = json!({"format": "cmx", "useArtboards": true});
+    let export = ("document.export", &cmx);
+    let dir = crate::tests_links::Folder::new("nested-file-effect-limit");
+    let [inner, beside, outer] = ["inner.vectorcraft", "beside.vectorcraft", "outer.vectorcraft"].map(|name| dir.file(name));
+    let mut alone = distorted_repeaters(&[10]);
+    let limit = limit_of_one_repeater(&mut alone, export);
+    alone.execute("file.saveCopy", &json!({"path": inner})).unwrap();
+    distorted_repeaters(&[30]).execute("file.saveCopy", &json!({"path": beside})).unwrap();
+
+    let mut wrapper = distorted_repeaters(&[]);
+    wrapper.execute("file.place", &json!({"path": inner, "at": [100, 50]})).unwrap();
+    wrapper.execute("file.saveCopy", &json!({"path": outer})).unwrap();
+
+    let mut shown = distorted_repeaters(&[]);
+    shown.execute("file.place", &json!({"path": outer, "at": [100, 50]})).unwrap();
+    assert_eq!(incomplete_warnings(&mut shown, export, 0), 1, "the nested Repeater draws on the artboard");
+    assert_eq!(incomplete_warnings(&mut shown, export, 2 * limit - 1), 0, "room for the nested Repeater alone");
+
+    let mut both = distorted_repeaters(&[]);
+    both.execute("file.place", &json!({"path": beside, "at": [400, 50]})).unwrap();
+    both.execute("file.place", &json!({"path": outer, "at": [100, 50]})).unwrap();
+    assert_eq!(incomplete_warnings(&mut both, export, 2 * limit - 1), 1, "the earlier file takes the limit");
+    assert_eq!(incomplete_warnings(&mut both, export, 2 * limit), 0, "room for both Repeaters");
+}
+
+#[test]
+fn a_blank_artboard_omits_the_warning_for_a_repeater_beside_it() {
+    let cmx = json!({"format": "cmx", "useArtboards": true});
+    let export = ("document.export", &cmx);
+    assert_eq!(incomplete_warnings(&mut distorted_repeaters(&[10]), export, 0), 1);
+    assert_eq!(incomplete_warnings(&mut distorted_repeaters(&[400]), export, 0), 0);
+}
+
+#[test]
+fn an_export_warns_when_clipping_repeats_exceed_the_limit_and_reach_the_artboard() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let cmx = json!({"format": "cmx", "useArtboards": true});
+    let export = ("document.export", &cmx);
+    for (places, warnings) in [([10.0, 400.0], 1), ([300.0, 400.0], 0)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.edit("Add Clip Groups", |d, _| {
+            let layer = d.layers[0].id;
+            for x in places {
+                let path = |id, width| Node::path(id, shapes::rectangle(Rect::new(x, 20.0, x + width, 30.0)), Appearance::default_art());
+                let mut repeat = RepeatSpec::grid(vec![Arc::new(path(d.alloc_id(), 10.0))], 0.0, 0.0);
+                let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("expected a grid") };
+                (*rows, *cols) = (1, 4);
+                let clip = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(repeat)));
+                let art = Arc::new(path(d.alloc_id(), 40.0));
+                let mut group = Node::group(d.alloc_id(), vec![clip, art]);
+                group.set_clips(true);
+                d.insert(Some(layer), usize::MAX, group).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        // Each instance counts the Repeat and its source shape.
+        assert_eq!(incomplete_warnings(&mut s, export, 15), warnings, "{places:?}");
+        assert_eq!(incomplete_warnings(&mut s, export, 16), 0, "room for both, {places:?}");
+    }
+}
+
+#[test]
+fn an_export_warns_when_placements_together_exceed_the_clip_copy_limit() {
+    let cmx = json!({"format": "cmx", "useArtboards": true});
+    let export = ("document.export", &cmx);
+    let dir = crate::tests_links::Folder::new("placed-clip-copy-limit");
+    let path = dir.file("clipped.vectorcraft");
+    let mut source = distorted_repeaters(&[]);
+    let [art, clip] =
+        [40, 10].map(|side| source.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": side, "height": side})).unwrap()["id"].clone());
+    source.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap();
+    source
+        .execute("effect.apply", &json!({"ids": [clip], "item": null, "effect": "distort.transform", "params": {"moveH": 1, "copies": 15}}))
+        .unwrap();
+    source.execute("file.saveCopy", &json!({"path": path})).unwrap();
+
+    let mut s = distorted_repeaters(&[]);
+    s.execute("file.place", &json!({"path": path, "at": [100, 50]})).unwrap();
+    assert_eq!(incomplete_warnings(&mut s, export, 31), 0, "one placement fits");
+    s.execute("file.place", &json!({"path": path, "at": [400, 50]})).unwrap();
+    assert_eq!(incomplete_warnings(&mut s, export, 31), 1, "the later placement takes the total past the limit");
+    assert_eq!(incomplete_warnings(&mut s, export, 32), 0, "both placements fit");
+}
+
+/// The art of a placed file is distorted before the layers also in the opacity mask of a painted clipping path
+/// beside the artboard, where the file has opacity masks. A clipping path without paint shows no mask.
+#[test]
+fn an_export_warns_of_the_limit_that_a_file_in_the_mask_of_a_later_clipping_path_takes() {
+    let pdf = json!({"compatibility": "1.7", "preserveEditing": false, "thumbnails": false});
+    let export = ("document.exportPdf", &pdf);
+    let mut alone = distorted_repeaters(&[10]);
+    let limit = limit_of_one_repeater(&mut alone, export);
+    let dir = crate::tests_links::Folder::new("clip-mask-effect-limit");
+    let src = dir.file("repeater.vectorcraft");
+    alone.execute("file.saveCopy", &json!({"path": src})).unwrap();
+
+    for (painted, want) in [(true, 1), (false, 0)] {
+        let mut s = distorted_repeaters(&[10]);
+        let file = s.execute("file.place", &json!({"path": src, "at": [400, 10]})).unwrap()["ids"][0].as_u64().unwrap();
+        let [art, clip] = [20, 100].map(|side| {
+            let made = s.execute("shape.rectangle", &json!({"x": 400, "y": 0, "width": side, "height": side})).unwrap();
+            made["id"].as_u64().unwrap()
+        });
+        s.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap();
+        s.edit("Set Up", |d, _| {
+            let file = d.remove(NodeId(file))?;
+            let clip = d.node_mut(NodeId(clip)).unwrap();
+            assert!(clip.is_clipping_path());
+            clip.appearance = if painted { Appearance::default_art() } else { Appearance::default() }.into();
+            clip.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::clone(&file), true)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(incomplete_warnings(&mut s, export, 2 * limit - 1), want, "painted: {painted}");
+        assert_eq!(incomplete_warnings(&mut s, export, 2 * limit), 0, "room for both, painted: {painted}");
+    }
 }
 
 /// Pattern tiles are distorted after all the layers. A Repeater beside the artboard, above the art that paints with

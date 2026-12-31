@@ -23,6 +23,7 @@
 //!   and multileaders, `mline` the multilines.
 //! - `curve`: bulges, arcs, ellipses and NURBS as Bézier paths.
 //! - `hatch`: pattern hatches' lines and gradient hatches' fills.
+//! - `outline`: fills written as outlines and a hatch, as one filled path.
 //! - `text`: text values to plain text.
 //! - `build`: items to the document.
 //! - `xref`: the drawings external references name.
@@ -36,6 +37,7 @@ mod hatch;
 mod leader;
 mod mark;
 mod mline;
+mod outline;
 mod parts;
 mod reader;
 mod refs;
