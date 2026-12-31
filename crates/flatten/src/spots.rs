@@ -20,7 +20,7 @@ use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
 use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 
-use definitions::{Definitions, Question};
+use definitions::{Definitions, Question, walk_with_enabled_masks};
 use repainted::{copy_symbols, leaves_mixes};
 
 use crate::inks::{InkPixels, divided};
@@ -831,7 +831,7 @@ impl Found<'_> {
         }
         let own = self.takes(n.blend)
             && e.color_mask.is_none()
-            && e.mask.as_ref().is_none_or(|m| plain(&m.art))
+            && e.mask.as_ref().is_none_or(|m| m.disabled || plain(&m.art))
             && self.takes_effects(&n.appearance.effects)
             && n.appearance.items.iter().all(|i| self.item(d, i));
         let shown = own
@@ -966,7 +966,7 @@ pub fn stops_need_color_mix(method: GradientMethod, a: &GradientStop, b: &Gradie
 /// brushes? Plates recolor those, which would change the mask.
 fn plain(n: &Node) -> bool {
     let mut plain = true;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+    walk_with_enabled_masks(n, &mut |n| {
         plain &= !matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
             && !matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
             && !vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }))
@@ -1091,7 +1091,7 @@ fn keep_overprints(n: &mut Node, keeps: &dyn Fn(&Paint, Place) -> bool) {
     if n.colorize_overprints() && !n.extras().colorize.as_deref().is_some_and(|p| keeps(p, Place::Image)) {
         n.extras_mut().colorize_overprint = false;
     }
-    if n.extras().mask.is_some()
+    if n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
         && let Some(mask) = &mut n.extras_mut().mask
     {
         keep_overprints(Arc::make_mut(&mut mask.art), &|_, _| false);

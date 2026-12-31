@@ -1082,10 +1082,21 @@ fn an_image_keeps_the_spot_inks_of_placed_art_in_a_pattern() {
 /// A white placed document in an opacity mask shows spot art in its own ink even when the mask root is hidden.
 #[test]
 fn an_image_keeps_the_spot_ink_under_a_placed_opacity_mask() {
+    check_placed_opacity_mask(false);
+}
+
+/// A disabled mask containing a placed document leaves the square's spot plate intact.
+#[test]
+fn an_image_keeps_the_spot_ink_under_a_disabled_placed_opacity_mask() {
+    check_placed_opacity_mask(true);
+}
+
+fn check_placed_opacity_mask(disabled: bool) {
     let dir = Folder::new("placed-opacity-mask-in-an-image");
-    let file = dir.file("white.vectorcraft");
+    let file = dir.file("mask.vectorcraft");
     let mut s = session_with_placed(&file, true, |s| {
-        square(s, 0.0, 60.0, json!({"color": {"c": 0, "m": 0, "y": 0, "k": 0}}));
+        let k = if disabled { 100 } else { 0 };
+        square(s, 0.0, 60.0, json!({"color": {"c": 0, "m": 0, "y": 0, "k": k}}));
     });
     let id = square(&mut s, 100.0, 60.0, red_ink());
     s.edit("Mask", |d, _| {
@@ -1097,12 +1108,14 @@ fn an_image_keeps_the_spot_ink_under_a_placed_opacity_mask() {
         });
         let mut art = std::sync::Arc::unwrap_or_clone(d.remove(placed.unwrap())?);
         art.visible = false;
-        d.node_mut(NodeId(id)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+        mask.disabled = disabled;
+        d.node_mut(NodeId(id)).unwrap().extras_mut().mask = Some(Box::new(mask));
         Ok(())
     })
     .unwrap();
     cross_gradients(&mut s);
-    check_image_plates(&mut s, "placed opacity mask", &[("Red Ink", [64, 64]), ("Magenta", [0, 0])]);
+    check_image_plates(&mut s, &format!("placed opacity mask, disabled: {disabled}"), &[("Red Ink", [64, 64]), ("Magenta", [0, 0])]);
 }
 
 /// A placed document whose file is missing from the document draws nothing, and the other art in the image

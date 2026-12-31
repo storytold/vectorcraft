@@ -22,9 +22,7 @@ use crate::plates::rename_image_plates;
 /// Instances and live objects that mix inks stay as they are. Returns `None` if nothing opens, the art
 /// exceeds the object limit, opening changes how effects draw, or image plates can't be read.
 pub(crate) fn with_placed_art(doc: &Document, art: &Node) -> Option<(Document, Node)> {
-    let raster_settings_differ =
-        doc.mounted_files().any(|read| read.doc.raster_ppi() != doc.raster_ppi() || read.doc.raster_effects != doc.raster_effects);
-    let mut opening = Opening { doc, definitions: Definitions::new(doc), scratch: None, refused: false, raster_settings_differ };
+    let mut opening = Opening { doc, definitions: Definitions::new(doc), scratch: None, refused: false };
     let (_, tiles) = drawn(doc, art);
     let mut art = art.clone();
     opening.open(&mut art, false, Faces::default(), 0);
@@ -108,10 +106,10 @@ fn has_raster_effect(n: &Node) -> bool {
     in_appearance(&n.appearance)
         || matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(in_appearance))
         || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && has_raster_effect(&m.art))
-        || n.children().into_iter().flatten().any(|c| c.visible && has_raster_effect(c))
+        || has_inner_raster_effect(n)
 }
 
-/// Detects visible raster effects in the members of the art made from an object.
+/// Detects visible raster effects in an object's members.
 fn has_inner_raster_effect(n: &Node) -> bool {
     n.children().into_iter().flatten().any(|c| c.visible && has_raster_effect(c))
 }
@@ -123,8 +121,6 @@ struct Opening<'a> {
     scratch: Option<Scratch>,
     /// The opened art exceeded its object limit or would change how raster effects draw.
     refused: bool,
-    /// A mounted file and the host draw raster effects with different settings.
-    raster_settings_differ: bool,
 }
 
 impl Opening<'_> {
@@ -186,12 +182,14 @@ impl Opening<'_> {
                         let [a, b, c, d, ..] = xf.as_coeffs();
                         [a - 1.0, b, c, d - 1.0].into_iter().all(|v| v.abs() <= 1e-6)
                     });
-                    let mut nested = false;
+                    let (mut nested, mut raster) = (false, false);
                     for root in drawn(&read.doc, &read.art).0 {
                         walk_with_enabled_masks(root, &mut |n| nested |= matches!(n.kind, NodeKind::PlacedDocument(_)));
+                        raster |= has_raster_effect(root);
                     }
-                    let changes_raster = self.raster_settings_differ || !translated || nested;
-                    if changes_raster && has_raster_effect(&read.art) {
+                    let changes_raster =
+                        !translated || nested || read.doc.raster_ppi() != self.doc.raster_ppi() || read.doc.raster_effects != self.doc.raster_effects;
+                    if changes_raster && raster {
                         self.refused = true;
                         return;
                     }
@@ -212,12 +210,13 @@ impl Opening<'_> {
             }
             NodeKind::SymbolInstance { .. } | NodeKind::Text(_) => {
                 if !clipping && self.shows_placed_unmixed(n) {
-                    let made = self.scratch().prepared_art_under(n, false, faces.inside(n));
+                    let sc = self.scratch();
+                    let made = sc.prepared_art_under(n, false, faces.inside(n));
+                    let (roots, _) = drawn(&sc.doc, &made);
+                    self.refused |= has_inner_raster_effect(&made) || roots.into_iter().skip(1).any(has_raster_effect);
                     *n = made;
-                    self.refused |= has_inner_raster_effect(n);
                     if matches!(n.kind, NodeKind::Group { .. }) {
                         self.open(n, false, faces, next);
-                        self.refused |= has_inner_raster_effect(n);
                     }
                 }
             }
@@ -301,16 +300,30 @@ mod tests {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
     }
 
-    /// A document with its placed files mounted and `count` placements of a file of three squares, in one
-    /// group.
+    /// Makes a group of `count` placements of a mounted file of three squares.
     fn placements(count: u64) -> (Document, Node) {
         placements_with_effect(count, None)
     }
 
     fn placements_with_effect(count: u64, effect: Option<Effect>) -> (Document, Node) {
+        let key = if effect.is_some() { "opened-three-squares-with-effect" } else { "opened-three-squares" };
+        let mut art = Node::group(NodeId(0), (1..4).map(|i| square(i, Rect::new(5.0, 5.0, 15.0, 15.0))).collect());
+        if let Some(effect) = effect {
+            Arc::make_mut(&mut art.children_mut().unwrap()[0]).appearance.effects.push(effect);
+        }
+        let mut d = Document::new(200.0, 200.0);
+        let p = placed_file(&mut d, key, Document::new(40.0, 20.0), art);
+        let placed = (0..count).map(|i| Arc::new(Node::new(NodeId(100 + i), NodeKind::PlacedDocument(Box::new(p.clone()))))).collect();
+        let art = Node::group(NodeId(90), placed);
+        d.insert(Some(d.layers[0].id), 0, art.clone()).unwrap();
+        (d.with_placed_art().into_owned(), art)
+    }
+
+    /// Adds a file to the document and returns its placement.
+    fn placed_file(d: &mut Document, key: &str, file: Document, art: Node) -> PlacedDocument {
         let p = PlacedDocument {
             link: LinkInfo::new("/art/three.vectorcraft"),
-            key: if effect.is_some() { "opened-three-squares-with-effect" } else { "opened-three-squares" }.into(),
+            key: key.into(),
             bounding: false,
             page_box: Default::default(),
             width: 40.0,
@@ -318,19 +331,14 @@ mod tests {
             xf: Affine::IDENTITY,
             placement: Default::default(),
         };
-        let mut art = Node::group(NodeId(0), (1..4).map(|i| square(i, Rect::new(5.0, 5.0, 15.0, 15.0))).collect());
-        if let Some(effect) = effect {
-            Arc::make_mut(&mut art.children_mut().unwrap()[0]).appearance.effects.push(effect);
-        }
         let blob = ImageBlob::new("application/json", p.key.as_bytes().to_vec());
-        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (Document::new(40.0, 20.0), art, Rect::new(0.0, 0.0, 40.0, 20.0)));
-        let mut d = Document::new(200.0, 200.0);
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
         d.images.insert(p.key.clone(), blob);
-        let placed: Vec<Arc<Node>> =
-            (0..count).map(|i| Arc::new(Node::new(NodeId(100 + i), NodeKind::PlacedDocument(Box::new(p.clone()))))).collect();
-        let art = Node::group(NodeId(90), placed);
-        d.insert(Some(d.layers[0].id), 0, art.clone()).unwrap();
-        (d.with_placed_art().into_owned(), art)
+        p
+    }
+
+    fn blur() -> Effect {
+        Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 4}), visible: true }
     }
 
     /// The placed documents left in `art`.
@@ -343,7 +351,7 @@ mod tests {
     /// A raster effect inside a placed document keeps the file's raster resolution.
     #[test]
     fn placed_raster_effects_keep_the_files_resolution() {
-        let blur = Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 4}), visible: true };
+        let blur = blur();
         let (mut d, art) = placements_with_effect(1, Some(blur.clone()));
         assert_eq!(with_placed_art(&d, &art).map(|(_, art)| left_in(&art)), Some(0));
         d.raster_effects_ppi *= 2.0;
@@ -356,11 +364,47 @@ mod tests {
         assert_eq!(with_placed_art(&d, &art).map(|(_, art)| left_in(&art)), Some(0));
     }
 
+    /// An unrelated mounted file's raster resolution does not affect a moved placement.
+    #[test]
+    fn a_moved_placement_checks_its_own_files_resolution() {
+        let (mut d, mut art) = placements_with_effect(1, Some(blur()));
+        let mut file = Document::new(40.0, 20.0);
+        file.raster_effects_ppi *= 2.0;
+        let other = placed_file(&mut d, "opened-other-resolution", file, Node::group(NodeId(0), vec![]));
+        d.mount_placed_resources([other.clone()]);
+        assert_ne!(d.mounted_placement(&other).unwrap().doc.raster_ppi(), d.raster_ppi());
+
+        let placed = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+        let NodeKind::PlacedDocument(p) = &mut placed.kind else { panic!("expected a placement") };
+        p.xf = Affine::translate((10.0, 20.0));
+        assert_eq!(with_placed_art(&d, &art).map(|(_, art)| left_in(&art)), Some(0));
+    }
+
+    /// A raster effect in a placed file's pattern tile prevents opening a scaled placement.
+    #[test]
+    fn a_scaled_placement_with_a_blurred_pattern_stays() {
+        use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+        let rect = Rect::new(5.0, 5.0, 15.0, 15.0);
+        let mut tile = square(1, rect);
+        Arc::make_mut(&mut tile).appearance.effects.push(blur());
+        let mut file = Document::new(40.0, 20.0);
+        file.patterns.push(PatternDef::new("Tile", vec![tile]));
+        let path = Node::path(NodeId(2), shapes::rectangle(rect), Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0));
+        let mut d = Document::new(200.0, 200.0);
+        let mut p = placed_file(&mut d, "opened-blurred-pattern", file, Node::group(NodeId(0), vec![Arc::new(path)]));
+        d.mount_placed_resources([p.clone()]);
+        assert!(d.mounted_placement(&p).is_some());
+        p.width *= 2.0;
+        p.height *= 2.0;
+        let placed = Node::new(NodeId(100), NodeKind::PlacedDocument(Box::new(p)));
+        assert!(with_placed_art(&d, &placed).is_none());
+    }
+
     /// Opening a moved placement keeps its raster effects, and opening a scaled placement requires art without them.
     #[test]
     fn placed_raster_effects_allow_translation_only() {
-        let blur = Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 4}), visible: true };
-        for effect in [Some(blur), None] {
+        for effect in [Some(blur()), None] {
             let scaled = effect.is_none().then_some(0);
             let (d, mut art) = placements_with_effect(1, effect);
             for (scale, want) in [(1.0, Some(0)), (2.0, scaled)] {
@@ -386,6 +430,36 @@ mod tests {
         let n = Node::new(NodeId(92), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
         let (_, opened) = with_placed_art(&d, &n).unwrap();
         assert_eq!(left_in(&opened), 0);
+    }
+
+    /// Opening an inline graphic opens the placed art of its symbol.
+    #[test]
+    fn an_inline_graphic_opens_placed_art() {
+        use vectorcraft_doc::{InlineArt, TextObject, TextRun};
+
+        let (mut d, art) = placements(1);
+        d.symbols.push(Symbol { name: "Badge".into(), art: Arc::new(art), dynamic: false });
+        let mut text = TextObject::point((10.0, 40.0).into(), "", Default::default());
+        text.runs = vec![TextRun::inline(InlineArt::new("Badge"), Default::default())];
+        let n = Node::new(NodeId(92), NodeKind::Text(Box::new(text)));
+        let (_, opened) = with_placed_art(&d, &n).unwrap();
+        assert_eq!(left_in(&opened), 0);
+        let mut squares = 0;
+        opened.walk(&mut |n| squares += usize::from(matches!(n.kind, NodeKind::Path { .. }) && !n.is_clipping_path()));
+        assert!(squares >= 3);
+    }
+
+    /// Art past the drawing depth limit prevents opening the whole group.
+    #[test]
+    fn opening_placed_art_respects_the_drawing_depth_limit() {
+        let (d, mut art) = placements(1);
+        assert_eq!(with_placed_art(&d, &art).map(|(_, art)| left_in(&art)), Some(0));
+        let mut nested = square(200, Rect::new(5.0, 5.0, 15.0, 15.0));
+        for depth in 0..MAX_DRAWN_DEPTH {
+            nested = Arc::new(Node::group(NodeId(201 + depth as u64), vec![nested]));
+        }
+        art.children_mut().unwrap().push(nested);
+        assert!(with_placed_art(&d, &art).is_none());
     }
 
     /// The art of all placed documents counts toward one object limit. Past it, nothing is opened.

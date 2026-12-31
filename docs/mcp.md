@@ -14908,7 +14908,8 @@ PDF whose colors are converted to RGB, mixes a spot ink with other colors, where
 gradient mixed around the hue wheel, and in these images: the one that `object.flattenTransparency` itself makes, those
 with more than 28 spot inks, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, those with a
 placed document whose file has raster effects, when it is scaled or turned, its file has other raster effects settings
-than the document, or a symbol, type or a document placed in it shows it, and those with raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is off or its color model is not the
+than the document, or a symbol, type or a document placed in it shows it, those with placed documents that make too many
+objects, and those with raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is off or its color model is not the
 document's. Flattening gives that warning: a file or print job that keeps its transparency live makes the images of
 raster effects by the same settings without one. PDF export warns when an image with spot plates that have a spot swatch
 of their ink's name is written without them, in a PDF/A file, in a file whose colors are converted to RGB, or because
