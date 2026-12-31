@@ -70,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Search Matches",
             [],
             None,
-            "{query: SearchQuery, index?: number} selects all matches (or the match at index % matched) with no undo entry; new art takes their paints, as after select.set → {matched, ids (all matches), selectedIds (actually selected after protection), selectedId?, bounds?}",
+            "{query: SearchQuery, index?: number} or {conditions, scope?, joiners?, includeLockedHidden?, roots?, index?: number} (the keys of the query beside index) selects all matches (or the match at index % matched) with no undo entry; new art takes their paints, as after select.set → {matched, ids (all matches), selectedIds (actually selected after protection), selectedId?, bounds?}",
             has_doc,
             cmd_search_select
         ),
