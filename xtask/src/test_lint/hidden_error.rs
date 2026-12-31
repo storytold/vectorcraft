@@ -74,9 +74,10 @@ fn result(file: &File, part: Span) -> Option<String> {
     Some(result.trim_start_matches(['&', '*']).to_owned())
 }
 
-/// Whether `result` is a name, a field or an entry (`done.results[0]`), not what a call gives.
+/// Whether `result` is a name, a field or an entry (`done.results[0]`, `results[&id]`), not what a call gives.
 fn is_place(result: &str) -> bool {
-    result.bytes().all(|c| is_ident(c) || matches!(c, b'.' | b'[' | b']'))
+    // A map takes its key borrowed.
+    result.replace("[&", "[").bytes().all(|c| is_ident(c) || matches!(c, b'.' | b'[' | b']'))
 }
 
 /// Whether the message shows `result`: as an argument, or by its name in the format string. A call in the message runs
@@ -173,6 +174,7 @@ mod tests {
             "assert!(r.is_ok(), \"{name}: {:?}\", r.err());",
             "assert!(r.is_ok() && n == 1, \"{:?}\", r.as_ref().err());",
             "assert!(done.results[0].is_ok(), \"{:?}\", done.results[0]);",
+            "assert!(results[&id].is_ok(), \"{:?}\", results[&id]);",
             // The result does not have to be `Ok`.
             "assert!(!parse(\"a\").is_ok());",
             "assert!(parse(\"a\").is_ok() || flag);",
