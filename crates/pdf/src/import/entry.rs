@@ -1058,7 +1058,7 @@ fn read_pages(
         if opts.crop == CropTo::Bounding
             && let Some(art) = shown_bounds(&children, &b.outlined_lines)
         {
-            let art = if ai { art } else { on_page(art, shown) };
+            let art = on_page(art, shown, ai);
             right = right.max(art.x1);
             if ai && pages.len() == 1 {
                 bounding_source = Some(ab);
@@ -1276,9 +1276,10 @@ fn shown_bounds(nodes: &[Arc<Node>], outlined: &OutlinedLines) -> Option<Rect> {
 
 /// `art`, the box of a page's art, limited to the page's box, `shown`. Type may reach past the page
 /// with its own box and not be clipped ([`clip_past_page`]). A box within the page edge tolerance is
-/// kept, and one that shares no area with the page gives `shown`.
-fn on_page(art: Rect, shown: Rect) -> Rect {
-    if contains(shown.inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE), art) {
+/// kept, and one that shares no area with the page gives `shown`. Art of a PDF-compatible `.ai` (`ai`)
+/// isn't clipped to the page (#646), so its box is kept.
+fn on_page(art: Rect, shown: Rect, ai: bool) -> Rect {
+    if ai || contains(shown.inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE), art) {
         return art;
     }
     let on_page = art.intersect(shown);
@@ -1612,7 +1613,8 @@ mod tests {
             (Rect::new(-10.0, 10.0, 40.0, 60.0), Rect::new(0.0, 10.0, 40.0, 50.0)),
             (Rect::new(200.0, 10.0, 240.0, 20.0), page),
         ] {
-            assert_eq!(on_page(art, page), want, "{art:?}");
+            assert_eq!(on_page(art, page, false), want, "{art:?}");
+            assert_eq!(on_page(art, page, true), art, "the art of an .ai keeps its box");
         }
     }
 
