@@ -727,6 +727,9 @@ pub(crate) fn placed_copy_work(art: &[Arc<Node>], symbols: &SymbolBoxes<'_>) -> 
 pub struct StandIn {
     pub paint: Paint,
     pub overprint: bool,
+    /// Whether the object it comes from, or a group around that in the tile, isolates blending. The paint
+    /// then overprints only inside that object, in a file that has a group for it.
+    pub isolated: bool,
     /// The mode it blends with what is below the tiles in.
     pub blend: BlendMode,
     /// The blend mode of the fill or stroke itself, without those of the objects it is in.
@@ -738,7 +741,7 @@ pub struct StandIn {
 impl StandIn {
     /// `paint` in Normal mode at full opacity, knocking out.
     pub fn plain(paint: Paint) -> Self {
-        Self { paint, overprint: false, blend: BlendMode::Normal, row_blend: BlendMode::Normal, opacity: 1.0 }
+        Self { paint, overprint: false, isolated: false, blend: BlendMode::Normal, row_blend: BlendMode::Normal, opacity: 1.0 }
     }
 }
 
@@ -776,11 +779,11 @@ impl StandInSearch<'_> {
             return None;
         }
         // Blending inside an object reaches what is below it unless the object has a mode of its own or
-        // isolates it. An opaque object that isn't a group draws straight on what is below.
-        let grouped = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-        if n.blend != BlendMode::Normal || (n.isolate && (grouped || n.opacity < 1.0)) {
+        // isolates it.
+        if n.blend != BlendMode::Normal || n.isolate {
             found.blend = n.blend;
         }
+        found.isolated |= n.isolate;
         found.opacity *= n.opacity;
         Some(found)
     }
@@ -900,7 +903,7 @@ impl StandInSearch<'_> {
         for i in items.iter().filter(shows) {
             let shown = |paint: Paint, opacity: f32| {
                 let blend = i.blend();
-                Some(StandIn { paint, overprint: i.overprint(), blend, row_blend: blend, opacity: i.opacity() * opacity })
+                Some(StandIn { paint, overprint: i.overprint(), isolated: false, blend, row_blend: blend, opacity: i.opacity() * opacity })
             };
             match i.paint() {
                 // On a plate that it puts no ink on.
@@ -8198,9 +8201,33 @@ mod tests {
         assert_eq!(found(art(BlendMode::Multiply, 1.0)), Some((BlendMode::Multiply, 0.5)));
         assert_eq!(found(art(BlendMode::Normal, 0.5)), Some((BlendMode::Darken, 0.25)));
         assert_eq!(found(Node { isolate: true, ..art(BlendMode::Normal, 0.5) }), Some((BlendMode::Normal, 0.25)));
-        assert_eq!(found(Node { isolate: true, ..art(BlendMode::Normal, 1.0) }), Some((BlendMode::Darken, 0.5)));
+        assert_eq!(found(Node { isolate: true, ..art(BlendMode::Normal, 1.0) }), Some((BlendMode::Normal, 0.5)));
+        assert_eq!(found(Node { isolate: true, ..art(BlendMode::Multiply, 1.0) }), Some((BlendMode::Multiply, 0.5)));
         assert_eq!(found(grouped(art(BlendMode::Multiply, 0.5), false)), Some((BlendMode::Multiply, 0.25)));
         assert_eq!(found(grouped(art(BlendMode::Multiply, 0.5), true)), Some((BlendMode::Normal, 0.25)));
+    }
+
+    /// The stand-in paint keeps the overprint of the fill it comes from, and tells whether the object
+    /// that has the fill or a group around it isolates blending, which keeps the overprint inside.
+    #[test]
+    fn the_stand_in_paint_tells_when_its_art_isolates_its_overprint() {
+        let art = |isolate: bool| {
+            let mut n = Node::clone(&sq(0.0, 0.0, 10.0));
+            n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            n.appearance.fill_mut().unwrap().overprint = true;
+            Node { isolate, ..n }
+        };
+        let grouped = |n: Node, isolate: bool| Node { isolate, ..Node::group(NodeId(2), vec![Arc::new(n)]) };
+        for (case, n, isolated) in [
+            ("a plain object", art(false), false),
+            ("an isolated object", art(true), true),
+            ("an object in a plain group", grouped(art(false), false), false),
+            ("an object in an isolated group", grouped(art(false), true), true),
+            ("an isolated object in a plain group", grouped(art(true), false), true),
+        ] {
+            let found = PatternDef::new("p", vec![Arc::new(n)]).stand_in_paint(false, &|_| false).unwrap();
+            assert_eq!((found.overprint, found.isolated), (true, isolated), "{case}");
+        }
     }
 
     /// A gradient's stand-in paint is its first visible stop, with the stop's swatch unless the stop

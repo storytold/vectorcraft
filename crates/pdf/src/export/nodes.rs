@@ -3516,8 +3516,8 @@ impl Exporter<'_> {
     /// Fill `clip` with one paint for pattern `def`, whose tiles aren't written: it is nested too deep,
     /// needs more tiles than a fill places, or has too much art in its tiles. The first warning is
     /// for the paint, and the second for a fill left out of a plate. Neither is given for
-    /// [unseen art](Self::unseen_art). With `keeps_mixing`, the paint keeps the art's overprint and takes
-    /// its blend mode for an opaque Normal fill.
+    /// [unseen art](Self::unseen_art). With `keeps_mixing`, the paint keeps the art's overprint
+    /// ([`Self::stand_in_overprints`]) and takes its blend mode for an opaque Normal fill.
     #[inline(never)]
     fn one_paint_pattern(
         &mut self,
@@ -3546,7 +3546,7 @@ impl Exporter<'_> {
         if !self.unseen_art {
             self.warn(written);
         }
-        let overprint = found.overprint && keeps_mixing;
+        let overprint = keeps_mixing && self.stand_in_overprints(&found);
         // Only the modes of the two fills or strokes themselves take the overprint away
         // ([`PaintOverprint::draw`]).
         let marked = overprint && mode_overprints(found.row_blend) && mode_overprints(mode);
@@ -5131,7 +5131,10 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         {
             let blends = opacity >= 1.0 && found.blend != BlendMode::Normal;
             self.blends |= blends;
-            let overprinting = found.overprint && self.overprinted(&found.paint);
+            // The overprint of art that isolates blending stays inside it where the file has a group for it
+            // ([`Exporter::stand_in_overprints`]).
+            let kept_inside = found.isolated && !self.ungrouped;
+            let overprinting = found.overprint && !kept_inside && self.overprinted(&found.paint);
             self.overprinting |= overprinting;
             self.mixes |= blends || overprinting;
         }
@@ -6772,18 +6775,22 @@ mod tests {
         }
     }
 
-    /// The brush search counts stand-in mixing and still finds brushes in the tiles.
+    /// The brush search counts how the one paint that a tiling pattern may be written as mixes with the art
+    /// below it: not at all where the art of the tile isolates its blending. It still finds brushes in the
+    /// tiles.
     #[test]
-    fn a_tiling_patterns_stand_in_can_mix_when_its_cell_cannot() {
+    fn the_one_paint_of_isolated_tile_art_mixes_with_nothing_below() {
         let mut doc = Document::new(100.0, 100.0);
         let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
-        for (name, width, height) in [("Near", 10.0, 4.0), ("Wide", 500.0, 4.0), ("Refused", 6_000.0, 6_000.0), ("Brushed", 500.0, 4.0)] {
+        for (name, width, height) in
+            [("Near", 10.0, 4.0), ("Wide", 500.0, 4.0), ("Open", 500.0, 4.0), ("Refused", 6_000.0, 6_000.0), ("Brushed", 500.0, 4.0)]
+        {
             let mut art = Node::path(
                 doc.alloc_id(),
                 shapes::rectangle(Rect::new(0.0, 0.0, width, height)),
                 Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0),
             );
-            art.isolate = true;
+            art.isolate = name != "Open";
             let fill = art.appearance.fill_mut().unwrap();
             (fill.blend, fill.overprint) = (BlendMode::Screen, true);
             let mut art = vec![Arc::new(art)];
@@ -6795,14 +6802,17 @@ mod tests {
         let settings = crate::PdfSettings::default();
         let mut ex = Exporter::new(&doc, &settings);
         ex.overprint = true;
-        for (name, mixes) in [("Near", false), ("Wide", true), ("Refused", true), ("Brushed", true)] {
+        for name in ["Near", "Wide", "Refused", "Brushed"] {
             let pattern = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
             for opacity in [0.5, 1.0] {
                 let mut search = ex.brush_search();
                 assert_eq!(search.paint(&pattern, opacity, 0), name == "Brushed", "{name} at {opacity}");
-                assert_eq!((search.mixes, search.blends), (mixes, mixes && opacity == 1.0), "{name} at {opacity}");
+                assert_eq!((search.mixes, search.blends), (false, false), "{name} at {opacity}");
             }
         }
+        let mut search = ex.brush_search();
+        assert!(!search.paint(&Paint::Pattern { pattern: "Open".into(), xf: Affine::IDENTITY }, 1.0, 0));
+        assert_eq!((search.mixes, search.blends), (true, true), "without Isolate Blending");
     }
 
     /// A symbol whose art draws no patterns is looked through once, however deep under tiling
