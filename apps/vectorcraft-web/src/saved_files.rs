@@ -37,8 +37,7 @@ impl Default for SavedFiles {
 
 impl SavedFiles {
     /// Keep `bytes` under the last component of `path`. A file of that name goes when the page has read it or
-    /// when it holds the same bytes; another one is renamed (`poster (1).png`). The error says what to read
-    /// first, and nothing changes then.
+    /// when it holds the same bytes; another one is renamed (`poster (1).png`). The store stays the same on error.
     pub fn keep(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
         let name = file_name(path);
         let replaced = |f: &SavedFile| f.name == name && (f.read || f.bytes == bytes);
@@ -48,11 +47,14 @@ impl SavedFiles {
                 "{count} captured files have not been read: read them with vectorcraft.readFile before saving {name}, or export fewer files at once"
             ));
         }
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(bytes.len()).map_err(|_| format!("there isn't enough memory to keep {name}"))?;
+        copy.extend_from_slice(bytes);
         self.files.retain(|f| !replaced(f));
         if let Some(at) = self.files.iter().position(|f| f.name == name) {
             self.files[at].name = self.free_name(name);
         }
-        self.files.push(SavedFile { name: name.to_string(), bytes: bytes.to_vec(), read: false });
+        self.files.push(SavedFile { name: name.to_string(), bytes: copy, read: false });
         self.trim(name);
         Ok(())
     }

@@ -27268,8 +27268,9 @@ In the app, `file.print` with no params opens the Print dialog, and with params 
 (`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.
 On the desktop, a printer job is composed and sent in the background: the reply is `{background: true, printed: false, printer, status}`,
 the job prints the document as it was when the command ran, and the status line shows its warnings or the error that stopped it.
-On the web, the reply has `printed: false` and `dialogPending: true`: the browser is asked for its print dialog once the job has loaded, and the person may still
-cancel there. The status line shows an error when the browser reports one.
+On the web, a print job returns `printed: false` and `dialogPending: true`. Once the job loads, the app asks the
+browser to open its print dialog. The person can pick a printer or cancel there. The web app refuses a printer name for a print job.
+The status line shows an error when the browser reports one.
 Linked files are read while the job is composed, so leave them in place until the status line reports the job.
 Settings that can't print, such as a printer profile or an artboard that isn't there, are the command's error. What takes laying out
 the art, the tiles or the copies per sheet to find, such as a `tileRange` past the last tile or a job with nothing to print, shows in the status line. With `maxPages`, or while an action records,

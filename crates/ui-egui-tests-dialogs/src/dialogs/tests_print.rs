@@ -2440,6 +2440,11 @@ fn a_job_for_a_print_dialog_is_not_reported_as_printed() {
     assert!(app.ui.status.contains("Printing Label failed: blocked"), "{}", app.ui.status);
     assert!(app.ui.status.contains("Printing Poster failed: blocked"), "{}", app.ui.status);
 
+    // The dialog picks the printer, so a name is refused and no job reaches the service.
+    let err = app.run("file.print", json!({"printer": "Office"})).unwrap_err();
+    assert!(err.contains("`printer`"), "{err}");
+    assert!(app.services.print.as_mut().unwrap().take_failures().is_empty());
+
     // A service that sends the job itself has printed it.
     let (mut app, _jobs) = driver_app();
     let receipt = app.run("file.print", json!({"settings": {"copies": 1}})).unwrap();

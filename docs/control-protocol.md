@@ -1739,10 +1739,11 @@ app:
 A captured file is kept under its file name without its folder. One that the page has not read is never
 dropped: when a later save of the same name holds other bytes, the later file gets the name and the unread one is
 renamed, so `poster.png` becomes `poster (1).png` in `files()`. A save fails when 256 files are unread, or when
-the unread files would pass 512 MiB together. Read the kept files, then save again. A file that the page has read
-is replaced by the next save of its name, and the oldest read files go when more than 16 files are kept. An
-export of several files that fails this way keeps the files it saved before the error; run again, it starts from
-its first file, so split an export that is larger than the limits.
+the unread files would pass 512 MiB together. A save that replaces a file with the same name and bytes skips that
+file when counting unread files and bytes. The page keeps a file larger than 512 MiB when no other file is unread.
+Read the kept files, then save again. A save replaces a read file of the same name. The oldest read files go when
+more than 16 files are kept. If an export fails, the page keeps the files it saved before the error. A retry
+starts from the first file, so split an export that exceeds the limits.
 
 Errors reject with an `Error` carrying the method's message. Requests run on the UI's next frame, so a
 hidden tab (whose frames the browser pauses) answers when it is shown again.

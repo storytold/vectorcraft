@@ -180,10 +180,12 @@ pub type SharedPostscriptFn = std::sync::Arc<dyn Fn(Option<&str>) -> (Option<Str
 pub trait PrintService {
     /// The printers the system knows (none: only the default one, or the browser's dialog).
     fn printers(&mut self) -> Vec<Printer>;
-    /// Send `job` to its printer → what happened, for the status bar.
+    /// Send `job` to its printer and return a status message. If [`opens_dialog`](Self::opens_dialog) is true,
+    /// the service hands the job to a print dialog.
     fn print(&mut self, job: &PrintJob) -> Result<String, String>;
     /// Whether [`PrintService::print`] only asks for a print dialog, as the browser's does: the person may
     /// still cancel there, so `file.print` answers `printed: false` with `dialogPending: true`.
+    /// A service with [`shared_print`](Self::shared_print) must return false. That path reports the spooler's result.
     fn opens_dialog(&self) -> bool {
         false
     }
@@ -1069,6 +1071,17 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     run_with_preview(app, p, None)
 }
 
+/// Refuses a `printer` name for a job that a print dialog takes ([`PrintService::opens_dialog`]): the person picks it there.
+fn check_dialog_printer(app: &VectorcraftApp, p: &Value, to_file: bool) -> Result<(), String> {
+    if !to_file
+        && p.get("printer").and_then(Value::as_str).is_some_and(|name| !name.is_empty())
+        && app.services.print.as_ref().is_some_and(|s| s.opens_dialog())
+    {
+        return Err("The browser's print dialog picks the printer: leave `printer` out.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value, String> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let path = p.get("path").and_then(Value::as_str);
@@ -1079,6 +1092,7 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
     if paper.is_some() && (to_file || direct_pdf || !app.services.print.as_ref().is_some_and(|s| s.applies_paper())) {
         return Err("The print service cannot apply a paper keyword for this job.".into());
     }
+    check_dialog_printer(app, p, to_file)?;
     io::export::check_loss_answer(app, p, "file.print", false)?;
     let mut q = json!({});
     for k in ["preset", "settings", "format", "level", "dataFormat", "flattenerPreset", "documentColors", "maxPages"] {
