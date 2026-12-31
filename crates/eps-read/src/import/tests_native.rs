@@ -17829,11 +17829,16 @@ fn a_stale_editing_copy_does_not_lock_the_pdf_parts_page_layer() {
 /// the layer `Outer`, a group the import can't read on its sublayer `Inner`, whose look isn't the page's,
 /// and a hidden layer `Spare` with a square. The layers read, but the file comes in as its PDF part.
 fn unused_layers() -> String {
+    native(&unused_layer_art())
+}
+
+/// The layers of [`unused_layers`].
+fn unused_layer_art() -> String {
     let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n{}\n%AI10_EndSymbol\n", square(0, 0));
     let instance = "/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 50 10] /Matrix ,\n;";
     let group = format!("0 Ae\nu\n{instance}\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW");
     let outer = format!("1 A\n{}\n0 A\n{}", square(10, 10), layer("Inner", true, &group));
-    native(&(symbol + &layer("Outer", true, &outer) + &layer("Spare", false, &square(80, 80))))
+    symbol + &layer("Outer", true, &outer) + &layer("Spare", false, &square(80, 80))
 }
 
 /// The page of a file whose PDF part doesn't mark layers: its art is on a layer that the PDF import names.
@@ -18686,10 +18691,9 @@ pub(super) fn type_document(stories: &[(&str, &str)]) -> String {
 #[test]
 fn type_of_the_pdf_part_takes_the_size_of_the_text_document() {
     let doc = type_document(&[("Tall\\r", "/0 0 /1 40.0 /7 1.25")]);
-    // The page doesn't draw the layers' large black square.
-    let differing = "0 0 0 1 k\n5 5 m\n95 5 L\n95 95 L\n5 95 L\nf\n".to_string() + &text_object(0);
-    for layers in [String::new(), layer("Art", true, &differing)] {
-        let mut page = pdf_part(60.0, 60.0);
+    let unused = unused_layer_art() + &layer("Type", true, &text_object(0));
+    for layers in [String::new(), unused] {
+        let mut page = pdf_split_square();
         draw_type(&mut page, &[("Tall", 50.0, 80.0, None)]);
         let (d, notes, read) = crate::layered_ai(&private(&native_with_text(&layers, &doc)), page, vec![], false, false, 1.0).unwrap();
         assert!(!read, "{notes:?}");
