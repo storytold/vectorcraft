@@ -55,23 +55,33 @@ impl Given {
                 Some((f, v)) if f.starts_with("--automation-") || f == "--when-closed" => (f, Some(v.to_string())),
                 _ => (a.as_str(), None),
             };
+            let mut separate = || it.next().filter(|value| !value.starts_with('-')).cloned();
             match flag {
                 "--connect" => {
                     if given.connect.is_some() {
                         return Err("--connect was given twice".into());
                     }
-                    given.connect = Some(it.next().cloned().ok_or("--connect needs an address")?);
+                    given.connect = Some(separate().ok_or("--connect needs an address")?);
                 }
                 "--headless" => given.headless = true,
                 "--when-closed" => {
                     if given.when_closed.is_some() {
                         return Err("--when-closed was given twice".into());
                     }
-                    given.when_closed = Some(inline.or_else(|| it.next().cloned()).ok_or("--when-closed needs launch, headless or error")?);
+                    given.when_closed = Some(inline.or_else(separate).ok_or("--when-closed needs launch, headless or error")?);
                 }
                 "--allow-plugin-grants" => given.allow_grants = true,
                 READ_ROOT | WRITE_ROOT => {
-                    let dir = inline.or_else(|| it.next().cloned()).ok_or_else(|| format!("{flag} needs a folder"))?;
+                    let dir = match inline {
+                        Some(dir) => dir,
+                        None => {
+                            let dir = it.next().ok_or_else(|| format!("{flag} needs a folder"))?;
+                            if dir.starts_with('-') {
+                                return Err(format!("{flag} needs a folder; use {flag}=<dir> for a folder starting with '-'"));
+                            }
+                            dir.clone()
+                        }
+                    };
                     if flag == READ_ROOT { given.read_roots.push(dir) } else { given.write_roots.push(dir) }
                 }
                 other => return Err(format!("unknown mcp option `{other}`")),
@@ -147,20 +157,23 @@ fn example(exe: &Path, env: impl Fn(&str) -> Option<OsString>, given: &Given, sa
     let env = |key: &str| env(key).filter(|value| !value.is_empty());
     let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     // Child processes inherit these variables, so check where this program runs.
-    let flatpak = env("FLATPAK_ID").filter(|_| exe.starts_with("/app"));
+    let flatpak = env("FLATPAK_ID").filter(|_| exe.starts_with("/app")).and_then(|id| id.into_string().ok());
     let image = env("APPIMAGE").filter(|_| env("APPDIR").is_some_and(|mount| resolved(exe).starts_with(resolved(Path::new(&mount)))));
-    let default = [default.to_string_lossy().into_owned()];
+    let default = [default.to_str().unwrap_or("agent-files").to_owned()];
     let [read, write] = [&given.read_roots, &given.write_roots].map(|roots| if roots.is_empty() { default.as_slice() } else { roots.as_slice() });
     let mut words: Vec<String> = match (flatpak, image) {
         (Some(id), _) => {
             let mut words = vec!["flatpak".into(), "run".into()];
             let mut seen = std::collections::BTreeSet::new();
             words.extend(read.iter().chain(write).filter(|folder| seen.insert(*folder)).filter_map(|folder| flatpak_folder(folder)));
-            words.extend(["--command=vectorcraft-cli".into(), id.to_string_lossy().into_owned()]);
+            words.extend(["--command=vectorcraft-cli".into(), id]);
             words
         }
-        (None, Some(image)) => vec![image.to_string_lossy().into_owned(), "--cli".into()],
-        (None, None) => vec![exe.to_string_lossy().into_owned()],
+        (None, Some(image)) => match image.into_string() {
+            Ok(image) => vec![image, "--cli".into()],
+            Err(_) => vec!["vectorcraft-cli".into()],
+        },
+        (None, None) => vec![exe.to_str().unwrap_or("vectorcraft-cli").to_owned()],
     };
     if safe_mode {
         words.push("--safe-mode".into());
@@ -176,7 +189,11 @@ fn example(exe: &Path, env: impl Fn(&str) -> Option<OsString>, given: &Given, sa
     }
     for (flag, folders) in [(READ_ROOT, read), (WRITE_ROOT, write)] {
         for folder in folders {
-            words.extend([flag.into(), folder.clone()]);
+            if folder.starts_with('-') {
+                words.push(format!("{flag}={folder}"));
+            } else {
+                words.extend([flag.into(), folder.clone()]);
+            }
         }
     }
     line(&words, Shell::HERE)
@@ -303,6 +320,49 @@ mod tests {
         for (options, expected) in cases {
             assert_eq!(parse(&words(&[options, &roots].concat()), false).unwrap_err(), expected);
         }
+    }
+
+    #[test]
+    fn a_separate_value_cannot_start_with_a_dash() {
+        for (flag, expected) in [
+            ("--connect", "--connect needs an address".to_owned()),
+            ("--when-closed", "--when-closed needs launch, headless or error".to_owned()),
+            (READ_ROOT, format!("{READ_ROOT} needs a folder; use {READ_ROOT}=<dir> for a folder starting with '-'")),
+            (WRITE_ROOT, format!("{WRITE_ROOT} needs a folder; use {WRITE_ROOT}=<dir> for a folder starting with '-'")),
+        ] {
+            assert_eq!(parse(&words(&[flag, "--headless"]), false).unwrap_err(), expected);
+        }
+        let given = Given::parse(&words(&["--automation-read-root=-in", "--automation-write-root=-out"])).unwrap();
+        assert_eq!(given.read_roots, ["-in"]);
+        assert_eq!(given.write_roots, ["-out"]);
+        let hint = example(Path::new("vectorcraft-cli"), |_| None, &given, false, Path::new("DEFAULT"));
+        assert_eq!(hint, "vectorcraft-cli mcp --automation-read-root=-in --automation-write-root=-out");
+    }
+
+    #[test]
+    fn safe_mode_refuses_a_closed_app_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let args = words(&["--when-closed", "headless", READ_ROOT, folder, WRITE_ROOT, folder]);
+        assert!(parse(&args, true).unwrap_err().starts_with("--when-closed is for the open window"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_example_uses_defaults_for_paths_that_are_not_unicode() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = OsString::from_vec(vec![0xff]);
+        let default = Path::new(&path);
+        let given = Given::default();
+        let expected = "vectorcraft-cli mcp --automation-read-root agent-files --automation-write-root agent-files";
+        assert_eq!(example(Path::new(&path), |_| None, &given, false, default), expected);
+        let env = |key: &str| match key {
+            "APPIMAGE" => Some(path.clone()),
+            "APPDIR" => Some("/tmp/.mount_Vector".into()),
+            _ => None,
+        };
+        assert_eq!(example(Path::new("/tmp/.mount_Vector/bin/vectorcraft-cli"), env, &given, false, default), expected);
     }
 
     #[cfg(unix)]

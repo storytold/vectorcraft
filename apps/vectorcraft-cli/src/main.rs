@@ -117,8 +117,9 @@ USAGE:
       agent_folders tool names them. With the suite's AI-MCP flag, Preferences › AI Integrations
       shows both; without it, they keep their saved values. --headless always runs without a window.
       --connect ADDR (deprecated, removed in a later release) drives an app started with
-      vectorcraft --control PORT and its VECTORCRAFT_CONTROL_TOKEN. That app must be started with
-      --automation-read-root and --automation-write-root folders inside those given here.
+      vectorcraft --control PORT and its VECTORCRAFT_CONTROL_TOKEN. The app may omit one of
+      --automation-read-root and --automation-write-root and have no access of that kind.
+      Every folder the app has must lie inside a folder of the same kind given here.
       --automation-read-root / --automation-write-root confine the files the agent's commands read
       (open, place, relink, library loads…) and write (save, export, package, library saves…) to
       DIR, links followed; each may be given more than once, a path inside any of its folders being

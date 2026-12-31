@@ -11,7 +11,7 @@
 //! folders: those set in Preferences › AI Integrations, or `Documents/ArtCraft/Agents/VectorCraft`
 //! for an empty one. Without a folder of a kind, that kind of access is refused.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use craft::automation::ControlChannel;
@@ -20,6 +20,7 @@ use craft::control::agents::{AgentFolders, folders_answer};
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access::{self, Access, AutomationRoots};
+use vectorcraft_engine::shell::flatpak_folder;
 
 use crate::VectorcraftApp;
 
@@ -104,11 +105,17 @@ impl Agents {
         }
         let setup = self.setup.get_or_insert_with(AgentSetup::of_this_install).clone()?;
         if setup.in_flatpak() {
-            // The window may not see a folder that `flatpak run --filesystem` shows to the tool, or makes for it.
-            let [read, write] = [&self.settings.read_root, &self.settings.write_root].map(|setting| {
-                if setting.trim().is_empty() { self.default_folder.as_deref().ok_or(SetupProblem::NoFolders) } else { Ok(Path::new(setting)) }
-            });
-            return setup.with_folders(read?, write?);
+            let read = self.settings.read_folder();
+            let write = self.settings.write_folder();
+            let [read, write] = [read.as_deref(), write.as_deref()].map(|folder| folder.or(self.default_folder.as_deref()));
+            let (read, write) = (read.ok_or(SetupProblem::NoFolders)?, write.ok_or(SetupProblem::NoFolders)?);
+            // Flatpak can create folders outside the document portal.
+            for folder in [read, write] {
+                if !folder.is_absolute() || (flatpak_folder(folder.to_str().ok_or(SetupProblem::NotText)?).is_none() && !folder.is_dir()) {
+                    return Err(SetupProblem::NoFolders);
+                }
+            }
+            return setup.with_folders(read, write);
         }
         let (read, write) = self.setup_folders()?;
         setup.with_folders(read, write)
@@ -334,3 +341,38 @@ pub(crate) fn page_state(app: &VectorcraftApp) -> Option<(AgentLinkStatus, bool)
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod flatpak_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn setup(read_root: &str, write_root: &str) -> Result<AgentSetup, SetupProblem> {
+        let install =
+            AgentSetup::of(Path::new("/app/bin/vectorcraft"), |key| (key == "FLATPAK_ID").then(|| "ai.storyteller.vectorcraft".into()), |_| true);
+        let mut settings = AgentSettings::default();
+        (settings.read_root, settings.write_root) = (read_root.into(), write_root.into());
+        Agents::new(None, APP_NAME.into(), AgentSwitch::fixed(false, false), settings, Box::new(|_, _| Ok(())))
+            .with_connect_agents(true)
+            .with_setup(install)
+            .setup()
+    }
+
+    #[test]
+    fn flatpak_setup_trims_folders_and_refuses_relative_paths() {
+        let command = setup(" /work/in\t", "\t/work/out ").unwrap().command();
+        assert!(command.contains("--filesystem=/work/in:create --filesystem=/work/out:create"), "{command}");
+        assert!(command.ends_with("--automation-read-root /work/in --automation-write-root /work/out"), "{command}");
+        assert_eq!(setup(" relative/in ", "/work/out"), Err(SetupProblem::NoFolders));
+    }
+
+    #[test]
+    fn flatpak_setup_needs_an_existing_document_portal_folder() {
+        let folder = format!("/run/flatpak/doc/vectorcraft-test-{}/missing", std::process::id());
+        assert!(!Path::new(&folder).exists());
+        assert_eq!(setup("/work/in", &folder), Err(SetupProblem::NoFolders));
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(setup("/work/in", missing.to_str().unwrap()).is_ok());
+    }
+}

@@ -77,7 +77,11 @@ fn check_folders(client: &mut ControlClient, limit: &AutomationRoots) -> Result<
     }
     for (one, several, access) in [("read_folder", "read_folders", Access::Read), ("write_folder", "write_folders", Access::Write)] {
         let folders: Option<Vec<&str>> = match (answer.get(several), answer.get(one)) {
-            (Some(Value::Array(folders)), _) => folders.iter().map(Value::as_str).collect(),
+            (Some(Value::Array(folders)), singular)
+                if singular.is_none_or(|folder| if folder.is_null() { folders.is_empty() } else { folders.contains(folder) }) =>
+            {
+                folders.iter().map(Value::as_str).collect()
+            }
             (None, Some(Value::Null)) => Some(vec![]),
             (None, Some(folder)) => folder.as_str().map(|folder| vec![folder]),
             _ => None,

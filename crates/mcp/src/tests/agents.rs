@@ -833,6 +833,31 @@ fn the_commands_folders_hold_after_the_window_closed() {
     assert_eq!(served.load(Ordering::SeqCst), answered, "nothing more went to the window");
 }
 
+#[test]
+fn a_second_write_folder_works_after_the_window_closed() {
+    AGENTS_IN.set(true);
+    let dir = TempFolder::new("agents-second-write-folder");
+    let (first, second) = (dir.file("first"), dir.file("second"));
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let mut cfg = LiveConfig::new(dir.to_path_buf(), settings_headless);
+    cfg.allowed = switched;
+    cfg.default_folder = Some(dir.file("Agents"));
+    cfg.roots = AutomationRoots::new(&[&first], &[&first, &second]).unwrap();
+    let mut b = LiveBackend::new(cfg);
+    let (port, _) = fake_window(TOKEN);
+    publish(&dir, port);
+    assert_eq!(b.call("document.inspect", json!({})).unwrap()["window"], true);
+
+    publish(&dir, closed_port());
+    let input = drawing(&first, "input.svg");
+    b.call("app.open", json!({"path": input})).unwrap();
+    assert!(!b.has_ui());
+    let output = second.join("output.vectorcraft");
+    b.call("app.save", json!({"path": output.to_str().unwrap()})).unwrap();
+    assert!(output.is_file());
+}
+
 // An agent the person doesn't let in gets a session with the command's folders only.
 #[test]
 fn the_commands_folders_hold_while_agents_may_not_use_the_window() {
@@ -873,10 +898,15 @@ fn a_remote_app_needs_folders_inside_the_commands() {
     let mut app = connect(Some(own.clone())).unwrap();
     assert_eq!(app.call(FOLDERS_METHOD, json!({})).unwrap(), own);
     assert_eq!(app.call("document.inspect", json!({})).unwrap()["window"], true);
+    let several = json!({"read_folder": inner, "read_folders": [given.to_str().unwrap(), inner], "write_folder": null, "write_folders": []});
+    let mut app = connect(Some(several.clone())).unwrap();
+    assert_eq!(app.call(FOLDERS_METHOD, json!({})).unwrap(), several);
     for (folders, why) in [
         (Some(json!({"read_folder": null, "write_folder": null, "unrestricted": true})), "started without folders"),
         (Some(json!({"read_folder": inner, "write_folder": outside})), "uses other folders"),
         (Some(json!({"read_folder": inner, "read_folders": [inner, outside], "write_folder": inner})), "uses other folders"),
+        (Some(json!({"read_folder": inner, "read_folders": [given.to_str().unwrap()], "write_folder": inner})), "didn't say which folders"),
+        (Some(json!({"read_folder": inner, "write_folder": null, "write_folders": [inner]})), "didn't say which folders"),
         (Some(json!({"read_folder": 1, "write_folder": inner})), "didn't say which folders"),
         (Some(json!({})), "didn't say which folders"),
         (None, "didn't say which folders"),

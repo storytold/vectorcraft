@@ -1407,8 +1407,9 @@ vectorcraft --control 7979 --control-token-file "/absolute/path/to/control-7979.
 
 Pass `--control-token-file` to the desktop app. Run
 `vectorcraft-cli mcp --connect 127.0.0.1:7979 --automation-read-root /work/project --automation-write-root /work/project/out`.
-The app's folders must be the folders given to `mcp` or lie inside them: `mcp` asks the app for them on each
-connection, and ends or answers with an error when the app was started without folders or uses others. Start `mcp`
+The app may omit one of the root flags and have no access of that kind. Every folder the app has must lie inside
+a folder of the same kind given to `mcp`, or be that folder. `mcp` asks the app for its folders on each
+connection and reports an error when the app was started without folders or uses others. Start `mcp`
 with `VECTORCRAFT_CONTROL_TOKEN_FILE` set to the same absolute path in the MCP server's environment.
 Leave `VECTORCRAFT_CONTROL_TOKEN` unset in both processes when using a file. If the CLI reports
 `no control token`, check that the MCP client passed the environment variable and that the file
@@ -1754,9 +1755,9 @@ the suite) keep the agent to the folders you give it:
   folder per use (`--flag <dir>` or `--flag=<dir>`) and may be used again for more.
 
 The flags confine every session that runs without a window. The open window has its own agent folders (see [Agents in
-the open window](#agents-in-the-open-window)). An app reached with `--connect` confines itself: start it
-with folders inside those given to `mcp`, `vectorcraft --control 7979 --automation-read-root <dir> --automation-write-root
-<dir>` (see [Control protocol](control-protocol.md#confining-file-access)). With a window or `--connect`, the
+the open window](#agents-in-the-open-window)). An app reached with `--connect` may omit one root flag and
+have no access of that kind. Every folder the app has must lie inside a folder of the same kind given to
+`mcp`, or be that folder (see [Control protocol](control-protocol.md#confining-file-access)). With a window or `--connect`, the
 server then writes nothing itself: `screenshot {path}` asks the app to write the file.
 
 The checks hold for every thread of the server process. A path is checked, then opened: another program
@@ -24040,8 +24041,9 @@ is refused);
 presets (names in use get a number unless `replace`). A preset that takes over 1 MB as a file is refused by both `save`
 and `import`. Saved presets work as `preset`
 in `document.exportPdf`, `document.pdfSettings`, `document.export`/`serialize` with format `pdf` and `.ai` saves.
-They are kept across restarts, in the desktop app and in `vectorcraft-cli` alike (see
-[What `vectorcraft-cli run` remembers](#what-vectorcraft-cli-run-remembers)).
+The desktop app and `vectorcraft-cli run` keep them across restarts (see
+[What `vectorcraft-cli run` remembers](#what-vectorcraft-cli-run-remembers)). An `mcp` session without a window
+keeps them only for that session.
 
 ```json
 {"name":"run_command","arguments":{"command":"pdf.preset.save","params":{"name":"Web","preset":"Smallest File Size","compatibility":"1.5"}}}
