@@ -1702,6 +1702,12 @@ impl Tool for QuickPenTool {
         vec![]
     }
 
+    /// None while a path is drawn: the point a press places can lie on a tick away from the snapped one.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<crate::HoverTarget> {
+        let snapped = self.snap.hover_object(cx, p).filter(|_| self.drawing.is_none())?;
+        crate::pen::placed_or_continued(cx, p, self.cursor(cx, p, mods), snapped)
+    }
+
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.hover = None;
         self.pointer = None;

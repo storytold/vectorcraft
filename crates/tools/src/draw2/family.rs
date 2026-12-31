@@ -592,6 +592,11 @@ impl Tool for FamilyTool {
     fn ends_on_escape(&self, _cx: &ToolContext) -> bool {
         self.join.held().is_some()
     }
+    /// None with a path end held: the point that ends the arc can lie away from the snapped one.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<crate::HoverTarget> {
+        let snapped = self.snap.hover_object(cx, p).filter(|_| self.join.held().is_none())?;
+        Some(crate::pen::continued_or_snapped(cx, p, self.cursor(cx, p, mods), snapped))
+    }
     /// The pointer left the canvas: the Smart Guide of the hover and the arc from a held path end go.
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.snap.clear();

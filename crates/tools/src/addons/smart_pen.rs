@@ -626,6 +626,17 @@ impl Tool for SmartPenTool {
         }
     }
 
+    /// The path whose end or segment a press takes, otherwise the object a new anchor snaps to; none on
+    /// an anchor or a handle that a press edits.
+    fn hover_object(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Option<crate::HoverTarget> {
+        let snapped = self.snap.hover_object(cx, p)?;
+        match self.hit(cx, p) {
+            Hit::Join(id, ..) | Hit::Continue(id, ..) | Hit::Segment(id, ..) => Some(crate::HoverTarget::object(id)),
+            Hit::Nothing => Some(snapped),
+            Hit::Close(..) | Hit::Handle(..) | Hit::Anchor(..) => None,
+        }
+    }
+
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.hover = None;
         self.handle_hover = None;

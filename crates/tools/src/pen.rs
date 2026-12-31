@@ -45,7 +45,7 @@ use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, show
 use crate::drawn::on_canvas;
 use crate::guides::{DrawSnap, Leave};
 use crate::select::past_mark;
-use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, DrawingSelection, HoverTarget, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
 pub struct PenTool {
@@ -219,6 +219,21 @@ fn endpoint_on(masks: &Masks, id: NodeId, p: Point, tol: f64) -> Option<PathEndA
         }
     }
     best
+}
+
+/// The path a press continues, or the object it snaps to.
+pub(crate) fn continued_or_snapped(cx: &ToolContext, p: Point, cursor: Cursor, snapped: HoverTarget) -> HoverTarget {
+    if cursor != Cursor::PenContinue {
+        return snapped;
+    }
+    let end = open_end_at(cx, p, cx.tol(5.0).max(cx.point_tol()), None);
+    end.map_or(snapped, |(id, ..)| HoverTarget::object(id))
+}
+
+/// The object a pen tool lands on when it places a point or continues a path.
+pub(crate) fn placed_or_continued(cx: &ToolContext, p: Point, cursor: Cursor, snapped: HoverTarget) -> Option<HoverTarget> {
+    matches!(cursor, Cursor::Pen | Cursor::PenDrawing | Cursor::SmartPen | Cursor::QuickPen | Cursor::Curvature | Cursor::PenContinue)
+        .then(|| continued_or_snapped(cx, p, cursor, snapped))
 }
 
 /// An end of an open path (any editable path, including inside groups and compound paths, not `except`)
@@ -789,6 +804,18 @@ impl Tool for PenTool {
             acts.push(Action::Exec("select.set".into(), json!({"ids": [parent.0]})));
         }
         acts
+    }
+    /// The path a press joins or continues, otherwise the object a new anchor snaps to.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
+        let cursor = self.cursor(cx, p, mods);
+        let snapped = self.snap.hover_object(cx, p);
+        if cursor == Cursor::PenJoin && self.hover_raw == Some(p) && cx.smart_guides {
+            let (id, si, ..) = self.active(cx)?;
+            let end = open_end_at(cx, p, cx.tol(5.0).max(cx.point_tol()), Some((id, si)));
+            // An end that only the snap reaches is the snapped object's.
+            return end.map(|(id, ..)| HoverTarget::object(id)).or(snapped);
+        }
+        placed_or_continued(cx, p, cursor, snapped?)
     }
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.handle_hover = None;
