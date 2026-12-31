@@ -9,6 +9,7 @@ use vectorcraft_doc::connector::{Binding, Connector, PLACED_ROUNDING, Route};
 use vectorcraft_doc::dependencies::dependency_order;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::dimension::DimensionSource;
+use vectorcraft_doc::objects_on_path::{Member, is_objects_on_path, place};
 use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{Appearance, Arrowhead, ChangedMasks, Document, Node, NodeId, NodeKind, Selection, SymbolBoxes};
 
@@ -420,13 +421,155 @@ fn rerouted(roots: &[Arc<Node>], space: Space, masks: &mut ChangedMasks) -> Opti
             }
         });
     }
-    let mut targets = HashMap::new();
+    let mut objects = HashMap::new();
+    let mut guided = Guided::default();
     if !wires.is_empty() {
-        roots.iter().for_each(|root| add_targets(root, &mut targets));
+        for root in roots {
+            add_targets(root, &mut objects);
+            guided.add(root, &mut vec![]);
+        }
     }
-    let moving = moving_targets(&targets);
-    let routes = wires.into_iter().filter_map(|(node, connector)| Some((node.id, moved_route(node, connector, &targets, &moving, space)?))).collect();
+    let circular = guided.circular(&wires, &objects);
+    let (mut moving, held) = moving_targets(&objects);
+    moving.extend(guided.0.iter().filter(|(_, guides)| guides.iter().any(|guide| !circular.contains(guide))).map(|(id, _)| *id));
+    let mut holding = HashSet::new();
+    for target in held.iter().filter_map(|id| objects.get(id)) {
+        target.walk(&mut |n| holding.extend(n.extras().connector.is_some().then_some(n.id)));
+    }
+    let targets = Targets { objects, moving, held, holding };
+    let mut routes: HashMap<_, _> = wires
+        .into_iter()
+        .filter(|(node, _)| !circular.contains(&node.id))
+        .filter_map(|(node, connector)| Some((node.id, moved_route(node, connector, &targets, space)?)))
+        .collect();
+    // Place members using their current paths. Route them from their new positions on the next pass.
+    let deferred: Vec<_> =
+        routes.keys().copied().filter(|id| guided.0.get(id).is_some_and(|guides| guides.iter().any(|guide| routes.contains_key(guide)))).collect();
+    for id in deferred {
+        routes.remove(&id);
+    }
     with_routes(roots, &routes, space, masks)
+}
+
+/// The objects in stored art that connectors can be attached to.
+struct Targets<'a> {
+    objects: HashMap<NodeId, &'a Node>,
+    /// Those whose ports can move when a symbol changes.
+    moving: HashSet<NodeId>,
+    /// The compound paths that [`moving_targets`] leaves out. A connector end on one stays where it is, except that
+    /// of a connector outside them on one that moves along a guide.
+    held: HashSet<NodeId>,
+    /// The connectors in the compound paths `held`.
+    holding: HashSet<NodeId>,
+}
+
+/// The objects placed along connectors: each object in an Objects on Path group whose path is an attached
+/// connector, by id, with the connectors of the groups around it.
+#[derive(Default)]
+struct Guided(HashMap<NodeId, Vec<NodeId>>);
+
+impl Guided {
+    /// Adds the objects of `node`, which is placed along the connectors `guides`.
+    fn add(&mut self, node: &Node, guides: &mut Vec<NodeId>) {
+        if !guides.is_empty() {
+            self.0.entry(node.id).or_insert_with(|| guides.clone());
+        }
+        let children = || node.children().into_iter().flatten();
+        let guide = guide_of(node).filter(|&guide| {
+            children().any(|c| c.id == guide && c.extras().connector.is_some_and(|connector| connector.start.is_some() || connector.end.is_some()))
+        });
+        for child in children() {
+            match guide.filter(|&guide| guide != child.id) {
+                Some(guide) => {
+                    guides.push(guide);
+                    self.add(child, guides);
+                    guides.pop();
+                }
+                None => self.add(child, guides),
+            }
+        }
+    }
+
+    /// The guides, and the connectors placed along them, that are attached to an object that follows them,
+    /// directly or by way of other connectors in `wires`. Their routes would never settle.
+    fn circular(&self, wires: &[(&Node, Connector)], objects: &HashMap<NodeId, &Node>) -> HashSet<NodeId> {
+        if self.0.is_empty() {
+            return HashSet::new();
+        }
+        let guides: HashSet<NodeId> = self.0.values().flatten().copied().collect();
+        let index: HashMap<NodeId, usize> = wires.iter().enumerate().map(|(i, (node, _))| (node.id, i)).collect();
+        // The connectors whose routes move the object that each connector is attached to.
+        let before: Vec<Vec<usize>> = wires
+            .iter()
+            .map(|(_, connector)| {
+                let mut found = vec![];
+                for binding in [connector.start, connector.end].into_iter().flatten() {
+                    found.extend(index.get(&binding.object));
+                    found.extend(self.0.get(&binding.object).into_iter().flatten().filter_map(|guide| index.get(guide)));
+                    if let Some(target) = objects.get(&binding.object)
+                        && matches!(target.kind, NodeKind::Compound { .. })
+                    {
+                        target.walk(&mut |n| found.extend(index.get(&n.id)));
+                    }
+                }
+                found
+            })
+            .collect();
+        let (_, cyclic) = dependency_order(&before);
+        wires
+            .iter()
+            .zip(cyclic)
+            .filter(|((node, _), cyclic)| *cyclic && (guides.contains(&node.id) || self.0.contains_key(&node.id)))
+            .map(|((node, _), _)| node.id)
+            .collect()
+    }
+}
+
+/// The path of `node` when it is an Objects on Path group.
+fn guide_of(node: &Node) -> Option<NodeId> {
+    node.extras().objects_on_path.as_deref().filter(|_| is_objects_on_path(node)).map(|on_path| on_path.path)
+}
+
+/// Puts the objects of the Objects on Path group `group` back on its path, which has a new route since `old`.
+/// They are placed at the size the art is drawn at, with the distances along the path that they had there, and
+/// only those that move there change.
+fn place_along(old: &Node, group: &mut Node, space: Space) {
+    if space.actual == Affine::IDENTITY {
+        place(group, space.boxes);
+        return;
+    }
+    let mut drawn = group.clone();
+    drawn.transform(space.actual, false);
+    // Start and Space are distances along the path, which an uneven scale changes by the route they are on.
+    let mut old = old.clone();
+    old.transform(space.actual, false);
+    drawn.extras_mut().objects_on_path = old.extras().objects_on_path.clone();
+    // The frame of each object before it is placed. One that the record does not list joins it in its frame
+    // as drawn.
+    let mut was: HashMap<NodeId, Affine> = drawn.children().into_iter().flatten().map(|c| (c.id, Member::new(c).frame)).collect();
+    was.extend(drawn.extras().objects_on_path.iter().flat_map(|on_path| &on_path.members).map(|m| (m.id, m.frame)));
+    place(&mut drawn, space.boxes);
+    let Some(mut placed) = drawn.extras().objects_on_path.as_deref().cloned() else { return };
+    let inverse = space.actual.inverse();
+    let moves: HashMap<NodeId, Affine> = placed
+        .members
+        .iter()
+        .filter_map(|m| Some((m.id, m.frame, *was.get(&m.id)?)))
+        .filter(|(_, now, was)| now != was)
+        .map(|(id, now, was)| (id, inverse * now * was.inverse() * space.actual))
+        .collect();
+    for child in group.children_mut().into_iter().flatten() {
+        if let Some(by) = moves.get(&child.id) {
+            Arc::make_mut(child).transform(*by, false);
+        }
+    }
+    placed.transform(inverse, route_in(&drawn, placed.path).zip(route_in(group, placed.path)));
+    group.extras_mut().objects_on_path = Some(Box::new(placed));
+}
+
+/// The path of the child `guide` of `group`.
+fn route_in(group: &Node, guide: NodeId) -> Option<&PathData> {
+    group.children()?.iter().find(|c| c.id == guide)?.path_data()
 }
 
 /// The objects of `node` that a connector can be attached to, by id. Clipping paths have no ports.
@@ -442,8 +585,9 @@ fn add_targets<'a>(node: &'a Node, targets: &mut HashMap<NodeId, &'a Node>) {
 
 /// The objects of `targets` whose ports can move when a symbol changes: the instances, and the compound paths
 /// with a connector in them. Compound paths whose connectors are attached to one another in a circle are left
-/// out, because their routes would never settle, and so are those with a connector to such a circle.
-fn moving_targets(targets: &HashMap<NodeId, &Node>) -> HashSet<NodeId> {
+/// out, because their routes would never settle, and so are those with a connector to such a circle. The second
+/// set holds the ones left out.
+fn moving_targets(targets: &HashMap<NodeId, &Node>) -> (HashSet<NodeId>, HashSet<NodeId>) {
     let mut moving = HashSet::new();
     // How many connector ends in a compound path are on compound paths that are not settled yet, and the
     // paths whose connectors are on one, once for each end.
@@ -489,23 +633,28 @@ fn moving_targets(targets: &HashMap<NodeId, &Node>) -> HashSet<NodeId> {
             }
         }
     }
-    moving
+    let held = waits.into_iter().filter(|&(_, left)| left > 0).map(|(id, _)| id).collect();
+    (moving, held)
 }
 
-/// The route of the connector `node` when a port that it is attached to on one of the `moving` objects of
-/// `targets` ([`moving_targets`]) is not at its end. An end without a target there stays where it is.
-fn moved_route(node: &Node, connector: Connector, targets: &HashMap<NodeId, &Node>, moving: &HashSet<NodeId>, space: Space) -> Option<PathData> {
+/// The route of the connector `node` when a port that it is attached to on one of the moving objects of
+/// `targets` is not at its end, or any port when the connector itself moves along a guide. An end without a
+/// target there, or on a held one ([`Targets::held`]), stays where it is.
+fn moved_route(node: &Node, connector: Connector, targets: &Targets, space: Space) -> Option<PathData> {
     let [a, b] = ends(node.path_data()?)?.map(|end| space.actual * end);
-    let port = |binding: Option<Binding>| {
+    let placed = targets.moving.contains(&node.id);
+    let port = |binding: Option<Binding>, at: Point| {
         let binding = binding?;
-        let mut target = Cow::Borrowed(*targets.get(&binding.object)?);
-        let moves = moving.contains(&binding.object);
+        let mut target = Cow::Borrowed(*targets.objects.get(&binding.object)?);
+        let follows = targets.moving.contains(&binding.object);
+        let stays = targets.held.contains(&binding.object) && (!follows || targets.holding.contains(&node.id));
         if space.actual != Affine::IDENTITY {
             target.to_mut().transform(space.actual, false);
         }
-        Some((binding.resolve_on(&target, space.boxes)?, moves))
+        let (port, dir) = binding.resolve_on(&target, space.boxes)?;
+        Some(((if stays { at } else { port }, dir), placed || follows))
     };
-    let (start, end) = (port(connector.start), port(connector.end));
+    let (start, end) = (port(connector.start, a), port(connector.end, b));
     let away =
         |found: Option<((Point, Vec2), bool)>, at: Point| found.is_some_and(|((port, _), moves)| moves && port.distance(at) >= PLACED_ROUNDING);
     if !away(start, a) && !away(end, b) {
@@ -521,7 +670,8 @@ fn moved_route(node: &Node, connector: Connector, targets: &HashMap<NodeId, &Nod
 }
 
 /// `nodes` with the paths `routes` for the connectors of those ids, and with the connectors in their opacity
-/// masks routed again ([`rerouted`]). `None` when nothing changes.
+/// masks routed again ([`rerouted`]). The objects of an Objects on Path group whose path is one of those
+/// connectors follow it. `None` when nothing changes.
 fn with_routes(nodes: &[Arc<Node>], routes: &HashMap<NodeId, PathData>, space: Space, masks: &mut ChangedMasks) -> Option<Vec<Arc<Node>>> {
     let mut changed: Option<Vec<Arc<Node>>> = None;
     for (i, node) in nodes.iter().enumerate() {
@@ -546,6 +696,11 @@ fn with_routes(nodes: &[Arc<Node>], routes: &HashMap<NodeId, PathData>, space: S
             && let Some(own) = copy.get_or_insert_with(|| (**node).clone()).children_mut()
         {
             *own = children;
+        }
+        if let Some(copy) = copy.as_mut()
+            && guide_of(copy).is_some_and(|guide| routes.contains_key(&guide))
+        {
+            place_along(node, copy, space);
         }
         if let Some(copy) = copy {
             changed.get_or_insert_with(|| nodes.to_vec())[i] = Arc::new(copy);
