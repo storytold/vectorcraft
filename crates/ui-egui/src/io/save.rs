@@ -3909,7 +3909,7 @@ fn write_claimed(
                 return Err(EngineError::Cancelled);
             }
             own_file.check(p)?;
-            let (written, taken) = fileio::asking_if_taken(write);
+            let (written, taken) = own_file.replacing(p, || fileio::asking_if_taken(write));
             if taken && written.is_err() {
                 late = Some(p.to_string());
                 return Err(EngineError::Cancelled);

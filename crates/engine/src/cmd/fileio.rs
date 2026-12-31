@@ -165,7 +165,9 @@ pub(crate) use native::preview_png;
 pub(crate) use native::small_preview_png;
 pub use native::with_compression_pref;
 pub(crate) use own_file::over_own_file;
-pub use own_file::{OwnFile, OwnFileCell};
+#[cfg(not(target_arch = "wasm32"))]
+pub use own_file::write_atomic;
+pub use own_file::{OwnFile, OwnFileCell, comparing_own_file};
 pub(crate) use pdfimport::opened_page_document;
 pub use pdfimport::{LoadOptions, any_page_holds_art, carries_copy, page_document, pages_can_link, pages_hold_art, shared_page_document};
 pub(crate) use psdcomps::chosen as psd_chosen_comp;
@@ -212,10 +214,6 @@ pub(crate) fn saves_legacy_ai(format: &str, p: &serde_json::Value) -> bool {
     format == "ai" && formats::format(format).is_none_or(|f| legacy_ai::wanted("file.saveAs", f, p).unwrap_or(true))
 }
 pub use svg::options_map as svg_options;
-/// Atomic file writes (a temporary file renamed over the target: a failed write never damages the
-/// file it replaces), for the apps' own writers too.
-#[cfg(not(target_arch = "wasm32"))]
-pub use vectorcraft_format::write_atomic;
 
 use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, has_selection};
 use crate::EngineError;

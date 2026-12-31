@@ -360,7 +360,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                             with_trim_inner_lobes(trim_inner_lobes, || {
                                 fileio::write_native_with(
                                     &path,
-                                    &mut |p, fill| stream(p, &mut digesting_fill(fill, &mut hash)).map_err(writer_error),
+                                    &mut |p, fill| own_file.replacing(p, || stream(p, &mut digesting_fill(fill, &mut hash))).map_err(writer_error),
                                     &doc,
                                     f,
                                     &params,
@@ -379,7 +379,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                     }
                     // Staged for the question's OK, which writes the document as this export has it.
                     let mut batch = OutputBatch::streaming(stream);
-                    batch.own_file = own_file.clone();
+                    batch.own_file = own_file.clone().answered();
                     let enc = checking_type_edges(type_edges, || {
                         with_trim_inner_lobes(trim_inner_lobes, || {
                             batch.push_with(&path, |w| {
@@ -423,7 +423,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                     }
                     own_file.check(p).map_err(|e| e.to_string())?;
                     // The writer only creates a name that was free, so it finds one created since that check.
-                    let (done, late_there) = fileio::asking_if_taken(|| write(p, bytes));
+                    let (done, late_there) = own_file.replacing(p, || fileio::asking_if_taken(|| write(p, bytes)));
                     if late_there && done.is_err() {
                         late = Some((at, p));
                         break;
@@ -440,7 +440,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                 out["files"] = json!(files);
             }
             if let Some((at, p)) = late {
-                let mut batch = OutputBatch { written: at, own_file, ..OutputBatch::default() };
+                let mut batch = OutputBatch { written: at, own_file: own_file.answered(), ..OutputBatch::default() };
                 for (p, bytes) in &named {
                     batch.push(p, bytes)?;
                 }
@@ -817,9 +817,9 @@ impl Output {
         may_replace()?;
         match self {
             Self::Bytes(bytes) => {
-                write_reporting(app, path, bytes)?;
-                own.written(path, || Some(content_digest(bytes)));
-                Ok(None)
+                let written = own.replacing(path, || write_reporting(app, path, bytes));
+                own.written_after(path, written.is_ok(), || Some(content_digest(bytes)));
+                written.map(|()| None)
             }
             #[cfg(not(target_arch = "wasm32"))]
             Self::Selection(selection, stream) => {
@@ -836,13 +836,16 @@ impl Output {
                     checking_type_edges(type_edges, || {
                         selection.write_with(
                             path,
-                            &mut |p, fill| stream(p, &mut digesting_fill(fill, &mut hash)).inspect_err(|e| note(e)).map_err(writer_error),
+                            &mut |p, fill| {
+                                own.replacing(p, || stream(p, &mut digesting_fill(fill, &mut hash))).inspect_err(|e| note(e)).map_err(writer_error)
+                            },
                             &check,
                         )
                     })
                 })
                 .map_err(|msg| EngineError::Internal { cmd: "document.exportSelection".into(), msg }.to_string())
                 .and_then(|written| written.map_err(|e| e.to_string()));
+                own.written_after(path, written.is_ok(), || hash.map(|hash| hash.finalize().into()));
                 if let Err(e) = &written {
                     if failed.borrow().as_ref() == Some(e) {
                         report_write_error(app, false, path, e);
@@ -853,7 +856,6 @@ impl Output {
                         *self = Self::Native(file, stream.clone(), Some(reply));
                     }
                 } else {
-                    own.written(path, || hash.map(|hash| hash.finalize().into()));
                     fileio::settle_new(path);
                 }
                 written.map(Some)
@@ -879,11 +881,11 @@ impl Output {
                     check()
                 };
                 let mut hash = None;
-                let written = stream(path, &mut digesting_fill(&mut fill, &mut hash));
+                let written = own.replacing(path, || stream(path, &mut digesting_fill(&mut fill, &mut hash)));
+                own.written_after(path, written.is_ok(), || hash.map(|hash| hash.finalize().into()));
                 refusal
                     .map_or_else(|| written.map_err(|e| writer_error(e).to_string()), Err)
                     .inspect_err(|e| report_write_error(app, false, path, e))?;
-                own.written(path, || hash.map(|hash| hash.finalize().into()));
                 fileio::settle_new(path);
                 Ok(reply.clone())
             }
@@ -1038,8 +1040,11 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
             }
             let step = written_step(app, recorded.as_ref(), path)?;
             let own = for_export(app, asked_in.map(|(uid, _)| uid), path)?;
-            let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || write_reporting(app, path, &bytes))?;
-            own.written(path, || Some(content_digest(&bytes)));
+            let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || {
+                let written = own.replacing(path, || write_reporting(app, path, &bytes));
+                own.written_after(path, written.is_ok(), || Some(content_digest(&bytes)));
+                written
+            })?;
             Ok((step, written))
         };
         write_asking_for_source(app, path, source, write, move |app, path, (step, written)| {

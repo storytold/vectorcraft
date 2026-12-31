@@ -901,9 +901,10 @@ pub(crate) fn write_file_leaving(path: &str, bytes: &[u8]) -> std::result::Resul
         return Err(WriteFailed { left, error: EngineError::Other(format!("{path}: the write left {left:?}")) });
     }
     // Never a half-written file: see [`vectorcraft_format::write_atomic`].
-    let mut metadata = None;
+    let (mut metadata, copied) = (None, std::cell::Cell::new(None));
     let written = write_checked(
         path,
+        (own, &copied),
         |now| own_unchanged(now, own),
         |f| {
             std::io::Write::write_all(f, bytes)?;
@@ -914,7 +915,8 @@ pub(crate) fn write_file_leaving(path: &str, bytes: &[u8]) -> std::result::Resul
         },
     );
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
-        && let Some(metadata) = metadata
+        && let Some(metadata) = copied.take().or(metadata)
+        && own
     {
         super::own_file::replaced(path, &metadata_of_written(metadata, path), <sha2::Sha256 as sha2::Digest>::digest(bytes).into());
     }
@@ -1005,10 +1007,13 @@ pub(crate) fn write_export_file(
 /// caller asks about the file first ([`super::asking_if_taken`]). `replaceable` is asked just before
 /// the writer replaces the file, for `path` and for the file's path in the opened folder, which can
 /// have moved since. A folder that moved to a path that is not UTF-8 text gets no file. While writes
-/// are not checked `replaceable` is asked for `path` only.
+/// are not checked `replaceable` is asked for `path` only. `own` says that the file is the one of
+/// [`super::own_file::over_own_file`]. `copied` gets the metadata of the file when the content was copied
+/// into it.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(
     path: &str,
+    (own, copied): (bool, &std::cell::Cell<Option<std::fs::Metadata>>),
     replaceable: impl Fn(&str) -> Result<()>,
     fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
@@ -1023,7 +1028,7 @@ fn write_checked(
     }
     let (named, path) = (path, std::path::Path::new(path));
     let committed = std::cell::RefCell::new(None::<std::path::PathBuf>);
-    let before_replace = || {
+    let check = || {
         // The folder can be back at `path` after a move, which `committed` does not tell.
         let opened = committed.borrow().clone();
         let asked = replaceable(named).and_then(|()| match opened.as_deref().filter(|opened| *opened != path) {
@@ -1036,6 +1041,7 @@ fn write_checked(
         });
         asked.map_err(std::io::Error::other)
     };
+    let before_replace = super::own_file::BeforeReplace { check, own, copied };
     let written = if !crate::file_access::writes_checked() {
         vectorcraft_format::write_atomic_with_check(path, fill, before_replace)
     } else {
@@ -1115,9 +1121,10 @@ pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write)
     may_write(path)?;
     let own = super::own_file::may_replace(path)?;
     let mut hash = <sha2::Sha256 as sha2::Digest>::new();
-    let mut metadata = None;
+    let (mut metadata, copied) = (None, std::cell::Cell::new(None));
     let written = write_checked(
         path,
+        (own, &copied),
         |now| own_unchanged(now, own),
         |f| {
             if own {
@@ -1130,7 +1137,8 @@ pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write)
         },
     );
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
-        && let Some(metadata) = metadata
+        && let Some(metadata) = copied.take().or(metadata)
+        && own
     {
         super::own_file::replaced(path, &metadata_of_written(metadata, path), sha2::Digest::finalize(hash).into());
     }
@@ -1143,10 +1151,18 @@ pub fn write_save_file(path: &str, bytes: &[u8]) -> Result<()> {
     write_save_file_with(path, &mut |w| w.write_all(bytes))
 }
 
-/// [`write_save_file`] for a streamed save.
+/// [`write_save_file`] for a streamed save. Under [`super::comparing_own_file`] it records what it wrote.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
-    write_save_file_noted(path, fill, &mut None)
+    if !super::own_file::may_replace(path)? {
+        return write_save_file_noted(path, fill, &mut None);
+    }
+    let (mut hash, mut metadata) = (<sha2::Sha256 as sha2::Digest>::new(), None);
+    let written = write_save_file_noted(path, &mut |w| fill(&mut super::save::Hashed { inner: w, hash: &mut hash }), &mut metadata);
+    if let Some(metadata) = metadata {
+        super::own_file::replaced(path, &metadata, sha2::Digest::finalize(hash).into());
+    }
+    written
 }
 
 /// An [`EngineError::ReadOnlyLocation`] when the file at `path` is read-only. The atomic writers put a
@@ -1180,9 +1196,10 @@ pub(super) fn write_save_file_noted(
     let writable = |now: &str| if super::expects_new(path) { Ok(()) } else { refuse_read_only_at(path, now) };
     writable(path)?;
     let own = super::own_file::may_replace(path)?;
-    let mut staged = None;
+    let (mut staged, copied) = (None, std::cell::Cell::new(None));
     let written = write_checked(
         path,
+        (own, &copied),
         |now| writable(now).and_then(|()| own_unchanged(now, own)),
         |f| {
             fill(f)?;
@@ -1191,7 +1208,7 @@ pub(super) fn write_save_file_noted(
         },
     );
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
-        *metadata = staged.map(|w| metadata_of_written(w, path));
+        *metadata = copied.take().or(staged).map(|w| metadata_of_written(w, path));
     }
     written.map_err(|e| save_write_error(path, e))
 }
