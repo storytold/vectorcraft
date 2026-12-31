@@ -1320,6 +1320,16 @@ struct Unwritten {
     changes: Option<u64>,
 }
 
+/// What a Copy or Cut notes of the system clipboard, to tell whether another app copied before its formats are written.
+/// Reading the text can wait for the app that holds it, so it is read only without a change counter.
+#[derive(PartialEq)]
+struct ClipboardMark {
+    /// Its change counter, on a host that has one ([`crate::Services::clipboard_changes`]).
+    changes: Option<u64>,
+    /// Its text, on other hosts.
+    text: Held,
+}
+
 /// What the system clipboard held at one moment, to tell a later copy by.
 #[derive(PartialEq)]
 enum SystemState {
@@ -1667,7 +1677,7 @@ impl VectorcraftApp {
         self.clipboard_publishing.unwritten = None;
         self.clipboard_publishing.ran_with_status(&self.ui);
         // What the clipboard holds at the Copy or Cut: a copy made elsewhere before the write is newer.
-        let before = held_text(&mut self.clipboard);
+        let before = self.clipboard_mark();
         let (tx, made) = channel();
         let said = Arc::clone(&notes);
         let work = move |_: Writer| {
@@ -1739,19 +1749,27 @@ impl VectorcraftApp {
 
     /// Writes `parts` (`print` says what they were) to the system clipboard as one copy with
     /// `snapshot`, the internal clipboard they were made from, by which a paste in this process
-    /// knows the copy as its own ([`Self::take_own_copy`]); `before` is the clipboard's text at the
-    /// Copy or Cut. When that fails, another app may hold the clipboard open: it keeps what it
+    /// knows the copy as its own ([`Self::take_own_copy`]); `before` tells what the clipboard held at
+    /// the Copy or Cut ([`Self::clipboard_mark`]). When that fails, another app may hold the clipboard open: it keeps what it
     /// held (or what the failed write left). A copy with nothing left to write (every part over the
     /// clipboard's limit or made nothing) fails the same way and changes nothing. Until something else is copied, Paste takes this copy,
     /// and a paste into text takes its text ([`Self::holds_unwritten_copy`]).
-    fn write_formats(&mut self, parts: Vec<CopyPart>, print: CopyPrint, snapshot: Arc<InternalClipboard>, before: &Held) -> Result<Written, String> {
+    fn write_formats(
+        &mut self,
+        parts: Vec<CopyPart>,
+        print: CopyPrint,
+        snapshot: Arc<InternalClipboard>,
+        before: &ClipboardMark,
+    ) -> Result<Written, String> {
         // An import made while the formats waited stays newer than them, unless another app has
         // copied something since: the write must not hide that.
         let imported = self.session.clipboard.import.number().is_some() && matches!(self.nothing_copied_since_import(), Ok(true));
-        let cb = &mut self.clipboard;
-        let before_write = held_text(cb);
+        let before_write = self.clipboard_mark();
         // Nothing copied elsewhere since the Copy or Cut.
         let current = *before == before_write;
+        let cb = &mut self.clipboard;
+        // With a counter, whether there is text is asked of the list of formats, which copies no text over.
+        let had_text = if before_write.changes.is_some() { cb.has(&[TEXT]) } else { before_write.text.is_some() };
         let e = match cb.copy(ClipCopy::new(parts).local(snapshot)) {
             Ok(written) => {
                 if imported && written == Written::Written {
@@ -1768,7 +1786,8 @@ impl VectorcraftApp {
         // A change during the write is the failed write emptying the clipboard and writing some of
         // the formats, or another app's copy: the clipboard then holds nothing to paste, this copy's
         // text, or no text and one of this copy's formats only after the former.
-        let left_by_write = held == before_write
+        let unchanged = if before_write.changes.is_some() { changes == before_write.changes } else { held == before_write.text };
+        let left_by_write = unchanged
             || match cb.read(&[TEXT]).ok().flatten() {
                 Some(now) => text.as_deref().is_some_and(|ours| now.data == ours.as_bytes()),
                 None => {
@@ -1778,7 +1797,7 @@ impl VectorcraftApp {
             };
         // A clipboard with no text can't show a later copy of a picture, or tell an empty clipboard
         // from one that couldn't be read: unless it held text the write emptied, and it reads.
-        let trackable = held.is_some() || (before_write.is_some() && cb.read(&[TEXT]).is_ok());
+        let trackable = held.is_some() || (had_text && cb.read(&[TEXT]).is_ok());
         self.clipboard_publishing.unwritten = (current && left_by_write && trackable).then_some(Unwritten { held, text, changes });
         // A clipboard that can't be read may be another app's copy under way: what it held before stays to compare with.
         if imported
@@ -2458,6 +2477,13 @@ impl VectorcraftApp {
 
     fn clipboard_change_count(&self) -> Option<u64> {
         self.services.clipboard_changes.as_ref().and_then(|count| count())
+    }
+
+    /// What the system clipboard holds now, by its change counter or, without one, its text.
+    fn clipboard_mark(&mut self) -> ClipboardMark {
+        let changes = self.clipboard_change_count();
+        let text = if changes.is_none() { held_text(&mut self.clipboard) } else { None };
+        ClipboardMark { changes, text }
     }
 
     /// A counter advance before the picture request is another copy. An advance during the

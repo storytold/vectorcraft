@@ -342,7 +342,7 @@ fn cubic_rounding_phases(path: &BezPath) -> impl Iterator<Item = f64> {
 
 fn measured_cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
     if !crate::design::has_fill(path)? {
-        return Err("Remove stray points and collapsed contours.".into());
+        return Err(crate::design::COLLAPSED.into());
     }
     let b = path.bounding_box().expand();
     Ok(Bbox { x_min: b.x0 as i16, y_min: b.y0 as i16, x_max: b.x1 as i16, y_max: b.y1 as i16 })

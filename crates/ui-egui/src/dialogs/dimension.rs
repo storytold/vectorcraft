@@ -953,18 +953,25 @@ pub fn floating(app: &mut VectorcraftApp, ui: &mut Ui, area: Rect) {
     if app.session.tool_id() != "dimension" || app.any_dialog_open() {
         return;
     }
-    let across = (area.width() - STRIP_OFFSET.x).floor().clamp(0.0, f32::from(u16::MAX)) as u16;
+    // On a canvas too narrow for the wider control beside the offset, the offset gives way before the hint does.
+    let padding = 2.0 * pad_of(&Env::of(ui).tokens, POPOVER_PAD);
+    let window = Rect::from_min_size(ui.max_rect().min, ui.ctx().content_rect().size());
+    let room = ui.new_child(egui::UiBuilder::new().max_rect(window).sizing_pass().invisible());
+    let chooser = Row::new().measure_in(&room, Proposal::Ideal, |ui, _| mode_control(app, ui)).x;
+    let options = Row::new().measure_in(&room, Proposal::Ideal, |ui, _| options_button(app, ui)).x;
+    let inset = (area.width() - padding - chooser.max(options).ceil()).clamp(0.0, STRIP_OFFSET.x);
+    let across = (area.width() - inset).floor().clamp(0.0, f32::from(u16::MAX)) as u16;
     Popover::new(tl!("Dimension Tool"), Bind::given(true))
-        .overlay(|_| Overlay::floating().modeless().bounds(area).placed_at(area.min + STRIP_OFFSET))
+        .overlay(|_| Overlay::floating().modeless().bounds(area).placed_at(area.min + egui::vec2(inset, STRIP_OFFSET.y)))
         .max_width(LeastWidth::Points(across))
         .dismiss(Dismiss::new().outside(Outside::Keep))
         .escape(false)
         .show(ui, |ui, _| {
             Text::new(tl!("Dimension Tool")).show(ui);
+            // The popover's own room: its text can be styled unlike the canvas's.
             let window = Rect::from_min_size(ui.max_rect().min, ui.ctx().content_rect().size());
             let room = ui.new_child(egui::UiBuilder::new().max_rect(window).sizing_pass().invisible());
-            let padding = 2.0 * pad_of(&Env::of(ui).tokens, POPOVER_PAD);
-            let available = (area.width() - STRIP_OFFSET.x - padding).max(0.0);
+            let available = (area.width() - inset - padding).max(0.0);
             let mut controls = |ui: &mut Ui| {
                 mode_control(app, ui);
                 options_button(app, ui);
@@ -1739,6 +1746,21 @@ mod tests {
         assert!(narrow.contains_rect(modes), "the chooser fits its canvas: {modes:?} in {narrow:?}");
         assert!(narrow.contains_rect(options), "the options button fits its canvas: {options:?} in {narrow:?}");
         assert!(options.top() >= modes.bottom(), "the options button wraps below the chooser: {options:?}, {modes:?}");
+
+        // Without room for the offset beside the wider control, the strip moves left and the hint keeps that width.
+        let tight = Rect::from_min_size(wide.min, egui::vec2((padding + one).ceil() + 2.0, wide.height()));
+        area.set(tight);
+        panel.frame();
+        panel.frame();
+        let frame = panel.rect_role("Dimension Tool", Role::DIALOG);
+        assert!(tight.contains_rect(frame), "the strip fits its canvas: {frame:?} in {tight:?}");
+        let lines: Vec<_> = panel.texts().into_iter().filter(|(text, _)| HINTS[0].contains(text.trim()) && text.trim().len() > 1).collect();
+        let hint = lines.iter().fold(Rect::NOTHING, |all, (_, line)| all.union(*line));
+        assert!(hint.width() > 0.5 * one, "the hint keeps the room of the controls: {lines:?}, {one}");
+        assert!(frame.contains_rect(hint), "the hint stays in the strip: {hint:?} in {frame:?}");
+        area.set(narrow);
+        panel.frame();
+        panel.frame();
         panel.click("Tool Options…");
         assert!(panel.app().any_dialog_open(), "the wrapped button still opens the options");
     }
