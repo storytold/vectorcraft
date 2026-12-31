@@ -941,25 +941,54 @@ fn geometry_effects(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Effect> 
     n.appearance.effects.iter().filter(|e| e.visible && vectorcraft_render::effects::is_geometry(&e.id))
 }
 
-/// Do `a` and `b` hold as many objects, with the same visible geometry effects on them and in them?
+/// Do `a` and `b`, an object before and after an edit, hold as many objects, with the same visible
+/// geometry effects on them and in them? The objects are paired by id. Those without one in the other
+/// object are paired in their order.
 fn reshaped_alike(a: &Node, b: &Node) -> bool {
     let (inner, others) = (a.children().map_or(&[] as &[_], |c| c.as_slice()), b.children().map_or(&[] as &[_], |c| c.as_slice()));
-    geometry_effects(a).eq(geometry_effects(b))
-        && inner.len() == others.len()
-        && inner.iter().zip(others).all(|(a, b)| Arc::ptr_eq(a, b) || reshaped_alike(a, b))
+    if !geometry_effects(a).eq(geometry_effects(b)) || inner.len() != others.len() {
+        return false;
+    }
+    let (was, now) = (Earlier::new(inner), Earlier::new(others));
+    let mut replaced = inner.iter().enumerate().filter(|(i, c)| now.get(*i, c.id).is_none()).map(|(_, c)| c);
+    others.iter().enumerate().all(|(i, b)| was.get(i, b.id).or_else(|| replaced.next()).is_some_and(|a| Arc::ptr_eq(a, b) || reshaped_alike(a, b)))
 }
 
-/// Do `a` and `b` hold the same objects but for names and locks?
-fn holds_the_same(a: &Node, b: &Node) -> bool {
+/// The children of `n`, with its clipping path below the others: its place among them does not change
+/// what `n` draws.
+fn clip_first(n: &Node) -> Vec<&Arc<Node>> {
+    let mut children: Vec<&Arc<Node>> = n.children().into_iter().flatten().collect();
+    if let Some(below) = n.clipping_path_index().and_then(|clip| children.get_mut(..=clip)) {
+        below.rotate_right(1);
+    }
+    children
+}
+
+/// Are `a` and `b` the same but for names, locks and the places of clipping paths?
+fn same_art(a: &Arc<Node>, b: &Arc<Node>) -> bool {
     fn plain(n: &Node) -> Node {
+        let children: Vec<Arc<Node>> = clip_first(n).into_iter().map(|c| Arc::new(plain(c))).collect();
         let mut n = Node { name: None, locked: false, ..n.clone() };
-        for c in n.children_mut().into_iter().flatten() {
-            *c = Arc::new(plain(c));
+        if let Some(c) = n.children_mut() {
+            *c = children;
         }
         n
     }
-    let Some((a, b)) = a.children().zip(b.children()) else { return false };
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b) || plain(a) == plain(b))
+    Arc::ptr_eq(a, b) || plain(a) == plain(b)
+}
+
+/// Do clip groups `a` and `b` hold the same objects ([`same_art`])?
+fn holds_the_same(a: &Node, b: &Node) -> bool {
+    let (a, b) = (clip_first(a), clip_first(b));
+    a.len() == b.len() && a.into_iter().zip(b).all(|(a, b)| same_art(a, b))
+}
+
+/// Do clip groups `a` and `b` have the same clipping path ([`same_art`])?
+fn clips_alike(a: &Node, b: &Node) -> bool {
+    match (a.clipping_path(), b.clipping_path()) {
+        (Some(a), Some(b)) => same_art(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
 }
 
 /// Does `n` hold a marked copy of a raised member at any depth, or is it one?
@@ -1035,7 +1064,10 @@ impl Neighbors {
             // Without a member before the edit, all the objects beside it tell whether it changed alone.
             None => !held.accompanied && beside.changed == 0 && beside.objects > 0,
         };
-        alone && (held.reshaped || !reshaped_alike(was, held.copy) || (!matched && !holds_the_same(was, held.copy)))
+        // A copy matches its member by its art alone, so its clipping path is compared in any case.
+        let edited =
+            || held.reshaped || !reshaped_alike(was, held.copy) || !clips_alike(was, held.copy) || (!matched && !holds_the_same(was, held.copy));
+        alone && edited()
     }
 }
 
@@ -1103,7 +1135,8 @@ fn copies_apart<'a>(old: Option<&'a Node>, n: &'a Node, all: bool, compared: &Ce
             }
         }
     }
-    if old.is_some_and(is_intertwine) {
+    // The copies that Expand makes of an Intertwine group come with their members.
+    if old.is_some_and(is_intertwine) && !is_intertwine(n) {
         held.retain(|h| h.holder.is_some());
     }
     // Without an object that is gone, a copy that the edit left as it was still has its member.

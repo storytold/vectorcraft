@@ -247,16 +247,49 @@ fn a_raised_copy_edited_by_itself_adds_its_shape_again() {
     assert!((after - 27_500.0).abs() < 0.5, "{after}");
 }
 
-/// The mark goes with a geometry effect on the art in the copy, and when the member is deleted while the copy
-/// is hidden. It stays when the copy has no member beside it and the whole shape moves, and when an object in
-/// a copy that no longer draws like its member is only renamed.
+/// The mark goes with a geometry effect on the art in the copy, with a move of only its clipping path, and
+/// when the member is deleted while the copy is hidden. It stays when the copy has no member beside it and the
+/// whole shape moves, when an object in a copy that no longer draws like its member is only renamed, and when
+/// only the order of the art and the clipping path changes, also with an effect on the art or without a member
+/// that it draws like.
 #[test]
 fn a_raised_copy_keeps_its_mark_until_it_is_edited_apart() {
-    for (case, marked) in [("effect", false), ("hidden", false), ("grouped", true), ("renamed", true)] {
+    let cases = [
+        ("effect", false),
+        ("clipping path", false),
+        ("hidden", false),
+        ("grouped", true),
+        ("renamed", true),
+        ("reordered with an effect", true),
+        ("reordered without a member", true),
+    ];
+    for (case, marked) in cases {
         let mut s = Session::new();
         let (shape, member, copy) = shape_with_a_raised_copy(&mut s);
         let art = node(&s, copy).children().unwrap().iter().find(|c| !c.is_clipping_path()).unwrap().id;
+        let reorder = |s: &mut Session| {
+            assert!(node(s, copy).extras().raised_copy, "{case}: not reordered yet");
+            let was = node(s, copy).clipping_path_index().unwrap();
+            let clip = node(s, copy).clipping_path().unwrap().id;
+            run(s, "node.move", json!({"id": clip.0, "parent": copy.0, "index": 1 - was}));
+            assert_eq!(node(s, copy).clipping_path_index(), Some(1 - was), "{case}");
+        };
         match case {
+            "clipping path" => {
+                let clip = node(&s, copy).clipping_path().unwrap().id;
+                run(&mut s, "select.set", json!({"ids": [clip.0]}));
+                run(&mut s, "object.move", json!({"dx": 0, "dy": 100}));
+            }
+            "reordered with an effect" => {
+                let ids = [member.0, art.0];
+                run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveV": 100}, "ids": ids, "item": null}));
+                reorder(&mut s);
+            }
+            "reordered without a member" => {
+                run(&mut s, "select.set", json!({"ids": [member.0]}));
+                run(&mut s, "object.move", json!({"dx": 0, "dy": 30}));
+                reorder(&mut s);
+            }
             "effect" => {
                 run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveV": 100}, "ids": [art.0], "item": null}));
             }
@@ -283,7 +316,8 @@ fn a_raised_copy_keeps_its_mark_until_it_is_edited_apart() {
 
 /// The mark goes when the art in the copy is repainted, and when the member goes to another object. In a group,
 /// the copy still belongs to the member it draws like: its mark goes when the group is moved or gets a geometry
-/// effect without that member, and stays when the member is in the group too.
+/// effect without that member, and stays when the member is in the group too. Directly in a live Intertwine,
+/// it goes when the copy is moved without its member and stays when both are moved.
 #[test]
 fn a_raised_copy_keeps_its_mark_only_with_the_member_it_draws_like() {
     let cases = [
@@ -294,6 +328,8 @@ fn a_raised_copy_keeps_its_mark_only_with_the_member_it_draws_like() {
         ("with its own", true),
         ("both edited", true),
         ("in an Intertwine", true),
+        ("a member of an Intertwine, alone", false),
+        ("a member of an Intertwine, with its own", true),
     ];
     for (case, marked) in cases {
         let mut s = Session::new();
@@ -331,6 +367,14 @@ fn a_raised_copy_keeps_its_mark_only_with_the_member_it_draws_like() {
                 let group = grouped(&mut s, &[copy.0]);
                 run(&mut s, "select.set", json!({"ids": [member.0, other.0, group]}));
                 run(&mut s, "object.intertwine.make", json!({}));
+                run(&mut s, "object.move", json!({"dx": 0, "dy": 100}));
+            }
+            "a member of an Intertwine, alone" | "a member of an Intertwine, with its own" => {
+                run(&mut s, "select.set", json!({"ids": [member.0, other.0, copy.0]}));
+                run(&mut s, "object.intertwine.make", json!({}));
+                assert!(node(&s, copy).extras().raised_copy, "{case}: intertwined only");
+                let moved = if marked { vec![member.0, copy.0] } else { vec![copy.0] };
+                run(&mut s, "select.set", json!({"ids": moved}));
                 run(&mut s, "object.move", json!({"dx": 0, "dy": 100}));
             }
             _ => {

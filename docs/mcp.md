@@ -10387,8 +10387,9 @@ exports apply color adjustments first, so an adjustment alone does not keep thos
 overlap areas are found before the group's own effects, so `at` and `area` take places on the objects as they are
 without them. The Intertwine tool, its highlight and its right-click menu work where the canvas draws the areas when the
 effects that reshape the group and the groups and layers around it are Transform effects without copies. With another
-geometry effect, a 3D effect or a Transform effect with copies on one of these objects, in Outline view and in a layer
-whose Preview is off, they too take places on the objects as they are without the effects. The areas of strokes scale
+geometry effect, a 3D effect or a Transform effect with copies on one of these objects, with Transform effects that
+flatten the art to a line or a point (such as `scaleH` 0), in Outline view and in a layer whose Preview is off, they
+too take places on the objects as they are without the effects. The areas of strokes scale
 with the Transform effect, also when it leaves the stroke widths as they are. A Transform effect with `random` on moves,
 scales and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
 values that are drawn. The exception is a blend whose keys have such an effect and whose keys and steps do not fit the
@@ -10414,9 +10415,10 @@ group is drawn only where the operation leaves the members as they
 are, as Trap does. Once an edit leaves no compound shape and no Pathfinder effect around the clip group, it is a clip
 group like any other. Inside such an object the clip group adds its shape once it is moved, reshaped or repainted without
 its member, gets a geometry effect or another object, or is copied to another place by itself, and once the member that
-it draws like is deleted or moved to another object. This also holds when it is in a group without its member and the edit
-changes that group. It stays without a shape when an edit changes only its member, both of them together, or only the
-stacking order, and so does the new one when it is duplicated together with another object, also in a group.
+it draws like is deleted or moved to another object. This also holds when it is in a group without its member and that
+group is moved, reshaped or duplicated or gets a geometry effect. It stays without a shape when an edit changes only its
+member, both of them together, or only the stacking order, and so does the new one when it is duplicated together with
+another object, also in a group.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
