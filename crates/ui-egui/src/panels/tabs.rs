@@ -612,13 +612,12 @@ fn stops_json(stops: &[TabStop]) -> Value {
 /// fails.
 fn apply(app: &mut VectorcraftApp, stops: &[TabStop]) -> bool {
     let Ok(editing) = super::character::text_editing_kept(app) else { return false };
-    let recovered = app
-        .ui
-        .tabs_panel
+    let panel = &app.ui.tabs_panel;
+    let recovered = panel
         .recovered_pick
         .as_ref()
         .filter(|pick| pick.is_committed(app) && pick.is_shown(app))
-        .map(|pick| (pick.target.paragraph, pick.at));
+        .map(|pick| (pick.target.paragraph, pick.at, panel.stop_recovered_in));
     let params = if let Some((id, a, b)) = editing {
         match super::character::text_story(app) {
             // After Select All in threaded text: every paragraph of every frame.
@@ -633,13 +632,14 @@ fn apply(app: &mut VectorcraftApp, stops: &[TabStop]) -> bool {
     if app.run("text.tabs.set", params).is_err() {
         return false;
     }
-    if let Some((owner, at)) = recovered
+    if let Some((owner, at, set_the_index_in)) = recovered
         && let Some((target, para)) = current_para(app).map(|(node, para, _)| (shown_stop_target(app, &node), para))
         && target.paragraph == owner
         && !para.tabs.is_empty()
     {
         // Format and Repeat edits replace the list while keeping the pick on this paragraph.
         app.ui.tabs_panel.recovered_pick = Some(PositionPick { at: at.min(para.tabs.len() - 1), target, stops: para.tabs });
+        app.ui.tabs_panel.stop_recovered_in = set_the_index_in;
     }
     true
 }
@@ -1155,7 +1155,7 @@ fn steps_clear_pick(app: &VectorcraftApp, steps: &[Value], pick: &PositionPick) 
         let given = &step["params"];
         let empties =
             step["command"] == "text.tabs.clear" || step["command"] == "text.tabs.set" && given["stops"].as_array().is_some_and(Vec::is_empty);
-        let clears = empties && ["start", "end", "typeSelection"].iter().all(|key| given[key].is_null());
+        let clears = empties && given["start"].is_null() && given["end"].is_null() && given[TYPE_SELECTION] != true;
         selected &= step["command"].as_str().is_some_and(|id| id.starts_with("text.tabs."));
         let names = |id: &Value| id.as_u64() == Some(owner.0);
         clears
