@@ -824,7 +824,7 @@ fn check_rows(root: &Path, files: &[String], rows: &[Row]) -> Result<(), String>
     if !paths.is_empty() {
         // A `cfg` on the `mod` of a file is in another file, so those files are read again with it.
         let read = cached_read(|path| read_small(root, path));
-        let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read), files));
+        let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read)?, files));
         found.retain(|direct| !cfgs.contains_key(&direct.path));
         found.extend(cfgs.iter().flat_map(|(path, preds)| read(path).map_or(vec![], |src| direct_calls(rows, path, &src, preds))));
         found.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
@@ -1994,6 +1994,7 @@ mod tests {
     fn a_kept_call_becomes_unused_when_its_module_moves_to_tests() {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
+        git(root, &["init", "--quiet"]).unwrap();
         let parent = "crates/ui-egui/src/lib.rs";
         let kept = ROWS[0].keeps[0].file;
         std::fs::create_dir_all(root.join("crates/ui-egui/src")).unwrap();
