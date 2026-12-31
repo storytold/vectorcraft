@@ -537,6 +537,16 @@ fn visual_text_comes_back_in_logical_order() {
     }
 }
 
+/// Either character of a pair gives the other one.
+#[test]
+fn both_characters_of_a_mirrored_pair_give_the_other() {
+    for (first, second) in [('(', ')'), ('«', '»'), ('≤', '≥'), ('≪', '≫'), ('∈', '∋'), ('⊂', '⊃'), ('⟨', '⟩'), ('∼', '∽'), ('（', '）')]
+    {
+        assert_eq!((crate::mirrored_char(first), crate::mirrored_char(second)), (Some(second), Some(first)));
+    }
+    assert_eq!(crate::mirrored_char('A'), None);
+}
+
 /// Set right to left, a bracket is drawn with the glyph of the one that mirrors it, so a font that has only
 /// that one draws it. Set left to right, it takes another font.
 #[test]

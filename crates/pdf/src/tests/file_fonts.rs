@@ -658,7 +658,9 @@ fn right_to_left_brackets_are_typed_as_they_read_and_drawn_as_in_the_file() {
         surface.finish();
         page.finish();
 
-        let text = texts(&import(&pdf.finish().unwrap()).document);
+        // The document holds the font that its type is drawn in.
+        let report = import(&pdf.finish().unwrap());
+        let text = texts(&report.document);
         assert_eq!(text.iter().map(TextObject::plain_text).collect::<Vec<_>>(), [typed], "{drawn} named {named}");
         let laid = vectorcraft_text::layout(db, &text[0]);
         assert_eq!(laid.glyphs.len(), glyphs.len(), "{drawn} named {named}");

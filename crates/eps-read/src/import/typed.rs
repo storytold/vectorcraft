@@ -5,9 +5,8 @@
 use std::ops::Range;
 
 use craft_geom::Vec2;
-use unicode_bidi_mirroring::get_mirrored;
 use vectorcraft_doc::{ParaDirection, TextObject};
-use vectorcraft_text::retype::is_nonspacing_mark;
+use vectorcraft_text::{mirrored_char, retype::is_nonspacing_mark};
 
 /// The characters of a string's codes in the order they are typed ([`Self::of`]).
 pub(super) struct Typed<'a> {
@@ -48,7 +47,7 @@ impl<'a> Typed<'a> {
         let mut start = 0;
         for &(_, n) in codes.iter().filter(|(_, n)| *n > 0) {
             if let (1, Some(true), Some(c)) = (n, right_to_left.get(start), chars.get_mut(start))
-                && let Some(bracket) = get_mirrored(*c)
+                && let Some(bracket) = mirrored_char(*c)
             {
                 *c = bracket;
                 mirrors = true;

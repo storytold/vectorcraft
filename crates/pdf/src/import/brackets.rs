@@ -157,23 +157,27 @@ impl Balance {
     }
 }
 
-/// How much nearer to its middle height `outline` reaches its left end than its right one, as a share of its
-/// height: above 0 for `{` and below 0 for `}`.
+/// How much nearer to its middle height `outline` stays at its left end than at its right one, as a share of its
+/// height: above 0 for `{` and below 0 for `}`. The end with the tip touches its side only near the middle
+/// height, and the other one touches it at the ends of the brace, or along a straight side. The ends of a brace
+/// can be as wide as the brace and touch both sides: the end that comes nearest to the middle height tells then.
 fn tip(outline: &BezPath) -> f64 {
     let bounds = outline.bounding_box();
     let near = 0.03 * bounds.width();
-    let (mut left, mut right) = (f64::INFINITY, f64::INFINITY);
+    // The nearest and the farthest point at each end.
+    let (mut left, mut right) = ((f64::INFINITY, 0.0_f64), (f64::INFINITY, 0.0_f64));
     let along = || (0..=8).map(|i| f64::from(i) / 8.0);
     for p in outline.segments().flat_map(|seg| seg.extrema().into_iter().chain(along()).map(move |t| seg.eval(t))) {
         let off = (p.y - bounds.center().y).abs();
         if p.x <= bounds.x0 + near {
-            left = left.min(off);
+            left = (left.0.min(off), left.1.max(off));
         }
         if p.x >= bounds.x1 - near {
-            right = right.min(off);
+            right = (right.0.min(off), right.1.max(off));
         }
     }
-    let tip = (right - left) / bounds.height();
+    let [nearest, farthest] = [right.0 - left.0, right.1 - left.1].map(|apart| apart / bounds.height());
+    let tip = if farthest.abs() >= LEAST_TIP { farthest } else { nearest };
     if tip.is_finite() { tip } else { 0.0 }
 }
 
@@ -256,6 +260,37 @@ mod tests {
         assert!(Balance::of(&brace).unwrap().lean < -LEAST_LEAN, "its ink leans the other way");
         for named in ["{", "}"] {
             assert_eq!(as_drawn(named.into(), || Some(brace.clone())), "{");
+        }
+    }
+
+    /// The ends of a brace can be as wide as the brace, so that they touch both of its sides.
+    #[test]
+    fn a_brace_with_ends_as_wide_as_it_is_is_told_by_its_tip() {
+        let mut brace = BezPath::new();
+        brace.move_to((0.0, 50.0));
+        for point in [
+            (4.0, 48.0),
+            (4.0, 10.0),
+            (0.0, 10.0),
+            (0.0, 0.0),
+            (8.0, 0.0),
+            (8.0, 10.0),
+            (6.0, 10.0),
+            (6.0, 90.0),
+            (8.0, 90.0),
+            (8.0, 100.0),
+            (0.0, 100.0),
+            (0.0, 90.0),
+            (4.0, 90.0),
+            (4.0, 52.0),
+        ] {
+            brace.line_to(point);
+        }
+        brace.close_path();
+        for (outline, drawn) in [(brace.clone(), "{"), (Affine::FLIP_X * brace, "}")] {
+            for named in ["{", "}"] {
+                assert_eq!(as_drawn(named.into(), || Some(outline.clone())), drawn);
+            }
         }
     }
 
