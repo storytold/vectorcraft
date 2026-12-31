@@ -28,6 +28,11 @@ fn drag(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, from: Pos2, to
     settle(app, ctx, time + 0.45)
 }
 
+/// Turns Add Tool… Menu in Submenus off, so the menu lists every tool under its heading.
+fn single_list(app: &mut VectorcraftApp) {
+    app.run("prefs.set", json!({"key": "addToolSubmenus", "value": false})).unwrap();
+}
+
 /// The tools of the toolbar made with New Toolbar called `name`.
 fn held(app: &VectorcraftApp, name: &str) -> Vec<Vec<String>> {
     crate::custom_toolbars::find(&app.ui, name).unwrap().slots.clone()
@@ -396,6 +401,7 @@ fn a_new_toolbar_fills_from_the_drawer_beside_it() {
 #[test]
 fn the_add_tool_menu_fills_a_new_toolbar_without_a_drag() {
     let mut app = app();
+    single_list(&mut app);
     let ctx = ctx();
     let shipped = slots(&app);
     app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
@@ -445,6 +451,7 @@ fn the_add_tool_menu_fills_a_new_toolbar_without_a_drag() {
 #[test]
 fn the_add_tool_menu_opens_beside_the_toolbar() {
     let mut app = app();
+    single_list(&mut app);
     let ctx = ctx();
     app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
     // The menu opened with a click on the + button at `time`, checked to be beside the toolbar: what is drawn, and the
@@ -1042,6 +1049,7 @@ fn command_buttons_are_looked_up_together() {
 #[test]
 fn the_add_tool_menu_adds_and_removes_commands() {
     let mut app = app();
+    single_list(&mut app);
     let ctx = ctx();
     app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
     app.run("toolbar.addCommand", json!({"command": "object.group", "toolbar": "Mine"})).unwrap();

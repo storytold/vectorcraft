@@ -86,13 +86,15 @@ fn a_menu_item_with_params_of_its_own_is_added_from_the_menu_and_runs() {
 }
 
 /// With User Interface › Add Tool… Menu in Submenus off, Add Tool…'s menu lists the tools under their headings and has
-/// no Add Tool submenu. On, Remove Tool and Remove Command come first, the tools move into an Add Tool submenu above Add
-/// Command and Add Menu Item, and a click on a tool there adds it after the toolbar's tools.
+/// no Add Tool submenu. On, as it is by default, Remove Tool and Remove Command come first, the tools move into an Add
+/// Tool submenu above Add Command and Add Menu Item, which has a submenu for each heading, and a click on a tool there
+/// adds it after the toolbar's tools.
 #[test]
 fn add_tool_submenus_moves_the_tools_into_a_submenu() {
     let with_wand = |app: &mut VectorcraftApp| app.run("toolbar.addTool", json!({"tool": "magicWand", "toolbar": "Mine"})).map(|_| ());
     let mut off = shown(&["object.group"], draw);
     with_wand(&mut off.app()).unwrap();
+    off.app().run("prefs.set", json!({"key": "addToolSubmenus", "value": false})).unwrap();
     off.frame();
     off.click("Add Tool…");
     assert!(off.shows("Select:"), "off, the menu lists the tools under their headings");
@@ -100,7 +102,6 @@ fn add_tool_submenus_moves_the_tools_into_a_submenu() {
 
     let mut on = shown(&["object.group"], draw);
     with_wand(&mut on.app()).unwrap();
-    on.app().run("prefs.set", json!({"key": "addToolSubmenus", "value": true})).unwrap();
     on.frame();
     on.click("Add Tool…");
     assert!(!on.shows("Select:"), "on, the menu itself lists no tool headings");
@@ -110,7 +111,12 @@ fn add_tool_submenus_moves_the_tools_into_a_submenu() {
     assert!(tools < commands && commands < tool, "Remove Tool, then Remove Command, then the submenus: {tools} {commands} {tool}");
     on.click_menu_item("Add Tool");
     on.frame();
-    assert!(on.shows("Select:"), "the submenu lists the tools under their headings");
+    for (heading, _) in crate::edit_toolbar::sections() {
+        assert!(on.menu_item_enabled(heading), "Add Tool has a submenu for {heading}");
+    }
+    assert!(!on.shows("Lasso Tool"), "the tools are in the submenus of their headings");
+    on.click_menu_item("Select");
+    on.frame();
     on.click_menu_item("Lasso Tool");
     on.frame();
     let slots = on.app().ui.custom_toolbars[0].slots.clone();

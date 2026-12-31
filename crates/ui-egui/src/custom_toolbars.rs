@@ -12,7 +12,8 @@
 //! Command submenu searches the Command Palette's results and the menu bar's items, and its Add Menu
 //! Item submenu lists the menu bar ([`items`]); both add a command button after the tools, which runs
 //! what the command's menu item runs (`toolbar.addCommand`, `toolbar.removeCommand`). With User Interface › Add
-//! Tool… Menu in Submenus on, the menu lists the tools in an Add Tool submenu instead (VectorCraft's own). A button shows
+//! Tool… Menu in Submenus on, as it is by default, the menu has an Add Tool submenu with a submenu of tools for each
+//! heading; off, it lists every tool itself (VectorCraft's own). A button shows
 //! its command's icon where it has one, and its Rename Button… gives it a label of its own
 //! (`toolbar.renameCommand`); command buttons are VectorCraft's own. Each toolbar is listed under
 //! Window › Toolbars, where its item shows or hides it. Window › Toolbars › Manage Toolbars (also in
@@ -47,7 +48,7 @@ use craft::ui::runtime::env::with_env;
 use craft::ui::text::TextField;
 use egui::pos2;
 use serde_json::{Value, json};
-use vectorcraft_tools::tool_info;
+use vectorcraft_tools::{ToolInfo, tool_info};
 
 use crate::state::{CustomToolbar, UiState};
 use crate::toolbar::Owner;
@@ -1162,7 +1163,7 @@ pub(crate) fn command_query_id(id: u32) -> egui::Id {
 /// toolbar's command buttons ([`command_looks`]); `columns`: the rail's columns; `measured`: the rail
 /// measures its footer, which draws the buttons alone; `placed`: where the dock shows the toolbar, none while it measures.
 /// With `addToolSubmenus` on, the menu shows its available removal commands first, followed by the Add Tool,
-/// Add Command, and Add Menu Item submenus.
+/// Add Command, and Add Menu Item submenus; Add Tool has a submenu for each heading.
 pub(crate) fn add_menu(
     app: &mut VectorcraftApp,
     ui: &mut egui::Ui,
@@ -1199,15 +1200,12 @@ pub(crate) fn add_menu(
             }
             Divider::horizontal().show(ui);
         }
-        let tool_rows = |ui: &mut egui::Ui| {
-            for (cat, tools) in crate::edit_toolbar::sections() {
-                MenuItem::heading(crate::i18n::colon(tl!(cat))).show(ui);
-                for tool in tools {
-                    MenuItem::command(command("toolbar.addTool", tool.id))
-                        .label(crate::i18n::tool_name(lang, tool).into_owned())
-                        .enabled(!held.contains(&tool.id))
-                        .show(ui);
-                }
+        let tool_rows = |ui: &mut egui::Ui, tools: &[&'static ToolInfo]| {
+            for tool in tools {
+                MenuItem::command(command("toolbar.addTool", tool.id))
+                    .label(crate::i18n::tool_name(lang, tool).into_owned())
+                    .enabled(!held.contains(&tool.id))
+                    .show(ui);
             }
         };
         let remove_command_rows = |ui: &mut egui::Ui| {
@@ -1222,9 +1220,16 @@ pub(crate) fn add_menu(
         };
         if submenus {
             remove_command_rows(ui);
-            Menu::submenu_row(ui, tl!("Add Tool"), |ui, _| tool_rows(ui));
+            Menu::submenu_row(ui, tl!("Add Tool"), |ui, _| {
+                for (cat, tools) in crate::edit_toolbar::sections() {
+                    Menu::submenu_row(ui, tl!(cat), |ui, _| tool_rows(ui, &tools));
+                }
+            });
         } else {
-            tool_rows(ui);
+            for (cat, tools) in crate::edit_toolbar::sections() {
+                MenuItem::heading(crate::i18n::colon(tl!(cat))).show(ui);
+                tool_rows(ui, &tools);
+            }
             Divider::horizontal().show(ui);
             remove_command_rows(ui);
         }
