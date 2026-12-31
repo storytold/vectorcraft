@@ -1937,19 +1937,19 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     }
     if kind == BodyKind::Live
         && current
-        && app.ui.find_replace_art_panel.highlight_active
-        && app.ui.find_replace_art_panel.highlighted_doc == Some(st.uid)
-        && app.ui.find_replace_art_panel.highlighted_revision == st.revision
-        && !app.ui.find_replace_art_panel.highlighted_ids.is_empty()
+        && app.ui.search_replace_panel.highlight_active
+        && app.ui.search_replace_panel.highlighted_doc == Some(st.uid)
+        && app.ui.search_replace_panel.highlighted_revision == st.revision
+        && !app.ui.search_replace_panel.highlighted_ids.is_empty()
     {
         let hides = view_hides(app);
         let boxes = st.doc.node_boxes();
         let resolved: Vec<_> = app
             .ui
-            .find_replace_art_panel
+            .search_replace_panel
             .highlighted_ids
             .iter()
-            .take(crate::panels::find_replace_art::HIGHLIGHT_LIMIT)
+            .take(crate::panels::search_replace::HIGHLIGHT_LIMIT)
             .filter_map(|&raw| drawn_object(&st.doc, NodeId(raw)))
             .collect();
         let mut combined = craft_geom::BezPath::new();

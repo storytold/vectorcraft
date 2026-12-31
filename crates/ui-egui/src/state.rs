@@ -430,7 +430,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("imageTrace", "Image Trace", "image"),
     (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
     ("magicWand", "Magic Wand", "dc-magic-wand"),
-    (crate::panels::find_replace_art::ID, "Advanced Find & Replace Art", "dc-find-replace-art"),
+    (crate::panels::search_replace::ID, "Advanced Search & Replace", "dc-find-replace-art"),
     (crate::panels::mockup::ID, "Mockup", "image"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
@@ -1442,9 +1442,9 @@ pub struct UiState {
     /// The Parametric Shape panel's W or H gesture in progress. Not saved.
     #[serde(skip)]
     pub(crate) parametric_shape_resize: Option<crate::addons::pathtools::shape::Resize>,
-    /// State of the Advanced Find & Replace Art panel. Not saved.
+    /// State of the Advanced Search & Replace panel. Not saved.
     #[serde(skip)]
-    pub find_replace_art_panel: crate::panels::find_replace_art::FindReplaceArtUi,
+    pub search_replace_panel: crate::panels::search_replace::SearchReplaceUi,
     /// The panel color field that takes picked colors. Not saved.
     #[serde(skip)]
     pub(crate) color_fields: crate::color_fields::ColorFields,
@@ -2134,7 +2134,7 @@ impl Default for UiState {
             properties_panel: Default::default(),
             transform_panel: Default::default(),
             parametric_shape_resize: None,
-            find_replace_art_panel: Default::default(),
+            search_replace_panel: Default::default(),
             color_fields: Default::default(),
             parallel_offset_shown_pass: None,
             isolation_dim_drag: None,
