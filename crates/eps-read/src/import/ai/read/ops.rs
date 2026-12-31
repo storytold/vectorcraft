@@ -6788,6 +6788,64 @@ mod tests {
         }
     }
 
+    /// The Transform `distort.transform` that makes `copies` copies, each 20 pt to the right of the last.
+    fn copying(copies: usize) -> Effect {
+        Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20.0, "copies": copies}), visible: true }
+    }
+
+    /// The copies of a path are compared as what its brush draws when a brushed stroke of it shows, but not
+    /// beside another stroke that shows with an arrowhead.
+    #[test]
+    fn copies_beside_an_arrowhead_are_not_compared_as_brush_pieces() {
+        let object = square(1, Paint::None);
+        let plain = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        let brushed = StrokeLayer { brush: Some("Round".into()), ..plain.clone() };
+        let headed = StrokeLayer { end_arrow: Some(Arrowhead::Triangle), ..plain.clone() };
+        let hidden = |s: &StrokeLayer| StrokeLayer { visible: false, ..s.clone() };
+        let compared = |strokes: &[&StrokeLayer], copies: usize| {
+            let items = strokes.iter().map(|s| AppearanceItem::Stroke((*s).clone())).collect();
+            copies_brushes(&object, &Appearance { items, effects: vec![copying(copies)], ..Appearance::default() })
+        };
+        assert_eq!([compared(&[&brushed], 2), compared(&[&brushed], 0), compared(&[&plain], 2)], [true, false, false]);
+        assert_eq!([compared(&[&brushed, &plain], 2), compared(&[&brushed, &headed], 2)], [true, false], "another stroke");
+        assert_eq!([compared(&[&brushed, &hidden(&headed)], 2), compared(&[&hidden(&brushed)], 2)], [true, false], "a hidden stroke");
+    }
+
+    /// Copies that each have a shadow of their own can't be drawn as the pieces of a brush, and those of an
+    /// object with one shadow for all can.
+    #[test]
+    fn copies_with_a_shadow_each_are_not_drawn_with_brushes() {
+        use super::super::super::brush::ChecksLeft;
+
+        let object = square(1, Paint::solid(vectorcraft_color::Color::BLACK));
+        let shadow = || Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true };
+        let (sections, art) = (HashMap::new(), HashMap::new());
+        let drawn = |effects: Vec<Effect>| {
+            let appearance = Appearance { items: object.appearance.items.clone(), effects, ..Appearance::default() };
+            let mut left = ChecksLeft::all();
+            drawn_with_brushes((&object, &object), (&appearance, true), |_| None, (&sections, &art), NodeId(2), &mut left).is_some()
+        };
+        assert_eq!([drawn(vec![copying(1), shadow()]), drawn(vec![shadow(), copying(1)])], [true, false]);
+    }
+
+    /// Drawing an object with its copies is refused before any is made when they need more work than is left.
+    #[test]
+    fn copies_past_the_work_left_are_not_made() {
+        use super::super::super::brush::ChecksLeft;
+
+        let object = square(1, Paint::solid(vectorcraft_color::Color::BLACK));
+        let appearance = Appearance { items: object.appearance.items.clone(), effects: vec![copying(99)], ..Appearance::default() };
+        let (sections, art) = (HashMap::new(), HashMap::new());
+        // A square and its four anchors count 5, so it and 99 copies count 500.
+        let drawn = |work: usize| {
+            let mut left = ChecksLeft { work, ..ChecksLeft::all() };
+            let drawn = drawn_with_brushes((&object, &object), (&appearance, false), |_| None, (&sections, &art), NodeId(2), &mut left);
+            (drawn.is_some(), left.work == work)
+        };
+        assert_eq!(drawn(499), (false, true), "none is made");
+        assert_eq!(drawn(100_000), (true, false), "enough work");
+    }
+
     /// A look kept for an object in a mask holds none of the other objects with a look kept: each has its
     /// own look in its place, in a mask of the look or of such an object too, with the state the object has
     /// there and the mark of the art of a compact unlinked mask.

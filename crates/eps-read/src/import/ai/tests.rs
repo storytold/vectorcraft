@@ -32407,7 +32407,8 @@ fn brushed_copies(n: &Node) -> Option<f64> {
 }
 
 /// A path with a Calligraphic or an Art brush opens with a Transform that makes copies where its drawn
-/// look holds each copy. A look without the last copy, or with it at another place, stays.
+/// look holds each copy. A look without the last copy, or with it at another place, stays, also where
+/// the last of many copies is a small part of the look.
 #[test]
 fn a_brushed_path_opens_with_the_copies_its_drawn_look_holds() {
     let calligraphic = (plugin_object(CALLIGRAPHIC, "Six D", SIX_D), brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0));
@@ -32423,7 +32424,32 @@ fn a_brushed_path_opens_with_the_copies_its_drawn_look_holds() {
         assert_eq!(copies(2, &[0.0, 90.0, 180.0]), Some(2.0), "{brush}: every copy");
         assert_eq!(copies(2, &[0.0, 90.0]), None, "{brush}: no last copy");
         assert_eq!(copies(2, &[0.0, 90.0, -90.0]), None, "{brush}: the last copy on the other side");
+        if brush == "Six D" {
+            let places: Vec<f64> = (0..=12).map(|n| 90.0 * f64::from(n)).collect();
+            assert_eq!([copies(12, &places), copies(12, &places[..12])], [Some(12.0), None], "every one of twelve copies, and eleven");
+        }
     }
+}
+
+/// In an opacity mask, a brushed path whose Transform makes a copy keeps its drawn look, also where the
+/// look holds the copy and the same path outside a mask opens with its brush and the Transform.
+#[test]
+fn a_brushed_path_with_a_copy_in_an_opacity_mask_keeps_its_look() {
+    use crate::import::tests_native::{masked_by, private};
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let along = |by: f64| drawn_along(&lines_through(&LEVEL.map(|(x, y)| (x + by, y))), &def, "Six D", &serde_json::json!({}), None);
+    let object = level_line_as(&(along(90.0) + &along(0.0)));
+    let setup = format!("{def}{}", with_effects(&brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0), &copying(1, 90.0)));
+    let outside = read_ok(&format!("{setup}{}", layer(&object)));
+    assert_eq!(art(&outside.doc).iter().map(|n| brushed_copies(n)).collect::<Vec<_>>(), [Some(1.0)], "outside a mask");
+    // Everything in a mask is on `%_` lines, which `masked_by` writes.
+    let file = stream(&(setup + &layer(&masked_by(&object.replace("%_", "")))));
+    let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+    let objects = art(&d);
+    let [owner] = objects.as_slice() else { panic!("{objects:#?}") };
+    let mask = &owner.extras().mask.as_ref().unwrap_or_else(|| panic!("{owner:#?}")).art;
+    assert!(matches!(mask.kind, NodeKind::Group { .. }), "{mask:#?} {notes:?}");
+    assert_eq!((brushed_copies(mask), mask.appearance.effects.len()), (None, 0), "{mask:#?}");
 }
 
 /// The copies of a brushed path with a fill lie one below another, the path on top: a look with them in

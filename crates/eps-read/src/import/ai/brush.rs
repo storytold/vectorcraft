@@ -2338,13 +2338,13 @@ impl BrushesRead {
     /// strokes. `accepts` sees the settings the reader gives the strokes ([`own_settings`]), in
     /// style order, and can refuse them before any budget is spent. Returns `None` if `accepts`
     /// refuses, a Transform copies a brushed stroke, the style can't be read, or a brush is missing.
-    /// A stroke in Tints and Shades needs comparison budget ([`shades_compare`]). A stroke that needs a check, on its own
-    /// ([`drawn_apart`]) or for the style's effects ([`checks_effects`]), also fails if the
-    /// check budget is spent ([`ChecksLeft`]), its settings are random, it is too thin to compare
-    /// ([`super::envelope::compares`]), or its brush pieces change no comparison pixels when there
-    /// is other paint. Asked once for each path written, and
-    /// again for one taken out and written once more ([`Self::compare_back`]). The result says
-    /// whether the reader refuses the live style for its outline-dependent effects without a check.
+    /// A stroke in Tints and Shades needs comparison budget ([`shades_compare`]). A stroke that needs
+    /// a check, on its own ([`drawn_apart`]) or for the style's effects ([`checks_effects`]), also
+    /// fails if the check budget is spent ([`ChecksLeft`]), its settings are random, it is too thin to
+    /// compare ([`super::envelope::compares`]), or its brush pieces change no comparison pixels when
+    /// there is other paint. Asked once for each path written, and again for one taken out and written
+    /// once more ([`Self::compare_back`]). The result says whether the reader refuses the live style
+    /// for its outline-dependent effects without a check.
     pub fn style_reads(
         &mut self,
         parsed: &crate::import::ParsedStyle,
