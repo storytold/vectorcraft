@@ -997,6 +997,66 @@ fn assert_packs_from_density_2(s: &mut Session, set: NodeId, case: &str) {
     }
 }
 
+/// The sets in the copies that an expanded Repeat becomes have the density of the set in it, also when the
+/// Repeat is in another.
+#[test]
+fn the_sets_of_an_expanded_repeat_have_the_density_of_the_set_in_it() {
+    let grid = ("object.repeat.grid", json!({"rows": 2, "cols": 2, "hSpacing": 10, "vSpacing": 10}));
+    let radial = ("object.repeat.radial", json!({"instances": 3, "radius": 200}));
+    let mirror = ("object.repeat.mirror", json!({"angle": 90, "offset": 10}));
+    let cases = [
+        ("grid", vec![grid.clone()], 4),
+        ("radial", vec![radial], 3),
+        ("mirror", vec![mirror.clone()], 2),
+        ("a mirrored grid", vec![grid, mirror], 8),
+    ];
+    for (case, repeats, copies) in cases {
+        let mut s = session();
+        let mut art = sparse_set(&mut s);
+        for (command, mut params) in repeats {
+            params["ids"] = json!([art.0]);
+            art = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+        }
+        s.execute("object.repeat.expand", &json!({"ids": [art.0]})).unwrap();
+        // The copies of a Repeat can hold Repeats.
+        let mut left = vec![];
+        s.doc().unwrap().doc.walk(|n| left.extend(matches!(n.kind, NodeKind::Repeat(_)).then_some(n.id.0)));
+        if !left.is_empty() {
+            s.execute("object.repeat.expand", &json!({"ids": left})).unwrap();
+        }
+        s.select(|_, sel| sel.clear()).unwrap();
+        let sets = layer_sets(&s);
+        assert_eq!(sets.len(), copies, "{case}");
+        for set in sets {
+            assert_packs_from_density_2(&mut s, set, case);
+        }
+    }
+}
+
+/// The new symbol that Convert to Symbol Set makes of a Repeat in a Repeater has sets with the density of the
+/// set in that Repeat.
+#[test]
+fn the_symbol_made_of_a_repeat_in_a_repeater_keeps_the_density_of_its_sets() {
+    let mut s = session();
+    let set = sparse_set(&mut s);
+    let grid = json!({"ids": [set.0], "rows": 1, "cols": 2, "hSpacing": 10, "vSpacing": 10});
+    let repeat = s.execute("object.repeat.grid", &grid).unwrap()["id"].clone();
+    let around = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 1000, "height": 300})).unwrap()["id"].clone();
+    s.execute("object.repeater.make", &json!({"ids": [repeat, around], "boundary": around, "clipped": false})).unwrap();
+    let made = s.execute("object.repeater.toSymbolSet", &json!({})).unwrap();
+    let [name] = made["symbols"].as_array().unwrap().as_slice() else { panic!("one new symbol: {made}") };
+    let outer = layer_sets(&s);
+
+    let placed = s.execute("symbol.place", &json!({"name": name, "x": 200, "y": 150})).unwrap()["id"].clone();
+    s.execute("symbol.breakLink", &json!({"ids": [placed]})).unwrap();
+    s.select(|_, sel| sel.clear()).unwrap();
+    let sets: Vec<NodeId> = layer_sets(&s).into_iter().filter(|id| !outer.contains(id)).collect();
+    assert_eq!(sets.len(), 2);
+    for set in sets {
+        assert_packs_from_density_2(&mut s, set, "a Repeat in a Repeater");
+    }
+}
+
 /// The sets in the marks and columns of an ungrouped graph have the density of the set in their design.
 #[test]
 fn the_sets_of_an_ungrouped_graph_have_the_density_of_their_design() {

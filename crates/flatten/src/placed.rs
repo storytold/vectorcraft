@@ -11,6 +11,7 @@ use vectorcraft_engine_base::{EngineError, Result};
 pub mod adopt;
 mod art;
 pub(crate) mod live_art;
+mod routes;
 mod strokes;
 pub mod symbols;
 

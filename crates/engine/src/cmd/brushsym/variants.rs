@@ -411,7 +411,7 @@ fn derive_each(d: &mut Document, mut lay_out: impl FnMut(&str, &Arc<Node>, &Arc<
         let Some(own) = d.symbols.get(place).map(|s| s.art.clone()) else { continue };
         // Comparing the art below copies its masks too.
         check_shared_masks([&*art])?;
-        let swapped = variants.art_with_swaps(d, &art, &v.swaps);
+        let swapped = crate::cmd::connector::on_ports(d, &v.of, variants.art_with_swaps(d, &art, &v.swaps), &variants);
         let art = lay_out(&name, &art, &own, swapped)?;
         // The art keeps its objects' ids while it draws the same.
         let same = same_but_ids(std::slice::from_ref(&own), std::slice::from_ref(&art));
