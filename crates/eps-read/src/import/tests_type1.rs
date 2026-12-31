@@ -220,6 +220,267 @@ fn named_fonts_set_the_characters_their_glyph_names_say() {
     assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<String>(), "Hié");
 }
 
+/// Names that only the Adobe Glyph List has, of Cyrillic and Central European letters, set those
+/// letters too. A name for a small capital, which has no character of its own, leaves its code.
+#[test]
+fn named_fonts_set_the_letters_of_the_glyph_list() {
+    let r = read(
+        "/Helvetica findfont dup length dict begin { 1 index /FID ne { def } { pop pop } ifelse } forall\n\
+         /Encoding StandardEncoding 256 array copy dup 200 /afii10049 put dup 201 /ccaron put dup 202 /ohungarumlaut put dup 65 /Asmall put def\n\
+         currentdict end /Helv-Re exch definefont pop /Helv-Re 20 selectfont 10 20 moveto (\\310\\311\\312A) show",
+    );
+    assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<String>(), "ЯčőA");
+}
+
+/// A program that sets a copy of Helvetica, 20 points, whose encoding has the names `names` (`dup 200 /ccaron
+/// put …`), and runs `body`.
+fn helvetica_with(names: &str, body: &str) -> crate::Imported {
+    let setup = named_font_setup("Helvetica", names);
+    read(&format!("{setup} {body}"))
+}
+
+/// Set a named font with a custom encoding without changing its font name.
+fn named_font_setup(font: &str, names: &str) -> String {
+    format!(
+        "/{font} findfont dup length dict begin {{ 1 index /FID ne {{ def }} {{ pop pop }} ifelse }} forall\n\
+         /Encoding StandardEncoding 256 array copy {names} def currentdict end /TestEncoding exch definefont pop\n\
+         /TestEncoding 20 selectfont"
+    )
+}
+
+/// Install the synthetic font that forms lam with alef through a required ligature.
+fn required_ligature_setup() -> String {
+    static FONT: std::sync::Once = std::sync::Once::new();
+    FONT.call_once(|| {
+        let font = vectorcraft_text::test_fonts::lam_alef_font(b"rlig").unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    });
+    named_font_setup("LamtestRlig-Regular", "dup 200 /uni0627 put dup 201 /uni0644 put dup 202 /uni06440627 put")
+}
+
+/// Separate positioned lam and alef while keeping the required ligature of a single code.
+#[test]
+fn required_ligatures_only_split_across_codes() {
+    let setup = required_ligature_setup();
+    let r = read(&format!("{setup} 10 20 moveto (\\310\\311) [20 20] xshow 10 50 moveto (\\312) show"));
+    let t = texts(&r);
+    let [separate, joined] = t.as_slice() else { panic!("{t:#?}") };
+    let mut drawn = drawn_at(separate);
+    drawn.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let [(alef, left), (lam, right)] = drawn.as_slice() else { panic!("{drawn:?}") };
+    assert_eq!((*alef, *lam), ('\u{0627}', '\u{0644}'));
+    assert!((right - left - 20.0).abs() < 0.05, "{drawn:?}");
+    assert_eq!(drawn_at(joined).len(), 1);
+}
+
+/// Measure exactly the advances used by the outlines of reordered text.
+#[test]
+fn reordered_stringwidth_agrees_with_charpath() {
+    let setup = required_ligature_setup();
+    check(&format!(
+        "{setup} newpath 10 20 moveto (A\\310\\3111) true charpath currentpoint pop 10 sub \
+         (A\\310\\3111) stringwidth pop sub abs 0.01 lt"
+    ));
+}
+
+/// Measure separate right-to-left codes by the same advances that show uses.
+#[test]
+fn right_to_left_stringwidth_agrees_with_show() {
+    let setup = required_ligature_setup();
+    check(&format!(
+        "{setup} gsave nulldevice 10 20 moveto (\\310\\311) show currentpoint pop grestore 10 sub \
+         (\\310\\311) stringwidth pop sub abs 0.01 lt"
+    ));
+}
+
+/// Letters that join between a Latin letter and a number, which are drawn one code at a time, are measured
+/// as they join, by `stringwidth`, `charpath` and `show`.
+#[test]
+fn joined_letters_in_mixed_text_measure_as_they_show() {
+    static FONT: std::sync::Once = std::sync::Once::new();
+    FONT.call_once(|| {
+        let font = vectorcraft_text::test_fonts::joining_alternates_font().unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    });
+    // Teh and beh, as they are drawn from the left: beh is typed first.
+    let setup = named_font_setup("JointestSans-Regular", "dup 200 /uni062A put dup 201 /uni0628 put");
+    let shown = "gsave nulldevice 10 20 moveto (A\\310\\3111) show currentpoint pop grestore 10 sub";
+    let outlined = "newpath 10 20 moveto (A\\310\\3111) true charpath currentpoint pop 10 sub";
+    for moved in [shown, outlined] {
+        check(&format!("{setup} {moved} (A\\310\\3111) stringwidth pop sub abs 0.01 lt"));
+    }
+    // The outlines are where the letters show: the number ends as far before the end as it does alone.
+    let right = |text: &str| format!("newpath 10 20 moveto ({text}) true charpath pathbbox pop 3 1 roll pop pop 10 sub ({text}) stringwidth pop sub");
+    check(&format!("{setup} {} {} sub abs 0.01 lt", right("A\\310\\3111"), right("1")));
+    let alone = "(A) stringwidth pop (\\310) stringwidth pop add (\\311) stringwidth pop add (1) stringwidth pop add";
+    check(&format!("{setup} {alone} (A\\310\\3111) stringwidth pop sub abs 0.1 gt"));
+    // The outline of the number, the last one, lies where the joined letters end.
+    let right = |text: &str| format!("newpath 10 20 moveto ({text}) true charpath pathbbox pop exch pop exch pop");
+    let (whole, number) = (right("A\\310\\3111"), right("1"));
+    check(&format!("{setup} {whole} {number} sub (A\\310\\311) stringwidth pop sub abs 0.01 lt"));
+}
+
+/// The extra movement of a code of both directions is put after the character drawn at its right end, so its
+/// own characters stay together.
+#[test]
+fn a_code_of_both_directions_is_tracked_after_its_rightmost_character() {
+    let r = helvetica_with("dup 200 /uni004105D00031 put", "10 20 moveto (\\310) [90] xshow");
+    let t = texts(&r);
+    let [t] = t.as_slice() else { panic!("{t:#?}") };
+    assert_eq!(t.plain_text(), "A\u{5D0}1");
+    let tracked: Vec<_> = t.runs.iter().filter(|run| run.style.tracking != 0.0).map(|run| run.text.as_str()).collect();
+    assert_eq!(tracked, ["\u{5D0}"]);
+}
+
+/// A letter and the combining mark after it in one code are tracked together, whichever of them is drawn at
+/// the code's right end, and the next code starts where the file puts it.
+#[test]
+fn a_mark_in_a_code_is_tracked_with_its_letter() {
+    let cases = [
+        ("dup 200 /uni00410301 put dup 201 /B put", ["A\u{301}", "B"].as_slice(), 'A', 'B'),
+        ("dup 200 /uni05D005B7 put dup 201 /uni05D1 put", &["\u{5D1}", "\u{5D0}\u{5B7}"], '\u{5D0}', '\u{5D1}'),
+        // The second code has the letter with the mark at its right end.
+        ("dup 200 /uni05D0 put dup 201 /uni0061030105D1 put", &["a\u{301}", "\u{5D1}", "\u{5D0}"], '\u{5D0}', '\u{5D1}'),
+    ];
+    for (names, runs, first, second) in cases {
+        let t = texts(&helvetica_with(names, "10 20 moveto (\\310\\311) [30 40] xshow"));
+        let [t] = t.as_slice() else { panic!("{t:#?}") };
+        assert_eq!(t.runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), runs);
+        let drawn = drawn_at(t);
+        let x = |c: char| drawn.iter().find(|(d, _)| *d == c).unwrap().1;
+        assert!((x(second) - x(first) - 30.0).abs() < 0.05, "{drawn:?}");
+    }
+}
+
+/// Start a stretch at a mark that tracking cannot reach in either writing direction.
+#[test]
+fn a_mark_beyond_tracking_starts_a_stretch() {
+    let names = "dup 200 /uni0301 put dup 201 /afii57664 put";
+    for (letter, next) in [("A", "B"), ("\\311", "1")] {
+        let r = helvetica_with(names, &format!("currentfont 0.25 scalefont setfont 10 20 moveto ({letter}\\310{next}) [60 0 8] xshow"));
+        let t = texts(&r);
+        let mark = t.iter().find(|t| t.plain_text().starts_with('\u{0301}')).unwrap_or_else(|| panic!("{t:#?}"));
+        let origin = craft_geom::Point::ZERO;
+        assert!(((mark.xf * origin).x - (t[0].xf * origin).x - 60.0).abs() < 0.05);
+    }
+}
+
+/// Compare the memory peak of equal byte strings with different decoded lengths.
+#[test]
+fn expanded_glyph_names_count_their_extra_characters() {
+    use super::obj::Op;
+    use super::tests_strings::after;
+
+    let setup = named_font_setup("Helvetica", "dup 200 /uni05D005D105D205D305D405D505D605D7 put");
+    let peak = |byte| {
+        let body = format!("{setup} 10 20 moveto /s 128 string def 0 1 127 {{ s exch {byte} put }} for s");
+        let mut it = after(body.as_bytes());
+        let before = it.allocated();
+        it.peak = before;
+        assert_eq!(it.op(Op::StringWidth), Ok(()));
+        let peak = it.peak - before;
+        assert_eq!(it.allocated(), before);
+        it.release();
+        peak
+    };
+    assert!(peak(200) > peak(65));
+}
+
+/// The characters of `t` with where each is drawn across the page.
+fn drawn_at(t: &TextObject) -> Vec<(char, f64)> {
+    let text = t.plain_text();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    layout.glyphs.iter().filter_map(|g| Some((text.get(g.byte..)?.chars().next()?, (t.xf * g.origin).x))).collect()
+}
+
+/// Hebrew letters, shown from left to right, are typed in reading order, from the right, and each stays
+/// where the file puts it. A space at the left end keeps its place too.
+#[test]
+fn hebrew_names_set_letters_in_reading_order_where_the_file_shows_them() {
+    let names = "dup 200 /afii57664 put dup 201 /afii57665 put dup 202 /uni05D2 put";
+    let r = helvetica_with(names, "10 20 moveto (\\310\\311\\312) [30 40 50] xshow 10 60 moveto ( \\310) [20 30] xshow 10 90 moveto (A) show");
+    let t = texts(&r);
+    let [word, spaced, latin] = t.as_slice() else { panic!("{t:#?}") };
+    assert_eq!(word.plain_text(), "\u{5D2}\u{5D1}\u{5D0}");
+    assert_eq!(word.para.direction, Some(vectorcraft_doc::ParaDirection::RightToLeft));
+    let start = drawn_at(latin)[0].1;
+    for (t, c, x) in [(word, '\u{5D0}', 0.0), (word, '\u{5D1}', 30.0), (word, '\u{5D2}', 70.0), (spaced, '\u{5D0}', 20.0)] {
+        let drawn = drawn_at(t);
+        let at = drawn.iter().find(|(d, _)| *d == c).unwrap().1;
+        assert!((at - start - x).abs() < 0.05, "{c} at {x}: {drawn:?}");
+    }
+    assert_eq!(latin.para.direction, None, "type without such letters keeps its paragraph as it was");
+}
+
+/// A file that shows Hebrew in reading order, moving back after each letter, keeps the letters' places.
+#[test]
+fn letters_shown_from_the_right_keep_their_places() {
+    let names = "dup 200 /afii57664 put dup 201 /afii57665 put";
+    let r = helvetica_with(names, "50 20 moveto (\\310\\311) [-15 -15] xshow");
+    let t = texts(&r);
+    let drawn: Vec<(char, f64)> = t.iter().flat_map(drawn_at).collect();
+    let [(first, x0), (second, x1)] = drawn.as_slice() else { panic!("{drawn:?}") };
+    assert_eq!((*first, *second), ('\u{5D0}', '\u{5D1}'));
+    assert!((x0 - x1 - 15.0).abs() < 0.05, "{drawn:?}");
+}
+
+/// A Latin letter, a Hebrew one and a number would be laid out in another order as one line: each is type of
+/// its own, in the place the file gives it.
+#[test]
+fn text_that_a_line_would_reorder_keeps_the_files_order() {
+    let r = helvetica_with("dup 200 /afii57664 put", "10 20 moveto (A\\3101) [20 20 20] xshow");
+    let drawn: Vec<(char, f64)> = texts(&r).iter().flat_map(drawn_at).collect();
+    assert_eq!(drawn.iter().map(|d| d.0).collect::<String>(), "A\u{5D0}1");
+    let steps: Vec<f64> = drawn.windows(2).map(|w| ((w[1].1 - w[0].1) * 10.0).round() / 10.0).collect();
+    assert_eq!(steps, [20.0, 20.0], "{drawn:?}");
+}
+
+/// Keep a Hebrew word together when another stretch uses separate objects.
+#[test]
+fn only_reordered_stretches_are_split() {
+    let names = "dup 200 /afii57664 put dup 201 /afii57665 put dup 202 /uni05D2 put";
+    let r = helvetica_with(names, "0.2 0.2 scale 10 20 moveto (A\\3101\\310\\311\\312) [20 20 300 20 20 20] xshow");
+    let shown: Vec<_> = texts(&r).iter().map(TextObject::plain_text).collect();
+    assert_eq!(shown, ["A", "א", "1", "גבא"]);
+}
+
+/// Keep a mark in its letter group when the text needs reordering.
+#[test]
+fn reordered_text_keeps_a_mark_with_its_letter() {
+    let names = "dup 200 /afii57664 put dup 201 /uni0301 put";
+    let r = helvetica_with(names, "10 20 moveto (A\\311\\3101) [20 0 20 20] xshow");
+    let shown: Vec<_> = texts(&r).iter().map(TextObject::plain_text).collect();
+    assert_eq!(shown, ["A\u{0301}", "\u{05D0}", "1"]);
+}
+
+/// Outline a reordered base and mark together.
+#[test]
+fn reordered_charpath_outlines_a_mark_with_its_letter() {
+    let names = "dup 200 /afii57664 put dup 201 /uni0301 put";
+    let outlines = |body| {
+        let r = helvetica_with(names, body);
+        all(&r.document)
+            .iter()
+            .filter_map(|n| match &n.kind {
+                NodeKind::Path { path, .. } => Some(path.to_bezpath().elements().to_vec()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let grouped = outlines("newpath 10 20 moveto (A\\311) true charpath (\\310) true charpath (1) true charpath fill");
+    assert!(!grouped.is_empty());
+    assert_eq!(outlines("newpath 10 20 moveto (A\\311\\3101) true charpath fill"), grouped);
+}
+
+/// A name made of others sets the letters it is made of: a ligature's, and that of a name with a suffix.
+/// A name of a character that never shows sets nothing, not the letter at its code.
+#[test]
+fn named_fonts_set_the_letters_of_ligature_names() {
+    let names = "dup 200 /f_f_i put dup 201 /a.sc put dup 202 /uniFFFD put dup 65 /uni202E put";
+    let r = helvetica_with(names, "10 20 moveto (\\310\\311\\312A) show");
+    assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<String>(), "ffia");
+}
+
 /// A font whose encoding is a copy of `StandardEncoding` (a different array, so not known as the
 /// standard encoding) still finds each code's glyph by its character's name, not `.notdef`.
 #[test]

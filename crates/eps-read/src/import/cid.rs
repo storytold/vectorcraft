@@ -822,13 +822,13 @@ impl Interp<'_> {
             fonts.borrow_mut().insert(k, Obj::Dict(d.clone()));
         }
         if self.dicts.len() > 3 && self.dicts.last().is_some_and(|t| t.same(&d)) {
-            self.dicts.pop();
+            self.pop_dict_stack();
             let cid_init = self.instances(&Obj::name("ProcSet"))?.borrow().get(&Key::name("CIDInit")).cloned();
             if let (Some(Obj::Dict(p)), Some(top)) = (cid_init, self.dicts.last())
                 && top.same(&p)
                 && self.dicts.len() > 3
             {
-                self.dicts.pop();
+                self.pop_dict_stack();
             }
         }
         Ok(())

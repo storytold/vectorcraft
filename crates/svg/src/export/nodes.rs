@@ -247,14 +247,19 @@ pub(crate) struct Reuse {
 /// Can `art`, with the symbols and patterns it shows, hold the pieces of a mesh-warped image? They
 /// overlap by a set distance along the page's axes, so a def of such art stands only for placements
 /// with the size and the axes it was written for ([`keeps_page_axes`]). `find` finds a symbol of
-/// `doc` by name.
+/// `doc` by name. An envelope or an effect that bends art counts only when some of the art can draw an
+/// image ([`can_draw_image`]) or is painted with a contour gradient. The paints include those that symbol
+/// instances give the objects of their symbols.
 pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: Vec<&'d Node>) -> bool {
-    let bends = |e: &vectorcraft_doc::Effect| e.visible && (e.id.starts_with("warp.") || e.id.starts_with("distort."));
     let (mut stack, mut symbols, mut patterns) = (art, HashSet::new(), HashSet::new());
+    let (mut bent, mut image) = (false, false);
     while let Some(n) = stack.pop() {
-        if n.extras().warp_piece || n.is_distorted_image() || matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::PlacedDocument(_)) {
+        if n.extras().warp_piece || n.is_distorted_image() || matches!(n.kind, NodeKind::PlacedDocument(_)) {
             return true;
         }
+        bent |= matches!(n.kind, NodeKind::Envelope { .. })
+            || node_appearances(n).any(|ap| ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(|e| e.visible && bends(e)));
+        image |= can_draw_image(n);
         let mut show = |name: &'d str| {
             if symbols.insert(name)
                 && let Some(s) = find(name)
@@ -264,11 +269,10 @@ pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Op
         };
         let mut paints = vec![];
         for ap in node_appearances(n) {
-            if ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(bends) {
-                return true;
-            }
             paints.extend(ap.items.iter().map(|i| i.paint()));
         }
+        // An instance paints the objects of its symbol with its overrides.
+        paints.extend(n.extras().symbol_overrides.iter().flat_map(|o| [&o.fill, &o.stroke]).flatten());
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => show(symbol),
             NodeKind::Text(t) => {
@@ -282,6 +286,8 @@ pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Op
             _ => {}
         }
         for p in paints {
+            // A contour gradient is drawn as pixels.
+            image |= matches!(p, Paint::Gradient(g) if g.contour().is_some());
             if let Paint::Pattern { pattern, .. } = p
                 && patterns.insert(pattern.as_str())
                 && let Some(def) = doc.pattern(pattern)
@@ -289,10 +295,29 @@ pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Op
                 stack.extend(def.art.iter().map(|a| &**a));
             }
         }
+        if bent && image {
+            return true;
+        }
         stack.extend(n.extras().mask.as_ref().map(|m| &*m.art));
         stack.extend(n.children().into_iter().flatten().map(|c| &**c));
     }
     false
+}
+
+/// Is `e` an effect that moves the points of the art, as a warp does?
+fn bends(e: &vectorcraft_doc::Effect) -> bool {
+    e.id.starts_with("warp.") || e.id.starts_with("distort.")
+}
+
+/// Can `n` itself, apart from its members, its opacity mask, its paints and the symbols it shows, draw an
+/// image? Besides an image, type can, whose characters can be bitmaps, and so can brushed strokes and the
+/// effects that do not only bend art.
+fn can_draw_image(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Image(_) | NodeKind::Text(_))
+        || node_appearances(n).any(|ap| {
+            ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(|e| e.visible && !bends(e))
+                || ap.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+        })
 }
 
 /// How deep symbols may sit in one another's art (deeper instances are left out).
@@ -3548,9 +3573,13 @@ impl Writer<'_> {
             }
             Paint::Pattern { .. } => true,
         };
+        let paints_through = |p: &Paint, opacity: f32| see_through(p) || (opacity < 1.0 && !p.is_none());
+        let see_through_style = |st: &vectorcraft_doc::CharStyle| {
+            paints_through(&st.fill, st.fill_opacity) || (st.has_stroke() && paints_through(&st.stroke, st.stroke_opacity))
+        };
         let translucent = |n: &Node| {
             let kind = match &n.kind {
-                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some() || see_through(&r.style.fill) || see_through(&r.style.stroke)),
+                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some() || see_through_style(&r.style)),
                 NodeKind::Image(im) => {
                     let e = n.extras();
                     // An image that can't be read here can be partly transparent where the file is
@@ -3821,6 +3850,10 @@ impl Writer<'_> {
     pub(super) fn node(&mut self, n: &Node) {
         // Guides are not written, not even as a link.
         if n.is_ruler_guide() {
+            return;
+        }
+        if self.limit.is_some_and(|limit| self.body.len() + self.defs.len() > limit) {
+            self.stopped = true;
             return;
         }
         // What paints nothing beside the one member a group paints leaves `wrapped` to that one
@@ -5521,6 +5554,41 @@ mod symbol_copy_tests {
         assert_eq!((svg.matches("<rect").count(), warned), (1, true));
     }
 
+    /// An instance in bent art that paints an object of its symbol with a pattern of images, or with a contour
+    /// gradient, can draw a bent image. One that paints it with a plain color cannot.
+    #[test]
+    fn bent_instances_hold_the_images_that_their_overrides_paint() {
+        use vectorcraft_color::{ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+        use vectorcraft_doc::{Effect, ImageObject, PatternDef};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let art = square(&mut doc);
+        add_symbol(&mut doc, "Mark", art);
+        let im =
+            ImageObject { key: "pic".into(), width: 4, height: 4, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let image = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(im)));
+        doc.patterns.push(PatternDef::new("Pictures", vec![Arc::new(image)]));
+        let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+        let contour = Paint::Gradient(Box::new(GradientPaint { contour: Some(ContourGradient::default()), ..GradientPaint::new(gradient) }));
+        let pattern = Paint::Pattern { pattern: "Pictures".into(), xf: Affine::IDENTITY };
+        let id = doc.alloc_id();
+        let holds = |bent: bool, fill: Option<&Paint>, stroke: Option<&Paint>| {
+            let mut n = placed(id, "Mark", Affine::IDENTITY);
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { fill: fill.cloned(), stroke: stroke.cloned(), ..Default::default() }];
+            if bent {
+                n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+            }
+            let find = |name: &str| doc.symbols.iter().find(|s| s.name == name);
+            holds_warp_pieces(&doc, &find, vec![&n])
+        };
+        for paint in [&pattern, &contour] {
+            assert!(holds(true, Some(paint), None), "fill {paint:?}");
+            assert!(holds(true, None, Some(paint)), "stroke {paint:?}");
+            assert!(!holds(false, Some(paint), None), "without a warp {paint:?}");
+        }
+        assert!(!holds(true, Some(&Paint::solid(Color::BLACK)), None));
+    }
+
     /// A contour gradient is drawn as pixels at each instance's own size: those images count toward
     /// the limit, in the file or next to it. The first of four instances reaches a limit that the
     /// text of all four stays under.
@@ -6165,7 +6233,7 @@ mod placed_art_tests {
     #[test]
     fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
         let written = |d: &Document, room| {
-            let write = || super::super::write(d, d, &Default::default(), None, "", None).0;
+            let write = || super::super::write(d, d, &Default::default(), None, "", None, None).0;
             let out = vectorcraft_doc::live::with_generation_budget(room, write);
             let warned = out.warnings.iter().any(|w| w == REPEATER_UNDISTORTED);
             (out.svg, warned)

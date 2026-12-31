@@ -34,6 +34,24 @@ const MAX_AROUND: usize = 16;
 /// The box checks and outline elements that finding the part around each part of one image may take.
 const AROUND_WORK: usize = 100_000_000;
 
+/// How a part lies in the crop it was traced from.
+#[derive(Clone, Copy)]
+pub(super) struct InCrop {
+    /// Whether the crop holds all of it, and it is not all around the scanned area.
+    pub(super) whole: bool,
+    /// Whether what the crop cuts off of it goes on in the scanned area.
+    pub(super) goes_on: bool,
+    /// Whether it lies across a side of the scanned area inside the image.
+    pub(super) across: bool,
+    /// Whether it reaches past the scanned area on all four sides.
+    pub(super) all_around: bool,
+}
+
+impl InCrop {
+    /// A part of an image that is traced whole.
+    pub(super) const WHOLE: Self = Self { whole: true, goes_on: false, across: false, all_around: false };
+}
+
 /// The letters in the other ink of an image, in the pixels they were traced from.
 #[derive(Default)]
 pub(super) struct Groups {
@@ -43,6 +61,13 @@ pub(super) struct Groups {
     pub(super) limited: bool,
     /// Whether a part that may be a letter goes on past a crop edge inside the image.
     pub(super) goes_on: bool,
+    /// Whether a part that goes on past a crop edge may be a letter on a part of the first ink that lies all around the
+    /// scanned area, and not the paper beside it ([`Beside`]), or a limit leaves that open.
+    pub(super) cut_letter: bool,
+    /// Whether a letter lies across a side of the scanned area, or may do so when a limit leaves that open.
+    pub(super) across: bool,
+    /// Whether only the scanned area was traced, so that a letter across its side is not in the groups.
+    pub(super) alone: bool,
     /// Whether the area scan assigns this ink the lighter tone in the source image, if it separates two tones.
     pub(super) light: Option<bool>,
 }
@@ -53,13 +78,27 @@ impl Groups {
         matches!((self.light, previous), (Some(light), Some(previous)) if light != previous)
     }
 
-    /// Keeps the earlier groups if only the wider crop hits a limit, and reports parts that go on past the kept crop.
+    /// Keeps the earlier groups if only the wider crop hits a limit, and reports parts that go on past the kept crop
+    /// and a letter across a side of the scanned area.
     pub(super) fn keep_round(&mut self, other: Self, first: bool) {
         if first || self.limited || !other.limited {
             *self = other;
         } else {
+            self.across |= other.across;
             self.limited = self.goes_on;
         }
+    }
+
+    /// Takes over whether a letter lies across a side of the scanned area from `margin`, the groups of a wider crop. A
+    /// margin that hit a limit may lack that letter, so what these groups show counts too.
+    pub(super) fn take_across(&mut self, margin: &Self) {
+        self.across = margin.across || (margin.limited && self.across);
+    }
+
+    /// Whether a limit left some letters out, or the groups were traced from the area alone and its side cuts off a
+    /// letter.
+    pub(super) fn truncated(&self) -> bool {
+        self.limited || (self.alone && self.across)
     }
 
     /// Keeps the letters in reading order up to the room left for the other ink.
@@ -210,12 +249,43 @@ pub(super) fn has_lettered_ground(parts: Vec<BezPath>, grounds: Vec<BezPath>) ->
     Ok((!limited).then_some(false))
 }
 
-/// The parts of `raster` in the ink that `ink` is not, with `first` those in `ink`: none when an
-/// opaque image shows no part of `ink` with a hole they could lie in. Both inks together have at
-/// most [`MAX_ANCHORS`] anchors; `None` when the other ink has more.
+/// Whether `raster` has pixels without paint.
+fn has_clear_pixels(raster: &tr::Raster) -> bool {
+    raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 128)
+}
+
+/// What a part of the other ink that goes on past a crop edge is, beside a part of the first ink that lies all
+/// around the scanned area.
+#[derive(Clone, Copy, PartialEq)]
+enum Beside {
+    /// The paper beside that ink: it holds a corner of the crop.
+    Paper,
+    /// A solid shape ([`is_solid_shape`]), as a cell of a ruled grid is. It may be a letter such as an I when
+    /// other letters lie on that ink.
+    Solid,
+    /// A shape that may be a letter by itself.
+    Letter,
+}
+
+impl Beside {
+    /// `inside` is the crop without its outermost pixels.
+    fn of(part: &Part, inside: Rect) -> Self {
+        let corners = [inside.x0, inside.x1].into_iter().flat_map(|x| [inside.y0, inside.y1].map(|y| Point::new(x, y)));
+        // A letter can leave the crop by two sides that meet and not hold the corner between them.
+        if corners.into_iter().any(|corner| part.path.winding(corner) != 0) {
+            Beside::Paper
+        } else if is_solid_shape(&part.path) {
+            Beside::Solid
+        } else {
+            Beside::Letter
+        }
+    }
+}
+
+/// The parts of `raster` in the ink that `ink` is not, with `first` those in `ink`. Both inks together have
+/// at most [`MAX_ANCHORS`] anchors; `None` when the other ink has more.
 fn parts_in_other_ink(raster: &tr::Raster, ink: Ink, first: &[BezPath], traced: Option<Vec<BezPath>>) -> Result<Option<Vec<BezPath>>> {
-    let clear = || raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 128);
-    if ink.threshold == 0 || !(first.iter().any(holed) || clear()) {
+    if ink.threshold == 0 {
         return Ok(Some(vec![]));
     }
     let taken: usize = first.iter().map(|p| p.elements().len()).sum();
@@ -232,14 +302,15 @@ fn parts_in_other_ink(raster: &tr::Raster, ink: Ink, first: &[BezPath], traced: 
 /// one part of `first` are a group. A part with two or more shapes of the first ink directly in it that
 /// may be letters is paper or a label and is left out. A free-standing group stays clear of the
 /// raster edge. Each group needs a whole letter at least [`LEAST_HEIGHT`] high that is more than a
-/// solid shape ([`is_solid_shape`]), so dots and stems join before this check. `keep` takes whole
-/// parts and reports those that can continue into a wider crop.
-pub(super) fn letters(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> (bool, bool)) -> Result<Groups> {
+/// solid shape ([`is_solid_shape`]), so dots and stems join before this check. `keep` tells how the part
+/// with a box lies in `raster`: whole parts are read, and those that can continue into a wider crop or lie
+/// across a side of the scanned area are reported.
+pub(super) fn letters(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> InCrop) -> Result<Groups> {
     letters_within(raster, ink, first, keep, AROUND_WORK)
 }
 
 /// [`letters`], with at most `work` steps to find the part around each part ([`around`]).
-pub(super) fn letters_within(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> (bool, bool), work: usize) -> Result<Groups> {
+pub(super) fn letters_within(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> InCrop, work: usize) -> Result<Groups> {
     letters_inner(raster, ink, first, None, keep, work)
 }
 
@@ -249,9 +320,72 @@ pub(super) fn letters_from_outlines(
     ink: Ink,
     first: &[BezPath],
     traced: Vec<BezPath>,
-    keep: impl Fn(Rect) -> (bool, bool),
+    keep: impl Fn(Rect) -> InCrop,
 ) -> Result<Groups> {
     letters_inner(raster, ink, first, Some(traced), keep, AROUND_WORK)
+}
+
+/// Whether one of `letters` shows that they are lettering: it is at least [`LEAST_HEIGHT`] high and more than a
+/// solid shape.
+fn show_lettering(letters: &[BezPath]) -> bool {
+    letters.iter().any(|p| p.bounding_box().height() >= LEAST_HEIGHT && !is_solid_shape(p))
+}
+
+/// Whether a hole in one of `first`, the parts of the first ink, lies across a side of the scanned area. It may be
+/// a letter in the other ink.
+fn hole_across(first: &[BezPath], keep: impl Fn(Rect) -> InCrop) -> bool {
+    first.iter().filter(|part| keep(part.bounding_box()).across).any(|part| {
+        let contours: Vec<Rect> = part.subpaths().map(|contour| contour.bounding_box()).collect();
+        let outer = contours.iter().map(|b| b.area()).fold(0.0, f64::max);
+        contours.iter().any(|b| b.area() < outer && keep(*b).across)
+    })
+}
+
+/// Whether one of the groups `unread`, which are not read, is lettering with a letter `across` a side of the scanned
+/// area. The parts are grouped first, since the side can pass between a dot and its stem. At most [`MAX_PARTS`] parts are
+/// grouped, whole groups at a time. A group past that counts when one of its parts lies across a side, which comes with it.
+fn letter_across(unread: Vec<(bool, Vec<BezPath>)>, across: impl Fn(Rect) -> bool) -> Result<bool> {
+    let mut room = MAX_PARTS;
+    for (crossing, parts) in unread {
+        vectorcraft_doc::cancel::check()?;
+        // The box of a group with such a letter lies across the side too.
+        if !parts.iter().map(|p| p.bounding_box()).reduce(|a, b| a.union(b)).is_some_and(&across) {
+            continue;
+        }
+        let Some(left) = room.checked_sub(parts.len()) else {
+            if crossing {
+                return Ok(true);
+            }
+            continue;
+        };
+        room = left;
+        let letters = without_specks(grouped(parts));
+        if show_lettering(&letters) && letters.iter().any(|p| across(p.bounding_box())) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether one of the solid shapes that the crop cuts off, with these middles, lies on one of the `lettered` parts of
+/// `first`, whose letters show that it may be a letter too. Cut off, it is a notch in the part it lies on: the one with
+/// the smallest box around its middle. `true` when looking for those parts takes more than `work` steps.
+fn solid_beside_letters(first: &[Part], lettered: &HashSet<usize>, solids: &[Point], work: usize) -> Result<bool> {
+    if lettered.is_empty() || solids.is_empty() {
+        return Ok(false);
+    }
+    if solids.len().saturating_mul(first.len()) > work {
+        return Ok(true);
+    }
+    for middle in solids {
+        vectorcraft_doc::cancel::check()?;
+        let holders = first.iter().enumerate().filter(|(_, part)| part.bounds.contains(*middle));
+        let smallest = holders.min_by(|(_, a), (_, b)| a.bounds.area().total_cmp(&b.bounds.area()));
+        if smallest.is_some_and(|(i, _)| lettered.contains(&i)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn letters_inner(
@@ -259,15 +393,26 @@ fn letters_inner(
     ink: Ink,
     first: &[BezPath],
     traced: Option<Vec<BezPath>>,
-    keep: impl Fn(Rect) -> (bool, bool),
+    keep: impl Fn(Rect) -> InCrop,
     mut work: usize,
 ) -> Result<Groups> {
-    let limited = || Ok(Groups { limited: true, ..Groups::default() });
+    // An opaque image shows letters in the other ink only in the holes of the first ink.
+    let readable = first.iter().any(holed) || has_clear_pixels(raster);
+    // On a part all around the area, a letter that the crop cuts off is no hole but a notch.
+    if !readable && !first.iter().any(|part| keep(part.bounding_box()).all_around) {
+        return Ok(Groups::default());
+    }
+    let limited = || Ok(Groups { limited: readable, across: hole_across(first, &keep), cut_letter: true, ..Groups::default() });
     let Some(others) = parts_in_other_ink(raster, ink, first, traced)? else { return limited() };
     if others.is_empty() {
         return Ok(Groups::default());
     }
     let others: Vec<Part> = others.into_iter().map(Part::new).collect();
+    let inside = Rect::new(1.0, 1.0, f64::from(raster.width) - 1.0, f64::from(raster.height) - 1.0);
+    if !readable {
+        let cut_letter = others.iter().any(|part| keep(part.bounds).goes_on && Beside::of(part, inside) == Beside::Letter);
+        return Ok(Groups { cut_letter, ..Groups::default() });
+    }
     let first: Vec<Part> = first.iter().cloned().map(Part::new).collect();
     let (Some(held), Some(grounds)) = (around(&first, &others, &mut work)?, around(&others, &first, &mut work)?) else { return limited() };
     // One such shape may be an uneven counter: whether the part around it is a glyph tells.
@@ -277,36 +422,65 @@ fn letters_inner(
             paper.insert(i);
         }
     }
-    let inside = Rect::new(1.0, 1.0, f64::from(raster.width) - 1.0, f64::from(raster.height) - 1.0);
     let (mut out, mut cropped) = (Groups::default(), false);
+    // The middles of the solid shapes that the crop cuts off.
+    let mut solids = vec![];
     let mut by_ground: BTreeMap<Option<usize>, Vec<BezPath>> = BTreeMap::new();
+    // The groups with a part across a side of the scanned area.
+    let mut crossing = HashSet::new();
+    // In an opaque crop the parts on no ground are its paper. Among clear pixels they may be light letters.
+    let clear = has_clear_pixels(raster);
     for (i, (part, ground)) in others.into_iter().zip(grounds).enumerate() {
-        cropped |= ground.is_none() && !inside.contains_rect(part.bounds);
+        let loose_at_edge = ground.is_none() && !inside.contains_rect(part.bounds);
+        cropped |= loose_at_edge;
         if paper.contains(&i) {
             continue;
         }
-        let (kept, goes_on) = keep(part.bounds);
-        out.goes_on |= goes_on;
-        if kept {
+        let lies = keep(part.bounds);
+        let beside = (lies.goes_on || loose_at_edge).then(|| Beside::of(&part, inside));
+        if lies.goes_on {
+            out.goes_on = true;
+            out.cut_letter |= beside == Some(Beside::Letter);
+            solids.extend((beside == Some(Beside::Solid)).then(|| part.bounds.center()));
+            // Such a letter is reported also when the crop does not hold all of it.
+            out.across |= clear && lies.across && beside != Some(Beside::Paper) && part.may_be_letter();
+        }
+        // Paper with a clear hole or corner is in no group.
+        if lies.whole && beside != Some(Beside::Paper) {
+            if lies.across {
+                crossing.insert(ground);
+            }
             by_ground.entry(ground).or_default().push(part.path);
         }
     }
+    // The groups that are not read, or only in part.
+    let mut unread = vec![];
     if cropped {
-        by_ground.remove(&None);
+        unread.extend(by_ground.remove(&None).filter(|_| clear).map(|parts| (crossing.contains(&None), parts)));
     }
-    let mut room = MAX_PARTS.saturating_sub(first.iter().filter(|part| keep(part.bounds).0).count());
-    for parts in by_ground.into_values() {
+    let mut room = MAX_PARTS.saturating_sub(first.iter().filter(|part| keep(part.bounds).whole).count());
+    // The parts of the first ink all around the area with letters on them.
+    let mut lettered = HashSet::new();
+    for (ground, parts) in by_ground {
         vectorcraft_doc::cancel::check()?;
+        if !out.across && parts.len() > room {
+            unread.push((crossing.contains(&ground), parts.clone()));
+        }
         // Limit the raw parts by whole rows so grouping has bounded work and keeps dots with stems.
         let (parts, cut) = kept_parts(parts, room)?;
         out.limited |= cut;
         // A group that holds no letter takes its room too: grouping its parts is the work this limits.
         room = room.saturating_sub(parts.len());
         let letters = without_specks(grouped(parts));
-        if letters.iter().any(|p| p.bounding_box().height() >= LEAST_HEIGHT && !is_solid_shape(p)) {
+        if show_lettering(&letters) {
+            out.across |= letters.iter().any(|p| keep(p.bounding_box()).across);
+            lettered.extend(ground.filter(|i| first.get(*i).is_some_and(|part| keep(part.bounds).all_around)));
             out.groups.push(reading_order(letters));
         }
     }
+    // A letter across the side of the area is reported also when its group does not fit.
+    out.across = out.across || letter_across(unread, |b| keep(b).across)?;
+    out.cut_letter = out.cut_letter || solid_beside_letters(&first, &lettered, &solids, work)?;
     // From the top of the image, as the letters of each.
     out.groups.sort_by_cached_key(|letters| {
         let top = letters.iter().map(|p| p.bounding_box().y0).fold(f64::INFINITY, f64::min);

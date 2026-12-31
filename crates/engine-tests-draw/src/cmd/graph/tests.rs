@@ -7062,6 +7062,23 @@ fn a_tile_sized_to_its_art_fits_a_graph_whose_design_is_measured() {
     }
 }
 
+/// A tile with Size Tile to Art on that has another rectangle than its graph, as one from a file can, keeps it once the
+/// columns take the proportions of a design whose type is measured in other fonts.
+#[test]
+fn a_tile_that_does_not_fit_its_graph_stays_when_a_design_is_measured() {
+    let (mut s, id) = graph_of_narrow_tags("column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Tag", "columnType": "uniform"})).unwrap();
+    put_graph_in(&mut s, id, "pattern");
+    s.execute("pattern.options", &json!({"name": "Chart", "sizeTileToArt": true})).unwrap();
+    let pattern = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).pattern_mut("Chart").unwrap();
+    pattern.tile = pattern.tile.inflate(5.0, 5.0);
+    let was = pattern.clone();
+    measure_in_fonts_now(&mut s);
+    let now = s.doc().unwrap().doc.pattern("Chart").unwrap();
+    assert_ne!(now.art, was.art, "CONTROL: the graph is drawn again");
+    assert_eq!(now.tile, was.tile);
+}
+
 /// With Size Tile to Art on, a tile that shows a graph only in a symbol, directly or through another symbol, fits the
 /// symbol once the graph fits a design whose type is measured in other fonts, and once the design is deleted. So does the
 /// tile that canceling pattern editing brings back.
@@ -9523,6 +9540,84 @@ fn paint_on_a_labels_highlighted_text_is_kept_for_its_kind() {
     s.select_tool("selection", crate::ViewInfo::default()).unwrap();
     let looks = label_looks(&mut s, id);
     assert!(looks.iter().any(|(t, _, fill)| t == "0" && fill == "#ff8800"), "{looks:?}");
+}
+
+/// The Eyedropper's fill opacity on a label is kept for its kind when the graph draws its labels again.
+#[test]
+fn a_character_fill_opacity_pick_is_kept_for_a_labels_kind() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let src = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.setItem", &json!({"ids": [src.0], "index": top_row(&s, src, true), "opacity": 30})).unwrap();
+    let v = text_id(&s, id, "Axes", "4");
+    let opacity_only = json!({
+        "character": false, "paragraph": false,
+        "appearance": {"transparency": false, "fill": {"color": false, "transparency": true, "overprint": false}, "stroke": false}
+    });
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [v.0], "apply": opacity_only})).unwrap();
+    assert_eq!(label_run_style(&s, id, "Axes", "4").fill_opacity, 0.3);
+    label_looks(&mut s, id);
+    let st = label_run_style(&s, id, "Axes", "0");
+    assert_eq!((st.fill_opacity, st.fill.color().map(|c| c.to_hex()).as_deref()), (0.3, Some("#000000")));
+}
+
+/// Regenerated labels use the repaired dimensions and opacities of the saved template.
+#[test]
+fn graph_labels_regenerate_with_clamped_template_opacities() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let st = CharStyle { size: -2.0, fill_opacity: -0.2, stroke_opacity: 1.2, ..Default::default() };
+    d.node_mut(id).unwrap().extras_mut().graph.as_deref_mut().unwrap().label_styles.values = Some(st.clone());
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false));
+    s.execute("document.open", &json!({"name": "Graph.vectorcraft", "dataBase64": data})).unwrap();
+
+    let mut expected = st;
+    expected.keep_dimensions_in_range();
+    let kept = spec(&s, id).label_styles.values.unwrap();
+    let values = |st: &CharStyle| (st.size, st.fill_opacity, st.stroke_opacity);
+    assert_eq!(values(&kept), values(&expected));
+    label_looks(&mut s, id);
+    assert_eq!(values(&label_run_style(&s, id, "Axes", "0")), values(&expected));
+}
+
+/// Default Fill and Stroke clears character opacity on the label and in its kept style, and Undo restores both.
+#[test]
+fn default_paint_resets_character_opacity_and_undo_restores_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let v = text_id(&s, id, "Axes", "4");
+    let mut translucent = label_run_style(&s, id, "Axes", "4");
+    translucent.fill = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    translucent.fill_opacity = 0.3;
+    translucent.stroke = Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+    translucent.stroke_width = 2.0;
+    translucent.stroke_opacity = 0.4;
+    s.edit("translucent character paints", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(v).unwrap().kind else { panic!("not type") };
+        t.runs[0].style = translucent.clone();
+        d.node_mut(id).unwrap().extras_mut().graph.as_deref_mut().unwrap().label_styles.values = Some(translucent.clone());
+        Ok(())
+    })
+    .unwrap();
+    let opacity = |st: &CharStyle| (st.fill_opacity, st.stroke_opacity);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("paint.default", &json!({"ids": [v.0]})).unwrap();
+    let st = label_run_style(&s, id, "Axes", "4");
+    assert_eq!(opacity(&st), (1.0, 1.0));
+    assert_eq!(st.fill.color().map(|c| c.to_hex()).as_deref(), Some("#000000"));
+    assert!(st.stroke.is_none());
+    assert_eq!(opacity(&spec(&s, id).label_styles.values.unwrap()), (1.0, 1.0));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(label_run_style(&s, id, "Axes", "4"), translucent);
+    assert_eq!(spec(&s, id).label_styles.values, Some(translucent));
+    s.execute("edit.redo", &json!({})).unwrap();
+    label_looks(&mut s, id);
+    assert_eq!(opacity(&label_run_style(&s, id, "Axes", "0")), (1.0, 1.0));
 }
 
 /// Character attributes that a range command gives to all of a label's text are kept for its kind, and those given to

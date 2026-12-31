@@ -86,6 +86,12 @@ pub(crate) struct TabsPanel {
     pub(crate) stop: usize,
     /// The committed X pick recovered for one paragraph.
     recovered_pick: Option<PositionPick>,
+    /// The paragraph of the recovered pick that set [`Self::stop`]; `None` for an index picked in any other way.
+    stop_recovered_in: Option<StopParagraph>,
+    /// The paragraph that lost all its stops after its recovered pick set [`Self::stop`]. Its first stop is picked in
+    /// place of that index, which other text keeps. With the number of paragraphs its text had then: another number
+    /// means that the paragraph can have another index, which ends this ([`retire_replaced_pick`]).
+    stop_cleared_in: Option<(StopParagraph, usize)>,
     /// The indent marker picked on the ruler; the fields show and edit it in place of the stop.
     marker: Option<RulerItem>,
     /// The alignment the buttons show while no stop is picked, and the one a new stop takes.
@@ -143,12 +149,27 @@ pub(crate) fn end_removed_ruler_drag(app: &mut VectorcraftApp, removed: &[Gestur
 impl TabsPanel {
     /// Read the recovered pick only on the paragraph and stop list that own it.
     fn stop_for(&self, target: StopTarget, stops: &[TabStop]) -> usize {
-        self.recovered_pick.as_ref().filter(|pick| pick.matches(target, stops)).map_or(self.stop.min(stops.len().saturating_sub(1)), |pick| pick.at)
+        let stop = if self.stop_cleared_in.is_some_and(|(paragraph, _)| paragraph == target.paragraph) { 0 } else { self.stop };
+        self.recovered_pick.as_ref().filter(|pick| pick.matches(target, stops)).map_or(stop.min(stops.len().saturating_sub(1)), |pick| pick.at)
     }
 
     fn select_stop(&mut self, target: StopTarget, at: usize) {
         self.recovered_pick.take_if(|pick| pick.target.paragraph == target.paragraph);
         self.stop = at;
+        self.stop_recovered_in = None;
+        self.stop_cleared_in = None;
+    }
+
+    /// Drop the recovered pick. When its paragraph lost all its stops (`cleared_among`, the number of paragraphs of its
+    /// text), the pick there goes back to the first stop until another one is picked, so stops made again do not
+    /// inherit the index that the recovered pick set. In a list that replaced the stops the index is from then on one
+    /// like any other.
+    fn retire_recovered_pick(&mut self, cleared_among: Option<usize>) {
+        let Some(pick) = self.recovered_pick.take() else { return };
+        let set_the_index = self.stop_recovered_in.take().filter(|paragraph| *paragraph == pick.target.paragraph);
+        if let Some(cleared) = set_the_index.zip(cleared_among) {
+            self.stop_cleared_in = Some(cleared);
+        }
     }
 }
 
@@ -593,13 +614,12 @@ fn stops_json(stops: &[TabStop]) -> Value {
 /// fails.
 fn apply(app: &mut VectorcraftApp, stops: &[TabStop]) -> bool {
     let Ok(editing) = super::character::text_editing_kept(app) else { return false };
-    let recovered = app
-        .ui
-        .tabs_panel
+    let panel = &app.ui.tabs_panel;
+    let recovered = panel
         .recovered_pick
         .as_ref()
         .filter(|pick| pick.is_committed(app) && pick.is_shown(app))
-        .map(|pick| (pick.target.paragraph, pick.at));
+        .map(|pick| (pick.target.paragraph, pick.at, panel.stop_recovered_in));
     let params = if let Some((id, a, b)) = editing {
         match super::character::text_story(app) {
             // After Select All in threaded text: every paragraph of every frame.
@@ -614,13 +634,14 @@ fn apply(app: &mut VectorcraftApp, stops: &[TabStop]) -> bool {
     if app.run("text.tabs.set", params).is_err() {
         return false;
     }
-    if let Some((owner, at)) = recovered
+    if let Some((owner, at, set_the_index_in)) = recovered
         && let Some((target, para)) = current_para(app).map(|(node, para, _)| (shown_stop_target(app, &node), para))
         && target.paragraph == owner
         && !para.tabs.is_empty()
     {
         // Format and Repeat edits replace the list while keeping the pick on this paragraph.
         app.ui.tabs_panel.recovered_pick = Some(PositionPick { at: at.min(para.tabs.len() - 1), target, stops: para.tabs });
+        app.ui.tabs_panel.stop_recovered_in = set_the_index_in;
     }
     true
 }
@@ -925,6 +946,18 @@ struct StopParagraph {
     index: usize,
 }
 
+impl StopParagraph {
+    /// The committed text of the paragraph. `None` when it or its document is gone.
+    fn committed_text(self, app: &VectorcraftApp) -> Option<&TextObject> {
+        let state = app.session.documents().iter().find(|st| Some((st.uid, st.reverts)) == self.document)?;
+        let doc = state.interaction.as_ref().map_or(&state.doc, |interaction| &interaction.doc);
+        match &doc.node(self.node)?.kind {
+            NodeKind::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+}
+
 /// The visible paragraph and the restore counters that guard a pick still in transit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StopTarget {
@@ -968,16 +1001,24 @@ impl PositionPick {
         current_para(app).is_some_and(|(node, para, _)| self.matches(shown_stop_target(app, &node), &para.tabs))
     }
 
-    fn is_committed(&self, app: &VectorcraftApp) -> bool {
+    /// The committed stops of the pick's paragraph. `None` when its document or the paragraph is gone.
+    fn committed_stops<'a>(&self, app: &'a VectorcraftApp) -> Option<&'a [TabStop]> {
         let owner = self.target.paragraph;
-        let Some(state) = app.session.documents().iter().find(|st| Some((st.uid, st.reverts)) == owner.document) else { return false };
-        let doc = state.interaction.as_ref().map_or(&state.doc, |interaction| &interaction.doc);
-        let Some(NodeKind::Text(text)) = doc.node(owner.node).map(|node| &node.kind) else { return false };
-        (owner.index == 0 || owner.index < text.paragraph_count()) && text.para_at(owner.index).tabs == self.stops
+        let text = owner.committed_text(app)?;
+        (owner.index == 0 || owner.index < text.paragraph_count()).then(|| text.para_at(owner.index).tabs.as_slice())
     }
 
+    fn is_committed(&self, app: &VectorcraftApp) -> bool {
+        self.committed_stops(app) == Some(self.stops.as_slice())
+    }
+
+    /// Pick the moved stop for as long as its paragraph keeps the stop list it was moved in. Its index stays picked in
+    /// a list that replaces that one, until the paragraph has no stops ([`TabsPanel::retire_recovered_pick`]).
     pub(crate) fn apply(self, app: &mut VectorcraftApp) {
-        app.ui.tabs_panel.select_stop(self.target, self.at);
+        let panel = &mut app.ui.tabs_panel;
+        panel.select_stop(self.target, self.at);
+        panel.stop_recovered_in = Some(self.target.paragraph);
+        panel.recovered_pick = Some(self);
     }
 
     /// A canvas press can select a different text or move the Type insertion point.
@@ -990,10 +1031,183 @@ impl PositionPick {
 
 /// Retire a recovered pick as soon as a committed edit changes its list, even while another
 /// paragraph is selected or the panel is closed. A preview can temporarily show other stops.
+/// The pick of an X edit that waits for the panel's next frame after a command kept its preview is
+/// retired in the same way.
 pub(crate) fn retire_replaced_pick(app: &mut VectorcraftApp) {
-    if app.ui.tabs_panel.recovered_pick.as_ref().is_some_and(|pick| !pick.is_committed(app)) {
-        app.ui.tabs_panel.recovered_pick = None;
+    if let Some(pick) = app.ui.tabs_panel.recovered_pick.as_ref().filter(|pick| !pick.is_committed(app)) {
+        let cleared = pick.committed_stops(app).is_some_and(<[TabStop]>::is_empty);
+        let among = pick.target.paragraph.committed_text(app).filter(|_| cleared).map(TextObject::paragraph_count);
+        app.ui.tabs_panel.retire_recovered_pick(among);
     }
+    if let Some((paragraph, among)) = app.ui.tabs_panel.stop_cleared_in
+        && paragraph.committed_text(app).map(TextObject::paragraph_count) != Some(among)
+    {
+        app.ui.tabs_panel.stop_cleared_in = None;
+    }
+    if pending_pick(app).is_some_and(|pick| !pick.is_committed(app))
+        && let Some(edit) = &mut app.ui.tabs_panel.edit
+    {
+        edit.at = None;
+    }
+}
+
+/// The picks whose stops a batch clears ([`picks_batch_clears`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClearedPicks {
+    recovered: bool,
+    pending: bool,
+}
+
+/// An open document while the steps of a batch are followed ([`BatchDocuments`]).
+struct BatchDocument {
+    /// Its [`vectorcraft_engine::DocState::uid`]; `None` for one that a step opened.
+    uid: Option<u64>,
+    front: bool,
+}
+
+/// The open documents as the steps of a batch leave them.
+struct BatchDocuments {
+    /// In tab order. `None` once a step moved or closed one while `more` is set: their order is not known then.
+    open: Option<Vec<BatchDocument>>,
+    /// Whether a step may have opened documents that `open` does not list, in tabs after those it does.
+    more: bool,
+}
+
+impl BatchDocuments {
+    /// The documents `uids`, in tab order, with the one in tab `front` in front.
+    fn new(uids: impl IntoIterator<Item = u64>, front: Option<usize>) -> Self {
+        let open = uids.into_iter().enumerate().map(|(i, uid)| BatchDocument { uid: Some(uid), front: Some(i) == front });
+        Self { open: Some(open.collect()), more: false }
+    }
+
+    /// Whether the document `uid` is in front, or can be when the one in front is not known.
+    fn may_be_front(&self, uid: u64) -> bool {
+        let Some(open) = &self.open else { return true };
+        open.iter().find(|doc| doc.front).map_or(self.more, |doc| doc.uid == Some(uid))
+    }
+
+    /// Follows `step`. Returns whether it is a command that opens, closes, moves or shows a document, which leaves the
+    /// selection of the others as it is.
+    fn follow(&mut self, step: &Value) -> bool {
+        /// Puts the document in tab `index` in front, or with `None` one that is not in `open`.
+        fn bring_front(open: &mut Vec<BatchDocument>, index: Option<usize>) {
+            for (i, doc) in open.iter_mut().enumerate() {
+                doc.front = Some(i) == index;
+            }
+            if index.is_none_or(|index| index >= open.len()) {
+                open.push(BatchDocument { uid: None, front: true });
+            }
+        }
+
+        let index = |key: &str| step["params"][key].as_u64().map(|i| usize::try_from(i).unwrap_or(usize::MAX));
+        // While the order is not known, the steps change an empty list that is dropped.
+        let mut unknown = Vec::new();
+        let open = self.open.as_mut().unwrap_or(&mut unknown);
+        let given_or_front =
+            |open: &[BatchDocument], key: &str| index(key).or_else(|| open.iter().position(|doc| doc.front)).filter(|i| *i < open.len());
+        match step["command"].as_str().unwrap_or_default() {
+            "document.activate" => {
+                if let Some(index) = index("index") {
+                    bring_front(open, Some(index));
+                }
+            }
+            "document.move" | "file.close" if self.more => self.open = None,
+            "document.move" => {
+                if let (Some(from), Some(to)) = (given_or_front(open, "from"), index("to")) {
+                    let doc = open.remove(from);
+                    open.insert(to.min(open.len()), doc);
+                }
+            }
+            "file.close" => {
+                if let Some(at) = given_or_front(open, "index")
+                    && open.remove(at).front
+                    && let Some(last) = open.len().checked_sub(1)
+                {
+                    bring_front(open, Some(at.min(last)));
+                }
+            }
+            "file.closeAll" => *self = Self::new([], None),
+            "file.new"
+            | "document.open"
+            | "file.newFromTemplate"
+            | "file.newProfiles.edit"
+            | "edit.newDocumentFromState"
+            | "document.importFontOutlines" => bring_front(open, None),
+            // These show the document when it is open already, or open each one that was recovered.
+            "library.editGraphic" | "library.editText" | "stroke.arrowheads.edit" | "threeD.bevels.edit" | "file.recovery.restore" => {
+                for doc in open {
+                    doc.front = false;
+                }
+                self.more = true;
+            }
+            // It brings the document that was in front back.
+            "addon.document.batchTraceFolder" => {}
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The picks of the Tabs panel, the recovered and the pending one, whose text loses all its stops in the
+/// `command.batch` with `params`. A later step can make the same list again, so the list after the batch can
+/// equal the one before it.
+pub(crate) fn picks_batch_clears(app: &VectorcraftApp, params: &Value) -> ClearedPicks {
+    let steps = params["commands"].as_array().filter(|_| params["discard"] != true).map_or(&[][..], Vec::as_slice);
+    let clears = |pick: &PositionPick| steps_clear_pick(app, steps, pick);
+    ClearedPicks { recovered: app.ui.tabs_panel.recovered_pick.as_ref().is_some_and(clears), pending: pending_pick(app).as_ref().is_some_and(clears) }
+}
+
+/// Whether one of the batch's `steps` clears all the stops of the text that holds `pick`, or sets an empty list there,
+/// in its own document: another document can have an object with the same id. A step that names no object clears the
+/// stops of the selection, so it counts only while the steps before it in that document are tab commands, which leave
+/// the selection as it is. A step for a range of the text, or for a group that holds it, does not count.
+fn steps_clear_pick(app: &VectorcraftApp, steps: &[Value], pick: &PositionPick) -> bool {
+    let owner = pick.target.paragraph.node;
+    let Some((uid, _)) = pick.target.paragraph.document else { return false };
+    let mut documents = BatchDocuments::new(app.session.documents().iter().map(|st| st.uid), app.session.active_index());
+    let mut selected = app.session.documents().iter().any(|st| st.uid == uid && st.selection.objects.contains(&owner));
+    steps.iter().any(|step| {
+        if documents.follow(step) || !documents.may_be_front(uid) {
+            return false;
+        }
+        let given = &step["params"];
+        let empties =
+            step["command"] == "text.tabs.clear" || step["command"] == "text.tabs.set" && given["stops"].as_array().is_some_and(Vec::is_empty);
+        let clears = empties && given["start"].is_null() && given["end"].is_null() && given[TYPE_SELECTION] != true;
+        selected &= step["command"].as_str().is_some_and(|id| id.starts_with("text.tabs."));
+        let names = |id: &Value| id.as_u64() == Some(owner.0);
+        clears
+            && match (&given["ids"], &given["id"]) {
+                (Value::Null, Value::Null) => selected,
+                (Value::Null, id) => names(id),
+                (ids, _) => ids.as_array().is_some_and(|ids| ids.iter().any(names)),
+            }
+    })
+}
+
+/// Drop those of the recovered pick and the pick of an X edit whose preview is kept that `cleared` names.
+pub(crate) fn retire_picks(app: &mut VectorcraftApp, cleared: ClearedPicks) {
+    if cleared.recovered {
+        let text = app.ui.tabs_panel.recovered_pick.as_ref().and_then(|pick| pick.target.paragraph.committed_text(app));
+        let among = text.map(TextObject::paragraph_count);
+        app.ui.tabs_panel.retire_recovered_pick(among);
+    }
+    if cleared.pending
+        && pending_pick(app).is_some()
+        && let Some(edit) = &mut app.ui.tabs_panel.edit
+    {
+        edit.at = None;
+    }
+}
+
+/// The stop that an X edit moved, once the edit's preview is kept and until the panel ends the edit.
+fn pending_pick(app: &VectorcraftApp) -> Option<PositionPick> {
+    let edit = app.ui.tabs_panel.edit.as_ref()?;
+    let open = app.edit_previews.get(&edit.id).filter(|open| !crate::edits::is_open(open, app))?;
+    if app.session.active().is_none_or(|st| open.was_canceled(st)) {
+        return None;
+    }
+    Some(PositionPick { at: edit.at?, target: edit.shown_target, stops: edit.shown.tabs.clone() })
 }
 
 /// What the X field's next value moves, with the Type tool's typing kept first. `None` with no text,
@@ -1165,7 +1379,8 @@ fn committed_position_pick(app: &VectorcraftApp, edit: &PositionEdit, preview: &
     let (node, text, paragraph) = stop_paragraph_in(doc, selection, editing)?;
     let stops = &text.para_at(paragraph).tabs;
     let target = stop_target(app, node.id, paragraph);
-    let same_paragraph = target.paragraph == edit.shown_target.paragraph && target.history_restores == edit.shown_target.history_restores;
+    // [`retire_replaced_pick`] took the index out where a command replaced the committed stops, an Undo among them.
+    let same_paragraph = target.paragraph == edit.shown_target.paragraph;
     (same_paragraph && *stops == edit.shown.tabs && at < stops.len()).then(|| PositionPick { at, target, stops: stops.clone() })
 }
 

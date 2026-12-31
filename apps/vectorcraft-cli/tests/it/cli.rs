@@ -17,8 +17,23 @@ fn empty_dir(dir: std::path::PathBuf) -> std::path::PathBuf {
     dir
 }
 
-/// `run` and `mcp --headless` refuse `plugin.install` with this param unless the process was started
-/// with `--allow-plugin-grants`.
+/// `--version` prints one line with the version the build script picked: the package version unless
+/// this is a Nightly build.
+#[test]
+fn version_is_the_one_of_the_build() {
+    let version = env!("VECTORCRAFT_BUILT_VERSION");
+    if !version.contains("-nightly.") {
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    }
+    for flag in ["--version", "-V"] {
+        let out = Command::new(crate::bin()).arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("vectorcraft-cli {version}\n"), "{flag}");
+    }
+}
+
+/// `run` refuses `plugin.install` with this param unless the process was started with
+/// `--allow-plugin-grants`, and `mcp` always does.
 fn approval_param_needs_the_start_up_flag(key: &str, value: Value) {
     let module = vectorcraft_format::base64_encode(include_bytes!("../../../../crates/plugins/tests/fixtures/desaturate.wasm"));
     let steps = tmp(&format!("{key}.json"));
@@ -40,55 +55,43 @@ fn approval_param_needs_the_start_up_flag(key: &str, value: Value) {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
     let mcp_config = empty_dir(std::env::temp_dir().join(format!("vectorcraft-cli-test-mcp-{key}-{}", std::process::id())));
-    let mcp_install = |extra: &[&str]| -> Value {
-        let mut child = Command::new(crate::bin())
-            .env("VECTORCRAFT_CONFIG_DIR", &mcp_config)
-            .args(["mcp", "--headless"])
-            .args(extra)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        {
-            let mut stdin = child.stdin.take().unwrap();
-            let params = json!({"dataBase64": module, key: value});
-            for m in [
-                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}),
-                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"plugin.install","params":params}}}),
-            ] {
-                writeln!(stdin, "{m}").unwrap();
-            }
+    let mut child = crate::headless_mcp(&mcp_config)
+        .env("VECTORCRAFT_CONFIG_DIR", &mcp_config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let params = json!({"dataBase64": module, key: value});
+        for m in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"plugin.install","params":params}}}),
+        ] {
+            writeln!(stdin, "{m}").unwrap();
         }
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        let replies: Vec<Value> = String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        replies.into_iter().find(|r| r["id"] == 2).unwrap()["result"].take()
-    };
-    let refused = mcp_install(&[]);
-    assert_eq!(refused["isError"], true, "without the flag: {refused}");
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let replies: Vec<Value> = String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let refused = replies.into_iter().find(|r| r["id"] == 2).unwrap()["result"].take();
+    assert_eq!(refused["isError"], true, "{refused}");
     assert!(refused["content"][0]["text"].as_str().unwrap().contains("--allow-plugin-grants"), "{refused}");
-    let accepted = mcp_install(&["--allow-plugin-grants"]);
-    assert_eq!(accepted["isError"], false, "with the flag: {accepted}");
 }
 
-/// `run` and `mcp --headless` refuse `plugin.install`'s `grant` and `allowHeavy` unless the process was
-/// started with `--allow-plugin-grants`, which `mcp` won't take with `--connect` or the automation roots.
+/// `run` refuses `plugin.install`'s `grant` and `allowHeavy` unless the process was started with
+/// `--allow-plugin-grants`, which `mcp` never takes.
 #[test]
 fn plugin_grants_need_the_start_up_flag() {
     approval_param_needs_the_start_up_flag("grant", json!(["doc.read"]));
     approval_param_needs_the_start_up_flag("allowHeavy", json!(true));
 
-    let out = Command::new(crate::bin()).args(["mcp", "--allow-plugin-grants", "--connect", "127.0.0.1:1"]).output().unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-plugin-grants applies to the headless server"));
-    let root = std::env::temp_dir();
-    for flag in ["--automation-read-root", "--automation-write-root"] {
-        let out =
-            Command::new(crate::bin()).args(["mcp", "--allow-plugin-grants", flag, root.to_str().unwrap()]).stdin(Stdio::null()).output().unwrap();
-        assert!(!out.status.success(), "{flag}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-plugin-grants can't be used with"), "{flag}");
+    for mode in [&["--connect", "127.0.0.1:1"][..], &["--headless"], &[]] {
+        let out = Command::new(crate::bin()).args(["mcp", "--allow-plugin-grants"]).args(mode).stdin(Stdio::null()).output().unwrap();
+        assert!(!out.status.success(), "{mode:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-plugin-grants can't be used with mcp"), "{mode:?}");
     }
     let usage = Command::new(crate::bin()).arg("help").output().unwrap();
     assert!(String::from_utf8_lossy(&usage.stdout).contains("--allow-plugin-grants lets plugin.install's grant and allowHeavy take effect"));
@@ -275,6 +278,14 @@ fn run_refuses_malformed_commands_naming_the_step() {
     bad("params-array.json", br#"[{"command":"select.all","params":[1]}]"#, &["`params` of select.all must be a JSON object"]);
     bad("typo.json", br#"[{"command":"select.all","param":{}}]"#, &["unknown key `param`"]);
     bad("broken.json", b"[{\"command\":", &["--commands", "broken.json"]);
+    // JSON has no number that is not finite, and one too large for a double is refused.
+    bad("huge-number.json", br#"[{"command":"shape.rectangle","params":{"x":1e999}}]"#, &["huge-number.json", "number out of range"]);
+    bad("nan.json", br#"[{"command":"shape.rectangle","params":{"x":NaN}}]"#, &["nan.json", "expected value"]);
+    for params in [r#"{"x":1e999}"#, r#"{"x":NaN}"#] {
+        let (e, printed) = fails(&["run", "--cmd", "shape.rectangle", "--params", params]);
+        assert!(e.contains(&format!("--params {params}")), "{e}");
+        assert_eq!(printed, 0, "{params}: nothing runs");
+    }
     bad("lines.jsonl", b"{\"command\":\"select.all\"}\n\n{oops}\n", &["step 2 (line 3)"]);
     bad("line-array.jsonl", b"{\"command\":\"select.all\"}\n[1]\n", &["step 2 (line 2)"]);
     bad("latin1.json", b"[{\"command\":\"select.all\",\"params\":{\"name\":\"\xe9\"}}]", &["not UTF-8"]);
@@ -362,8 +373,7 @@ fn help_as_an_option_value_goes_to_the_option() {
 
 #[test]
 fn mcp_headless_over_stdio() {
-    let mut child =
-        Command::new(crate::bin()).args(["mcp", "--headless"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut child = crate::headless_mcp(&std::env::temp_dir()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     {
         let mut stdin = child.stdin.take().unwrap();
         for m in [
@@ -396,7 +406,14 @@ fn safe_mode_mcp_does_not_connect_to_a_running_app() {
     // Something listening on the default address, as a running app does; a running app or another
     // program already holding it serves as well.
     let _app = std::net::TcpListener::bind(vectorcraft_mcp::DEFAULT_ADDR);
-    let out = Command::new(crate::bin()).args(["--safe-mode", "mcp"]).env("VECTORCRAFT_NO_PREFS", "1").stdin(Stdio::null()).output().unwrap();
+    let root = std::env::temp_dir();
+    let out = Command::new(crate::bin())
+        .args(["--safe-mode", "mcp"])
+        .args(crate::roots(&root))
+        .env("VECTORCRAFT_NO_PREFS", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success() && err.contains("MCP server on stdio (headless)"), "{err}");
 }
@@ -434,7 +451,7 @@ fn mcp_automation_roots_take_several_folders() {
     let dir = |d: &str| base.join(d).to_string_lossy().into_owned();
     let file = |d: &str, f: &str| base.join(d).join(f).to_string_lossy().into_owned();
     let mut child = Command::new(crate::bin())
-        .args(["mcp", "--automation-read-root", &dir("in"), &format!("--automation-read-root={}", dir("in2"))])
+        .args(["mcp", "--headless", "--automation-read-root", &dir("in"), &format!("--automation-read-root={}", dir("in2"))])
         .args(["--automation-write-root", &dir("out"), "--automation-write-root", &dir("out2")])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -488,20 +505,22 @@ fn automation_roots(base: &std::path::Path) {
     }
     let dir = |d: &str| base.join(d).to_string_lossy().into_owned();
     let fails = |args: &[&str], why: &str| {
-        let out = Command::new(crate::bin()).args(args).stdin(Stdio::null()).output().unwrap();
+        let out = Command::new(crate::bin()).args(args).env("VECTORCRAFT_NO_PREFS", "1").stdin(Stdio::null()).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && err.contains(why), "{args:?}: {err}");
     };
-    fails(&["mcp", "--automation-read-root", &dir("missing")], "cannot open the automation read root");
-    fails(&["mcp", "--automation-read-root", &dir("in"), "--automation-read-root", &dir("missing")], "cannot open the automation read root");
+    let out = format!("--automation-write-root={}", dir("out"));
+    fails(&["mcp", "--automation-read-root", &dir("missing"), &out], "cannot open the automation read root");
+    fails(&["mcp", "--automation-read-root", &dir("in"), "--automation-read-root", &dir("missing"), &out], "cannot open the automation read root");
     fails(&["mcp", "--automation-write-root"], "needs a folder");
-    fails(
-        &["mcp", "--connect", "127.0.0.1:1", &format!("--automation-write-root={}", dir("out"))],
-        "a running app enforces its own roots: start it with `vectorcraft --control <port>",
-    );
+    fails(&["mcp", "--connect", "127.0.0.1:1", &out], "--automation-read-root is missing");
+    // The example names this program, and both folders.
+    for part in [&format!("vectorcraft-cli{}", std::env::consts::EXE_SUFFIX), " mcp --automation-read-root ", " --automation-write-root "] {
+        fails(&["mcp"], part);
+    }
 
     let mut child = Command::new(crate::bin())
-        .args(["mcp", "--automation-read-root", &dir("in"), &format!("--automation-write-root={}", dir("out"))])
+        .args(["mcp", "--headless", "--automation-read-root", &dir("in"), &out])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -560,8 +579,7 @@ fn automation_roots(base: &std::path::Path) {
 #[test]
 fn mcp_protocol_over_stdio() {
     use std::io::{BufRead, BufReader};
-    let mut child =
-        Command::new(crate::bin()).args(["mcp", "--headless"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = crate::headless_mcp(&std::env::temp_dir()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut notes = vec![];
@@ -819,7 +837,7 @@ fn run_in(config: &std::path::Path, steps: &[(&str, Value)]) -> Vec<Value> {
     String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["result"].clone()).collect()
 }
 
-/// `run`, `mcp --headless` and an `mcp` server confined to folders start a document never set up on the paper of the
+/// `run`, `mcp --headless` and plain `mcp` without a window start a document never set up on the paper of the
 /// system's region. Linux takes the region from `LC_ALL`; macOS and Windows from the system's settings, which this
 /// process reads too.
 #[test]
@@ -843,8 +861,10 @@ fn headless_sessions_print_on_the_paper_of_the_systems_region() {
     assert_eq!(serde_json::from_str::<Value>(&last).unwrap()["result"]["settings"]["media"], paper, "run: {last}");
 
     let root = dir.to_string_lossy().into_owned();
-    for args in [&["mcp", "--headless"][..], &["mcp", "--automation-read-root", &root, "--automation-write-root", &root]] {
-        let mut child = command(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    // The settings folder is empty, so agents may not use a window, and plain `mcp` runs without one.
+    for mode in [&["--headless"][..], &[]] {
+        let args = [&["mcp", "--automation-read-root", &root, "--automation-write-root", &root][..], mode].concat();
+        let mut child = command(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let call =
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"print.setup","params":{}}}});
         writeln!(child.stdin.take().unwrap(), "{call}").unwrap();
@@ -959,6 +979,8 @@ fn mcp_when_closed_and_the_deprecated_connect() {
     fails(&["mcp", "--when-closed", "later"], "--when-closed must be launch, headless or error");
     fails(&["mcp", "--when-closed", "launch", "--headless"], "--when-closed is for the open window");
     fails(&["mcp", "--when-closed=error", "--connect", "127.0.0.1:1"], "--when-closed is for the open window");
-    let err = fails(&["mcp", "--connect", "127.0.0.1:1"], "--connect is deprecated");
+    let root = std::env::temp_dir().to_string_lossy().into_owned();
+    let connect = ["mcp", "--connect", "127.0.0.1:1", "--automation-read-root", &root, "--automation-write-root", &root];
+    let err = fails(&connect, "--connect is deprecated");
     assert!(err.contains("cannot connect") || err.contains("no control token"), "{err}");
 }

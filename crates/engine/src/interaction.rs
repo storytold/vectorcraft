@@ -17,6 +17,19 @@ pub const OFF_DRAWING_AREA_ERR: &str = "Objects cannot be moved completely outsi
 /// Error returned when an artboard edit would move an on-canvas artboard outside the drawing area.
 pub const ARTBOARD_OFF_DRAWING_AREA_ERR: &str = "Artboards cannot be moved outside the drawing area; the result would exceed the canvas";
 
+/// The centers that [`crate::Session::box_centers`] measured, with all it measured them by.
+#[derive(Clone, Debug)]
+pub(crate) struct OwnCenters {
+    pub(crate) doc: std::sync::Weak<Document>,
+    pub(crate) ids: Vec<NodeId>,
+    pub(crate) drawn: bool,
+    pub(crate) measure: vectorcraft_render::effects::preview::Measure,
+    pub(crate) square: bool,
+    /// The [`vectorcraft_doc::stroke_geometry::trim_key`] the strokes were measured with.
+    pub(crate) trim: u64,
+    pub(crate) centers: Vec<(NodeId, craft_geom::Point)>,
+}
+
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
 pub struct Interaction {
@@ -31,6 +44,9 @@ pub struct Interaction {
     pub(crate) effect: Option<&'static str>,
     /// Whether the current preview should keep its plain step label.
     pub(crate) suppress_subject: bool,
+    /// The last centers measured on the baseline, which later previews of the same objects take, so a drag
+    /// measures them once.
+    pub(crate) own_centers: Arc<std::sync::Mutex<Option<OwnCenters>>>,
     pub doc: Arc<Document>,
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
@@ -145,6 +161,9 @@ pub struct Interaction {
     /// one to, the plane: the plane goes back to its place once the drag is committed, if it still
     /// holds this point. An inference made during the interaction starts a new hold and clears it.
     pub(crate) plane_placed: Option<[f64; 3]>,
+    /// The Caps Lock state ([`crate::Session::caps_lock`]) before a preview changed it, which a cancel puts
+    /// back. A `view.capsLock` call outside a preview keeps its state and clears this.
+    pub(crate) caps_lock: Option<bool>,
     /// The last Repeater made, changed or released by a preview or a command run directly in this
     /// interaction, or else the session's last Repeater once another command in it (a scale)
     /// changed it. Its settings are available within the interaction and are remembered for the

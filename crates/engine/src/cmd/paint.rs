@@ -2441,6 +2441,42 @@ fn opacity_points(s: &mut Session, p: &Value, ids: &[NodeId], takes: bool, cmd: 
     Ok(points)
 }
 
+/// Checks the `meshPoints` in the params `p` of `cmd`, which paints the selection with [`paint_selection`], before the
+/// command changes anything. They go with a solid color for the fill (`fills_with_color`) and name points of the selected
+/// gradient meshes. A replay leaves out those it does not find.
+pub(crate) fn check_selection_mesh_points(s: &Session, p: &Value, fills_with_color: bool, cmd: &str) -> Result<()> {
+    let Some(list) = super::given(p, "meshPoints") else { return Ok(()) };
+    let points = list.as_array().ok_or_else(|| bad(cmd, "`meshPoints` must be a list of {id, points}"))?;
+    if points.is_empty() || s.replaying() {
+        return Ok(());
+    }
+    if !fills_with_color {
+        return Err(bad(cmd, "`meshPoints` goes with a solid color for the fill"));
+    }
+    let q = json!({ "meshPoints": list });
+    let defaults = switch_or(p, "defaultsOnly", false, cmd)? || s.tool_paints(false);
+    check_mesh_point_targets(s, &q, defaults, true, cmd)?;
+    let item = item_target(s, &q, cmd)?.of_kind(s, true);
+    let ids = super::graph::paint_targets(&s.doc()?.doc, &item.targets_for(s, &q, true)?);
+    listed_mesh_points(s, &q, &ids, item == ItemTarget::Top, cmd).map(drop)
+}
+
+/// Runs `set`, `paint.setFill` or `paint.setStroke`, with `params` on the selection (with `only`, on the defaults alone) as
+/// a part of the running command, whose own params are `p`. A fill goes to the gradient mesh points `p` lists in
+/// `meshPoints`, else to the picked ones, and the command's journal entry records them for a replay.
+pub(crate) fn paint_selection(s: &mut Session, p: &Value, set: &str, mut params: Value, only: bool) -> Result<()> {
+    if set == "paint.setFill"
+        && let Some(points) = super::given(p, "meshPoints")
+    {
+        params["meshPoints"] = points.clone();
+    }
+    let (_, mut noted) = s.execute_step(set, &with_defaults_only(params, only))?;
+    if let Some(points) = noted.get_mut("meshPoints") {
+        s.note_journal("meshPoints", points.take());
+    }
+    Ok(())
+}
+
 /// The paints of the picked points of `n` (see [`picked_mesh_points`]) when it is a gradient mesh
 /// among `points`, in the order they were picked; empty otherwise.
 fn picked_paints(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<Paint> {
@@ -2717,7 +2753,7 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
                 for (ids, look) in [(faces, &face), (edges, &edge)] {
                     for id in ids {
                         if let Some(n) = d.node_mut(*id) {
-                            n.appearance = look.clone().into();
+                            n.replace_look(look.clone());
                         }
                     }
                 }
@@ -2729,14 +2765,17 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
                     NodeKind::Text(t) => {
                         for r in &mut t.runs {
                             r.style.fill = black.clone();
+                            r.style.fill_opacity = 1.0;
                             r.style.stroke = Paint::None;
+                            r.style.stroke_opacity = 1.0;
                         }
                     }
                     _ => {
-                        n.appearance = match &style {
-                            Some(g) => g.appearance_on(n).into_owned().into(),
-                            None => basic.clone().into(),
-                        }
+                        let look = match &style {
+                            Some(g) => g.appearance_on(n).into_owned(),
+                            None => basic.clone(),
+                        };
+                        n.replace_look(look);
                     }
                 }
             }
@@ -2746,7 +2785,9 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
             // stays.
             let labels = super::graph::capture_label_styles(d, &ids, &|st| {
                 st.fill = black.clone();
+                st.fill_opacity = 1.0;
                 st.stroke = Paint::None;
+                st.stroke_opacity = 1.0;
             });
             let lines = super::graph::capture_line_fill_stroke_rows(d, &ids);
             Ok(super::appearance::count_changed(d, &before, &ids) + parts_changed + usize::from(kept || labels || lines))

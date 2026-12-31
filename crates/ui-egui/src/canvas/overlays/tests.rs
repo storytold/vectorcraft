@@ -516,21 +516,16 @@ fn the_text_caret_blinks_and_starts_over_when_it_moves() {
     assert!(!frames.show(&moved, 2).is_empty(), "an edit turns it on where it is");
 }
 
-/// Every caret among the hidden text of an overflowing frame has the same place. A move from one to another starts the
-/// blink over too.
+/// A move to another offset of the text starts the blink over too where both offsets have the same place.
 #[test]
-fn the_blink_starts_over_for_a_move_among_hidden_text() {
-    let text = "one two three four five six seven eight nine ten";
-    let params = serde_json::json!({"x": 20, "y": 80, "text": text, "size": 20, "area": {"width": 80, "height": 30}});
-    let place = |marks: &[Overlay]| match marks {
-        [Overlay::TextCaret { a, b, .. }] => (*a, *b),
-        other => panic!("one caret: {other:?}"),
-    };
-    let (before, after) = (caret_marks(&params, text.len() - 2), caret_marks(&params, text.len() - 1));
-    assert_eq!(place(&before), place(&after), "setup: both carets are in hidden text");
+fn the_blink_starts_over_for_a_move_between_offsets_at_one_place() {
+    let caret = |at| [Overlay::TextCaret { a: Point::new(20.0, 80.0), b: Point::new(20.0, 100.0), dashed: false, at }];
+    let (before, after) = (caret(3), caret(4));
     let mut frames = MarkFrames::new();
+    let shown = frames.show(&before, 1);
+    assert!(!shown.is_empty(), "the caret is on before the move");
     frames.turn_off(&before, 1);
-    assert!(!frames.show(&after, 1).is_empty(), "the move turns the caret on");
+    assert_eq!(frames.show(&after, 1), shown, "the move turns the caret on");
 }
 
 /// While the keys go to another window or to another control, or with motion off, the caret stays on and asks for no

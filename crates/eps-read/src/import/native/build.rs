@@ -11,9 +11,9 @@ use super::plan::{
     FlowedPathMatches, StoryReads, TypeNotes, blank_frame, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling,
 };
 use super::slots::{
-    Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SHOWN_NOT_ON_PAGE, SlotInfo,
-    TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, fill_slots, hidden_art_note, left_out_art_note, letters, see_through,
-    text_objects, words,
+    Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_LINE_WORK, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, OutOfWork,
+    SHOWN_NOT_ON_PAGE, SlotInfo, TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, fill_slots, hidden_art_note, left_out_art_note,
+    letters, see_through, text_objects, words,
 };
 use super::stored_wrap::{TOO_MUCH_WRAPPED, any_wraps, lay_out_again, made_of, wrap_stored_art};
 use super::symbol_type::{
@@ -882,8 +882,15 @@ pub(super) fn build_weighing(
     read.notes.add_to(&mut notes);
     // The page's type that shows outside placed files and visible symbol instances' type.
     let own = (!outlined).then_some(|| without_instance_type(outside_placed_files(&shown, &doc, &placed_elsewhere), instances.shown()));
-    let (mut content, reflow, flowed_paths) =
-        slot_content(&infos, &stories, (template, to_doc), own, ([&shown, &hidden], &instances, symbols_own_size), &mut notes, made)?;
+    let (mut content, reflow, flowed_paths) = slot_content(
+        &infos,
+        (&stories, made),
+        (template, to_doc),
+        own,
+        ([&shown, &hidden], &instances, symbols_own_size),
+        &mut notes,
+        MAX_LINE_WORK,
+    )?;
     *page_inks |= content.iter().any(|c| matches!(c, Content::Page(parts) if !parts.is_empty()));
     // Where the symbols' instances draw the page's type and no layer slot shows any, the page's type is
     // all laid out again too (`symbol_shown` is empty while a layer slot shows type).
@@ -3957,6 +3964,9 @@ fn reid_page_art_masks(doc: &mut Document, source: &Node) -> Node {
 /// file's editing data.
 type PageType<'a> = ([&'a [Vec<Arc<Node>>]; 2], &'a InstanceType, bool);
 
+/// The fallback reason when matching page type to story lines runs out of work.
+const STORY_LINE_WORK_EXHAUSTED: &str = "it has too much type to match with its page";
+
 /// What goes into each of `infos`' slots, and whether the type is all made from the file's text
 /// document. When the text document makes the type of every text object that shows and outlines
 /// aren't requested, each slot takes its own made type. A shown text object of a blank story has no
@@ -3972,13 +3982,14 @@ type PageType<'a> = ([&'a [Vec<Arc<Node>>]; 2], &'a InstanceType, bool);
 /// drawn by a symbol instance, or if an unmade hidden slot could take an instance's hidden type.
 fn slot_content(
     infos: &[SlotInfo],
-    stories: &[Option<Arc<Story>>],
-    (template, to_doc): (Option<(f64, f64)>, Affine),
+    (stories, made): (&[Option<Arc<Story>>], Vec<Option<super::plan::Made>>),
+    placement: (Option<(f64, f64)>, Affine),
     own: Option<impl FnOnce() -> Result<Vec<Vec<Arc<Node>>>, &'static str>>,
     (mut pages, instances, own_data): PageType<'_>,
     notes: &mut Vec<String>,
-    made: Vec<Option<super::plan::Made>>,
+    line_work: usize,
 ) -> Result<(Vec<Content>, bool, FlowedPathMatches), String> {
+    let (template, to_doc) = placement;
     if own_data && !hidden_slot_unread(infos, stories, &made) {
         pages[1] = &[];
     }
@@ -4005,7 +4016,7 @@ fn slot_content(
     if shows_instance_type(pages[0], instances.shown())? {
         return Err(SYMBOL_TYPE_SHARED_PAGE.into());
     }
-    let mut content = plan(infos, stories, made, template, to_doc, pages, notes);
+    let mut content = plan(infos, stories, made, placement, pages, notes, line_work).map_err(|OutOfWork| STORY_LINE_WORK_EXHAUSTED.to_string())?;
     settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
     Ok((content, false, vec![]))
 }
@@ -6214,6 +6225,34 @@ mod candidate_tests {
     use vectorcraft_doc::ImageObject;
     use vectorcraft_doc::pattern::pattern_paint;
     use vectorcraft_doc::swatches::swatch_scans;
+
+    #[test]
+    fn exhausted_story_line_work_leaves_the_file_to_its_page() {
+        use crate::import::tests_native::{native_with_text, unsplit_text_document};
+        let data = native_with_text("", &unsplit_text_document(&[("A\r", 0, (8200.0, 8200.0), (0.0, 0.0), 0.0)]));
+        let story = Texts::read(data.as_bytes()).unwrap().story(0).map(Arc::new).unwrap();
+        let template = (50.0, 50.0);
+        let lines = story.line_starts(template);
+        let [(_, (x, y))] = lines.as_slice() else { panic!("expected one story line") };
+        let text = TextObject::point(craft_geom::Point::new(*x, *y), "A", vectorcraft_doc::CharStyle::default());
+        let shown = [vec![Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(text))))]];
+        let infos = [SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None, key: false }];
+        let stories = [Some(story)];
+        let read = |work| {
+            slot_content(
+                &infos,
+                (&stories, vec![None]),
+                (Some(template), Affine::IDENTITY),
+                None::<fn() -> Result<Vec<Vec<Arc<Node>>>, &'static str>>,
+                ([&shown, &[]], &InstanceType::default(), false),
+                &mut vec![],
+                work,
+            )
+        };
+        // One window lookup, one line, and one byte from each string.
+        assert!(read(4).is_ok());
+        assert_eq!(read(3).err().as_deref(), Some(STORY_LINE_WORK_EXHAUSTED));
+    }
 
     /// A fill-only open page path draws the frame it lies on also when one of the two has handles past
     /// its ends, which its fill does not draw.
