@@ -49,7 +49,7 @@ END_SECONDS = 10
 REPLY_SECONDS = 90
 NOT_RUN = "timeout: not run"
 # What a program needs from its surroundings. Everything else stays out of the app's environment.
-KEPT = {"PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "TMP", "TEMP", "LD_LIBRARY_PATH", "XDG_DATA_DIRS",
+KEPT = {"APPIMAGE_EXTRACT_AND_RUN", "PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "TMP", "TEMP", "LD_LIBRARY_PATH", "XDG_DATA_DIRS",
         "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "USERNAME", "USERDOMAIN",
         "COMPUTERNAME", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
         "PROGRAMFILES(X86)", "COMMONPROGRAMFILES", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"}
@@ -226,7 +226,8 @@ def display(folder, env):
             number = numbers.readline().strip() if ready else ""
         if not number:
             raise Failed("Xvfb did not start:\n" + tail(folder / "xvfb.log"))
-        env.update(DISPLAY=f":{number}", XDG_RUNTIME_DIR=str(runtime), LIBGL_ALWAYS_SOFTWARE="1")
+        # An AppImage that is extracted to run leaves its files in TMPDIR.
+        env.update(DISPLAY=f":{number}", XDG_RUNTIME_DIR=str(runtime), TMPDIR=str(folder), LIBGL_ALWAYS_SOFTWARE="1")
         yield
     finally:
         stop(server)

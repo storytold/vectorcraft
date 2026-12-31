@@ -118,8 +118,8 @@ and the exit code and shows the end of the app's output. Signing secrets are not
   packaging fails. A start that a graphics adapter fails counts as ended, because the app then
   starts again as another process.
 - macOS: the check starts the signed `VectorCraft.app`. An Intel build on an Apple silicon Mac needs Rosetta.
-- Linux: the check starts the program of the deb, rpm and tar.gz, and the AppImage's `AppRun`, on an
-  Xvfb display with software rendering. The check is skipped with a warning if Xvfb or any of
+- Linux: the check starts the program of the deb, rpm and tar.gz, and then the AppImage in its
+  extract-and-run mode, on an Xvfb display with Mesa's software OpenGL. The check is skipped with a warning if Xvfb or any of
   `libX11-xcb.so.1`, `libXcursor.so.1`, `libXi.so.6`, and `libxkbcommon-x11.so.0` is missing.
   Xvfb also runs with a filtered environment that excludes signing secrets.
 

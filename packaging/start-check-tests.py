@@ -157,7 +157,7 @@ class StartCheck(unittest.TestCase):
                 '{ echo "unexpected environment variable" >&2; exit 1; }\n'
                 f'echo $$ > "{self.folder}/pid"\neval "echo 7 >&$2"\nexec sleep 600\n')
             xvfb.chmod(0o755)
-            expected = dict(env, DISPLAY=":7", XDG_RUNTIME_DIR=str(self.folder / "runtime"), LIBGL_ALWAYS_SOFTWARE="1")
+            expected = dict(env, DISPLAY=":7", XDG_RUNTIME_DIR=str(self.folder / "runtime"), TMPDIR=str(self.folder), LIBGL_ALWAYS_SOFTWARE="1")
             with DISPLAY(self.folder, env):
                 self.assertEqual(env, expected)
                 pid = int((self.folder / "pid").read_text())

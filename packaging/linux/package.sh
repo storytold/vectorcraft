@@ -359,7 +359,7 @@ fi
 # Start the app with saved settings. A nightly build has no control channel to open the document over.
 if [[ -z "${CROSS_TARGET:-}" && "$IS_NIGHTLY" = 0 ]]; then
   python3 "$ROOT/packaging/start-check.py" "$STAGE/usr/bin/vectorcraft"
-  if has appimage; then python3 "$ROOT/packaging/start-check.py" "$APPDIR/AppRun"; fi
+  if has appimage; then APPIMAGE_EXTRACT_AND_RUN=1 python3 "$ROOT/packaging/start-check.py" "$OUT"; fi
 fi
 echo "==> done"
 ls -lh "$DIST"
