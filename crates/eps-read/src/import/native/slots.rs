@@ -37,21 +37,19 @@ pub(super) const DREW_DIFFERENTLY: &str = "objects that drew differently from th
 pub(super) const SHOWN_NOT_ON_PAGE: &str =
     "objects that the file's own page doesn't draw came in shown, as the file doesn't say whether they are hidden";
 
-/// What every note of something left out for one of VectorCraft's limits says ([`is_loss`]).
-const PAST_LIMITS: &str = "past VectorCraft's limits were left out";
-
-/// What the notes of parts left out say before or after a count or a type ([`is_loss`]).
+/// What the notes of parts left out say before a count, a type or names ([`is_loss`]).
 const PARTS_LEFT_OUT: [&str; 4] = [
-    PAST_LIMITS,
+    SYMBOLS_LEFT_OUT,
     "art in a part of the file that VectorCraft doesn't know",
     "patterns in placed PDFs are left out",
     "spot inks of placed PDFs past the first",
 ];
 
-/// The other notes of the page's program, the text document, the symbols and the text frames that say
-/// something of the file is left out or opens changed ([`is_loss`]).
-const READER_LOSSES: [&str; 12] = [
+/// What the other notes of the page's program, the text document, the symbols and the text frames start with
+/// that say something of the file is left out or opens changed ([`is_loss`]).
+const READER_LOSSES: [&str; 13] = [
     ai::SWATCH_NAMES_SHORTENED,
+    ai::TYPE_PAINTS_LEFT_OUT,
     crate::symbol_guides::UNREAD,
     super::build::CLIPPING_FRAME_UNPAINTED,
     super::build::DEEP_FRAME_UNPAINTED,
@@ -75,8 +73,13 @@ const READER_LOSSES: [&str; 12] = [
 /// brushes left out or without some of their settings, the data of graphs that come in as plain art,
 /// variables, the spot inks or the full size of images, the included bytes of placed files that come in as
 /// links, or the page's type that no text object takes or may not take)?
-/// Writing the document over the file would lose it for good.
+/// Writing the document over the file would lose it for good. The words that tell are looked for where the notes
+/// have them, at their start or end: a name from the file, which notes give inside them, can have the same words.
 pub fn is_loss(note: &str) -> bool {
+    let mut own = note;
+    while let Some(rest) = own.strip_prefix(ai::IN_PLACED_EPS) {
+        own = rest;
+    }
     note.ends_with(TEXT_LEFT_OUT)
         || note.ends_with(TYPE_LEFT_OUT)
         || note.ends_with("they came in as the page's art")
@@ -85,7 +88,6 @@ pub fn is_loss(note: &str) -> bool {
         || crate::import::is_graphic_style_tile_loss(note)
         || ai::is_brush_loss(note)
         || [crate::import::GRAPHIC_STYLES_IN_PART, crate::import::GRAPHIC_STYLES_LEFT_OUT].iter().any(|n| note.starts_with(n))
-        || note.contains(SYMBOLS_LEFT_OUT)
         || note.ends_with(ai::TYPE_STYLE_UNREAD)
         || [ai::NESTED_MASK_LEFT_OUT, ai::PATHS_MASK_LEFT_OUT, ai::TYPE_MASK_LEFT_OUT, ai::PATH_EFFECTS_LEFT_OUT].iter().any(|n| note.ends_with(n))
         || note.ends_with(ai::PLACED_COPIES_LEFT_OUT)
@@ -96,7 +98,7 @@ pub fn is_loss(note: &str) -> bool {
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
         || note.ends_with(ai::APPEARANCE_LEFT_OUT)
         || note.ends_with(ai::FONT_NAMES_CUT)
-        || PARTS_LEFT_OUT.iter().chain(&READER_LOSSES).chain(&ai::READ_LOSSES).any(|n| note.contains(n))
+        || PARTS_LEFT_OUT.iter().chain(&READER_LOSSES).chain(&ai::READ_LOSSES).any(|n| own.starts_with(n))
         || crate::import::text::LOSSES.iter().any(|n| note.ends_with(n))
         || [ART_LEFT_OUT, SHOWN_ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, graphics::TOO_MUCH, graphics::NO_MEMORY_FOR_ART, graphics::FAR_AWAY]
             .iter()
@@ -1157,8 +1159,22 @@ mod tests {
         let unused: Vec<_> = NO_LOSS.iter().filter(|n| is_loss(n) || !notes.contains(**n)).collect();
         assert!(unused.is_empty(), "no such note, or a loss: {unused:#?}");
         // A reason after the note, or a placed file's name for it before, leaves it a loss.
-        for note in READER_LOSSES.iter().chain(&ai::READ_LOSSES) {
+        for note in PARTS_LEFT_OUT.iter().chain(&READER_LOSSES).chain(&ai::READ_LOSSES) {
             assert!(is_loss(&format!("{note} (it has too many objects)")) && is_loss(&format!("a placed EPS file: {note}")), "{note}");
+        }
+    }
+
+    /// A name from the file that has the words of a loss doesn't make the note that gives the name one.
+    #[test]
+    fn a_name_with_the_words_of_a_loss_is_none() {
+        for name in PARTS_LEFT_OUT.iter().chain(&READER_LOSSES).chain(&ai::READ_LOSSES) {
+            let odd =
+                format!("the name `{name}` isn't UTF-8 and was read as Mac Roman: if it looks wrong, open the file with another legacyNameEncoding");
+            let ink = format!("the file gives no process equivalent for the {name} ink: it shows as black");
+            let layer = format!("{SHOWN_NOT_ON_PAGE}: {name} (1)");
+            for note in [odd, ink, layer] {
+                assert!(!is_loss(&note) && !is_loss(&format!("a placed EPS file: {note}")), "{note}");
+            }
         }
     }
 

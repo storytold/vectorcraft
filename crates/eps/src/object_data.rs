@@ -11,15 +11,27 @@ pub(crate) const NOT_IN_EDITING_DATA: &str =
 /// The warning when a legacy `.ai` file leaves it out.
 pub(crate) const NOT_IN_LEGACY_FILES: &str = "notes, URLs, tags, fold angles, Show Center settings and other data of objects are left out";
 
-/// Does an object anywhere in `doc`'s art, or in the art of its brushes, keep data that the files are
-/// written without? The editing data holds the art of every symbol, pattern and brush.
+/// Does an object anywhere in `doc`'s art, in the art of its brushes or in the files placed in either keep
+/// data that the files are written without? The editing data holds the art of every symbol, pattern, brush
+/// and placed file.
 pub(crate) fn has_object_data(doc: &Document) -> bool {
-    let in_brushes = || {
-        let mut brushes = Document::new(1.0, 1.0);
-        StoredArt::read_all(doc).mount_as_stored(&mut brushes);
-        brushes.any_node(keeps_data)
-    };
-    doc.any_node(keeps_data) || in_brushes()
+    if doc.any_node(keeps_data) {
+        return true;
+    }
+    let mut whole = doc.clone();
+    StoredArt::read_all(doc).mount_as_stored(&mut whole);
+    // The files are mounted for this search alone. The symbols and patterns of theirs that show join the
+    // document's own.
+    let _reads = doc.nest_placed_reads();
+    let mounted = whole.with_placed_art();
+    mounted.any_node(keeps_data) || mounted.placed_art().iter().any(|(_, art)| holds_kept_data(art))
+}
+
+/// Does `art`, or an opacity mask in it, hold an object that keeps such data ([`keeps_data`])?
+fn holds_kept_data(art: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= keeps_data(n));
+    found
 }
 
 /// Does `n` itself keep data that the files are written without?

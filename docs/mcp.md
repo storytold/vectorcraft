@@ -17273,7 +17273,8 @@ read. It also holds for an `.ai` or EPS file that opens with a warning that art,
 fonts and other type settings past VectorCraft's limits, Kinsoku and Mojikumi sets, images, shadings, patterns, graphic
 styles and variables that can't be read, the data of a graph that opens as plain art, the spot inks or the full size of an image,
 or the rest of a file that was read up to an error. Not every warning needs `acknowledgeLoss`: it isn't needed when a text came in as several objects, or when text objects that the page doesn't draw,
-which are what is left of type turned to outlines, were left out. These are VectorCraft's own rules. For every format, `document.save`, `file.saveAs` and `file.saveCopy`
+which are what is left of type turned to outlines, were left out. Nor is it needed for a warning about the brush settings of an EPS file that is placed
+in the file and that VectorCraft can read, since the document keeps the bytes of that file. These are VectorCraft's own rules. For every format, `document.save`, `file.saveAs` and `file.saveCopy`
 stop needing it once they have replaced the file, and `file.revert` decides it again from what it reads. After Save As,
 the file the document was opened from and the file a revert reads each need it, until a save has replaced that one. A
 document keeps 100 such files besides the first. With more, every other file that is there needs it until a save replaces it.

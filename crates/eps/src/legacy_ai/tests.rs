@@ -7329,3 +7329,33 @@ fn data_in_the_art_of_shown_symbols_and_patterns_gives_a_warning() {
     doc.insert(Some(layer), usize::MAX, text).unwrap();
     assert!(warned(&doc), "the pattern with a note on characters");
 }
+
+/// The art of an inline graphic is written only where the type that shows it is written as paths that an
+/// effect reshaped, on the type itself or on a group around it. Data in that art gives a warning there alone.
+#[test]
+fn data_in_an_inline_graphic_gives_a_warning_where_its_art_is_written() {
+    let moved = || effect("distort.transform", serde_json::json!({"moveH": 5}));
+    for (what, on_type, on_group, written) in [("no effect", false, false, false), ("the type", true, false, true), ("a group", false, true, true)] {
+        let mut doc = Document::new(400.0, 100.0);
+        let mut mark = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None);
+        mark.edit_attrs(|a| a.note = "Cut twice".into());
+        doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+        let style = CharStyle { size: 20.0, fill: red(), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(20.0, 50.0), "O", style.clone());
+        t.runs.push(TextRun::inline(vectorcraft_doc::InlineArt::new("Mark"), style));
+        let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        text.appearance.effects.extend(on_type.then(moved));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(text)]);
+        group.appearance.effects.extend(on_group.then(moved));
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        doc.resolve_inline_art();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        let mut blue = false;
+        crate::import(&out.bytes).unwrap().document.walk(|n| {
+            let color = n.appearance.fill().and_then(|f| f.paint.color());
+            blue |= color.is_some_and(|c| c.to_rgba8(1.0)[2] > c.to_rgba8(1.0)[0]);
+        });
+        assert_eq!(blue, written, "the graphic is in the file, with an effect on {what}");
+        assert_eq!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), written, "with an effect on {what}: {:?}", out.warnings);
+    }
+}

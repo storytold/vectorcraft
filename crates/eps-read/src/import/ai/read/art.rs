@@ -38,11 +38,14 @@ enum Samples {
 /// other colors in a file with a profile, so the two are never one image.
 const READ_AS_RGB: &str = "-read-as-rgb";
 
+/// What comes before a warning of an EPS file that the file includes.
+pub(crate) const IN_PLACED_EPS: &str = "a placed EPS file: ";
+
 /// The note for an image with fewer samples than its size takes.
 pub(super) const IMAGE_CUT_SHORT: &str = "an image whose data is cut short was left out";
 
-/// The end of the note for an embedded image that opens with fewer pixels than the file holds.
-pub(super) const IMAGE_REDUCED: &str = "pixels to keep the layers";
+/// The start of the note for an embedded image that opens with fewer pixels than the file holds.
+pub(super) const IMAGE_REDUCED: &str = "an embedded image of ";
 
 /// Warning when the swatch name limit or conflicting swatch links leave mesh points unlinked.
 pub(super) const MESH_LINKS_LIMIT: &str = "some gradient meshes keep the colors of their points, but not their links to swatches, and the colors between them can change: \
@@ -225,7 +228,7 @@ impl<'a> Reader<'a> {
         cancel::check().map_err(|e| e.to_string())?;
         let Some(warnings) = read else { return Ok(false) };
         for w in warnings {
-            self.warn(&format!("a placed EPS file: {w}"));
+            self.warn(&format!("{IN_PLACED_EPS}{w}"));
         }
         Ok(true)
     }

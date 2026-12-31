@@ -207,8 +207,8 @@ mod raster;
 mod trace;
 mod types;
 
+pub(crate) use art::{IN_PLACED_EPS, join_and, linked_content_key};
 use art::{included_document, preview_png};
-pub(crate) use art::{join_and, linked_content_key};
 pub(crate) use containers::{GROUP_CLIPS_NOT_JOINED, GROUP_FILLS_CUT, PATH_EFFECTS_LEFT_OUT, with_parts};
 #[cfg(test)]
 pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP, WRAPAROUND_PATH_PAINT_CUT, WRAPAROUND_TRANSPARENCY};
@@ -267,9 +267,9 @@ pub(super) use types::{blend_mode, blend_name};
 #[path = "legacy_text.rs"]
 mod legacy_text;
 
-/// The notes of this reader that say something of the file is left out or opens changed, besides those
-/// that [`crate::is_loss`] names on their own.
-pub(crate) const READ_LOSSES: [&str; 23] = [
+/// What the notes of this reader start with that say something of the file is left out or opens changed, besides
+/// those that [`crate::is_loss`] names on their own.
+pub(crate) const READ_LOSSES: [&str; 28] = [
     art::IMAGE_CUT_SHORT,
     art::IMAGE_REDUCED,
     art::MESH_LINKS_LIMIT,
@@ -284,9 +284,14 @@ pub(crate) const READ_LOSSES: [&str; 23] = [
     legacy_text::DIRECTION_CHANGE_LEFT_OUT,
     legacy_text::JAPANESE_LAYOUT_LEFT_OUT,
     legacy_text::LINE_BREAKING_LEFT_OUT,
+    legacy_text::LINKED_AREAS_LEFT_OUT,
+    legacy_text::STYLES_LEFT_OUT,
+    legacy_text::TABS_LEFT_OUT,
+    legacy_text::TYPE_CUT,
     legacy_text::TYPE_PATH_PATTERN_LEFT_OUT,
     legacy_text::TYPE_PATTERN_BLACK,
     legacy_text::UNREAD_MASK_NOT_CLIPPED,
+    types::DEFINITIONS_LEFT_OUT,
     types::GRAPH_PATTERN_UNREAD,
     types::GRAPH_PLAIN,
     types::IMAGE_TOO_LARGE,

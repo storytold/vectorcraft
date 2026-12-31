@@ -1,17 +1,22 @@
 //! The page's type that painted patterns draw from their tiles. A page has the repeats of a pattern as
 //! text objects of its own, and the layers have the type once, in the tile.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
+use craft_geom::FillRule;
+use kurbo::{BezPath, PathEl, Shape};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::art_size;
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Effect, PatternDef, SymbolBoxes};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Effect, LineCap, LineJoin, PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes};
 use vectorcraft_effects::moves_patterns;
 
 use super::build::{MAX_PLACED_DEPTH, effects_move, moved_by_effects};
 use super::compare::{non_printing_in, on_page};
 use super::slots::{MAX_PAIRS, OUTLINE_REACH};
-use super::{Affine, Arc, Document, Node, NodeId, NodeKind, Rect};
+use super::{Affine, Arc, Document, Node, NodeId, NodeKind, Point, Rect, Vec2};
 
 /// How much [`TilePlaces`] looks at: the objects passed with their paints, effects and runs of type
 /// ([`cost_of`]), those in symbols once for each instance, and the size of the clipping paths and of
@@ -31,19 +36,248 @@ const MAX_REPEATS: f64 = 10_000.0;
 /// How far (points) type can reach past the area it shows in and still count as whole.
 const EDGE: f64 = 1.0;
 
+/// How far (points) the lines that stand for the curves of an outline can be from them.
+const FLATNESS: f64 = 0.1;
+
+/// The most anchors and characters of an object whose outline is measured, and the most lines of one.
+const MAX_OUTLINE: usize = 20_000;
+const MAX_LINES: usize = 100_000;
+
+/// How far (points) the points of a box that are looked at are from each other, and the fewest and most
+/// steps between them along a side ([`grid`]).
+const STEP: f64 = 2.0;
+const STEPS: (f64, f64) = (4.0, 64.0);
+
+/// Measuring a point against this many lines of an outline counts as one comparison.
+const LINES_AS_ONE: usize = 16;
+
+/// Points over all of `r`, its edges included; none when it has no area.
+fn grid(r: Rect) -> Vec<Point> {
+    if r.is_zero_area() {
+        return vec![];
+    }
+    let steps = |side: f64| (side / STEP).ceil().clamp(STEPS.0, STEPS.1) as u32;
+    let (across, down) = (steps(r.width()), steps(r.height()));
+    let at = |i: u32, n: u32, from: f64, side: f64| from + side * f64::from(i) / f64::from(n);
+    (0..=down).flat_map(|j| (0..=across).map(move |i| Point::new(at(i, across, r.x0, r.width()), at(j, down, r.y0, r.height())))).collect()
+}
+
+/// The least that `at` scales a length by.
+fn least_scale(at: Affine) -> f64 {
+    let [a, b, c, d, ..] = at.as_coeffs();
+    let (sum, area) = (a * a + b * b + c * c + d * d, a * d - b * c);
+    ((sum - (sum * sum - 4.0 * area * area).max(0.0).sqrt()) / 2.0).max(0.0).sqrt()
+}
+
+/// A line of an outline. A stroke along it can be round at each of its ends: it covers there what is as near
+/// to the end as the stroke is wide.
+struct Edge {
+    from: Point,
+    to: Point,
+    round: [bool; 2],
+}
+
+impl Edge {
+    /// Is `p` on a stroke along the line that reaches `reach` to its sides, or `slack` at most from the line?
+    fn reaches(&self, p: Point, reach: f64, slack: f64) -> bool {
+        let (along, from) = (self.to - self.from, p - self.from);
+        let t = from.dot(along) / along.hypot2();
+        let past = (t < 0.0 && !self.round[0]) || (t > 1.0 && !self.round[1]);
+        let near = self.from + along * t.clamp(0.0, 1.0);
+        (p - near).hypot() <= if past { slack } else { reach + slack }
+    }
+
+    /// How the line turns around `p` for its winding: 1, -1 or 0.
+    fn winding(&self, p: Point) -> i32 {
+        let (starts_above, ends_above) = (self.from.y <= p.y, self.to.y <= p.y);
+        let side = (self.to - self.from).cross(p - self.from);
+        match (starts_above, ends_above) {
+            (true, false) if side > 0.0 => 1,
+            (false, true) if side < 0.0 => -1,
+            _ => 0,
+        }
+    }
+}
+
+/// What a fill, a stroke or a clip covers.
+struct Area {
+    edges: Vec<Edge>,
+    rule: FillRule,
+    /// How far a stroke reaches to the sides of its path, and whether it stays inside (`true`) or outside it.
+    /// `None` for a fill or a clip.
+    stroke: Option<(f64, Option<bool>)>,
+}
+
+impl Area {
+    /// What `path`, placed by `at`, covers when it is filled. `None` for one that isn't measured
+    /// ([`subpaths`]).
+    fn filled((path, rule): (BezPath, FillRule), at: Affine) -> Option<Self> {
+        let edges = subpaths(path, at)?.into_iter().flat_map(|(points, _)| edges(points, true, None)).collect();
+        Some(Self { edges, rule, stroke: None })
+    }
+
+    /// What the stroke `st` along `path` covers, both in a space that `at` places, or a little less at sharp
+    /// corners. `None` for a stroke aligned to one side of a path that isn't closed too.
+    fn stroked((path, rule): (BezPath, FillRule), st: &StrokeLayer, at: Affine) -> Option<Self> {
+        let subpaths = subpaths(path, at)?;
+        let closed = subpaths.iter().all(|(_, closed)| *closed);
+        if st.align != StrokeAlign::Center && !closed {
+            return None;
+        }
+        let (reach, side) = st.body(closed);
+        let edges = subpaths.into_iter().flat_map(|(points, closed)| edges(points, closed, Some(st))).collect();
+        Some(Self { edges, rule, stroke: Some((reach * least_scale(at), side)) })
+    }
+
+    fn is_inside(&self, p: Point) -> bool {
+        let winding: i32 = self.edges.iter().map(|e| e.winding(p)).sum();
+        if self.rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 }
+    }
+
+    /// Is `p` in the area, or `slack` at most from it?
+    fn holds(&self, p: Point, slack: f64) -> bool {
+        let near = |reach: f64| self.edges.iter().any(|e| e.reaches(p, reach, slack));
+        match self.stroke {
+            None => self.is_inside(p) || near(0.0),
+            Some((reach, None)) => near(reach),
+            Some((reach, Some(inside))) => near(0.0) || (self.is_inside(p) == inside && near(reach)),
+        }
+    }
+
+    /// Are all of `points` in the area, or `slack` at most from it? `false` once `work` runs out.
+    fn holds_all(&self, points: &[Point], slack: f64, work: &mut usize) -> bool {
+        spend(work, points.len().saturating_mul(self.edges.len()) / LINES_AS_ONE) && points.iter().all(|p| self.holds(*p, slack))
+    }
+}
+
+/// The subpaths of `path`, placed by `at`, as points joined by lines, and whether each is closed. `None` for a
+/// path that is empty, has more than [`MAX_LINES`] lines or isn't finite.
+fn subpaths(mut path: BezPath, at: Affine) -> Option<Vec<(Vec<Point>, bool)>> {
+    path.apply_affine(at);
+    if !path.bounding_box().is_finite() {
+        return None;
+    }
+    let (mut found, mut room) = (Vec::<(Vec<Point>, bool)>::new(), MAX_LINES);
+    kurbo::flatten(path.iter(), FLATNESS, |el| {
+        room = room.saturating_sub(1);
+        if room == 0 {
+            return;
+        }
+        if let PathEl::MoveTo(p) = el {
+            found.push((vec![p], false));
+            return;
+        }
+        let Some((points, closed)) = found.last_mut() else { return };
+        match el {
+            PathEl::LineTo(p) => points.push(p),
+            PathEl::ClosePath => *closed = true,
+            _ => {}
+        }
+    });
+    (room > 0 && !found.is_empty()).then_some(found)
+}
+
+/// The lines that join `points`, and the last to the first when `closed`, for a fill or for the stroke
+/// `stroke`.
+fn edges(mut points: Vec<Point>, closed: bool, stroke: Option<&StrokeLayer>) -> Vec<Edge> {
+    points.dedup();
+    if closed && points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    let n = points.len();
+    if n < 2 {
+        return vec![];
+    }
+    let next = |i: usize| (i + 1) % n;
+    let way = |i: usize| points[next(i)] - points[i];
+    let round = |i: usize| {
+        let end = !closed && (i == 0 || i == n - 1);
+        stroke.is_some_and(|st| if end { st.cap != LineCap::Butt } else { fills_corner(st, way((i + n - 1) % n), way(i)) })
+    };
+    let count = if closed { n } else { n - 1 };
+    (0..count).map(|i| Edge { from: points[i], to: points[next(i)], round: [round(i), round(next(i))] }).collect()
+}
+
+/// Does the stroke `st` cover the outside of a corner between lines that go along `before` and `after` at least
+/// as a round join does?
+fn fills_corner(st: &StrokeLayer, before: Vec2, after: Vec2) -> bool {
+    /// The cosine of the turn between two lines of a curve, at most.
+    const SMOOTH: f64 = 0.9;
+    let cos = before.normalize().dot(after.normalize());
+    let half = ((1.0 + cos) / 2.0).max(0.0).sqrt();
+    cos > SMOOTH
+        || match st.join {
+            LineJoin::Round => true,
+            LineJoin::Miter => st.miter_limit * half >= 1.0,
+            LineJoin::Bevel => false,
+        }
+}
+
+/// The outline that `n` clips by and that its fills cover. `None` for an object that has none or is too large.
+fn outline_of(n: &Node) -> Option<(BezPath, FillRule)> {
+    if art_size(n) > MAX_OUTLINE { None } else { vectorcraft_effects::clip_outline(n) }
+}
+
+/// A clip around art, with the clips around it.
+struct Clip<'a> {
+    path: &'a Node,
+    /// The space of the clipping path → the space that `bounds` is in.
+    at: Affine,
+    around: Clips<'a>,
+    /// The box that this clip and those around it have in common.
+    bounds: Rect,
+    area: OnceCell<Option<Area>>,
+}
+
+type Clips<'a> = Option<Rc<Clip<'a>>>;
+
+impl<'a> Clip<'a> {
+    /// The clip by `path`, placed by `at`, in the clips `around`. `None` for a path without a box.
+    fn new(path: &'a Node, at: Affine, around: &Clips<'a>) -> Option<Rc<Self>> {
+        let own = at.transform_rect_bbox(path.geometric_bounds()?);
+        let bounds = around.as_ref().map_or(own, |clip| clip.bounds.intersect(own));
+        Some(Rc::new(Self { path, at, around: around.clone(), bounds, area: OnceCell::new() }))
+    }
+
+    /// `None` when the outline of the clipping path isn't known.
+    fn area(&self) -> Option<&Area> {
+        self.area.get_or_init(|| Area::filled(outline_of(self.path)?, self.at)).as_ref()
+    }
+
+    /// This clip and those around it.
+    fn all(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |clip| clip.around.as_deref())
+    }
+
+    /// Do this clip and those around it leave all of `points`, but for `slack` at their edges? `false` for a clip
+    /// whose outline isn't known and once `work` runs out.
+    fn leaves(&self, points: &[Point], slack: f64, work: &mut usize) -> bool {
+        self.all().all(|clip| clip.area().is_some_and(|area| area.holds_all(points, slack, work)))
+    }
+}
+
 /// Type that shows in a tile: its words ([`drawn_words`]) and its box in the tile's art.
-struct TileText {
+struct TileText<'a> {
     words: HashSet<String>,
     bounds: Rect,
-    /// The box that the clips around it have in common in the tile's art.
-    clip: Option<Rect>,
+    /// The clips around it in the tile's art.
+    clips: Clips<'a>,
     /// The type's space → the tile's art.
     xf: Affine,
     /// Its lines run down.
     vertical: bool,
 }
 
-impl TileText {
+impl TileText<'_> {
+    /// Do the clips in the tile leave all of `points` where `at` places a repeat of the tile?
+    fn shows(&self, points: &[Point], at: Affine, work: &mut usize) -> bool {
+        self.clips.as_ref().is_none_or(|clip| {
+            let back = at.inverse();
+            let points: Vec<Point> = points.iter().map(|p| back * *p).collect();
+            clip.leaves(&points, EDGE / at.determinant().abs().sqrt(), work)
+        })
+    }
+
     /// Do the lines of this type run across the page, rather than up or down it, where `at` places the
     /// pattern?
     fn runs_across(&self, at: Affine) -> bool {
@@ -56,7 +290,7 @@ impl TileText {
 /// A pattern whose tile has type that shows.
 struct Tile<'a> {
     def: &'a PatternDef,
-    texts: Vec<TileText>,
+    texts: Vec<TileText<'a>>,
     /// The size of the tile's art, which finding the repeats measures.
     size: usize,
     /// The box that the tile and its art take up.
@@ -67,7 +301,7 @@ impl<'a> Tile<'a> {
     /// `None` when no type shows in the tile of `def`.
     fn of(def: &'a PatternDef) -> Option<Self> {
         let mut texts = vec![];
-        def.art.iter().for_each(|a| shown_texts(a, None, 0, &mut texts));
+        def.art.iter().for_each(|a| shown_texts(a, &None, 0, &mut texts));
         if texts.is_empty() {
             return None;
         }
@@ -90,17 +324,82 @@ impl<'a> Tile<'a> {
     }
 }
 
-/// An object, on the layers or in the art of a symbol placed there, that a pattern paints.
-struct Place<'a> {
-    /// The object's box, cut to the clips it is in.
-    bounds: Rect,
+/// A fill or stroke of an object with a pattern.
+struct Painting<'a> {
     pattern: &'a str,
-    /// The pattern's space → the document.
+    /// The pattern's space → the art that the object is in.
     at: Affine,
+    /// The stroke, and the space of its width → the art that the object is in. `None` for a fill.
+    stroke: Option<(Cow<'a, StrokeLayer>, Affine)>,
+    /// It paints the type path of type rather than its characters.
+    on_type_path: bool,
 }
 
-/// A tile and a place it paints, with the part of the page text's box that the page shows there.
-type OnPage<'t> = (&'t Tile<'t>, &'t Place<'t>, Rect);
+impl Painting<'_> {
+    /// What it covers of the object `n`, whose art `at` places in the document. `None` when that isn't known.
+    fn area(&self, n: &Node, at: Affine) -> Option<Area> {
+        let outline = match &n.kind {
+            NodeKind::Text(t) if self.on_type_path => (t.type_path_outline()?.to_bezpath(), FillRule::NonZero),
+            _ => outline_of(n)?,
+        };
+        let Some((st, space)) = &self.stroke else { return Area::filled(outline, at) };
+        // The space that the width is in, where the outline goes along too.
+        let (mut path, rule) = (n.stroke_path().unwrap_or(outline.0), outline.1);
+        path.apply_affine(space.inverse());
+        Area::stroked((path, rule), st, at * *space)
+    }
+}
+
+/// An object, on the layers or in the art of a symbol placed there, that a pattern paints.
+struct Place<'a> {
+    node: &'a Node,
+    /// The art that the object is in → the document.
+    art: Affine,
+    painting: Painting<'a>,
+    /// The object's box, cut to the clips it is in.
+    bounds: Rect,
+    /// The pattern's space → the document.
+    at: Affine,
+    clips: Clips<'a>,
+    area: OnceCell<Option<Area>>,
+}
+
+impl Place<'_> {
+    /// Does the pattern paint all of `points` here, where the clips around the object leave them? `false`
+    /// when what it covers isn't known and once `work` runs out.
+    fn paints(&self, points: &[Point], work: &mut usize) -> bool {
+        let area = self.area.get_or_init(|| self.painting.area(self.node, self.art));
+        area.as_ref().is_some_and(|area| area.holds_all(points, EDGE, work)) && self.clips.as_ref().is_none_or(|clip| clip.leaves(points, EDGE, work))
+    }
+}
+
+/// The clips around a text of the page, and the top left corner of the text's box on the page.
+type PageClip<'p> = (Rc<Clip<'p>>, Point);
+
+/// Points over the part of a page text's box `b` that the page shows in its clips. They are where `b` is, which
+/// can be moved from the page. A clip whose outline isn't known cuts it to the clip's box.
+fn seen_points(b: Rect, clip: Option<&PageClip<'_>>, work: &mut usize) -> Vec<Point> {
+    let Some((clip, corner)) = clip else { return grid(b) };
+    let to_page = *corner - b.origin();
+    let mut points = grid((clip.bounds - to_page).intersect(b));
+    for area in clip.all().filter_map(Clip::area) {
+        if !spend(work, points.len().saturating_mul(area.edges.len()) / LINES_AS_ONE) {
+            break;
+        }
+        points.retain(|p| area.is_inside(*p + to_page));
+    }
+    points
+}
+
+/// A tile and a place it paints, with the text of the page looked for there.
+struct OnPage<'t> {
+    tile: &'t Tile<'t>,
+    place: &'t Place<'t>,
+    /// The points that the page shows of the text ([`seen_points`]).
+    seen: &'t [Point],
+    /// Does the place paint all of them?
+    painted: bool,
+}
 
 /// Where patterns draw the type of their tiles on the layers of a document.
 struct TilePlaces<'a> {
@@ -129,16 +428,16 @@ impl<'a> TilePlaces<'a> {
         }
         let mut found = Self { tiles, symbols, boxes: doc.symbol_boxes(), places: vec![], left };
         for l in &doc.layers {
-            found.look(l, Affine::IDENTITY, (non_printing, None), 0);
+            found.look(l, Affine::IDENTITY, (non_printing, &None), 0);
         }
         Some(found)
     }
 
     /// Adds the places of `n`, `depth` deep in the document, and of the objects in it. `at` places the
-    /// art `n` is in, `non_printing` follows [`on_page`], and `clip` is the box that the clips around `n`
-    /// have in common in the document. The art of a symbol that `n` gives other paints isn't looked at, nor
-    /// are an object whose effects move patterns and the objects in it.
-    fn look(&mut self, n: &'a Node, at: Affine, (non_printing, clip): (bool, Option<Rect>), depth: usize) {
+    /// art `n` is in, `non_printing` follows [`on_page`], and `clips` are the clips around `n` in the
+    /// document. The art of a symbol that `n` gives other paints isn't looked at, nor are an object whose
+    /// effects move patterns and the objects in it.
+    fn look(&mut self, n: &'a Node, at: Affine, (non_printing, clips): (bool, &Clips<'a>), depth: usize) {
         if depth > MAX_PLACED_DEPTH || self.left == 0 || !spend(&mut self.left, cost_of(n)) || !on_page(n, non_printing) || !draws(n) {
             return;
         }
@@ -147,27 +446,32 @@ impl<'a> TilePlaces<'a> {
         }
         let cut = |b: Rect| {
             let b = at.transform_rect_bbox(b);
-            clip.map_or(b, |clip| clip.intersect(b))
+            clips.as_ref().map_or(b, |clip| clip.bounds.intersect(b))
         };
-        let painting = self.painting(n);
-        if !painting.is_empty() {
-            if !spend(&mut self.left, painting.len().saturating_add(art_size(n))) {
+        let paintings = self.paintings(n);
+        if !paintings.is_empty() {
+            if !spend(&mut self.left, paintings.len().saturating_add(art_size(n))) {
                 return;
             }
             if let Some(bounds) = n.visual_bounds_with(&self.boxes).map(cut).filter(|b| !b.is_zero_area()) {
-                self.places.extend(painting.into_iter().map(|(pattern, xf)| Place { bounds, pattern, at: at * xf }));
+                let place = |painting: Painting<'a>| {
+                    let pattern_at = at * painting.at;
+                    Place { node: n, art: at, painting, bounds, at: pattern_at, clips: clips.clone(), area: OnceCell::new() }
+                };
+                self.places.extend(paintings.into_iter().map(place));
             }
         }
-        let inside = match n.clipping_path() {
+        let own_clip = match n.clipping_path() {
             Some(path) => {
                 if !spend(&mut self.left, art_size(path)) {
                     return;
                 }
-                let Some(own) = path.geometric_bounds() else { return };
-                Some(cut(own))
+                let Some(clip) = Clip::new(path, at, clips) else { return };
+                Some(clip)
             }
-            None => clip,
+            None => None,
         };
+        let inside = if own_clip.is_some() { &own_clip } else { clips };
         let inner = (non_printing_in(n, non_printing), inside);
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
             && n.extras().symbol_overrides.is_empty()
@@ -181,43 +485,55 @@ impl<'a> TilePlaces<'a> {
         }
     }
 
-    /// The patterns of `tiles` that paint `n` itself, with its own fills and strokes or as its
-    /// characters' or its type path's, and where each is placed in the art `n` is in.
-    fn painting(&self, n: &'a Node) -> Vec<(&'a str, Affine)> {
+    /// The paintings of `n` itself with the patterns of `tiles`: its own fills and strokes, and its
+    /// characters' or its type path's. Those of strokes whose area isn't measured ([`is_even`]) are left out,
+    /// and so are those of characters that have another fill or stroke in another run.
+    fn paintings(&self, n: &'a Node) -> Vec<Painting<'a>> {
         let mut found = vec![];
-        let mut add = |paint: &'a Paint, space: Affine| {
+        let mut add = |paint: &'a Paint, stroke: Option<Cow<'a, StrokeLayer>>, (space, on_type_path): (Affine, bool)| {
             if let Paint::Pattern { pattern, xf } = paint
                 && self.tiles.contains_key(pattern.as_str())
+                && stroke.as_deref().is_none_or(is_even)
             {
-                found.push((pattern.as_str(), space * *xf));
+                let stroke = stroke.map(|st| (st, space));
+                found.push(Painting { pattern: pattern.as_str(), at: space * *xf, stroke, on_type_path });
             }
         };
-        match &n.kind {
-            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-                drawn_paints(&n.appearance).for_each(|p| add(p, Affine::IDENTITY));
+        let text = match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } => None,
+            NodeKind::Text(t) => Some(t),
+            _ => return found,
+        };
+        let type_path = text.and_then(|t| t.type_path_appearance());
+        for (rows, on_type_path) in std::iter::once((&*n.appearance, false)).chain(type_path.map(|a| (a, true))) {
+            for item in drawn_items(rows) {
+                let stroke = if let AppearanceItem::Stroke(st) = item { Some(Cow::Borrowed(st)) } else { None };
+                add(item.paint(), stroke, (Affine::IDENTITY, on_type_path));
             }
-            NodeKind::Text(t) => {
-                drawn_paints(&n.appearance).for_each(|p| add(p, Affine::IDENTITY));
-                if let Some(path) = t.type_path_appearance() {
-                    drawn_paints(path).for_each(|p| add(p, Affine::IDENTITY));
-                }
-                // The characters' patterns are placed in the type's own space.
-                for style in t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style) {
-                    add(&style.fill, t.xf);
-                    if style.has_stroke() {
-                        add(&style.stroke, t.xf);
-                    }
+        }
+        let Some(t) = text else { return found };
+        // The characters' patterns are placed in the type's own space.
+        let runs = t.runs.as_slice();
+        let styles = move || runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
+        if let Some(first) = styles().next() {
+            if styles().all(|s| s.fill == first.fill) {
+                add(&first.fill, None, (t.xf, false));
+            }
+            if matches!(first.stroke, Paint::Pattern { .. }) && first.has_stroke() {
+                let stroke = first.stroke_layer();
+                if styles().all(|s| s.stroke_width == first.stroke_width && s.stroke_layer() == stroke) {
+                    add(&first.stroke, Some(Cow::Owned(stroke)), (t.xf, false));
                 }
             }
-            _ => {}
         }
         found
     }
 
     /// Does a pattern draw page text with the words `words` and the box `b` on the object it paints, as one
-    /// repeat of type in its tile ([`drawn_alone`]) or as several on a line ([`drawn_together`])? The page
-    /// shows the part `seen` of `b`. `false` once `work`, the comparisons left, runs out.
-    fn draws(&self, words: &[String], (b, seen): (Rect, Rect), work: &mut usize) -> bool {
+    /// repeat of type in its tile ([`drawn_alone`]) or as several on a line ([`drawn_together`])? `clip` has
+    /// the clips around the text on the page. `false` once `work`, the comparisons left, runs out.
+    fn draws(&self, words: &[String], b: Rect, clip: Option<&PageClip<'_>>, work: &mut usize) -> bool {
+        let mut seen: Option<Vec<Point>> = None;
         let compared = words.iter().map(|w| bytes_cost(w)).fold(0, usize::saturating_add);
         for place in &self.places {
             if !spend(work, 1) {
@@ -226,16 +542,17 @@ impl<'a> TilePlaces<'a> {
             if place.bounds.intersect(b).is_zero_area() {
                 continue;
             }
-            let Some(tile) = self.tiles.get(place.pattern) else { continue };
+            let Some(tile) = self.tiles.get(place.painting.pattern) else { continue };
             if !spend(work, compared.saturating_mul(tile.texts.len())) {
                 return false;
             }
-            let texts: Vec<&TileText> = tile.texts.iter().filter(|t| words.iter().any(|w| t.words.contains(w))).collect();
+            let texts: Vec<&TileText<'_>> = tile.texts.iter().filter(|t| words.iter().any(|w| t.words.contains(w))).collect();
             if words.iter().any(|w| !texts.iter().any(|t| t.words.contains(w))) {
                 continue;
             }
-            let on = (tile, place, seen);
-            if drawn_alone(on, &texts, (words, b), work) || drawn_together(on, &texts, (words, b), work) {
+            let seen: &[Point] = seen.get_or_insert_with(|| seen_points(b, clip, work));
+            let on = OnPage { tile, place, seen, painted: place.paints(seen, work) };
+            if drawn_alone(&on, &texts, (words, b), work) || drawn_together(&on, &texts, (words, b), work) {
                 return true;
             }
         }
@@ -245,8 +562,8 @@ impl<'a> TilePlaces<'a> {
 
 /// Is a repeat of one of `texts` that has every one of `words` where the page has them, in the box `b`,
 /// about as large, and with all that the page shows of them ([`each_repeat`])?
-fn drawn_alone(on: OnPage<'_>, texts: &[&TileText], (words, b): (&[String], Rect), work: &mut usize) -> bool {
-    let whole: Vec<&TileText> = texts.iter().copied().filter(|t| words.iter().all(|w| t.words.contains(w))).collect();
+fn drawn_alone(on: &OnPage<'_>, texts: &[&TileText<'_>], (words, b): (&[String], Rect), work: &mut usize) -> bool {
+    let whole: Vec<&TileText<'_>> = texts.iter().copied().filter(|t| words.iter().all(|w| t.words.contains(w))).collect();
     let middle = Rect::from_center_size(b.center(), (0.0, 0.0)).inflate(OUTLINE_REACH, OUTLINE_REACH);
     let mut found = false;
     each_repeat(on, &whole, middle, work, |_, drawn, complete| found |= complete && about_there(b, drawn));
@@ -256,8 +573,8 @@ fn drawn_alone(on: OnPage<'_>, texts: &[&TileText], (words, b): (&[String], Rect
 /// Do two or more repeats of `texts` whose middles are in the box `b` have every one of `words` between
 /// them, and take up about as much as `b`, which is one line of them? The page can have the repeats
 /// on a line as one text. Each has all that the page shows of it ([`each_repeat`]).
-fn drawn_together(on: OnPage<'_>, texts: &[&TileText], (words, b): (&[String], Rect), work: &mut usize) -> bool {
-    let at = on.1.at;
+fn drawn_together(on: &OnPage<'_>, texts: &[&TileText<'_>], (words, b): (&[String], Rect), work: &mut usize) -> bool {
+    let at = on.place.at;
     // Type that runs as the first of them does makes the line, and is as thick as one repeat of it.
     let across = texts.first().is_some_and(|t| t.runs_across(at));
     let thickness = |r: Rect| if across { r.height() } else { r.width() };
@@ -290,14 +607,15 @@ fn about_there(b: Rect, drawn: Rect) -> bool {
 }
 
 /// Calls `f` with the index and the box of each repeat of `texts`, type in the tile, whose tile can reach
-/// `region`, and with whether all that the page shows of it is drawn: the repeat is whole in the area
-/// that the object at the place and the clips in the tile leave, or `seen`, the part of the page's text
-/// that shows, is in that area. A repeat that neither the page nor the object shows is passed over. Calls
-/// `f` for none when `work` runs out or [`Tile::search_cost`] gives nothing.
-fn each_repeat((tile, place, seen): OnPage<'_>, texts: &[&TileText], region: Rect, work: &mut usize, mut f: impl FnMut(usize, Rect, bool)) {
+/// `region`, and with whether all that the page shows of it is drawn: what the pattern paints at the place
+/// ([`Place::paints`]) and the clips in the tile leave has all that the page shows of its text, or the whole
+/// repeat. A repeat that neither the page nor the object shows is passed over. Calls `f` for none when
+/// `work` runs out or [`Tile::search_cost`] gives nothing.
+fn each_repeat(on: &OnPage<'_>, texts: &[&TileText<'_>], region: Rect, work: &mut usize, mut f: impl FnMut(usize, Rect, bool)) {
     if texts.is_empty() {
         return;
     }
+    let OnPage { tile, place, seen, painted } = on;
     let Some(cost) = tile.search_cost(place.at, region) else { return };
     if !spend(work, cost) {
         return;
@@ -310,9 +628,11 @@ fn each_repeat((tile, place, seen): OnPage<'_>, texts: &[&TileText], region: Rec
         let at = place.at * tile.def.instance_xf(o);
         for (i, text) in texts.iter().enumerate() {
             let drawn = at.transform_rect_bbox(text.bounds);
-            let area = text.clip.map_or(place.bounds, |clip| place.bounds.intersect(at.transform_rect_bbox(clip)));
-            let around = area.inflate(EDGE, EDGE);
-            let complete = seen.is_zero_area() || around.contains_rect(seen) || around.contains_rect(drawn);
+            let area = text.clips.as_ref().map_or(place.bounds, |clip| place.bounds.intersect(at.transform_rect_bbox(clip.bounds)));
+            let complete = seen.is_empty() || (*painted && text.shows(seen, at, work)) || {
+                let whole = grid(drawn);
+                place.paints(&whole, work) && text.shows(&whole, at, work)
+            };
             if !complete || !drawn.intersect(area).is_zero_area() {
                 f(i, drawn, complete);
             }
@@ -366,37 +686,43 @@ fn own_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
     n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. }) && !n.is_compound_shape()).into_iter().flatten()
 }
 
-/// The paints of the fills and strokes of `a` that draw, without those whose effects, or those of `a`, move
-/// what they draw or their patterns.
-fn drawn_paints(a: &Appearance) -> impl Iterator<Item = &Paint> {
+/// Does the stroke `st` cover the same width all along its path?
+fn is_even(st: &StrokeLayer) -> bool {
+    st.dash.is_none() && st.profile.is_none() && st.brush.is_none() && st.start_arrow.is_none() && st.end_arrow.is_none()
+}
+
+/// The fills and strokes of `a` that draw, without those whose effects, or those of `a`, move what they draw
+/// or their patterns.
+fn drawn_items(a: &Appearance) -> impl Iterator<Item = &AppearanceItem> {
     let weightless = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);
     let moves = |effects: &[Effect]| effects_move(effects) || moves_patterns(effects);
     let rows: &[AppearanceItem] = if moves(&a.effects) { &[] } else { &a.items };
-    rows.iter().filter(move |i| i.visible() && i.opacity() > 0.0 && !weightless(i) && !moves(i.effects())).map(AppearanceItem::paint)
+    rows.iter().filter(move |i| i.visible() && i.opacity() > 0.0 && !weightless(i) && !moves(i.effects()))
 }
 
-/// Adds the type that shows in `n`, an object `depth` deep in a tile's art, to `out`. `clip` is the box
-/// that the clips around `n` have in common.
-fn shown_texts(n: &Node, clip: Option<Rect>, depth: usize, out: &mut Vec<TileText>) {
+/// Adds the type that shows in `n`, an object `depth` deep in a tile's art and in the clips `clips` there, to
+/// `out`.
+fn shown_texts<'a>(n: &'a Node, clips: &Clips<'a>, depth: usize, out: &mut Vec<TileText<'a>>) {
     if depth > MAX_PLACED_DEPTH || !draws(n) {
         return;
     }
     if let NodeKind::Text(t) = &n.kind
         && let Some(bounds) = n.visual_bounds()
-        && clip.is_none_or(|clip| !clip.intersect(bounds).is_zero_area())
+        && clips.as_ref().is_none_or(|clip| !clip.bounds.intersect(bounds).is_zero_area())
     {
         let words: HashSet<String> = drawn_words(n).into_iter().collect();
         if !words.is_empty() {
-            out.push(TileText { words, bounds, clip, xf: t.xf, vertical: t.vertical });
+            out.push(TileText { words, bounds, clips: clips.clone(), xf: t.xf, vertical: t.vertical });
         }
     }
-    let inside = match n.clipping_path() {
+    let own_clip = match n.clipping_path() {
         Some(path) => {
-            let Some(own) = path.geometric_bounds() else { return };
-            Some(clip.map_or(own, |clip| clip.intersect(own)))
+            let Some(clip) = Clip::new(path, Affine::IDENTITY, clips) else { return };
+            Some(clip)
         }
-        None => clip,
+        None => None,
     };
+    let inside = if own_clip.is_some() { &own_clip } else { clips };
     own_members(n).for_each(|c| shown_texts(c, inside, depth + 1, out));
 }
 
@@ -410,7 +736,7 @@ fn separates(c: char) -> bool {
 /// Without one, a run without paint draws nothing and ends a word.
 fn drawn_words(n: &Node) -> Vec<String> {
     let NodeKind::Text(t) = &n.kind else { return vec![] };
-    let all = drawn_paints(&n.appearance).any(|p| !p.is_none());
+    let all = drawn_items(&n.appearance).any(|i| !i.paint().is_none());
     let draws = |style: &CharStyle| all || !style.fill.is_none() || style.has_stroke();
     let text: String = t.runs.iter().map(|r| if draws(&r.style) { r.text.as_str() } else { " " }).collect();
     text.to_lowercase().split(separates).filter(|w| !w.is_empty()).map(str::to_string).collect()
@@ -421,21 +747,20 @@ fn has_words(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| !r.text.chars().all(separates)))
 }
 
-/// The part that shows of each text on `page` in clips, by the text's id and measured from the top left
-/// corner of its box: what the boxes of the clips have in common with it.
-fn clipped_texts(page: &Document) -> HashMap<NodeId, Rect> {
+/// The clips around each text on `page` that is in clips, by the text's id. A clipping path without a box
+/// counts as none.
+fn clipped_texts(page: &Document) -> HashMap<NodeId, PageClip<'_>> {
     let mut found = HashMap::new();
-    let mut left: Vec<(&Node, Option<Rect>)> = page.layers.iter().map(|l| (&**l, None)).collect();
-    while let Some((n, clip)) = left.pop() {
-        if let Some(clip) = clip
+    let mut left: Vec<(&Node, Clips<'_>)> = page.layers.iter().map(|l| (&**l, None)).collect();
+    while let Some((n, clips)) = left.pop() {
+        if let Some(clip) = &clips
             && matches!(n.kind, NodeKind::Text(_))
             && let Some(b) = n.visual_bounds()
         {
-            found.insert(n.id, clip.intersect(b) - b.origin().to_vec2());
+            found.insert(n.id, (clip.clone(), b.origin()));
         }
-        let own = n.clipping_path().and_then(|path| path.geometric_bounds());
-        let inside = own.map(|own| clip.map_or(own, |clip| clip.intersect(own))).or(clip);
-        left.extend(n.children().into_iter().flatten().map(|c| (&**c, inside)));
+        let inside = n.clipping_path().and_then(|path| Clip::new(path, Affine::IDENTITY, &clips)).or(clips);
+        left.extend(n.children().into_iter().flatten().map(|c| (&**c, inside.clone())));
     }
     found
 }
@@ -443,10 +768,10 @@ fn clipped_texts(page: &Document) -> HashMap<NodeId, Rect> {
 /// Takes the page's type that patterns' tiles draw on `doc`'s layers out of `objects`, the text objects of
 /// `page` moved there: text where an object that shows is painted with a repeat of type that has
 /// every word of the text, or with several on a line that have them together. Text that the page shows
-/// more of than the object does isn't taken: without `page`, each text counts as one that shows whole. The
-/// rest of a text object that also has other type stays. `non_printing` follows [`on_page`]. Patterns in the
-/// art of brushes and in the tiles of other patterns aren't looked for. Nothing more is taken past
-/// [`MAX_PAIRS`] comparisons.
+/// more of than the pattern paints isn't taken, nor is text on a paint whose area isn't known
+/// ([`Place::paints`]): without `page`, each text counts as one that shows whole. The rest of a text object
+/// that also has other type stays. `non_printing` follows [`on_page`]. Patterns in the art of brushes and in
+/// the tiles of other patterns aren't looked for. Nothing more is taken past [`MAX_PAIRS`] comparisons.
 pub(super) fn take_tile_words(
     objects: &mut Vec<Vec<Arc<Node>>>,
     doc: &Document,
@@ -472,8 +797,7 @@ fn take_within(
         let (mut drawn, mut rest, mut type_left) = (vec![], vec![], false);
         for n in object {
             let words = drawn_words(&n);
-            let seen = |b: Rect| clipped.get(&n.id).map_or(b, |part| *part + b.origin().to_vec2());
-            if !words.is_empty() && n.visual_bounds().is_some_and(|b| tiles.draws(&words, (b, seen(b)), &mut work)) {
+            if !words.is_empty() && n.visual_bounds().is_some_and(|b| tiles.draws(&words, b, clipped.get(&n.id), &mut work)) {
                 drawn.push(n);
             } else {
                 type_left |= has_words(&n);
@@ -519,7 +843,11 @@ mod tests {
 
     /// `art` clipped to the box from (`x0`, `y0`) to (`x1`, `y1`).
     fn clipped(art: Arc<Node>, x0: f64, y0: f64, x1: f64, y1: f64) -> Arc<Node> {
-        let mut clip = rectangle(x0, y0, x1, y1);
+        clipped_by(rectangle(x0, y0, x1, y1), art)
+    }
+
+    /// `art` clipped to `clip`.
+    fn clipped_by(mut clip: Node, art: Arc<Node>) -> Arc<Node> {
         clip.set_clipping_path(true);
         Arc::new(Node::new(NodeId(902), NodeKind::Group { children: vec![Arc::new(clip), art], clip: true }))
     }
@@ -711,9 +1039,19 @@ mod tests {
                 "the characters' stroke",
                 |t| {
                     frame(t);
-                    (style(t).stroke, style(t).stroke_width) = (pattern_paint("Words"), 1.0);
+                    (style(t).stroke, style(t).stroke_width) = (pattern_paint("Words"), 20.0);
                 },
                 [false, true],
+            ),
+            (
+                "a fill of some of the characters",
+                |t| {
+                    frame(t);
+                    let black = style(t).clone();
+                    t.runs.push(TextRun::new("W", black));
+                    style(t).fill = pattern_paint("Words");
+                },
+                [false, false],
             ),
             (
                 "the type path",
@@ -730,8 +1068,89 @@ mod tests {
             // The type's origin is at (5, 105): the tile's words are at (15, 85) from there.
             let mut text = TextObject::point(craft_geom::Point::new(5.0, 105.0), "WWWW", CharStyle { size: 40.0, ..Default::default() });
             change(&mut text);
-            *members(&mut doc) = vec![Arc::new(Node::new(NodeId(906), NodeKind::Text(Box::new(text))))];
-            assert_eq!([(10.0, 100.0), (15.0, 85.0)].map(|(x, y)| taken(typed("Words", x, y), &doc)), found, "{what}");
+            let painted = Node::new(NodeId(906), NodeKind::Text(Box::new(text)));
+            *members(&mut doc) = vec![Arc::new(painted.clone())];
+            // The page shows its text through the letters alone.
+            let through = |text: Arc<Node>| {
+                let mut page = Document::new(200.0, 200.0);
+                members(&mut page).push(clipped_by(painted.clone(), text.clone()));
+                taken_from(Some(&page), text, &doc)
+            };
+            assert_eq!([(10.0, 100.0), (15.0, 85.0)].map(|(x, y)| through(typed("Words", x, y))), found, "{what}");
+            let between_letters = taken(typed("Words", 15.0, 85.0), &doc);
+            assert_eq!(between_letters, found[1] && what != "the characters' fill", "{what}, text that shows between the letters");
+        }
+    }
+
+    /// A pattern draws the page's text only where its fill or stroke covers all that the page shows of it: not in
+    /// the inside of a stroke along the edge, nor in the corners of the box of a round object.
+    #[test]
+    fn page_text_is_a_tiles_only_where_the_paint_covers_it() {
+        let stroked = |width: f64, change: fn(&mut StrokeLayer)| {
+            tiled(vec![typed("Words", 10.0, 40.0)], &move |n| {
+                n.appearance = Appearance::basic(Paint::None, pattern_paint("Words"), width).into();
+                if let Some(AppearanceItem::Stroke(st)) = n.appearance.items.get_mut(1) {
+                    change(st);
+                }
+            })
+        };
+        let dashed = |st: &mut StrokeLayer| st.dash = Some(vectorcraft_doc::Dash::default());
+        for (what, doc, found) in [
+            ("a thin stroke around it", stroked(4.0, |_| {}), false),
+            ("a stroke that fills the box", stroked(40.0, |_| {}), true),
+            ("a dashed stroke", stroked(40.0, dashed), false),
+            ("a stroke inside", stroked(12.0, |st| st.align = StrokeAlign::Inside), true),
+            ("a stroke outside", stroked(40.0, |st| st.align = StrokeAlign::Outside), false),
+        ] {
+            assert_eq!(taken(typed("Words", 10.0, 100.0), &doc), found, "{what}");
+        }
+        let round = || Node::path(NodeId(901), craft_geom::shapes::ellipse(Rect::new(5.0, 85.0, 155.0, 105.0)), Appearance::default());
+        let art = || vec![typed("Words", 5.0, 38.0), typed("Words", 66.0, 38.0)];
+        let doc = tiled(art(), &|n| n.kind = round().kind);
+        for (what, x, whole) in [("at the end", 5.0, false), ("in the middle", 66.0, true)] {
+            let text = typed("Words", x, 98.0);
+            assert_eq!(taken(text.clone(), &doc), whole, "{what} of a round object");
+            let mut page = Document::new(200.0, 200.0);
+            members(&mut page).push(clipped_by(round(), text.clone()));
+            assert!(taken_from(Some(&page), text.clone(), &doc), "{what}, cut by the same round shape on the page");
+            // The same round shape is a clip around a box with the pattern, and one around the type in the tile.
+            let mut in_clip = tiled(art(), &|_| {});
+            let painted = members(&mut in_clip).remove(0);
+            members(&mut in_clip).push(clipped_by(round(), painted));
+            let mut up = round();
+            up.transform(Affine::translate((0.0, -60.0)), false);
+            let in_tile = tiled(art().into_iter().map(|t| clipped_by(up.clone(), t)).collect(), &|_| {});
+            for (clip, doc) in [("around the object", &in_clip), ("in the tile", &in_tile)] {
+                assert_eq!(taken(text.clone(), doc), whole, "{what} of a round clip {clip}");
+                assert!(taken_from(Some(&page), text.clone(), doc), "{what} of a round clip {clip}, cut in the same way on the page");
+            }
+        }
+    }
+
+    /// A stroke covers what lies beside its path, its round and square ends and its corners, but nothing past a
+    /// butt end or the point of a bevel join.
+    #[test]
+    fn a_stroke_covers_its_sides_ends_and_corners() {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((50.0, 0.0));
+        path.line_to((50.0, 50.0));
+        let covers = |cap: LineCap, join: LineJoin, at: Affine, p: (f64, f64)| {
+            let st = StrokeLayer { cap, join, ..StrokeLayer::new(Paint::solid(Color::BLACK), 20.0) };
+            Area::stroked((path.clone(), FillRule::NonZero), &st, at).unwrap().holds(at * Point::from(p), 0.0)
+        };
+        let double = Affine::scale(2.0);
+        for (what, cap, join, p, found) in [
+            ("beside the first line", LineCap::Butt, LineJoin::Bevel, (20.0, 9.0), true),
+            ("too far from it", LineCap::Butt, LineJoin::Bevel, (20.0, 11.0), false),
+            ("past a butt end", LineCap::Butt, LineJoin::Miter, (-5.0, 0.0), false),
+            ("past a round end", LineCap::Round, LineJoin::Miter, (-5.0, 0.0), true),
+            ("past a square end", LineCap::Square, LineJoin::Miter, (-5.0, 0.0), true),
+            ("outside a miter corner", LineCap::Butt, LineJoin::Miter, (56.0, -6.0), true),
+            ("outside a round corner", LineCap::Butt, LineJoin::Round, (56.0, -6.0), true),
+            ("outside a bevel corner", LineCap::Butt, LineJoin::Bevel, (56.0, -6.0), false),
+        ] {
+            assert_eq!([Affine::IDENTITY, double].map(|at| covers(cap, join, at, p)), [found; 2], "{what}");
         }
     }
 

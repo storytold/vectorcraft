@@ -1770,51 +1770,153 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool) -> bool 
     }
 }
 
-/// Does an object that the file holds, on the layers or in the art of a symbol or the tile of a pattern
-/// shown there, keep data that the file is written without ([`keeps_data`])? `hidden`: what the file does
-/// with hidden objects.
+/// Does an object that the file holds keep data that the file is written without ([`keeps_data`])? It is on
+/// the layers, or in the art that the objects there show: of a symbol, a pattern's tile, a placed file or a
+/// brush. `hidden`: what the file does with hidden objects.
 fn writes_object_data(doc: &Document, hidden: HiddenObjects) -> bool {
-    // Names stand for the first of the symbols that have them.
-    let symbols: HashMap<&str, &Node> = doc.symbols.iter().rev().map(|s| (s.name.as_str(), &*s.art)).collect();
-    let (mut shown, mut painted) = (HashSet::new(), HashSet::new());
-    // Each object with whether the hidden objects in it are written, as in a hidden layer, and whether it is
-    // written when it is hidden itself, as the root of a symbol's art is too.
+    // The files are mounted for this search alone, with the brushes of theirs that draw their strokes.
+    let _reads = doc.nest_placed_reads();
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let mounted = scoped.with_placed_art();
     let omits = hidden == HiddenObjects::Omit;
-    let mut left: Vec<(&Node, bool, bool)> = doc.layers.iter().map(|layer| (&**layer, !omits || !layer.visible, true)).collect();
-    while let Some((n, with_hidden, root)) = left.pop() {
-        if !is_written(n, !with_hidden && !root) {
-            continue;
+    let mut art = WrittenObjects {
+        // Names stand for the first of the symbols that have them.
+        symbols: mounted.symbols.iter().rev().map(|s| (s.name.as_str(), &s.art)).collect(),
+        doc: &mounted,
+        brushes: Default::default(),
+        left: vec![],
+        seen: HashSet::new(),
+        strokes: HashSet::new(),
+    };
+    for layer in &mounted.layers {
+        art.left.push((layer.clone(), Around { with_hidden: !omits || !layer.visible, as_paths: false }, true));
+    }
+    art.any(keeps_data)
+}
+
+/// What the objects around an object mean for how the file holds it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Around {
+    /// Hidden objects are written, as in a hidden layer.
+    with_hidden: bool,
+    /// Type is written as paths that effects or an envelope reshaped, with the art of its inline graphics
+    /// ([`writes_as_paths`]). Other type is written without that art.
+    as_paths: bool,
+}
+
+/// Art outside the layers that an object shows.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Shown {
+    Symbol(String),
+    Pattern(String),
+    /// The file placed under this key.
+    File(String),
+}
+
+/// The objects that a file of `doc` holds, on its layers and in the art that the objects there show.
+/// The placed files are mounted in `doc` ([`Document::with_placed_art`]).
+struct WrittenObjects<'a> {
+    doc: &'a Document,
+    symbols: HashMap<&'a str, &'a Arc<Node>>,
+    brushes: vectorcraft_brush::BrushLookup,
+    /// The objects still to visit. The last value: an object is written also when it is hidden itself, as
+    /// the root of a symbol's art is.
+    left: Vec<(Arc<Node>, Around, bool)>,
+    seen: HashSet<(Shown, Around)>,
+    /// The brushes added: the key of the placed file that each is from, if any, and its name.
+    strokes: HashSet<(Option<Arc<str>>, String, Around)>,
+}
+
+impl WrittenObjects<'_> {
+    /// Does `wants` hold for one of the objects?
+    fn any(&mut self, wants: impl Fn(&Node) -> bool) -> bool {
+        while let Some((n, around, root)) = self.left.pop() {
+            if !is_written(&n, !around.with_hidden && !root) {
+                continue;
+            }
+            if wants(&n) {
+                return true;
+            }
+            let around = Around { as_paths: around.as_paths || writes_as_paths(&n), ..around };
+            self.left.extend(n.children().into_iter().flatten().map(|c| (c.clone(), around, false)));
+            self.add_shown_by(&n, around);
         }
-        if keeps_data(n) {
-            return true;
-        }
-        left.extend(n.children().into_iter().flatten().map(|c| (&**c, with_hidden, false)));
-        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-            && shown.insert((symbol.as_str(), with_hidden))
-            && let Some(art) = symbols.get(symbol.as_str())
-        {
-            left.push((*art, with_hidden, true));
+        false
+    }
+
+    /// Adds the art that `n` itself shows.
+    fn add_shown_by(&mut self, n: &Node, around: Around) {
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => self.add(Shown::Symbol(symbol.clone()), around),
+            NodeKind::PlacedDocument(p) => self.add(Shown::File(p.key.clone()), around),
+            NodeKind::Text(_) if around.as_paths => {
+                for symbol in vectorcraft_effects::inline_symbols(n) {
+                    self.add(Shown::Symbol(symbol.to_owned()), around);
+                }
+            }
+            _ => {}
         }
         for pattern in own_patterns(n) {
-            if painted.insert((pattern, with_hidden))
-                && let Some(def) = doc.pattern(pattern)
+            self.add(Shown::Pattern(pattern.to_owned()), around);
+        }
+        for item in own_rows(n) {
+            if let AppearanceItem::Stroke(s) = item
+                && s.opacity > 0.0
+                && let Some(name) = &s.brush
             {
-                left.extend(def.art.iter().map(|a| (&**a, with_hidden, false)));
+                self.add_brush(s, name, around);
             }
         }
     }
-    false
+
+    /// Adds the art of `shown`, once for each way that the objects around it are written.
+    fn add(&mut self, shown: Shown, around: Around) {
+        if !self.seen.insert((shown.clone(), around)) {
+            return;
+        }
+        let art: Vec<Arc<Node>> = match &shown {
+            Shown::Symbol(name) => self.symbols.get(name.as_str()).map(|art| (*art).clone()).into_iter().collect(),
+            Shown::Pattern(name) => self.doc.pattern(name).map_or_else(Vec::new, |def| def.art.clone()),
+            Shown::File(key) => self.doc.placed_file_art(key).map(Arc::new).into_iter().collect(),
+        };
+        let root = !matches!(shown, Shown::Pattern(_));
+        self.left.extend(art.into_iter().map(|art| (art, around, root)));
+    }
+
+    /// Adds the art of the brush `name` that stroke `s` is drawn with. A brush draws the root of its art also
+    /// when that is hidden, without the hidden objects in it.
+    fn add_brush(&mut self, s: &StrokeLayer, name: &str, around: Around) {
+        let around = Around { with_hidden: false, ..around };
+        if self.strokes.insert((s.brush_placement.clone(), name.to_owned(), around))
+            && let Some((brush, _)) = self.brushes.resolved_stroke(self.doc, s)
+        {
+            self.left.extend(brush.art().into_iter().map(|art| (Arc::new(art.clone()), around, true)));
+        }
+    }
+}
+
+/// Is type that is `n`, or in it, written as paths with the art of its inline graphics: under an effect that
+/// reshapes or recolors art, in perspective, or in an envelope?
+fn writes_as_paths(n: &Node) -> bool {
+    let reshapes = |id: &str| !vectorcraft_effects::is_raster(id) && id != vectorcraft_effects::CROP_MARKS;
+    matches!(n.kind, NodeKind::Envelope { .. })
+        || n.is_compound_shape()
+        || n.projection().is_some()
+        || n.appearance.effects.iter().any(|e| e.visible && reshapes(&e.id))
+}
+
+/// The fills and strokes of `n` itself and of its type path that paint.
+fn own_rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
+    let type_path = if let NodeKind::Text(t) = &n.kind { t.type_path_appearance() } else { None };
+    let rows = std::iter::once(&*n.appearance).chain(type_path).flat_map(|a| &a.items);
+    rows.filter(|item| vectorcraft_effects::paints(item))
 }
 
 /// The names of the patterns that `n` itself paints with: its fills and strokes, those of its characters
 /// and its type path, and those that an instance gives its symbol's art.
 fn own_patterns(n: &Node) -> Vec<&str> {
-    let (runs, type_path) = match &n.kind {
-        NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_appearance()),
-        _ => (&[][..], None),
-    };
-    let rows = std::iter::once(&*n.appearance).chain(type_path).flat_map(|a| &a.items);
-    let own = rows.filter(|item| vectorcraft_effects::paints(item)).map(AppearanceItem::paint);
+    let runs = if let NodeKind::Text(t) = &n.kind { t.runs.as_slice() } else { &[] };
+    let own = own_rows(n).map(AppearanceItem::paint);
     let characters = runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
     let characters = characters.flat_map(|style| [Some(&style.fill), style.has_stroke().then_some(&style.stroke)]).flatten();
     let paints = own.chain(characters).chain(vectorcraft_doc::swatches::override_paints(n));

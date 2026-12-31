@@ -64,7 +64,7 @@ pub const HYPHENATION_LANGUAGES: [&str; 11] = ["en-GB", "fr", "de", "es", "nl", 
 /// it take the default stops, with a warning.
 pub const MAX_STORY_TABS: usize = 1 << 20;
 /// The warning when [`MAX_TABS`] or [`MAX_STORY_TABS`] leaves tab stops out.
-const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
+pub(super) const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
 /// A pattern on the frame or path of type that isn't read: that fill or stroke is left out.
 pub(super) const TYPE_PATH_PATTERN_LEFT_OUT: &str = "pattern fills on the frame or path of type were left out";
 /// Characters are filled or stroked with a pattern that isn't read: that fill or stroke is black.
@@ -79,7 +79,7 @@ const MAX_TEXT_PATHS: usize = 4096;
 /// warning.
 const MAX_THREAD_WORK: usize = MAX_CHARS;
 /// The warning when [`MAX_TEXT_PATHS`] or [`MAX_THREAD_WORK`] leaves frames of linked areas out.
-const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits were left out";
+pub(super) const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits were left out";
 /// The warning when type set in a mask rendering mode can't be a clipping path, or not of all the
 /// file clips with it: area type in wraparound text after another one in the same container
 /// ([`Reader::end_wraparound`]), type in a compound path past the reader's limits ([`Reader::type_shape`]),
@@ -117,7 +117,7 @@ const MAX_HORIZONTAL_BLOCKS: usize = 1 << 16;
 /// VectorCraft's own limit.
 const MAX_STYLES: usize = MAX_CHARS * 64;
 /// The warning when [`MAX_STYLES`] leaves part of a run's style out ([`TypeTotals::kept`]).
-const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links of type past VectorCraft's limits were left out";
+pub(super) const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links of type past VectorCraft's limits were left out";
 /// The warning when `Tv` changes inside a text object and a horizontal block of it doesn't open as
 /// Tate-chu-yoko: the object keeps the direction of its first character.
 pub(super) const DIRECTION_CHANGE_LEFT_OUT: &str =
