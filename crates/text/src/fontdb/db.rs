@@ -43,6 +43,15 @@ impl FontDb {
         Self::new(font_dirs_catalog(font_dirs))
     }
 
+    /// A database with no bundled fonts and no system font directories, for tests that control
+    /// every face present.
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        let db = Self::with_font_dirs(vec![]);
+        let _ = db.bundled.set(());
+        db
+    }
+
     /// [`FontDb::with_font_dirs`] whose every scan also calls `lister` before it reads a folder,
     /// for tests that hold a scan until they let it go on.
     #[cfg(any(test, feature = "test-fonts"))]
@@ -650,6 +659,7 @@ impl FontDb {
             sys.scans = sys.scans.wrapping_add(1);
             sys.misses.clear();
             sys.file_searches = 0;
+            sys.shaping_searches = 0;
         }
         self.changed();
         n
