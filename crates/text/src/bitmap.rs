@@ -48,6 +48,13 @@ pub(crate) fn has_colour_bitmaps(font: &skrifa::FontRef<'_>) -> bool {
     strikes(font).is_some()
 }
 
+/// Does `font` hold a PNG of glyph `gid`'s own, whether or not [`glyph_image`] takes it? Looked up
+/// as writers that draw a font's own glyphs do: in the font's first bitmap table alone.
+pub(crate) fn has_png(font: &skrifa::FontRef<'_>, gid: u32) -> bool {
+    let glyph = font.bitmap_strikes().glyph_for_size(Size::unscaled(), GlyphId::new(gid));
+    glyph.is_some_and(|g| matches!(g.data, BitmapData::Png(_)))
+}
+
 fn strikes<'a>(font: &skrifa::FontRef<'a>) -> Option<BitmapStrikes<'a>> {
     [BitmapFormat::Sbix, BitmapFormat::Cbdt]
         .into_iter()

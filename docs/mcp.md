@@ -4070,6 +4070,7 @@ paragraph (`/P`) for each type object that draws content. Everything else is mar
 marks. The reading order is VectorCraft's own rule: the pages in order, on each page the type objects from the bottom of
 the stack to the top, and the frames of threaded text on one page together, in thread order, where the first of them
 painted stands. Type in an inline graphic belongs to the paragraph around it. When some of a type object's characters
+have a color glyph that is too large or can't be used (the export warns, and draws its outline if it has one),
 are drawn as outlines (`outlineText`, a font that can't be embedded, ruby or warichu in it, characters with only a
 stroke), are written out of character order or in separate passes along a curved path, or stand in an inline graphic,
 or when it is painted with a brush or with a pattern that is written as its tiles (the export warns about those), or an
