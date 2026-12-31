@@ -4716,7 +4716,8 @@ up to 4,096 images and 1,024 megapixels for raster effects, Vector Halftone and 
 discarded art, and all the pixels of a Rasterize image that is drawn in bands. An instance past one of these limits, in
 a blend, repeat or other live object, or with a random Transform effect left in its art is written without its art's effects and without all of its fills and strokes, and a warning says
 so. The art of pattern tiles, that of the symbols in them included, is written with its geometry effects and color
-adjustments applied and with the fills and strokes of its groups. Apart from these limits, one file keeps up to 1,024 images and 256 megapixels of raster effects, those of its layers
+adjustments applied and with the fills and strokes of its groups. The effects, fills and strokes of a group that holds a
+template layer are left out, with a warning, where the art of that layer can't be kept apart from the group's other art. Apart from these limits, one file keeps up to 1,024 images and 256 megapixels of raster effects, those of its layers
 included. An object whose raster effect goes past that is left unexpanded with its members, with a warning, and the
 instance's other objects are still expanded. The raster effects (shadows, glows, blurs, feathering) on art in pattern
 tiles, blends, envelopes, repeats and other live objects are left out, with a warning. Another warning says when art more than 8 deep in symbols and live objects is left out. With

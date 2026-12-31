@@ -1325,9 +1325,12 @@ impl<'a> Reader<'a> {
         // An image with Warps or Transforms is the object only where it draws with them as its
         // drawn look, with the last copy of a Transform showing, and while the import has the checks
         // left for it (`image_look`'s `checks_needed`); otherwise its drawn look stays. Neither side
-        // of the comparison has the image's opacity mask or its shadows, glows, feathers and blurs,
-        // which the look doesn't hold; `image_look`'s `blurs_follow` tells whether a blur before a
-        // Transform draws in the file's order. Warps and Transforms don't bend or move an opacity
+        // of the comparison has the image's opacity mask or its shadows, glows, feathers and blurs.
+        // When the look can hold those effects as images ([`image_with_shadows`]), the full image is
+        // compared over a filled area first to check blending. The comparison on its own and on the
+        // page follows only if the backdrop comparison passes.
+        // `image_look`'s `blurs_follow` tells whether a blur before a Transform draws in the file's
+        // order. Warps and Transforms don't bend or move an opacity
         // mask, so an image whose own alpha channel became one keeps its look with them. A path or
         // compound path with a Warp that shows, or with an effect that shows and reshapes a fill or stroke,
         // is compared the same way, with all its effects and without its opacity mask, and takes one check
@@ -1379,12 +1382,30 @@ impl<'a> Reader<'a> {
                         take_dash_check(&mut self.dash_checks);
                     }
                     let layer = self.doc.alloc_id();
+                    let backdrop = [self.doc.alloc_id(), self.doc.alloc_id()];
                     let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
                     let shown = !hidden && !in_mask && object.visible && look.visible;
                     let on: &[Rect] = if shown { &pages } else { &[] };
-                    within_shares(object, &mut self.envelope_spent, |spent| {
-                        look_alike(&bare, &bare.appearance, look, None, ids, states, hidden, layer, &shared, on, spent)
-                    })
+                    let alike = |art: &Node, spent: &mut Spent| {
+                        within_shares(object, spent, |spent| {
+                            look_alike(art, &art.appearance, look, None, ids, states, hidden, layer, &shared, on, spent)
+                        })
+                    };
+                    if alike(&bare, &mut self.envelope_spent) {
+                        return true;
+                    }
+                    let needed = needed.saturating_mul(2);
+                    let whole = image_with_shadows(object, &ap).filter(|_| self.envelope_checks >= needed);
+                    let Some(whole) = whole else { return false };
+                    self.envelope_checks -= needed;
+                    let (live, plain) = to_compare(&whole, &whole.appearance, look, ids, states, hidden);
+                    let matches =
+                        crate::import::ai::envelope::alike_over_backdrop(&live, &plain, (layer, backdrop), &shared, &mut self.envelope_spent)
+                            && alike(&whole, &mut self.envelope_spent);
+                    if matches {
+                        self.shadows_in_look.insert(object.id);
+                    }
+                    matches
                 });
                 alike.then_some(ap)
             }
@@ -2992,6 +3013,13 @@ fn without_mask(object: &Node, appearance: &Appearance) -> Node {
         n.extras_mut().mask = None;
     }
     n
+}
+
+/// `object`, an image to which `appearance` gives a shadow, glow, feather or blur that shows, with all its
+/// effects and without its opacity mask; `None` for any other object.
+fn image_with_shadows(object: &Node, appearance: &Appearance) -> Option<Node> {
+    let shows = matches!(object.kind, NodeKind::Image(_)) && appearance.effects.iter().any(|e| e.visible && !vectorcraft_effects::is_geometry(&e.id));
+    shows.then(|| without_mask(object, appearance))
 }
 
 /// What of `object`, a [reshaped image](is_reshaped_image) or a [reshaped path](is_reshaped_path) with
@@ -4995,6 +5023,33 @@ pub fn outlines_countable(object: &Node) -> bool {
     }
     let mut size_left = MAX_OUTLINE_LINES;
     counted(object, &mut size_left, 0)
+}
+
+/// Can the segments that the effects of `object` make, those that a later Convert to Shape replaces
+/// included, keep within [`MAX_OUTLINE_LINES`], as [`draws_look_outline`] counts them before the
+/// effects run? A member with geometry effects of its own counts as one object, as its art, which is
+/// what the count there takes, isn't at hand in a save.
+pub fn effects_countable(object: &Node) -> bool {
+    /// Take `n`, the objects in it and what `makes` makes of their paths' segments from `left`: `false`
+    /// once that runs out, or for groups nested too deeply.
+    fn counted(n: &Node, makes: Makes, left: &mut usize, depth: usize) -> bool {
+        let (segments, _) = path_size(n);
+        // The segments are measured only where they fit as they are.
+        if segments >= *left {
+            return false;
+        }
+        let made = n.path_data().map_or(0, |p| makes.segments(p, segments).max(segments).saturating_add(makes.lost(p, segments)));
+        let Some(rest) = left.checked_sub(made.saturating_add(1)) else { return false };
+        *left = rest;
+        depth < MAX_DEPTH
+            && n.children().into_iter().flatten().all(|c| {
+                if Makes::of(&c.appearance.effects).0.kept {
+                    return counted(c, makes, left, depth + 1);
+                }
+                left.checked_sub(1).inspect(|rest| *left = *rest).is_some()
+            })
+    }
+    counted(object, Makes::of(&object.appearance.effects).0, &mut { MAX_OUTLINE_LINES }, 0)
 }
 
 /// Most segments and objects counted and flattened segments made for all the objects of one import,

@@ -715,19 +715,22 @@ fn add_placed(n: &Node, omit: bool, (root_shown, in_blend): (bool, bool), graphi
         return;
     }
     graphics.extend(vectorcraft_effects::inline_symbols(n).map(str::to_owned));
+    let shown = brushed_strokes(n).filter(|(item, _)| in_blend || (vectorcraft_effects::paints(item) && item.opacity() > 0.0));
+    brushes.extend(shown.map(|(_, brush)| brush.to_owned()));
+    let in_blend = in_blend || matches!(n.kind, NodeKind::Blend { .. });
+    n.children().into_iter().flatten().for_each(|c| add_placed(c, omit, (false, in_blend), graphics, brushes));
+}
+
+/// The strokes of `n` that draw with a brush, those of a type path included, with the brushes' names.
+fn brushed_strokes(n: &Node) -> impl Iterator<Item = (&AppearanceItem, &str)> {
     let type_path = match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice()),
         _ => &[][..],
     };
-    for item in n.appearance.items.iter().chain(type_path) {
-        if let AppearanceItem::Stroke(StrokeLayer { brush: Some(brush), .. }) = item
-            && (in_blend || (vectorcraft_effects::paints(item) && item.opacity() > 0.0))
-        {
-            brushes.insert(brush.clone());
-        }
-    }
-    let in_blend = in_blend || matches!(n.kind, NodeKind::Blend { .. });
-    n.children().into_iter().flatten().for_each(|c| add_placed(c, omit, (false, in_blend), graphics, brushes));
+    n.appearance.items.iter().chain(type_path).filter_map(|item| match item {
+        AppearanceItem::Stroke(StrokeLayer { brush: Some(brush), .. }) => Some((item, brush.as_str())),
+        _ => None,
+    })
 }
 
 /// The names of the symbols and patterns that written art shows, those in pattern tiles included.
@@ -2052,36 +2055,97 @@ fn empty_unwritten_in_tiles(patterns: &mut [vectorcraft_doc::PatternDef], omits:
 /// Does the file hold the art of a symbol instance or live object of `doc` ([`writes_live_object`])?
 fn writes_live_objects(doc: &Document, hidden: HiddenObjects) -> bool {
     [false, true].into_iter().any(|in_hidden| {
-        let tiles = live_tiles(doc, hidden, in_hidden);
-        doc.layers.iter().any(|layer| layer.visible != in_hidden && writes_live_object(layer, hidden, in_hidden, &tiles))
+        let live = LiveArt::of(doc, hidden, in_hidden);
+        doc.layers.iter().any(|layer| layer.visible != in_hidden && writes_live_object(layer, hidden, in_hidden, &live))
     })
 }
 
-/// The names of the patterns of `doc` whose tiles, or those of the patterns in them, hold a symbol instance
-/// or live object that the file holds. The arguments are those of [`writes_live_object`].
-fn live_tiles(doc: &Document, hidden: HiddenObjects, in_hidden: bool) -> HashSet<&str> {
-    let mut live = HashSet::new();
-    // Tiles nested deeper are written as one color.
-    for _ in 0..vectorcraft_doc::pattern::MAX_TILE_DEPTH {
-        let holds = |art: &[Arc<Node>]| art.iter().any(|n| writes_live_object(n, hidden, in_hidden, &live));
-        let found: Vec<&str> = doc.patterns.iter().filter(|p| holds(&p.art)).map(|p| p.name.as_str()).collect();
-        if found.len() == live.len() {
-            break;
+/// The names of the patterns and brushes of a document whose art holds a symbol instance or live object that
+/// the file holds, itself or in the patterns and brushes that paint it.
+#[derive(Default)]
+struct LiveArt<'a> {
+    tiles: HashSet<&'a str>,
+    brushes: HashSet<String>,
+}
+
+impl<'a> LiveArt<'a> {
+    /// Those of `doc`. The other arguments are those of [`writes_live_object`]. Without patterns there are
+    /// none: only tiles are baked, and the writer reports the symbols in the art of a brush itself.
+    fn of(doc: &'a Document, hidden: HiddenObjects, in_hidden: bool) -> Self {
+        let mut live = Self::default();
+        if doc.patterns.is_empty() {
+            return live;
         }
-        live = found.into_iter().collect();
+        let library = vectorcraft_brush::library(doc);
+        let library = by_use(&library);
+        live.find_brushes(&library, hidden, in_hidden);
+        // Tiles nested deeper are written as one color.
+        for _ in 0..vectorcraft_doc::pattern::MAX_TILE_DEPTH {
+            let holds = |art: &[Arc<Node>]| art.iter().any(|n| writes_live_object(n, hidden, in_hidden, &live));
+            let found: Vec<&str> = doc.patterns.iter().filter(|p| holds(&p.art)).map(|p| p.name.as_str()).collect();
+            if found.len() == live.tiles.len() {
+                break;
+            }
+            live.tiles = found.into_iter().collect();
+            live.find_brushes(&library, hidden, in_hidden);
+        }
+        live
     }
-    live
+
+    /// Find the brushes of `library` ([`by_use`]) whose art holds one, with the tiles known so far. Only
+    /// brushes that draw with each other in a circle take more than one look to find.
+    fn find_brushes(&mut self, library: &[&vectorcraft_brush::Brush], hidden: HiddenObjects, in_hidden: bool) {
+        loop {
+            let before = self.brushes.len();
+            for brush in library {
+                if !self.brushes.contains(&brush.name) && brush.art().into_iter().any(|n| writes_live_object(n, hidden, in_hidden, self)) {
+                    self.brushes.insert(brush.name.clone());
+                }
+            }
+            if self.brushes.len() == before {
+                break;
+            }
+        }
+    }
+}
+
+/// The brushes of `library`, each after those that its art draws with.
+fn by_use(library: &[vectorcraft_brush::Brush]) -> Vec<&vectorcraft_brush::Brush> {
+    let named: HashMap<&str, &vectorcraft_brush::Brush> = library.iter().rev().map(|b| (b.name.as_str(), b)).collect();
+    let (mut seen, mut ordered) = (HashSet::new(), vec![]);
+    for brush in library {
+        // Each brush comes back once those it draws with are done.
+        let mut left = vec![(brush, false)];
+        while let Some((brush, done)) = left.pop() {
+            if done {
+                ordered.push(brush);
+                continue;
+            }
+            if !seen.insert(brush.name.as_str()) {
+                continue;
+            }
+            left.push((brush, true));
+            for art in brush.art() {
+                art.walk(&mut |n| left.extend(brushed_strokes(n).filter_map(|(_, name)| named.get(name)).map(|b| (*b, false))));
+            }
+        }
+    }
+    ordered
 }
 
 /// Does the file hold the art of a symbol instance or live object in `n`, outside other such objects?
 /// `in_hidden`: `n` is in a hidden layer, which is written with the hidden objects in it. An object painted
-/// with one of the patterns `live_tiles` ([`live_tiles`]) counts too.
-fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool, live_tiles: &HashSet<&str>) -> bool {
+/// with one of the patterns or drawn with one of the brushes of `live` counts too.
+fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool, live: &LiveArt) -> bool {
     if !is_written(n, hidden == HiddenObjects::Omit && !in_hidden) {
         return false;
     }
-    let live_paint = |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if live_tiles.contains(pattern.as_str()));
-    if !live_tiles.is_empty() && written_paints(n).any(live_paint) {
+    let live_paint = |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if live.tiles.contains(pattern.as_str()));
+    if !live.tiles.is_empty() && written_paints(n).any(live_paint) {
+        return true;
+    }
+    let written = |item: &AppearanceItem| vectorcraft_effects::paints(item) && item.opacity() > 0.0;
+    if !live.brushes.is_empty() && brushed_strokes(n).any(|(item, brush)| written(item) && live.brushes.contains(brush)) {
         return true;
     }
     match &n.kind {
@@ -2093,10 +2157,10 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool, live_til
                 clip.filter(|clip| is_written(clip, omit)).is_some_and(|clip| {
                     // The parts of a group of the path's pieces are groups with paints on their members.
                     let vectorcraft_doc::node::ClipPaint { background, fill, stroke } = clip.clip_paint();
-                    [background, fill, stroke].iter().flatten().any(|part| writes_live_object(part, hidden, in_hidden, live_tiles))
+                    [background, fill, stroke].iter().flatten().any(|part| writes_live_object(part, hidden, in_hidden, live))
                 })
             };
-            (unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden, live_tiles)) || painted_clip())
+            (unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden, live)) || painted_clip())
                 && clip.is_none_or(|clip| vectorcraft_effects::clip_outline(clip).is_some())
         }
         NodeKind::Image(_) => n.is_distorted_image(),

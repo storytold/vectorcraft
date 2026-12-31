@@ -77,8 +77,9 @@ pub(super) use styles::{
     PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_DISTORTS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,
 };
 pub(super) use styles::{
-    LARGE_CANVAS_STYLES, StyledMap, UnbakedType, WARPED_PATHS, WarpedArt, applied_groups, baked_copies_lose_warp, defined_groups, style_links,
-    styled_definitions, styled_objects, unbaked_type, unstyled_warps, warped_patterns,
+    DISTORTED_PATHS, LARGE_CANVAS_STYLES, StyledMap, UnbakedType, WARPED_PATHS, WarpedArt, applied_groups, baked_copies_lose_distort,
+    baked_copies_lose_warp, defined_groups, distorted_tiles, style_links, styled_definitions, styled_objects, unbaked_type, unstyled_distorts,
+    unstyled_warps, warped_patterns,
 };
 pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, with_own_strokes, wraps_held};
 pub(super) use variables::marked_objects;
@@ -847,9 +848,14 @@ pub(super) struct Writer<'a> {
     /// The patterns whose tile art loses the Warp of a path ([`styles::warped_patterns`]), and those
     /// defined by one repeat of their tiling whose opacity masks do ([`styles::copy_loses_warp`]).
     pub(super) warped_patterns: HashSet<String>,
+    /// The patterns whose tile art loses another geometry effect of a path ([`styles::distorted_tiles`]),
+    /// and those defined by one repeat whose opacity masks do ([`styles::copy_loses_distort`]).
+    pub(super) distorted_tiles: HashSet<String>,
     /// The symbols and patterns whose art loses the Warp of a path where [`Self::drawn_art`] has a copy
     /// of it.
     pub(super) warped_art: styles::WarpedArt<'a>,
+    /// The symbols and patterns whose art loses another geometry effect of a path there.
+    pub(super) distorted_art: styles::WarpedArt<'a>,
     /// The groups whose pieces may be written with a style of the effects beside their Pathfinder effects
     /// ([`styles::applied_groups`]).
     pub(super) applied_groups: HashSet<NodeId>,
@@ -974,7 +980,9 @@ pub(super) struct Writer<'a> {
     /// the other objects in opacity masks that are compared with pages, each with what one drawing of it
     /// takes and how many times more that was taken for the drawings after it ([`Self::outline_fits`],
     /// [`Self::drawings_fit`]). `None`: that didn't fit in what was left.
-    outlines_fit: HashMap<NodeId, Option<(vectorcraft_effects::EffectWork, usize)>>,
+    outlines_fit: HashMap<NodeId, styles::FittedWork>,
+    /// What the reader may still spend on outline comparisons for this file.
+    outline_work_left: styles::OutlineWork,
     /// How many more strokes of type with an Art brush may be written live, and how much more brush
     /// art they may draw: what the reader has for one file ([`crate::import::MAX_BRUSHED_TYPE`],
     /// [`crate::import::MAX_BRUSHED_ART`]).
@@ -1210,7 +1218,9 @@ impl<'a> Writer<'a> {
             over_budget_baked_symbols: HashSet::new(),
             pattern_styled: BTreeMap::new(),
             warped_patterns: HashSet::new(),
+            distorted_tiles: HashSet::new(),
             warped_art: styles::WarpedArt::default(),
+            distorted_art: styles::WarpedArt::default(),
             applied_groups: HashSet::new(),
             defined_groups: HashSet::new(),
             styles: styles::Styles::new(doc),
@@ -1253,6 +1263,7 @@ impl<'a> Writer<'a> {
             effect_work: crate::import::save_work(),
             work_refunds: crate::import::save_work(),
             outlines_fit: HashMap::new(),
+            outline_work_left: styles::OutlineWork::FILE,
             art_left: (crate::import::MAX_BRUSHED_TYPE, crate::import::MAX_BRUSHED_ART),
             flow_left: crate::import::MAX_FLOWED_TEXT,
             dash_checks_left: crate::import::MAX_DASH_CHECKS,
@@ -1757,6 +1768,11 @@ impl<'a> Writer<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn outline_comparison_budget(&mut self) -> (&mut usize, &mut usize) {
+        (&mut self.outline_work_left.lines, &mut self.outline_work_left.pairs)
+    }
+
     /// Give back what the reader spends on the brushed paths checked since `c`, except those of the
     /// definitions written since.
     fn compare_back(&mut self, c: Charges) {
@@ -2069,11 +2085,36 @@ impl<'a> Writer<'a> {
         self.block_end = self.body.len();
     }
 
-    /// Warn when a copy of symbol `name`'s art loses the Warp of a path in its opacity masks
-    /// ([`styles::copy_loses_warp`]).
+    /// Warn when a copy of symbol `name`'s art loses the Warp or another geometry effect of a path in
+    /// its opacity masks ([`styles::copy_loses_warp`], [`styles::copy_loses_distort`]).
     fn warn_symbol_copy(&mut self, name: &str) {
         if styles::copy_loses_warp(self.symbol_styled.get(name)) {
             self.warn(WARPED_PATHS);
+        }
+        if styles::copy_loses_distort(self.symbol_styled.get(name)) {
+            self.warn(DISTORTED_PATHS);
+        }
+    }
+
+    /// Warn when pattern `name`, written as its tiles, loses the Warp or another geometry effect of a
+    /// path in its art or in the opacity masks there.
+    fn warn_tile_copy(&mut self, name: &str) {
+        if self.warped_patterns.contains(name) || styles::copy_loses_warp(self.pattern_styled.get(name)) {
+            self.warn(WARPED_PATHS);
+        }
+        if self.distorted_tiles.contains(name) || styles::copy_loses_distort(self.pattern_styled.get(name)) {
+            self.warn(DISTORTED_PATHS);
+        }
+    }
+
+    /// Warn when object `n` of `doc`, written as its art, has an envelope that copies art which loses
+    /// the Warp or another geometry effect of a path ([`styles::WarpedArt::bent_in`]).
+    fn warn_bent_copy(&mut self, doc: &Document, n: &Node) {
+        if self.warped_art.bent_in(doc, n) {
+            self.warn(WARPED_PATHS);
+        }
+        if self.distorted_art.bent_in(doc, n) {
+            self.warn(DISTORTED_PATHS);
         }
     }
 
@@ -2096,10 +2137,12 @@ impl<'a> Writer<'a> {
             self.effects_left_out += 1;
             self.warn(EFFECTS);
         }
-        // Cut to a clipping object, a path or compound path has no art style to hold its Warp or the
-        // effects on its fills and strokes, which baking took off `n`.
-        if self.clip.is_some() && self.styled.get(&n.id).is_some_and(|orig| styles::loses_warp(orig)) {
-            self.warn(WARPED_PATHS);
+        // Cut to a clipping object, a path or compound path has no art style to hold its geometry
+        // effects or those of its fills and strokes, which baking took off `n`.
+        if self.clip.is_some()
+            && let Some(orig) = self.styled.get(&n.id).cloned()
+        {
+            self.lost_path_effects(&orig);
         }
     }
 
@@ -2730,8 +2773,8 @@ impl<'a> Writer<'a> {
             let ((g, copies), made) = self.expanded_in_room(expand, |(g, _)| g);
             self.take_made_copies(made);
             // Without a warning, `n` itself is in the data too, with what it shows.
-            if warning.is_some() && self.warped_art.bent_in(doc, n) {
-                self.warn(WARPED_PATHS);
+            if warning.is_some() {
+                self.warn_bent_copy(doc, n);
             }
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
             let painted = self.painted;
@@ -3693,9 +3736,7 @@ impl<'a> Writer<'a> {
                 self.drawn += 1;
                 self.copied += 1;
                 let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
-                if self.warped_patterns.contains(pattern) || styles::copy_loses_warp(self.pattern_styled.get(pattern)) {
-                    self.warn(WARPED_PATHS);
-                }
+                self.warn_tile_copy(pattern);
                 let page_doc = std::mem::replace(&mut self.doc, doc);
                 // The region in the pattern's space, where the offsets are.
                 let mut clip = region.clone();

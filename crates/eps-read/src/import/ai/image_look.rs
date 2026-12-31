@@ -14,9 +14,9 @@ use vectorcraft_effects::EffectWork;
 
 use super::envelope::{Shared, Spent, copied_alike, copies, warped_alike};
 
-/// `object`, an image, with `appearance` as its drawn look shows it: with its geometry effects and
-/// without its opacity mask and its shadows, glows, feathers and blurs, which a drawn look doesn't
-/// hold. Its Transform effects keep the reference points they have with those effects.
+/// `object`, an image, with `appearance` as a drawn look without its shadows, glows, feathers and blurs
+/// shows it: with its geometry effects and without its opacity mask and those effects. Its Transform
+/// effects keep the reference points they have with those effects.
 pub fn without_raster_effects(object: &Node, appearance: &Appearance) -> Node {
     let mut n = object.clone();
     n.appearance = appearance.clone().into();

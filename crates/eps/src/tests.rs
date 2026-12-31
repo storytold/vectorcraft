@@ -5048,6 +5048,36 @@ fn the_symbols_in_type_are_drawn_as_their_art() {
     }
 }
 
+/// The steps of a blend in a symbol that type shows are drawn with the fills that their groups have of
+/// their own: the first step, a clipping group with the last key's fill, covers its red member.
+#[test]
+fn the_group_fills_of_blend_steps_in_type_are_drawn() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, CharStyle, InlineArt, Symbol, TextObject, TextRun};
+
+    let mut d = doc_with(|d| {
+        let left = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let clip = path(d, shapes::rectangle(left), Paint::None, Paint::None, 0.0);
+        let member = path(d, shapes::rectangle(left), Paint::solid(Color::rgb8(200, 0, 0)), Paint::None, 0.0);
+        let mut window = Node::group(d.alloc_id(), vec![clip.into(), member.into()]);
+        window.set_clips(true);
+        let blue = Paint::solid(Color::rgb8(0, 0, 200));
+        let last = path(d, shapes::rectangle(Rect::new(100.0, 0.0, 120.0, 20.0)), blue, Paint::None, 0.0);
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![window.into(), last.into()], spec });
+        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(blend) });
+        let style = CharStyle { size: 30.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(10.0, 100.0), "", style.clone());
+        t.runs = vec![TextRun::inline(InlineArt::new("Mark"), style)];
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+    });
+    d.resolve_inline_art();
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::GROUP_PAINT_LEFT_OUT), "{:?}", out.warnings);
+    let back = import_with(&out.bytes, false).unwrap().document;
+    let (page, canvas) = (vectorcraft_testkit::raster::render_artboard(&back), vectorcraft_testkit::raster::render_artboard(&d));
+    vectorcraft_testkit::raster::assert_similar(&canvas, &page, 24.0, 0.003);
+}
+
 /// Type whose symbols hold type with symbols of its own, nested deeper than they are drawn, keeps its
 /// characters in EPS and in an older `.ai` file, without the symbols and with a warning. One level less is
 /// written whole.

@@ -239,7 +239,7 @@ pub use ops::{
     MAX_FILE_LOOK_PAIRS, ParsedStyle, measure_with_strokes, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient,
     parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style, read_style_list, reshapes_whole,
 };
-pub use ops::{compared_in_mask, outlines_countable};
+pub use ops::{compared_in_mask, effects_countable, outlines_countable};
 pub(crate) use ops::{mask_for_look, put_mask, show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
@@ -1183,6 +1183,9 @@ struct Reader<'a> {
     mask_tail: bool,
     /// The images whose alpha channel became their opacity mask.
     alpha_masked: HashSet<NodeId>,
+    /// The images with a Warp or Transforms whose drawn look holds their shadows, glows, feathers and
+    /// blurs too.
+    shadows_in_look: HashSet<NodeId>,
     nodes: usize,
     /// How many `nodes` there may be.
     node_room: types::NodeRoom,
@@ -1915,6 +1918,7 @@ impl<'a> Reader<'a> {
             image_tail: false,
             mask_tail: false,
             alpha_masked: HashSet::new(),
+            shadows_in_look: HashSet::new(),
             nodes: 0,
             node_room,
             unsupported: BTreeSet::new(),
