@@ -2461,24 +2461,37 @@ mod tests {
     /// Art with a built-in painted style saved by 0.27 opens with the style's look of today, still linked to it.
     #[test]
     fn painted_styles_of_an_earlier_app_open_with_their_looks_of_today() {
+        use serde_json::json;
         use vectorcraft_doc::{Effect, GraphicStyle};
-        let today = vectorcraft_doc::style_libs::builtin_style_library("painted-sketched").unwrap().style("Washed Blue").unwrap().appearance.clone();
-        let params = serde_json::json!({"brushDetail": 8.0, "shadowIntensity": 2.0, "texture": 2.0});
-        let before = Appearance { effects: vec![Effect { id: "artistic.watercolor".into(), params, visible: true }], ..today.clone() };
-        let mut d = Document::new(100.0, 100.0);
-        d.version = 3;
-        d.graphic_styles.push(GraphicStyle { id: 7, ..GraphicStyle::new("Washed Blue", before.clone()) });
-        let (l, id) = (d.layers[0].id, d.alloc_id());
-        let mut node = Node::path(id, shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0)), before.clone());
-        node.extras_mut().graphic_style = Some(7);
-        d.insert(Some(l), 0, node).unwrap();
-        let mut file: serde_json::Value = serde_json::from_slice(&save(&d, false)).unwrap();
-        for (app, want) in [("VectorCraft 0.27.0", &today), ("VectorCraft 0.28.0", &before)] {
-            file["generator"] = app.into();
-            let back = load(&serde_json::to_vec(&file).unwrap()).unwrap();
-            let style = back.graphic_style("Washed Blue").unwrap();
-            let node = back.node(id).unwrap();
-            assert_eq!((&*node.appearance, &style.appearance, node.extras().graphic_style), (want, want, Some(style.id)), "{app}");
+        let library = vectorcraft_doc::style_libs::builtin_style_library("painted-sketched").unwrap();
+        let watercolor = json!({"brushDetail": 8.0, "shadowIntensity": 2.0, "texture": 2.0});
+        let pastels = json!({
+            "strokeLength": 8.0,
+            "strokeDetail": 9.0,
+            "texture": "canvas",
+            "scaling": 100.0,
+            "relief": 5.0,
+            "lightDirection": "topLeft",
+            "invert": false
+        });
+        for (name, effect, params) in [("Washed Blue", "artistic.watercolor", watercolor), ("Pastel Heather", "artistic.roughPastels", pastels)] {
+            let today = library.style(name).unwrap().appearance.clone();
+            let before = Appearance { effects: vec![Effect { id: effect.into(), params, visible: true }], ..today.clone() };
+            let mut d = Document::new(100.0, 100.0);
+            d.version = 3;
+            d.graphic_styles.push(GraphicStyle { id: 7, ..GraphicStyle::new(name, before.clone()) });
+            let (l, id) = (d.layers[0].id, d.alloc_id());
+            let mut node = Node::path(id, shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0)), before.clone());
+            node.extras_mut().graphic_style = Some(7);
+            d.insert(Some(l), 0, node).unwrap();
+            let mut file: serde_json::Value = serde_json::from_slice(&save(&d, false)).unwrap();
+            for (app, want) in [("VectorCraft 0.27.0", &today), ("VectorCraft 0.28.0", &before)] {
+                file["generator"] = app.into();
+                let back = load(&serde_json::to_vec(&file).unwrap()).unwrap();
+                let style = back.graphic_style(name).unwrap();
+                let node = back.node(id).unwrap();
+                assert_eq!((&*node.appearance, &style.appearance, node.extras().graphic_style), (want, want, Some(style.id)), "{name}, {app}");
+            }
         }
     }
 
