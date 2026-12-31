@@ -826,25 +826,28 @@ fn creating_outlines_of_type_in_an_overlap_group_with_geometry_effects_keeps_its
 #[test]
 fn creating_outlines_of_clipping_type_with_an_inline_graphic_keeps_its_region() {
     let _fonts = adding_fonts();
-    let with_inline = |change: Change| {
+    let with_inline = |change: Change, characters: &str| {
         let (mut s, mask) = type_clip(change, false, None, false);
         let text = the_type(&s.doc().unwrap().doc);
+        s.execute("text.setText", &json!({"ids": [text.0], "text": characters})).unwrap();
         let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 60, "height": 90})).unwrap()["id"].as_u64().unwrap();
         s.execute("symbol.new", &json!({"ids": [id], "name": "Box"})).unwrap();
         s.execute("text.insertInline", &json!({"id": text.0, "at": 2, "symbol": "Box"})).unwrap();
         (s, mask, text)
     };
-    let (mut s, mask, text) = with_inline(bars);
+    let (mut s, mask, text) = with_inline(bars, "HE O");
     s.execute("effect.apply", &json!({"ids": [text.0], "effect": "distort.transform", "params": {"scaleV": 60.0}, "item": null})).unwrap();
     let before = picture(&s.doc().unwrap().doc);
     create_outlines(&mut s, mask, "bars");
     same_look("bars", &before, &picture(&s.doc().unwrap().doc)).unwrap();
 
-    let (mut s, mask, _) = with_inline(painted);
-    create_outlines(&mut s, mask, "painted");
-    let mut instances = 0;
-    s.doc().unwrap().doc.node(mask).unwrap().walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
-    assert_ne!(instances, 0);
+    for (what, characters) in [("painted", "HE O"), ("only spaces beside the graphic", "    ")] {
+        let (mut s, mask, _) = with_inline(painted, characters);
+        create_outlines(&mut s, mask, what);
+        let mut instances = 0;
+        s.doc().unwrap().doc.node(mask).unwrap().walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+        assert_ne!(instances, 0, "{what}");
+    }
 }
 
 /// Clipping type that Edit Text shows flat is outlined where it clips once Edit Text ends.
@@ -1504,6 +1507,52 @@ fn outlining_clipping_type_without_letters_adds_no_empty_group() {
             assert_eq!((n.children().unwrap().len(), n.clips()), (2, !frame), "{what}");
             same_look(&what, &before, &picture(doc)).unwrap();
         }
+    }
+}
+
+/// The Crop Marks of clipping type without letters go around the reach of its strokes, and Create Outlines
+/// leaves them there: for type that clips on its own and for a frame of a story that clips.
+#[test]
+fn outlining_stroked_clipping_type_without_letters_keeps_its_crop_marks_in_place() {
+    let _fonts = adding_fonts();
+    let marks = |doc: &Document, n: &Node| vectorcraft_render::effects::crop_marks_art(Some(doc), n).unwrap().visual_bounds().unwrap();
+    let placed = |story: bool, width: f64| {
+        let what = format!("in a story: {story}, a stroke of {width} pt");
+        let (mut s, mask, text) = if story {
+            let (s, mask, [_, blank]) = story_clip(painted);
+            (s, mask, blank)
+        } else {
+            let (s, mask) = type_clip(painted, true, None, false);
+            let text = the_type(&s.doc().unwrap().doc);
+            (s, mask, text)
+        };
+        s.edit("Leave only spaces", |d, _| {
+            d.text_threads.clear();
+            let Some(NodeKind::Text(t)) = d.node_mut(text).map(|n| &mut n.kind) else { panic!("type") };
+            without_bars(t);
+            for r in &mut t.runs {
+                r.text = " ".into();
+                r.style.stroke_width = width;
+            }
+            t.cached_bounds = None;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("effect.apply", &json!({"ids": [text.0], "effect": "cropMarks", "params": {}, "item": null})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let before = marks(doc, &doc.node(text).unwrap().clip_paint().stroke.unwrap());
+        create_outlines(&mut s, mask, &what);
+        let doc = &s.doc().unwrap().doc;
+        let mut after = vec![];
+        doc.node(mask).unwrap().walk(&mut |n| after.extend(n.appearance.has_crop_marks().then(|| marks(doc, n))));
+        let [after] = after[..] else { panic!("{what}: one object has the marks, not {after:?}") };
+        let moved = [after.x0 - before.x0, after.y0 - before.y0, after.x1 - before.x1, after.y1 - before.y1];
+        assert!(moved.map(f64::abs).iter().sum::<f64>() < 1e-6, "{what}: {before:?} to {after:?}");
+        before
+    };
+    for story in [false, true] {
+        let [thin, wide] = [2.0, 22.0].map(|width| placed(story, width));
+        assert!(thin.x0 - wide.x0 > 5.0 && wide.y1 - thin.y1 > 5.0, "in a story: {story}: {thin:?} and {wide:?}");
     }
 }
 

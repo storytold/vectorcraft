@@ -185,7 +185,8 @@ pub struct NodeExtras {
     pub carries_marks: bool,
     /// On the box that the Crop Marks of clipping type with inline graphics go around
     /// ([`Node::clip_paint`]): that type, to measure how far its graphics paint past the box in a
-    /// document. Copies keep it. Documents do not save it.
+    /// document. On clipping type without letters that is outlined without its fills and strokes: the type
+    /// with those that its Crop Marks go around. Copies keep it. Documents do not save it.
     pub marks_around: Option<std::sync::Arc<Node>>,
     /// On a group of a clipping path's pieces, or one in it, that keeps only some of its fills and
     /// strokes ([`Node::with_whole_pieces`]): that group with all of them, whose bounds the effects of

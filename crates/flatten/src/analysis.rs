@@ -2157,7 +2157,8 @@ pub(super) fn outlined_clipping_text(doc: &Document, n: &Node) -> Option<Node> {
 /// Clipping type `n` of `d` without the fills and strokes of its characters, when it has no glyphs,
 /// underline or strikethrough bars or inline graphics that they draw: [`Node::clip_paint`] then gives
 /// no part for them, which would become a group without objects. The type keeps its frame's paint and
-/// its effects. `None` for type that keeps its fills and strokes and for other objects.
+/// its effects, and its Crop Marks go around the paint it had ([`vectorcraft_doc::NodeExtras::marks_around`]).
+/// `None` for type that keeps its fills and strokes and for other objects.
 fn without_undrawn_paint(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     if !n.paints_as_clip() {
@@ -2183,7 +2184,24 @@ fn without_undrawn_paint(d: &Document, n: &Node) -> Option<Node> {
     if let NodeKind::Text(unpainted) = &mut unpainted.kind {
         unpainted.type_path_paint.clone_from(&t.type_path_paint);
     }
+    unpainted.extras_mut().marks_around = Some(Arc::new(marked_paint(n)));
     Some(unpainted)
+}
+
+/// Clipping type `n` with the paint that its Crop Marks go around on the canvas: the marks are drawn with
+/// its strokes when it has some, without the fills of its characters and the paint of its frame, and
+/// otherwise go around all that it paints ([`Node::clip_paint`]).
+fn marked_paint(n: &Node) -> Node {
+    let mut marked = n.clone();
+    if n.strokes_as_clip()
+        && let NodeKind::Text(t) = &mut marked.kind
+    {
+        t.type_path_paint = None;
+        for r in &mut t.runs {
+            r.style.fill = vectorcraft_doc::color::Paint::None;
+        }
+    }
+    marked
 }
 
 /// Whether object `root` of `source` is at 0% opacity, or in a group or layer that is, and knocks
@@ -3207,7 +3225,13 @@ fn clipping_group_mut(n: &mut Node, clip: NodeId) -> Option<&mut Node> {
 /// Restore the other type's paint and remove copied non-type paint while keeping its region effects.
 fn keep_clip_paint(region: &mut Node, source: &Node, outlined: &dyn Fn(NodeId) -> bool, copied: &HashSet<NodeId>, stays: bool) -> bool {
     match &source.kind {
-        NodeKind::Text(_) if outlined(source.id) => !stays || matches!(region.kind, NodeKind::Text(_)),
+        NodeKind::Text(_) if outlined(source.id) => {
+            // The Crop Marks have left the region.
+            if region.extras().marks_around.is_some() {
+                region.extras_mut().marks_around = None;
+            }
+            !stays || matches!(region.kind, NodeKind::Text(_))
+        }
         NodeKind::Text(_) => {
             *region = source.clone();
             true
