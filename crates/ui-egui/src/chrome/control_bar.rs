@@ -384,9 +384,8 @@ fn with_icon(item: MenuItem<'_>, icon: Option<IconId>) -> MenuItem<'_> {
     }
 }
 
-/// `item` with the current keyboard shortcut of command `id` with `params` at its end, as the menu bar shows it, when it
-/// has one.
-fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, params: &Value, ui: &Ui) -> MenuItem<'a> {
+/// Adds the current shortcut of command `id` with `params` to the end of the row.
+pub(crate) fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, params: &Value, ui: &Ui) -> MenuItem<'a> {
     let command = craft::keymap::CommandRef::with_params(id, params.clone());
     match craft::ui::runtime::commands::chord(ui.ctx(), &command) {
         Some(chord) => item.shortcut(chord.display(crate::keymap::platform())),

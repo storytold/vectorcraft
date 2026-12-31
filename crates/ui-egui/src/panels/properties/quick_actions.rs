@@ -683,11 +683,14 @@ pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]
     let mut unite = None;
     Menu::new(tl!("More Quick Actions")).opened_by(&opener, Trigger::Click).show(ui, |ui, _| {
         let rows = more_rows(app, shown);
-        more_menu_rows(ui, &rows, false, &mut unite);
+        let members = !vectorcraft_engine::cmd::selected_member_modes(&app.session).is_empty();
+        let alt = ui.input(|i| i.modifiers.alt);
+        let shortcuts = super::super::pathfinder::shape_mode_shortcuts(app, UNITE, members, alt);
+        more_menu_rows(ui, &rows, false, shortcuts.first().copied(), &mut unite);
         Divider::horizontal().show(ui);
         let tools = tool_rows(app, shown);
         Menu::submenu_row(ui, tl!("Add to Quick Actions"), |ui, _| {
-            more_menu_rows(ui, &rows, true, &mut unite);
+            more_menu_rows(ui, &rows, true, None, &mut unite);
             Divider::horizontal().show(ui);
             Menu::submenu_row(ui, tl!("Tools"), |ui, _| {
                 for (heading, rows) in &tools {
@@ -713,18 +716,23 @@ pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]
 /// Draws `rows` of the More Quick Actions menu: a click on a command runs it, or with `adding` adds it to the Quick
 /// Actions. A click on Unite sets `unite` to whether Alt was held at the click ([`activation_alt`]), for the caller to
 /// run.
-fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool, unite: &mut Option<bool>) {
+fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool, unite_shortcut: Option<craft::keymap::Chord>, unite: &mut Option<bool>) {
     for row in rows {
         match row {
             MoreRow::Menu(title, inner) => {
-                Menu::submenu_row(ui, title.clone(), |ui, _| more_menu_rows(ui, inner, adding, unite));
+                Menu::submenu_row(ui, title.clone(), |ui, _| more_menu_rows(ui, inner, adding, unite_shortcut, unite));
             }
             MoreRow::Item(entry, offer) if adding => {
                 let add = CommandRef::with_params(ADD, json!({ "command": entry.id }));
                 MenuItem::command(add).label(entry.label.clone()).enabled(*offer == Offer::Addable).show(ui);
             }
             MoreRow::Item(entry, _) if entry.id == UNITE => {
-                let out = MenuItem::new(entry.label.clone()).show(ui);
+                let item = MenuItem::new(entry.label.clone());
+                let item = match unite_shortcut {
+                    Some(chord) => item.shortcut(chord.display(crate::keymap::platform())),
+                    None => item,
+                };
+                let out = item.show(ui);
                 if out.ran {
                     *unite = Some(activation_alt(ui, &out.response));
                 }

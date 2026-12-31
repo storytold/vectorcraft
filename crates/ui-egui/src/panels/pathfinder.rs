@@ -2,8 +2,10 @@
 //! Alt-clicking a Shape Mode makes a compound shape; with members of one selected, a Shape Mode
 //! sets theirs.
 
+use std::sync::Arc;
+
 use craft::behavior::{IconId, Mixed};
-use craft::keymap::CommandRef;
+use craft::keymap::{Chord, CommandRef};
 use craft::theme::{ColorToken, Srgba};
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::contract::{Bind, Gap, MemoProps, Props as _, Show as _, ShowContainer as _, TooltipSpec};
@@ -159,12 +161,17 @@ pub(crate) fn shape_mode(app: &mut VectorcraftApp, op: &str, mode: ShapeMode, me
     }
 }
 
+/// The shortcuts for a Shape Mode while it runs its Pathfinder command.
+pub(crate) fn shape_mode_shortcuts(app: &VectorcraftApp, command: &str, members: bool, alt: bool) -> Arc<[Chord]> {
+    if members || alt != app.ui.shape_modes_compound {
+        return Arc::default();
+    }
+    crate::menus::all_shortcuts_of(app, command)
+}
+
 /// The shortcut tooltip for a Shape Mode that runs its Pathfinder command.
 pub(crate) fn shape_mode_shortcut_tip(app: &VectorcraftApp, command: &str, name: &str, members: bool, alt: bool) -> Option<String> {
-    if members || alt != app.ui.shape_modes_compound {
-        return None;
-    }
-    let chords = crate::menus::all_shortcuts_of(app, command);
+    let chords = shape_mode_shortcuts(app, command, members, alt);
     (!chords.is_empty()).then(|| crate::keymap::with_keys(name, &chords))
 }
 

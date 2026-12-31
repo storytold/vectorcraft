@@ -1403,6 +1403,25 @@ fn the_control_bar_s_snapping_menus_show_the_current_shortcuts() {
     }
 }
 
+#[test]
+fn pen_options_rows_show_their_command_shortcuts() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("pen");
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1600.0, 900.0)).settle();
+    let rows = [("Rubber Band", "penOptions.rubberBand", "Shift+F11"), ("Auto Add/Delete", "penOptions.autoAddDelete", "Shift+F12")];
+    for (_, id, shortcut) in rows {
+        bar.app().run("shortcuts.set", json!({"id": id, "shortcut": shortcut, "force": true})).unwrap();
+    }
+    bar.settle().click("Pen Options").settle();
+    for (label, _, shortcut) in rows {
+        let node = review_8687_menu_row(&bar, label).node;
+        assert_eq!(bar.tree().shortcut_of(node), Some(crate::keymap::chord_text(shortcut).as_str()), "{label}");
+    }
+}
+
 /// The switches of the Control bar that turn a preference on and off name the shortcut of their command, or of the
 /// preference's row in Keyboard Shortcuts, in their hover text, above what the switch does. One without a shortcut
 /// names none.

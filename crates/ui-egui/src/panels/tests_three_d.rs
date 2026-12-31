@@ -1434,7 +1434,7 @@ fn expand_as_wireframes_names_its_shortcut_above_the_help() {
     panel.frame();
     let named = crate::keymap::with_keys(button, &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
     let tip = format!("{named}\n{}", super::EXPAND_WIREFRAMES_HELP);
-    assert!(!panel.painted(&tip).is_empty(), "{:?}", panel.texts());
+    assert_eq!(panel.painted(&tip).len(), 1, "{:?}", panel.texts());
 }
 
 /// With Trace Strokes as Single Lines on, the panel's button gives a stroked plane as one path.

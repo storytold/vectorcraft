@@ -1406,7 +1406,8 @@ fn pen_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).popup(PopupKind::Menu).popup_mark(PopupMark::Beside).show(ui);
         Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
             for switch in crate::menus::tool_switches::of_tool("pen") {
-                if MenuItem::new(tl!(switch.label)).check(switch.is_on(&app.session.prefs)).tooltip(tl!(switch.tip)).show(ui).ran {
+                let item = MenuItem::new(tl!(switch.label)).check(switch.is_on(&app.session.prefs)).tooltip(tl!(switch.tip));
+                if crate::chrome::with_shortcut(item, switch.id, &json!({}), ui).show(ui).ran {
                     ran = Some(switch.id);
                 }
             }

@@ -32,7 +32,7 @@ pub use control_bar::{
 };
 pub(crate) use control_bar::{
     BarOpener, BarPopovers, close_hidden_bar_popovers, control_bar_place, control_version, group_on, keep_control_bar_place, note_popover_opener,
-    preference_switch, rank,
+    preference_switch, rank, with_shortcut,
 };
 pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
 pub(crate) use document_bar::{document_bar_version, document_bar_visible};

@@ -230,11 +230,8 @@ pub(crate) fn listed_engine_commands() -> impl Iterator<Item = &'static vectorcr
     })
 }
 
-/// Is UI command `id` a result? The palette's own toggle ([`PALETTE_TOGGLE`]) is none, nor is a command that only
-/// answers when it runs with no params ([`crate::shortcut_editor::UI_ANSWERS`]) or that fails without a param a pick
-/// does not give ([`crate::shortcut_editor::ui_command_needs_params`]): `ui.panelView` needs a `panel`. A row of a panel
-/// menu or of Keyboard Shortcuts that gives the param still runs such a command, [`named_drafts`] lists each filter
-/// plug-in that `plugin.dialog` opens, and a script of the Scripts folder runs from File › Scripts.
+/// Lists UI command `id` unless it is the palette toggle, only returns a value, or its params doc names a field
+/// the caller must supply to run the command's named action.
 fn lists_ui_command(id: &str) -> bool {
     id != PALETTE_TOGGLE && !crate::shortcut_editor::UI_ANSWERS.contains(&id) && !crate::shortcut_editor::ui_command_needs_params(id)
 }

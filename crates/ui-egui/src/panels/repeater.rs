@@ -1066,33 +1066,41 @@ mod tests {
         assert!(crate::panel_docking::visible(&app, ID));
     }
 
-    /// Release names the shortcut of its command in its hover text while one Repeat is selected, alone or with other
-    /// objects. With several, a click releases the Repeater shown and the shortcut releases every one selected, so the
-    /// hover text names none.
+    /// Release and Expand name their shortcuts while one Repeat is selected, alone or with other objects.
     #[test]
-    fn release_names_its_shortcut_while_one_repeat_is_selected() {
+    fn release_and_expand_name_their_shortcuts_while_one_repeat_is_selected() {
         crate::i18n::set_current(crate::i18n::Lang::EN);
         let mut panel = panel();
-        panel.app().run("shortcuts.set", json!({"id": "object.repeat.release", "shortcut": "Shift+F11", "force": true})).unwrap();
-        let named = crate::keymap::with_keys("Release", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+        let actions = [("Release", "object.repeat.release", "Shift+F11"), ("Expand", "object.repeat.expand", "Shift+F12")];
+        let tips = actions.map(|(label, id, shortcut)| {
+            panel.app().run("shortcuts.set", json!({"id": id, "shortcut": shortcut, "force": true})).unwrap();
+            (label, crate::keymap::with_keys(label, &[craft::keymap::Chord::parse(shortcut).unwrap()]))
+        });
         let repeater = selected(&mut panel.app()).unwrap()["id"].clone();
-        let shown = tip(&mut panel, "Release");
-        assert!(shown.lines().any(|line| line == named), "{named} in {shown:?}");
-        // The copy of the Repeater, then a rectangle, selected with it.
-        for (command, params, wanted) in [
-            ("edit.duplicate", json!({"dx": 200}), "Release"),
-            ("shape.rectangle", json!({"x": 150, "y": 150, "width": 10, "height": 10}), named.as_str()),
-        ] {
+        for (label, named) in &tips {
+            let shown = tip(&mut panel, label);
+            assert!(shown.lines().any(|line| line == named.as_str()), "{named} in {shown:?}");
+        }
+        for (command, params, repeats) in
+            [("edit.duplicate", json!({"dx": 200}), 2), ("shape.rectangle", json!({"x": 150, "y": 150, "width": 10, "height": 10}), 1)]
+        {
             let mut app = panel.app();
             app.run("select.set", json!({"ids": [repeater]})).unwrap();
             app.run(command, params).unwrap();
             let made = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).next().unwrap();
             app.run("select.set", json!({"ids": [repeater, made]})).unwrap();
             assert_eq!(selection_len(&app), 2, "after {command}");
+            assert_eq!(vectorcraft_engine::cmd::selected_repeats(&app.session).len(), repeats, "after {command}");
             drop(app);
             panel.frame();
-            let shown = tip(&mut panel, "Release");
-            assert!(shown.lines().any(|line| line == wanted), "{wanted} after {command} in {shown:?}");
+            for (label, named) in &tips {
+                let shown = tip(&mut panel, label);
+                let wanted = if repeats == 1 { named.as_str() } else { *label };
+                assert!(shown.lines().any(|line| line == wanted), "{wanted} after {command} in {shown:?}");
+                if repeats == 2 {
+                    assert!(!shown.lines().any(|line| line == named.as_str()), "{named} after {command} in {shown:?}");
+                }
+            }
         }
     }
 
@@ -1111,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn convert_names_its_shortcut_with_a_repeater_and_a_radial_repeat_selected() {
+    fn convert_names_its_shortcut_while_one_repeater_is_selected() {
         crate::i18n::set_current(crate::i18n::Lang::EN);
         let mut panel = panel();
         let repeater = shown_id(&panel.app()).unwrap();
@@ -1124,6 +1132,20 @@ mod tests {
         let named = crate::keymap::with_keys("Convert to Symbol Set", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
         let shown = tip(&mut panel, "Convert to Symbol Set");
         assert!(shown.lines().any(|line| line == named), "{named} in {shown:?}");
+
+        let mut app = panel.app();
+        app.run("select.set", json!({"ids": [repeater]})).unwrap();
+        app.run("edit.duplicate", json!({"dx": 200})).unwrap();
+        let copy = shown_id(&app).unwrap();
+        assert_ne!(copy, repeater);
+        assert!(is_repeater(&app, copy));
+        app.run("select.set", json!({"ids": [repeater, copy]})).unwrap();
+        assert_eq!(vectorcraft_engine::cmd::selected_repeats(&app.session).len(), 2);
+        drop(app);
+        panel.frame();
+        let shown = tip(&mut panel, "Convert to Symbol Set");
+        assert!(shown.lines().any(|line| line == "Convert to Symbol Set"), "{shown:?}");
+        assert!(!shown.lines().any(|line| line == named), "{named} in {shown:?}");
     }
 
     /// Whether node `id` of the active document is a Repeater.

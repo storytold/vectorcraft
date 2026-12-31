@@ -1431,7 +1431,7 @@ fn symbol_bar_reset_names_its_shortcut_in_the_hover_text() {
     panel.frame();
     panel.frame();
     let named = crate::keymap::with_keys("Reset Transformation", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
-    assert!(!panel.painted(&named).is_empty(), "{:?}", panel.texts());
+    assert_eq!(panel.painted(&named).len(), 1, "{:?}", panel.texts());
 }
 
 /// The Control bar's Edit Symbol names the shortcut of its command in its hover text, and names none while a symbol
