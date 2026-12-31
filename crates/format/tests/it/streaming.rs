@@ -117,6 +117,45 @@ fn save_to_writes_what_save_with_returns() {
     assert!(save_to(&d, &SaveOptions { compress: true, ..SaveOptions::default() }, Full).is_err());
 }
 
+/// The write that holds byte `at` fails, and every other one succeeds, so a save that drops the error
+/// ends without one.
+struct FailsAt {
+    at: usize,
+    seen: usize,
+}
+
+impl Write for FailsAt {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let from = self.seen;
+        self.seen += buf.len();
+        if (from..self.seen).contains(&self.at) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_write_that_fails_inside_the_document_fails_the_save() {
+    let mut d = mixed();
+    for title in ["Short".to_owned(), "Long".repeat(100_000)] {
+        d.title = title;
+        for pretty in [false, true] {
+            let o = SaveOptions { pretty, ..SaveOptions::default() };
+            let plain = save_with(&d, &o).unwrap();
+            let start = plain.windows(11).position(|w| w == b"\"document\":").unwrap() + 11;
+            let end = plain.windows(9).rposition(|w| w == b"\"images\":").unwrap();
+            for at in [start + 2, end - 20] {
+                let saved = save_to(&d, &o, FailsAt { at, seen: 0 });
+                assert!(saved.is_err_and(|e| e.to_string().contains("disk full")), "byte {at}, pretty {pretty}");
+            }
+        }
+    }
+}
+
 /// `plain` with its JSON changed by `edit` (the data after it kept).
 fn with_json(plain: &[u8], edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
     let at = plain.windows(BLOB_MAGIC.len()).position(|w| w == BLOB_MAGIC).unwrap();

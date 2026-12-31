@@ -1068,7 +1068,7 @@ fn outline_reservation(orig: &Node) -> usize {
         .effects
         .iter()
         .filter(|e| e.visible && e.id == "distort.zigZag")
-        .fold(1_usize, |times, e| times.saturating_mul(e.params["ridges"].as_f64().unwrap_or(4.0).clamp(0.0, 100.0) as usize + 1));
+        .fold(1_usize, |times, e| times.saturating_mul(random_transform::num(&e.params, "ridges", 4.0).clamp(0.0, 100.0) as usize + 1));
     counted(orig, times)
 }
 
