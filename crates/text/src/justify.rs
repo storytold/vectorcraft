@@ -46,6 +46,13 @@ impl Flex {
     pub fn shrink(&self) -> f64 {
         self.word.1 + self.letter.1 + self.glyph.1
     }
+    /// The same, with a glyph scaling that takes no more than `advance` off the glyph.
+    pub fn within(mut self, advance: f64) -> Self {
+        if advance.is_finite() {
+            self.glyph.1 = self.glyph.1.min(advance.max(0.0));
+        }
+        self
+    }
 }
 
 /// A glyph justification spreads space over as a word space (tabs keep their stops). The

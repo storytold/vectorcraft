@@ -2431,6 +2431,55 @@ fn a_gap_that_closes_on_a_line_with_narrowed_glyphs_leaves_no_negative_advance()
     }
 }
 
+/// A tracked mark that a rule has taken space off, before it or at a line's start or end, narrows by no
+/// more than the advance it has left on a line that scales its glyphs down.
+#[test]
+fn a_mark_that_a_rule_narrowed_keeps_its_advance_nonnegative_on_a_line_with_narrowed_glyphs() {
+    use MojikumiClass::{Ideographic, LineEnd, LineStart, MiddleDot, OpeningBracket};
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    // The rule that closes a space, the text before the mark, the mark and its tracking, the text after
+    // it, and the length of the line without its word space. The last rule does not apply to the
+    // bracket inside the line: its 8 pt narrow by 4 pt, and the line's 68 pt by 34 pt.
+    for (rule, before, mark, tracking, after, length) in [
+        ((Ideographic, OpeningBracket), "一", "「", -750.0, "二 三", 38.75),
+        ((LineStart, OpeningBracket), "", "「", -750.0, "二 三", 25.0),
+        ((MiddleDot, LineEnd), "二 三", "・", -600.0, "", 23.0),
+        ((LineStart, OpeningBracket), "一", "「", -600.0, "二 三", 34.5),
+    ] {
+        let mut set = MojikumiSet::new("Closed".into(), Mojikumi::None);
+        set.set_spacing(rule.0, rule.1, MojikumiSpacing::new(0, 0, 0, 0).unwrap());
+        let set = std::sync::Arc::new(set);
+        let lay = |measure: Option<f64>| {
+            let mut t = full_width_type(before, Mojikumi::None, false, measure);
+            let plain = t.runs[0].style.clone();
+            t.runs.retain(|run| !run.text.is_empty());
+            t.runs.push(TextRun::new(mark, CharStyle { tracking, ..plain.clone() }));
+            if !after.is_empty() {
+                t.runs.push(TextRun::new(after, plain));
+            }
+            t.para.mojikumi_set = Some(set.clone());
+            t.para.composer = Composer::EveryLine;
+            t.para.justification.word_spacing = [100.0; 3];
+            t.para.justification.letter_spacing = [0.0; 3];
+            t.para.justification.glyph_scaling = [50.0, 100.0, 100.0];
+            if measure.is_some() {
+                t.para.justify = Justify::JustifyAll;
+            }
+            layout(&db, &t)
+        };
+        let text = format!("{before}{mark}{after}");
+        let at = text.chars().position(|c| c == ' ').expect("a word space");
+        let measure = lay(None).glyphs[at].advance + length;
+        let l = lay(Some(measure));
+        assert_eq!(l.lines.len(), 1, "{text}");
+        let advances: Vec<f64> = l.glyphs.iter().map(|g| g.advance).collect();
+        assert!(advances.iter().all(|&advance| advance > -1e-6), "{text}: {advances:?}");
+        assert!((advances.iter().sum::<f64>() - measure).abs() < 0.01, "{text}: {advances:?} for {measure}");
+    }
+}
+
 /// In vertical type, a gap that closes before a middle dot moves the dot up the column, and space at
 /// the column's start moves its first character down. Neither moves a character across the column.
 #[test]

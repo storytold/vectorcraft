@@ -721,8 +721,11 @@ impl Ctx<'_> {
                 // A leading space taken off moves it up the column after the turn, and the space
                 // before a column's first character down it (moving the turning point instead
                 // would move it across the column too).
+                let middle = Vec2::new(at + cell * 0.5, origin.y - upright_centre(g, cell));
                 let turn = Affine::translate((g.kern_shift - g.lead, upright_across(g, em)))
-                    * Affine::rotate_about(-std::f64::consts::FRAC_PI_2, Point::new(at + cell * 0.5, origin.y - upright_centre(g, cell)));
+                    * Affine::translate(middle)
+                    * craft_geom::rotate_deg(-90.0)
+                    * Affine::translate(-middle);
                 m = shift * turn * unshift * m;
                 // Its own advance across, from where the cell centres it: where the shaper set the
                 // next glyph of its cluster.

@@ -1,7 +1,8 @@
 use super::bidi::{is_rtl, para_bidi_with, visual_order};
 use super::breaking::{
-    CustomGap, KinsokuRules, Metrics, PUSH_IN_SQUEEZE, Pen, break_line_with_mojikumi, candidates, closes, drawn_after_tab, drawn_width, hangs,
-    largest_em, leader_outline, optical_hangs, optical_hangs_rtl, optical_punct, optical_share, roman_share, tab_advance, word_width,
+    CustomGap, KinsokuRules, Metrics, PUSH_IN_SQUEEZE, Pen, break_line_with_mojikumi, candidates, closes, drawn_after_tab, drawn_width,
+    first_word_width, hangs, largest_em, leader_outline, optical_hangs, optical_hangs_rtl, optical_punct, optical_share, roman_share, tab_advance,
+    word_width,
 };
 use super::region::Region;
 use super::vertical::{
@@ -102,19 +103,24 @@ fn line_start_credit(para: &ParaStyle, glyph: &SGlyph, before: Option<mojikumi::
     flush.or_else(|| own_lead.map(|lead| lead - glyph.lead)).unwrap_or(0.0)
 }
 
+/// Works out how much narrower a line with each glyph alone is set, and the same with room for its mark
+/// at full width.
+type AloneEnds<'a> = dyn Fn() -> (Vec<f64>, Vec<f64>) + 'a;
+
 /// Every-line composition of paragraph glyphs `sg` if applicable (area text, justified or ragged,
 /// in any frame shape, with or without text wrap); `None` falls back to the greedy single-line
 /// composer. With `continued`, the paragraph continues from the frame before,
 /// and its first composed line is not its first line. `line_end` is how much narrower a line
 /// ending with each glyph is set ([`ParagraphData::line_end`]), and `full_line_end` the same on a
-/// line with room for its last mark at full width ([`ParagraphData::full_line_end`]).
+/// line with room for its last mark at full width ([`ParagraphData::full_line_end`]). `alone_ends`
+/// gives both for a line with that glyph alone, and empty lists without `custom_pairs`.
 #[allow(clippy::too_many_arguments)]
 fn compose_para(
     cx: &Ctx<'_>,
     sg: &[SGlyph],
     flex: &[Flex],
     custom_pairs: Option<&[Option<mojikumi::PairSpacing>]>,
-    (line_end, full_line_end): (&[f64], &[f64]),
+    (line_end, full_line_end, alone_ends): (&[f64], &[f64], &AloneEnds<'_>),
     para: &ParaStyle,
     pen: &Pen<'_>,
     rtl: bool,
@@ -156,6 +162,7 @@ fn compose_para(
     if !ragged && custom_pairs.is_some_and(|pairs| pairs.iter().any(Option::is_some)) && sg.iter().any(|g| g.level.is_rtl()) {
         return None;
     }
+    let (alone_end, full_alone_end) = alone_ends();
     let shaped = !constant_width(pen.regions) && sg.iter().any(|g| Metrics::of(g) != m);
     let total: f64 = sg.iter().map(|g| g.adv).sum();
     // The same rule as the line loop below: an opening bracket starting a wrapped line gives up
@@ -173,7 +180,7 @@ fn compose_para(
         // Only the first line's first word is known here. Later lines are placed as the composed
         // lines need: each fits its width, so its first word does too. It is measured as the line
         // loop measures it, with Mojikumi's narrower start and end.
-        let word = if first { word_width(sg, 0, line_end, kinsoku, para.burasagari) - start_credit(0) } else { 0.0 };
+        let word = if first { first_word_width(sg, 0, (line_end, &alone_end), kinsoku, para.burasagari) - start_credit(0) } else { 0.0 };
         let Some((b, x0, x1, _)) = sim.place(m, ind_l, para.right_indent, word) else { break };
         let w = x1 - x0 - ind_l - para.right_indent;
         widths.push(w);
@@ -206,7 +213,8 @@ fn compose_para(
     let tolerances: &[f64] = if balance { &[f64::INFINITY] } else { &[1.0, f64::INFINITY] };
     // A line's last character is set narrower, as the line loop sets it. On a justified line a mark
     // that is set full width where it fits starts at that width and can close to its narrow one.
-    let set_end = if !ragged && custom_pairs.is_some() && !full_line_end.is_empty() { full_line_end } else { line_end };
+    let (set_end, set_alone) =
+        if !ragged && custom_pairs.is_some() && !full_line_end.is_empty() { (full_line_end, &full_alone_end) } else { (line_end, &alone_end) };
     let end_credit = |end: usize| end.checked_sub(1).and_then(|k| set_end.get(k)).copied().unwrap_or(0.0);
     let capacity = custom_pairs.map(|pairs| {
         let set = para.mojikumi_set.as_deref();
@@ -220,16 +228,24 @@ fn compose_para(
             let loss = mojikumi::scaling_loss(flex, j);
             let start = set.filter(|_| !rtl).and_then(|set| mojikumi::edge_spacing(set, glyph, true, start_advance - loss, cx.vertical));
             let first = mojikumi::line_start_gap(pairs, sg, flex, j, start_advance - start.map_or(0.0, |gap| gap.shrink), cx.vertical);
-            let end = set.and_then(|set| mojikumi::edge_spacing(set, glyph, false, glyph.adv - end_credit(j + 1) - loss, cx.vertical));
             let room = |gap: Option<mojikumi::PairSpacing>| gap.map_or((0.0, 0.0), |gap| (gap.stretch, gap.shrink));
-            let (end_stretch, end_shrink) = room(end);
-            let mark = (line_end.get(j).copied().unwrap_or(0.0) - end_credit(j + 1)).max(0.0);
+            // The range of the space at the line's end, for a glyph with `advance` that the end takes
+            // `credit` off, or `narrow` where the last mark is set at its narrow width.
+            let end_range = |advance: f64, credit: f64, narrow: f64| {
+                let end = set.and_then(|set| mojikumi::edge_spacing(set, glyph, false, advance - credit - loss, cx.vertical));
+                let (stretch, shrink) = room(end);
+                (stretch, shrink + (narrow - credit).max(0.0))
+            };
+            let at = |ends: &[f64]| ends.get(j).copied().filter(|end| end.is_finite()).unwrap_or(0.0);
+            let alone = at(set_alone);
             values.push(crate::composer::CustomSpacing {
                 pair: pair.map(|gap| (gap.stretch, gap.shrink)),
                 spread: if pair.is_none_or(|gap| gap.preset) { spread(j) } else { 0.0 },
                 start: room(start),
                 start_loss: pair.zip(first).map_or(0.0, |(gap, first)| gap.shrink - first.shrink),
-                end: (end_stretch, end_shrink + mark),
+                end: end_range(glyph.adv, end_credit(j + 1), line_end.get(j).copied().unwrap_or(0.0)),
+                alone,
+                alone_end: end_range(start_advance, alone, at(&alone_end)),
                 hyphen: pair.map_or(0.0, |gap| gap.change),
             });
         }
@@ -239,7 +255,7 @@ fn compose_para(
     if shaped {
         // Both passes share the placements tried and one search budget.
         let mirror = mirrors_indents(para, rtl, cx.vertical);
-        let mut measure = super::shaped::Shaped::new(sg, line_end, para, &start_credit, continued, mirror, pen);
+        let mut measure = super::shaped::Shaped::new(sg, (line_end, &alone_end), para, &start_credit, continued, mirror, pen);
         let mut pass = |p: &Params| crate::composer::compose_with(sg, &mut measure, &start_credit, &end_credit, &cands, (flex, custom), p);
         return tolerances.iter().find_map(|&tolerance| pass(&params(tolerance)));
     }
@@ -685,7 +701,9 @@ fn prepare_paragraph<'a, 'text>(
     }
     // A line fits when it fits as it is set: with its last character narrowed by Mojikumi.
     let end_rules = rules.at_line_end(rtl);
-    let line_ends = |end_rules: MojikumiRules| -> Vec<f64> {
+    let start_credit = |k: usize, glyph: &SGlyph| line_start_credit(para, glyph, mojikumi::pair_before(custom_pairs.as_deref(), k), rtl, cx.vertical);
+    // `alone`: for a line with that glyph alone, as [`ParagraphData::start_line`] sets it.
+    let line_ends = |sg: &[SGlyph], end_rules: MojikumiRules, alone: bool| -> Vec<f64> {
         if let Some(pairs) = &custom_pairs {
             sg.iter()
                 .zip(pairs)
@@ -693,15 +711,17 @@ fn prepare_paragraph<'a, 'text>(
                 .map(|(k, (glyph, pair))| {
                     let lost = compressed.get(k).copied().unwrap_or(false);
                     let wakan = wakan.get(k).copied().unwrap_or(0.0);
-                    paired_line_end(para, glyph, (lost, wakan), *pair, end_rules, cx.vertical)
+                    let credit = if alone { start_credit(k, glyph) } else { 0.0 };
+                    let first = (credit != 0.0).then(|| SGlyph { adv: glyph.adv - credit, lead: glyph.lead + credit, ..glyph.clone() });
+                    paired_line_end(para, first.as_ref().unwrap_or(glyph), (lost, wakan), *pair, end_rules, cx.vertical)
                 })
                 .collect()
         } else {
-            (0..sg.len()).map(|k| line_end_trim(&sg, &compressed, &wakan, end_rules, k, cx.vertical)).collect()
+            (0..sg.len()).map(|k| line_end_trim(sg, &compressed, &wakan, end_rules, k, cx.vertical)).collect()
         }
     };
-    let line_end = if custom_pairs.is_some() || end_rules.trims_line_end() { line_ends(end_rules) } else { vec![] };
-    let full_line_end = end_rules.with_full_end().map(line_ends).unwrap_or_default();
+    let line_end = if custom_pairs.is_some() || end_rules.trims_line_end() { line_ends(&sg, end_rules, false) } else { vec![] };
+    let full_line_end = end_rules.with_full_end().map(|rules| line_ends(&sg, rules, false)).unwrap_or_default();
     // The paragraph above may have had its file's lines.
     pen.measure_caps(measures_caps(t));
     let kept = if rtl || continued || cx.vertical || custom_pairs.is_some() || bidi.as_ref().is_some_and(|b| b.has_rtl()) {
@@ -717,7 +737,15 @@ fn prepare_paragraph<'a, 'text>(
         // The file's lines don't suit the room here: the paragraph's own have their full height.
         clear_art(&mut sg);
     }
-    let composed = kept.or_else(|| compose_para(cx, &sg, &flex, custom_pairs.as_deref(), (&line_end, &full_line_end), para, pen, rtl, continued));
+    let alone_ends = || {
+        if custom_pairs.is_some() {
+            (line_ends(&sg, end_rules, true), end_rules.with_full_end().map(|rules| line_ends(&sg, rules, true)).unwrap_or_default())
+        } else {
+            (vec![], vec![])
+        }
+    };
+    let ends = (&line_end[..], &full_line_end[..], &alone_ends as &AloneEnds<'_>);
+    let composed = kept.or_else(|| compose_para(cx, &sg, &flex, custom_pairs.as_deref(), ends, para, pen, rtl, continued));
     pen.measure_caps(from_file || measures_caps(t));
     // Hyphenation options: the Hyphenation Zone applies with the Single-line Composer, and the
     // Hyphen Limit counts the lines in a row that end with a hyphen.
@@ -1339,6 +1367,14 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
         (Some(g), None) if ends_drawn && g.tracking.is_finite() => g.tracking,
         _ => 0.0,
     };
+    // Glyph scaling takes no more off a character than the advance that Mojikumi leaves it on this line.
+    if paragraph.custom_pairs.is_some() {
+        for j in index..body {
+            if let (Some(flex), Some(glyph)) = (paragraph.flex.get_mut(j), paragraph.sg.get(j)) {
+                *flex = flex.within(glyph.adv - if last == Some(j) { end_trim } else { 0.0 });
+            }
+        }
+    }
     LineGeometry {
         position,
         index,
