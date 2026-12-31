@@ -1913,7 +1913,7 @@ fn subregions_with_units_are_written_in_user_units() {
         r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f"><svg:feFlood x="20" y="5" width="50" height="96"/><svg:feOffset dx="1"/><svg:feFlood width="-5%" height="60"/></svg:filter>"#
     );
     assert_eq!(with_user_regions(xml, None, &subregions[..2]), None);
-    // A primitive that no unit measures stays as it is when its subregion has no area.
+    // Without an area, a primitive with a unit in its subregion gets no width, and one without stays as it is.
     assert_eq!(
         with_user_regions(xml, None, &[None; 3]).unwrap(),
         r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f"><svg:feFlood x="10%" y="5" width="0" height="1in"/><svg:feOffset dx="1"/><svg:feFlood width="0" height="50%"/></svg:filter>"#

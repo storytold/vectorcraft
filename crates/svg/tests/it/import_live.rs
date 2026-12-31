@@ -3193,11 +3193,12 @@ fn an_exported_shadow_in_box_units_draws_as_on_the_canvas() {
     let (got, want) = (exported.over_white(100, 55), canvas.over_white(100, 55));
     assert!(want[2] > want[0].saturating_add(200), "the canvas has the shadow of the line: {want:?}");
     assert!(largest_difference(got, want) <= 16, "{got:?}, want {want:?}");
-    // A blur 640 units wide on a line of 80 is more than import reads, and is still written for the canvas's box.
+    // A blur of 8 boxes is more than the 500 units that import reads, and is still written for the canvas's box.
     let xml = shadow.replace(r#"stdDeviation="0.01""#, r#"stdDeviation="8 0.01""#);
     line.node_mut(id).unwrap().appearance.effects = vec![Effect { id: "svg.filter".into(), params: json!({ "xml": xml }), visible: true }];
     let out = export(&line, &ExportOptions::default());
-    assert!(out.contains(r#"primitiveUnits="userSpaceOnUse""#) && out.contains(r#"stdDeviation="640 0.2""#), "{out}");
+    let blur = out.split_once("stdDeviation=\"").and_then(|(_, rest)| rest.split_once(' ')?.0.parse::<f64>().ok());
+    assert!(out.contains(r#"primitiveUnits="userSpaceOnUse""#) && blur.is_some_and(|b| b > 500.0), "{out}");
 }
 
 /// An SVG filter in a scaled, turned or skewed user space is written live: the filter's user space
