@@ -445,8 +445,9 @@ pub trait Tool: Send {
     }
     /// The object a click at `p` with `mods` would act on, which the canvas outlines while the
     /// pointer is there: the Eyedropper's source and the object whose anchor, center or path a
-    /// transform or drawing tool's click snaps to, as Smart Guides › Object Highlighting says, and
-    /// the type a Type tool would edit or the path it would set type in or along, whatever it says.
+    /// transform, drawing or Dimension tool's click snaps to or the Scissors cut, as Smart Guides ›
+    /// Object Highlighting says, and the type a Type tool would edit or the path it would set type in
+    /// or along, whatever it says.
     /// A snapping tool answers from its last snap, which can come from a hover, a press, or a
     /// dragged reference point. None when a click there acts on no object, or the tool does not name one.
     fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<HoverTarget> {
