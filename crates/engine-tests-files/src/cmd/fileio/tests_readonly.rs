@@ -108,6 +108,37 @@ fn a_file_made_read_only_during_its_save_is_left_as_it_is() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the unfinished file is removed");
 }
 
+/// The file is found in its folder also when the folder moves within the write folder during the save.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_file_made_read_only_in_a_moved_folder_is_left_as_it_is() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let dir = vectorcraft_testkit::TempDir::new("save-readonly-moved");
+    let (inside, moved) = (dir.join("inside"), dir.join("moved"));
+    std::fs::create_dir(&inside).unwrap();
+    let path = inside.join("Poster.svg").to_string_lossy().into_owned();
+    std::fs::write(&path, b"old").unwrap();
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    let root: &std::path::Path = &dir;
+    let roots = AutomationRoots::new(&[], &[root]).unwrap();
+    let result = confine(roots.as_ref(), || {
+        write_save_file_with(&path, &mut |w| {
+            std::fs::rename(&inside, &moved)?;
+            let mut readonly = original.clone();
+            readonly.set_readonly(true);
+            std::fs::set_permissions(moved.join("Poster.svg"), readonly)?;
+            w.write_all(b"new")
+        })
+    });
+    let kept = std::fs::read(moved.join("Poster.svg")).unwrap();
+    std::fs::set_permissions(moved.join("Poster.svg"), original).unwrap();
+    let error = result.unwrap_err();
+    assert!(matches!(&error, EngineError::ReadOnlyLocation(why) if why.starts_with(&path)), "{error}");
+    assert_eq!(kept, b"old");
+    assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1, "the unfinished file is removed");
+}
+
 #[test]
 fn readonly_sidecar_leaves_every_save_destination_unchanged() {
     let dir = vectorcraft_testkit::TempDir::new("save-readonly-sidecar");

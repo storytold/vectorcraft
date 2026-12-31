@@ -1,8 +1,10 @@
 //! The preferences file: opened before the window, sampled while the app runs and saved on exit.
 
+use std::any::Any;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use craft::settings::store::CONFIG_FILE;
@@ -92,44 +94,105 @@ pub(crate) fn open_store() -> (SharedSettings<AppSettings>, LoadReport, Option<P
         }
         None => (Location::Memory, Vec::new()),
     };
-    let (store, report) = open_with(OpenOptions::new(location).legacy(legacy));
-    let original = keep_original(&report);
+    let (store, report, loaded) = open_reading(OpenOptions::new(location).legacy(legacy));
+    let original = keep_original(&report, loaded.as_deref());
     (SharedSettings::new(store), report, original)
+}
+
+/// The files of a settings store, which keep the text of the first `config.toml` the store reads until it is taken.
+#[derive(Default)]
+struct FirstRead(Mutex<First>);
+
+#[derive(Default)]
+enum First {
+    #[default]
+    Waiting,
+    Read(Vec<u8>),
+    Taken,
+}
+
+impl FirstRead {
+    fn take(&self) -> Option<String> {
+        match std::mem::replace(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner), First::Taken) {
+            First::Read(bytes) => String::from_utf8(bytes).ok(),
+            First::Waiting | First::Taken => None,
+        }
+    }
+}
+
+impl SettingsFiles for FirstRead {
+    fn read_bytes(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        let bytes = DiskFiles.read_bytes(path)?;
+        if let Some(bytes) = &bytes
+            && path.file_name().is_some_and(|name| name == CONFIG_FILE)
+        {
+            let mut first = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(*first, First::Waiting) {
+                *first = First::Read(bytes.clone());
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn write(&self, path: &Path, text: &str) -> io::Result<()> {
+        DiskFiles.write(path, text)
+    }
+
+    fn move_aside(&self, path: &Path) -> io::Result<PathBuf> {
+        DiskFiles.move_aside(path)
+    }
+
+    fn write_backup(&self, path: &Path, text: &str) -> io::Result<()> {
+        DiskFiles.write_backup(path, text)
+    }
+
+    fn create_dir(&self, dir: &Path) -> io::Result<()> {
+        DiskFiles.create_dir(dir)
+    }
+
+    fn check_writable(&self, dir: &Path) -> io::Result<()> {
+        DiskFiles.check_writable(dir)
+    }
+
+    fn lock(&self, path: &Path) -> Option<Box<dyn Any + Send>> {
+        DiskFiles.lock(path)
+    }
 }
 
 /// The section of the load report that stands for the parts of saved actions that could not be read. The store has no
 /// error for them, because the rest of the actions is read.
 const ACTIONS: &str = "ui.action_sets";
 
-/// Opens the store and adds [`ACTIONS`] to the section errors of its report when a part of the saved actions could not
-/// be read.
-fn open_with(options: OpenOptions<AppSettings>) -> (SettingsStore<AppSettings>, LoadReport) {
-    let (store, mut report) = SettingsStore::open_with(options);
+/// Opens the store and returns the text of the `config.toml` it loaded too. Adds [`ACTIONS`] to the section errors of
+/// the report when a part of the saved actions could not be read.
+fn open_reading(options: OpenOptions<AppSettings>) -> (SettingsStore<AppSettings>, LoadReport, Option<String>) {
+    let files = Arc::new(FirstRead::default());
+    let (store, mut report) = SettingsStore::<AppSettings>::open_with(options.files(files.clone()));
     if store.get().unread_actions {
         report.section_errors.push(SectionError { section: ACTIONS.into(), message: "a part could not be read and was left out".into() });
     }
-    (store, report)
+    (store, report, files.take())
 }
 
-/// Copies `config.toml` when the load replaced some of its settings by their defaults or left out a part of the saved
-/// actions, and returns the copy. The next save writes what was read into the file, and the save after that into its
-/// backup.
-fn keep_original(report: &LoadReport) -> Option<PathBuf> {
+/// Copies `loaded`, the text of `config.toml`, when the load replaced some of its settings by their defaults or left
+/// out a part of the saved actions, and returns the copy. The next save writes what was read into the file, and the
+/// save after that into its backup. Another window can have saved the file since it was loaded.
+fn keep_original(report: &LoadReport, loaded: Option<&str>) -> Option<PathBuf> {
     if report.source != Source::File || report.section_errors.is_empty() || report.read_only.is_some() {
         return None;
     }
     let dir = report.dir.as_deref()?;
     let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
-    copy_original(dir, seconds).inspect_err(|e| log::warn!("the preferences file with unread settings could not be copied ({})", e.kind())).ok()
+    let copied = loaded.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)).and_then(|text| copy_original(dir, seconds, text));
+    copied.inspect_err(|e| log::warn!("the preferences file with unread settings could not be copied ({})", e.kind())).ok()
 }
 
-/// Copies the `config.toml` in `dir` to a new file beside it, which only its owner can read. The name is the one the
+/// Writes `text` to a new file beside the `config.toml` in `dir`, which only its owner can read. The name is the one the
 /// settings store gives a file damaged at `seconds` after the Unix epoch.
-fn copy_original(dir: &Path, seconds: u64) -> io::Result<PathBuf> {
-    let text = DiskFiles.read(&dir.join(CONFIG_FILE))?.ok_or(io::ErrorKind::NotFound)?;
+fn copy_original(dir: &Path, seconds: u64, text: &str) -> io::Result<PathBuf> {
     let mut names = std::iter::once(format!("config.broken-{seconds}.toml")).chain((1..1000).map(|n| format!("config.broken-{seconds}-{n}.toml")));
     let path = names.find_map(|name| Some(dir.join(name)).filter(|path| !path.exists())).ok_or(io::ErrorKind::AlreadyExists)?;
-    DiskFiles.write(&path, &text)?;
+    DiskFiles.write(&path, text)?;
     Ok(path)
 }
 
@@ -623,10 +686,10 @@ mod tests {
     fn start_with(config: &str, shown: &str) -> (tempfile::TempDir, LoadReport, String) {
         let dir = temp();
         std::fs::write(dir.path().join("config.toml"), config).unwrap();
-        let (_, report) = open_with(OpenOptions::new(Location::Dir(dir.path().into())));
+        let (_, report, loaded) = open_reading(OpenOptions::new(Location::Dir(dir.path().into())));
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.ui.status = shown.into();
-        let original = keep_original(&report);
+        let original = keep_original(&report, loaded.as_deref());
         tell_reset(&mut app, &report, original.as_deref());
         (dir, report, app.ui.status)
     }
@@ -684,7 +747,7 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
         flush(&app, &store, &mut unsaved);
         let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
         assert!(text.contains("Whole") && !text.contains("client.secret"), "{text}");
-        let (_, report) = open_with(OpenOptions::new(Location::Dir(dir.path().into())));
+        let (_, report, _) = open_reading(OpenOptions::new(Location::Dir(dir.path().into())));
         assert!(!report.has_problems(), "{report:?}");
     }
 
@@ -709,8 +772,8 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
             }
             std::fs::write(&files[1], r#"{"action_sets": [{"name": "Mine", "actions": [7]}]}"#).unwrap();
             let legacy = files.map(|path| LegacyFile { paths: vec![path], parse: parse_legacy_slot }).into();
-            let (_, report) = open_with(OpenOptions::new(Location::Dir(dir.path().into())).legacy(legacy));
-            assert_eq!(keep_original(&report), None);
+            let (_, report, _) = open_reading(OpenOptions::new(Location::Dir(dir.path().into())).legacy(legacy));
+            assert_eq!(keep_original(&report, Some("text")), None);
             assert_eq!(reset_notice(&report, None), Some(notice));
         }
     }
@@ -719,10 +782,7 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
     #[test]
     fn a_second_copy_of_the_settings_replaces_no_earlier_one() {
         let dir = temp();
-        let copies = ["one", "two"].map(|text| {
-            std::fs::write(dir.path().join("config.toml"), text).unwrap();
-            copy_original(dir.path(), 7).unwrap()
-        });
+        let copies = ["one", "two"].map(|text| copy_original(dir.path(), 7, text).unwrap());
         assert_eq!(copies.each_ref().map(|path| file_name(path)), ["config.broken-7.toml", "config.broken-7-1.toml"]);
         assert_eq!(copies.map(|path| std::fs::read_to_string(path).unwrap()), ["one", "two"]);
     }
@@ -739,9 +799,21 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
     #[test]
     fn a_failed_copy_of_the_settings_is_told() {
         let (dir, report, _) = start_with("schema_version = 1\n[ui]\nhelp_bar = \"Client\"\n", "");
-        std::fs::remove_file(dir.path().join("config.toml")).unwrap();
-        assert_eq!(keep_original(&report), None);
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        assert_eq!(keep_original(&report, Some("text")), None);
         assert_eq!(reset_notice(&report, None).unwrap(), format!("{SOME_READ}: ui.help_bar. {NOT_KEPT}"));
+    }
+
+    /// The copy has the text that was loaded, also when another window saved the file before the copy is made.
+    #[test]
+    fn the_copy_of_the_settings_has_the_text_that_was_loaded() {
+        let dir = temp();
+        let (file, config) = (dir.path().join("config.toml"), "schema_version = 1\n[ui]\nhelp_bar = \"Client\"\n");
+        std::fs::write(&file, config).unwrap();
+        let (_, report, loaded) = open_reading(OpenOptions::new(Location::Dir(dir.path().into())));
+        std::fs::write(&file, "schema_version = 1\n").unwrap();
+        let kept = keep_original(&report, loaded.as_deref()).unwrap();
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), config);
     }
 
     /// A saved value the start cannot read is told in the status bar, before the notices already there. The log names
@@ -819,8 +891,9 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
                 std::fs::write(&files[1], text).unwrap();
             }
             let legacy = files.map(|path| LegacyFile { paths: vec![path], parse: parse_legacy_slot }).into();
-            let (_, report) = SettingsStore::<AppSettings>::open_with(OpenOptions::new(Location::Dir(dir.path().into())).legacy(legacy));
-            assert_eq!(keep_original(&report), None, "the old file is not changed");
+            let (_, report, loaded) = open_reading(OpenOptions::new(Location::Dir(dir.path().into())).legacy(legacy));
+            assert_eq!(loaded, None);
+            assert_eq!(keep_original(&report, Some("text")), None, "the old file is not changed");
             assert_eq!(reset_notice(&report, None).as_deref(), Some(notice));
             assert_eq!(load_problems(&report), "an old ui.json could not be read");
         }
