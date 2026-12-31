@@ -16,6 +16,7 @@ use vectorcraft_doc::path_outline::{self, subpath_control_bounds as unite_contro
 use vectorcraft_doc::{
     AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
 };
+use vectorcraft_flatten::gradient_inks::{note_inks, noting_inks};
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::outline::OUTLINE_TOO_COMPLEX;
 pub(super) use vectorcraft_flatten::outline::try_outline_strokes_with_retry;
@@ -2978,10 +2979,16 @@ pub(super) fn outline_stroke_except(s: &mut Session, p: &Value, stays: StaysStro
 /// [`outline_stroke_except`].
 fn outline_selection(s: &mut Session, stays: StaysStroked, left: &mut Vec<NodeId>) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let (ids, wrap_dropped) = with_dropped(|| outline_roots(s, &roots, stays, left))?;
+    let (outlined, inks) = noting_inks(|| with_dropped(|| outline_roots(s, &roots, stays, left)));
+    let (ids, wrap_dropped) = outlined?;
+    // Expand gives the warnings of its strokes with those of its fills.
+    note_inks(inks);
     let mut reply = ids_json(&ids);
     report_left_because(&mut reply, left, LEFT_AS_THEY_ARE);
     warn_dropped(&mut reply, wrap_dropped);
+    for note in inks.warnings() {
+        append_warning(&mut reply, note);
+    }
     Ok(reply)
 }
 

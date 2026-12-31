@@ -46,6 +46,7 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     let extra = visible_grid_marks(extra, app.session.prefs.alignment_guides);
     let (overlays, extra) = (overlays.as_ref(), extra.as_ref());
     announce_grid_snap(ui, overlays, in_gesture);
+    announce_rotate_box_only(app, ui);
     let lists = [extra, overlays];
     let mut marks = std::borrow::Cow::Borrowed(overlays);
     if app.session.prefs.invert_text_selection
@@ -122,6 +123,24 @@ fn announce_grid_snap(ui: &egui::Ui, overlays: &[Overlay], in_gesture: bool) {
             (false, false) => return,
         };
         announce(ui.ctx(), text, Politeness::Polite);
+    }
+}
+
+/// Announces what a Rotate drag turns, the art or only its bounding box, when B changes it.
+fn announce_rotate_box_only(app: &VectorcraftApp, ui: &egui::Ui) {
+    let state = app.session.tool_rotating_box_only();
+    let id = ui.scope_id().with("rotate-box-only-feedback");
+    let previous = ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<Option<bool>>(id).flatten();
+        if state != previous {
+            data.insert_temp(id, state);
+        }
+        previous
+    });
+    match (previous, state) {
+        (Some(false) | None, Some(true)) => announce(ui.ctx(), tl!("Turning only the bounding box"), Politeness::Polite),
+        (Some(true), Some(false)) => announce(ui.ctx(), tl!("Turning the artwork"), Politeness::Polite),
+        _ => {}
     }
 }
 

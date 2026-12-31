@@ -646,7 +646,7 @@ fn a_font_that_places_thai_marks_is_embedded_whole() {
             let mapped = chars.chars().filter(|c| font.cmap().unwrap().map_codepoint(*c).is_some()).count();
             assert_eq!(mapped, 2, "{chars}, {allowed}");
             assert_eq!(font.gpos().is_ok(), marks && allowed, "{chars}, {allowed}");
-            let says = |notes: &[String]| notes.iter().filter(|w| w.contains(THAI_MARK_FAMILY) && w.contains("Thai marks")).count();
+            let says = |notes: &[String]| notes.iter().filter(|w| w.contains(THAI_MARK_FAMILY) && w.contains("its marks")).count();
             let counts = (says(&o.setting_notes), says(&o.warnings));
             assert_eq!(counts, (usize::from(marks && allowed), usize::from(marks && !allowed)), "{chars}, {allowed}: {:?}", o.warnings);
         }
@@ -664,8 +664,92 @@ fn thai_marks_of_a_variable_style_are_embedded_with_a_warning() {
         add(&mut d, text(Point::new(20.0, 60.0), &[(chars, style(THAI_VARIABLE_FAMILY, font_style))]));
         let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
         assert_eq!(embedded(&o.svg).len(), 1, "{chars}, {font_style}: {}", o.svg);
-        let says = o.warnings.iter().filter(|w| w.contains(THAI_VARIABLE_FAMILY) && w.contains("Thai marks")).count();
+        let says = o.warnings.iter().filter(|w| w.contains(THAI_VARIABLE_FAMILY) && w.contains("its marks")).count();
         assert_eq!(says, usize::from(warned), "{chars}, {font_style}: {:?}", o.warnings);
+    }
+}
+
+/// The font of a Devanagari conjunct is embedded whole, with the features that form it, or as a subset
+/// with a warning where its whole file is refused. In a Standard composer, which sets the characters one
+/// by one, and without a sign that joins or marks them, the type takes a subset. A paragraph that
+/// needs the whole font is enough, and each paragraph counts with its own composer.
+#[test]
+fn a_font_that_forms_conjuncts_is_embedded_whole_for_shaped_type() {
+    use vectorcraft_doc::Composer::{EveryLine, StandardEveryLine};
+    use vectorcraft_text::test_fonts::{CONJUNCT_FAMILY, conjunct_font};
+    vectorcraft_text::FontDb::global().add_font(conjunct_font().unwrap());
+    let checks: [fn(&vectorcraft_text::FontFace) -> bool; _] = [|_| true, |_| false];
+    // The type and the composer of each of its paragraphs.
+    for (chars, composers, shaped) in [
+        ("क\u{94D}क\u{93F}", &[EveryLine][..], true),
+        ("क\u{94D}क\u{93F}", &[StandardEveryLine], false),
+        ("कक", &[EveryLine], false),
+        ("क\u{94D}क\u{93F}\nक\u{94D}क\u{93F}", &[StandardEveryLine, EveryLine], true),
+        ("क\u{94D}क\u{93F}\nकक", &[StandardEveryLine, EveryLine], false),
+        ("कक\nक\u{94D}क\u{93F}", &[EveryLine, StandardEveryLine], false),
+    ] {
+        for (check, allowed) in checks.into_iter().zip([true, false]) {
+            let mut d = Document::new(300.0, 200.0);
+            let mut n = text(Point::new(20.0, 60.0), &[(chars, style(CONJUNCT_FAMILY, "Regular"))]);
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            for (i, composer) in composers.iter().enumerate() {
+                t.edit_paras(Some(i..i + 1), |p| p.composer = *composer);
+            }
+            add(&mut d, n);
+            let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(check));
+            let o = export_full(&d, &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None);
+            let case = format!("{chars}, {composers:?}, {allowed}");
+            let fonts = embedded(&o.svg);
+            assert!(o.svg.contains("<text") && fonts.len() == 1, "{case}: {:?}: {}", o.warnings, o.svg);
+            let font = skrifa::FontRef::new(&fonts[0].2).unwrap();
+            let unmapped: Vec<char> = chars.chars().filter(|c| *c != '\n' && font.cmap().unwrap().map_codepoint(*c).is_none()).collect();
+            assert!(unmapped.is_empty(), "{case}: {unmapped:?}");
+            assert_eq!(font.gsub().is_ok(), shaped && allowed, "{case}");
+            let says = |notes: &[String]| notes.iter().filter(|w| w.contains(CONJUNCT_FAMILY) && w.contains("its marks")).count();
+            let counts = (says(&o.setting_notes), says(&o.warnings));
+            assert_eq!(counts, (usize::from(shaped && allowed), usize::from(shaped && !allowed)), "{case}: {:?}", o.warnings);
+            // The whole font shapes the paragraph of the Standard composer as well.
+            let standard = o.warnings.iter().filter(|w| w.contains(CONJUNCT_FAMILY) && w.contains("Standard composer")).count();
+            assert_eq!(standard, usize::from(shaped && allowed && composers.contains(&StandardEveryLine)), "{case}: {:?}", o.warnings);
+        }
+    }
+}
+
+/// A license that forbids subsetting keeps the conjunct features even for Standard composer text.
+/// The warning applies only to the paragraph that leaves the conjunct unshaped.
+#[test]
+fn a_whole_only_conjunct_font_warns_only_for_standard_composer_text() {
+    use vectorcraft_doc::Composer::{EveryLine, StandardEveryLine};
+    use vectorcraft_text::test_fonts::{conjunct_font, name_table, with_fs_type, with_tables};
+
+    const FAMILY: &str = "Whole Conjunct Test Sans";
+    const TEXT: &str = "क\u{94d}क\u{93f}";
+    let names = name_table(&[(1, FAMILY), (2, "Regular"), (4, "Whole Conjunct Test Sans Regular"), (6, "WholeConjunctTestSans-Regular")]).unwrap();
+    let licensed = with_fs_type(conjunct_font().unwrap(), 0x0100).unwrap();
+    let source = with_tables(&licensed, &[(b"name", Some(names))]).unwrap();
+    let font = skrifa::FontRef::new(&source).unwrap();
+    let glyph_count = font.maxp().unwrap().num_glyphs();
+    let gsub = skrifa::Tag::new(b"GSUB");
+    let source_gsub = font.table_data(gsub).unwrap().as_bytes().to_vec();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(source), 1);
+
+    for (composer, expected_warnings) in [(StandardEveryLine, 1), (EveryLine, 0)] {
+        let mut d = Document::new(300.0, 200.0);
+        let mut n = text(Point::new(20.0, 60.0), &[(TEXT, style(FAMILY, "Regular"))]);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.edit_paras(Some(0..1), |p| p.composer = composer);
+        add(&mut d, n);
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        assert!(o.svg.contains("<text"), "{composer:?}: {}", o.svg);
+        let fonts = embedded(&o.svg);
+        assert_eq!(fonts.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["\"Whole Conjunct Test Sans\""], "{composer:?}: {:?}", o.warnings);
+        let embedded = skrifa::FontRef::new(&fonts[0].2).unwrap();
+        assert_eq!(embedded.maxp().unwrap().num_glyphs(), glyph_count, "{composer:?}");
+        assert_eq!(embedded.table_data(gsub).unwrap().as_bytes(), source_gsub.as_slice(), "{composer:?} keeps the conjunct features");
+        let whole_notes = o.setting_notes.iter().filter(|n| n.contains(FAMILY) && n.contains("its license doesn't allow subsetting")).count();
+        assert_eq!(whole_notes, 1, "{composer:?}: {:?}", o.setting_notes);
+        let warnings = o.warnings.iter().filter(|w| w.contains(FAMILY) && w.contains("Standard composer")).count();
+        assert_eq!(warnings, expected_warnings, "{composer:?}: {:?}", o.warnings);
     }
 }
 

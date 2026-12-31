@@ -61,6 +61,22 @@ pub(super) fn export_reads(f: &Format, legacy: bool, key: &str) -> bool {
     }
 }
 
+/// Adds `name`, the file name an export without a path takes, to the encoder's parameters `q` when a
+/// plug-in writes `f`: an exporter is told the name of the file it writes.
+fn name_for_exporter(f: &Format, q: &mut Value, name: &str) {
+    if vectorcraft_plugins::export::by_format(f.id).is_some()
+        && let Some(o) = q.as_object_mut()
+    {
+        o.insert("_fileName".into(), json!(name));
+    }
+}
+
+/// Names an export reply, preserving the file stem already assigned by `source`.
+fn export_reply_name(st: &DocState, doc: &Document, ext: &str) -> String {
+    let stem = if doc.title == st.doc.title { st.title_file_stem() } else { doc.title.clone() };
+    default_name(&stem, ext)
+}
+
 pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let f = writable("document.serialize", Some(text_param(p, "format", "document.serialize")?.unwrap_or("vectorcraft")), None)?;
@@ -76,12 +92,14 @@ pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
     {
         o.insert("_displayDocTitle".into(), json!(display_doc_title));
     }
+    let name = export_reply_name(s.doc()?, doc, f.extensions[0]);
+    name_for_exporter(f, &mut q, &name);
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
     if f.raster {
         check_encoded_reply(&enc)?;
     }
-    let files = enc.named(doc, &default_name(doc, f.extensions[0]));
+    let files = enc.named(doc, &name);
     let (main, linked) = files.split_at(enc.files.len());
     // Text formats come back as text; an SVG in UTF-16 or ISO 8859-1 also as its bytes.
     let data = |bytes: &[u8]| match f.id {
@@ -148,13 +166,15 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         enc.add_setting_notes(unused);
         return Ok(json!({ "path": path, "bytes": bytes, "format": f.id, "warnings": enc.notes() }));
     }
+    let name = export_reply_name(s.doc()?, doc, f.extensions[0]);
+    name_for_exporter(f, &mut q, &name);
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
     if path.is_none() && f.raster {
         check_encoded_reply(&enc)?;
     }
     let lossy = lossy.as_ref().map(|source| (source, "document.export"));
-    write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }), lossy)
+    write_encoded(path, &name, doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }), lossy)
 }
 
 /// Writes `doc` to `path` in the native format `f` ([`writes_native`]) as it is encoded, so the file
@@ -2580,6 +2600,8 @@ fn selected(s: &Session, p: &Value, path: Option<&str>) -> Result<Selected> {
     let links = LinkPaths::of(st);
     check_images_in(C, f.id, &d, links.base(), &p)?;
     let doc = for_format(C, f, &p, &d).unwrap_or(d);
+    let mut p = p;
+    name_for_exporter(f, &mut p, &export_reply_name(st, &doc, f.extensions[0]));
     Ok(Selected { f, params: p, doc, links, bounds, lobe_fallback, opened_clips, unused })
 }
 

@@ -1411,7 +1411,7 @@ fn place_from_document(s: &mut Session, p: &Value) -> Result<Value> {
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.saveLibrary";
     let st = s.doc()?;
-    let name = super::trimmed_param(p, "name", C)?.map_or_else(|| stem(&st.title()).to_string(), str::to_string);
+    let name = super::trimmed_param(p, "name", C)?.map_or_else(|| st.save_stem(), str::to_string);
     let lib = SymbolLibrary::from_document(&st.doc, &recorded_names(p, C)?, name).map_err(|e| bad(C, e))?;
     if lib.is_empty() {
         return Err(bad(C, "the document has no symbols to save"));

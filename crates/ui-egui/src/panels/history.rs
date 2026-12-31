@@ -423,6 +423,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
                 item
             });
+            crate::graphics::note_drawing(ui.ctx(), out.response.id);
             let requested = out.events.iter().find_map(|event| match event {
                 CollectionEvent::ContextMenu(request) => Some(request.key),
                 _ => None,
@@ -742,6 +743,7 @@ mod tests {
         run("file.new", json!({"width": 200, "height": 150}));
         let rect = run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].clone();
         run("graphicStyle.new", json!({"name": "S", "id": rect}));
+        run("paint.setFill", json!({"color": "#ff0000", "ids": [rect]}));
         run("graphicStyle.redefine", json!({"name": "S", "id": rect}));
         let text = run("text.create", json!({"x": 10, "y": 100, "text": "Hello"}))["id"].clone();
         for name in ["Body", "{name}", "Apply", "Brush", "Graphic Style “X”"] {

@@ -70,6 +70,11 @@ pub(super) struct FontUse {
     chars: BTreeSet<char>,
     /// The characters the face composes those from ([`FontFace::composed_in_cluster`]).
     composed: BTreeSet<char>,
+    /// Both, in the type that may use the face's layout features: all but `unshaped`.
+    shaped: BTreeSet<char>,
+    /// Those of complex scripts ([`own_paint::is_complex`]) in paragraphs that a Standard composer
+    /// sets, without the face's layout features.
+    unshaped: BTreeSet<char>,
 }
 
 /// What tells a [`FontUse`] from the others: its font's id, weight, italic, width and family, without
@@ -1045,6 +1050,8 @@ impl Writer<'_> {
                 face: face.clone(),
                 chars: BTreeSet::new(),
                 composed: BTreeSet::new(),
+                shaped: BTreeSet::new(),
+                unshaped: BTreeSet::new(),
             });
             self.fonts.len() - 1
         })
@@ -1061,6 +1068,7 @@ impl Writer<'_> {
         }
         let db = FontDb::global();
         let plain = t.plain_text();
+        let standard_paragraphs = standard_paragraphs(t, &plain);
         let mut face: Option<Arc<FontFace>> = None;
         // The names of the run the glyphs are in: a run's glyphs mostly follow each other.
         let mut run_names: Option<(usize, Arc<css::FaceNames>)> = None;
@@ -1094,7 +1102,7 @@ impl Writer<'_> {
                     at
                 }
             };
-            let Some(FontUse { chars, composed, .. }) = self.fonts.get_mut(at) else { continue };
+            let Some(FontUse { chars, composed, shaped, unshaped, .. }) = self.fonts.get_mut(at) else { continue };
             // As written: a list marker's characters, a hyphen where a line breaks, capitals for All
             // Caps, the style's Digits, the character a repeat mark is drawn as.
             if let Some(c) = shown_repeat(lay, i, g) {
@@ -1107,20 +1115,29 @@ impl Writer<'_> {
             let src: String = src.chars().filter(|c| !c.is_control() && *c != '\u{ad}').collect();
             let shown = vectorcraft_text::cased_text(&src, st.digits, st.all_caps);
             chars.extend(shown.chars());
+            let paragraph = standard_paragraphs.get(standard_paragraphs.partition_point(|p| p.end <= g.byte));
+            let standard = paragraph.is_some_and(|p| p.contains(&g.byte));
             // Keep the parts of decomposed characters and each letter formed during composition.
-            composed.extend(f.composed_in_cluster(&shown));
+            let parts = f.composed_in_cluster(&shown);
+            for c in shown.chars().chain(parts.iter().copied()) {
+                let set = if standard && own_paint::is_complex(c) { &mut *unshaped } else { &mut *shaped };
+                set.insert(c);
+            }
+            composed.extend(parts);
         }
     }
 
-    /// The font file to embed for the characters `chars` type takes from `face`: a subset, or the whole
-    /// face with a note that says why. One that [`crate::ExportOptions::may_embed_whole`] refuses to
-    /// embed whole is subset where it can be. A warning says when a subset takes away what places the
-    /// Thai marks, and when a style of a variable font can't place them exactly. `None`, with a warning,
-    /// when the font is left out of the file.
-    fn embedded_font(&mut self, face: &FontFace, chars: &[char]) -> Option<vectorcraft_text::embed::EmbeddedFont> {
+    /// The font file to embed for the characters `chars` that `used` takes from its face: a subset, or
+    /// the whole face with a note that says why. One that [`crate::ExportOptions::may_embed_whole`]
+    /// refuses to embed whole is subset where it can be. A warning says when a subset takes away what
+    /// places the marks and joins the letters of a script that needs it, and when a style of a variable
+    /// font can't place the marks exactly. `None`, with a warning, when the font is left out of the file.
+    fn embedded_font(&mut self, used: &FontUse, chars: &[char]) -> Option<vectorcraft_text::embed::EmbeddedFont> {
+        let face = &used.face;
         let name = format!("{} {}", face.family, face.style);
         let refused = self.whole_font_refused(face);
-        let embedded = if refused { face.embed_subset(chars) } else { face.embed(chars) };
+        let by_layout = face.needs_layout_for(&used.shaped.iter().copied().collect::<Vec<_>>());
+        let embedded = if refused || !by_layout { face.embed_subset(chars) } else { face.embed(chars) };
         let Some(font) = embedded else {
             let why = if face.embedding() == vectorcraft_text::embed::Embedding::Forbidden {
                 format!("the license of the font {name} doesn't allow embedding")
@@ -1130,12 +1147,11 @@ impl Writer<'_> {
             self.warn(&format!("{why}: viewers show its type in their own fonts"));
             return None;
         };
-        let thai = face.places_thai_marks(chars);
         match (font.subset, refused) {
-            (true, _) if thai => {
+            (true, _) if by_layout => {
                 let why = if refused { "its file is outside the allowed read scope" } else { "it can't be written whole" };
                 self.warn(&format!(
-                    "the font {name} is embedded without the layout features that place its Thai marks: they need the whole font, and {why}"
+                    "the font {name} is embedded without the layout features that place its marks and join its letters: they need the whole font, and {why}"
                 ));
             }
             (true, _) => {}
@@ -1148,20 +1164,35 @@ impl Writer<'_> {
             (false, false) => {
                 let why = if face.embedding() == vectorcraft_text::embed::Embedding::Whole {
                     "its license doesn't allow subsetting"
-                } else if thai {
-                    "a subset would lose the layout features that place its Thai marks"
+                } else if by_layout {
+                    "a subset would lose the layout features that place its marks and join its letters"
                 } else {
                     "its outlines can't be subset"
                 };
                 self.note_setting(&format!("the font {name} is embedded whole: {why}"));
-                if thai && face.marks_vary() {
-                    self.warn(&format!(
-                        "the font {name} is embedded with the positions its Thai marks have in the font's default style: they may be slightly off in this one"
-                    ));
-                }
+                self.warn_of_layout(used, &name, by_layout);
             }
         }
         Some(font)
+    }
+
+    /// The warnings about type that the face of `used`, named `name` and embedded whole, sets by its
+    /// layout features otherwise than the layout does: marks of a style of a variable font, when type
+    /// needs those features (`by_layout`), and complex scripts that a Standard composer leaves unshaped.
+    fn warn_of_layout(&mut self, used: &FontUse, name: &str, by_layout: bool) {
+        let face = &used.face;
+        if by_layout && face.marks_vary() {
+            self.warn(&format!(
+                "the font {name} is embedded with the positions its marks have in the font's default style: they may be slightly off in this one"
+            ));
+        }
+        // The static font of a variable font's style has layout features only where type needs them.
+        let has_features = by_layout || face.variations().is_empty();
+        if has_features && face.needs_layout_for(&used.unshaped.iter().copied().collect::<Vec<_>>()) {
+            self.warn(&format!(
+                "type in {name} is set by a Standard composer, which doesn't join letters or place marks: the font is embedded whole, so viewers may do so"
+            ));
+        }
     }
 
     /// The `@font-face` rules of the faces type uses ([`ExportOptions::embed_fonts`]): each face
@@ -1194,7 +1225,7 @@ impl Writer<'_> {
         }
         for u in &uses {
             let chars: Vec<char> = u.chars.union(&u.composed).copied().collect();
-            let Some(font) = self.embedded_font(&u.face, &chars) else { continue };
+            let Some(font) = self.embedded_font(u, &chars) else { continue };
             let alike: Vec<&FontUse> = uses.iter().filter(|o| described_alike(o, u)).collect();
             let range = if alike.len() > 1 {
                 // A character written in another of the faces stays with that face.
@@ -1343,6 +1374,18 @@ fn uses_retained_boundaries(db: &FontDb, text: &TextObject, layout: &vectorcraft
     let svg = vectorcraft_text::layout(db, &svg_text);
     let geometry = |g: &vectorcraft_text::PositionedGlyph| (g.font_id, g.gid, g.byte, g.len, g.origin, g.advance);
     !layout.glyphs.iter().map(geometry).eq(svg.glyphs.iter().map(geometry))
+}
+
+/// The bytes of `plain`, the text of `t`, in each paragraph that a Standard composer sets, which leaves
+/// complex scripts unshaped, each with the line break that ends it. In the order of the text.
+fn standard_paragraphs(t: &TextObject, plain: &str) -> Vec<std::ops::Range<usize>> {
+    let mut start = 0;
+    let paragraphs = plain.split('\n').enumerate().map(|(i, text)| {
+        let bytes = start..start + text.len() + 1;
+        start = bytes.end;
+        (i, bytes)
+    });
+    paragraphs.filter(|(i, _)| !t.para_at(*i).composer.shapes_complex_scripts()).map(|(_, bytes)| bytes).collect()
 }
 
 /// The printable character mapped to the hyphen glyph in its face, or none when it needs outlines.
@@ -2452,7 +2495,7 @@ fn embedded_fonts_draw_lines(
     let db = FontDb::global();
     let plain = t.plain_text();
     // The face of the glyph before, and whether it is embedded without its layout features. One that
-    // may be subset counts as without them, also where it is embedded whole for its Thai marks.
+    // may be subset counts as without them, also where it is embedded whole for its layout features.
     let mut last: Option<(Arc<FontFace>, bool)> = None;
     let mut draws = |line: &[&vectorcraft_text::PositionedGlyph], i: usize, g: &vectorcraft_text::PositionedGlyph| {
         // Color glyphs are not embedded, and a character without ink or room (a direction mark, a

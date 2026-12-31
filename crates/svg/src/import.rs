@@ -57,6 +57,7 @@ use prepass::{Extras, Label, labels, prepass, styles_room};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
 
 mod budget;
+mod by_node;
 #[cfg(test)]
 #[cfg(not(target_family = "wasm"))]
 mod chunk_limits;
@@ -84,8 +85,16 @@ mod unused_symbols;
 mod variables;
 mod vector_effect;
 
+#[cfg(test)]
+thread_local! {
+    /// The texts [`parse`] has read on this thread.
+    static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The XML of `svg`.
 fn parse(svg: &str) -> Result<roxmltree::Document<'_>, SvgError> {
+    #[cfg(test)]
+    PARSED.set(PARSED.get() + 1);
     match crate::entities::expansion_past(svg) {
         None => {}
         Some(chunks::Past::Memory) => return Err(SvgError::NoMemory),
@@ -242,14 +251,14 @@ pub(crate) fn import(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Resul
     import_finding(svg, opts, max_nodes, &HashSet::new(), ImportSizing::Legacy).map(|r| (r.document, r.warnings))
 }
 
-/// How deep `src`, the text usvg reads, nests, up to `most`: `height`, that of the SVG as it came,
-/// unless `src` `differs` from it. The prepass writes links in `style` attributes that the SVG has in
-/// rules usvg drops, and a link can lead to another element once the ids in a text are gone.
-fn height_as_read(src: &str, differs: bool, height: usize, most: usize) -> Result<usize, SvgError> {
+/// How deep `read`, the XML of the text usvg reads, nests, up to `most`: `height`, that of the SVG as
+/// it came, unless the text `differs` from it. The prepass writes links in `style` attributes that the SVG
+/// has in rules usvg drops, and a link can lead to another element once the ids in a text are gone.
+fn height_as_read(read: &roxmltree::Document, differs: bool, height: usize, most: usize) -> Result<usize, SvgError> {
     if !differs {
         return Ok(height);
     }
-    depth::height(&parse(src)?, most).ok_or(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH))
+    depth::height(read, most).ok_or(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH))
 }
 
 /// [`import`], also finding the object made of each element whose id `wanted` lists (the first
@@ -401,7 +410,7 @@ fn import_after(
     files.note_outside(read.input_text(), None, reuse.outside);
     files.note_stretching(read);
     files.spent_by_svg(spent, reuse.into_images(once));
-    let height = height_as_read(&src, rewritten | (src != svg), height, depth::MAX_ELEMENT_DEPTH)?;
+    let height = height_as_read(read, rewritten | (src != svg), height, depth::MAX_ELEMENT_DEPTH)?;
     // usvg reads the text into an XML tree of its own beside the one here.
     chunks::need_tree(&src)?;
     let tree = {
@@ -771,4 +780,37 @@ struct Importer {
 /// Whether a root dimension selects physical sizing in the legacy importer too.
 pub(crate) fn physical_root_size(root: XNode) -> bool {
     RootUnits::of(root, ImportSizing::Legacy).k != 1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many texts an import of an SVG with `body` in it reads as XML.
+    fn parsed(body: &str) -> usize {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{body}</svg>"#);
+        PARSED.set(0);
+        import(&svg, &ImportOptions::default(), MAX_NODES).unwrap();
+        PARSED.get()
+    }
+
+    /// The ellipse is given an id, which makes one more text.
+    #[test]
+    fn the_text_with_the_edits_is_read_as_xml_once() {
+        assert_eq!(parsed(r#"<ellipse rx="3" ry="2"/>"#), parsed(r#"<rect width="3" height="2"/>"#) + 1);
+    }
+
+    /// The second gradient of the image is given the transform of the first, which makes one more text.
+    #[test]
+    fn the_text_of_an_image_with_the_edits_is_read_as_xml_once() {
+        let image = |transform: &str| {
+            let stop = "<stop stop-color='red'/>";
+            let first = format!("<linearGradient id='a'{transform}>{stop}</linearGradient>");
+            let art = format!("{first}<linearGradient id='b' href='#a'/><rect width='5' height='5' fill='url(#b)'/>");
+            let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='5' height='5'>{art}</svg>");
+            let url = svg.replace('#', "%23").replace('<', "%3C");
+            parsed(&format!(r#"<image width="5" height="5" href="data:image/svg+xml,{url}"/>"#))
+        };
+        assert_eq!(image(" gradientTransform='scale(2)'"), image("") + 1);
+    }
 }

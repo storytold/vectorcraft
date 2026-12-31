@@ -139,9 +139,9 @@ commands:
                   and built-in tests its interpreter supports and the String, Number, RegExp
                   and Date built-ins tests, printing the counts; then fetch json2.js into
                   corpus/json2 (sha256 verified) and run it
-  web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site: the
-                  startup and background faces under fonts/<sha16>/, the startup and demand faces
-                  under fonts/ui/ (the Trunk post_build hook; a no-op without CRAFT_FONTS_DIR)
+  web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, each
+                  at fonts/<sha16>/<file> with its license (the Trunk post_build hook; a no-op
+                  without CRAFT_FONTS_DIR)
   version [set X.Y.Z[-pre]]
                   print the workspace version, or write it to Cargo.toml and Cargo.lock
   version release <file> [X.Y.Z[-pre]]

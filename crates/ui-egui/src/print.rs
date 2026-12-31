@@ -706,8 +706,8 @@ pub(crate) fn execute_listing_printers(app: &mut VectorcraftApp, id: &str, param
     let lists = id == "script.run" || (id == "script.startup.run" && params.get("reason").and_then(Value::as_str) != Some("launch"));
     let listed = if lists { script_printers(app) } else { None };
     app.session.script_printers = listed.clone();
-    if matches!(id, "script.run" | "script.startup.run") {
-        app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
+    if matches!(id, "script.run" | "script.startup.run") && !app.session.script_running() {
+        app.session.script_workspaces = Some(crate::workspaces::for_script(app));
     }
     let r = app.session.execute(id, params).map_err(|e| e.to_string());
     app.session.script_printers = None;

@@ -119,6 +119,11 @@ getrandom = "0.4"
 # Whether two file names differ only in their Unicode normalization form, in a folder that ignores
 # it (`script::dom::raster_capture`). Already in Cargo.lock, so this adds no new crate.
 unicode-normalization = "0.1.26"
+# Regular expression search in `cmd::search_replace`, and the clock that limits its time. Already in
+# Cargo.lock, so this adds no new crate.
+regex = "1.13.1"
+regex-syntax = "0.8.11"
+web-time = "1"
 
 # Whether a recovery area folder is this account's own (`FolderStore::own_area`), and opening a
 # file without following a link (`store::read_capped_plain`). Already in Cargo.lock (tempfile,

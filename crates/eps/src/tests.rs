@@ -5037,6 +5037,85 @@ fn colr_glyphs_are_vector_art() {
     assert!(ps.contains("0 0 1 rg"), "the foreground layer in the fill: {ps}");
 }
 
+/// The symbols shown in type are drawn as their art where the type places them, on a layer and in the tile
+/// of a pattern.
+#[test]
+fn the_symbols_in_type_are_drawn_as_their_art() {
+    use vectorcraft_doc::{CharStyle, InlineArt, PatternDef, Symbol, TextObject, TextRun};
+    use vectorcraft_testkit::raster::{channel_diff, render_artboard};
+    let red_box = |d: &Document| {
+        let img = render_artboard(d);
+        let red = |x: u32, y: u32| channel_diff(img.pixel(x, y), [255, 0, 0, 255]) < 24;
+        let found: Vec<(u32, u32)> = (0..200).flat_map(|x| (0..200).map(move |y| (x, y))).filter(|&(x, y)| red(x, y)).collect();
+        let columns = found.iter().map(|p| p.0);
+        let rows = found.iter().map(|p| p.1);
+        Some((columns.clone().min()?, columns.max()?, rows.clone().min()?, rows.max()?))
+    };
+    for in_tile in [false, true] {
+        let mut d = doc_with(|d| {
+            let mark = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+            let mut t = TextObject::point(Point::new(20.0, 100.0), "", CharStyle::default());
+            t.runs = vec![TextRun::inline(InlineArt::new("Mark"), CharStyle::default())];
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            if !in_tile {
+                return vec![text];
+            }
+            let page = Rect::new(0.0, 0.0, 200.0, 200.0);
+            d.patterns.push(PatternDef { tile: page, ..PatternDef::new("Tile", vec![Arc::new(text)]) });
+            vec![path(d, shapes::rectangle(page), vectorcraft_doc::pattern::pattern_paint("Tile"), Paint::None, 0.0)]
+        });
+        d.resolve_inline_art();
+        let drawn = red_box(&d);
+        assert!(drawn.is_some(), "in a tile: {in_tile}");
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        checked_page(&text(&out));
+        assert_eq!(red_box(&import(&out.bytes).unwrap().document), drawn, "in a tile: {in_tile}");
+    }
+}
+
+/// Type whose symbols hold type with symbols of its own, nested deeper than they are drawn, keeps its
+/// characters in EPS and in an older `.ai` file, without the symbols and with a warning. One level less is
+/// written whole.
+#[test]
+fn symbols_in_type_nested_too_deep_are_left_out_with_a_warning() {
+    use vectorcraft_doc::{CharStyle, InlineArt, MAX_INLINE_DEPTH, Symbol, TextObject, TextRun};
+    use vectorcraft_testkit::raster::{channel_diff, render_artboard};
+    let [red, blue] = [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)].map(Paint::solid);
+    // An H in `fill` before the graphic of `symbol`.
+    let typed = |d: &mut Document, fill: &Paint, symbol: &str| {
+        let style = CharStyle { size: 40.0, fill: fill.clone(), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(20.0, 100.0), "H", style.clone());
+        t.runs.push(TextRun::inline(InlineArt::new(symbol), style));
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+    };
+    let shows = |d: &Document, color: [u8; 4]| {
+        let img = render_artboard(d);
+        (0..200).any(|x| (0..200).any(|y| channel_diff(img.pixel(x, y), color) < 24))
+    };
+    for (levels, left_out) in [(MAX_INLINE_DEPTH - 1, false), (MAX_INLINE_DEPTH, true)] {
+        let mut d = doc_with(|d| {
+            let mark = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), blue.clone(), Paint::None, 0.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Level 0".into(), art: Arc::new(mark) });
+            for level in 1..=levels {
+                let art = typed(d, &blue, &format!("Level {}", level - 1));
+                d.symbols.push(Symbol { dynamic: false, name: format!("Level {level}"), art: Arc::new(art) });
+            }
+            vec![typed(d, &red, &format!("Level {levels}"))]
+        });
+        d.resolve_inline_art();
+        let eps = export(&d, &opts(&d), None, None).unwrap();
+        let ai = export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap();
+        for (what, bytes, warnings) in [("EPS", eps.bytes, eps.warnings), ("an older .ai", ai.bytes, ai.warnings)] {
+            let warned = warnings.iter().any(|w| w == crate::scene::TYPE_GRAPHICS);
+            assert_eq!(warned, left_out, "{what}, {levels} levels: {warnings:?}");
+            let read = import(&bytes).unwrap().document;
+            assert!(shows(&read, [255, 0, 0, 255]), "{what}, {levels} levels: the characters");
+            assert_eq!(shows(&read, [0, 0, 255, 255]), !left_out, "{what}, {levels} levels: the symbols");
+        }
+    }
+}
+
 /// The layers of a COLR glyph and the grouped tiles of a character's pattern, both drawn in text
 /// space, are written the same on an artboard away from the document's origin as on one at it, for
 /// type that is moved, and for type that is turned and scaled too.
