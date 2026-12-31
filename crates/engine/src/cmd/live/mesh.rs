@@ -16,9 +16,8 @@ use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
 use super::super::edit::{check_named_editable, selected_roots};
 use super::super::effectcmd::draws_solids;
 use super::super::flatten::in_clipping_path;
-use super::super::intertwine::fit_freed_wraps;
 use super::super::oncanvas::{holding, stored_offset};
-use super::super::textwrap_results::{warn_dropped, with_dropped};
+use super::super::textwrap_results::{fit_made_wraps, warn_dropped, with_dropped};
 use super::common::{fix_ids, ids_json, in_knockout_group, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
@@ -1846,7 +1845,7 @@ fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<N
 /// Object › Expand: each of `meshes` in `d` becomes a group of flat-colored pieces ([`mesh_group`])
 /// in its place in the stacking order and with its id. All the meshes together stay within the budget
 /// of `expansion`; past it nothing is expanded and the error is [`TOO_MANY_MESH_PIECES`]. The text wraps
-/// of the groups are then fitted to the work limit ([`fit_freed_wraps`]). Returns how many meshes were
+/// of the groups and of those around them are then fitted ([`fit_made_wraps`]). Returns how many meshes were
 /// expanded, and the groups whose pieces overlap because that took their text wrap off
 /// ([`overlap_unwrapped_pieces`]).
 fn expand_meshes_within(d: &mut Document, meshes: &[NodeId], expansion: &MeshExpansion) -> Result<(usize, Vec<NodeId>)> {
@@ -1862,7 +1861,7 @@ fn expand_meshes_within(d: &mut Document, meshes: &[NodeId], expansion: &MeshExp
         for (id, g) in groups {
             *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
         }
-        fit_freed_wraps(&before, d, meshes.iter().copied())?;
+        fit_made_wraps(&before, d, meshes.iter().copied())?;
         Ok(overlap_unwrapped_pieces(&before, d, meshes, expansion))
     })?;
     Ok((count, overlapping))

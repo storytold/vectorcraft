@@ -2538,6 +2538,58 @@ mod tests {
         }
     }
 
+    /// The pieces of an expanded gradient mesh that are too many to join take a negative offset or an
+    /// inverted wrap off the group they make, or off the group that the mesh was in, with a warning. They
+    /// overlap then, as those of a mesh without a text wrap do. Few pieces keep the options, and so does a
+    /// positive offset.
+    #[test]
+    fn an_expanded_gradient_mesh_drops_a_text_wrap_its_pieces_are_too_many_to_join_for() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{GradientMesh, Node, TextWrap, live::mesh_piece_nodes};
+
+        let near = TextWrap { offset: -2.0, invert: false };
+        let commands = [("object.mesh.expand", json!({})), ("object.expand", json!({"fill": false, "stroke": false}))];
+        for (command, p) in &commands {
+            for (patches, wrap, kept) in [(1, near, true), (3, near, false), (3, INVERTED, false), (3, WRAP, true)] {
+                for grouped in [false, true] {
+                    let name = format!("{command}, {patches} x {patches}, {wrap:?}, in a group: {grouped}");
+                    let (mut s, _, _) = type_page();
+                    let (mesh, holder) = s
+                        .edit("Add", |d, _| {
+                            let square = shapes::rectangle(Rect::new(0.0, 450.0, 90.0, 540.0));
+                            let shade = |p: craft_geom::Point| (Color::rgb((p.x / 90.0) as f32, ((p.y - 450.0) / 90.0) as f32, 0.5), 1.0);
+                            let mesh = GradientMesh::for_path_with(&square, patches, patches, &shade).unwrap();
+                            let id = d.alloc_id();
+                            let mut art = Node::new(id, NodeKind::Mesh(mesh));
+                            if grouped {
+                                art = Node::group(d.alloc_id(), vec![std::sync::Arc::new(art)]);
+                            }
+                            art.extras_mut().wrap = Some(wrap);
+                            let layer = d.default_layer();
+                            Ok((id, d.insert(layer, usize::MAX, art)?.0))
+                        })
+                        .unwrap();
+                    let Some(NodeKind::Mesh(m)) = s.doc().unwrap().doc.node(mesh).map(|n| n.kind.clone()) else { panic!("{name}") };
+                    let [meeting, overlapping] = [m.pieces(8), m.overlapping_pieces(8)].map(|pieces| {
+                        mesh_piece_nodes(&m, pieces).iter().filter_map(|n| n.path_data().cloned()).collect::<Vec<craft_geom::PathData>>()
+                    });
+                    assert_ne!(meeting, overlapping, "{name}");
+                    run(&mut s, "select.set", json!({"ids": [mesh.0]}));
+                    let reply = run(&mut s, command, p.clone());
+                    assert_eq!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), !kept, "{name}: {reply}");
+                    assert_eq!(wrap_of(&s, holder), kept.then_some(wrap), "{name}");
+                    let doc = &s.doc().unwrap().doc;
+                    let pieces = doc.node(mesh).unwrap().children().unwrap();
+                    let outlines: Vec<_> = pieces.iter().filter_map(|n| n.path_data().cloned()).collect();
+                    assert_eq!(outlines, if kept { meeting } else { overlapping }, "{name}");
+                    run(&mut s, "edit.undo", json!({}));
+                    assert_eq!(wrap_of(&s, holder), Some(wrap), "{name}: undone");
+                }
+            }
+        }
+    }
+
     /// Merge Selected with the rows of a layer and of an object in a live object or compound path of
     /// that layer moves the object into the layer with the text wrap options it gave that object. One
     /// Undo brings back what was there. An Intertwine group left with one member gives them to that

@@ -27699,8 +27699,8 @@ to `object.expand`, to `effect.expandAppearance`, to `object.expandBrush`, to `b
 `object.path.outlineStroke`, to `type.createOutlines`, to `symbol.breakLink`, to `symbol.delete` when it expands the instances,
 and to `object.flattenTransparency` when it replaces a Repeat with its copies. The Expand commands and
 those named after them here also take a negative offset or an inverted wrap off the art they make, and off a group around it, when the pieces of that art or group have
-more than 800 anchors and subpaths together, too many to join. One piece alone needs no joining and keeps them. This does not apply to the pieces of a gradient mesh. A gradient mesh counts as its
-bounds, and the group that `object.mesh.expand` or `object.expand` makes of it by the outlines of its pieces, so the same applies
+more than 800 anchors and subpaths together, too many to join. One piece alone needs no joining and keeps them. A gradient mesh counts as its
+bounds, and the group that `object.mesh.expand` or `object.expand` makes of it by the outlines of its pieces, so the same limits apply
 there. While its pieces wrap type they meet, and without the options they overlap, as those of a mesh without a text wrap do.
 The same limits apply to the other Global Edit members that get the art of an expanded object. When the outline of a group with a text wrap counts such an object, the group loses its options first. A
 clip group does not count what it clips. `livePaint.make`, `livePaint.merge`, `livePaint.fill {ids}` and `object.isolate` or
