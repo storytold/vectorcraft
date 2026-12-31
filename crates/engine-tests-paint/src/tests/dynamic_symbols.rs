@@ -2430,6 +2430,36 @@ fn redefining_the_symbol_fits_the_changes_of_an_instance_in_another_symbols_art(
     assert_eq!(nested(&s), 0);
 }
 
+/// Making a dynamic symbol static drops the changes of its instances in the art of another symbol and in
+/// an opacity mask, as it does on the layers. Undo brings them back.
+#[test]
+fn a_static_symbol_drops_the_changes_of_its_instances_in_stored_art() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [1], "fill": "#ff0000"})).unwrap();
+    let masked = square(&mut s, 10.0);
+    s.edit("Mask", |d, _| {
+        let mut art = d.node(inst).unwrap().clone();
+        art.id = d.alloc_id();
+        d.node_mut(masked).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("symbol.new", &json!({"name": "Badge", "ids": [inst.0], "keepArt": true})).unwrap();
+    // How many changes the instance on the layer, the one in the mask and the one in Badge have.
+    let changes = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let mask = &d.node(masked).unwrap().extras().mask.as_ref().unwrap().art;
+        let badge = &d.symbols.iter().find(|y| y.name == "Badge").unwrap().art;
+        [d.node(inst).unwrap(), &**mask, &**badge].map(|n| n.extras().symbol_overrides.len())
+    };
+    assert_eq!(changes(&s), [1, 1, 1]);
+    s.execute("symbol.options", &json!({"name": "Pair", "type": "static"})).unwrap();
+    assert_eq!(changes(&s), [0, 0, 0]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(changes(&s), [1, 1, 1]);
+}
+
 /// A connector to an instance with a replaced nested symbol follows it in the same edit of its
 /// symbol's art in symbol editing mode.
 #[test]

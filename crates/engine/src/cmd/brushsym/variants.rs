@@ -210,6 +210,13 @@ const SETTINGS: [&str; 6] = [
     vectorcraft_doc::SYMBOL_PIXEL_ALIGNED,
 ];
 
+/// Whether `doc` has the symbols of `before`, with the very art and the settings they have there.
+pub(crate) fn same_symbols(before: &Document, doc: &Document) -> bool {
+    before.symbols.len() == doc.symbols.len()
+        && before.symbols.iter().zip(&doc.symbols).all(|(a, b)| Arc::ptr_eq(&a.art, &b.art) && a.name == b.name && a.dynamic == b.dynamic)
+        && SETTINGS.iter().all(|k| before.unknown.get(*k) == doc.unknown.get(*k))
+}
+
 /// Work the variants out again after an edit of `before` that changed a symbol or a setting of one
 /// ([`derive_variants`]). A document without variants is left at once. The variants of a symbol whose art
 /// the edit has yet to write back from its editing layer keep theirs until then
@@ -218,10 +225,7 @@ pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>
     if !doc.unknown.contains_key(vectorcraft_doc::SYMBOL_VARIANTS) {
         return Ok(());
     }
-    let same = before.symbols.len() == doc.symbols.len()
-        && before.symbols.iter().zip(&doc.symbols).all(|(a, b)| Arc::ptr_eq(&a.art, &b.art) && a.name == b.name && a.dynamic == b.dynamic)
-        && SETTINGS.iter().all(|k| before.unknown.get(*k) == doc.unknown.get(*k));
-    if same {
+    if same_symbols(before, doc) {
         return Ok(());
     }
     let waits = crate::cmd::symboledit::waits_for_sync(before, doc);
