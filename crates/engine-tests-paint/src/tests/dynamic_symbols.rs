@@ -2376,7 +2376,7 @@ fn a_linked_image_in_a_changed_instances_symbol_is_one_link() {
 fn a_replacement_has_the_size_of_its_own_symbol_when_either_symbol_is_redefined() {
     let gap = |a: [f64; 6], b: [f64; 6]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
     let mut s = session();
-    let (inst, _) = card(&mut s);
+    let (inst, other) = card(&mut s);
     s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
     let variant = |s: &Session| {
         let d = &s.doc().unwrap().doc;
@@ -2396,6 +2396,12 @@ fn a_replacement_has_the_size_of_its_own_symbol_when_either_symbol_is_redefined(
     let again = variant(&s);
     assert_eq!((&again.0, &again.1), (&was.0, &was.1));
     assert!(gap(again.2, was.2) < 1e-9, "{again:?} for {was:?}");
+    // Redefined again, at a size whose ratios are rounded: the same replacement on the other instance finds
+    // the variant there is.
+    let small = id(&s.execute("shape.rectangle", &json!({"x": 200, "y": 300, "width": 34, "height": 34})).unwrap());
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [small.0], "keepArt": true})).unwrap();
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [other.0], "path": [0]})).unwrap();
+    assert!(matches!(node(&s, other).kind, NodeKind::SymbolInstance { symbol, .. } if symbol == was.0));
     // Star was 20 × 20, and its new art is 90 × 60.
     s.execute("symbol.update", &json!({"name": "Star", "ids": [big.0]})).unwrap();
     let [a, b, c, d, e, f] = was.2;

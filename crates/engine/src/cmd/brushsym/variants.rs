@@ -175,14 +175,20 @@ pub(super) fn resize_replacements(d: &mut Document, names: &[String], by: [f64; 
         let Some(base) = lookup.symbol(d, &v.of) else { continue };
         let mut changed = false;
         for swap in &mut v.swaps {
-            let own = symbol_overrides::part(&base.art, &swap.path).map(|n| &n.kind);
-            let replaced = matches!(own, Some(NodeKind::SymbolInstance { symbol, .. }) if names.contains(symbol));
-            let [x, y] = match (replaced, names.contains(&swap.symbol)) {
+            let Some(NodeKind::SymbolInstance { symbol: own, .. }) = symbol_overrides::part(&base.art, &swap.path).map(|n| &n.kind) else {
+                continue;
+            };
+            let [x, y] = match (names.contains(own), names.contains(&swap.symbol)) {
                 (true, false) => [1.0 / by[0], 1.0 / by[1]],
                 (false, true) => by,
                 _ => continue,
             };
-            swap.scale = [swap.scale[0] * x, swap.scale[1] * y];
+            let scale = [swap.scale[0] * x, swap.scale[1] * y];
+            // The scale that a new replacement gets has none of the rounding of this one, and [`variant_for`]
+            // finds a variant by an equal scale.
+            let new = d.symbol_swap(vec![], own, &swap.symbol).scale;
+            let near = scale.iter().zip(&new).all(|(a, b)| (a - b).abs() <= 1e-9 * b.abs());
+            swap.scale = if near { new } else { scale };
             changed = true;
         }
         if changed {
