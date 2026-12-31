@@ -231,8 +231,13 @@ enum Outcome {
 impl VectorcraftApp {
     /// Answers the Apple events that arrive on `requests`.
     pub fn with_apple_events(mut self, requests: Receiver<EventRequest>) -> Self {
-        self.apple_events.requests = Some(requests);
+        self.set_apple_events(requests);
         self
+    }
+
+    /// [`Self::with_apple_events`] for an app that stays where it is.
+    pub fn set_apple_events(&mut self, requests: Receiver<EventRequest>) {
+        self.apple_events.requests = Some(requests);
     }
 }
 
