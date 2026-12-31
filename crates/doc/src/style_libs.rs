@@ -247,11 +247,15 @@ fn drop_style_links(n: &mut Node) {
 /// The extension (and `format` header) of graphic style library files.
 pub const STYLES_EXT: &str = "vcstyles";
 
-/// The version of the `.vcstyles` files [`write`] writes. Version 2: a positive Twist angle turns
+/// The newest version of `.vcstyles` files. Version 2: a positive Twist angle turns
 /// clockwise ([`crate::twist`]). Version 3: Pucker & Bloat moves an anchor its whole amount of the
 /// way to the center ([`crate::pucker_bloat`]). Version 4: a positive Scribble angle turns
 /// counterclockwise ([`crate::scribble`]).
 const STYLES_VERSION: u32 = 4;
+
+/// The version [`write`] writes a library in unless it has a Pucker & Bloat amount that this
+/// version can't hold. VectorCraft 0.27 and earlier read every version as this one.
+const SHARED_STYLES_VERSION: u32 = 2;
 
 /// The file: a header around the library.
 #[derive(Serialize, Deserialize)]
@@ -262,9 +266,14 @@ struct NativeFile {
     library: StyleLibrary,
 }
 
-/// `lib` as a `.vcstyles` file.
+/// `lib` as a `.vcstyles` file: a version 2 file, with the Scribble angles and Pucker & Bloat amounts
+/// as earlier apps count them, or a version 4 file when an amount is past 100% either way.
 pub fn write(lib: &StyleLibrary) -> String {
-    let mut file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library: lib.clone() };
+    let mut shared = lib.clone();
+    crate::scribble::turn_library(&mut shared);
+    let capped = crate::pucker_bloat::double_library(&mut shared);
+    let (version, library) = if capped { (STYLES_VERSION, lib.clone()) } else { (SHARED_STYLES_VERSION, shared) };
+    let mut file = NativeFile { format: STYLES_EXT.into(), version, library };
     // Non-path masks keep their mark only in memory; files find them by their first position.
     put_in_file_order(&mut file.library.patterns);
     serde_json::to_string_pretty(&file).unwrap_or_default()
