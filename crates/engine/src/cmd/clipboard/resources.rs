@@ -2518,6 +2518,16 @@ impl Clipboard {
         }
     }
 
+    /// Fails when `d` would keep more than [`GraphDesign::MAX`] graph designs with those `used` names.
+    fn check_added_graph_designs(&self, d: &Document, used: &Used) -> Result<()> {
+        let held = |name: &str| d.graph_designs.iter().any(|x| x.name == name);
+        let new_designs = self.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name) && !held(&g.name)).count();
+        if new_designs > 0 && d.graph_designs.len().saturating_add(new_designs) > GraphDesign::MAX {
+            return Err(EngineError::Other(format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
+        }
+        Ok(())
+    }
+
     /// [`Self::import_used`], with the image blobs matched as those of the document they came
     /// from when `same_doc_images`.
     fn import_used_with_images(
@@ -2533,11 +2543,7 @@ impl Clipboard {
         out.relink.color_mode = d.color_mode;
         out.relink.filters = self.filter_links(d, same_doc)?;
         out.relink.template_names = self.symbol_variants.iter().map(|(name, v)| (name.clone(), v.of.clone())).collect();
-        let held = |name: &str| d.graph_designs.iter().any(|x| x.name == name);
-        let new_designs = self.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name) && !held(&g.name)).count();
-        if new_designs > 0 && d.graph_designs.len().saturating_add(new_designs) > GraphDesign::MAX {
-            return Err(EngineError::Other(format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
-        }
+        self.check_added_graph_designs(d, used)?;
         if same_doc_images {
             self.restore_composite_fonts(d, used, same_doc, &mut out)?;
             out.relink.redefined = self.redefined_families(d, used);
