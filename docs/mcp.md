@@ -23671,7 +23671,7 @@ both. With `ids` left out, `ui.findLinksInFolder` looks for the files of the sel
 missing file when none is selected. An empty `ids` looks for every missing file. The web build has no folder search.
 Relink to Folder… (`ui.links.relinkToFolder`) asks for a folder and relinks the selected rows of the Links panel, or
 every missing link when no row is selected, to the files of the same names directly in that folder. A link without such
-a file stays as it is.
+a file stays as it is. With no row selected and no file missing, it asks for no folder and the status bar says so.
 
 Placed documents (a `.vectorcraft` file, a PDF or `.ai` page, or an EPS or PostScript file, placed linked)
 work the same way: the document keeps the file's bytes and a preview (JPEG or PNG, 1 px per point, at most 1024 px

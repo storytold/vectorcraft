@@ -1088,7 +1088,7 @@ fn unembed_asks_before_an_added_extension_replaces_a_file() {
 }
 
 /// The panel menu's Find in Folder… names the selected linked rows. With Show Missing hiding the selected image it
-/// names none, which asks for the missing files, and before the panel has drawn it leaves `ids` out.
+/// names none, which asks for the missing files, and before the panel has drawn it names the selected linked image.
 #[test]
 fn find_in_folder_names_the_selected_rows_that_the_panel_shows() {
     use craft::keymap::CommandRef;
@@ -1100,7 +1100,7 @@ fn find_in_folder_names_the_selected_rows_that_the_panel_shows() {
     let dir = Folder::new("find-in-folder-rows");
     let (mut app, linked, _) = app(&dir);
     app.run("select.set", json!({"ids": [linked]})).unwrap();
-    assert!(has_row(&app, json!({})));
+    assert!(has_row(&app, json!({"ids": [linked]})));
     let mut h = rig(app);
     assert!(has_row(h.state(), json!({"ids": [linked]})));
     command(&mut h, "ui.links.show", json!({"show": "missing"}));

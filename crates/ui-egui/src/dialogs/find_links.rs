@@ -338,7 +338,7 @@ pub(super) fn from_missing_links(
 }
 
 /// The selected linked images and placed documents of the active document.
-fn selected_linked(app: &VectorcraftApp) -> Vec<Value> {
+pub(crate) fn selected_linked(app: &VectorcraftApp) -> Vec<Value> {
     let Some(st) = app.session.active() else { return vec![] };
     let linked = |id: &vectorcraft_doc::NodeId| {
         st.doc.node(*id).is_some_and(|n| match &n.kind {
@@ -383,6 +383,7 @@ pub(crate) fn find_in_folder_command(app: &mut VectorcraftApp, folder: Option<St
     linked_files(app, ids.as_deref())?;
     match folder {
         Some(folder) => find_in(app, ids, &folder),
+        None if !file_asks::can(app, PickKind::Folder) => Err(NO_PICKER.into()),
         None => {
             let asked = file_asks::ask(app, PickRequest::folder("links"), Owner::Document, move |app, picked| {
                 let folder = picked.first_path().ok_or("cancelled")?;

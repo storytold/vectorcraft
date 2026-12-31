@@ -605,11 +605,12 @@ fn listed_selection(app: &mut VectorcraftApp) -> Vec<u64> {
 }
 
 /// The params of `ui.findLinksInFolder` for the selected linked rows. The list is empty when no row the panel shows is
-/// one of those, which asks for the missing files; it is left out when the panel has not drawn the document as it is now.
+/// one of those, which asks for the missing files. When the panel has not drawn the document as it is now, the list has
+/// the linked objects selected on the canvas.
 fn find_in_folder_params(app: &VectorcraftApp) -> Value {
     let cache = &app.ui.links.cache;
     if cache.key.is_none() || cache.key != cache_key(app) {
-        return json!({});
+        return json!({ "ids": crate::dialogs::find_links::selected_linked(app) });
     }
     json!({ "ids": Facts::of(&cache.list, &selected_links(app)).linked() })
 }
