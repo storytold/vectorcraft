@@ -64,6 +64,9 @@ struct Side {
     artboards: Vec<Artboard>,
     guides: Vec<Guide>,
     set_densities: BTreeMap<NodeId, Value>,
+    /// Missing from a copy whose resources hold no symbol set with a density.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    stored_set_densities: BTreeMap<NodeId, Value>,
     source_profiles: Option<[String; 2]>,
     colors_converted: bool,
     units: Unit,
@@ -211,6 +214,7 @@ impl Clipboard {
         for (name, options) in &self.symbol_options {
             options.give(&mut d, name);
         }
+        let [set_densities, stored_set_densities] = self.set_densities_from(&d, &self.brushes);
         let side = Side {
             symbol_options: self.symbol_options.keys().cloned().collect(),
             symbol_variants: self.symbol_variants.clone(),
@@ -221,7 +225,8 @@ impl Clipboard {
             source_doc: self.source_doc.filter(|_| process.is_some()),
             artboards: self.artboards.clone(),
             guides: self.guides.clone(),
-            set_densities: self.set_densities.clone(),
+            set_densities,
+            stored_set_densities,
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
             units: self.units,
@@ -308,6 +313,7 @@ impl Clipboard {
             artboards: side.artboards,
             guides: side.guides,
             set_densities: side.set_densities,
+            stored_set_densities: side.stored_set_densities,
             source_profiles: side.source_profiles,
             colors_converted: side.colors_converted,
             units: side.units,
@@ -323,6 +329,10 @@ impl Clipboard {
             read_warnings,
             ..Clipboard::default()
         };
+        // Copies of earlier versions have the densities in the side record only.
+        for densities in [&here.set_densities, &here.stored_set_densities] {
+            d.add_set_densities(densities.clone());
+        }
         Ok(here.with_document(&d))
     }
 }
@@ -447,6 +457,28 @@ mod tests {
         assert_eq!(private_note(false, &FormatError::TooMuchArt), TOO_MUCH_FOR_PRIVATE);
     }
 
+    /// The layer that a copy's document puts the objects on takes no id of an object in an opacity mask: that
+    /// object would get a new one, and a symbol set would lose its density with it.
+    #[test]
+    fn the_layer_of_a_copy_leaves_the_ids_in_opacity_masks() {
+        let mut set = Node::group(NodeId(101), vec![]);
+        set.name = Some(vectorcraft_doc::SYMBOL_SET.into());
+        let mut masked = Node::path(NodeId(10), PathData::default(), Default::default());
+        masked.extras_mut().mask =
+            Some(Box::new(vectorcraft_doc::OpacityMask { art: Arc::new(set), clip: true, invert: false, disabled: false, linked: true }));
+        let clip = Clipboard {
+            nodes: vec![masked.clone()],
+            set_densities: BTreeMap::from([(NodeId(101), Value::from(2.0))]),
+            stored_set_densities: BTreeMap::from([(NodeId(100), Value::from(3.0))]),
+            ..Clipboard::default()
+        };
+        let d = clip.own_document();
+        assert_eq!(d.layers[0].id, NodeId(102));
+        let copied = &*d.layers[0].children().unwrap()[0];
+        assert_eq!(copied, &masked);
+        assert_eq!(d.set_densities_of(std::slice::from_ref(copied)), clip.set_densities);
+    }
+
     /// A copy is encoded only when its document fits the limit a read has. Profiles add to that document,
     /// so a copy with no room for them there is encoded without them.
     #[test]
@@ -479,6 +511,78 @@ mod tests {
         // A Windows read may return zero bytes past the data.
         bytes.extend([0; 16]);
         assert_eq!(Clipboard::from_private(&bytes).unwrap(), clip);
+    }
+
+    /// A symbol set with the id `id` of one path.
+    fn symbol_set(id: u64, child: u64) -> Node {
+        let corners = [Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 20.0)];
+        let path = Node::path(NodeId(child), PathData::single(SubPath::polyline(&corners, true)), Default::default());
+        let mut set = Node::group(NodeId(id), vec![Arc::new(path)]);
+        set.name = Some("Symbol Set".into());
+        set
+    }
+
+    /// The document made of a clipboard gives a set a new id when an object before it has that id. The
+    /// clipboard made of that document has the density of the set under the new id.
+    #[test]
+    fn a_set_with_a_repeated_id_keeps_its_density_under_its_new_id() {
+        let rect = |id: u64| Node::clone(&symbol_set(100, id).children().unwrap()[0]);
+        let row = vectorcraft_doc::Symbol { name: "Row".into(), art: Arc::new(symbol_set(5, 8)), dynamic: false };
+        let clip = Clipboard {
+            nodes: vec![rect(5), rect(6), symbol_set(6, 7)],
+            symbols: vec![row],
+            set_densities: BTreeMap::from([(NodeId(6), Value::from(3.0))]),
+            stored_set_densities: BTreeMap::from([(NodeId(5), Value::from(2.0))]),
+            ..Clipboard::default()
+        };
+        let same = |c: &vectorcraft_color::Color| *c;
+        for (how, made) in [
+            ("private", Clipboard::from_private(&clip.to_private()).unwrap()),
+            ("colors", clip.with_colors(&same, &same, false)),
+            ("type", clip.with_type_of(clip.measuring_document())),
+        ] {
+            let (placed, stored) = (made.nodes[2].id, made.symbols[0].art.id);
+            assert_ne!(placed, NodeId(6), "{how}");
+            assert_ne!(stored, NodeId(5), "{how}");
+            assert_eq!(made.set_densities.get(&placed), Some(&Value::from(3.0)), "{how}");
+            assert_eq!(made.set_densities.get(&NodeId(5)), None, "{how}: the density of the set in the symbol");
+            assert_eq!(made.stored_set_densities, BTreeMap::from([(stored, Value::from(2.0))]), "{how}");
+        }
+    }
+
+    /// An object in an opacity mask with the id of a stored set does not get the density of that set.
+    #[test]
+    fn an_object_in_a_mask_never_takes_the_density_of_a_stored_set() {
+        let rect = |id: u64| Node::clone(&symbol_set(100, id).children().unwrap()[0]);
+        let mut masked = rect(5);
+        masked.extras_mut().mask =
+            Some(Box::new(vectorcraft_doc::OpacityMask { art: Arc::new(rect(6)), clip: true, invert: false, disabled: false, linked: true }));
+        let clip = Clipboard {
+            nodes: vec![masked],
+            symbols: vec![vectorcraft_doc::Symbol { name: "Row".into(), art: Arc::new(symbol_set(6, 8)), dynamic: false }],
+            stored_set_densities: BTreeMap::from([(NodeId(6), Value::from(2.0))]),
+            ..Clipboard::default()
+        };
+        let made = Clipboard::from_private(&clip.to_private()).unwrap();
+        assert_eq!(made.set_densities, BTreeMap::new());
+        assert_eq!(made.stored_set_densities, BTreeMap::from([(made.symbols[0].art.id, Value::from(2.0))]));
+    }
+
+    /// A copy whose document has no densities, as earlier versions write it, gives those of its side record.
+    #[test]
+    fn a_copy_with_densities_in_its_side_record_only_keeps_them() {
+        let clip =
+            Clipboard { nodes: vec![symbol_set(5, 6)], set_densities: BTreeMap::from([(NodeId(5), Value::from(2.0))]), ..Clipboard::default() };
+        let bytes = clip.to_private();
+        let lengths = MAGIC.len() + 4;
+        let side = u64::from_le_bytes(bytes[lengths..lengths + 8].try_into().unwrap());
+        let document = HEADER + usize::try_from(side).unwrap();
+        let mut d = vectorcraft_format::load_file(&bytes[document..]).unwrap().doc;
+        assert!(d.unknown.remove(Document::SYMBOL_SET_DENSITY_KEY).is_some());
+        let saved = vectorcraft_format::save_file(&d);
+        let length = (saved.len() as u64).to_le_bytes();
+        let earlier = [&bytes[..lengths + 8], &length[..], &bytes[HEADER..document], &saved[..]].concat();
+        assert_eq!(Clipboard::from_private(&earlier).unwrap().set_densities, clip.set_densities);
     }
 
     #[test]

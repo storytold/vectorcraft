@@ -1332,9 +1332,11 @@ command, with the arguments below. Nothing else needs to run first. There are tw
    a Nightly build refuses that variable, so its command names none.
    Both also hold the agent folders set in Preferences, as the `--automation-read-root` and `--automation-write-root`
    that `mcp` needs to start. After you change an agent folder, copy the setup again: the one the client has still
-   names the old folder.
-   In a Flatpak the command lets the tool see those folders (`--filesystem=…`). The window can't reach them until you
-   grant them: run the `flatpak override` command in
+   names the old folder. Run `claude mcp remove --scope user vectorcraft` before the new command, since
+   `claude mcp add` refuses a name it already has; in a client's JSON file, replace the `vectorcraft` entry.
+   In a Flatpak the command lets the tool see those folders (`--filesystem=…`), with links and `..` followed. It
+   can't name `/`, a file, or a path with `..` to a folder that isn't there or that the window can't see. For such a
+   path, set the folder without `..`. The window can't reach the folders until you grant them: run the `flatpak override` command in
    [From an installed release](#from-an-installed-release) for each one, then close VectorCraft and open it again.
    If the AI app is already running the server, start a new session in it too.
    After VectorCraft moves, or an update gives the AppImage file a new name, close VectorCraft and open it from its
@@ -1450,9 +1452,10 @@ claude mcp add vectorcraft -- flatpak run --filesystem=/work/project --command=v
 For any other install, give the absolute path of its `vectorcraft-cli`.
 
 The Flatpak sees only the folders it is granted: Pictures, and a few folders read-only, not your home folder.
-`--filesystem` in the commands above grants a folder, with the folders in it, to the tool. When your folder to save to is
-not inside the one to open from, add a second `--filesystem=<folder>` for it before `--command`. Grant the agent folders (also the default one in
-Documents) to the window before agents use them, for example with
+`--filesystem` in the commands above grants a folder, with everything in it, to the tool. The write folder there is
+inside the read folder; for one that is elsewhere, add a second `--filesystem=<folder>` before the app's id, because
+each folder given as `--automation-read-root` or `--automation-write-root` must be granted. Grant the agent folders
+(also the default one in Documents) to the window before agents use them, for example with
 `flatpak override --user --filesystem=/work/project ai.storyteller.vectorcraft`
 (with the Nightly's id for the Nightly).
 
@@ -6107,11 +6110,12 @@ The transform, Align, Object Properties and Live Shape Properties commands refus
 that is not true or false with `` `strokes` must be true or false ``, naming the key, and leave the document and its
 undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`, `objects`, `typeAreas` and `drawn` in
 `object.transform`, `object.move`, `object.nudge`, `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
-`object.transformAgain` and `object.setBounds`; `anchors`, `releaseOutside`, `drawBehind` and `keepBoxAngle` in `object.transform`; `keepBoxAngle` in `object.shear`; `big` and `fine` in `object.nudge`;
+`object.transformAgain` and `object.setBounds`; `keyObjectEach` in `object.transform`, `object.transformAgain` and `object.setBounds`;
+`anchors`, `releaseOutside`, `drawBehind` and `keepBoxAngle` in `object.transform`; `keepBoxAngle` in `object.shear`; `big` and `fine` in `object.nudge`;
 `absolute` in `object.rotate`; `proportional` in `object.setBounds`; `patterns` in `object.align`, `object.distribute`,
 `object.distributeSpacing` and `object.pushTogether`; `visible`, `locked`, `isolate` and `knockoutShape` in `object.setProps`; and
-`invertPie`, `makeSidesEqual`, `relativeRadii`, `strokes` and `patterns` in `object.setLiveShape`. A null is read as a
-key left out.
+`invertPie`, `makeSidesEqual`, `relativeRadii`, `strokes` and `patterns` in `object.setLiveShape`. An explicit null is
+refused too, except in a saved step, where it reads as the key left out; omit the key instead.
 
 They also refuse a string or another value that is not a number with `` `opacity` must be a number, not "50" ``,
 naming the key, and leave the document and its undo history as they were: `opacity` in `object.setProps`; `radius` and
@@ -6489,11 +6493,19 @@ environment variable, and it reads each file once. An include's `status` is `che
 weren't read: no `includes`, no path, or the web app), `limit` (one of the limits below was reached) or `unreadable`
 (a compiled file, or not text), and its `path` is the file found, relative to the script's folder. The check reads
 at most 8 MiB of a file and 32 MiB in all, follows 64 included files to a depth of 16, looks up at most 1,024
-paths for them, and looks in the first 64 folders an `#includepath` line names, not counting
+paths for them, works through at most 64 MiB of names and folders to find them (for each path it tries, one byte
+plus the lengths of the folder of the file that holds the `#include` line, the `#includepath` folder and the name,
+also when it does not follow that folder), and looks in the first 64 folders an `#includepath` line names, not counting
 empty names and names longer than 4,096 bytes. If the line names more than 64 such folders and the check finds the file in none of the folders it searches, the status is `limit`. A name the check
-does not follow stays `notFollowed`. A run also looks in the later folders. The check keeps 1,000 entries in each
+does not follow stays `notFollowed`, and so does an include with a path the check may not read when a limit then
+ends its search. A run also looks in the later folders. The check keeps 1,000 entries in each
 list, follows at most 1,000 variables that hold member chains and 1,000 that hold File objects (`truncated` is true
-when an entry or a variable was left out), and cuts the text it echoes from the script to 120 characters.
+when an entry or a variable was left out), and follows the first 1,000 `#include` lines of a file.
+`includesLimited` is how many `#include` lines a limit kept the check from following. A line whose search a limit
+ended counts also when its status is `notFollowed`, and when the full `includes` list does not list it. Past a
+file's first 1,000 `#include` lines, a line counts if its name is nonempty, not absolute,
+names no environment variable and is at most 4,096 bytes. The check doesn't look at the folder it leads to, so
+`../outside.jsxinc` counts. The check cuts the text it echoes from the script to 120 characters.
 
 File › Scripts › Check Script… picks a `.js`, `.mjs`, `.jsx`, `.jsxinc` or `.jsxbin` file and shows its report. File › Open and
 drag-and-drop show the report for those files too; the web app checks the script without its included files. Over
@@ -6520,10 +6532,11 @@ the document, read without running it: each `outside` category of the report (fi
 files it opens in other apps, messages to other apps, the network, native code, environment variables, the reference
 app's preferences and code the checker can't read), the files and dialogs it needs, features only the reference app
 has, and the files its `#include` lines name (the first 20, then the count of the rest; VectorCraft's own limit). It
-says when the script is too large to check, compiled or not a script, when the check failed, and when a list was cut
-short at its limit. The listing does not stop the run. Run checks the script again, and when the report has changed
-since the warning opened, nothing runs and the warning opens again with the new report. A script from the Scripts
-folder runs without the warning.
+adds a line when a limit kept the check from following an include that the warning leaves out or lists as
+`notFollowed`. It says when the script is too large to check, compiled or not a script, when the check failed, and
+when a list was cut short at its limit. The listing does not stop the run. Run checks the script again, and when
+the report has changed since the warning opened, nothing runs and the warning opens again with the new report.
+A script from the Scripts folder runs without the warning.
 Pass exactly one of `path` and `source`. A `path` must end in `.js`, `.mjs` or `.jsx`, in any
 case. A `.jsxbin` file or text that starts with `@JSXBIN@` is compiled and ends with an error, as does text that is
 not UTF-8. The language is ES5.1, except that identifiers take the characters Unicode's `ID_Start` and
@@ -7995,8 +8008,9 @@ through `$`:
     fills the columns of each row before the next row, and `false` (`"columns"`) the rows of each column before the next
     column. It sets the one frame; the order of the frames of a thread stays as it is.
   - `spacing` is Type on a Path Options › Spacing, -1000 to 1000 pt, set with `type.pathOptions`. It changes the space
-    between characters round a curve and does nothing on a straight part of the path. A frame can read a value past
-    -1000 to 1000 that it already has, from a file for example, and setting that same value runs no command; any other
+    between characters around a curve and does nothing on a straight part of the path. Spacing does not change the
+    space between joined letters with the 3D Ribbon, Stair Step and Gravity effects. A frame can read a value past
+    -1000 to 1000 that it already has, from a file for example, and setting that same value runs no command. Any other
     value past the range throws.
   - `startTValue` and `endTValue` are where type on a path starts and ends, set with `type.pathOptions`. The value counts
     the path's segments from 0, the one that closes a closed path last: its whole part is the segment and its fraction
@@ -10026,8 +10040,11 @@ clipped object opens on that object in the same way.
 A fill or stroke with a blur or Feather of its own has its blend mode written on the group of that effect's SVG filter,
 so that it blends with the art below. The blend mode stays inside the filter's group, and the export reports a warning,
 when the fill or stroke has a shadow or glow of its own, which the canvas draws in a mode of its own, when it has an SVG
-filter or a transparent Bitmap Rasterize beside the blur or Feather, or when it is drawn as overprinting. The export can
-report this warning for paint with nothing below it, such as that of the lowest of several members of an isolated group.
+filter or a transparent Bitmap Rasterize beside the blur or Feather, or when it is drawn as overprinting. It reports the
+same warning for a fully opaque stroke without a blend mode whose brush art has one, when shadows and glows are the stroke's only
+raster effects: the canvas blends that brush art with the art below, and the filter's group isolates it. A blur or
+Feather of radius 0 beside them, or alone, changes nothing in this. With no other art below the stroke, its brush art
+still loses the blend with the stroke's own drop shadow or outer glow, and the export reports it. The export can report this warning for paint with nothing below it, such as that of the lowest of several members of an isolated group.
 
 SVG import turns Isolate Blending on for a group that SVG isolates (translucent, clipped, masked, filtered or with a
 blend mode of its own) when something in it blends. SVG export marks the groups that the canvas doesn't isolate
@@ -10192,6 +10209,17 @@ A click with the Selection tool on a guide selected with objects runs `select.ke
 The key guide goes when it leaves the selection or no object is left selected, and an object key replaces it (and the other way round).
 It returns `{key}`, the key object's id or null, with `guide`, the key guide's index, when a guide is the key.
 `document.inspect` (the `inspect_document` tool) reports the key object as `key`, null without one, and the key guide as `keyGuide`.
+
+`object.transformEachByKey {on?}` turns the Control bar's Transform Each switch on or off (without `on`, the other way) and returns `{on}`.
+An `on` value that is not true or false is an error. The switch is off by default, is saved with the preferences as `transformKeyObjectEach`, and records no undo step. `prefs.set` sets it too, and `prefs.reset` of General or of every category turns it off. Plug-ins cannot call the command.
+The Control bar's Object Options group shows the switch when the selection has at least two whole objects at the outermost selected level, no selected anchor points or ruler guides, and a key object with bounds at that level.
+While the switch is on, the Selection tool draws its bounding box and handles around the key object, and the Rotate, Scale, Shear and Reflect tools start from the key object's box, with its center as the default reference point.
+A reference point set in one of these tools with a click or a drag takes the place of that center, so a later drag with the tool transforms the key object about it. With the `reflectDragDrawsAxis` preference on, a Reflect drag reflects the key object across the line it draws instead. Each other object still transforms about its own center.
+Their drags send `keyObjectEach: true` with `object.transform` or `object.setBounds`: the key object takes the transform, and each other selected object scales, turns, slants or reflects as much about the center of its own bounding box, where the canvas shows it.
+A move takes all the objects the same way. A drag that copies (Alt) or that transforms pattern tiles alone (the backquote key) transforms the selection as one, about the box or center of the whole selection, and so do the tools' dialogs, the Free Transform tool, the shape tools' handles and the transform commands without `keyObjectEach`.
+Two clicks with the Reflect tool reflect the selection as one across the axis through the clicked points.
+`object.transform` and `object.setBounds` take `keyObjectEach` whether the switch is on or off. Both ignore it for copies, pattern-only transforms, and selections without an eligible key object. `object.transform` also ignores it with explicit `ids`. With the option active, the width, height and position of `object.setBounds` describe the key object.
+`object.transformAgain` repeats what the last transform did, each object about its own center or the selection as one, whatever the switch says. Its own `keyObjectEach` overrides that mode for a repeated matrix transform. A repeated Transform Each dialog or perspective transform ignores the option.
 
 `select.key {id, anchor: [subpath, anchor]}` makes an anchor point selected with Direct Selection the key anchor, while at least one other point (or a path selected whole) is selected too.
 `select.anchors` with mode `add` or `toggle` and one point makes that point the key anchor when it selects it; a Shift-click on an anchor with Direct Selection runs it, and a plain click still selects that point alone.
@@ -11333,7 +11361,8 @@ already walks Image Trace. Short agent entry points:
   art stays hidden or locked and is not selected), `symbol.replace` (instances that already show the symbol do not
   change the document or its revision, and add no undo step),
   `symbol.update {name, ids?|id?, keepArt?: false}` (Redefine Symbol: the selection, or `ids`, becomes the symbol's art and an instance
-  of it in one undo step; with `keepArt: true` the art stays ordinary art in its place, with its ids, and stays selected
+  of it in one undo step; every instance takes the size of the new art and keeps its own scale, rotation and shear, those
+  in opacity masks, the art of other symbols, graph designs, pattern tiles and brushes included; with `keepArt: true` the art stays ordinary art in its place, with its ids, and stays selected
   unless it is hidden or locked, and the result's `id` is null; a `keepArt` other than true or false is an error; art that holds an instance of the symbol (opacity masks included), directly or through the art
   of the symbols it holds instances of, is refused and nothing changes; the Symbols panel menu's Redefine Symbol sends `keepArt: true` when it
   is chosen with Shift held, and the panel sends `symbol.update` with the dragged art's `ids` when art dragged
@@ -11412,11 +11441,33 @@ already walks Image Trace. Short agent entry points:
   - `symbol.setDensity` moves each instance of a set along the line from the middle of the set's instances, to
     (1.15 − 0.1·`to`) / (1.15 − 0.1·`from`) of its distance from it (each factor at least 0.1), as one undo step, and
     adds none when no instance moves and every set already has density `to`. `from` is the density each set was
-    created at or last given (a set duplicated has its source's, and a pasted set the one its source had at Copy),
-    and the `from` passed applies only to a set without one (a group named "Symbol Set" by
-    hand); every set then has density `to`, also one whose instances do not move (one instance, or each locked). A
-    locked or hidden instance stays where it is. It returns `{ids, count}`: the sets changed and the
+    created at or last given (a set duplicated has its source's, a pasted set the one its source had at Copy, a set
+    from a placed file the one its file records, a set in a symbol, or that `symbol.breakLink` makes of one, the one
+    of the set the symbol was made from, also in another document, a set in a brush, or that `brush.placeArt` places, the
+    one of the set the brush was made from, a set in an ungrouped graph the one in its design, and a set in a copy that
+    an expanded Repeat becomes the one in the Repeat, apart from the cases below), and the `from`
+    passed applies only to a set without one (a group named "Symbol Set" by hand); every set then has density `to`,
+    also one whose instances do not move (one instance, or each locked). A locked or hidden instance stays where it
+    is. It returns `{ids, count}`: the sets changed and the
     instances moved.
+  - Four cases leave a set without its density, so that `from` applies to it. `object.ungroup` gives none to a set in a
+    graph when sets with the same instances and the same spacing in the graph's designs have different densities. A set
+    in which every instance has zero width or height gets none in a mirrored, turned or scaled copy that an expanded
+    Repeat becomes, or in an ungrouped graph that draws it turned or scaled. A set in a key of a blend
+    with random Transform effects keeps its id in a brush, and in a symbol or pattern that `edit.paste` brings. It gets
+    no density when the document has another object with that id, and has the one recorded under that id when there is
+    one. A set in a brush saved by an earlier version can share its id with the set on the layer. When the instances
+    of the set on the layer then move, `brush.placeArt` gives none to the set it places. `brush.duplicate`, run before that change, makes a copy
+    of the brush whose sets have ids and densities of their own.
+  - A symbol, pattern or brush that `edit.paste` or `file.place` brings, or a graph design that `file.place` brings, is
+    the document's own only when the sets in its art also have the same densities and its random Transform effects draw
+    with the same values, which come from the ids of the objects in its art. Otherwise it comes in under a
+    numbered name. The densities of the sets that a graph draws do not count. In a symbol or pattern whose graphs the
+    paste draws again, neither do the random values of the objects in those graphs; the effects and the opacity mask
+    of the graph itself do. `edit.paste` into the document the art was copied from uses the symbol, pattern or brush
+    that has the name there, also when it was changed after the copy, unless the paste converts colors. `edit.paste`
+    keeps the document's graph design of a name, with the densities it has. `brush.options`
+    with a pattern as a tile gives the tile the densities of the sets in that pattern.
   - A `method` or an attribute outside these values, a point's third number that isn't a number (in `symbol.spray`
     too, which does not use it), a `from` or `to` of `symbol.setDensity` or a `density` of `symbol.spray` outside
     1..10, or no symbol set among its objects, is an error and changes nothing.
@@ -11520,7 +11571,7 @@ already walks Image Trace. Short agent entry points:
   once, and a change of one reaches those instances. An instance pasted into another document, a symbol library whose
   symbols hold such an instance, and an `.ai` file opened in another app show the replacement through an ordinary
   symbol of its own. An `.ai` file holds the instance as plain art instead when it cannot keep the instance as a symbol,
-  as with any symbol whose art is painted with a pattern. In three cases an instance looks the same but is no
+  as with any symbol whose art is painted with a pattern. In four cases an instance looks the same but is no
   longer linked, so later edits of the dynamic symbol do not reach it.
   First, when an `.ai` file is written from a symbol whose art has an empty path or an empty compound path before the
   replaced instance (or anywhere directly in that art when the instance is its only other object), or has the instance
@@ -11528,14 +11579,18 @@ already walks Image Trace. Short agent entry points:
   compound path, or is one whose fills and strokes are written as paths of their own). Second, when such a file draws
   the replacement at another place or size than its record of the replacement gives. Third, when the last changed
   instance is cut and, before it is pasted back, the dynamic symbol is renamed or made static, objects of its art are
-  added, removed or moved, or the replacement symbol is redefined to hold it.
+  added, removed or moved, a symbol that its art shows is redefined at another size, or the replacement symbol is
+  redefined to hold it. Fourth, when `file.place` places a file in which a connector in the instance has a route that is
+  neither the one in the dynamic symbol nor the one an edit of a symbol gives it, or in which the new route of a
+  connector changes how area type wraps, or the result of a Shaper Group, in the instance.
   `symbol.instance.reset {ids?|id?}` drops the selected instances' changes and brings their nested symbols back (the
   Properties panel's Reset). Without `ids` or `id` it is refused while an object of an instance's art is selected, as a
   nested instance selected with Direct Selection still is after `symbol.replace`: select the whole instance first, or
   pass its id. Redefining the symbol (`symbol.update`) reshapes every instance and keeps each change whose path the
   new art still has, less a fill or stroke the object now at that path does not draw (a change left empty is dropped);
   `symbol.breakLink` bakes the changes into the expanded art; `symbol.edit` edits the symbol's own art, and each edit
-  there keeps the changes the same way; making the symbol static drops them, and
+  there keeps the changes the same way; making the symbol static drops them, also those of instances in opacity masks and
+  in the art of other symbols, graph designs, pattern tiles and brushes, and
   so does `symbol.replace` of the whole instance with a different symbol (a replace with the instance's own symbol keeps them).
 
 ```json
@@ -16752,8 +16807,9 @@ strokes, or a shadow or glow beside that image. When the copies of a live object
 Transform effect that makes them, and use resources held only by a placed file, Expand Appearance turns the object, its
 copies, and their raster effects into one image. Inside that image a shadow's or glow's blend mode does not mix with
 the art behind the object, as when a blur makes the object an image. Such resources alone do not make copies without
-raster effects of their own an image: the images, patterns and symbols that the expanded art uses join the document,
-with a number after the name when the document has another of that name.
+raster effects of their own an image: the images, patterns and symbols that the expanded art uses join the document.
+One that the document already has under the same name is used again, and one that differs from it gets a number after
+the name. Art that names a symbol its file lacks does not take the document's symbol of that name: it stays without one.
 Type with a geometry effect (Outline Object included) or with fills and strokes of its own
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
 type, with the image under it. A group's or layer's own fills and strokes become objects among its members, and its
@@ -16929,8 +16985,12 @@ freeform art. A freeform default recolors its points along the edited stops.
 Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient and
 the characters of type that hold one, and the edit changes the other targets as usual. The command still
 checks the params against the freeform gradients it leaves out, and returns only the objects it
-edits. The Gradient tool sends it with the stops of the vector gradient bar it shows, so a stop edit
-there does not recolor selected freeform points.
+edits. The Gradient tool sends it with the stops of the vector gradient bar it shows when a stop is
+added, copied or deleted there, and sends it inside `stop` when a stop or a midpoint is moved, so
+neither recolors selected freeform points.
+With objects selected, a preview that gives a stop another `offset`, or that uses `reverse`, also edits the
+default for new art. Each such preview starts from the default the previews began with, as it does from the
+drawing, and canceling the interaction restores that default.
 `paint.freeform.setPoint` also accepts `colorMode` with the same four values. It converts each targeted
 point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
 
@@ -23795,14 +23855,18 @@ everywhere. The copy of a document placed at the bounds of its art is clipped to
 clipping path, by which the path keeps clipping. `object.expand` turns a blend that holds placed documents into its
 steps first, so each step is an editable copy placed as the canvas draws it. The objects of those copies count toward
 the generation limit that the blends share (see Expand). A tint or gradient swatch linked to a swatch that the document
-defines differently joins without that link. Another editable copy of the file uses the swatches, images, patterns and
-brushes that the first one brought.
+defines differently joins without that link. Art that names a symbol, pattern, brush, image, graph design or swatch
+that the placed file does not have does not take the document's one of that name. Two names mean the same in every
+document, and the art uses the document's: an image key made from the bytes of the image, and the built-in Registration
+swatch. Another editable copy of the file uses
+the swatches, images, patterns and brushes that the first one brought.
 
 The strokes, effects, pattern tiles and opacity masks in the art of the file's symbols
-take the size and place of the placed art. When the placement scales width and height by different amounts, stroke
-widths and the distances of effects take the mean scale, the square root of the two multiplied, so a Transform effect
-that moves art along one axis can leave it in another place than the placed file shows. A symbol whose art changes
-for that joins as a definition of its own: the file placed at two sizes can bring `Star` and `Star 2`. Art scaled by
+take the size and place of the placed art. The moves of Transform effects and the offsets of drop shadows turn and
+stretch with it; when a move gets longer than 10,000,000 pt across or down, the whole move is shortened, in its own
+direction, until neither part is longer. When the placement scales width and height by different amounts, stroke widths and the other
+distances of effects take the mean scale, the square root of the two multiplied, and an effect that cannot follow
+the stretch or a turn stays live and can look different from the placed file. A symbol whose art changes for that joins as a definition of its own: the file placed at two sizes can bring `Star` and `Star 2`. Art scaled by
 different amounts in width and height can bring several definitions of a symbol with 9-slice guides, and of the
 symbols that show it, for instances turned or sized differently. It is refused with an error when it needs over 1024 definitions besides one for each symbol of the
 file, when those extra definitions hold more objects or path anchors than a file may, with type, meshes, appearances
@@ -23838,7 +23902,8 @@ makes it follow the placement as with `random` on; `effect.setParams` drops that
 objects have a visible effect of this kind becomes a group of its key objects and steps when they fit the object limit
 and the blend has no color adjustment of its own. The effects of blends that stay live, those in the sources of repeats
 and those on a fill or stroke of a symbol instance keep `random` on, and can give other results.
-Blends in dynamic symbols stay live. Copied definitions share one object limit per resource adoption. Making a placed
+Blends in dynamic symbols stay live. Copied definitions share one object limit per resource adoption, and symbols share
+another one of that size before they are fitted to a placement that turns or scales the art. Making a placed
 document editable warns once if a blend in the placed art or a copied non-dynamic definition stays live because of the
 limit or a color adjustment. `file.place` without `link` does the same, and `action.batch` adds the warning to
 the row of a file that it places. `effect.expandAppearance` and legacy `.ai` export give the warning when such a blend is
@@ -26912,8 +26977,8 @@ for a stroke with dashes or effects, and where an effect, a symbol, a placed doc
 path. An inline graphic that its type doesn't draw, such as one past the end of an area type frame, doesn't count (in a
 symbol or a brush, one in type with Shrink Text or Dynamic Text does, because a larger instance or stroke may draw it).
 A brush tile at no opacity and an instance in a tile whose symbol draws with a brush don't count, because a stroke draws
-neither. A placed document drawn from its saved preview doesn't count either, also in brush art. In a placed document's own art
-and brushes, every inline graphic and saved preview counts. When the layers split this
+neither. A placed document drawn from its saved preview doesn't count either, also in brush art and in the art and brushes of
+another placed document. In a placed document's own art and brushes, every inline graphic counts. When the layers split this
 way would pass what a file holds (4 GB of layers, 32767 layer records), every layer with blending objects stays one
 pixel layer; when the whole layers pass it too, the export is an error. When that art overlaps the layers below it,
 `warnings` names the layer: a reader that shows the layers no longer blends the art with them, while the merged image is
@@ -34899,6 +34964,14 @@ with the drawn route it has in the file. An end whose shape was not placed stays
 Break Link to Symbol and expanding an instance keep the drawn route that the instance shows.
 A connector in the art of a pattern, a brush or a graph design is attached to the shapes in that art. Making, editing,
 recoloring and placing that art, and bringing it in from a library, keep the attachments between its copies.
+Redefining or editing a symbol moves the ports of its instances. The connectors attached to them in opacity masks and in
+the art of other symbols, patterns, brushes and graph designs follow in the same undo step, as those on the layers do.
+So do the objects of an Objects on Path group whose path is such a connector. A connector there that is attached to an
+object on it, also by way of other connectors, keeps its route. A Shaper Group with such a connector among its
+originals is made again, but a connector there that is attached to one of its faces keeps its route. On the layers, the
+objects of an Objects on Path group go back to their places on the path when a symbol in them changes size.
+In an instance of a dynamic symbol with a nested symbol replaced, a connector attached to the replacement goes to the
+port of the replacement, also when that has another size, and follows when its symbol is redefined or edited.
 Pasting, duplicating rows, Step and Repeat, Replace with Top Object, Release to Layers (Build) and graph designs attach
 a copied connector to the shapes copied with it, and so do Expand and Expand Appearance in each pattern tile, brush
 copy, repeat copy and symbol instance. An end whose shape was not copied stays where it is, attached to nothing.

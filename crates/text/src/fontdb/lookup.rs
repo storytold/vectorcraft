@@ -1145,6 +1145,24 @@ impl FontDb {
         content
     }
 
+    /// What type draws for glyph `gid` of `face` in place of its outline: its COLR layers or its SVG
+    /// document ([`Self::glyph_colour`]), else its colour bitmap.
+    pub(crate) fn drawn_colour(
+        &self,
+        face: &FontFace,
+        gid: u32,
+        foreground: crate::colr::Foreground<'_>,
+        stroke: Option<Color>,
+    ) -> Option<ColourContent> {
+        self.glyph_colour(face, gid, foreground, stroke).or_else(|| self.glyph_image(face, gid).map(ColourContent::Image))
+    }
+
+    /// What glyph `gid` of `face` draws in place of its outline in type of the colour `text`, without
+    /// a stroke: its layers, its SVG document or its bitmap. `None` for a glyph drawn as its outline.
+    pub fn colour_content(&self, face: &FontFace, gid: u32, text: Color) -> Option<ColourContent> {
+        self.drawn_colour(face, gid, text.into(), None)
+    }
+
     /// Admit a font resource, sharing its bytes. Its blob and returned face own the admission.
     /// Invalid fonts and the live-face cap return `None`; document keys are never identities.
     pub fn keep_file_font(&self, blob: &vectorcraft_doc::ImageBlob) -> Option<Arc<FontFace>> {

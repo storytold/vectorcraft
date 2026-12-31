@@ -113,6 +113,7 @@ fn brushed_style(object: &Node, name: String, brush: PathBrush, scale: f64) -> O
         });
         st.looks.push(ItemLook { overprint: item.overprint(), ..ItemLook::default() });
     }
+    st.counted = st.items.len();
     brush.is_none().then_some(st)
 }
 

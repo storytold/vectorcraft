@@ -331,6 +331,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-text-valign-justify", include_bytes!("../../../assets/icons/dc-text-valign-justify.svg")),
     ("dc-text-valign-top", include_bytes!("../../../assets/icons/dc-text-valign-top.svg")),
     ("dc-touch-type", include_bytes!("../../../assets/icons/dc-touch-type.svg")),
+    ("dc-transform-each", include_bytes!("../../../assets/icons/dc-transform-each.svg")),
     ("dc-transform-panel", include_bytes!("../../../assets/icons/dc-transform-panel.svg")),
     ("dc-transform-tool-labels", include_bytes!("../../../assets/icons/dc-transform-tool-labels.svg")),
     ("dc-transparency", include_bytes!("../../../assets/icons/dc-transparency.svg")),

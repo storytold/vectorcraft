@@ -24,7 +24,8 @@ use crate::symbol_nine_slice::{
     transformed, type_path_draws_symbols,
 };
 use crate::{
-    AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, RepeatSpec, SYMBOL_HALF, SYMBOL_SIZES, Symbol,
+    AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, PlacedDocument, RepeatKind, RepeatSpec, SYMBOL_HALF, SYMBOL_SIZES,
+    Symbol,
     brush_room::{self, Reshaping},
 };
 
@@ -408,6 +409,8 @@ pub struct SymbolBoxes<'a> {
     is_brush: Option<fn(&serde_json::Value) -> bool>,
     /// Takes out of a brush tile what strokes do not draw of it ([`Self::with_drawn_tiles`]).
     drawn_tile: Option<fn(&Document, &Node) -> Option<Node>>,
+    /// Tells whether a placed document is drawn with the art of its file ([`Self::with_drawn_files`]).
+    draws_file: Option<fn(&Document, &PlacedDocument, usize) -> bool>,
     /// How many files the document is placed in, for the boxes [`Self::in_file`] makes.
     file_depth: usize,
     /// Whether an answer about blending came from a file placed in the document
@@ -528,6 +531,8 @@ pub struct SymbolBoxes<'a> {
     /// How many more objects and Repeat copies [`Self::placed_in_cells`] and [`Self::scaled_estimate`]
     /// may place to estimate boxes.
     estimate_work: Cell<u64>,
+    /// Whether an allowance without a mark of its own refused some work ([`Self::shared_work_ran_out`]).
+    shared_refused: Cell<bool>,
     preview_work_limited: Cell<bool>,
     /// What [`Self::measure_sliced`] has measured, by symbol name and the bits of the linear part of
     /// the transform that placed the art.
@@ -1083,6 +1088,7 @@ impl Document {
             blending: RefCell::default(),
             is_brush: None,
             drawn_tile: None,
+            draws_file: None,
             file_depth: 0,
             reads_files: Cell::new(false),
             darkens_files: false,
@@ -1128,6 +1134,7 @@ impl Document {
             geometric_work: Cell::new(Some(MAX_SYMBOL_NODES)),
             layout_charged: Cell::new(false),
             estimate_work: Cell::new(MAX_ESTIMATE_COPIES),
+            shared_refused: Cell::new(false),
             preview_work_limited: Cell::new(false),
             sliced: RefCell::default(),
             sliced_placed: Cell::new(0),
@@ -2585,6 +2592,23 @@ impl<'a> SymbolBoxes<'a> {
         self.geometric_work_limit_hit() || self.preview_work_limited.get()
     }
 
+    /// Whether an allowance that all the measurements with these boxes share refused some work, so that
+    /// the last box can be another one than new boxes ([`Self::unmeasured`]) give. While this is false,
+    /// each box is the one that new boxes give: the work of a measurement that was kept was taken once
+    /// from the same allowances.
+    pub fn shared_work_ran_out(&self) -> bool {
+        self.geometric_work_limit_hit() || self.copy_refused.get() || self.shared_refused.get()
+    }
+
+    /// What is left of [`Self::estimate_work`] after `work`. `None` when too little is left.
+    fn estimate_work_after(&self, work: u64) -> Option<u64> {
+        let left = self.estimate_work.get().checked_sub(work);
+        if left.is_none() {
+            self.shared_refused.set(true);
+        }
+        left
+    }
+
     /// How much measuring work these boxes have done: the objects of placed symbol art, with all the
     /// work they allow once that limit was hit, the objects placed through 9-slice guides, the
     /// objects read to find how deep symbols nest, and once for each symbol whose art they measured,
@@ -2916,6 +2940,7 @@ impl<'a> SymbolBoxes<'a> {
         }
         let holder = self.depth(&key.0.1) != Some(0);
         if holder && self.holders.get() >= MAX_REACHES {
+            self.shared_refused.set(true);
             let norm = linear.iter().map(|v| v * v).sum::<f64>().sqrt();
             let estimate = self.unplaced_reach(&key, measure) * std::f64::consts::SQRT_2 * norm.max(1.0);
             return self.farthest.borrow().get(&key).map_or(estimate, |f| f.max(estimate));
@@ -2948,6 +2973,7 @@ impl<'a> SymbolBoxes<'a> {
         if inside {
             let used = self.unkept.get();
             if used >= MAX_UNKEPT_REACHES {
+                self.shared_refused.set(true);
                 return None;
             }
             self.unkept.set(used + 1);
@@ -2963,7 +2989,11 @@ impl<'a> SymbolBoxes<'a> {
     /// could pass [`MAX_SYMBOL_NODES`].
     pub fn place_for_reach(&self, map: &NineSliceMap, art: &Node) -> Option<Node> {
         let most = self.in_art(|| map.most_placed_with(art, self));
-        self.reach_left.set(self.reach_left.get().checked_sub(most)?);
+        let Some(left) = self.reach_left.get().checked_sub(most) else {
+            self.shared_refused.set(true);
+            return None;
+        };
+        self.reach_left.set(left);
         Some(self.in_art(|| map.place_with(art, self)))
     }
 
@@ -3255,6 +3285,7 @@ impl<'a> SymbolBoxes<'a> {
                 };
                 let used = self.sliced_placed.get();
                 if used.saturating_add(most) > self.sliced_most {
+                    self.shared_refused.set(true);
                     return None;
                 }
                 self.sliced_placed.set(used + most);
@@ -3559,7 +3590,7 @@ impl<'a> SymbolBoxes<'a> {
                 let art = self.symbol_art(name)?;
                 let repainted = key.1.is_some();
                 let mut art = if repainted { Arc::clone(art) } else { self.drawn_art(name, art) };
-                let left = self.estimate_work.get().checked_sub(placement_work(&art, false, true, false))?;
+                let left = self.estimate_work_after(placement_work(&art, false, true, false))?;
                 let copies = if repainted { 2 } else { 1 };
                 if !self.may_copy(|| copied_objects(&art).saturating_mul(copies)) {
                     return None;
@@ -3701,7 +3732,7 @@ impl<'a> SymbolBoxes<'a> {
             let cell = cells.cell_at(piece.slicing.center());
             // Placing the art copies it and lays its Repeats out again, so that work is counted on its
             // own: this also runs once the measuring work has run out.
-            let left = piece.resliced.and_then(|work| self.estimate_work.get().checked_sub(work));
+            let left = piece.resliced.and_then(|work| self.estimate_work_after(work));
             let resliced = left.filter(|_| self.may_copy_art(&piece.art)).and_then(|left| {
                 self.estimate_work.set(left);
                 self.quickly(|| transformed(&piece.art, cell).geometric(Some(self)))
@@ -5763,8 +5794,40 @@ mod tests {
         s.reach_left.set(5);
         assert_eq!(s.place_for_reach(&map, art).map(|n| n.count()), Some(2));
         assert!(s.place_for_reach(&map, art).is_some());
+        assert!(!s.shared_work_ran_out());
         assert!(s.place_for_reach(&map, art).is_none(), "2 objects do not fit in the 1 left");
         assert_eq!(s.reach_left.get(), 1);
+        assert!(s.shared_work_ran_out());
+    }
+
+    /// Boxes say so when an allowance that their measurements share refuses work, and not before.
+    #[test]
+    fn boxes_tell_when_shared_work_ran_out() {
+        let mut d = Document::new(400.0, 200.0);
+        let art = rect(&mut d, Rect::new(0.0, 0.0, 80.0, 40.0), 0.0);
+        symbol(&mut d, "Panel", vec![art]);
+        d.set_symbol_nine_slice("Panel", Some(crate::SymbolNineSlice::default()));
+        let panel = instance(&mut d, "Panel", Affine::IDENTITY);
+        symbol(&mut d, "Holder", vec![panel]);
+        let wide = Affine::scale_non_uniform(2.0, 1.0);
+        let n = instance(&mut d, "Holder", wide);
+        let told = |work: &dyn Fn(&SymbolBoxes) -> bool, spend: &dyn Fn(&SymbolBoxes)| {
+            let plenty = d.symbol_boxes();
+            let done = (work(&plenty), plenty.shared_work_ran_out());
+            let spent = d.symbol_boxes();
+            spend(&spent);
+            (done, (work(&spent), spent.shared_work_ran_out()))
+        };
+        let as_expected = ((true, false), (false, true));
+        assert_eq!(told(&|s| s.charge_geometric_work(1).is_some(), &|s| s.geometric_work.set(Some(0))), as_expected);
+        assert_eq!(told(&|s| s.charge_shrunk_copy(1), &|s| s.copies_left.set(Some(0))), as_expected);
+        assert_eq!(told(&|s| s.scaled_estimate(&n, "Holder", None, wide).is_some(), &|s| s.estimate_work.set(0)), as_expected);
+        assert_eq!(told(&|s| s.measure_sliced("Holder", wide).is_some(), &|s| s.sliced_placed.set(s.sliced_most)), as_expected);
+        let inside = |s: &SymbolBoxes| {
+            s.in_unkept.set(true);
+            s.measure_unkept_reach("Holder", |_| 1.0).is_some()
+        };
+        assert_eq!(told(&inside, &|s| s.unkept.set(MAX_UNKEPT_REACHES)), as_expected);
     }
 
     #[test]
@@ -6148,11 +6211,13 @@ mod tests {
             s.effects_reach("Holder", plain, [1.0, 0.0, 0.0, 1.0 + i as f64], &measure(1.0));
         }
         assert_eq!(runs.get(), MAX_REACHES);
+        assert!(!s.shared_work_ran_out());
         // Past the limit: the reach with no transform, times √2 and the larger of 1 and the
         // Frobenius norm (√8 for a scale of 2, √2 with no transform, √0.5 for a scale of 0.5). That
         // reach is measured once more for a symbol not measured before.
         let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
         assert!(near(s.effects_reach("Holder", plain, [2.0, 0.0, 0.0, 2.0], &measure(9.0)), 12.0));
+        assert!(s.shared_work_ran_out());
         assert!(near(s.effects_reach("Other", plain, unscaled, &measure(9.0)), 18.0));
         assert!(near(s.effects_reach("Other", plain, [0.5, 0.0, 0.0, 0.5], &measure(7.0)), 9.0 * std::f64::consts::SQRT_2));
         assert_eq!(runs.get(), MAX_REACHES + 1);
@@ -9355,6 +9420,7 @@ mod tests {
         limited.estimate_work.set(work - 1);
         let [a, _, c, _] = wide.drawn_corners(&limited).unwrap();
         assert_eq!(limited.estimate_work.get(), work - 1, "the copies are not laid out");
+        assert!(limited.shared_work_ran_out() && !boxes.shared_work_ran_out());
         // The guides keep the outer quarters of the art, so the middle cell stretches by 5.
         let got = Rect::from_points(a, c);
         let expected = (in_art.width() * 5.0, in_art.height());

@@ -18,7 +18,7 @@ use super::{
 };
 use crate::ai_ops::keep_read_flat;
 use crate::import::ai::envelope::{Shared, Spent, WeighedStroke, aligns_dashes, show_members};
-use crate::import::ai::style::PartNames;
+use crate::import::ai::style::{PartNames, transforms_copies};
 use crate::import::ai::type_places::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
 use craft_geom::{PathData, Vec2};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect, StrokeGradientMode};
@@ -35,6 +35,9 @@ thread_local! {
     static OUTLINE_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The room that a reader made on this thread has for looks kept aside ([`Reader::looks_room`]).
     pub(crate) static LOOKS_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_NODES) };
+    /// The most parts of styles that the objects of a reader made on this thread hold, in place of its own
+    /// limit ([`Reader::style_room`]).
+    pub(crate) static STYLE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// [`ARRAY_SLOTS`] of this thread.
@@ -1074,8 +1077,16 @@ impl<'a> Reader<'a> {
             }
             return;
         };
+        let parts = whole.parts();
         let left_out = whole.without_unread.is_some();
-        let mut st = whole.without_unread.as_deref().unwrap_or(whole).clone();
+        let st = whole.without_unread.as_deref().unwrap_or(whole);
+        if !self.style_room.read(parts) {
+            if st.transparency.is_some() && unmatched_style_items(object, st, false).is_some() {
+                self.apply_style_transparency(st.transparency, st.transparency_knockout_shape);
+            }
+            return self.warn(super::types::STYLES_PAST_LIMIT);
+        }
+        let mut st = st.clone();
         let mut hidden = false;
         for e in st.effects.iter_mut().chain(st.looks.iter_mut().flat_map(|l| &mut l.effects)) {
             hidden |= std::mem::take(&mut e.visible);
@@ -1105,20 +1116,53 @@ impl<'a> Reader<'a> {
         if appearance.items.is_empty() {
             appearance.items.clone_from(&object.appearance.items);
         }
+        self.style_room.hold(parts);
         object.appearance = appearance.into();
-        // The object's transparency is written on its look: without one, its style has it.
         let id = object.id;
-        if let Some((opacity, blend, isolate, knockout)) = st.transparency {
-            (object.opacity, object.blend, object.isolate, object.knockout) = (opacity, blend, isolate, knockout);
-            object.knockout_shape = st.transparency_knockout_shape;
-            self.replace_paths_transparency(id);
-        }
+        self.apply_style_transparency(st.transparency, st.transparency_knockout_shape);
         // An object whose effects aren't all as its style has them isn't linked to that style.
         if left_out {
             self.warn(super::types::APPEARANCE_LEFT_OUT);
         } else if !hidden && self.style_links.len() < self.node_room.most {
             self.style_links.push((id, style.to_string()));
         }
+    }
+
+    /// Set the last object's transparency from its style.
+    fn apply_style_transparency(&mut self, transparency: Option<ReadTransparency>, knockout_shape: bool) {
+        if let Some((opacity, blend, isolate, knockout)) = transparency
+            && let Some(object) = self.frames.last_mut().and_then(|f| f.children.last_mut())
+        {
+            (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
+                (opacity, blend, isolate, knockout, knockout_shape);
+            let id = object.id;
+            self.replace_paths_transparency(id);
+        }
+    }
+
+    /// The places in the open container of the object read last and of its drawn look, with `slots` text slots
+    /// between them, or `None` when they aren't an object and its look.
+    fn object_and_look(&self, slots: usize, hidden: bool) -> Option<(usize, usize)> {
+        let children = &self.frames.last()?.children;
+        let at = children.len().checked_sub(1)?;
+        let at_look = at.checked_sub(1)?.checked_sub(slots)?;
+        let (object, look) = (children.get(at)?, children.get(at_look)?);
+        // Text of an older format version with no art is neither: it leaves the document.
+        let left_out = self.legacy_left_out.contains(&object.id) || self.legacy_left_out.contains(&look.id);
+        let found = !left_out && !self.text_looks.contains_key(&look.id) && are_object_and_look(object, look, hidden, &self.hidden_ids);
+        found.then_some((at, at_look))
+    }
+
+    /// How many fills, strokes and effects the art style `style` has, counted as read for one more object: 0
+    /// for one that the file doesn't define, and `None`, with a note, without room for it
+    /// ([`Self::style_room`]).
+    fn style_parts(&mut self, style: &str) -> Option<usize> {
+        let parts = self.styles.get(style).map_or(0, crate::import::ai::style::ArtStyle::parts);
+        if !self.style_room.read(parts) {
+            self.warn(super::types::STYLES_PAST_LIMIT);
+            return None;
+        }
+        Some(parts)
     }
 
     /// How many times as large the caller may still draw the effects that are read at the file's size.
@@ -1184,19 +1228,16 @@ impl<'a> Reader<'a> {
         // An open object around this one that comes in as the page's art, for something in it that
         // isn't read: the drawn look can hold that ([`Reader::mark_unread`]).
         let unread_around = self.top_object().and_then(|i| self.frames.get(i)).is_some_and(|f| !f.unread.is_empty());
+        let Some((at, at_look)) = self.object_and_look(slots, hidden) else { return };
+        // Without room for the style the object keeps its drawn look, as it does with a style that isn't read.
+        let parts = self.style_parts(&style);
         let Some(f) = self.frames.last_mut() else { return };
-        let n = f.children.len();
-        let (Some(at), Some(at_look)) = (n.checked_sub(1), n.checked_sub(2).and_then(|i| i.checked_sub(slots))) else { return };
         let (Some(object), Some(look)) = (f.children.get(at), f.children.get(at_look)) else { return };
-        // Text of an older format version with no art is neither: it leaves the document.
-        let left_out = self.legacy_left_out.contains(&object.id) || self.legacy_left_out.contains(&look.id);
-        if left_out || self.text_looks.contains_key(&look.id) || !are_object_and_look(object, look, hidden, &self.hidden_ids) {
-            return;
-        }
         // A stroke whose widths are one centered array, on an object other than type whose look draws
         // something: the look is checked below. The look stays without a check on anything but a path
         // or a compound path, in a brush's art, and once no check is left of those the object takes.
-        let varies = self.styles.get(&style).is_some_and(|st| st.centered) && slot_of(object.name.as_deref()).is_none();
+        let named = self.styles.get(&style).filter(|_| parts.is_some());
+        let varies = named.is_some_and(|st| st.centered) && slot_of(object.name.as_deref()).is_none();
         let (ids, states) = ((&self.hidden_ids, &self.kept_type), (&self.own_states, &self.joined_hidden));
         let centered = varies && draws_once_shown(look, hidden, ids, states);
         // Such a stroke's look that draws nothing but copies read from `%_` lines: an empty group,
@@ -1208,7 +1249,7 @@ impl<'a> Reader<'a> {
         // or an Art brush has two different pen widths and follows no width profile.
         let sampled = self.pen_samples.contains(&object.id);
         let checks = (self.dash_checks, self.move_checks);
-        let unchecked = centered && !self.styles.get(&style).is_some_and(|st| can_check_widths(object, st, self.in_brush_art, checks));
+        let unchecked = centered && !named.is_some_and(|st| can_check_widths(object, st, self.in_brush_art, checks));
         // An envelope of type is the group of its drawn art until its type is laid out, and then takes
         // the art's appearance: a style that an envelope doesn't take isn't read on that group either.
         // It isn't the last that waits when its opacity mask holds others, and one whose type isn't laid
@@ -1220,7 +1261,7 @@ impl<'a> Reader<'a> {
         let unpainted = |st: &ArtStyle| one_path && st.items.is_empty();
         let reads = |st: &&ArtStyle| !(keeps_look || unpainted(st) || sampled && follows_pen(st) || of_type && !st.reads_on_envelopes());
         // A group with drawn looks put back in it is checked against its own look below.
-        let mut put_back = (self.styles.get(&style).filter(|st| !moves_with(object, st)))
+        let mut put_back = (named.filter(|st| !moves_with(object, st)))
             .and_then(|st| with_member_looks(&mut self.member_looks, object, look, st, self.in_brush_art));
         let turn = self.turned.filter(|(id, _)| *id == object.id).map_or(0.0, |(_, turn)| turn);
         // In a brush's art, a path or compound path with a Warp or with an effect on a fill or stroke,
@@ -1243,7 +1284,7 @@ impl<'a> Reader<'a> {
             turn,
             framed: drawn_frame.is_some(),
         };
-        let read = self.styles.get(&style).filter(reads).filter(|st| live(st) && !paints_partly(object, st, &self.partly_read));
+        let read = named.filter(reads).filter(|st| live(st) && !paints_partly(object, st, &self.partly_read));
         // A drawn look with something in it that isn't read stays, whatever the style: the page's art
         // comes in in place of the look, and without it the layers can't be used.
         let unread = self.unread.any_in(look);
@@ -1501,6 +1542,7 @@ impl<'a> Reader<'a> {
             }
             // The drawn look checks are complete, so the object can take its style's overprint.
             take_overprint(&mut appearance);
+            self.style_room.hold(parts.unwrap_or_default());
             object.appearance = appearance.into();
             // The object's transparency is written on its look, after the look's group ends.
             (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
@@ -1578,7 +1620,10 @@ impl<'a> Reader<'a> {
             self.type_left_plain.extend(lost.then(|| (object.id, type_beside(look, type_copies, &mut self.type_beside))));
             // As many wait as there are checks left, those that later take none among them.
             let dashed = dashed.filter(|(_, brushed)| check_left_for(&self.dashed_type, *brushed, self.dash_checks));
-            self.dashed_type.extend(dashed.and_then(|(ap, brushed)| dashed_look(&object, look, ap, type_copies, style, brushed)));
+            let waiting = dashed.and_then(|(ap, brushed)| dashed_look(&object, look, ap, type_copies, style, brushed));
+            // Its appearance is held until it is compared.
+            self.style_room.hold(waiting.as_ref().and(parts).unwrap_or_default());
+            self.dashed_type.extend(waiting);
             // Type used as a clipping path keeps its own mask. When the clipping group has no path,
             // the last type can clip if its look and type do not need to composite together.
             // The mask also stays on the type if sharing it exceeds the depth limit.
@@ -1610,7 +1655,7 @@ impl<'a> Reader<'a> {
             return;
         }
         if let Some(st) = self.styles.get(&style) {
-            hide_copies(look, &object, &st.effects, &self.own_states, &self.joined_hidden);
+            hide_copies(look, &object, st.copied, &self.own_states, &self.joined_hidden);
         }
         show_look_members(look, &self.own_states, &self.joined_hidden);
         if object.locked && look.locked {
@@ -3088,7 +3133,7 @@ fn waiting_look(
     if let Some((hidden, kept_type)) = copies {
         strip(&mut look, hidden, kept_type);
     }
-    hide_copies(&mut look, object, &object.appearance.effects, own, joined);
+    hide_copies(&mut look, object, transforms_copies(&object.appearance.effects), own, joined);
     show_look_members(&mut look, own, joined);
     with_looks_back(look, waiting, alpha_masked)
 }
@@ -3288,7 +3333,7 @@ fn to_compare(
     if !hidden {
         strip(&mut plain, hidden_ids, kept_type);
     }
-    hide_copies(&mut plain, object, &appearance.effects, own, joined);
+    hide_copies(&mut plain, object, transforms_copies(&appearance.effects), own, joined);
     // The members of a hidden object are hidden too.
     show_look_members(&mut plain, own, joined);
     show_look_members(&mut live, own, joined);
@@ -3391,7 +3436,7 @@ fn put_back_alike(
         if !hidden {
             strip(&mut look, copies.0, copies.1);
         }
-        hide_copies(&mut look, &group, &appearance.effects, states.0, states.1);
+        hide_copies(&mut look, &group, transforms_copies(&appearance.effects), states.0, states.1);
         show_members(&mut group);
     }
     let alike = look_alike(&group, appearance, &look, weighed.as_ref(), copies, states, hidden, layer, &shared, &[], &mut spent);
@@ -3905,13 +3950,12 @@ pub(crate) fn show_look_members(look: &mut Node, own: &HashMap<NodeId, bool>, jo
 
 /// The look of a group whose Transform makes copies can hold the group's members in groups that the
 /// object doesn't have, one for each copy, written as shown. Where the state that hides `object`, a
-/// group whose `effects` have such a Transform, hides all its members, and its drawn look `look`
-/// holds nothing but hidden objects and such groups, hide those groups too, for
+/// group with such a Transform (`copied`, [`transforms_copies`]), hides all its members, and its drawn
+/// look `look` holds nothing but hidden objects and such groups, hide those groups too, for
 /// [`show_look_members`] to show with what they hold. Any other look stays as it is, and so does that
 /// of an object with a shown group of its own that holds only hidden objects.
-fn hide_copies(look: &mut Node, object: &Node, effects: &[vectorcraft_doc::Effect], own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) {
-    let copies = |e: &vectorcraft_doc::Effect| e.visible && e.id == "distort.transform" && e.params["copies"].as_f64().is_some_and(|n| n >= 1.0);
-    if !effects.iter().any(copies) || !hides_members(object, own, joined) || has_shown_group_of_hidden(object, joined) {
+fn hide_copies(look: &mut Node, object: &Node, copied: bool, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) {
+    if !copied || !hides_members(object, own, joined) || has_shown_group_of_hidden(object, joined) {
         return;
     }
     let mut hidden = look.clone();
@@ -4239,13 +4283,13 @@ fn at_document_scale(mut appearance: Appearance, space: Affine, own_size: bool) 
     appearance
 }
 
-/// `object`'s appearance with style `st`, whose effects are hidden, where the file has no drawn look to
-/// match ([`Reader::style_without_look`]): its patterns are placed as the style places them, and its
-/// gradients are fitted to the object at their angles. `None` when a part of the style isn't read, hides
-/// the contents of an object that has some, or asks a symbol instance for fills or strokes or a group
-/// for some it doesn't take ([`group_paints`]). Also `None` for a compound path that [`has_path_effects`].
-fn unmatched_appearance(object: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
-    use crate::import::ai::style::StyleItem;
+/// The style's paints if the object can take them without a drawn look.
+/// Past the style limit, containers take only styles without fills or strokes.
+fn unmatched_style_items<'a>(
+    object: &Node,
+    st: &'a crate::import::ai::style::ArtStyle,
+    check_group_paints: bool,
+) -> Option<&'a [crate::import::ai::style::StyleItem]> {
     if !st.plain || has_path_effects(object) {
         return None;
     }
@@ -4258,12 +4302,24 @@ fn unmatched_appearance(object: &Node, st: &crate::import::ai::style::ArtStyle, 
     if st.contents_hidden && !on_a_path {
         return None;
     }
-    let slot = slot_of(object.name.as_deref()).is_some();
-    // `group_paints` looks at the paints of a style with filters alone.
-    let on_members = object.is_container() && !slot && !on_a_path && (st.one_paint.is_some() || !group_paints(object, st));
-    if !style_items.is_empty() && (on_members || matches!(object.kind, NodeKind::SymbolInstance { .. })) {
-        return None;
+    if !style_items.is_empty() {
+        if matches!(object.kind, NodeKind::SymbolInstance { .. }) {
+            return None;
+        }
+        if object.is_container()
+            && (!check_group_paints
+                || (!on_a_path && slot_of(object.name.as_deref()).is_none() && (st.one_paint.is_some() || !group_paints(object, st))))
+        {
+            return None;
+        }
     }
+    Some(style_items)
+}
+
+/// Builds the appearance without a drawn look, placing patterns from the style and fitting gradients to the object.
+fn unmatched_appearance(object: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
+    use crate::import::ai::style::StyleItem;
+    let style_items = unmatched_style_items(object, st, true)?;
     let mut items = vec![];
     for (n, item) in style_items.iter().enumerate() {
         let mut layer = match item {
@@ -8064,6 +8120,142 @@ mod tests {
         assert_eq!(object.id, id);
         assert_eq!(object.appearance.fill().unwrap().paint, red);
         assert!(!reader.part_looks.contains_key(&id));
+    }
+
+    /// A reader with room for the styles of objects to have `room` parts in all, and with the style "Two" of a
+    /// red fill below a blue one, which paths take, and the style "Unread", which no object takes.
+    fn reader_of_styles(room: usize) -> Box<Reader<'static>> {
+        use crate::import::ai::style::{ArtStyle, StyleItem};
+        let mut reader = Reader::new(&[]);
+        reader.style_room = super::super::types::StyleRoom::of(room);
+        let fill = |r, b| StyleItem::Fill(Paint::solid(vectorcraft_color::Color::rgb(r, 0.0, b)));
+        let items = vec![fill(1.0, 0.0), fill(0.0, 1.0)];
+        let two = ArtStyle { plain: true, simple: true, items, counted: 2, ..ArtStyle::default() };
+        reader.styles.insert("Unread".into(), ArtStyle { plain: false, simple: false, ..two.clone() });
+        reader.styles.insert("Two".into(), two);
+        reader.open(Kind::Group, false).unwrap();
+        reader
+    }
+
+    /// The fills of the path that `reader` reads next, with the art style `style`: with a drawn look of one
+    /// fill (`1 (style) XW`), or without one (`0 (style) XW`).
+    fn fills_with_style(reader: &mut Reader<'_>, id: u64, style: &str, look: bool) -> usize {
+        let object = Node::clone(&square(id, Paint::None));
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let children = &mut reader.frames.last_mut().unwrap().children;
+        children.extend(look.then(|| Node::group(NodeId(id + 1), vec![square(id + 2, red)])));
+        children.push(object);
+        if look {
+            reader.hidden_ids.insert(NodeId(id));
+        }
+        reader.set_after_object(true);
+        reader.style_marker(&[V::Num(f64::from(u8::from(look))), V::Name(style.into())], false);
+        let last = reader.frames.last().unwrap().children.last().unwrap();
+        let drawn = last.children().and_then(|c| c.first()).map_or(last, |n| &**n);
+        drawn.appearance.items.iter().filter(|i| !i.paint().is_none()).count()
+    }
+
+    /// Past the room for the fills, strokes and effects of the objects' styles, an object keeps its drawn
+    /// look, and one without a look what it is written with, with a note.
+    #[test]
+    fn objects_past_the_room_for_styles_keep_their_drawn_look_with_a_note() {
+        for look in [true, false] {
+            let mut reader = reader_of_styles(5);
+            let transparency = (0.5, BlendMode::Multiply, true, Knockout::On);
+            if !look {
+                let style = reader.styles.get_mut("Two").unwrap();
+                style.transparency = Some(transparency);
+                style.transparency_knockout_shape = true;
+            }
+            let fills = [10, 20].map(|id| fills_with_style(&mut reader, id, "Two", look));
+            assert_eq!((fills, reader.style_room.held()), ([2, 2], 4), "look: {look}");
+            assert!(reader.warnings.is_empty(), "{:?}", reader.warnings);
+            assert_eq!(fills_with_style(&mut reader, 30, "Two", look), usize::from(look), "past the room");
+            if !look {
+                let object = reader.frames.last().unwrap().children.last().unwrap();
+                assert_eq!((object.opacity, object.blend, object.isolate, object.knockout), transparency);
+                assert!(object.knockout_shape);
+
+                let mut instance = Node::new(NodeId(40), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+                instance.opacity = 0.75;
+                let own = (instance.opacity, instance.blend, instance.isolate, instance.knockout, instance.knockout_shape);
+                reader.frames.last_mut().unwrap().children.push(instance);
+                reader.set_after_object(true);
+                reader.style_marker(&[V::Num(0.0), V::Name("Two".into())], false);
+                let instance = reader.frames.last().unwrap().children.last().unwrap();
+                assert_eq!((instance.opacity, instance.blend, instance.isolate, instance.knockout, instance.knockout_shape), own);
+            }
+            assert_eq!((reader.style_room.held(), reader.warnings.as_slice()), (4, &[super::super::types::STYLES_PAST_LIMIT.to_string()][..]));
+            assert!(crate::is_loss(&reader.warnings[0]));
+        }
+    }
+
+    /// The styles of a large file all have room: 100,000 objects with a style of 11 fills, strokes and
+    /// effects each. Styles that no object takes are read for a limited number of objects.
+    #[test]
+    fn a_large_file_has_room_for_its_styles() {
+        use super::super::types::{NodeRoom, StyleRoom};
+        let mut room = StyleRoom::of(NodeRoom::of(0).most);
+        let taken = (0..100_000).filter(|_| {
+            let fits = room.read(11);
+            room.hold(if fits { 11 } else { 0 });
+            fits
+        });
+        assert_eq!(taken.count(), 100_000);
+        assert_eq!(room.held(), 1_100_000);
+        let mut unread = StyleRoom::of(10);
+        assert_eq!((0..100).filter(|_| unread.read(5)).count(), 32);
+        assert!(!unread.read(usize::MAX));
+    }
+
+    /// An object that doesn't take its style holds none of it, so the styles of later objects have the room.
+    #[test]
+    fn styles_that_objects_do_not_take_leave_the_room_to_others() {
+        let mut reader = reader_of_styles(2);
+        for id in [10, 20, 30] {
+            assert_eq!(fills_with_style(&mut reader, id, "Unread", true), 1);
+        }
+        assert_eq!((reader.style_room.held(), reader.warnings.len()), (0, 0), "{:?}", reader.warnings);
+        assert_eq!(fills_with_style(&mut reader, 40, "Two", true), 2);
+        assert_eq!(reader.style_room.held(), 2);
+    }
+
+    #[test]
+    fn dashed_type_holds_style_parts_while_it_waits() {
+        use crate::import::ai::style::{ArtStyle, StyleItem};
+        use vectorcraft_doc::{Dash, StrokeAlign};
+
+        let mut reader = reader_of_styles(2);
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let stroke = StyleItem::Stroke {
+            paint: black.clone(),
+            width: 2.0,
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+            miter: 10.0,
+            dash: Some(Dash { pattern: vec![6.0, 4.0], offset: 0.0, align_corners: true }),
+            profile: None,
+            align: StrokeAlign::Center,
+            gradient_mode: StrokeGradientMode::Within,
+            brush: None,
+            arrows: None,
+            pattern: None,
+        };
+        reader.styles.insert("Dashed".into(), ArtStyle { plain: true, items: vec![stroke], counted: 1, ..Default::default() });
+        let mut slot = Node::group(NodeId(10), vec![]);
+        slot.name = Some(format!("{}0", super::super::document::TEXT_SLOT));
+        let look = Node::group(NodeId(11), vec![square(12, black)]);
+        reader.frames.last_mut().unwrap().children.extend([look, slot]);
+        reader.hidden_ids.insert(NodeId(10));
+        reader.set_after_object(true);
+        reader.style_marker(&[V::Num(1.0), V::Name("Dashed".into())], false);
+
+        let [waiting] = reader.dashed_type.as_slice() else { panic!("expected one waiting style") };
+        assert_eq!((waiting.slot, waiting.look), (NodeId(10), Some(NodeId(11))));
+        assert_eq!(reader.style_room.held(), 1);
+        assert!(!reader.styles_past_limit());
+        assert_eq!(fills_with_style(&mut reader, 20, "Two", true), 1);
+        assert!(reader.styles_past_limit());
     }
 
     /// An image draws no stroke, so an image with a brush in its art style keeps its drawn look.

@@ -743,7 +743,7 @@ pub(super) struct ActualLetter {
     pub(super) over: Option<Affine>,
     /// Its art may show what is below it.
     pub(super) see_through: bool,
-    /// How many of the import's objects the art takes.
+    /// How many of the import's objects the art takes, without the cells of patterns read for it.
     pub(super) objects: usize,
 }
 
@@ -1487,11 +1487,15 @@ impl Builder<'_> {
             return false;
         }
         // Reading the art draws nothing over the glyphs of the span.
-        let (pass, objects_left) = (self.actual.pass, self.objects_left);
+        let (pass, objects_left, apart) = (self.actual.pass, self.objects_left, self.objects_apart);
         letter.art = self.type3_art(t3, transforms, paint).unwrap_or_default();
         letter.see_through = !self.opaque_art(&letter.art);
         self.actual.pass = pass;
-        letter.objects = objects_left.saturating_sub(self.objects_left);
+        // The cells of patterns read for it stay counted, whether it is placed or not.
+        let cells = self.objects_apart.saturating_sub(apart);
+        letter.objects = objects_left.saturating_sub(self.objects_left).saturating_sub(cells);
+        // The frame open now can end before the letter is placed.
+        self.objects_apart = self.objects_apart.saturating_add(letter.objects);
         let reach = letter.art.iter().filter_map(|n| self.reach(n)).reduce(|a, b| a.union(b));
         letter.reach = Some(reach.unwrap_or(Rect::ZERO));
         true
@@ -1503,7 +1507,8 @@ impl Builder<'_> {
         let objects = g.letter.as_ref().map_or(0, |letter| letter.objects);
         let g = g.drawn_again(again);
         if !g.as_ref().is_some_and(|g| g.over) {
-            self.objects_left = self.objects_left.saturating_add(objects);
+            self.give_back(objects);
+            self.objects_apart = self.objects_apart.saturating_sub(objects);
         }
         g
     }
@@ -2021,6 +2026,8 @@ impl Builder<'_> {
             self.place_span_outline(&g, *outline, spaces);
         } else if let Some(letter) = g.letter.take_if(|_| g.over) {
             self.actual.past_over = true;
+            // From now on the art is that of the open frame.
+            self.objects_apart = self.objects_apart.saturating_sub(letter.objects);
             self.note_type3_over(letter.text, g.opacity, letter.see_through);
             self.place_type3_art(letter.art);
         } else {

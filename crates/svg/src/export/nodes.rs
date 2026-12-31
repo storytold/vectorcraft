@@ -10,7 +10,7 @@ use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 use super::outlined::EffectGroup;
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{
-    MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, mixes_spot_inks, pixel_gradient, shown_ramp, shown_stroke,
+    MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_halo, has_raster, mixes_spot_inks, pixel_gradient, shown_ramp, shown_stroke,
 };
 use super::text::OUTLINE_TOLERANCE;
 use super::{
@@ -1051,13 +1051,18 @@ fn is_leaf_that_blends(n: &Node) -> bool {
     }
 }
 
-/// The strokes of `look` that draw brush art straight onto the art below. One that is translucent or
-/// has a blend mode draws its brush art in an isolated group.
+/// The strokes of `look` that draw brush art straight onto the art below ([`open_brushed_stroke`]).
 fn open_brushed_strokes(look: &vectorcraft_doc::Appearance) -> impl Iterator<Item = &StrokeLayer> {
-    look.items.iter().filter_map(|i| match i {
+    look.items.iter().filter_map(open_brushed_stroke)
+}
+
+/// `i` when it is a stroke that draws brush art straight onto the art below. One that is translucent or
+/// has a blend mode draws its brush art in an isolated group.
+fn open_brushed_stroke(i: &AppearanceItem) -> Option<&StrokeLayer> {
+    match i {
         AppearanceItem::Stroke(s) if item_paints(i) && s.brush.is_some() && s.opacity >= 1.0 && s.blend == BlendMode::Normal => Some(s),
         _ => None,
-    })
+    }
 }
 
 /// An object to write in a group that SVG isolates, such as a `<g mask>` ([`Writer::lifted`]).
@@ -1605,7 +1610,8 @@ impl Writer<'_> {
     fn open_item_filters(&mut self, n: &Node, item: &AppearanceItem) -> (Vec<EffectGroup>, Option<(&'static str, String)>) {
         let blend = (item.blend() != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(item.blend()).to_string()));
         if !self.filter_takes_blend(item) {
-            let (opened, _) = self.open_filters(n, Some(item), &mut None, item_mixes(item));
+            let mixes = if self.filtered_brush_blends(n, item).written { MIXES_ATTR } else { item_mixes(item) };
+            let (opened, _) = self.open_filters(n, Some(item), &mut None, mixes);
             return (opened, blend);
         }
         let mut outer: Option<Props> = Some(blend.into_iter().collect());
@@ -2147,6 +2153,29 @@ impl Writer<'_> {
         if drawn.len() == all.len() { found } else { self.brush_tiles_blend(name, s, &drawn) }
     }
 
+    /// The blend modes in the brush art of fill or stroke `item` of `n` that reach the art below on the
+    /// canvas and stay in the filter group of the item's own effects in SVG. The canvas draws brush art
+    /// straight onto the art below beside the stroke's shadows and glows, and with a blur or Feather of radius
+    /// 0. Every other raster effect makes a picture of the brush art, which blends with nothing below it.
+    fn filtered_brush_blends(&self, n: &Node, item: &AppearanceItem) -> BlendsInside {
+        use vectorcraft_effects::RasterFx;
+        // The strokes of an instance only stain its art.
+        let Some(stroke) = open_brushed_stroke(item).filter(|_| !matches!(n.kind, NodeKind::SymbolInstance { .. })) else { return NO_BLENDS };
+        let effects = vectorcraft_effects::raster_effects(item.effects());
+        let pictured = |f: &RasterFx| match f {
+            RasterFx::GaussianBlur { radius, .. } | RasterFx::Feather { radius, .. } => *radius > 0.0,
+            _ => f.mode().is_none(),
+        };
+        if effects.is_empty() || effects.iter().any(pictured) { NO_BLENDS } else { self.brush_blends(n, stroke) }
+    }
+
+    /// Whether the brush art of stroke `item` of `n` blends on the canvas with a shadow or outer glow of the
+    /// stroke, which is below the art whatever is below `n`. The filter in SVG draws the art over it
+    /// without the blend mode.
+    fn brush_blends_with_own_shadow(&self, n: &Node, item: &AppearanceItem) -> bool {
+        vectorcraft_effects::raster_effects(item.effects()).iter().any(has_halo) && self.filtered_brush_blends(n, item).any
+    }
+
     /// The blend modes in the specified tiles that reach the art below the stroke.
     fn brush_tiles_blend(&self, name: &str, s: &StrokeLayer, tiles: &[(usize, &Node)]) -> BlendsInside {
         if tiles.is_empty() {
@@ -2294,10 +2323,11 @@ impl Writer<'_> {
         }
     }
 
-    /// Warns about the fills and strokes of path, compound path or type `n` whose blend mode stays inside
-    /// the filter group of their own effects ([`Self::filter_takes_blend`]). The lowest one, with nothing
-    /// of `n` below it, loses nothing when `n` has nothing below it, and [`Self::warn_lost_blends`] tells
-    /// what it loses when SVG isolates `n`.
+    /// Warns about the fills and strokes of path, compound path or type `n` whose blend mode, or that of
+    /// their brush art ([`Self::filtered_brush_blends`]), stays inside the filter group of their own effects
+    /// ([`Self::filter_takes_blend`]). The lowest one, with nothing of `n` below it, loses nothing when `n`
+    /// has nothing below it, and [`Self::warn_lost_blends`] tells what it loses when SVG isolates `n`. Its brush
+    /// art still loses the blend with its own shadow ([`Self::brush_blends_with_own_shadow`]).
     fn warn_lost_item_blends(&mut self, n: &Node, isolated: bool) {
         if self.hidden || self.tiny() || !is_leaf_that_blends(n) || shapeless(n) || is_empty_type(n) {
             return;
@@ -2306,10 +2336,14 @@ impl Writer<'_> {
             let fx = vectorcraft_effects::raster_effects(i.effects());
             fx.iter().any(|f| !matches!(f, vectorcraft_effects::RasterFx::Pixel(_) | vectorcraft_effects::RasterFx::Rasterize(_)))
         };
-        let lost = |i: &AppearanceItem| i.blend() != BlendMode::Normal && !self.filter_takes_blend(i) && filtered(i);
+        let lost = |i: &AppearanceItem| {
+            (i.blend() != BlendMode::Normal && !self.filter_takes_blend(i) && filtered(i)) || self.filtered_brush_blends(n, i).any
+        };
         let mut shown = n.appearance.items.iter().filter(|i| item_shows(i));
-        let lowest = shown.next().is_some_and(lost);
-        if shown.any(lost) || (lowest && type_shows_below_items(n)) {
+        let first = shown.next();
+        let lowest = first.is_some_and(lost);
+        let over_own_shadow = first.is_some_and(|i| self.brush_blends_with_own_shadow(n, i));
+        if over_own_shadow || shown.any(lost) || (lowest && type_shows_below_items(n)) {
             self.warn_blends_of(EFFECT_BLENDS, false);
         } else if lowest && !(isolated || n.isolate || svg_isolates(n) || self.over_nothing()) {
             self.warn_blends(EFFECT_BLENDS);
