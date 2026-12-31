@@ -284,7 +284,7 @@ fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, 
 const OPAQUE: f32 = 0.999;
 
 /// Does `xf` slant type, so that the pen of a stroke on its characters leans too?
-fn slants(xf: Affine) -> bool {
+pub(crate) fn slants(xf: Affine) -> bool {
     let [a, b, c, d, ..] = xf.as_coeffs();
     (a * c + b * d).abs() > 1e-3
 }

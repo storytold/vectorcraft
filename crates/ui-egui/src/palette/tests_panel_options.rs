@@ -246,6 +246,43 @@ fn an_option_is_listed_once_while_settings_are_listed() {
     assert!(built.rows.iter().any(|row| id_of(row) == "panel:transform#Rotate"), "the other settings stay");
 }
 
+/// While settings are listed, a Preferences check box shows its state, which follows a change while the palette is open.
+/// A pick reverses it, says what it is now and opens no window.
+#[test]
+fn a_pick_of_a_preferences_check_box_reverses_it() {
+    let mut window = Window::new();
+    window.app.run("prefs.set", json!({"key": "searchFindsSettings", "value": true})).unwrap();
+    let id = "preferences:General#Show Tool Tips";
+    for before in [true, false] {
+        let built = opened(&mut window);
+        assert_eq!(window.app.session.prefs.show_tool_tips, before);
+        assert_eq!(state_of(&built, id), state_text(before));
+        assert_eq!(built.rows.iter().filter(|row| id_of(row) == id).count(), 1);
+        assert!(ranked(&built, "show tool tips").iter().any(|found| found == id));
+        pick(&mut window, id);
+        assert_eq!(window.app.session.prefs.show_tool_tips, !before, "{}", window.app.ui.status);
+        assert_eq!(window.app.ui.status, format!("Show Tool Tips: {}", state_text(!before)));
+        assert!(window.app.take_prefs_changed(), "the host is asked to save it");
+        assert!(!crate::prefs_dialog::is_open(&window.app));
+    }
+}
+
+/// A Preferences check box follows a change that only the preferences hold, and the index is not made again for it.
+#[test]
+fn a_changed_preference_shows_while_the_palette_is_open() {
+    let _steady = crate::testing::steady_inputs();
+    let mut window = Window::new();
+    window.app.run("prefs.set", json!({"key": "searchFindsSettings", "value": true})).unwrap();
+    let id = "preferences:General#Show Tool Tips";
+    let before = opened(&mut window);
+    assert_eq!(state_of(&before, id), state_text(true));
+    window.app.session.prefs.show_tool_tips = false;
+    window.frame(vec![]);
+    let after = window.built();
+    assert_eq!(state_of(&after, id), state_text(false));
+    assert!(Arc::ptr_eq(&before.index, &after.index));
+}
+
 /// A change of an option's state shows on its row, and the index is not made again for it.
 #[test]
 fn a_changed_state_shows_without_a_new_index() {

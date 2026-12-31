@@ -323,7 +323,7 @@ pub fn decoded_layout(bytes: &[u8], format: craft_image_codecs::Format) -> Optio
 
 /// Whether PNG `bytes` hold a transparent color, or a palette with alpha: the decoded pixels have an
 /// alpha sample then.
-fn png_transparency(bytes: &[u8]) -> bool {
+pub fn png_transparency(bytes: &[u8]) -> bool {
     crate::ppi::png_chunks(bytes).take_while(|(kind, _)| *kind != b"IDAT").any(|(kind, _)| kind == b"tRNS")
 }
 

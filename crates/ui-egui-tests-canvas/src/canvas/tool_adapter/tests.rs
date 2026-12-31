@@ -531,6 +531,33 @@ fn a_caps_lock_read_before_the_first_frame_leaves_the_host_state_to_follow() {
     assert!(app.session.caps_lock);
 }
 
+/// The host's Caps Lock changes to the state a preview shows already. Cancel keeps it, also when that was the
+/// first reading of the host's state.
+#[test]
+fn canceling_a_preview_keeps_the_hosts_caps_lock_change() {
+    use craft::ui::runtime::windows::WindowHost;
+    for (on, read_before) in [(true, true), (false, true), (true, false)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        let ctx = crate::testing::ui_context();
+        WindowHost::of(&ctx).set_caps_lock(Some(!on));
+        if read_before {
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.session.caps_lock, !on, "to {on}");
+        }
+        app.session.begin_interaction("Caps Lock").unwrap();
+        let caps = serde_json::json!({"commands": [{"command": "view.capsLock", "params": {"on": on}}]});
+        app.session.preview("command.batch", &caps).unwrap();
+        assert_eq!(app.session.caps_lock, on, "to {on}, read before {read_before}: the preview shows its state");
+        WindowHost::of(&ctx).set_caps_lock(Some(on));
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.session.in_interaction(), "to {on}, read before {read_before}: the preview is still open");
+        app.session.cancel_interaction().unwrap();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.session.caps_lock, on, "to {on}, read before {read_before}");
+    }
+}
+
 /// The moves of one pass reach the Pencil together: the pass previews the stroke once, and the path the release draws
 /// runs from the press to the last move.
 #[test]

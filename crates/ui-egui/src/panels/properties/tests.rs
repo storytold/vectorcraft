@@ -762,6 +762,28 @@ fn quick_actions_follow_the_selection() {
             &["livePaint.merge"],
         ),
         (
+            "a Live Paint group and a path without an outline to merge",
+            |app| {
+                let (group, art, _) = live_paint(app);
+                let mask = rect(app, 400.0, 30.0, 20.0, 20.0);
+                app.run("select.set", json!({"ids": [art, mask]})).unwrap();
+                let hidden = app.run("object.clippingMask.make", json!({})).unwrap()["id"].clone();
+                app.run("select.set", json!({"ids": [group, hidden]})).unwrap();
+            },
+            &[],
+            &["livePaint.merge"],
+        ),
+        (
+            "a group that holds type",
+            |app| {
+                let (_, path, text) = live_paint(app);
+                app.run("select.set", json!({"ids": [path, text]})).unwrap();
+                app.run("object.group", json!({})).unwrap();
+            },
+            &["type.createOutlines"],
+            &["ui.findAndReplace"],
+        ),
+        (
             "two plain paths",
             |app| {
                 let (_, path, _) = live_paint(app);
