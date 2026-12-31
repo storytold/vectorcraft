@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::union_opt;
-use vectorcraft_doc::live::{EnvelopeSource, keep_envelope_source};
+use vectorcraft_doc::live::{EnvelopeSource, generation_refusals, keep_envelope_source, with_inner_generation_budget};
 use vectorcraft_doc::{Document, MAX_SLICE_GROWTH, Node, NodeId, NodeKind, Symbol};
 
 use super::envelope::saved_margin;
@@ -19,8 +19,9 @@ use super::obj::Obj;
 use crate::symbol_guides::{Grid, Options};
 
 /// The most objects that the instances in an envelope's contents may draw, those in the art of
-/// symbols inside symbols counted each time, for the envelope to be compared with them: VectorCraft's
-/// own limit. A few small symbols that hold instances of each other can draw any number.
+/// symbols inside symbols, the steps of blends and the copies of repeats counted each time, for the
+/// envelope to be compared with them: VectorCraft's own limit. A few small symbols that hold
+/// instances of each other can draw any number.
 const MAX_DRAWN: usize = 10_000;
 /// How deep symbols may nest in the art of those instances.
 const MAX_NESTING: usize = 32;
@@ -142,6 +143,25 @@ fn instances_in<'a>(n: &'a Node, found: &mut Vec<&'a str>, left: &mut usize) -> 
     found.len() == before || !(reshaped(&n.appearance.effects) || n.appearance.items.iter().any(|i| reshaped(i.effects())))
 }
 
+/// Takes the objects that the blends and repeats in `n`, mask art included, draw beyond those they hold
+/// from `left`. Returns false when they draw more than that.
+fn take_copies(n: &Node, left: &mut usize) -> bool {
+    if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_)) {
+        let refusals = generation_refusals();
+        // What it holds was counted before and gives its place to the art.
+        let held = n.count_with_masks();
+        let mut room = left.saturating_add(held);
+        let art = with_inner_generation_budget(&mut room, || vectorcraft_effects::expand_live_deep(None, n));
+        let more = art.count_with_masks().saturating_sub(held);
+        let rest = left.checked_sub(more).filter(|_| generation_refusals() == refusals);
+        *left = rest.unwrap_or(0);
+        // The art in masks isn't expanded with the rest, so its copies are still to be taken.
+        let expanded = !matches!(art.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
+        return rest.is_some() && expanded && take_copies(&art, left);
+    }
+    n.extras().mask.as_ref().is_none_or(|mask| take_copies(&mask.art, left)) && n.children().into_iter().flatten().all(|c| take_copies(c, left))
+}
+
 /// How many objects the instances of the symbols of a document draw.
 struct Drawn<'a> {
     symbols: HashMap<&'a str, &'a Symbol>,
@@ -175,6 +195,9 @@ impl<'a> Drawn<'a> {
         let mut names = vec![];
         let mut left = MAX_DRAWN;
         if nesting >= MAX_NESTING || (self.unmade)(&symbol.art) || !instances_in(&symbol.art, &mut names, &mut left) {
+            return None;
+        }
+        if !take_copies(&symbol.art, &mut left) {
             return None;
         }
         let growth = if self.sliced.contains(name) { MAX_SLICE_GROWTH as usize } else { 1 };
@@ -284,6 +307,34 @@ mod tests {
         let guides = [("Leaf".to_string(), Some([1.0, 3.0, 3.0, 1.0]))];
         assert!(Shown::of(both, &doc, &[], false, &|_| false).is_some());
         assert!(Shown::of(both, &doc, &guides, false, &|_| false).is_none());
+    }
+
+    /// The steps that a live blend in a symbol's art draws count each time an instance shows them, and so
+    /// do those of one in a group or in an opacity mask.
+    #[test]
+    fn the_steps_of_a_blend_in_a_symbol_count_as_drawn() {
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+        let square = |x: f64| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
+            Arc::new(Node::path(NodeId(4), path, vectorcraft_doc::Appearance::default()))
+        };
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1_000), ..Default::default() });
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![square(0.0), square(90.0)], spec });
+        let grouped = Node::group(NodeId(2), vec![Arc::new(blend.clone())]);
+        let mut masked = Node::group(NodeId(2), vec![square(0.0)]);
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(grouped.clone(), true)));
+        let short = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let mut around = Node::new(NodeId(5), NodeKind::Blend { children: vec![square(0.0), square(90.0)], spec: short });
+        around.extras_mut().mask = masked.extras().mask.clone();
+        let places = [("the art itself", blend), ("a group", grouped), ("an opacity mask", masked), ("the mask of a blend", around)];
+        for (place, art) in places {
+            let mut doc = with_symbols(&[("Steps", &[])]);
+            doc.symbols[0].art = Arc::new(art);
+            for (instances, drawn) in [(5, true), (11, false)] {
+                let content: Vec<_> = (0..instances).map(|i| instance(10 + i, "Steps")).collect();
+                assert_eq!(shown(&doc, &content).is_some(), drawn, "{instances} instances, the blend in {place}");
+            }
+        }
     }
 
     /// An instance that a Transform with copies draws again isn't drawn for the comparison, whether the

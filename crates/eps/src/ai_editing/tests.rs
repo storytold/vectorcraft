@@ -35252,6 +35252,24 @@ fn a_zig_zag_with_too_many_lines_is_its_drawn_look() {
     }
 }
 
+/// The segments that Zig Zag makes count although a Convert to Shape after it leaves a small outline:
+/// 900 segments with 100 ridges stay within what the reader takes for one object, and 1,000 are more.
+#[test]
+fn a_zig_zag_that_a_shape_replaces_counts_what_it_made() {
+    for (segments, live) in [(900, 2), (1_000, 0)] {
+        let (n, warnings, _) = read_one(|doc| {
+            let points: Vec<_> = (0..=segments).map(|i| (10.0 + 0.05 * f64::from(i), 10.0 + f64::from(i % 2)).into()).collect();
+            let path = PathData::single(craft_geom::SubPath::polyline(&points, false));
+            let zig_zag = fx("distort.zigZag", serde_json::json!({"size": 2.0, "relative": false, "ridges": 100, "points": "corner"}));
+            let rectangle = fx("convertToShape.rectangle", serde_json::json!({"relative": false, "width": 30.0, "height": 20.0}));
+            let ap = Appearance { effects: vec![zig_zag, rectangle], ..Appearance::basic(black_fill(), Paint::None, 0.0) };
+            Node::path(doc.alloc_id(), path, ap)
+        });
+        assert_eq!(warnings.iter().any(|w| w == writer::OUTLINE_WORK), live == 0, "{segments}: {warnings:?}");
+        assert_eq!(live_effects(&n), live, "{segments}: {n:?}");
+    }
+}
+
 /// The outline comparison takes from both file limits once per object. A later path that
 /// exceeds either remaining limit keeps its drawn look and triggers the warning.
 #[test]

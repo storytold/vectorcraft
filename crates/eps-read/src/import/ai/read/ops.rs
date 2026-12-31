@@ -5023,6 +5023,33 @@ pub fn outlines_countable(object: &Node) -> bool {
     counted(object, &mut size_left, 0)
 }
 
+/// Can the segments that the effects of `object` make, those that a later Convert to Shape replaces
+/// included, keep within [`MAX_OUTLINE_LINES`], as [`draws_look_outline`] counts them before the
+/// effects run? A member with geometry effects of its own counts as one object, as its art, which is
+/// what the count there takes, isn't at hand in a save.
+pub fn effects_countable(object: &Node) -> bool {
+    /// Take `n`, the objects in it and what `makes` makes of their paths' segments from `left`: `false`
+    /// once that runs out, or for groups nested too deeply.
+    fn counted(n: &Node, makes: Makes, left: &mut usize, depth: usize) -> bool {
+        let (segments, _) = path_size(n);
+        // The segments are measured only where they fit as they are.
+        if segments >= *left {
+            return false;
+        }
+        let made = n.path_data().map_or(0, |p| makes.segments(p, segments).max(segments).saturating_add(makes.lost(p, segments)));
+        let Some(rest) = left.checked_sub(made.saturating_add(1)) else { return false };
+        *left = rest;
+        depth < MAX_DEPTH
+            && n.children().into_iter().flatten().all(|c| {
+                if Makes::of(&c.appearance.effects).0.kept {
+                    return counted(c, makes, left, depth + 1);
+                }
+                left.checked_sub(1).inspect(|rest| *left = *rest).is_some()
+            })
+    }
+    counted(object, Makes::of(&object.appearance.effects).0, &mut { MAX_OUTLINE_LINES }, 0)
+}
+
 /// Most segments and objects counted and flattened segments made for all the objects of one import,
 /// definitions included ([`OutlineWork::lines`]): 16 objects' worth. An object that needs more than
 /// are left keeps its drawn look.

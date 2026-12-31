@@ -24494,6 +24494,24 @@ fn an_envelope_around_a_symbol_instance_opens_live() {
     }
 }
 
+/// An envelope around an instance that can't be drawn takes one of the import's checks: with one left the
+/// next envelope opens live, and with none it keeps its drawn art.
+#[test]
+fn an_envelope_around_an_undrawable_instance_takes_a_check() {
+    let defs = symbol("Dot", &dot(), 5) + &symbol("Typed", &(dot() + &slot_object(0)), 5);
+    let art_box = Rect::new(40.0, 20.0, 160.0, 80.0);
+    let bent = |name: &str| {
+        let placed = instance(name, [30.0, 0.0, 0.0, -15.0, 100.0, 50.0]);
+        envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), &warp_keys(1, 0.5, 0.0, 0.0, 0), &placed, 1, &drawn_box(&arc_bent(50.0), art_box, art_box))
+    };
+    for (refused, live) in [(super::envelope::MAX_CHECKED - 1, true), (super::envelope::MAX_CHECKED, false)] {
+        let r = read_ok(&format!("{}{}", symbols(&defs), layer(&(bent("Typed").repeat(refused) + &bent("Dot")))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), refused + 1);
+        assert_eq!(matches!(a[refused].kind, NodeKind::Envelope { .. }), live, "after {refused}: {:?}", r.warnings);
+    }
+}
+
 #[test]
 fn an_envelope_keeps_its_drawn_look_when_only_that_look_has_an_undrawable_instance() {
     let defs = symbol("Dot", &(dot() + &slot_object(0)), 5);

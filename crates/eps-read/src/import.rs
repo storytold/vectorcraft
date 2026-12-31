@@ -149,7 +149,7 @@ pub use ai::{
 };
 pub use ai::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
 pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
-pub use ai::{ImageLook, outlines_countable, save_work};
+pub use ai::{ImageLook, effects_countable, outlines_countable, save_work};
 pub use ai::{
     LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, PLACED_COPIES_LEFT_OUT, STYLES_UNREAD, UNKNOWN_OPERATORS, UNKNOWN_PART,
     UNREAD_KINDS,

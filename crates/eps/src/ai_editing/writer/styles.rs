@@ -2980,9 +2980,15 @@ impl Writer<'_> {
 
     /// Do the geometry effects of `orig`, drawn as `look`, fit in what is left for the file's outline
     /// comparisons and in [`Self::outline_fits`]? The comparison's work is taken once for each object.
+    /// Effects that make more segments on the way than the reader takes for one object
+    /// ([`crate::import::effects_countable`]) don't fit, however few the drawn look has.
     fn outline_style_fits(&mut self, look: &Node, orig: &Node, warped: bool) -> bool {
         if warped || brushed(orig) {
             return self.outline_fits(orig);
+        }
+        if !crate::import::effects_countable(orig) {
+            self.outlines_fit.insert(orig.id, None);
+            return false;
         }
         // The wrap preflight supplies the original object in place of its drawn look.
         let charge = !std::ptr::eq(look, orig) && self.outlines_fit.get(&orig.id).and_then(|fit| (*fit)?.comparison).is_none();
