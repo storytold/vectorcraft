@@ -316,8 +316,47 @@ fn presets_save_change_rename_and_delete() {
     // The preferences keep it.
     let read: vectorcraft_engine::Prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
     assert_eq!(read.guide_grid_presets, s.prefs.guide_grid_presets);
+    run(&mut s, "prefs.reset", json!({}));
+    assert_eq!(read.guide_grid_presets, s.prefs.guide_grid_presets, "a reset keeps the presets");
     assert_eq!(run(&mut s, "guide.gridPresets.delete", json!({"name": "BOOK"})), json!({"deleted": "Book"}));
     assert_eq!(names(&mut s), built_in);
+}
+
+#[test]
+fn a_saved_preset_with_a_name_that_cannot_be_saved_is_not_listed() {
+    let mut s = session();
+    let built_in = names(&mut s);
+    s.prefs.guide_grid_presets = serde_json::from_value(json!([{"name": "Rule of Thirds"}, {"columns": {"count": 2}}])).unwrap();
+    assert_eq!(names(&mut s), built_in);
+}
+
+/// A batch's artboard is that of the grids that name none.
+#[test]
+fn a_batch_passes_its_artboard_on() {
+    let mut s = session();
+    run(&mut s, "artboard.new", json!({"x": 1000, "y": 0, "width": 100, "height": 100}));
+    let ids: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| Some(a.id)).collect();
+    let boards = |s: &Session| s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.artboard).collect::<Vec<_>>();
+    for (board, other) in [(0, 1), (1, 0)] {
+        let step = |params: Value| json!({"artboard": board, "commands": [{"command": "guide.grid", "params": params}]});
+        run(&mut s, "command.batch", step(json!({})));
+        assert_eq!(boards(&s), [ids[board]; 4]);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "command.batch", step(json!({"artboard": other})));
+        assert_eq!(boards(&s), [ids[other]; 4]);
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+#[test]
+fn the_selection_can_give_the_area_of_artboard_guides() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 60, "width": 80, "height": 40}));
+    let board = s.doc().unwrap().doc.artboards[0].id;
+    grid(&mut s, json!({"area": "selection", "scope": "artboard", "artboard": 0}));
+    let boards: Vec<_> = s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.artboard).collect();
+    assert_eq!(boards, [Some(board); 4]);
+    assert_eq!((places(&s, true), places(&s, false)), (vec![100.0, 180.0], vec![60.0, 100.0]));
 }
 
 #[test]
@@ -344,6 +383,7 @@ fn built_in_and_taken_preset_names_are_refused() {
         ("guide.gridPresets.save", json!({"name": "3 columns", "columns": 2})),
         ("guide.gridPresets.save", json!({"name": "One", "newName": "Rule of Thirds"})),
         ("guide.gridPresets.save", json!({"name": "One", "newName": "two"})),
+        ("guide.gridPresets.save", json!({"name": "One", "newName": false})),
         ("guide.gridPresets.save", json!({"name": "New"})),
         ("guide.gridPresets.save", json!({"name": "  ", "columns": 2})),
         ("guide.gridPresets.save", json!({"name": "x".repeat(4001), "columns": 2})),

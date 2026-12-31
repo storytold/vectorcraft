@@ -11059,8 +11059,9 @@ the active artboard, or `artboard`, an index) or `selection` (the bounds of the 
 guides belong to the artboard (`artboard`) or cross the canvas (`canvas`); by default those of an artboard belong to it
 and those of the selection cross the canvas. A selection grid on the canvas ignores `artboard`.
 `columns` alone makes that many equal columns between the margins,
-`columnWidth` alone makes as many whole columns of that width as fit, and both make exactly that many of that width,
-placed by `alignColumns` (`left`, `center` or `right`). `columnGutter` is the space between them. `rows`, `rowHeight`,
+`columnWidth` alone makes as many whole columns of that width as fit, and is an error when more than 500 do, and both
+make exactly that many of that width. `alignColumns` (`left`, `center` or `right`) places columns that have a width.
+`columnGutter` is the space between them. `rows`, `rowHeight`,
 `rowGutter` and `alignRows` (`top`, `center` or `bottom`) do the same for rows. The minimum fixed column width or row
 height is 0.001 pt. `marginTop`, `marginLeft`, `marginBottom` and `marginRight` inset the area. `gridUnits` divides the width,
 and separately the height, between the

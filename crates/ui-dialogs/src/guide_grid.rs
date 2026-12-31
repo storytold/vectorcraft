@@ -21,6 +21,8 @@ use crate::VectorcraftApp;
 
 /// The command the dialog runs.
 pub const CMD: &str = vectorcraft_engine::cmd::guide_grid::COMMAND;
+/// Why OK is refused after the document was reverted.
+pub const REVERTED: &str = tl_later!("The document was reverted. Reopen this dialog to continue.");
 
 /// The name of the preview's interaction.
 const LABEL: &str = "Guide Grid";
@@ -67,6 +69,11 @@ impl Open {
         self.restore_hidden_guides = false;
     }
 
+    /// Whether guides that the user had hidden show only while the dialog is open.
+    pub fn shows_hidden_guides(&self) -> bool {
+        self.restore_hidden_guides
+    }
+
     fn cancel(self, app: &mut VectorcraftApp) {
         self.preview.cancel(app);
         if self.restore_hidden_guides {
@@ -78,7 +85,7 @@ impl Open {
     fn check_document(&self, app: &VectorcraftApp) -> Result<(), String> {
         match app.session().active().map(|doc| (doc.uid, doc.reverts)) {
             Some(now) if now == self.document => Ok(()),
-            Some((uid, _)) if uid == self.document.0 => Err(tl!("The document was reverted. Reopen this dialog to continue.").into()),
+            Some((uid, _)) if uid == self.document.0 => Err(tl!(REVERTED).into()),
             _ => Err(tl!("Return to the document where Guide Grid was opened").into()),
         }
     }
@@ -121,8 +128,12 @@ fn by_units(f: &DialogFields) -> bool {
     f.text("gutters") == Some("units") && [COLUMNS, ROWS].iter().all(|keys| !matches!(f.text(keys.by), Some("size" | "both")))
 }
 
+/// Shows the gutter fields that apply. A size of the columns or rows puts Set Gutters In back to Lengths.
 fn follow_units(f: &mut DialogFields) {
     let on = by_units(f);
+    if !on {
+        f.set("gutters", text("length"));
+    }
     f.set(UNITS, FieldValue::Bool(on));
 }
 
@@ -441,5 +452,7 @@ mod tests {
         f.set(COLUMNS.by, text("size"));
         let sent = settings(&f);
         assert!(!sent.contains_key("gridUnits") && sent.contains_key(COLUMNS.gutter), "{sent:?}");
+        follow_units(&mut f);
+        assert_eq!((f.text("gutters"), f.bool(UNITS)), (Some("length"), Some(false)));
     }
 }

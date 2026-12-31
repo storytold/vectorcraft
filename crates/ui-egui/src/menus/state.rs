@@ -232,12 +232,12 @@ pub(crate) fn shown_state_with(
     why_off: &mut dyn FnMut(&str) -> Option<Option<String>>,
 ) -> Option<(bool, Option<bool>)> {
     let en = why_off(id).is_none()
-        && (id != crate::dialogs::guide_grid::CMD || (document_shown(app) && !app.ui.view.trim_view))
+        && (id != crate::dialogs::guide_grid::CMD || guide_grid_opens(app))
         && (id != "ui.menuDialog"
-            || if p.get("command").and_then(Value::as_str) == Some("addon.arrange.artboardGuides") {
-                why_off("addon.arrange.artboardGuides").is_none()
-            } else {
-                app.session.active().is_some_and(|d| !d.selection.is_empty())
+            || match p.get("command").and_then(Value::as_str) {
+                Some("addon.arrange.artboardGuides") => why_off("addon.arrange.artboardGuides").is_none(),
+                Some(crate::dialogs::guide_grid::CMD) => guide_grid_opens(app),
+                _ => app.session.active().is_some_and(|d| !d.selection.is_empty()),
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
         && !super::snapping_presets::is_status(id, p)
@@ -331,6 +331,11 @@ pub(crate) fn home_covers_document(app: &VectorcraftApp) -> bool {
 /// Whether there is an active document and the Home screen leaves it visible.
 fn document_shown(app: &VectorcraftApp) -> bool {
     shown_document(app).is_some()
+}
+
+/// Whether the Guide Grid dialog can open: a document shows, and Trim View does not hide its guides.
+fn guide_grid_opens(app: &VectorcraftApp) -> bool {
+    document_shown(app) && !app.ui.view.trim_view
 }
 
 /// The active document ([`vectorcraft_engine::DocState::uid`]) while the Home screen leaves it visible.

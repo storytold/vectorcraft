@@ -154,7 +154,7 @@ fn ok_refuses_the_opening_document_after_revert() {
     let steps = undo_len(&h);
     confirm(&mut h);
     assert!(h.state().object_dialogs.guide_grid.is_some());
-    assert!(h.state().ui.status.contains("document was reverted"));
+    assert!(h.state().ui.status.contains(REVERTED));
     assert_eq!((guides(&h), undo_len(&h)), ((0, 0), steps));
 }
 
@@ -277,14 +277,21 @@ fn hidden_guides_show_for_the_dialog_and_trim_view_refuses_it() {
     let mut h = window(document());
     h.state_mut().ui.view.guides = false;
     h.state_mut().ui.view.trim_view = true;
-    assert_eq!(crate::menus::shown_state(h.state(), CMD, &json!({})), Some((false, None)));
+    h.state_mut().run("shape.rectangle", json!({"x": 20, "y": 20, "width": 30, "height": 30})).unwrap();
+    let states = |h: &Harness| {
+        let dialog = crate::menus::shown_state(h.state(), "ui.menuDialog", &json!({"command": CMD}));
+        (crate::menus::shown_state(h.state(), CMD, &json!({})), dialog)
+    };
+    assert_eq!(states(&h), (Some((false, None)), Some((false, None))));
     assert_eq!(open(h.state_mut()).unwrap_err(), crate::menus::TRIM_VIEW_HIDES);
     assert!(h.state().object_dialogs.guide_grid.is_none() && !h.state().ui.view.guides);
     assert_eq!(h.state_mut().run(CMD, json!({"columns": 2})).unwrap()["added"], 5);
     h.state_mut().ui.view.trim_view = false;
-    assert_eq!(crate::menus::shown_state(h.state(), CMD, &json!({})), Some((true, None)));
+    h.state_mut().run("select.none", json!({})).unwrap();
+    assert_eq!(states(&h), (Some((true, None)), Some((true, None))));
     open(h.state_mut()).unwrap();
     assert!(h.state().ui.view.guides_shown());
+    assert!(!crate::settings::from_app(h.state()).ui.view.guides, "the settings keep the guides hidden");
 }
 
 #[test]

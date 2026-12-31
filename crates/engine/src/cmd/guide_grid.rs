@@ -17,7 +17,7 @@ use vectorcraft_tools::distort::perspective::define::place_of_name;
 use super::object::choice;
 use super::panelcmds::artboard_at;
 use super::pathops::length_given;
-use super::{CommandSpec, always, bad, cmd, has_doc, index_opt, recorded_text, switch_or};
+use super::{CommandSpec, always, bad, cmd, has_doc, index_opt, switch_or};
 use crate::sanity::rect_in_range;
 use crate::{DocState, Result, Session};
 
@@ -57,7 +57,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Guide Grid",
             ["View", "Guides"],
             None,
-            "{area?: artboard|selection (default artboard; selection: the bounds of the selected art, as Fit to Selected Art measures them), artboard?: index (0-based whole number; default the active artboard, which the journal then records for a replay; ignored for a selection grid on the canvas), scope?: artboard|canvas (whether the guides belong to that artboard or run across the canvas; default artboard for an artboard's grid, canvas for the selection's), columns?: 0..500, columnWidth?: pt at least 0.001, columnGutter?: pt ≥ 0 (default 0), alignColumns?: left|center|right (default left), rows?: 0..500, rowHeight?: pt at least 0.001, rowGutter?: pt ≥ 0 (default 0), alignRows?: top|center|bottom (default top), marginTop?: pt ≥ 0 (default 0), marginLeft?: pt ≥ 0 (default 0), marginBottom?: pt ≥ 0 (default 0), marginRight?: pt ≥ 0 (default 0), gridUnits?: 1..10000, gutterUnits?: 0..gridUnits (default 0), replace?: false} add ruler guides at the margins and at both sides of each gutter, as one undo step. `columns` alone makes that many equal columns between the margins, `columnWidth` alone as many whole columns of that width as fit, and both together exactly that many of that width, placed by `alignColumns`; with neither, or `columns` 0, there are only the guides at the margins. Rows work the same way. `gridUnits` divides the width, and separately the height, between the margins into that many parts and makes each gutter `gutterUnits` of them; it goes with `columns` and `rows`, not with sizes or gutter lengths. A shown guide at the same position and with the same scope (the same artboard or the canvas) is not added again. `replace: true` first deletes the other shown, unlocked ruler guides of the same scope (that artboard's, or the canvas's), and is an error while Lock Guides is on. New guides go on the current layer. It is an error when the margins leave no room and when the columns or rows do not fit. A run that changes nothing makes no undo step → {added, removed, columns, rows}",
+            "{area?: artboard|selection (default artboard; selection: the bounds of the selected art, as Fit to Selected Art measures them), artboard?: index (0-based whole number; default the active artboard, which the journal then records for a replay; ignored for a selection grid on the canvas), scope?: artboard|canvas (whether the guides belong to that artboard or run across the canvas; default artboard for an artboard's grid, canvas for the selection's), columns?: 0..500, columnWidth?: pt at least 0.001, columnGutter?: pt ≥ 0 (default 0), alignColumns?: left|center|right (default left), rows?: 0..500, rowHeight?: pt at least 0.001, rowGutter?: pt ≥ 0 (default 0), alignRows?: top|center|bottom (default top), marginTop?: pt ≥ 0 (default 0), marginLeft?: pt ≥ 0 (default 0), marginBottom?: pt ≥ 0 (default 0), marginRight?: pt ≥ 0 (default 0), gridUnits?: 1..10000, gutterUnits?: 0..gridUnits (default 0), replace?: false} add ruler guides at the margins and at both sides of each gutter, as one undo step. `columns` alone makes that many equal columns between the margins, `columnWidth` alone as many whole columns of that width as fit (an error when more than 500 do), and both together exactly that many of that width; columns with a width are placed by `alignColumns`. With neither, or `columns` 0, there are only the guides at the margins. Rows work the same way. `gridUnits` divides the width, and separately the height, between the margins into that many parts and makes each gutter `gutterUnits` of them; it goes with `columns` and `rows`, not with sizes or gutter lengths. A shown guide at the same position and with the same scope (the same artboard or the canvas) is not added again. `replace: true` first deletes the other shown, unlocked ruler guides of the same scope (that artboard's, or the canvas's), and is an error while Lock Guides is on. New guides go on the current layer. It is an error when the margins leave no room and when the columns or rows do not fit. A run that changes nothing makes no undo step → {added, removed, columns, rows}",
             has_doc,
             guide_grid
         ),
@@ -144,7 +144,8 @@ pub fn is_builtin(name: &str) -> bool {
 }
 
 impl Session {
-    /// The built-in presets, followed by saved presets that pass [`GuideGrid::check`].
+    /// The built-in presets, followed by the saved presets with a name that can be saved and
+    /// settings that pass [`GuideGrid::check`].
     pub fn guide_grid_presets(&self) -> Vec<GuideGridPreset> {
         built_in().chain(self.valid_saved_guide_grids().cloned()).collect()
     }
@@ -156,7 +157,7 @@ impl Session {
 
     /// The saved presets that can be listed.
     fn valid_saved_guide_grids(&self) -> impl Iterator<Item = &GuideGridPreset> + Clone {
-        self.prefs.guide_grid_presets.iter().filter(|p| p.grid.check().is_ok())
+        self.prefs.guide_grid_presets.iter().filter(|p| check_name(&p.name, "name").is_ok() && p.grid.check().is_ok())
     }
 
     /// The index of the saved preset `name`: an exact match first, then one in any case.
@@ -322,19 +323,28 @@ fn presets_list(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "presets": s.guide_grid_presets().into_iter().map(row).collect::<Vec<_>>() }))
 }
 
-/// The preset name `p` gives `cmd` for `key`, or `None` when it is left out.
-fn name_given(p: &Value, key: &str, cmd: &str) -> Result<Option<String>> {
-    let Some(name) = recorded_text(p, key, cmd)?.map(str::trim) else { return Ok(None) };
+/// Refuses a name that no saved preset can have; `key` is the parameter that gives it.
+fn check_name(name: &str, key: &str) -> std::result::Result<(), String> {
+    let name = name.trim();
     if name.is_empty() {
-        return Err(bad(cmd, format!("`{key}` is empty")));
+        return Err(format!("`{key}` is empty"));
     }
     if name.len() > MAX_NAME_BYTES {
-        return Err(bad(cmd, format!("a preset's name is longer than {MAX_NAME_BYTES} bytes")));
+        return Err(format!("a preset's name is longer than {MAX_NAME_BYTES} bytes"));
     }
     if is_builtin(name) {
-        return Err(bad(cmd, format!("`{name}` is a built-in preset and stays as it is")));
+        return Err(format!("`{name}` is a built-in preset and stays as it is"));
     }
-    Ok(Some(name.to_string()))
+    Ok(())
+}
+
+/// The preset name `p` gives `cmd` for `key`, or `None` when it is left out. A value that is not text
+/// is refused in a replay too.
+fn name_given(p: &Value, key: &str, cmd: &str) -> Result<Option<String>> {
+    let Some(name) = super::given(p, key) else { return Ok(None) };
+    let name = name.as_str().ok_or_else(|| bad(cmd, format!("`{key}` must be text")))?;
+    check_name(name, key).map_err(|why| bad(cmd, why))?;
+    Ok(Some(name.trim().to_string()))
 }
 
 fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
