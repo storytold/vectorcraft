@@ -48,7 +48,8 @@ impl Shown {
         unmade: &'a dyn Fn(&Node) -> bool,
     ) -> Option<Self> {
         let mut names = vec![];
-        if !instances_in(envelope, &mut names) || !instances_in(drawn, &mut names) || names.is_empty() {
+        let mut left = usize::MAX;
+        if !instances_in(envelope, &mut names, &mut left) || !instances_in(drawn, &mut names, &mut left) || names.is_empty() {
             return None;
         }
         let symbols = doc.symbols.iter().map(|s| (s.name.as_str(), s)).collect();
@@ -110,30 +111,30 @@ impl Shown {
     }
 }
 
-/// Whether an object of `content` or of the opacity masks in it is a symbol instance.
-pub(super) fn holds_instance(content: &[Arc<Node>]) -> bool {
-    let mut holds = false;
-    for c in content {
-        vectorcraft_doc::swatches::walk_with_masks(c, &mut |n| holds |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
-    }
-    holds
+/// Whether `n`, its descendants, or any of their opacity masks contain a symbol instance.
+pub(super) fn holds_instance(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. })
+        || n.extras().mask.as_ref().is_some_and(|mask| holds_instance(&mask.art))
+        || n.children().into_iter().flatten().any(|child| holds_instance(child))
 }
 
-/// Adds the symbol of every instance in `n` and in the opacity masks there to `found`. Whether each one
-/// draws its symbol's art once: not where a live object or a geometry effect can copy or reshape it.
-fn instances_in<'a>(n: &'a Node, found: &mut Vec<&'a str>) -> bool {
+/// Collects instance names and counts objects other than ruler guides, including mask art.
+/// Returns false when the art exceeds the object budget or an instance can be copied or reshaped.
+fn instances_in<'a>(n: &'a Node, found: &mut Vec<&'a str>, left: &mut usize) -> bool {
+    let Some(remaining) = left.checked_sub(usize::from(!n.is_ruler_guide())) else { return false };
+    *left = remaining;
     let before = found.len();
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
         found.push(symbol);
     }
-    if !n.children().into_iter().flatten().all(|c| instances_in(c, found)) {
+    if !n.children().into_iter().flatten().all(|c| instances_in(c, found, left)) {
         return false;
     }
     let holds_once = matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Envelope { .. });
     if found.len() > before && !holds_once {
         return false;
     }
-    if n.extras().mask.as_ref().is_some_and(|mask| !instances_in(&mask.art, found)) {
+    if n.extras().mask.as_ref().is_some_and(|mask| !instances_in(&mask.art, found, left)) {
         return false;
     }
     let reshaped = |effects: &[vectorcraft_doc::Effect]| vectorcraft_effects::has_geometry(effects);
@@ -168,10 +169,11 @@ impl<'a> Drawn<'a> {
         self.counts.insert(name, None);
         let symbol = *self.symbols.get(name)?;
         let mut names = vec![];
-        if nesting >= MAX_NESTING || (self.unmade)(&symbol.art) || !instances_in(&symbol.art, &mut names) {
+        let mut left = MAX_DRAWN;
+        if nesting >= MAX_NESTING || (self.unmade)(&symbol.art) || !instances_in(&symbol.art, &mut names, &mut left) {
             return None;
         }
-        let counted = self.count_all(names, symbol.art.count_with_masks(), nesting + 1).map(|(all, deep)| (all, deep + 1));
+        let counted = self.count_all(names, MAX_DRAWN - left, nesting + 1).map(|(all, deep)| (all, deep + 1));
         self.counts.insert(name, counted);
         counted
     }
@@ -265,6 +267,10 @@ mod tests {
         };
         assert_eq!(doubled(5), Some(6));
         assert_eq!(doubled(20), None);
+        let mut doc = with_symbols(&[("Leaf", &[])]);
+        let child = Arc::clone(&doc.symbols[0].art);
+        doc.symbols[0].art = Arc::new(Node::group(NodeId(3), vec![child; MAX_DRAWN]));
+        assert_eq!(shown(&doc, &[instance(5, "Leaf")]), None);
     }
 
     /// An instance that a Transform with copies draws again isn't drawn for the comparison, whether the

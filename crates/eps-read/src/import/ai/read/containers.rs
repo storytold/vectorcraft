@@ -5432,8 +5432,8 @@ impl<'a> Reader<'a> {
         let unmade = |art: &Node| holds_text_slot(art, 0) || masks_with_text_slot(art, 0);
         let both = [&shown, &plain];
         let symbols = crate::import::ai::envelope_symbols::Shown::of(both, &self.doc, &self.symbol_guides, symbols_scaled, &unmade);
-        // Contents with an instance that can't be drawn can't be compared.
-        if symbols.is_none() && shown.children().is_some_and(|content| crate::import::ai::envelope_symbols::holds_instance(content)) {
+        // An instance that cannot be drawn prevents comparison of the two looks.
+        if symbols.is_none() && both.into_iter().any(crate::import::ai::envelope_symbols::holds_instance) {
             self.warn(crate::import::ai::envelope::DRAWN);
             return;
         }

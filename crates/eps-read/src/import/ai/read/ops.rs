@@ -1326,9 +1326,9 @@ impl<'a> Reader<'a> {
         // drawn look, with the last copy of a Transform showing, and while the import has the checks
         // left for it (`image_look`'s `checks_needed`); otherwise its drawn look stays. Neither side
         // of the comparison has the image's opacity mask or its shadows, glows, feathers and blurs.
-        // An image with such effects that differs from its look is compared with them too, on its own and
-        // over a filled area that shows their blend modes, for as many checks each, as the look can hold
-        // them as images ([`image_with_shadows`]).
+        // When the look can hold those effects as images ([`image_with_shadows`]), the full image is
+        // compared over a filled area first to check blending. The comparison on its own and on the
+        // page follows only if the backdrop comparison passes.
         // `image_look`'s `blurs_follow` tells whether a blur before a Transform draws in the file's
         // order. Warps and Transforms don't bend or move an opacity
         // mask, so an image whose own alpha channel became one keeps its look with them. A path or
@@ -1386,27 +1386,26 @@ impl<'a> Reader<'a> {
                     let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
                     let shown = !hidden && !in_mask && object.visible && look.visible;
                     let on: &[Rect] = if shown { &pages } else { &[] };
-                    let mut alike = |art: &Node| {
-                        within_shares(object, &mut self.envelope_spent, |spent| {
+                    let alike = |art: &Node, spent: &mut Spent| {
+                        within_shares(object, spent, |spent| {
                             look_alike(art, &art.appearance, look, None, ids, states, hidden, layer, &shared, on, spent)
                         })
                     };
-                    if alike(&bare) {
+                    if alike(&bare, &mut self.envelope_spent) {
                         return true;
                     }
                     let needed = needed.saturating_mul(2);
                     let whole = image_with_shadows(object, &ap).filter(|_| self.envelope_checks >= needed);
                     let Some(whole) = whole else { return false };
                     self.envelope_checks -= needed;
-                    if !alike(&whole) {
-                        return false;
-                    }
                     let (live, plain) = to_compare(&whole, &whole.appearance, look, ids, states, hidden);
-                    let alike = crate::import::ai::envelope::alike_over_backdrop(&live, &plain, (layer, backdrop), &shared, &mut self.envelope_spent);
-                    if alike {
+                    let matches =
+                        crate::import::ai::envelope::alike_over_backdrop(&live, &plain, (layer, backdrop), &shared, &mut self.envelope_spent)
+                            && alike(&whole, &mut self.envelope_spent);
+                    if matches {
                         self.shadows_in_look.insert(object.id);
                     }
-                    alike
+                    matches
                 });
                 alike.then_some(ap)
             }
