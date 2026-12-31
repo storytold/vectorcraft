@@ -834,12 +834,12 @@ pub struct UiState {
     #[serde(skip)]
     pub context_locked: Option<(u64, Vec<vectorcraft_doc::NodeId>)>,
     /// What the last right-click on the canvas with the Intertwine tool arranges, with the
-    /// document's `uid`: the Intertwine group, the point and the object nearest to it where three
-    /// or more objects overlap ([`vectorcraft_tools::intertwine::menu_target`]). The context menu
+    /// document's `uid`: the Intertwine group, the place and the object nearest to the pointer where
+    /// three or more objects overlap ([`vectorcraft_tools::intertwine::menu_target`]). The context menu
     /// lists Bring to Front, Bring Forward, Send Backward and Send to Back for that object while it
     /// is open. Not saved.
     #[serde(skip)]
-    pub context_intertwine: Option<(u64, vectorcraft_doc::NodeId, craft_geom::Point, vectorcraft_doc::NodeId)>,
+    pub context_intertwine: Option<(u64, vectorcraft_tools::intertwine::MenuTarget)>,
     /// What the last right-click on the canvas with the Artboard tool measured, for the context menu
     /// while it is open ([`crate::panels::artboards::MenuFacts`]). Not saved.
     #[serde(skip)]

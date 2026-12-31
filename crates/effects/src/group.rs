@@ -5330,6 +5330,19 @@ pub(crate) fn evaluate_live_container(doc: Option<&Document>, n: &Node) -> Optio
     evaluated_container(doc, n, None, draws, false, false).map(|(art, _)| art)
 }
 
+/// How the geometry effects of `n`, a group or layer, or a plain group that stands for a live object with
+/// `live`, moved its members when they are evaluated as the canvas draws them ([`evaluate_container`],
+/// [`evaluate_live_container`]). `None` when `n` has no such effects.
+pub(crate) fn container_carry(doc: Option<&Document>, n: &Node, live: bool) -> Option<crate::Carry> {
+    let evaluated = if live {
+        let _refused = RefusedScope::enter_drawing(doc);
+        evaluated_container(doc, n, None, |_| false, false, false)
+    } else {
+        evaluate_container_carrying(doc, n, None, |_| false, false, false)
+    };
+    evaluated.map(|(_, carry)| carry)
+}
+
 /// How many of `shapes` the fill or stroke `i` paints. A fill with [`CLOSED_PARTS`] paints `closed` of
 /// them when that is known.
 fn painted_shapes(i: &AppearanceItem, shapes: &OwnPaintShapes, closed: Option<usize>) -> usize {
