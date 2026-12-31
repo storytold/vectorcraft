@@ -1583,25 +1583,34 @@ impl RepeaterSymbols {
 /// Calls `found` with `n` and its symbol, when it is an instance, with `n` and each symbol that it shows
 /// inline, when it is type, and with those of each instance and type in it that is not at 0% opacity and
 /// that an export of `layers` writes, a hidden one included. What the art of those symbols shows is left
-/// out. `in_blend`: `n` is in a blend, whose steps can show members that are hidden or at 0% opacity.
+/// out, and so are the inline graphics of type in a clipping path that only clips. `in_blend`: `n` is in a
+/// blend, whose steps can show members that are hidden or at 0% opacity.
 fn shown_instances(n: &Node, in_blend: bool, layers: WrittenLayers, found: &mut dyn FnMut(&Node, &str)) {
     instances_in(n, in_blend, false, layers, found);
 }
 
 /// [`shown_instances`], with `clear` also those that are at 0% opacity or in an object that is.
 fn instances_in(n: &Node, in_blend: bool, clear: bool, layers: WrittenLayers, found: &mut dyn FnMut(&Node, &str)) {
+    instances_drawn(n, (in_blend, false), clear, layers, found);
+}
+
+/// [`instances_in`] for `n`, which with `only_clips` is in a clipping path that only clips.
+fn instances_drawn(n: &Node, (in_blend, only_clips): (bool, bool), clear: bool, layers: WrittenLayers, found: &mut dyn FnMut(&Node, &str)) {
     if n.opacity <= 0.0 && !in_blend && !clear {
         return;
     }
-    graphics::inline_symbols(n).for_each(|symbol| found(n, symbol));
+    if !only_clips {
+        graphics::inline_symbols(n).for_each(|symbol| found(n, symbol));
+    }
     let blend = shows_hidden_members(n, in_blend);
     let members = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => return found(n, symbol),
         NodeKind::Repeat(r) => r.repeated(),
         _ => n.children().map_or(&[][..], Vec::as_slice),
     };
-    for c in members.iter().filter(|c| blend || !layers.leave_out(c)) {
-        instances_in(c, blend, clear, layers, found);
+    let clip = n.unpainted_clip_index();
+    for (at, c) in members.iter().enumerate().filter(|(_, c)| blend || !layers.leave_out(c)) {
+        instances_drawn(c, (blend, only_clips || clip == Some(at)), clear, layers, found);
     }
 }
 

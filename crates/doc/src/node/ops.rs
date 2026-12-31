@@ -1849,6 +1849,13 @@ impl Node {
         clipping_path_in(self.children()?)
     }
 
+    /// [`Self::clipping_path_index`] when that clipping path only clips: it paints no fill or stroke
+    /// ([`Self::paints_as_clip`]), so the inline graphics of its type do not draw.
+    pub fn unpainted_clip_index(&self) -> Option<usize> {
+        let at = self.clipping_path_index()?;
+        (!self.children()?.get(at)?.paints_as_clip()).then_some(at)
+    }
+
     /// This clip group's or clipping layer's clipping path ([`Self::clipping_path_index`]).
     pub fn clipping_path(&self) -> Option<&Arc<Node>> {
         self.children()?.get(self.clipping_path_index()?)

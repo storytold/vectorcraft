@@ -8211,6 +8211,28 @@ fn the_symbols_an_object_shows_include_the_inline_graphics_of_type() {
     assert_eq!(repeater_symbols(&d, WrittenLayers::default()).shown, HashSet::from(["Copies", "Outer", "Typed"].map(String::from)));
 }
 
+/// Type as a clipping path draws its inline graphics only when its characters have a paint, so a symbol with
+/// such type shows the distorted Repeater of the graphic only then.
+#[test]
+fn the_symbols_an_object_shows_leave_out_the_inline_graphics_of_type_that_only_clips() {
+    for painted in [true, false] {
+        let mut clip = showing_inline(811, vec![vectorcraft_doc::InlineArt::new("Copies")]);
+        let NodeKind::Text(text) = &mut clip.kind else { panic!("expected type") };
+        for run in &mut text.runs {
+            run.style.fill = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+        }
+        let mut group = Node::group(NodeId(820), vec![Arc::new(clip), Arc::new(shows("Member"))]);
+        group.set_clips(true);
+        let mut names = vec![];
+        shown_instances(&group, false, WrittenLayers::default(), &mut |_, name| names.push(name.to_owned()));
+        assert_eq!(names, if painted { vec!["Copies", "Member"] } else { vec!["Member"] }, "painted: {painted}");
+
+        let mut d = doc_with_copies();
+        d.symbols.push(symbol("Clipped", group));
+        assert_eq!(repeater_symbols(&d, WrittenLayers::default()).shown.contains("Clipped"), painted, "painted: {painted}");
+    }
+}
+
 /// The Repeaters of an instance with an effect in perspective, or with one on its fill or stroke, take from
 /// the objects of the export too. With room for one instance, the second one stays as it is and is counted
 /// for the warning.

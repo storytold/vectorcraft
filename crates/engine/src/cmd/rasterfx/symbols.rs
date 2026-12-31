@@ -81,9 +81,12 @@ impl StagedSymbols {
         holds_stage(n) || self.shows_moving(n)
     }
 
-    /// Does type in `n` show a symbol inline whose art holds an image that moves?
+    /// Does type in `n` show a symbol inline whose art holds an image that moves? Type in a clipping path of
+    /// `n` that only clips draws no graphics and does not count.
     pub fn shows_moving_inline(&self, n: &Node) -> bool {
-        effects::inline_symbols(n).any(|symbol| self.moves(symbol)) || n.children().is_some_and(|ch| ch.iter().any(|c| self.shows_moving_inline(c)))
+        let clip = n.unpainted_clip_index();
+        effects::inline_symbols(n).any(|symbol| self.moves(symbol))
+            || n.children().is_some_and(|ch| ch.iter().enumerate().any(|(at, c)| clip != Some(at) && self.shows_moving_inline(c)))
     }
 
     /// Is `n`, or an object inside it, an instance of a symbol whose art holds an image that moves, or type
@@ -99,7 +102,8 @@ impl StagedSymbols {
     /// members show? One whose own fills and strokes alone draw more than its members does not count: they paint
     /// nothing for a symbol instance.
     pub fn reshapes_nested(&self, n: &Node) -> bool {
-        reshapes_art(n) && n.children().is_some_and(|ch| ch.iter().any(|c| self.shows_drawn_moving(c)))
+        let clip = n.unpainted_clip_index();
+        reshapes_art(n) && n.children().is_some_and(|ch| ch.iter().enumerate().any(|(at, c)| self.shows_drawn_moving(c, clip == Some(at))))
     }
 
     /// Group `n` as [`effects::drawn_container_before_raster`] makes it, with the instances of symbols whose art
@@ -147,13 +151,14 @@ impl StagedSymbols {
     }
 
     /// Does `n` draw an instance of a symbol whose art holds an image that moves, or show one inline in type?
+    /// `only_clips`: `n` is a clipping path that only clips.
     /// The effects of a group do not reshape the symbols in the opacity masks of its members.
-    fn shows_drawn_moving(&self, n: &Node) -> bool {
+    fn shows_drawn_moving(&self, n: &Node, only_clips: bool) -> bool {
         if self.moving.is_empty() {
             return false;
         }
         let mut shown = vec![];
-        shown_symbols(n, (false, false), false, &mut shown);
+        drawn_symbols(n, (false, false, only_clips), false, &mut shown);
         shown.iter().any(|symbol| self.moves(symbol))
     }
 
@@ -315,20 +320,31 @@ fn with_symbols_around(shown_by: &BTreeMap<&str, BTreeSet<&str>>, names: BTreeSe
 
 /// Add to `found` the symbols that `n`, art of a symbol, shows, inline in type too. A blend can show its
 /// hidden members, so all objects in live art count. `in_live`: `n` is in live art. `root`: it is the whole
-/// art. `masks`: the art of opacity masks counts too.
+/// art. `masks`: the art of opacity masks counts too. Type in a clipping path that only clips draws no inline
+/// graphics, so those do not count.
 fn shown_symbols<'a>(n: &'a Node, (in_live, root): (bool, bool), masks: bool, found: &mut Vec<&'a str>) {
+    drawn_symbols(n, (in_live, root, false), masks, found);
+}
+
+/// [`shown_symbols`] of `n`, which with `only_clips` is in a clipping path that only clips.
+fn drawn_symbols<'a>(n: &'a Node, (in_live, root, only_clips): (bool, bool, bool), masks: bool, found: &mut Vec<&'a str>) {
     if !in_live && !drawn(n, root) {
         return;
     }
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
         found.push(symbol);
     }
-    found.extend(effects::inline_symbols(n));
+    if !only_clips {
+        found.extend(effects::inline_symbols(n));
+    }
     if masks && let Some(art) = mask_art(n) {
         shown_symbols(art, (false, true), masks, found);
     }
     let in_live = in_live || vectorcraft_doc::live::is_live(n);
-    n.children().into_iter().flatten().for_each(|c| shown_symbols(c, (in_live, false), masks, found));
+    let clip = n.unpainted_clip_index();
+    for (at, c) in n.children().into_iter().flatten().enumerate() {
+        drawn_symbols(c, (in_live, false, only_clips || clip == Some(at)), masks, found);
+    }
 }
 
 /// Is `holds` true for a member of `n` that staging looks at ([`drawn`])? The steps of a blend can show hidden

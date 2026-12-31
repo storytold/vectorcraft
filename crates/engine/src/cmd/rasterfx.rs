@@ -6057,6 +6057,36 @@ mod tests {
         }
     }
 
+    /// A group with Offset Path reshapes the image in an inline graphic of its clipping type only when the type
+    /// has a paint: type that only clips draws no graphics, in the art of a symbol too.
+    #[test]
+    fn a_group_reshapes_no_inline_graphic_of_type_that_only_clips() {
+        use std::sync::Arc;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Effect, Node, Symbol};
+
+        for painted in [true, false] {
+            let mut doc = offset_group_in_a_symbol();
+            let mut clip = type_showing(&mut doc, "S");
+            let NodeKind::Text(text) = &mut clip.kind else { panic!("expected type") };
+            for run in &mut text.runs {
+                run.style.fill = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+            }
+            let mut clipped = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
+            clipped.set_clips(true);
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clipped.clone())]);
+            for n in [&mut clipped, &mut group] {
+                n.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+            }
+            doc.symbols.push(Symbol { dynamic: false, name: "Around".into(), art: Arc::new(group.clone()) });
+
+            let symbols = super::StagedSymbols::of(&doc, &Default::default());
+            assert_eq!([symbols.moves("S"), symbols.moves("Around")], [true, painted], "painted: {painted}");
+            let found = [symbols.reshapes_nested(&group), symbols.reshapes_nested(&clipped), symbols.shows_moving_inline(&group)];
+            assert_eq!(found, [painted; 3], "painted: {painted}");
+        }
+    }
+
     /// Past the image limit, an inline graphic keeps showing its symbol, and the fallback is recorded.
     #[test]
     fn an_inline_graphic_past_the_image_limit_shows_its_symbol() {
