@@ -27268,13 +27268,14 @@ In the app, `file.print` with no params opens the Print dialog, and with params 
 (`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.
 On the desktop, a printer job is composed and sent in the background: the reply is `{background: true, printed: false, printer, status}`,
 the job prints the document as it was when the command ran, and the status line shows its warnings or the error that stopped it.
-On the web, a print job returns `printed: false` and `dialogPending: true`. Once the job loads, the app asks the
-browser to open its print dialog. The person can pick a printer or cancel there. The web app refuses a printer name for a print job.
+On the web, the app composes the print job before replying. A composition error, such as a `tileRange` past the last tile,
+is returned as the command's error. A successful reply has `printed: false` and `dialogPending: true`. Once the job loads,
+the app asks the browser to open its print dialog. The person can pick a printer or cancel there. The web app refuses a printer name.
 The status line shows an error when the browser reports one.
-Linked files are read while the job is composed, so leave them in place until the status line reports the job.
-Settings that can't print, such as a printer profile or an artboard that isn't there, are the command's error. What takes laying out
-the art, the tiles or the copies per sheet to find, such as a `tileRange` past the last tile or a job with nothing to print, shows in the status line. With `maxPages`, or while an action records,
-the job is composed before the reply, which then has `pages`, `bytes` and `warnings`. A job saved to a file is composed before the reply too.
+The app reads linked files during composition. For a desktop background job, leave them in place until the status line reports the job.
+Invalid settings, such as a missing printer profile or artboard, cause a command error. For desktop background jobs, errors
+found during composition, such as a job with nothing to print, appear in the status line. With `maxPages` or while an action
+records, the app composes the job before replying with `pages`, `bytes` and `warnings`. The app also composes a job saved to a file before replying.
 `paper` names the printer
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
 `media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is

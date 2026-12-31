@@ -166,6 +166,11 @@ mod tests {
         let refused = s.keep("one-more.png", &[0]).unwrap_err();
         assert!(refused.contains("one-more.png"), "{refused}");
         assert_eq!(s.list().count(), MAX_UNREAD);
+        s.keep("f1.png", &[0]).unwrap();
+        assert_eq!(s.list().count(), MAX_UNREAD);
+        assert!(s.keep("f1.png", &[1]).is_err());
+        assert_eq!(s.list().count(), MAX_UNREAD);
+        assert_eq!(s.list().find(|&(name, _, _)| name == "f1.png"), Some(("f1.png", 1, false)));
         assert_eq!(s.read("f0.png"), Some(&[0][..]));
         s.keep("one-more.png", &[0]).unwrap();
 
