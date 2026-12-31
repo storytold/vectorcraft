@@ -15,6 +15,39 @@ fn rotation_is_hidden_while_the_hex_grid_matches_its_shape() {
     }
 }
 
+/// A row that the other options turn off is dimmed, and the option that turns it on is the one the panel names.
+#[test]
+fn a_row_is_dimmed_while_the_other_options_turn_it_off() {
+    let points = LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0);
+    for (key, change, on) in [
+        ("scaleMin", json!({}), false),
+        ("scaleMin", json!({ "scaling": "backdropContent" }), true),
+        ("scaleMax", json!({}), false),
+        ("scaleMax", json!({ "scaling": "backdropContent" }), true),
+        ("toneRotation", json!({}), false),
+        ("toneRotation", json!({ "rotateByTone": true }), true),
+        ("resizeChangesCount", json!({}), true),
+        ("resizeChangesCount", json!({ "templateAreas": 1 }), false),
+        ("angle", json!({}), true),
+        ("angle", json!({ "geometry": "alongPath" }), false),
+        ("angle", json!({ "geometry": "alongPath", "pathOptions": { "shape": "ellipse" } }), true),
+        ("angle", json!({ "geometry": "spiral" }), true),
+        ("copyRotation", json!({ "geometry": "alongPath" }), true),
+    ] {
+        let mut values = json!({
+            "geometry": "grid", "hexGrid": "none", "pathOptions": { "shape": "default" }, "templateAreas": 0, "resizeChangesCount": false,
+            "scaling": "none", "scaleMin": 20.0, "scaleMax": 100.0, "rotateByTone": false, "toneRotation": 45.0, "angle": 0.0, "copyRotation": 0.0,
+        });
+        let values = values.as_object_mut().unwrap();
+        values.extend(change.as_object().unwrap().clone());
+        let rows = fields(values, points);
+        let row = rows.iter().find(|row| row.key == key).unwrap();
+        let shown = opening(&rows, values);
+        assert!(row.visible(&shown), "{key} {change}");
+        assert_eq!(row.enabled(&shown), on, "{key} {change}");
+    }
+}
+
 #[test]
 fn grid_options_are_offered_only_for_the_grid_layout() {
     let mut row = json!({
