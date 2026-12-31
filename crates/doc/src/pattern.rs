@@ -2970,6 +2970,15 @@ fn overlap_member_bounds(clip: &Arc<Node>, m: Affine, count: &NestedCount, blank
     }
 }
 
+/// The box of `node` by which a Repeat without a hex grid lays out the copies of its source: type has its
+/// layout box, symbol instances are squares, and [`crate::NodeExtras::layout_box`] stands for the art that has
+/// one. The nested Repeats that fit symbol art measure the art of the symbols of `doc`.
+pub fn repeat_source_box(node: &Arc<Node>, doc: &Document) -> Option<Rect> {
+    let symbols = doc.symbol_boxes();
+    let count = NestedCount::new(None).with_template_symbols(Some(&symbols));
+    measured_node_bounds(node, Affine::IDENTITY, &count, None, &Cell::new(false))
+}
+
 /// The bounds of source art in `m`: with `symbol_art`, symbol instances are measured by the art of
 /// their symbols, otherwise by the square that stands for a symbol.
 fn source_node_bounds(n: &Arc<Node>, m: Affine, symbol_art: bool, count: &NestedCount, interrupted: &Cell<bool>) -> Option<Rect> {

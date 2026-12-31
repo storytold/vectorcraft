@@ -2499,10 +2499,55 @@ fn simulated_character_outlines_keep_the_art_of_a_projected_solid_flat() {
 
 /// A Repeat lays out its copies by the layout box of type and by the square that stands for a symbol
 /// instance. Print gives it the letters and the symbol art, and the copies stay where they are on the canvas,
-/// on the page and in a symbol, also when the source is in a group.
+/// on the page and in a symbol, also when the source is in a group, a blend or a clip group, when the fill of
+/// a group around it becomes art, and when type already has a layout box. A Radial Repeat places its copies by
+/// the middle of that box.
 #[test]
 fn simulated_character_outlines_keep_the_copies_of_a_repeat_in_place() {
-    use vectorcraft_doc::RepeatSpec;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatSpec};
+    use vectorcraft_render::effects::has_own_paint;
+
+    /// An instance of a symbol of `glyph` and a square beside it.
+    fn chip_instance(doc: &mut Document, glyph: Node) -> Node {
+        let chip = patch(doc, "Repeated chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(chip)]);
+        define(doc, "Chip", art);
+        instance(doc, "Chip instance", "Chip", Affine::IDENTITY)
+    }
+    fn repeated(doc: &mut Document, source: &str) -> Node {
+        let mut glyph = text(doc, true, &[]);
+        match source {
+            "type" => glyph,
+            "type with a layout box" => {
+                glyph.extras_mut().layout_box = Some(Rect::new(0.0, 0.0, 30.0, 40.0));
+                glyph
+            }
+            "symbol" | "symbol in a Radial Repeat" => chip_instance(doc, glyph),
+            "symbol in a group" => {
+                let placed = chip_instance(doc, glyph);
+                let beside = patch(doc, "Beside", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
+                Node::group(doc.alloc_id(), vec![Arc::new(placed), Arc::new(beside)])
+            }
+            "symbol in a filled group" => {
+                // The pieces of type with Crop Marks share ids, so the group's fill becomes art first.
+                let marked = crop_marked_text(doc, true);
+                let placed = chip_instance(doc, marked);
+                let mut beside = patch(doc, "Beside", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
+                beside.extras_mut().layout_box = Some(Rect::new(0.0, 0.0, 12.0, 40.0));
+                let mut group = Node::group(doc.alloc_id(), vec![Arc::new(beside), Arc::new(placed)]);
+                group.appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+                group
+            }
+            "blend" => {
+                let mut end = text(doc, true, &[]);
+                end.transform(Affine::translate((60.0, 0.0)), false);
+                let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+                Node::new(doc.alloc_id(), NodeKind::Blend { children: vec![Arc::new(glyph), Arc::new(end)], spec })
+            }
+            "clip group" => stroked_type_clip(doc, &Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))),
+            _ => panic!("no source {source}"),
+        }
+    }
 
     fn repeat_in(node: &Node) -> RepeatSpec {
         let mut found = None;
@@ -2513,27 +2558,34 @@ fn simulated_character_outlines_keep_the_copies_of_a_repeat_in_place() {
         });
         found.expect("the Repeat stays live")
     }
-    for source in ["type", "symbol", "symbol in a group"] {
+    let sources = [
+        "type",
+        "type with a layout box",
+        "symbol",
+        "symbol in a Radial Repeat",
+        "symbol in a group",
+        "symbol in a filled group",
+        "blend",
+        "clip group",
+    ];
+    for source in sources {
         for in_symbol in [false, true] {
             let case = format!("{source}, in a symbol: {in_symbol}");
             let mut doc = Document::new(300.0, 100.0);
-            let mut repeated = text(&mut doc, true, &[]);
-            if source != "type" {
-                let chip = patch(&mut doc, "Repeated chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
-                let art = Node::group(doc.alloc_id(), vec![Arc::new(repeated), Arc::new(chip)]);
-                define(&mut doc, "Chip", art);
-                repeated = instance(&mut doc, "Chip instance", "Chip", Affine::IDENTITY);
-            }
-            if source == "symbol in a group" {
-                let beside = patch(&mut doc, "Beside", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
-                repeated = Node::group(doc.alloc_id(), vec![Arc::new(repeated), Arc::new(beside)]);
-            }
-            let before = Arc::new(repeated);
-            let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![before.clone()], 5.0, 7.0)));
+            let before = Arc::new(repeated(&mut doc, source));
+            let spec = if source == "symbol in a Radial Repeat" {
+                RepeatSpec::radial(vec![before.clone()], 9, None)
+            } else {
+                RepeatSpec::grid(vec![before.clone()], 5.0, 7.0)
+            };
+            let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
             let shown = repeat_in(&repeat).transforms(Some(&doc));
             assert_eq!(shown.len(), 9, "{case}");
             if in_symbol {
-                define(&mut doc, "Artwork", repeat);
+                // A separate overprinting text object makes the containing instance enter the outline pass.
+                let companion = text(&mut doc, true, &[]);
+                let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(repeat)]);
+                define(&mut doc, "Artwork", art);
                 let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
                 insert(&mut doc, placed);
             } else {
@@ -2544,6 +2596,9 @@ fn simulated_character_outlines_keep_the_copies_of_a_repeat_in_place() {
             let printed = repeat_in(&doc.layers[0]);
             let art = &printed.repeated()[0];
             assert_ne!(art.geometric_bounds(), before.geometric_bounds(), "{case}: the art has another box");
+            if source == "symbol in a filled group" && !in_symbol {
+                assert!(has_own_paint(&before) && !has_own_paint(art), "{case}: the fill of the group is art");
+            }
             let copies = printed.transforms(Some(&doc));
             assert_eq!(copies.len(), shown.len(), "{case}");
             for (copy, canvas) in copies.iter().zip(&shown) {
