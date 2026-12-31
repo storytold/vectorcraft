@@ -145,6 +145,11 @@ impl SettingsFiles for ReadTexts {
         DiskFiles.move_aside(path)
     }
 
+    // The trait's own version moves the damaged file away first, so a write that fails would leave no file.
+    fn replace_damaged(&self, path: &Path, text: &str) -> io::Result<PathBuf> {
+        DiskFiles.replace_damaged(path, text)
+    }
+
     fn write_backup(&self, path: &Path, text: &str) -> io::Result<()> {
         DiskFiles.write_backup(path, text)
     }
