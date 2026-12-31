@@ -273,6 +273,7 @@ fn a_toolbar_button_runs_its_script_and_stays_while_the_file_is_away() {
         rows.iter().any(|row| match row {
             Row::Item(index, _) => *index == at,
             Row::Menu(_, children) => holds(children, at),
+            Row::Divider | Row::Heading(_) => false,
         })
     }
 
