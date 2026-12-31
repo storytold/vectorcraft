@@ -1537,6 +1537,8 @@ fn route_gate_changed(
 /// `joined-values`, `default-extras`, `letter-paper` and `bare-decoder` read the code that ships as well.
 /// A `short-limit` hit also counts if the local or the constant that it reads got a shorter time, or if
 /// the test starts to need the outcome.
+/// An `unlisted-param` or `missing-param` hit also counts if an import gave the name of a function that runs
+/// commands to one that needs them to succeed.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
@@ -1581,6 +1583,8 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::UnmarkedClipPaint
             | Rule::LostSymbolSize
             | Rule::ShortLimit
+            | Rule::UnlistedParam
+            | Rule::MissingParam
     )
 }
 
@@ -1878,8 +1882,10 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     } else {
         command_params::Known::default()
     };
-    // `short-limit` also reads what the other files of the crate declare.
-    let reads_file = |hit: &Hit| (counts_unchanged(hit) && hit.rule != Rule::ShortLimit) || hit.rule == Rule::NeverRun;
+    // `short-limit` also reads what the other files of the crate declare, and the rules about parameters what
+    // the commands and the functions of other files do.
+    let reads_others = |hit: &Hit| matches!(hit.rule, Rule::ShortLimit | Rule::UnlistedParam | Rule::MissingParam);
+    let reads_file = |hit: &Hit| (counts_unchanged(hit) && !reads_others(hit)) || hit.rule == Rule::NeverRun;
     let base_ctx = if asked.iter().all(|(_, hit)| reads_file(hit)) {
         base_ctx
     } else {
