@@ -78,7 +78,7 @@ impl Node {
             NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()) || characters_overprint(t),
             _ => false,
         };
-        by_kind || brushed_strokes(self).any(|s| s.opacity >= 1.0 || s.overprint)
+        by_kind || open_brushed_strokes(self).next().is_some() || brushed_strokes(self).any(|s| s.overprint)
     }
 }
 
@@ -101,24 +101,29 @@ fn characters_overprint(t: &TextObject) -> bool {
 
 /// The strokes of `n`, those of its type path included, whose brush art is drawn straight onto the
 /// art below. A stroke that is translucent or has a blend mode draws its brush art in an isolated
-/// group, and counts by its own blend mode.
+/// group, and counts by its own blend mode. A translucent stroke of a group or layer counts over several
+/// shapes ([`Node::painted_member_shapes`]): it is a translucent group of opaque strokes there, which does
+/// not isolate their brush art.
 fn open_brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
-    brushed_strokes(n).filter(|s| s.opacity >= 1.0)
+    brushed_strokes(n).filter(move |s| s.opacity >= 1.0 || (n.paints_member_shapes() && s.opacity > 0.0 && n.painted_member_shapes() > 1))
 }
 
 /// The visible strokes of `n`, those of its type path included, with a brush and without a blend mode.
-/// The strokes of a group or layer are left out, as in [`Node::blends_through_with`].
+/// Those of a group or layer are left out when it has no shape to paint
+/// ([`Node::painted_member_shapes`]). Containers other than groups, layers and compound paths do not draw
+/// their strokes ([`Node::blends_through_with`]).
 fn brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
-    let members = n.is_container() && !matches!(n.kind, NodeKind::Compound { .. });
+    let members = n.is_container() && !n.paints_member_shapes() && !matches!(n.kind, NodeKind::Compound { .. });
     let type_path = match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref(),
         _ => None,
     };
     let items = n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items));
-    items.filter(move |_| !members).filter_map(|i| match i {
+    let strokes = items.filter(move |_| !members).filter_map(|i| match i {
         AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && s.blend == BlendMode::Normal => Some(s),
         _ => None,
-    })
+    });
+    strokes.filter(move |_| !n.paints_member_shapes() || n.painted_member_shapes() > 0)
 }
 
 /// The brush that `s` draws with.
@@ -581,8 +586,9 @@ mod tests {
         }
     }
 
-    /// An override that adds a blend mode, or paints a fill that has one, makes the instance blend
-    /// through. One on an object of a group that isolates or is hidden does not.
+    /// An override that adds a blend mode, or paints a fill or stroke that has one, makes the instance
+    /// blend through, also on the stroke of a group that has a shape to paint. One on an object of a group
+    /// that isolates or is hidden does not.
     #[test]
     fn overrides_can_make_an_instance_blend_through() {
         let mut d = Document::new(100.0, 100.0);
@@ -594,10 +600,19 @@ mod tests {
         isolated.isolate = true;
         let mut hidden = group(&mut d, vec![plain.clone()]);
         hidden.visible = false;
-        symbol(&mut d, "S", vec![plain, unpainted, isolated, hidden]);
+        let mark = instance(&mut d, "Mark");
+        let [stroked, empty] = [plain.clone(), mark].map(|member| {
+            let mut n = group(&mut d, vec![member]);
+            let stroke = StrokeLayer { blend: BlendMode::Multiply, ..StrokeLayer::new(Paint::None, 0.0) };
+            n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }.into();
+            n
+        });
+        symbol(&mut d, "S", vec![plain.clone(), unpainted, isolated, hidden, stroked, empty]);
+        symbol(&mut d, "Mark", vec![plain]);
 
         let blend = |path: Vec<u32>, blend| SymbolOverride { path, blend: Some(blend), ..Default::default() };
         let fill = |path: Vec<u32>, paint| SymbolOverride { path, fill: Some(paint), ..Default::default() };
+        let stroke = |path: Vec<u32>, paint| SymbolOverride { path, stroke: Some(paint), ..Default::default() };
         let red = Paint::solid(Color::rgb8(255, 0, 0));
         let cases = [
             ("a blend mode", blend(vec![0], BlendMode::Multiply), true),
@@ -610,7 +625,11 @@ mod tests {
             ("paint for a plain fill", fill(vec![0], red.clone()), false),
             ("paint for a fill that multiplies", fill(vec![1], red.clone()), true),
             ("no paint for that fill", fill(vec![1], Paint::None), false),
-            ("paint for one in the group that isolates", fill(vec![2, 1], red), false),
+            ("paint for one in the group that isolates", fill(vec![2, 1], red.clone()), false),
+            ("paint for a group's own stroke that multiplies", stroke(vec![4], red.clone()), true),
+            ("no paint for that stroke", stroke(vec![4], Paint::None), false),
+            ("a fill for that group", fill(vec![4], red.clone()), false),
+            ("paint for such a stroke of a group without a shape", stroke(vec![5], red), false),
         ];
         for (what, change, blends) in cases {
             let mut n = instance(&mut d, "S");
@@ -813,8 +832,7 @@ mod tests {
     }
 
     /// A translucent stroke draws its brush art in an isolated group, and a hidden one draws none.
-    /// The stroke of a group does not count, as its other paints do not, nor does the brush of a stroke
-    /// in brush art, which is drawn without it.
+    /// Neither does the brush of a stroke in brush art, which is drawn without it.
     #[test]
     fn brush_art_that_does_not_reach_the_art_below_does_not_count() {
         let mut d = Document::new(100.0, 100.0);
@@ -824,9 +842,6 @@ mod tests {
         let (mut translucent, mut hidden) = (line.clone(), line.clone());
         translucent.appearance.stroke_mut().unwrap().opacity = 0.5;
         hidden.appearance.stroke_mut().unwrap().visible = false;
-        let plain = square(&mut d, BlendMode::Normal);
-        let mut around = group(&mut d, vec![plain]);
-        around.appearance = line.appearance.clone();
         let missing = brushed(&mut d, "Missing");
         brush(&mut d, "Outer", "art", &line);
         let outer = brushed(&mut d, "Outer");
@@ -835,11 +850,104 @@ mod tests {
             ("opaque", line, true),
             ("translucent", translucent, false),
             ("hidden", hidden, false),
-            ("a group's stroke", around, false),
             ("no such brush", missing, false),
             ("a brush in brush art", outer, false),
         ] {
             assert_eq!(n.blends_through_in(&boxes), blends, "{what}");
+        }
+    }
+
+    /// A fill or stroke of a group or layer blends as its blend mode or its brush art does, also when it is
+    /// translucent. A group around it blends too, unless the first one isolates. One that is hidden, at no
+    /// opacity, without a paint or without a weight does not count, and neither does one on a blend, which
+    /// does not draw it.
+    #[test]
+    fn the_own_paint_of_a_group_blends_through() {
+        let mut d = Document::new(100.0, 100.0);
+        let art = square(&mut d, BlendMode::Multiply);
+        brush(&mut d, "Brush", "art", &art);
+        let plain = square(&mut d, BlendMode::Normal);
+        let members = || vec![Arc::new(plain.clone()), Arc::new(plain.clone())];
+        let mut layer = d.layers[0].kind.clone();
+        let NodeKind::Layer { children, .. } = &mut layer else { panic!("a layer") };
+        *children = members();
+        let kinds = [
+            ("a group", NodeKind::Group { children: members(), clip: false }, true),
+            ("a layer", layer, true),
+            ("a blend", NodeKind::Blend { children: members(), spec: Default::default() }, false),
+        ];
+        type Change = fn(&mut StrokeLayer);
+        let changes: [(&str, Change, bool); 6] = [
+            ("opaque", |_| {}, true),
+            ("translucent", |s| s.opacity = 0.5, true),
+            ("hidden", |s| s.visible = false, false),
+            ("at no opacity", |s| s.opacity = 0.0, false),
+            ("without a paint", |s| s.paint = Paint::None, false),
+            ("without a weight", |s| s.width = 0.0, false),
+        ];
+        for brushed in [false, true] {
+            for (container, kind, draws) in &kinds {
+                for (what, change, counts) in changes {
+                    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+                    if brushed {
+                        stroke.brush = Some("Brush".into());
+                    } else {
+                        stroke.blend = BlendMode::Multiply;
+                    }
+                    change(&mut stroke);
+                    // A brush that draws nothing for a stroke counts, which draws the same picture.
+                    let counts = counts || (brushed && matches!(what, "without a paint" | "without a weight"));
+                    let mut n = Node::new(d.alloc_id(), kind.clone());
+                    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }.into();
+                    let around = group(&mut d, vec![n.clone()]);
+                    let isolated = Node { isolate: true, ..n.clone() };
+                    let isolated = group(&mut d, vec![isolated]);
+                    let boxes = d.symbol_boxes();
+                    let found = [&n, &around, &isolated].map(|n| n.blends_through_in(&boxes));
+                    let blends = *draws && counts;
+                    assert_eq!(found, [blends, blends, false], "{container}, {what}, with a brush: {brushed}");
+                    assert_eq!(around.blends_through(), blends && !brushed, "{container}, {what}, without the document");
+                }
+            }
+        }
+    }
+
+    /// A group that holds only a symbol instance has no shape to paint, so its stroke does not count. A
+    /// translucent stroke over one shape draws its brush art in an isolated group, unless it overprints on a
+    /// print plate. An effect can make more shapes of that one.
+    #[test]
+    fn the_own_paint_of_a_group_counts_by_the_shapes_it_paints() {
+        let mut d = Document::new(100.0, 100.0);
+        let art = square(&mut d, BlendMode::Multiply);
+        brush(&mut d, "Brush", "art", &art);
+        let shown = square(&mut d, BlendMode::Normal);
+        d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(shown.clone()), dynamic: false });
+        let instance = instance(&mut d, "Mark");
+        let mut copied = shown.clone();
+        copied.appearance.effects = vec![crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": 2}), visible: true }];
+        let nested = group(&mut d, vec![shown.clone()]);
+        // Whether a blend mode, an opaque brushed stroke, a translucent one and a translucent one that
+        // overprints count on a print plate.
+        for (what, member, counts) in [
+            ("an instance", instance, [false, false, false, false]),
+            ("a square", shown, [true, true, false, true]),
+            ("a square in a group", nested, [true, true, false, true]),
+            ("a square with an effect", copied, [true, true, true, true]),
+        ] {
+            let mut n = group(&mut d, vec![member]);
+            let boxes = d.symbol_boxes().with_brush_plate(true);
+            let found = [(false, 1.0, false), (true, 1.0, false), (true, 0.5, false), (true, 0.5, true)].map(|(brushed, opacity, overprint)| {
+                let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+                (stroke.opacity, stroke.overprint) = (opacity, overprint);
+                if brushed {
+                    stroke.brush = Some("Brush".into());
+                } else {
+                    stroke.blend = BlendMode::Multiply;
+                }
+                n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }.into();
+                n.blends_through_in(&boxes)
+            });
+            assert_eq!(found, counts, "{what}");
         }
     }
 
