@@ -11,9 +11,9 @@
 
 use serde_json::{Value, json};
 
+use crate::Document;
 use crate::random_transform::number;
 use crate::style_libs::StyleLibrary;
-use crate::Document;
 
 /// The effect's id.
 pub const PUCKER_BLOAT: &str = "distort.puckerBloat";
