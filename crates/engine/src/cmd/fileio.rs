@@ -147,7 +147,9 @@ pub use load::{
 };
 pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
-pub(crate) use load::{PSD_KEEP_SPOTS, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
+pub(crate) use load::{
+    PSD_KEEP_SPOTS, PSD_LAYERS_UNREAD, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image,
+};
 pub(crate) use load::{image_to_place, listed_losses, page_to_place, psd_image, recognized};
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
 pub use losses::{FileLosses, LossySource, MAX_ACKNOWLEDGED, MAX_OTHER_FILES, OtherLosses, check_acknowledge_loss};
@@ -161,6 +163,7 @@ pub(crate) use mesh3d::{
 pub use naming::{NameParts as FileNameParts, parse_date as parse_file_date, render as render_file_name, uses_clock as screen_name_uses_clock};
 #[cfg(test)]
 pub(crate) use native::preview_png;
+pub(super) use native::save_attachment;
 pub(crate) use native::small_preview_png;
 pub use native::with_compression_pref;
 pub(crate) use pdfimport::opened_page_document;

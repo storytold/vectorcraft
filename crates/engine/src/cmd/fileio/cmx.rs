@@ -8,12 +8,13 @@
 
 use craft_cdr::Limits;
 use craft_cdr::model as cd;
-use craft_geom::{BezPath, FillRule, Point};
+use craft_geom::{BezPath, FillRule, Point, Rect};
 use kurbo::PathEl;
 use serde_json::Value;
+use std::sync::Arc;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint, Swatch};
-use vectorcraft_doc::{Document, LineCap, LineJoin, StrokeLayer};
+use vectorcraft_doc::{Document, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes};
 use vectorcraft_metafile::Painted;
 
 use super::super::{Result, bad};
@@ -40,6 +41,7 @@ const DASH_OFFSETS: &str = "dash offsets are left out: dashes start at the start
 const ALIGNED_DASHES: &str = "dashes aligned to corners and path ends are written as plain dashes";
 const MITER_LIMITS: &str = "miter limits are left out: mitered corners open again with a miter limit of 10";
 const OPENS_IN_PART: &str = "the file has more pages, layers, objects or points than VectorCraft can open here, or art too far from its first page, so parts of it are left out when it is opened again";
+const GROUPS: &str = "groups are not kept in CMX files: their objects were written one by one";
 const PAGES_RESIZED: &str = "the file has a page with a side shorter than 1 pt or longer than 163,830 pt, which VectorCraft opens again with that side 1 pt or 163,830 pt long";
 
 /// Encode `doc` as CMX: one file with a page for the chosen artboard (default the first), or with
@@ -77,12 +79,16 @@ fn encode_checked(
             warnings.push(w.to_string());
         }
     };
+    let symbols = doc.symbol_boxes();
     let mut pages = Vec::with_capacity(rects.len());
     for r in &rects {
         let art = vectorcraft_metafile::painted_layers(doc, *r).map_err(|e| bad(C, e))?;
         art.warnings.iter().for_each(|w| note(w));
         if art.images {
             note(IMAGES);
+        }
+        if has_group_over(&doc.layers, &symbols, r.abs()) {
+            note(GROUPS);
         }
         // The file has no clipping the reader reads, so art is not cut at the page's edge.
         let edge = r.abs().inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE);
@@ -156,6 +162,42 @@ fn encode_checked(
     enc.areas = Some(rects);
     enc.held = super::HeldArt { hidden: super::HiddenArtwork::Omitted, masks: false, tiles: false, non_printing: true };
     Ok(enc)
+}
+
+/// Does `n` contribute art to the CMX page?
+fn draws_over(n: &Node, symbols: &SymbolBoxes<'_>, page: Rect) -> bool {
+    if !is_written(n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
+            (!clip || reaches(n, symbols, page)) && children.iter().any(|c| draws_over(c, symbols, page))
+        }
+        NodeKind::Image(_) => false,
+        _ => reaches(n, symbols, page),
+    }
+}
+
+/// Does the box of what `n` draws, a clip group's as its clipping path cuts it, touch `page`?
+fn reaches(n: &Node, symbols: &SymbolBoxes<'_>, page: Rect) -> bool {
+    n.visual_bounds_with(symbols).is_some_and(|b| b.x0 <= page.x1 && page.x0 <= b.x1 && b.y0 <= page.y1 && page.y0 <= b.y1)
+}
+
+/// Is `n` art that a page can hold: visible, not at 0% opacity, and neither a guide nor a template?
+fn is_written(n: &Node) -> bool {
+    n.visible && n.opacity > 0.0 && !n.is_guide() && !n.is_template()
+}
+
+/// Do `nodes` hold a group with art over `page`? A clip group is counted only for the groups in it: the
+/// warning about clipping masks names it.
+fn has_group_over(nodes: &[Arc<Node>], symbols: &SymbolBoxes<'_>, page: Rect) -> bool {
+    nodes.iter().filter(|n| is_written(n)).any(|n| match &n.kind {
+        NodeKind::Group { clip: false, .. } => draws_over(n, symbols, page),
+        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
+            (!clip || reaches(n, symbols, page)) && has_group_over(children, symbols, page)
+        }
+        _ => false,
+    })
 }
 
 /// A page's placement: document space (y down) to the page's coordinates (from its center, y up).

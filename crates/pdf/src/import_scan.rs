@@ -591,10 +591,11 @@ struct MaskReading<'p> {
     resources: Resources<'p>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct TilingPaint<'p> {
-    stream: Rc<Stream<'p>>,
+    stream: Option<Rc<Stream<'p>>>,
     depth: u32,
+    external: bool,
 }
 
 #[derive(Clone, Default)]
@@ -602,12 +603,13 @@ struct ImageState<'p> {
     font: Option<u128>,
     mask: Option<MaskSelection>,
     text_mode: i64,
-    tiling: [Option<TilingPaint<'p>>; 2],
+    tiling: [TilingPaint<'p>; 2],
 }
 
 #[derive(Clone, Copy)]
 enum MaskSelection {
     Tracked { index: usize, depth: u32 },
+    External,
     Untracked,
 }
 
@@ -701,6 +703,8 @@ pub(crate) struct Scan<'p> {
     pub(crate) unbound_type3_mixed_images: bool,
     /// An Indexed color space is incomplete, possibly preventing any image callback.
     pub incomplete_indexed_images: bool,
+    /// Imported artwork uses a stream whose data is in another file.
+    pub external_data: bool,
     /// Images require transfer-aware decoding on this page.
     pub has_transfer_images: bool,
     /// The colorant names of the Separation and DeviceN spaces the page sets (`cs`, `CS`), and of
@@ -2307,31 +2311,47 @@ impl<'p> Walker<'_, 'p> {
         self.ink_of(&res.get_color_space(name)?)
     }
 
+    /// Select the interpreter's pattern and record an external tiling stream it skipped.
+    fn pattern(name: &Name<'_>, res: &Resources<'p>) -> (Option<Object<'p>>, bool) {
+        let external = std::iter::successors(Some(res), |r| r.parent())
+            .find_map(|r| {
+                if r.patterns.get::<Object<'_>>(&**name).is_some() {
+                    return Some(false);
+                }
+                r.patterns.get::<Dict<'_>>(&**name).filter(|d| d.get::<u8>(b"PatternType") == Some(1) && d.contains_key(b"F")).map(|_| true)
+            })
+            .unwrap_or(false);
+        (res.get_pattern(name), external)
+    }
+
     /// A paint selection changes one side of the graphics state. Shading dictionaries
     /// are returned for the page ink scan, and tiling streams are kept until paint.
-    fn pattern_selection(op: &TypedInstruction<'_, '_>, res: &Resources<'p>) -> Option<(bool, Option<Object<'p>>)> {
-        Some(match op {
-            TypedInstruction::NonStrokeColorNamed(c) => (false, c.1.and_then(|name| res.get_pattern(name))),
-            TypedInstruction::StrokeColorNamed(c) => (true, c.1.and_then(|name| res.get_pattern(name))),
+    fn pattern_selection(op: &TypedInstruction<'_, '_>, res: &Resources<'p>) -> Option<(bool, Option<Object<'p>>, bool)> {
+        let (stroke, name) = match op {
+            TypedInstruction::NonStrokeColorNamed(c) => (false, c.1),
+            TypedInstruction::StrokeColorNamed(c) => (true, c.1),
             TypedInstruction::ColorSpaceNonStroke(cs) if !is_pattern_space(cs.0, res) => (false, None),
             TypedInstruction::ColorSpaceStroke(cs) if !is_pattern_space(cs.0, res) => (true, None),
             TypedInstruction::NonStrokeColor(_)
-            | TypedInstruction::NonStrokeColorDeviceGray(_)
             | TypedInstruction::NonStrokeColorDeviceRgb(_)
+            | TypedInstruction::NonStrokeColorDeviceGray(_)
             | TypedInstruction::NonStrokeColorCmyk(_) => (false, None),
             TypedInstruction::StrokeColor(_)
-            | TypedInstruction::StrokeColorDeviceGray(_)
             | TypedInstruction::StrokeColorDeviceRgb(_)
+            | TypedInstruction::StrokeColorDeviceGray(_)
             | TypedInstruction::StrokeColorCmyk(_) => (true, None),
             _ => return None,
-        })
+        };
+        let (pattern, external) = name.map_or((None, false), |name| Self::pattern(name, res));
+        Some((stroke, pattern, external))
     }
 
-    fn set_tiling(slot: &mut Option<TilingPaint<'p>>, pattern: Option<Object<'p>>, depth: u32) -> Option<Dict<'p>> {
-        *slot = None;
+    /// Keep the tiling stream until paint, or return the shading dictionary.
+    fn set_tiling(slot: &mut TilingPaint<'p>, pattern: Option<Object<'p>>, external: bool, depth: u32) -> Option<Dict<'p>> {
+        *slot = TilingPaint { external, depth, ..TilingPaint::default() };
         match pattern {
             Some(Object::Stream(stream)) => {
-                *slot = Some(TilingPaint { stream: Rc::new(stream), depth });
+                slot.stream = Some(Rc::new(stream));
                 None
             }
             Some(Object::Dict(shading)) => Some(shading),
@@ -2342,8 +2362,11 @@ impl<'p> Walker<'_, 'p> {
     /// Inspect a tiling cell when it paints. Its operations never affect page alignment.
     fn paint_patterns(&mut self, state: &ImageState<'p>, sides: [bool; 2], parent: &Resources<'p>) {
         for (used, selection) in sides.into_iter().zip(&state.tiling) {
-            if let (true, Some(tile)) = (used, selection) {
-                self.pattern_images(&tile.stream, parent, tile.depth);
+            if used {
+                self.out.external_data |= selection.external;
+                if let Some(stream) = &selection.stream {
+                    self.pattern_images(stream, parent, selection.depth);
+                }
             }
         }
     }
@@ -2440,8 +2463,8 @@ impl<'p> Walker<'_, 'p> {
                             | TypedInstruction::NextLineAndShowText(_)
                             | TypedInstruction::ShowTextWithParameters(_)
                     ));
-            if let Some((stroke, selection)) = Self::pattern_selection(&op, res) {
-                Self::set_tiling(&mut state.tiling[usize::from(stroke)], selection, depth + 1);
+            if let Some((stroke, selection, external)) = Self::pattern_selection(&op, res) {
+                Self::set_tiling(&mut state.tiling[usize::from(stroke)], selection, external, depth + 1);
             }
             match op {
                 TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
@@ -2486,6 +2509,29 @@ impl<'p> Walker<'_, 'p> {
         blank_tail(data.get(iter.committed()..).unwrap_or_default())
     }
 
+    /// The XObject `name` that the interpreter draws. Notes when the one the innermost resources with that
+    /// name hold has its data in another file, which the interpreter leaves out or draws an outer one of the
+    /// same name for. `visible`: whether the content that draws it shows in this pass.
+    fn xobject(&mut self, name: &Name<'_>, res: &Resources<'p>, visible: bool) -> Option<Stream<'p>> {
+        if let Some(own) = res.x_objects.get::<Stream<'_>>(&**name) {
+            return Some(own);
+        }
+        if visible && !self.out.external_data {
+            self.note_external_data(name, res);
+        }
+        res.parent().and_then(|outer| outer.get_x_object(name))
+    }
+
+    /// Notes that the XObject `name`, if it shows, has its data in another file (`/F`).
+    fn note_external_data(&mut self, name: &Name<'_>, res: &Resources<'p>) {
+        let Some(dict) = std::iter::successors(Some(res), |r| r.parent()).find_map(|r| r.x_objects.get::<Dict<'_>>(&**name)) else { return };
+        let shows = dict.get::<Dict<'_>>(b"OC").is_none_or(|oc| {
+            let id = dict.get_ref(b"OC").map(ObjectIdentifier::from);
+            self.optional_content_visible(&oc, id)
+        });
+        self.out.external_data = shows && dict.contains_key(b"F");
+    }
+
     fn nested_xobject_images(
         &mut self,
         name: &Name<'_>,
@@ -2495,7 +2541,7 @@ impl<'p> Walker<'_, 'p> {
         state: &ImageState<'p>,
         visible: (bool, bool),
     ) {
-        let Some(st) = res.get_x_object(name) else { return };
+        let Some(st) = self.xobject(name, res, visible.0) else { return };
         let dict = st.dict();
         match dict.get::<Name<'_>>(b"Subtype").as_deref() {
             Some(b"Image") if self.note_xobject_visibility(dict, visible) => {
@@ -2713,7 +2759,12 @@ impl<'p> Walker<'_, 'p> {
             _ => return None,
         };
         let id = ObjectIdentifier::from(mask.get_ref(b"G")?);
-        let stream = mask.get::<Stream<'_>>(b"G")?;
+        let Some(stream) = mask.get::<Stream<'_>>(b"G") else {
+            let dict = mask.get::<Dict<'_>>(b"G")?;
+            return (dict.contains_key(b"F")
+                && dict.get::<Dict<'_>>(b"OC").is_none_or(|oc| self.optional_content_visible(&oc, dict.get_ref(b"OC").map(Into::into))))
+            .then_some(MaskSelection::External);
+        };
         let dict = stream.dict();
         let resources = dict.contains_key(b"Resources").then(|| dict.get::<Dict<'_>>(b"Resources").unwrap_or_default());
         let resources = Resources::from_scope(resources, res.clone());
@@ -2738,16 +2789,25 @@ impl<'p> Walker<'_, 'p> {
     }
 
     fn paint_image_mask(&mut self, dict: &Dict<'_>, mask: Option<MaskSelection>) {
-        // An `/SMask` or a stencil `/Mask` replaces the graphics-state mask; a color key does not. Opacity that
-        // `/SMaskInData` selects replaces it only when the data has some, which is not read here.
-        if mask.is_some() && ![b"SMask".as_slice(), b"Mask"].into_iter().any(|key| dict.get::<Stream<'_>>(key).is_some()) {
-            self.paint_mask(mask);
+        // A readable image mask replaces the graphics-state mask. The soft mask has priority.
+        for key in [b"SMask".as_slice(), b"Mask"] {
+            if dict.get::<Stream<'_>>(key).is_some() {
+                return;
+            }
+            if !self.out.external_data && dict.get::<Dict<'_>>(key).is_some_and(|d| d.contains_key(b"F")) {
+                self.out.external_data = true;
+            }
         }
+        self.paint_mask(mask);
     }
 
     fn paint_mask(&mut self, selection: Option<MaskSelection>) {
         let (index, depth) = match selection {
             Some(MaskSelection::Tracked { index, depth }) => (index, depth),
+            Some(MaskSelection::External) => {
+                self.out.external_data = true;
+                return;
+            }
             Some(MaskSelection::Untracked) => {
                 self.reopen_unsafe = true;
                 return;
@@ -3172,10 +3232,10 @@ impl<'p> Walker<'_, 'p> {
                     self.open_state_frame(false);
                 }
             }
-            if let Some((stroke, selection)) = Self::pattern_selection(&op, res)
+            if let Some((stroke, selection, external)) = Self::pattern_selection(&op, res)
                 && let Some(state) = self.states.last_mut()
             {
-                let shading = Self::set_tiling(&mut state.images.tiling[usize::from(stroke)], selection, depth);
+                let shading = Self::set_tiling(&mut state.images.tiling[usize::from(stroke)], selection, external, depth);
                 let ink = shading.and_then(|dict| self.shading_ink(&dict.get::<Object<'_>>(b"Shading")?));
                 self.set_pattern(stroke, ink);
             }
@@ -3305,7 +3365,8 @@ impl<'p> Walker<'_, 'p> {
                 }
                 TypedInstruction::InlineImage(i) => self.reopen_drawn_xobject(i.0.dict()),
                 TypedInstruction::XObject(x) => {
-                    let Some(s) = res.get_x_object(x.0) else { continue };
+                    let visible = self.is_visible();
+                    let Some(s) = self.xobject(x.0, res, visible) else { continue };
                     self.walk_xobject(&s, res, depth);
                     if self.out.cut.is_some() {
                         return;
@@ -3836,6 +3897,33 @@ mod tests {
     use super::*;
     use vectorcraft_doc::source::with_free;
     use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    #[test]
+    fn an_external_pattern_warns_without_hiding_the_outer_pattern_from_the_scan() {
+        let tile = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 /Resources << >>";
+        let content = "0 0 5 5 re f";
+        let outer = format!("<< {tile} /Length {} >>\nstream\n{content}\nendstream", content.len());
+        let inner = format!("<< {tile} /F (tile.raw) /Length 0 >>\nstream\n\nendstream");
+        let page = PdfPage {
+            resources: "/Pattern << /Tile 5 0 R >> /XObject << /Scope << /Pattern << /Tile 6 0 R >> >> >>".into(),
+            ..PdfPage::new(100.0, 100.0, "")
+        };
+        let pdf = Pdf::new(std::sync::Arc::new(pdf_with(&[page], &[&outer, &inner], None))).unwrap();
+        let page = &pdf.pages()[0];
+        let parent = page.resources();
+        let scope = parent.x_objects.get::<Dict<'_>>(b"Scope").unwrap();
+        let resources = Resources::from_parent(scope.clone(), parent.clone());
+        let outer_key = parent.patterns.get::<Stream<'_>>(b"Tile").unwrap().cache_key();
+        for (operators, painted) in [(b"/Pattern cs /Tile scn".as_slice(), false), (b"/Pattern cs /Tile scn 30 30 20 20 re f", true)] {
+            let mut ocgs = Ocgs::read(&pdf);
+            let mut fonts = FontNames::new();
+            let mut walk = walk_page(page, &mut ocgs, false, false, &mut fonts, 1024, Chunks::default());
+            walk.walk_form(operators, &resources, &scope, 1);
+            assert!(walk.out.cut.is_none());
+            assert_eq!(walk.out.pattern_mixed_images.contains_key(&outer_key), painted);
+            assert_eq!(walk.out.external_data, painted);
+        }
+    }
 
     /// The page keeps ink changes past one chunk's limit only when there is free memory for them.
     #[test]

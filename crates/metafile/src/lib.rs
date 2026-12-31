@@ -41,11 +41,13 @@ mod bytes;
 mod dib;
 mod encode;
 mod import;
+mod note_kind;
 mod pict;
 mod scene;
 mod source;
 
 use craft_geom::Rect;
+pub use note_kind::is_loss;
 pub use source::ReadError;
 use vectorcraft_doc::Document;
 use vectorcraft_doc::source::Source;

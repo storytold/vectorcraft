@@ -575,8 +575,13 @@ fn convert(args: &[String]) -> Result<(), String> {
         h.call("app.open", json!({"path": input})).map_err(|e| format!("open {input}: {e}"))?
     };
     let (command, mut params) = if template {
-        // Save as Template writes every artboard, with the .ai options.
-        ("file.saveAsTemplate", json!({"path": output, "format": "ait", "outlineText": outline_text, "acknowledgeLoss": replace_lossy}))
+        // Save as Template writes every artboard, with the .ai options. It does not read
+        // `outlineText` and warns about it, so that goes out only with --outline-text.
+        let mut params = json!({"path": output, "format": "ait", "acknowledgeLoss": replace_lossy});
+        if outline_text {
+            params["outlineText"] = json!(true);
+        }
+        ("file.saveAsTemplate", params)
     } else {
         let params = json!({"path": output, "artboard": artboard, "range": range, "acknowledgeLoss": replace_lossy});
         let mut params = with_pixel_scale(params, &output, &size);
