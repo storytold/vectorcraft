@@ -10,11 +10,15 @@
 //! test reads something else and leaves the textures: `ctx.run_ui(input, …).shapes`, and
 //! `let out = ctx.run_ui(input, …);` when the rest of the block reads only other fields of `out`, or drops
 //! it. A look at the textures (`out.textures_delta.set.len()`) leaves them in the output. An `out` or a
-//! `textures_delta` that is given, lent or returned whole counts as handled. The output of a helper that
+//! `textures_delta` that is given, lent or returned whole counts as handled, and so does one whose `set` and
+//! `free` are both cleared. An assignment to `out` drops the frame that it had. The output of a helper that
 //! returns it is not followed.
 
 use super::flow::{Span, arguments, plain_let, receiver};
-use super::{File, Hit, Rule, calls_at, contains, enclosing_open, in_regions, is_ident, matching, skip_ws, statement_end, words};
+use super::{
+    File, Hit, Rule, calls_at, contains, enclosing_open, in_regions, is_assignment, is_ident, matching, name_scopes, shadow_binding, skip_ws,
+    statement_end, words,
+};
 
 /// The field of a frame's output that must not be dropped with a change in it.
 const TEXTURES: &str = "textures_delta";
@@ -80,15 +84,41 @@ fn unhandled(m: &[u8], from: usize, close: usize) -> Option<(String, Span)> {
     let block = enclosing_open(m, start)?;
     let end = matching(m, block)?;
     let uses = words(m, name.as_bytes(), value.1, end);
-    // The next `let` of the block that takes the name ends what this one binds.
-    let again = uses.iter().find(|&&at| is_bound(m, at) && enclosing_open(m, at) == Some(block));
+    let scopes = name_scopes::binders(m);
+    // A loop, a pattern or a closure can bind the name to another value.
+    let own = |at: usize| !is_member(m, at) && shadow_binding(m, &name, at) == Some(start) && !scopes.let_declares(name.as_bytes(), at);
+    // The next `let` of the block that takes the name ends what this one binds. So does an assignment, also in an inner
+    // block: the frame is dropped there when nothing before it took the textures.
+    let taken = |at: usize| is_bound(m, at) && enclosing_open(m, at) == Some(block);
+    let again = uses.iter().find(|&&at| taken(at) || is_replaced(m, (at, at + name.len())) && own(at));
     let end = again.map_or(end, |&at| statement_end(m, at));
-    // In an inner block that binds the name again, it is another value from that `let` on.
-    let inner = uses.iter().filter(|&&at| at < end && is_bound(m, at) && enclosing_open(m, at) != Some(block));
-    let shadowed: Vec<Span> = inner.filter_map(|&at| Some((statement_end(m, at), matching(m, enclosing_open(m, at)?)?))).collect();
-    let own = |at: &usize| *at < end && !shadowed.iter().any(|&(from, to)| from <= *at && *at <= to);
-    let handled = uses.iter().copied().filter(own).any(|at| handles(m, (at, at + name.len())));
+    let ends: Vec<Span> = uses.iter().copied().filter(|&at| at < end && own(at)).map(|at| (at, at + name.len())).collect();
+    // Two branches that clear one part each leave the other one.
+    let blocks = |part: &str| ends.iter().filter(|span| empties(m, span.1, part)).map(|span| enclosing_open(m, span.0)).collect::<Vec<_>>();
+    let emptied = || {
+        let freed = blocks("free");
+        blocks("set").iter().any(|block| freed.contains(block))
+    };
+    let handled = ends.iter().any(|&span| handles(m, span)) || emptied();
     (!handled).then_some((name, (start, end)))
+}
+
+/// Whether the name at `at` is a field or a method of another value.
+pub(super) fn is_member(m: &[u8], at: usize) -> bool {
+    let before = m[..at].trim_ascii_end();
+    before.ends_with(b".") && !before.ends_with(b"..")
+}
+
+/// Whether the name at `span` is a statement's assignment target, which drops the value that it had.
+fn is_replaced(m: &[u8], (from, to): Span) -> bool {
+    matches!(m[..from].trim_ascii_end().last(), Some(b';' | b'{' | b'}')) && is_assignment(m, skip_ws(m, to))
+}
+
+/// Whether the use of a frame that ends at `to` clears the field `part` of its textures: `out.textures_delta.set.clear()`.
+fn empties(m: &[u8], to: usize, part: &str) -> bool {
+    let field = |after: usize, name: &str| member(m, after).filter(|(found, _, is_field)| *is_field && found == name).map(|(_, end, _)| end);
+    let method = field(to, TEXTURES).and_then(|end| field(end, part)).and_then(|end| member(m, end));
+    method.is_some_and(|(name, _, is_field)| !is_field && name == "clear")
 }
 
 /// Whether the name at `at` is the one that a `let` binds.
@@ -100,14 +130,9 @@ fn is_bound(m: &[u8], at: usize) -> bool {
 
 /// Whether the use of a frame at `span` can take care of its textures: it changes or takes them, calls a method, or passes the frame on.
 fn handles(m: &[u8], (from, to): Span) -> bool {
-    let before = m[..from].trim_ascii_end();
-    let another = before.ends_with(b".") && !before.ends_with(b"..");
-    if another || is_bound(m, from) {
-        return false;
-    }
-    // `drop(out)` and `drop(out.textures_delta)` drop the changes themselves.
+    // `drop(out)`, `drop(out.textures_delta)` and `out = other` drop the changes themselves.
     match member(m, to) {
-        None => thrown_away(before).is_none(),
+        None => thrown_away(&m[..from]).is_none() && !is_assignment(m, skip_ws(m, to)),
         Some((name, end, true)) => name == TEXTURES && takes_textures(m, from, end),
         Some((.., false)) => true,
     }
@@ -177,6 +202,19 @@ mod tests {
             "let out = ctx.run_ui(raw, |_| {});\n{\n    let mut out = frame();\n    out.textures_delta.clear();\n}\ncheck(&out.shapes);",
             // A look at the textures leaves them there.
             "let out = ctx.run_ui(raw, |_| {});\nassert_eq!(out.textures_delta.set.len(), 1);\nassert!(!out.textures_delta.is_empty());",
+            // One of the two parts is still there.
+            "let mut out = ctx.run_ui(raw, |_| {});\nout.textures_delta.set.clear();\nother.out.textures_delta.free.clear();",
+            "let mut out = ctx.run_ui(raw, |_| {});\nif first {\n    out.textures_delta.set.clear();\n} else {\n    out.textures_delta.free.clear();\n}",
+            // Other values with the name.
+            "let out = ctx.run_ui(raw, |_| {});\nfor out in 0..1 {\n    assert_eq!(out, 0);\n}\ncheck(out.shapes.len());",
+            "let out = ctx.run_ui(raw, |_| {});\n{\n    let (out, n) = pair();\n    check(out, n);\n}\ncheck(out.shapes.len());",
+            "let out = ctx.run_ui(raw, |_| {});\nlet (n, out) = pair();\ncheck(out, n);",
+            "let out = ctx.run_ui(raw, |_| {});\ncheck(all.iter().map(|out| size(out)));\ncheck(out.shapes.len());",
+            "let out = ctx.run_ui(raw, |_| {});\nif let Some(out) = next() {\n    check(out);\n}\ncheck(out.shapes.len());",
+            "let out = ctx.run_ui(raw, |_| {});\nmatch next() {\n    Some(out) => check(out),\n    None => {}\n}\ncheck(out.shapes.len());",
+            // The assignment drops the first frame, and the clear is of the next one.
+            "let mut out = ctx.run_ui(raw, |_| {});\nout = frame();\nout.textures_delta.clear();",
+            "let mut out = ctx.run_ui(raw, |_| {});\nif again {\n    out = frame();\n}\nout.textures_delta.clear();",
         ] {
             assert_eq!(notes(body), ["keeps `out` of an egui frame and drops its textures"], "{body}");
         }
@@ -216,6 +254,12 @@ mod tests {
             "ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();",
             "let out = ctx.run_ui(raw, |_| {});\nassert!(out.shapes.is_empty());\nout.drop_without_applying_deltas();",
             "let _ = ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();",
+            "let mut out = ctx.run_ui(raw, |_| {});\nout.textures_delta.set.clear();\nout.textures_delta.free.clear();",
+            "let mut out = ctx.run_ui(raw, |_| {});\nfor out in 0..1 {\n    check(out);\n}\nout.textures_delta.clear();",
+            "let out = ctx.run_ui(raw, |_| {});\nif let Some(out) = painted(out) {\n    check(out);\n}",
+            "let mut out = ctx.run_ui(raw, |_| {});\nout = painted(out);\ncheck(&out.shapes);",
+            "let mut out = ctx.run_ui(raw, |_| {});\nfor _ in 0..2 {\n    out.textures_delta.clear();\n    out = frame();\n}",
+            "let mut out = ctx.run_ui(raw, |_| {});\n{\n    let mut out = 1;\n    out = 2;\n}\nout.textures_delta.clear();",
             // Another method of the name.
             "let _ = app.run_ui(\"file.save\");",
             "let _ = run_ui(&mut app, raw);",

@@ -18,8 +18,10 @@
 use std::cell::OnceCell;
 
 use super::asserted::asserted;
+use super::dropped_frame::is_member;
 use super::flow::{Callable, Source, Span, callables, source};
-use super::{File, Hit, Rule, TestFn, contains, is_ident, norm, should_panic_attr, top_level_at};
+use super::random_source::{captured, captures};
+use super::{File, Hit, Rule, TestFn, contains, is_assignment, is_ident, norm, should_panic_attr, top_level_at};
 
 /// The methods that give the same result by reference.
 const SAME: [&str; 4] = [".as_ref()", ".as_mut()", ".as_deref()", ".clone()"];
@@ -80,19 +82,23 @@ fn is_place(result: &str) -> bool {
 /// Whether the message shows `result`: as an argument, or by its name in the format string. A call in the message runs
 /// again and can give another result, so only one with a name can be shown.
 fn shown(file: &File, message: &[Span], result: &str) -> bool {
-    let Some((&format, arguments)) = message.split_first().filter(|_| is_place(result)) else { return false };
-    let passed = arguments.iter().any(|&argument| {
-        let text = file.src_norm(argument);
+    let Some((_, arguments)) = message.split_first().filter(|_| is_place(result)) else { return false };
+    let passed = arguments.iter().any(|&(from, to)| {
+        // Without the text of a literal, which can hold the name.
+        let text = norm(&file.m[from..to]);
         text.match_indices(result).any(|(at, _)| {
-            let ends = |c: Option<&u8>| !c.is_some_and(|&c| is_ident(c));
-            let after = &text[at + result.len()..];
+            let (before, after) = (&text.as_bytes()[..at], &text[at + result.len()..]);
+            // `other.r` is another value, and `r = other` only names one.
+            let starts = !before.last().is_some_and(|&c| is_ident(c)) && !is_member(text.as_bytes(), at);
+            let ends = !after.bytes().next().is_some_and(is_ident) && !is_assignment(after.as_bytes(), 0);
             // Whether it is `Ok` is known when the assertion fails.
             let answer = [".is_ok()", ".is_err()"].iter().any(|answer| after.starts_with(answer));
-            ends(at.checked_sub(1).and_then(|before| text.as_bytes().get(before))) && ends(after.as_bytes().first()) && !answer
+            starts && ends && !answer
         })
     });
-    let format = String::from_utf8_lossy(&file.src[format.0..format.1]);
-    passed || [":", "}"].iter().any(|end| format.contains(&format!("{{{result}{end}")))
+    let is_result = |(_, name): &(usize, &[u8])| *name == result.as_bytes();
+    let nested = || arguments.iter().any(|&argument| captures(file.src, &file.m, argument).iter().any(is_result));
+    passed || captured(file.src, &file.m, message).iter().any(is_result) || nested()
 }
 
 /// Whether the error of `result` is the value of a panic.
@@ -142,6 +148,12 @@ mod tests {
             "let r = parse(\"a\");\nassert!(r.as_ref().is_ok(), \"it reads {}\", other.name);",
             // Another name that holds this one.
             "let r = parse(\"a\");\nassert!(r.is_ok(), \"{rest} {}\", other);",
+            // A field of the name, a text with it and an argument with it.
+            "let r = parse(\"a\");\nassert!(r.is_ok(), \"{:?}\", other.r);",
+            "let r = parse(\"a\");\nassert!(r.is_ok(), \"{}\", label(\"r\"));",
+            "let r = parse(\"a\");\nassert!(r.is_ok(), \"{r:?}\", r = other);",
+            // Two braces are a brace of the text.
+            "let r = parse(\"a\");\nassert!(r.is_ok(), \"{{r:?}}\");",
         ] {
             assert_eq!(in_test(body), ["does not show the error of `r` when it fails"], "{body}");
         }
@@ -154,6 +166,10 @@ mod tests {
             "parse(\"a\").unwrap();",
             "assert!(r.is_ok(), \"{r:?}\");",
             "assert!(r.is_ok(), \"{r}\");",
+            "assert!(r.is_ok(), \"{{{r:?}}}\");",
+            "assert!(r.is_ok(), \"{r:?}\", r = r.err());",
+            "assert!(r.is_ok(), \"{:?}\", ..r.as_ref().err());",
+            "assert!(r.is_ok(), \"{}\", format!(\"{r:?}\"));",
             "assert!(r.is_ok(), \"{name}: {:?}\", r.err());",
             "assert!(r.is_ok() && n == 1, \"{:?}\", r.as_ref().err());",
             "assert!(done.results[0].is_ok(), \"{:?}\", done.results[0]);",
