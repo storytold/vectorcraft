@@ -341,9 +341,9 @@ impl Node {
     /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
     /// place? On a group or layer that is no clip group it combines the members. On a clip group it does
     /// nothing, on its 3D art either. Any other object gives it faces to combine when it has 3D faces
-    /// ([`Node::has_faces`]) and shows no image, which no 3D effect builds faces from
-    /// ([`Node::shows_image_in`], with the symbols and placed documents of `doc`). The letters of type are
-    /// combined before that group is made ([`Node::combines_letters`]).
+    /// ([`Node::has_faces`]), shows no image, which no 3D effect builds faces from, and holds no more
+    /// objects than a 3D effect takes ([`Node::shows_image_in`], with the symbols and placed documents of
+    /// `doc`). The letters of type are combined before that group is made ([`Node::combines_letters`]).
     pub(crate) fn runs_pathfinder(&self, doc: Option<&crate::Document>) -> bool {
         self.runs_pathfinder_looking(doc).0
     }

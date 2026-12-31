@@ -23,6 +23,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, I
 use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 
 use definitions::{Definitions, Question};
+pub(crate) use definitions::{own_symbols, walk_with_enabled_masks};
 use repainted::{copy_symbols, leaves_mixes};
 
 use crate::apply::{MAX_STEP_NODES, any_drawn_member};
@@ -31,6 +32,7 @@ use crate::options::FlattenOptions;
 
 mod definitions;
 mod mixes;
+pub(crate) mod opened;
 pub(crate) mod repainted;
 
 /// The most inks a DeviceN color space has in PDF and PostScript, which write an image with spot
@@ -845,7 +847,7 @@ impl Found<'_> {
         }
         let own = self.takes(n.blend)
             && e.color_mask.is_none()
-            && e.mask.as_ref().is_none_or(|m| plain(&m.art))
+            && e.mask.as_ref().is_none_or(|m| m.disabled || plain(&m.art))
             && self.takes_effects(&n.appearance.effects)
             && n.appearance.items.iter().all(|i| self.item(d, i));
         let shown = own
@@ -991,7 +993,7 @@ pub fn stops_need_color_mix(method: GradientMethod, a: &GradientStop, b: &Gradie
 /// brushes? Plates recolor those, which would change the mask.
 fn plain(n: &Node) -> bool {
     let mut plain = true;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+    walk_with_enabled_masks(n, &mut |n| {
         plain &= !matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
             && !matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
             && !vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }))
@@ -1116,7 +1118,7 @@ fn keep_overprints(n: &mut Node, keeps: &dyn Fn(&Paint, Place) -> bool) {
     if n.colorize_overprints() && !n.extras().colorize.as_deref().is_some_and(|p| keeps(p, Place::Image)) {
         n.extras_mut().colorize_overprint = false;
     }
-    if n.extras().mask.is_some()
+    if n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
         && let Some(mask) = &mut n.extras_mut().mask
     {
         keep_overprints(Arc::make_mut(&mut mask.art), &|_, _| false);
