@@ -10134,7 +10134,7 @@ instead, with the clipping path kept in its existing position.
 
 The clipping path stays the clipping path wherever it goes among the members of its clip group or clipping layer
 (`layer.move`, `node.move`, Object › Arrange, art pasted or drawn behind it): what shows does not change. Deleting it,
-or moving it out (into another layer or group, or into a group made of it and art inside the clip), releases the clip:
+or moving it out (into another layer or group, or into a group made of it and some of the art inside the clip), releases the clip:
 the clip group or layer stays, as a plain one with the members left in it, and is not taken apart as
 `object.clippingMask.release` does. The object moved out is plain art and stays so if it goes back. A copy of a
 clipping path alone (pasted or duplicated) is a plain object too. A release that would change an ordinary image
@@ -10143,6 +10143,16 @@ transfers its role to the new group. One object made of the mask alone (Rasteriz
 Paint, Split Into Grid) takes its role; one made of the mask and other art is plain art, and the clip is released. Ungrouping a group mask releases its outer clip. Release Compound Path
 explicitly transfers the role to the first released path. A bitmap used as a mask keeps that role when traced;
 expanding or releasing the tracing keeps the role on the result.
+
+When `object.group` takes the clipping path and all the visible art it clips, it keeps the mask. The selection can include
+objects inside ordinary subgroups or sublayers, as with a Direct Selection marquee. A live group such as Live Paint
+counts as a single object. With nothing else selected, the new clip group uses the selected objects as direct members
+and the old clip group or clipping layer becomes plain. With other objects selected too, a clip group goes into the
+new group whole, and the selected objects of a clipping layer go into a clip group of their own. Unselected hidden
+objects and guides can be left out. `object.stepAndRepeat` groups several objects in the same way and measures the
+clipped bounds when no `cutId` is given. A Pathfinder effect groups the selection first only when it contains several
+objects, includes no plain group or layer, and no `ids`, `id`, `item` or `target` is given. It makes a plain group, where
+a selected clipping path is one of the shapes it combines.
 
 Files keep each clipping path first among its clip's members, under the art, where versions that take a clip's first
 member as its clipping path find it. Opening a document, from any format, puts every clipping path back on top of its

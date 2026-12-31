@@ -776,7 +776,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         let gid = s.edit_effect(id, |s| {
             s.edit(&label, |d, sel| {
                 super::intertwine::check_joining(d, &loose, C)?;
-                let gid = super::object::group_nodes(d, &loose)?;
+                let gid = super::object::group_operands(d, &loose)?;
                 d.node_mut(gid).ok_or(EngineError::NoNode(gid))?.appearance.effects.push(effect.clone());
                 sel.set([gid]);
                 Ok(gid)
