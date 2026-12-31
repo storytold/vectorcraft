@@ -309,7 +309,8 @@ fn rings_out_of_view_are_left_out_and_too_many_in_view_draw_none() {
 
 fn canvas_ring_count(app: &mut VectorcraftApp, ctx: &egui::Context) -> usize {
     let red = START_RING_LINES[2].1;
-    canvas_frame(app, ctx, vec![]).shapes.iter().filter(|s| matches!(&s.shape, Shape::Circle(ring) if ring.stroke.color == red)).count()
+    let shapes = crate::tests::labels::flat_painted_shapes(&canvas_frame(app, ctx, vec![]).shapes);
+    shapes.iter().filter(|shape| matches!(shape, Shape::Circle(ring) if ring.stroke.color == red)).count()
 }
 
 /// The canvas draws the ring while the path is selected and the preference is on, and moves it with a dragged selection.
