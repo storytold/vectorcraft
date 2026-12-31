@@ -329,6 +329,9 @@
 //! `letter-paper` also reads code that ships: print settings that start on Letter paper, also where A4 is in
 //! use ([`letter_paper`]).
 //!
+//! `bare-decoder` also reads code that ships: a decoder that gets the bytes of an image file as they are, though
+//! a TIFF can hold several images or ask for too much memory ([`bare_decoder`]).
+//!
 //! Two more rules read code that ships, for memory:
 //! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
 //!   dialog's file or, with `.into()`, another type that shares them ([`copied_file`]).
@@ -449,6 +452,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod bare_decoder;
 mod bare_refusal;
 mod bent_closing_edge;
 mod cache_key;
@@ -710,6 +714,7 @@ pub enum Rule {
     BentClosingEdge,
     UncutOutline,
     LetterPaper,
+    BareDecoder,
     JoinedValues,
     DefaultExtras,
     ReplacedWindow,
@@ -848,6 +853,7 @@ impl Rule {
         Rule::BentClosingEdge,
         Rule::UncutOutline,
         Rule::LetterPaper,
+        Rule::BareDecoder,
         Rule::JoinedValues,
         Rule::DefaultExtras,
         Rule::ReplacedWindow,
@@ -986,6 +992,7 @@ impl Rule {
             Rule::BentClosingEdge => "bent-closing-edge",
             Rule::UncutOutline => "uncut-outline",
             Rule::LetterPaper => "letter-paper",
+            Rule::BareDecoder => "bare-decoder",
             Rule::JoinedValues => "joined-values",
             Rule::DefaultExtras => "default-extras",
             Rule::ReplacedWindow => "replaced-window",
@@ -1243,6 +1250,9 @@ impl Rule {
             }
             Rule::LetterPaper => {
                 "take the settings from the session, with `default_print_settings`, or with `first_print_settings` for a document that was never set up for printing: both are on the paper of the system's region. If only options other than the paper are read, say so in an allow comment"
+            }
+            Rule::BareDecoder => {
+                "take the reader from `vectorcraft_doc::cmyk::image_reader`, or give a decoder `vectorcraft_doc::cmyk::shown_image(bytes)?`: both read the image of a TIFF that the app shows, and refuse one that asks for too much memory. Where the bytes are always of one other format, name it: `ImageReader::with_format(…, ImageFormat::Png)`"
             }
             Rule::ClipByPlace => {
                 "take the clipping path with `Node::clipping_path` or `Node::clipping_path_index`, or from a list of members with `vectorcraft_doc::split_clipping_path`: an open document keeps it on top of the art, so the first member is art that it clips. If the code has just built the group, say so in an allow comment"
@@ -1506,7 +1516,7 @@ fn route_gate_changed(
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
 /// An `unmade-folder` hit also counts if the test lost the line that made the folder.
-/// `joined-values`, `default-extras` and `letter-paper` read the code that ships as well.
+/// `joined-values`, `default-extras`, `letter-paper` and `bare-decoder` read the code that ships as well.
 /// A `short-limit` hit also counts if the local or the constant that it reads got a shorter time, or if
 /// the test starts to need the outcome.
 fn counts_unchanged(hit: &Hit) -> bool {
@@ -1519,6 +1529,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::BentClosingEdge
             | Rule::UncutOutline
             | Rule::LetterPaper
+            | Rule::BareDecoder
             | Rule::JoinedValues
             | Rule::DefaultExtras
             | Rule::ClipByPlace
@@ -4322,6 +4333,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(bent_closing_edge::hits(&file, inherited_cfgs));
     hits.extend(uncut_outline::hits(&file, inherited_cfgs));
     hits.extend(letter_paper::hits(&file, inherited_cfgs));
+    hits.extend(bare_decoder::hits(&file, inherited_cfgs));
     hits.extend(joined_values::hits(&file, inherited_cfgs));
     hits.extend(default_extras::hits(&file, inherited_cfgs));
     hits.extend(replaced_window::hits(&file));

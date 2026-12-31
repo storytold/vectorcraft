@@ -805,6 +805,12 @@ None of these rules reads code that only test builds have, and none follows a se
 
 - `letter-paper` reports `PrintSettings::default`, called or passed on as a function, in the code that ships outside `crates/pdf`. Take the settings from `Session::default_print_settings`, or from `Session::first_print_settings` for a document that was never set up for printing. The rule does not report `..Default::default()` in a `PrintSettings { … }`, which can be there for another option than the paper. It does not find a default that only a type names, such as `let set: PrintSettings = Default::default();` or `serde_json::from_value(v).unwrap_or_default()`. When only options other than the paper are read, write `// test-lint: allow letter-paper <reason>` on the line above.
 
+### Image files that can be a TIFF
+
+A TIFF file can hold several images, and the first of them can be a small preview. It can also ask a decoder for much more memory than the file has bytes. `cmyk::shown_image` in `crates/doc` gives the bytes with the image that the app shows first, and `None` for a TIFF that asks for too much.
+
+- `bare-decoder` reports a decoder in the code that ships that gets the bytes of a file as they are and can open a TIFF: `image::load_from_memory(bytes)`, `ImageReader::new(Cursor::new(bytes))`, `TiffDecoder::new(Cursor::new(bytes))`, `tiff::decoder::Decoder::new(Cursor::new(bytes))`, and `load_from_memory_with_format`, `image::load` or `ImageReader::with_format` with `ImageFormat::Tiff`. Use `cmyk::image_reader(bytes)`, or give the decoder `cmyk::shown_image(bytes)?`. Where the bytes are always of one other format, name it, as in `ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png)`: such a call refuses a TIFF and is not reported. The rule does not find a cursor or a format that comes from a local or from another function. When the bytes can be read as they are, write `// test-lint: allow bare-decoder <reason>` on the line above.
+
 ### Outlines that a clipping mask cuts
 
 `node_outline` in `crates/tools/src/builder` gives the whole outline of a path, also where a clip group hides it. A tool that finds a click with it takes art that the user cannot see.

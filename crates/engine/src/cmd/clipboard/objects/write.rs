@@ -598,7 +598,7 @@ impl<'a> Writer<'a> {
             (mime @ ("image/png" | "image/jpeg"), _) => Some((mime, blob.bytes.as_ref())),
             _ => None,
         };
-        let dimensions = |bytes: &[u8]| image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok();
+        let dimensions = |bytes: &[u8]| vectorcraft_doc::cmyk::image_reader(bytes)?.into_dimensions().ok();
         let (mime, bytes, (w, h)) = if let Some((mime, bytes)) = stored {
             let size = dimensions(bytes)?;
             if bytes.len() > self.offer_limit {
