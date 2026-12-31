@@ -4581,7 +4581,7 @@ fn page_type_elsewhere(
     let mut as_outlines = 0;
     if no_slots && !own.is_empty() {
         let mut others = std::mem::take(shown);
-        take_tile_words(&mut others, doc, frame.is_some_and(|f| f.non_printing));
+        take_tile_words(&mut others, doc, (frame.map(|f| f.page), frame.is_some_and(|f| f.non_printing)));
         as_outlines = others.iter().filter(|o| !in_own_text(o, &own)).count();
         hidden.clear();
     }
@@ -4590,7 +4590,7 @@ fn page_type_elsewhere(
         if !in_placed_files(shown, doc, placed) {
             let frame = frame.filter(|_| complete).ok_or(PAGE_TYPE_ALONE)?;
             let mut others = outside_placed_files(shown, doc, placed);
-            let in_tiles = take_tile_words(&mut others, doc, frame.non_printing);
+            let in_tiles = take_tile_words(&mut others, doc, (Some(frame.page), frame.non_printing));
             *outlined = outlined_type(&others, doc, frame).ok_or(PAGE_TYPE_ALONE)?;
             as_outlines = outlined.objects.len();
             outlined.objects.extend(in_tiles);
@@ -4764,9 +4764,16 @@ fn make_room(object: usize, candidates: &[Vec<usize>], owners: &mut [Option<usiz
 
 /// Can live effects draw `n` away from its path: a visible Transform or another effect that distorts
 /// or warps, on the object, or on each fill and stroke that shows of a path or a compound path? The fills
-/// and strokes of a group or a layer are drawn apart from its contents, which stay. A Transform that leaves
-/// the geometry in place doesn't move it.
+/// and strokes of a group or a layer are drawn apart from its contents, which stay.
 pub(super) fn moved_by_effects(n: &Node) -> bool {
+    let outline = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let mut rows = n.appearance.items.iter().filter(|i| i.visible() && i.opacity() > 0.0 && !i.paint().is_none()).peekable();
+    effects_move(&n.appearance.effects) || (outline && rows.peek().is_some() && rows.all(|i| effects_move(i.effects())))
+}
+
+/// Can `effects`, those of an object or of one of its fills and strokes, draw it away from its geometry
+/// ([`moved_by_effects`])? A Transform that leaves the geometry in place doesn't move it.
+pub(super) fn effects_move(effects: &[vectorcraft_doc::Effect]) -> bool {
     let stays = |e: &vectorcraft_doc::Effect| {
         if e.id != "distort.transform" {
             return false;
@@ -4779,15 +4786,10 @@ pub(super) fn moved_by_effects(n: &Node) -> bool {
         e.params["objects"].as_bool() == Some(false)
             || vectorcraft_effects::transform_translation(&plain).is_some_and(|(by, _)| by == craft_geom::Vec2::ZERO)
     };
-    let moves = |effects: &[vectorcraft_doc::Effect]| {
-        effects.iter().any(|e| {
-            let distorts = (e.id.starts_with("distort.") || e.id.starts_with("warp.")) && vectorcraft_effects::is_geometry(&e.id);
-            e.visible && distorts && !stays(e)
-        })
-    };
-    let outline = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    let mut rows = n.appearance.items.iter().filter(|i| i.visible() && i.opacity() > 0.0 && !i.paint().is_none()).peekable();
-    moves(&n.appearance.effects) || (outline && rows.peek().is_some() && rows.all(|i| moves(i.effects())))
+    effects.iter().any(|e| {
+        let distorts = (e.id.starts_with("distort.") || e.id.starts_with("warp.")) && vectorcraft_effects::is_geometry(&e.id);
+        e.visible && distorts && !stays(e)
+    })
 }
 
 /// Does the outline of `contour` pass through `clip`, the line that closes an open contour for its fill

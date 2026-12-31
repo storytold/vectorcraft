@@ -540,8 +540,8 @@ fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let live = (keep_wraps, true, writer::ImageEffects::All, writer::ImagesCrowded::default());
-    let object_data = crate::object_data::has_object_data(source);
     let source = vectorcraft_brush::carry_placed_brushes(source, false);
+    let object_data = crate::object_data::has_object_data(&source);
     // The writer holds the region of each clip group.
     let fits = vectorcraft_effects::measured_without_clip_copies(&source);
     let source = fits.as_ref().unwrap_or(&source);

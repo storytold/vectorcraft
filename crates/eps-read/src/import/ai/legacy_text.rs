@@ -181,9 +181,9 @@ struct PendingBreak {
     vertical: bool,
     /// [`TypeState::japanese_layout`] at the break.
     japanese_layout: bool,
-    /// The attributes and [`TypeState::tabs_version`] of the empty paragraph the break ends, when
-    /// it ends one that no character started.
-    para: Option<(ParaStyle, u64)>,
+    /// The attributes, [`TypeState::tabs_version`] and [`TypeState::tabs_cut`] of the empty paragraph
+    /// the break ends, when it ends one that no character started.
+    para: Option<(ParaStyle, u64, bool)>,
 }
 
 /// A text object being read.
@@ -255,7 +255,9 @@ impl LegacyText {
     /// A paragraph starts, with the attributes `para` at [`TypeState::tabs_version`]
     /// `tabs_version`. When they are those of the paragraph before it, it joins that paragraph's
     /// run; else a new run starts, with the tab stops that [`MAX_STORY_TABS`] leaves room for.
-    fn begin_para(&mut self, para: &mut ParaStyle, tabs_version: u64) {
+    /// `tabs_cut`: the tab definition of `para` has more stops than it keeps ([`TypeState::tabs_cut`]).
+    fn begin_para(&mut self, para: &mut ParaStyle, tabs_version: u64, tabs_cut: bool) {
+        self.tabs_left_out |= tabs_cut;
         if let Some(run) = self.paras.last_mut() {
             // No tab definition since the run's last paragraph started: the stops are the same.
             let same = if run.tabs_version == tabs_version { same_but_tabs(&mut run.style, para) } else { run.style == *para };
@@ -1577,8 +1579,8 @@ impl Reader<'_> {
             // the default stops. The dot-leader distance, the count and the two reserved operands are
             // not read. A description whose type is not 1 to 4 (left, center, right, decimal) or
             // whose position is not a number from 0 to [`MAX_TAB_POSITION`] is skipped, and so is one
-            // outside a tab definition or past the first [`MAX_TABS`] of one, which type set with that
-            // definition has a warning for. A text object's `To` ends a definition that an earlier
+            // outside a tab definition or past the first [`MAX_TABS`] of one, which type and paragraphs set
+            // with that definition have a warning for. A text object's `To` ends a definition that an earlier
             // object left open.
             "Xb" => (st.tabs, st.tabs_past_limit) = (Some(vec![]), false),
             "Xe" => {
@@ -1701,7 +1703,7 @@ impl Reader<'_> {
         // Overflow text ending the story with a paragraph break (`(\r) TX`) adds no paragraph.
         if overflow && decoded == "\n" {
             if t.pending_break.is_none() {
-                let para = (!t.para_taken).then(|| (st.para.clone(), st.tabs_version));
+                let para = (!t.para_taken).then(|| (st.para.clone(), st.tabs_version, st.tabs_cut));
                 t.pending_break = Some(PendingBreak { vertical: st.vertical, japanese_layout: st.japanese_layout, para });
             }
             return;
@@ -1766,8 +1768,8 @@ impl Reader<'_> {
         (style.overprint_fill, style.overprint_stroke) = (gs.overprint_fill, gs.overprint_stroke);
         let mut text = String::new();
         if let Some(brk) = brk {
-            if let Some((mut para, tabs_version)) = brk.para {
-                t.begin_para(&mut para, tabs_version);
+            if let Some((mut para, tabs_version, tabs_cut)) = brk.para {
+                t.begin_para(&mut para, tabs_version, tabs_cut);
             }
             text.push('\n');
             t.para_taken = false;
@@ -1776,13 +1778,13 @@ impl Reader<'_> {
         let at = text.len();
         for c in decoded.chars() {
             if c != '\n' && !t.para_taken {
-                t.begin_para(&mut st.para, st.tabs_version);
+                t.begin_para(&mut st.para, st.tabs_version, st.tabs_cut);
                 t.para_taken = true;
             }
             text.push(c);
             if c == '\n' {
                 if !t.para_taken {
-                    t.begin_para(&mut st.para, st.tabs_version);
+                    t.begin_para(&mut st.para, st.tabs_version, st.tabs_cut);
                 }
                 t.para_taken = false;
             }
@@ -1923,8 +1925,8 @@ impl Reader<'_> {
         // started: it takes the attributes in force at the overflow break that ends it, else here.
         if !t.para_taken {
             match t.pending_break.take().and_then(|b| b.para) {
-                Some((mut para, tabs_version)) => t.begin_para(&mut para, tabs_version),
-                None => t.begin_para(&mut self.type_state.para, self.type_state.tabs_version),
+                Some((mut para, tabs_version, tabs_cut)) => t.begin_para(&mut para, tabs_version, tabs_cut),
+                None => t.begin_para(&mut self.type_state.para, self.type_state.tabs_version, self.type_state.tabs_cut),
             }
         }
         let mut paras = std::mem::take(&mut t.paras);

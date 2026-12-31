@@ -10581,7 +10581,15 @@ fn legacy_tab_definitions_skipped_capped_and_left_open() {
     // definition follows. A description that is skipped doesn't count.
     let full: String = (0..1024).map(|i| format!("0 0 1 {i} Xe\n")).collect();
     let over = format!("36 1100 Xb\n{many}XB");
+    let small = "36 1 Xb\n0 0 1 72 Xe\nXB";
+    // An empty paragraph takes the definition in force at the break that ends it, or where the text ends.
+    let ending = |rest: &str| point_type("", "A\\r").replace("TO\n", &format!("{rest}\nTO\n"));
     for (art, warned) in [
+        (point_type(&format!("(A\\r) Tx\n{over}\n(\\r) TX\n{small}"), "B"), true),
+        (point_type(&format!("(A\\r) Tx\n{over}\n{small}\n(\\r) TX"), "B"), false),
+        (ending(&over), true),
+        (ending(&format!("{over}\n(\\r) TX\n{small}")), true),
+        (ending(&format!("{over}\n{small}")), false),
         (point_type(&over, "C"), true),
         (on_hidden_lines(&point_type(&over, "C")), false),
         (format!("{}{}", point_type(&over, ""), point_type("", "C")), true),
