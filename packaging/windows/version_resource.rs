@@ -16,6 +16,10 @@ pub fn embed(file: &str, internal_name: &str, description: &str) -> Result<(), S
         .set("LegalCopyright", "Copyright (c) the VectorCraft authors. MIT OR Apache-2.0.")
         .set("OriginalFilename", file)
         .set("InternalName", internal_name);
+    if std::path::Path::new(file).extension().is_some_and(|ext| ext == "dll") {
+        // `VFT_DLL` (https://learn.microsoft.com/en-us/windows/win32/menurc/versioninfo-resource).
+        res.set_version_info(winresource::VersionInfo::FILETYPE, 2);
+    }
     if let Err(e) = res.compile() {
         if std::env::var_os("VECTORCRAFT_REQUIRE_WINRES").is_some() {
             return Err(format!("embedding the version resource of {file} failed: {e}"));
