@@ -198,7 +198,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
         id: "Units",
         sections: &[
             section("Units", &["unitsGeneral", "unitsStroke", "unitsType", "unitsAsianType"]),
-            section("Options", &["numbersWithoutUnitsArePoints", "transformUnitSteps", "dimensionOptionsPerDocument"]),
+            section("Options", &["numbersWithoutUnitsArePoints", "transformUnitSteps", "sizeUnitMenu", "dimensionOptionsPerDocument"]),
             section("Object Identification", &["identifyObjectsBy"]),
         ],
     },

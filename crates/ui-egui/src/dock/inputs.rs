@@ -410,13 +410,13 @@ pub(crate) fn alignment(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 
 pub(crate) fn transform(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
     let prefs = &app.session.prefs;
     (
-        (app.ui.transform_panel.reference_point, app.ui.transform_panel.size_unit),
+        (app.ui.transform_panel.reference_point, app.ui.transform_panel.size_unit, app.ui.transform_panel.artboard_size_unit),
         app.ui.transform_panel.popover,
         (app.ruler_origin(), app.view().map(|v| v.artboard), app.session.active().and_then(|st| st.isolation)),
         app.ui.screen_mode,
         panels::part_hidden(app, "xf-hide-options"),
         prefs.use_registration_point_for_symbol,
-        (prefs.constrain_proportions, prefs.transform_unit_steps),
+        (prefs.constrain_proportions, prefs.transform_unit_steps, prefs.size_unit_menu),
         prefs.transform_panel_patterns.clone(),
         prefs.transform_pattern_tiles,
         (prefs.scale_corners, prefs.scale_strokes, prefs.show_on_shape_creation),

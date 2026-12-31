@@ -1569,7 +1569,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut groups = TransformGroups::NONE;
     (groups.reference, groups.position, groups.size) = (true, true, true);
     let fields = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked)).groups(groups).bar();
-    let out = transform::show_fields(app, ui, fields, target);
+    let out = transform::show_fields(app, ui, fields, target, transform::SizeScope::Selection);
     if let Some(on) = out.linked {
         edits.push(("linked", json!(on)));
     }
