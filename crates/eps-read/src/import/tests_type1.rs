@@ -309,6 +309,9 @@ fn joined_letters_in_mixed_text_measure_as_they_show() {
     for moved in [shown, outlined] {
         check(&format!("{setup} {moved} (A\\310\\3111) stringwidth pop sub abs 0.01 lt"));
     }
+    // The outlines are where the letters show: the number ends as far before the end as it does alone.
+    let right = |text: &str| format!("newpath 10 20 moveto ({text}) true charpath pathbbox pop 3 1 roll pop pop 10 sub ({text}) stringwidth pop sub");
+    check(&format!("{setup} {} {} sub abs 0.01 lt", right("A\\310\\3111"), right("1")));
     let alone = "(A) stringwidth pop (\\310) stringwidth pop add (\\311) stringwidth pop add (1) stringwidth pop add";
     check(&format!("{setup} {alone} (A\\310\\3111) stringwidth pop sub abs 0.1 gt"));
     // The outline of the number, the last one, lies where the joined letters end.

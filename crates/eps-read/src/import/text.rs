@@ -1014,20 +1014,19 @@ impl Interp<'_> {
                 return Ok(moved);
             }
             // Each group is outlined alone, where `show` places it: past the joined letters before it.
-            let size = t.runs.first().map_or(1.0, |run| run.style.size);
+            let (_, f1) = it.font()?;
+            let size = t.runs.first().map_or(1.0, |r| r.style.size);
             let natural = advances(&typed, &layout, None, size);
             drop(layout);
-            let (_, f1) = it.font()?;
             let mut pen = at;
-            let mut k = 0;
+            let mut natural = natural.iter();
             let mut chars = codes.text.chars();
             for (range, n) in code_groups(&codes.text, &codes.codes) {
                 let part = take_chars(&mut chars, n);
                 let own = codes.codes.get(range).unwrap_or_default();
                 it.set_type_part(&Typed::of(part, own, false), pen, draw)?;
-                let width = natural.get(k..k + n).map_or(0.0, |w| w.iter().sum::<f64>()) / size;
-                pen += f1 * Point::new(width, 0.0) - f1 * Point::ZERO;
-                k += n;
+                let along = natural.by_ref().take(n).sum::<f64>() / size;
+                pen += f1 * Point::new(along, 0.0) - f1 * Point::ZERO;
             }
             it.g.cur = Some(it.xf() * (at + moved));
             Ok(moved)

@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
 use serde_json::json;
-use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
+use vectorcraft_color::{Color, Gradient, GradientGeom, GradientPaint, Paint};
 use vectorcraft_doc::text::{Bullet, NumberStyle, ParaList};
-use vectorcraft_doc::{CharStyle, Document, Effect, Node, NodeKind, ParaStyle, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{CharStyle, Document, Effect, Node, NodeKind, ParaStyle, PathEffect, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FALLBACK_FAMILY, FontDb};
 
 use crate::*;
@@ -1134,16 +1134,21 @@ fn mark_text(text: &str) -> Option<TextObject> {
 /// Decode semantic cluster mappings directly: ActualText replaces its enclosed glyphs, whose
 /// CIDs otherwise resolve through the active font's ToUnicode. A shared mark glyph can only
 /// carry one ToUnicode value; its other clusters must still occur exactly once via ActualText.
+/// → the text batches of the first page and its forms, the replacements, and all that is read.
 fn mark_stream(bytes: &[u8]) -> (usize, Vec<String>, Vec<String>) {
+    use craft::pdf::syntax::{Pdf, object::Dict};
+    let file = Pdf::new(Arc::new(bytes.to_vec())).unwrap();
+    let page = &file.pages()[0];
+    marks_in(page.page_stream().unwrap(), &page.raw().get::<Dict<'_>>(b"Resources").unwrap())
+}
+
+/// [`mark_stream`] of `content`, whose resources are `resources`.
+fn marks_in(content: &[u8], resources: &craft::pdf::syntax::object::Dict<'_>) -> (usize, Vec<String>, Vec<String>) {
     use craft::pdf::syntax::{
-        Pdf,
         content::UntypedIter,
         object::{Dict, Object, Stream},
     };
-    let file = Pdf::new(Arc::new(bytes.to_vec())).unwrap();
-    let page = &file.pages()[0];
-    let resources = page.raw().get::<Dict<'_>>(b"Resources").unwrap();
-    let fonts = resources.get::<Dict<'_>>(b"Font").unwrap();
+    let fonts = resources.get::<Dict<'_>>(b"Font").unwrap_or_default();
     let mut font_maps = std::collections::BTreeMap::new();
     for name in fonts.keys() {
         let font = fonts.get::<Dict<'_>>(name.as_ref()).unwrap();
@@ -1164,12 +1169,23 @@ fn mark_stream(bytes: &[u8]) -> (usize, Vec<String>, Vec<String>) {
         assert_eq!(unique.len(), mappings.len(), "a cluster must not be assigned to multiple glyphs: {mappings:?}");
         font_maps.insert(name.as_ref().to_vec(), mappings);
     }
-    let mut ops = UntypedIter::new(page.page_stream().unwrap());
+    let mut ops = UntypedIter::new(content);
     let (mut batches, mut actual, mut mapped) = (0, vec![], vec![]);
     let (mut marked, mut font) = (vec![], vec![]);
     while let Some(op) = ops.next() {
         match &**op.operator {
             b"BT" => batches += 1,
+            b"Do" => {
+                let Some(Object::Name(name)) = op.operands().next() else { panic!("form name") };
+                let form = resources.get::<Dict<'_>>(b"XObject").unwrap().get::<Stream<'_>>(name.as_ref()).unwrap();
+                if let Some(own) = form.dict().get::<Dict<'_>>(b"Resources") {
+                    assert!(!marked.contains(&true), "a form's own replacements aren't nested");
+                    let inner = marks_in(&form.decoded().unwrap(), &own);
+                    batches += inner.0;
+                    actual.extend(inner.1);
+                    mapped.extend(inner.2);
+                }
+            }
             b"Tf" => {
                 let Some(Object::Name(name)) = op.operands().next() else { panic!("font name") };
                 font = name.as_ref().to_vec();
@@ -1329,6 +1345,67 @@ fn mark_text_columns_and_rotations_keep_their_boundaries() {
     let r = pdf(&d, false);
     assert_eq!(mark_stream(&r.bytes).0, layout.glyphs.len(), "different rotations still split");
     mark_placement(&r.bytes, &pdf(&d, true).bytes);
+}
+
+/// Type `text` with clusters of several glyphs along an arc, its glyphs turned or slanted by `effect`.
+fn mark_text_on_an_arc(text: &str, effect: PathEffect) -> Option<TextObject> {
+    let mut arc = BezPath::new();
+    arc.move_to((40.0, 200.0));
+    arc.curve_to((100.0, 80.0), (260.0, 80.0), (320.0, 200.0));
+    let mut t = mark_text(text)?;
+    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&arc), start: 0.0, end: None };
+    t.path_effect = effect;
+    Some(t)
+}
+
+/// The glyphs of a cluster are turned by their own angles on a curved path, so they aren't written in
+/// one line of text; the cluster is still read once.
+#[test]
+fn mark_text_on_a_curved_path_is_read_once() {
+    let text = "مُحَمَّد";
+    // The arc bends the glyphs of joining letters (Rainbow), whose text is written unseen.
+    for (effect, bends) in [(PathEffect::Skew, false), (PathEffect::Rainbow, true)] {
+        let Some(t) = mark_text_on_an_arc(text, effect) else { return };
+        let layout = vectorcraft_text::layout(FontDb::global(), &t);
+        assert_eq!(layout.glyphs.iter().any(|g| g.bend.is_some()), bends);
+        let apart =
+            |w: &[vectorcraft_text::PositionedGlyph]| (w[0].byte, w[0].len) == (w[1].byte, w[1].len) && (w[0].angle - w[1].angle).abs() > 1e-4;
+        assert!(layout.glyphs.windows(2).any(apart), "a mark is turned otherwise than its letter");
+        let clusters: std::collections::BTreeSet<_> = layout.glyphs.iter().map(|g| (g.byte, g.len)).collect();
+        let mut want: Vec<_> = clusters.into_iter().map(|(byte, len)| text[byte..byte + len].to_string()).collect();
+        let d = doc(vec![t]);
+        let r = pdf(&d, false);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let (_, _, mut read) = mark_stream(&r.bytes);
+        want.sort();
+        read.sort();
+        assert_eq!(read, want, "{effect:?}");
+        mark_placement(&r.bytes, &pdf(&d, true).bytes);
+    }
+}
+
+/// A mark with a color of its own is written apart from its letter, whose text holds both characters.
+#[test]
+fn a_mark_of_another_color_is_read_with_its_letter() {
+    let Some(mut t) = mark_text("\u{628}") else { return };
+    let red = CharStyle { fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), ..t.runs[0].style.clone() };
+    t.runs.push(TextRun::new("\u{64E}", red));
+    let layout = vectorcraft_text::layout(FontDb::global(), &t);
+    assert!(layout.glyphs.windows(2).any(|g| g[0].byte == g[1].byte && g[0].run != g[1].run), "the letter and its mark share a cluster");
+    let read_of = |t: TextObject| mark_stream(&pdf(&doc(vec![t]), false).bytes).2;
+    assert_eq!(read_of(t.clone()).concat(), "\u{628}\u{64E}");
+
+    // A letter with a stroke alone is drawn as a path, so its mark is written with the cluster's text.
+    let letter = &mut t.runs[0].style;
+    (letter.fill, letter.stroke, letter.stroke_width) = (Paint::None, Paint::solid(Color::BLACK), 1.0);
+    assert_eq!(read_of(t.clone()).concat(), "\u{628}\u{64E}");
+
+    // So is it when the letter's gradient is too far away to be written.
+    let far = GradientGeom { start: Point::new(1e9, 0.0), end: Point::new(2e9, 0.0), aspect: 1.0, focal: None };
+    let letter = &mut t.runs[0].style;
+    letter.fill = Paint::Gradient(Box::new(GradientPaint { geom: Some(far), ..GradientPaint::new(Gradient::default()) }));
+    letter.stroke = Paint::None;
+    assert_eq!(read_of(t).concat(), "\u{628}\u{64E}");
 }
 
 #[test]
