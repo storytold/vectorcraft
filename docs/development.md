@@ -1333,7 +1333,8 @@ macOS reads synchronously. Keep helper target gates aligned with their callers i
 dead-code warnings across the workspace.
 
 `Cargo.toml` denies these clippy lints for the whole workspace, and `cargo xtask ci` runs clippy with
-`-D warnings`. The gate targets the current stable Rust (`rust-version` in `Cargo.toml` is only the
+`-D warnings`. Its last step, `cargo xtask wasm`, runs clippy again for `wasm32-unknown-unknown`, which
+covers the web app and the code of the other crates that only the web build compiles. The gate targets the current stable Rust (`rust-version` in `Cargo.toml` is only the
 minimum that builds the app, and no toolchain is pinned): when a new stable adds lints, they are fixed
 in the code:
 
