@@ -1514,6 +1514,9 @@ impl<'p> Builder<'p> {
         // Where art that no group marks goes, on its own or as the frame.
         let rest = self.shown_group(group);
         let whole = self.frame_group(group, &f.child_groups);
+        let lone = f.is_one_group();
+        // Is the art that goes on that of one group, and how much is in the frame round it before that?
+        let (mut from_group, around) = (lone && !matches!(f.kind, FrameKind::Group { .. }), self.frame_len());
         let node = match f.kind {
             FrameKind::Root => None,
             FrameKind::Skip => {
@@ -1569,6 +1572,8 @@ impl<'p> Builder<'p> {
                 // nothing of its own and is drawn straight in another one, they do that as elements of the
                 // outer one.
                 let own = opacity < 0.999 || blend != BlendMode::Normal || mask.is_some() || isolate;
+                // Neither has one whose art shows the same without the group that is alone in it.
+                let knockout = knockout && (own || !lone);
                 let alpha = (opacity < 0.999 || mask.is_some()) && self.open_groups.in_knockout();
                 let shaped = alpha && self.form_is_shape(&mut children, f.alpha_is_shape);
                 let (_, art) = clip_chain(&children);
@@ -1636,6 +1641,7 @@ impl<'p> Builder<'p> {
                     self.plain_groups.insert(g.id, drawn);
                     Some(g)
                 } else if plain {
+                    from_group = !outer;
                     grouped(children, child_groups, rest).for_each(|(c, g)| self.emit_apart(c, g));
                     None
                 } else if let [only] = children.as_slice()
@@ -1694,6 +1700,11 @@ impl<'p> Builder<'p> {
         };
         if let Some(n) = node {
             self.emit_in(Arc::new(n), whole);
+        } else if from_group
+            && around == 0
+            && let Some(f) = self.stack.last_mut()
+        {
+            f.from_group = Some(f.children.len());
         }
     }
 

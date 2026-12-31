@@ -56,11 +56,28 @@ pub(super) struct Frame {
     /// The opacity and the soft mask of the transparency group are part of its shape
     /// ([`Builder::alpha_is_shape`]).
     pub(super) alpha_is_shape: bool,
+    /// The first art in it, which was this many of `children`, was that of one transparency group that added
+    /// nothing and left its art here.
+    pub(super) from_group: Option<usize>,
 }
 
 impl Frame {
     pub(super) fn new(kind: FrameKind) -> Self {
-        Self { kind, children: vec![], group: None, child_groups: vec![], painted: Painted::default(), measured: 0, alpha_is_shape: false }
+        Self {
+            kind,
+            children: vec![],
+            group: None,
+            child_groups: vec![],
+            painted: Painted::default(),
+            measured: 0,
+            alpha_is_shape: false,
+            from_group: None,
+        }
+    }
+
+    /// Is all the art in it that of one transparency group that added nothing ([`Self::from_group`])?
+    pub(super) fn is_one_group(&self) -> bool {
+        !self.children.is_empty() && self.from_group == Some(self.children.len())
     }
 }
 

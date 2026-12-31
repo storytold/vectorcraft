@@ -349,26 +349,49 @@ fn a_clip_in_a_transparency_group_stays_one_group() {
     }
 }
 
-/// A knockout group that holds one plain group, whose see-through objects overlap, adds nothing to the page and
-/// goes. A clip in it, in the plain group or round it, then keeps the art of each layer on that layer, also in
-/// another clip, and the art of a layer that is off stays hidden there. Next to other art of the knockout group,
-/// the clip stays one clip group.
+/// A knockout group that holds one plain group adds nothing to the page and goes, whether the objects of the
+/// plain group are see-through and overlap or are opaque and apart. A clip in it, in the plain group or round it,
+/// then keeps the art of each layer on that layer, also in another clip, and the art of a layer that is off stays
+/// hidden there. Next to another object of the knockout group, invisible text too, the clip stays one clip group,
+/// and the art of a layer that is off is left out.
 #[test]
 fn a_clip_in_a_knockout_group_that_goes_keeps_its_art_on_its_layers() {
+    let overlapping = "/GS gs /OC /MC0 BDC 1 0 0 rg 30 10 30 10 re f EMC /OC /MC1 BDC 0 0 1 rg 45 10 30 10 re f EMC";
+    let apart = "/OC /MC0 BDC 1 0 0 rg 30 10 10 10 re f EMC /OC /MC1 BDC 0 0 1 rg 60 10 10 10 re f EMC";
+    for art in [overlapping, apart] {
+        clips_of_a_lone_group_keep_their_layers(art);
+    }
+}
+
+/// The cases of [`a_clip_in_a_knockout_group_that_goes_keeps_its_art_on_its_layers`] for `art`, which is red on the
+/// first layer and blue on the second.
+fn clips_of_a_lone_group_keep_their_layers(art: &str) {
     let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
-    let art = "/GS gs /OC /MC0 BDC 1 0 0 rg 30 10 30 10 re f EMC /OC /MC1 BDC 0 0 1 rg 45 10 30 10 re f EMC";
-    let around = "q -20 0 m 120 0 l 50 130 l h W n";
+    // The second one reaches past the box of the forms, which then clips it too.
+    let (around, outside) = ("q 0 0 m 100 0 l 100 40 l 70 100 l 30 100 l 0 40 l h W n", "q -20 0 m 120 0 l 50 130 l h W n");
     let form_no = first_extra(1) + 2;
     let (in_plain, round_plain) = (format!("{TRIANGLE} {art} Q"), format!("{TRIANGLE} /X1 Do Q"));
+    let (square, unseen) = ("0 1 0 rg 90 90 5 5 re f", "BT /F 8 Tf 3 Tr 5 90 Td (A) Tj ET");
+    // One open path as two clips with nothing in them opens as a path that isn't painted.
+    let unpainted = "q 80 80 m 95 80 l 95 95 l W n q 80 80 m 95 80 l 95 95 l W n Q Q";
     for (outer, inner, clips) in [
         ("/X1 Do".to_string(), in_plain.clone(), 1),
         (round_plain.clone(), art.to_string(), 1),
         ("/X1 Do".to_string(), format!("{around} {in_plain} Q"), 2),
         (format!("{around} {round_plain} Q"), art.to_string(), 2),
+        ("/X1 Do".to_string(), format!("{outside} {in_plain} Q"), 3),
+        (format!("{outside} {round_plain} Q"), art.to_string(), 3),
     ] {
-        for (beside, config) in [("", ""), ("", "/OFF [{B}]"), ("0 1 0 rg 90 90 5 5 re f", "")] {
+        for (beside, config) in
+            [("", ""), ("", "/OFF [{B}]"), (square, ""), (square, "/OFF [{B}]"), (unseen, "/OFF [{B}]"), (unpainted, "/OFF [{B}]")]
+        {
             let (_, catalog, ids) = groups(1, config);
-            let resources = format!("{} /XObject << /X1 {} 0 R >> /ExtGState << /GS << /ca 0.5 >> >>", page(ids).resources, form_no + 1);
+            let resources = format!(
+                "{} /XObject << /X1 {} 0 R >> /ExtGState << /GS << /ca 0.5 >> >> \
+                 /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>",
+                page(ids).resources,
+                form_no + 1
+            );
             let form = |flags: &str, content: &str| {
                 let dict = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency";
                 stream(&format!("{dict} {flags} >> /Resources << {resources} >>"), content)
@@ -398,6 +421,37 @@ fn a_clip_in_a_knockout_group_that_goes_keeps_its_art_on_its_layers() {
                 assert_eq!(on("Over").len(), 0, "the art is in one knockout group: {what}");
             }
         }
+    }
+}
+
+/// The art of a hidden layer in a knockout group round one plain group stays on its layer while the clips round
+/// it can be cut by layer. In more nested clips it is left out, with a warning.
+#[test]
+fn deeply_nested_clips_in_a_lone_group_leave_out_the_art_of_a_hidden_layer() {
+    let art = "/OC /MC0 BDC 1 0 0 rg 30 10 10 10 re f EMC /OC /MC1 BDC 0 0 1 rg 60 10 10 10 re f EMC";
+    let form_no = first_extra(1) + 2;
+    // A clip with nothing in it beside the plain group adds no object.
+    let empty = format!("{TRIANGLE} Q");
+    let most = crate::import_scan::MAX_NESTING;
+    for (nested, left_out) in [(4, false), (most, false), (most + 2, true)] {
+        // Each clip is a triangle of its own, round all of the art.
+        let clips: String = (0..nested).map(|i| format!("0 0 m 100 0 l 50 {} l h W n ", 100 - i)).collect();
+        let (_, catalog, ids) = groups(1, "/OFF [{B}]");
+        let resources = format!("{} /XObject << /X1 {} 0 R >>", page(ids).resources, form_no + 1);
+        let form = |flags: &str, content: &str| {
+            let dict = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency";
+            stream(&format!("{dict} {flags} >> /Resources << {resources} >>"), content)
+        };
+        let (knockout, plain) = (form("/K true", &format!("{empty} /X1 Do {empty}")), form("", &format!("q {clips} {art} Q")));
+        let page = PdfPage { resources: format!("/XObject << /X0 {form_no} 0 R >>"), ..PdfPage::new(100.0, 100.0, "/X0 Do") };
+        let bytes = pdf_with_catalog(&[page], &[&ocg("Under", ""), &ocg("Over", ""), &knockout, &plain], &catalog, None);
+        let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let mut found = vec![];
+        colors_where(&r.document.layers, |n| n.visible, true, &mut found);
+        let blue = (Color::rgb(0.0, 0.0, 1.0), false);
+        assert_eq!(found.contains(&blue), !left_out, "{nested} clips: {found:?}");
+        assert!(found.contains(&(Color::rgb(1.0, 0.0, 0.0), true)), "{nested} clips: {found:?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("the art of hidden layers was left out")), left_out, "{nested} clips: {:?}", r.warnings);
     }
 }
 
