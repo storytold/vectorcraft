@@ -715,12 +715,14 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
 }
 
 /// `art`, what an envelope bends in place of `from`, with the look of `from` ([`carry_look`]) and its
-/// attributes ([`Node::stand_in_for`]), marked when `from` is type ([`mark_bent_type`]), but not in a
-/// clipping path, which clips by flat outlines.
+/// attributes ([`Node::stand_in_for`]). When `from` is type and `art` the group of its outlines, it is
+/// marked ([`mark_bent_type`]), but not in a clipping path, which clips by flat outlines. Type can also
+/// be one path already, with the 3D effects of its own fills and strokes.
 fn art_to_bend(from: &Node, art: Node, clipping: bool) -> Node {
     let mut art = carry_look(from, art);
     art.stand_in_for(from);
-    if matches!(from.kind, NodeKind::Text(_)) && !clipping { mark_bent_type(from, art) } else { art }
+    let outlines = matches!(from.kind, NodeKind::Text(_)) && matches!(art.kind, NodeKind::Group { .. });
+    if outlines && !clipping { mark_bent_type(from, art) } else { art }
 }
 
 /// `outlines`, the group of the outlines of type `from`, marked as such, with the outlines that the
