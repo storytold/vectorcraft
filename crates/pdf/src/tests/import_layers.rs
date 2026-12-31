@@ -349,6 +349,53 @@ fn a_clip_in_a_transparency_group_stays_one_group() {
     }
 }
 
+/// A knockout group that holds one plain group, whose see-through objects overlap, adds nothing to the page and
+/// goes. A clip in it, in the plain group or round it, then keeps the art of each layer on that layer, also in
+/// another clip. Next to other art of the knockout group, the clip stays one clip group.
+#[test]
+fn a_clip_in_a_knockout_group_that_goes_keeps_its_art_on_its_layers() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let art = "/GS gs /OC /MC0 BDC 1 0 0 rg 30 10 30 10 re f EMC /OC /MC1 BDC 0 0 1 rg 45 10 30 10 re f EMC";
+    let around = "q -20 0 m 120 0 l 50 130 l h W n";
+    let form_no = first_extra(1) + 2;
+    let (in_plain, round_plain) = (format!("{TRIANGLE} {art} Q"), format!("{TRIANGLE} /X1 Do Q"));
+    for (outer, inner, clips) in [
+        ("/X1 Do".to_string(), in_plain.clone(), 1),
+        (round_plain.clone(), art.to_string(), 1),
+        ("/X1 Do".to_string(), format!("{around} {in_plain} Q"), 2),
+        (format!("{around} {round_plain} Q"), art.to_string(), 2),
+    ] {
+        for beside in ["", "0 1 0 rg 90 90 5 5 re f"] {
+            let (_, catalog, ids) = groups(1, "");
+            let resources = format!("{} /XObject << /X1 {} 0 R >> /ExtGState << /GS << /ca 0.5 >> >>", page(ids).resources, form_no + 1);
+            let form = |flags: &str, content: &str| {
+                let dict = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency";
+                stream(&format!("{dict} {flags} >> /Resources << {resources} >>"), content)
+            };
+            let (knockout, plain) = (form("/K true", &format!("{outer} {beside}")), form("", &inner));
+            let page = PdfPage { resources: format!("/XObject << /X0 {form_no} 0 R >>"), ..PdfPage::new(100.0, 100.0, "/X0 Do") };
+            let layers = [ocg("Under", ""), ocg("Over", "")];
+            let d = import(&pdf_with_catalog(&[page], &[&layers[0], &layers[1], &knockout, &plain], &catalog, None)).unwrap();
+            let what = format!("{outer} | {inner} | {beside}");
+            // The colors on the layer with this name, in the order drawn.
+            let on = |name: &str| {
+                let mut art = vec![];
+                let layers: Vec<_> = d.layers.iter().filter(|l| l.name.as_deref() == Some(name)).cloned().collect();
+                colors_where(&layers, |_| true, true, &mut art);
+                art.into_iter().map(|(color, _)| color).collect::<Vec<_>>()
+            };
+            let cut = d.layers.iter().map(|l| clip_groups(l).len()).collect::<Vec<_>>();
+            if beside.is_empty() {
+                assert_eq!((on("Under"), on("Over")), (vec![red], vec![blue]), "{what}");
+                assert_eq!(cut, [clips, clips], "{what}");
+            } else {
+                assert_eq!(on("Under").first(), Some(&red), "{what}");
+                assert_eq!(on("Over").len(), 0, "the art is in one knockout group: {what}");
+            }
+        }
+    }
+}
+
 /// A transparency group that shows as its art does without it isn't kept as one group, so the art in it stays
 /// on its layers, that of a hidden one too. One that isolates, knocks out, or is composited see-through, in
 /// a blend mode or with a soft mask goes to one layer, and the art of the hidden one is left out.

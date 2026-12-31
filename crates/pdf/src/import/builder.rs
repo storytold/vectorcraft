@@ -12,7 +12,7 @@ use super::overlap::{MAX_OVERLAP_WORK, outlines_cover_later_glyphs, paint_over_e
 use super::reshaped;
 use super::state::{
     Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, MixedClip, OfText, Painted, PatternReading, Saved,
-    Shows, TextElement, bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, stroke_layer, touches, type_stroke,
+    Shows, TextElement, WholeClip, bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, stroke_layer, touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, BottomCover, CacheKey, CellBlends, Color, Colors, Families, FillLayer,
@@ -210,6 +210,7 @@ impl<'p> Builder<'p> {
             unsure: false,
             marked: vec![],
             mixed: HashMap::new(),
+            whole_clips: HashMap::new(),
             nested: 0,
             image_scope: None,
             white_images: false,
@@ -395,6 +396,7 @@ impl<'p> Builder<'p> {
         self.layer_begins = false;
         self.open_groups = Default::default();
         self.plain_groups.clear();
+        self.whole_clips.clear();
         self.whole_blends.clear();
         self.blend = BlendMode::Normal;
         self.fill_overprint = (false, 0);
@@ -1563,6 +1565,9 @@ impl<'p> Builder<'p> {
                     // The group composites its art together, so it can't be split by layer. Before its art
                     // changes places, while each object has its group.
                     self.keep_whole(&mut children, &child_groups);
+                    for n in &children {
+                        self.whole_clips.remove(&n.id);
+                    }
                 }
                 let inner = !knockout && self.knock_out_inner_groups(&mut children);
                 let (depth, art) = clip_chain(&children);
@@ -1612,7 +1617,7 @@ impl<'p> Builder<'p> {
                     self.plain_groups.insert(g.id, drawn);
                     Some(g)
                 } else if plain {
-                    grouped(children, child_groups, rest).for_each(|(c, g)| self.emit_in(c, g));
+                    grouped(children, child_groups, rest).for_each(|(c, g)| self.emit_apart(c, g));
                     None
                 } else if let [only] = children.as_slice()
                     && !knockout
@@ -1689,10 +1694,10 @@ impl<'p> Builder<'p> {
     /// clip path.
     ///
     /// A transparency group that composites its art together is one object, on one layer, so the art of
-    /// a clip in it stays in one clip group, on the layer of `whole`. So does the art that shows when
-    /// there is no room for the copies, on the first of its layers that shows most; [`Self::split_mixed`]
-    /// still parts it by what prints when there is room for that. Art on hidden layers then goes on
-    /// without its clip.
+    /// a clip in it stays in one clip group, on the layer of `whole`, unless that group turns out to add
+    /// nothing ([`Self::emit_apart`]). So does the art that shows when there is no room for the copies, on
+    /// the first of its layers that shows most; [`Self::split_mixed`] still parts it by what prints when
+    /// there is room for that. Art on hidden layers then goes on without its clip.
     ///
     /// A clip that starts in the group `opened` and cuts art of another one goes to
     /// [`Self::shared_clips`], unless its art is composited together or shares a clip group.
@@ -1702,9 +1707,22 @@ impl<'p> Builder<'p> {
         }
         let copies = art.chunk_by(|(_, a), (_, b)| a == b).count().saturating_sub(1);
         let is_whole = self.open_groups.is_whole();
-        if copies > 0 && is_whole {
+        // How deep the clip groups of [`Self::whole_clips`] nest in this one, which is one of them round a
+        // group of [`Self::plain_groups`] too: that can open in the clip ([`Self::open_lone_group`]).
+        let inside = |(n, _): &(Arc<Node>, _)| match self.whole_clips.get(&n.id) {
+            Some(inner) => Some(inner.depth + 1),
+            None => self.plain_groups.contains_key(&n.id).then_some(0),
+        };
+        let nested = art.iter().filter_map(inside).max();
+        if is_whole && (copies > 0 || nested.is_some()) {
+            let drawn: Vec<_> = art.iter().map(|(_, g)| *g).collect();
+            let group = if copies > 0 { whole } else { drawn.first().copied().flatten() };
             let node = self.clipped_art(clip, art);
-            self.emit_in(node, whole);
+            let depth = nested.unwrap_or_default();
+            if depth <= MAX_NESTING {
+                self.whole_clips.insert(node.id, WholeClip { drawn, opened, depth });
+            }
+            self.emit_in(node, group);
             return;
         }
         // The file doesn't draw the copies, so each counts as two objects, the clip group and its path.
@@ -1745,6 +1763,29 @@ impl<'p> Builder<'p> {
             let closed = self.current_group();
             self.shared_clips.push(SharedClip { opened, closed, clip: clip_id, art: parts });
         }
+    }
+
+    /// Add `n`, drawn in `group`, to the open frame as the group round it goes and leaves its art. A clip
+    /// group that stayed whole for that group ([`Self::whole_clips`]) is cut again as one outside it is
+    /// ([`Self::pop_clip`]), and so are those in it: the art of each layer goes to that layer.
+    fn emit_apart(&mut self, n: Arc<Node>, group: Option<usize>) {
+        let noted = if self.open_groups.is_whole() { None } else { self.whole_clips.remove(&n.id) };
+        let as_noted = |clip: &WholeClip| {
+            let NodeKind::Group { children, clip: true } = &n.kind else { return false };
+            children.len() == clip.drawn.len() + 1 && n.has_default_transparency()
+        };
+        let Some(WholeClip { drawn, opened, .. }) = noted.filter(as_noted) else {
+            self.emit_in(n, group);
+            return;
+        };
+        self.mixed.remove(&n.id);
+        let mut art = Arc::unwrap_or_clone(n).children_mut().map(std::mem::take).unwrap_or_default().into_iter();
+        let Some(clip) = art.next() else { return };
+        self.stack.push(Frame::new(FrameKind::Clip(Box::new(Arc::unwrap_or_clone(clip)), opened)));
+        for (n, group) in art.zip(drawn) {
+            self.emit_apart(n, group);
+        }
+        self.pop_frame();
     }
 
     /// `art`, each object with the group it was drawn in, in one [`Self::clip_group`] of `clip`.
@@ -2393,10 +2434,15 @@ impl<'p> Builder<'p> {
         at.extend(art.unwrap_or_default());
         if depth == 0 {
             *child_groups = groups;
-        } else if let Some(mixed) = mixed
-            && let Some(clip) = clip.and_then(|id| self.mixed.get_mut(&id))
-        {
-            clip.drawn = mixed.drawn;
+        } else {
+            if let Some(mixed) = mixed
+                && let Some(clip) = clip.and_then(|id| self.mixed.get_mut(&id))
+            {
+                clip.drawn = mixed.drawn;
+            }
+            if let Some(clip) = clip.and_then(|id| self.whole_clips.get_mut(&id)) {
+                clip.drawn = groups;
+            }
         }
         true
     }

@@ -309,6 +309,17 @@ pub(super) struct MixedClip {
     pub(super) ways: Vec<Shows>,
 }
 
+/// A clip group that stayed whole because a group open round it may composite its art together
+/// ([`OpenGroups::is_whole`]), with art of several optional content groups in it.
+pub(super) struct WholeClip {
+    /// The group each object in it was drawn in.
+    pub(super) drawn: Vec<Option<usize>>,
+    /// The innermost group open where the clip starts.
+    pub(super) opened: Option<usize>,
+    /// How many such clip groups are nested in it.
+    pub(super) depth: usize,
+}
+
 /// Where the art of a layer shows, the most first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Shows {
@@ -1052,6 +1063,9 @@ pub(super) struct Builder<'p> {
     /// The clip groups, and those of [`Self::plain_groups`], with art on layers that don't all show
     /// alike ([`Shows`]), until they reach the page ([`Builder::split_mixed`]).
     pub(super) mixed: HashMap<NodeId, MixedClip>,
+    /// The clip groups in the open groups that go on whole, until the last group round them that may
+    /// composite their art together ends ([`Builder::emit_apart`]).
+    pub(super) whole_clips: HashMap<NodeId, WholeClip>,
     pub(super) nested: u32,
     /// The active resource scope for diagnostics while importing nested artwork.
     pub(super) image_scope: Option<ImageScope>,
