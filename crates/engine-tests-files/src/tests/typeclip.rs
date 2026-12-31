@@ -825,6 +825,11 @@ fn creating_outlines_of_type_in_an_overlap_group_with_geometry_effects_keeps_its
 /// as art when it paints.
 #[test]
 fn creating_outlines_of_clipping_type_with_an_inline_graphic_keeps_its_region() {
+    /// Without the bars, only the graphic draws beside spaces.
+    fn unbarred(t: &mut TextObject) {
+        painted(t);
+        without_bars(t);
+    }
     let _fonts = adding_fonts();
     let with_inline = |change: Change, characters: &str| {
         let (mut s, mask) = type_clip(change, false, None, false);
@@ -841,8 +846,9 @@ fn creating_outlines_of_clipping_type_with_an_inline_graphic_keeps_its_region() 
     create_outlines(&mut s, mask, "bars");
     same_look("bars", &before, &picture(&s.doc().unwrap().doc)).unwrap();
 
-    for (what, characters) in [("painted", "HE O"), ("only spaces beside the graphic", "    ")] {
-        let (mut s, mask, _) = with_inline(painted, characters);
+    let cases: [(&str, Change, &str); _] = [("painted", painted, "HE O"), ("only spaces beside the graphic", unbarred, "    ")];
+    for (what, change, characters) in cases {
+        let (mut s, mask, _) = with_inline(change, characters);
         create_outlines(&mut s, mask, what);
         let mut instances = 0;
         s.doc().unwrap().doc.node(mask).unwrap().walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
@@ -1511,18 +1517,19 @@ fn outlining_clipping_type_without_letters_adds_no_empty_group() {
 }
 
 /// The Crop Marks of clipping type without letters go around the reach of its strokes, and Create Outlines
-/// leaves them there: for type that clips on its own and for a frame of a story that clips.
+/// leaves them there: for type that clips on its own, also in a painted frame whose stroke reaches past the
+/// thin one of its characters, and for a frame of a story that clips. The outlines keep no copy of the type.
 #[test]
 fn outlining_stroked_clipping_type_without_letters_keeps_its_crop_marks_in_place() {
     let _fonts = adding_fonts();
     let marks = |doc: &Document, n: &Node| vectorcraft_render::effects::crop_marks_art(Some(doc), n).unwrap().visual_bounds().unwrap();
-    let placed = |story: bool, width: f64| {
-        let what = format!("in a story: {story}, a stroke of {width} pt");
+    let placed = |kind: &str, change: Change, story: bool, width: f64| {
+        let what = format!("{kind}, a stroke of {width} pt");
         let (mut s, mask, text) = if story {
-            let (s, mask, [_, blank]) = story_clip(painted);
+            let (s, mask, [_, blank]) = story_clip(change);
             (s, mask, blank)
         } else {
-            let (s, mask) = type_clip(painted, true, None, false);
+            let (s, mask) = type_clip(change, true, None, false);
             let text = the_type(&s.doc().unwrap().doc);
             (s, mask, text)
         };
@@ -1543,16 +1550,21 @@ fn outlining_stroked_clipping_type_without_letters_keeps_its_crop_marks_in_place
         let before = marks(doc, &doc.node(text).unwrap().clip_paint().stroke.unwrap());
         create_outlines(&mut s, mask, &what);
         let doc = &s.doc().unwrap().doc;
-        let mut after = vec![];
-        doc.node(mask).unwrap().walk(&mut |n| after.extend(n.appearance.has_crop_marks().then(|| marks(doc, n))));
+        let (mut after, mut kept) = (vec![], 0);
+        doc.node(mask).unwrap().walk(&mut |n| {
+            after.extend(n.appearance.has_crop_marks().then(|| marks(doc, n)));
+            kept += usize::from(n.extras().marks_around.is_some());
+        });
+        assert_eq!(kept, 0, "{what}: objects that keep the type their marks were measured by");
         let [after] = after[..] else { panic!("{what}: one object has the marks, not {after:?}") };
         let moved = [after.x0 - before.x0, after.y0 - before.y0, after.x1 - before.x1, after.y1 - before.y1];
         assert!(moved.map(f64::abs).iter().sum::<f64>() < 1e-6, "{what}: {before:?} to {after:?}");
         before
     };
-    for story in [false, true] {
-        let [thin, wide] = [2.0, 22.0].map(|width| placed(story, width));
-        assert!(thin.x0 - wide.x0 > 5.0 && wide.y1 - thin.y1 > 5.0, "in a story: {story}: {thin:?} and {wide:?}");
+    let cases: [(&str, Change, bool); _] = [("alone", painted, false), ("in a painted frame", framed, false), ("in a story", painted, true)];
+    for (kind, change, story) in cases {
+        let [thin, wide] = [2.0, 22.0].map(|width| placed(kind, change, story, width));
+        assert!(thin.x0 - wide.x0 > 5.0 && wide.y1 - thin.y1 > 5.0, "{kind}: {thin:?} and {wide:?}");
     }
 }
 

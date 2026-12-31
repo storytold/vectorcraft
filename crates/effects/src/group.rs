@@ -3565,7 +3565,7 @@ pub(crate) fn within_budget_anywhere(leaves: impl IntoIterator<Item = Node>, pie
 /// Evaluate the visible Pathfinder effects of `group` in order: the resulting child objects.
 /// `None` when the group has no Pathfinder effect. Past the budget ([`PATHFINDER_MAX_SEGMENTS`],
 /// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) for
-/// each effect), or when the path operations refuse to unite its shapes, it returns the children as
+/// each effect), or when the path operations refuse to combine its shapes, it returns the children as
 /// they are ([`leaves_members_apart`]), and a Trap effect with too many shapes near each
 /// other or too complex ones ([`crate::trap::try_traps`]) adds no traps; both fail an evaluation that requires whole
 /// effects ([`crate::try_whole_effects`]). The geometry effects that all the fills and strokes of a
@@ -3699,7 +3699,7 @@ impl Drop for Mixing {
 }
 
 /// The shapes that the visible Pathfinder effects of `group`, a group of plain paths, leave, or `None`
-/// past the budget of [`pathfinder_children`] or when the path operations refuse to unite its shapes.
+/// past the budget of [`pathfinder_children`] or when the path operations refuse to combine its shapes.
 pub(crate) fn combined_paths(group: &Node) -> Option<Vec<Arc<Node>>> {
     let _refused = RefusedScope::enter(None);
     pathfinder_pieces(None, group, None, None).ok()
@@ -3707,7 +3707,7 @@ pub(crate) fn combined_paths(group: &Node) -> Option<Vec<Arc<Node>>> {
 
 /// The shapes the visible Pathfinder effects of `group` leave ([`pathfinder_children`]). Past the
 /// budget it fails with the shapes that the members gave until then, and when the path operations refuse
-/// to unite the shapes, without any. With `shared`, the symbol art is counted there instead of afresh for
+/// to combine the shapes, without any. With `shared`, the symbol art is counted there instead of afresh for
 /// each effect. A refused group is kept for [`refused_before`], which finds it when its members are drawn
 /// or take part in an operation around it.
 fn pathfinder_pieces(
