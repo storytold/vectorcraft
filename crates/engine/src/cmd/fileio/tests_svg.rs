@@ -167,11 +167,12 @@ fn an_svg_names_the_missing_font_of_warped_type_beside_live_type_in_one_symbol()
 }
 
 /// Copies that a Transform effect makes of live type do not make up for warped type in the same missing
-/// font, in the art of a symbol or of a symbol inside it. Without warped type no font is named.
+/// font, in the art of a symbol or of a symbol inside it. Live mask type also cannot stand in for the
+/// warped type. Without warped type no font is named.
 #[test]
 fn an_svg_names_the_missing_font_of_warped_type_beside_live_copies_in_one_symbol() {
     const FONT: &str = "No Such Svg Copied Symbol Family";
-    for (warped, nested) in [(true, false), (true, true), (false, false), (false, true)] {
+    for (warped, nested, masked) in [(true, false, false), (true, true, false), (false, false, false), (false, true, false), (true, false, true)] {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
         let mut create = |y: u32| {
@@ -181,6 +182,12 @@ fn an_svg_names_the_missing_font_of_warped_type_beside_live_copies_in_one_symbol
         let ids = [create(60), create(160)];
         let copies = json!({"moveH": 60, "copies": 2});
         s.execute("effect.apply", &json!({"id": ids[0], "effect": "distort.transform", "params": copies, "item": null})).unwrap();
+        if masked {
+            let mask = s.execute("text.create", &json!({"x": 50, "y": 160, "text": "Mask", "size": 40, "font": FONT})).unwrap()["id"].clone();
+            s.execute("transparency.makeOpacityMask", &json!({"ids": [ids[1], mask], "clip": false})).unwrap();
+            // An unlinked mask stays straight when the object's type bends.
+            s.execute("transparency.unlinkOpacityMask", &json!({"ids": [ids[1]]})).unwrap();
+        }
         if warped {
             s.execute("effect.apply", &json!({"id": ids[1], "effect": "warp.arc", "item": null})).unwrap();
         }
@@ -189,10 +196,15 @@ fn an_svg_names_the_missing_font_of_warped_type_beside_live_copies_in_one_symbol
             s.execute("symbol.new", &json!({"name": "Holder", "ids": [inner]})).unwrap();
         }
         let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
-        let live = String::from_utf8(svg).unwrap().matches("<text").count();
-        assert!(live >= 3, "CONTROL: the copies stay live, {live}");
+        let svg = String::from_utf8(svg).unwrap();
+        let live = svg.matches("<text").count();
+        assert!(live >= 3 + usize::from(masked), "CONTROL: the copies and any mask type stay live, {live}");
+        if masked {
+            let (_, mask) = svg.split_once("<mask ").unwrap();
+            assert!(mask.split_once("</mask>").unwrap().0.contains("<text"), "CONTROL: the mask contains live type");
+        }
         let named = warnings.iter().filter(|w| w.contains(FONT)).count();
-        assert_eq!(named, usize::from(warped), "warped {warped}, nested {nested}: {warnings:?}");
+        assert_eq!(named, usize::from(warped), "warped {warped}, nested {nested}, masked {masked}: {warnings:?}");
     }
 }
 

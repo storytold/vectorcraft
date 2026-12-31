@@ -660,7 +660,8 @@ fn names_missing(db: &FontDb, run: &TextRun) -> bool {
 }
 
 /// For each run of `t`, the fonts of the composite parts that draw its characters, list markers, tab
-/// leaders and Ruby readings. Empty when no run is set in a composite font.
+/// leaders and Ruby readings. Runs drawn in a face the file carries use no parts.
+/// Empty when no run names a composite font.
 fn part_fonts(db: &FontDb, t: &TextObject) -> Vec<BTreeSet<FontName>> {
     if !t.runs.iter().any(|r| db.composite_font(&r.style.font_family).is_some()) {
         return vec![];
@@ -677,6 +678,11 @@ fn part_fonts(db: &FontDb, t: &TextObject) -> Vec<BTreeSet<FontName>> {
             found.extend(parts_of(run, reading));
         }
     });
+    for (found, face) in fonts.iter_mut().zip(db.file_faces(t)) {
+        if face.is_some() {
+            found.clear();
+        }
+    }
     fonts
 }
 

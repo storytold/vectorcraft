@@ -97,6 +97,13 @@ impl TypeCounter<'_> {
         count
     }
 
+    /// Adds the type in the enabled opacity mask of `n` to `count`.
+    fn add_mask(&mut self, n: &Node, count: &mut TypeCount) {
+        if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
+            self.add(&mask.art, false, count);
+        }
+    }
+
     /// Adds the type in `n` to `count`. `shown`: whether `n` counts also when it is hidden.
     fn add(&mut self, n: &Node, shown: bool, count: &mut TypeCount) {
         if !(n.visible || self.hidden || shown) || n.is_template() {
@@ -110,9 +117,7 @@ impl TypeCounter<'_> {
             NodeKind::SymbolInstance { symbol, .. } => count.add(self.shared_count(true, symbol)),
             _ => {}
         }
-        if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
-            self.add(&mask.art, false, count);
-        }
+        self.add_mask(n, count);
         for name in paint_patterns(n) {
             count.add(self.shared_count(false, name));
         }
@@ -214,9 +219,7 @@ impl SymbolType<'_, '_, '_> {
         let found = written.get(&n.id).map_or(&[][..], Vec::as_slice);
         match &n.kind {
             NodeKind::Text(t) if place.in_symbol && !found.is_empty() => {
-                let kept: Vec<TypeCount> = if place.clips { vec![] } else { found.iter().map(|w| self.written.count(w)).collect() };
-                let fonts = type_fonts(t).into_iter().map(|(family, style, _)| (family, style));
-                self.lost.extend(fonts.filter(|font| kept.iter().all(|count| count.of(font) == 0)));
+                self.find_text(t, place.clips, found);
             }
             NodeKind::SymbolInstance { symbol, .. } => self.find_in_symbol(n, symbol, place.clips, found),
             _ => {}
@@ -229,6 +232,25 @@ impl SymbolType<'_, '_, '_> {
             let clips = clip == Some(i);
             self.find(c, Place { shown: clips, clips: place.clips || clips, ..place }, written);
         }
+    }
+
+    /// Looks for the type of `t` in its written objects. The mask art is checked on its own.
+    fn find_text(&mut self, t: &vectorcraft_doc::TextObject, clips: bool, written: &[&Node]) {
+        let kept: Vec<_> = if clips {
+            vec![]
+        } else {
+            written
+                .iter()
+                .map(|w| {
+                    let total = self.written.count(w);
+                    let mut mask = TypeCount::default();
+                    self.written.add_mask(w, &mut mask);
+                    (total, mask)
+                })
+                .collect()
+        };
+        let fonts = type_fonts(t).into_iter().map(|(family, style, _)| (family, style));
+        self.lost.extend(fonts.filter(|font| kept.iter().all(|(total, mask)| total.of(font) <= mask.of(font))));
     }
 
     /// Looks for the type that `instance` of `symbol` draws in each of `written`, the objects written in its

@@ -323,6 +323,27 @@ fn replace_missing_fonts_changes_the_missing_parts_in_use() {
     assert_eq!(part(&s, Kanji).0, GONE);
 }
 
+/// A missing custom set font is replaced when the set takes precedence over a character's class.
+#[test]
+fn replace_missing_fonts_changes_the_custom_set_that_draws_the_text() {
+    let mut s = session();
+    let mut f = font("CF Custom Cleanup");
+    f["custom"] = json!([{"name": "Custom Latin", "characters": "A", "font": "No Such Custom Set Font", "size": 75, "baseline": -15}]);
+    s.execute("type.compositeFonts.set", &json!({"fonts": [f]})).unwrap();
+    let before = s.doc().unwrap().doc.composite_fonts[0].clone();
+    let create = json!({"x": 10, "y": 50, "text": "A", "size": 20, "font": "CF Custom Cleanup"});
+    let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+
+    let r = s.execute("addon.cleanup.replaceFonts", &json!({})).unwrap();
+    assert_eq!(r["runs"], 1, "{r}");
+    let after = &s.doc().unwrap().doc.composite_fonts[0];
+    let part = &after.custom[0].part;
+    assert_eq!(part.font, "Source Sans 3");
+    assert_eq!((part.size, part.baseline), (before.custom[0].part.size, before.custom[0].part.baseline));
+    assert_eq!(after.parts.roman, before.parts.roman);
+    assert_eq!(text(&s, id).runs[0].style.font_family, "CF Custom Cleanup");
+}
+
 /// A tab leader uses the tab's Roman part. The typed digits use the installed Numerals part.
 #[test]
 fn replace_missing_fonts_changes_the_part_that_draws_only_a_tab_leader() {

@@ -33660,7 +33660,9 @@ lands where it was drawn.
   including hidden or locked type and the type in disabled masks. Type drawn in a composite font part whose font is
   unavailable stays in the composite font. When a missing part family draws type, the replacement goes into every
   part where that family is unavailable, keeping the part's size, baseline and scales. When the replacement is a
-  composite font, the type is set in it instead. `warning` names unavailable part fonts and styles, and `warningDetails` lists the warnings one by one.
+  composite font, the type is set in it instead. Only a composite replacement can return warnings. They cover
+  unavailable part fonts and styles used by all type set in that composite font. `warning` combines the warnings,
+  and `warningDetails` lists them individually.
   `runs` counts the style runs changed and those drawn in a changed part. The command fails when the only missing
   fonts in use are parts of the replacement composite font, when a composite font hides the replacement's stored
   family, or when the replacement is unavailable. An unavailable replacement error includes any font folder problems.

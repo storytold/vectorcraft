@@ -481,6 +481,8 @@ pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> (su
 /// read without its template sublayers ([`Document::without_template_sublayers`]).
 /// The instances of symbols whose art has such appearances then become that art ([`symbols::place`]).
 /// `hidden`: what the file does with hidden objects. The budget counts objects left as they are.
+/// `sources` collects original object IDs by fresh ID in the expanded symbol art, including
+/// the instance IDs its roots stand for. `None` collects nothing.
 pub(super) fn expand_appearances_with_sources(
     d: &mut Document,
     hidden: HiddenObjects,
