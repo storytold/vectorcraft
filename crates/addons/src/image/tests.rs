@@ -12,6 +12,7 @@ fn settings(background: Background) -> Settings {
     Settings { background, contiguous: true, measure: Match::Distance, tolerance: 10.0, softness: 10.0 }
 }
 
+/// A color list written as text on CRLF lines with a blank one gives the settings of the same colors as an array.
 #[test]
 fn blank_crlf_lines_in_a_color_list_are_ignored() {
     use serde_json::json;
