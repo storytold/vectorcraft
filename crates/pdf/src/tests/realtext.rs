@@ -80,6 +80,67 @@ fn type_is_written_as_text_in_embedded_subset_fonts() {
     assert!(!String::from_utf8_lossy(&pdf(&d, true).bytes).contains("/Font"));
 }
 
+/// Independent character fill alpha is written with both live text and glyph outlines.
+#[test]
+fn character_fill_opacity_survives_pdf_export() {
+    let mut st = style(24.0);
+    st.fill_opacity = 0.375;
+    let d = doc(vec![TextObject::point(Point::new(20.0, 60.0), "Translucent label", st)]);
+    for outline in [false, true] {
+        let r = pdf(&d, outline);
+        let bytes = String::from_utf8_lossy(&r.bytes);
+        assert!(bytes.contains("/ca 0.375"), "missing character fill alpha (outline={outline})");
+        if !outline {
+            assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Translucent label"]);
+        }
+    }
+}
+
+/// A see-through fill paints a run's glyphs and bars as one path, under invisible text. An opaque one
+/// paints the glyphs as text.
+#[test]
+fn see_through_decorated_type_paints_one_fill_with_invisible_text() {
+    for (underline, strikethrough) in [(true, false), (false, true)] {
+        for fill_opacity in [0.5, 1.0] {
+            let st = CharStyle { fill_opacity, underline, strikethrough, ..style(40.0) };
+            let d = doc(vec![TextObject::point(Point::new(20.0, 60.0), "Hg", st)]);
+            assert_eq!(ops(&d).contains("3 Tr"), fill_opacity < 1.0, "{underline}, {strikethrough}, {fill_opacity}");
+        }
+    }
+}
+
+/// A see-through run stays live when overlapping glyphs share one PDF text object.
+#[test]
+fn see_through_run_outlines_only_overlaps_across_text_objects() {
+    for (text, tracking, leading, fill_opacity, outlined) in
+        [("HHH", -500.0, 60.0, 0.5, false), ("H\nH", 0.0, 60.0, 0.5, false), ("H\nH", 0.0, 1.0, 0.5, true), ("H\nH", 0.0, 1.0, 1.0, false)]
+    {
+        let st = CharStyle { fill_opacity, tracking, leading: Some(leading), ..style(48.0) };
+        let t = TextObject::point(Point::new(20.0, 80.0), text, st);
+        let written = ops(&doc(vec![t]));
+        assert!(written.contains(" BT "), "{text:?} at {leading}: expected text");
+        assert_eq!(written.contains(" 3 Tr "), outlined, "{text:?} at {leading}, opacity {fill_opacity}");
+    }
+}
+
+/// Gradient alpha counts when glyphs meet across text objects or with decoration bars.
+#[test]
+fn gradient_fill_outlines_only_visible_translucent_overlaps() {
+    for (text, underline) in [("Hg", true), ("H\nH", false)] {
+        for (stop_opacity, fill_opacity, outlined) in [(0.0, 1.0, false), (0.0, 0.5, false), (0.5, 1.0, true), (1.0, 1.0, false)] {
+            let mut gradient = Gradient::default();
+            for stop in &mut gradient.stops {
+                stop.opacity = stop_opacity;
+            }
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let st = CharStyle { fill, fill_opacity, underline, leading: Some(1.0), ..style(48.0) };
+            let t = TextObject::point(Point::new(20.0, 80.0), text, st);
+            let written = ops(&doc(vec![t]));
+            assert_eq!(written.contains(" 3 Tr "), outlined, "{text:?}, stop opacity {stop_opacity}, fill opacity {fill_opacity}");
+        }
+    }
+}
+
 /// Type that a Transform effect only moves and copies, on the type or on its group, is written as
 /// text, the copies too.
 #[test]
@@ -1421,18 +1482,43 @@ fn mark_text_pdf_x_variants_export() {
     }
 }
 
+/// The font draws the dots and vowel marks of a letter as glyphs of their own, off the baseline, and the
+/// export gives such a letter as an ActualText span. Every line comes back as one object that reads as it was
+/// typed, in the style it was set in, with its letters where they were.
 #[test]
-#[ignore = "#6165: editable-text importer does not consume ActualText; run explicitly to track the exact round trip"]
-fn mark_text_reader_round_trip_harakat() {
-    let Some(t) = mark_text("مُحَمَّد") else { return };
-    assert_eq!(texts(&import_as(&pdf(&doc(vec![t]), false).bytes, TextAs::Text)), ["مُحَمَّد"]);
-}
-
-#[test]
-#[ignore = "#6165: editable-text importer does not consume ActualText; run explicitly to track the exact round trip"]
-fn mark_text_reader_round_trip_dots() {
-    let Some(t) = mark_text("شنطة") else { return };
-    assert_eq!(texts(&import_as(&pdf(&doc(vec![t]), false).bytes, TextAs::Text)), ["شنطة"]);
+fn arabic_lines_come_back_as_they_were_typed() {
+    use kurbo::Shape;
+    let db = FontDb::global();
+    for text in
+        ["السلام عليكم", "النص العربي يكتب من اليمين إلى اليسار", "قرأ مع 123 أرقام", "مُحَمَّد رسول", "شنطة", "بيت (جديد)", "النص العربي يكتب من PDF"]
+    {
+        let Some(mut t) = mark_text(text) else { return };
+        let width = vectorcraft_text::layout(db, &t).bounds.width();
+        assert!(width > 0.0 && width < 900.0, "{text}");
+        t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+        // Right-to-left point type goes to the left of where it is set.
+        t.xf = Affine::translate((950.0, 100.0));
+        let mut d = Document::new(1000.0, 200.0);
+        let layer = d.layers[0].id;
+        let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+        d.insert(Some(layer), 0, node).unwrap();
+        let opened = import_as(&pdf(&d, false).bytes, TextAs::Text);
+        assert_eq!(texts(&opened), [text]);
+        let ink = |t: &TextObject| {
+            let laid = vectorcraft_text::layout(db, t);
+            laid.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| (t.xf * g.outline.clone()).bounding_box()).collect::<Vec<_>>()
+        };
+        opened.walk(|n| {
+            let NodeKind::Text(read) = &n.kind else { return };
+            assert!(!read.runs.is_empty(), "{text}");
+            assert!(read.runs.iter().all(|run| run.style.font_style == "Regular" && run.style.baseline_shift == 0.0), "{text}: {:?}", read.runs);
+            let (was, is) = (ink(&t), ink(read));
+            assert!(!was.is_empty(), "{text}");
+            assert_eq!(is.len(), was.len(), "{text}");
+            let off = was.iter().zip(&is).map(|(a, b)| (a.center() - b.center()).hypot()).fold(0.0, f64::max);
+            assert!(off < 1.0, "{text}: a glyph moved by {off} pt");
+        });
+    }
 }
 
 /// Type `runs` (with no paint of their own) styled by one solid fill under a solid stroke `weight`

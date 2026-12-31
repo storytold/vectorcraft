@@ -2315,6 +2315,7 @@ fn loaded(
                                             .with_bounding_source(r.bounding_source)
                                             .with_pdf_trim(r.graphic_style_trim_transform, sizes)
                                             .with_srgb_but(r.srgb_but, r.apart)
+                                            .with_art_pages(r.art_pages)
                                     });
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)?
                             }
@@ -2373,7 +2374,7 @@ fn loaded(
                     }
                 }
                 let copy = || editing_copy(o, &fallback).and_then(std::result::Result::ok);
-                vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &mut read.1, imported.user_unit, fallback.legacy_names);
+                vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &imported.art_pages, &mut read.1, imported.user_unit, fallback.legacy_names);
                 vectorcraft_doc::cancel::check()?;
                 text_as = fallback_text;
             }

@@ -624,6 +624,62 @@ fn reordered_file_text_keeps_separate_glyphs() {
     assert_eq!(glyph_lengths(&text[1]), [2, 2], "the file drew two separate glyphs");
 }
 
+/// The brackets of right-to-left type are typed in reading order and drawn as the file draws them, whether
+/// its ToUnicode map names the bracket a glyph draws or the one it stands for.
+#[test]
+fn right_to_left_brackets_are_typed_as_they_read_and_drawn_as_in_the_file() {
+    let db = FontDb::global();
+    let face = db.face("Source Serif 4", "Regular").unwrap();
+    // The glyphs of each line from left to right, their characters in the file, and the type they are.
+    let lines = [
+        ("(A)", "(א)", "(א)"),
+        ("(A)", ")א(", "(א)"),
+        ("(A", "(א", "א)"),
+        ("(A", ")א", "א)"),
+        ("[A]", "[א]", "[א]"),
+        ("A(B)", "a(b)", "a(b)"),
+        ("A(B)", "a)b(", "a(b)"),
+    ];
+    for (drawn, named, typed) in lines {
+        let mut pdf = krilla::Document::new();
+        let mut page = pdf.start_page_with(PageSettings::from_wh(400.0, 200.0).unwrap());
+        let mut surface = page.surface();
+        let font = Font::new(uninstalled_serif().into(), 0).unwrap();
+        let glyphs: Vec<KrillaGlyph> = drawn
+            .chars()
+            .zip(named.char_indices())
+            .map(|(glyph, (at, name))| {
+                let id = face.glyph_for(glyph);
+                let advance = (face.advance(id) / face.units_per_em()) as f32;
+                KrillaGlyph::new(GlyphId::new(id), advance, 0.0, 0.0, 0.0, at..at + name.len_utf8(), None)
+            })
+            .collect();
+        surface.draw_glyphs(KPoint::from_xy(20.0, 40.0), &glyphs, font, named, 30.0, false);
+        surface.finish();
+        page.finish();
+
+        // The document holds the font that its type is drawn in.
+        let report = import(&pdf.finish().unwrap());
+        let text = texts(&report.document);
+        assert_eq!(text.iter().map(TextObject::plain_text).collect::<Vec<_>>(), [typed], "{drawn} named {named}");
+        let laid = vectorcraft_text::layout(db, &text[0]);
+        assert_eq!(laid.glyphs.len(), glyphs.len(), "{drawn} named {named}");
+        assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{drawn} named {named}: the kept font");
+        for (glyph, bracket) in laid.glyphs.iter().zip(drawn.chars()).filter(|(_, c)| !c.is_alphabetic()) {
+            let ink = glyph.outline.bounding_box();
+            let closed_at_left = glyph.outline.contains(Point::new(ink.x0 + 0.1 * ink.width(), ink.center().y));
+            assert_eq!(closed_at_left, matches!(bracket, '(' | '['), "{bracket} of {drawn} named {named}");
+        }
+    }
+}
+
+/// Vertical type isn't mirrored, and its brackets can be drawn turned: they keep the characters of the map.
+#[test]
+fn vertical_brackets_keep_the_characters_of_the_file() {
+    let report = import(&vertical_file_pdf(&[("A", "A"), ("(", ")")], &[0], 0, None));
+    assert_eq!(texts(&report.document).iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["A)"]);
+}
+
 /// The fi ligature of a font the file carries stays in the type, which stays live: drawn as the
 /// same file whose font is installed draws it (one glyph for `fi`, where the file put it), also
 /// where the file drew `f` only in the ligature.

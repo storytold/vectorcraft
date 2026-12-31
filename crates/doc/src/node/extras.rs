@@ -186,11 +186,12 @@ pub struct NodeExtras {
     /// The object, with a painted fill or stroke that has geometry effects of its own, or the part of
     /// it that has its fills, is drawn or measured without its Crop Marks: its raster effects still run
     /// around all the copies that a Transform effect makes, as with the marks. Copies keep it.
-    /// Documents do not save it.
+    /// Documents save it, as the fills that an import makes objects of their own have no marks to tell it by.
     pub copies_together: bool,
     /// On the box that the Crop Marks of clipping type with inline graphics go around
     /// ([`Node::clip_paint`]): that type, to measure how far its graphics paint past the box in a
-    /// document. Copies keep it. Documents do not save it.
+    /// document. On clipping type without letters that is outlined without its fills and strokes: the type
+    /// with those that its Crop Marks go around. Copies keep it. Documents do not save it.
     pub marks_around: Option<std::sync::Arc<Node>>,
     /// On a group of a clipping path's pieces, or one in it, that keeps only some of its fills and
     /// strokes ([`Node::with_whole_pieces`]): that group with all of them, whose bounds the effects of
@@ -697,12 +698,11 @@ impl Node {
         self.extras.get()
     }
 
-    /// The rarely set parts of this node, to change: when the change is done (the guard dropped),
-    /// extras that were set are allocated and extras left all unset are let go. Setting one to
-    /// `None` on a node without extras allocates nothing.
+    /// The rarely set parts of this node, to change: they are allocated when one is first written to,
+    /// and extras left all unset are let go when the change is done (the guard dropped).
     #[inline]
     pub fn extras_mut(&mut self) -> ExtrasMut<'_> {
-        ExtrasMut { slot: &mut self.extras.0, local: NodeExtras::default() }
+        ExtrasMut { slot: &mut self.extras.0 }
     }
 
     /// The rarely set parts of this node, if it has any: to change what is there in place.
@@ -1112,36 +1112,36 @@ fn wrap_fits(units: usize, from: usize) -> bool {
     units <= crate::text::MAX_TAKEN_WRAP || units <= from
 }
 
-/// [`Node::extras_mut`]: the node's extras while they change.
+/// [`Node::extras_mut`]: the node's extras while they change. It holds no [`NodeExtras`] itself: they take
+/// about 1 KB, which each function that changes them would keep on the stack, also one that calls itself for
+/// each level of objects.
 pub struct ExtrasMut<'a> {
     slot: &'a mut Option<Box<NodeExtras>>,
-    /// Stands for the extras of a node without any, boxed into it when dropped if one was set.
-    local: NodeExtras,
 }
 
 impl std::ops::Deref for ExtrasMut<'_> {
     type Target = NodeExtras;
     fn deref(&self) -> &NodeExtras {
-        self.slot.as_deref().unwrap_or(&self.local)
+        self.slot.as_deref().unwrap_or(&NO_EXTRAS)
     }
 }
 
 impl std::ops::DerefMut for ExtrasMut<'_> {
     fn deref_mut(&mut self) -> &mut NodeExtras {
-        match self.slot.as_deref_mut() {
-            Some(e) => e,
-            None => &mut self.local,
-        }
+        self.slot.get_or_insert_with(unset_extras)
     }
 }
 
 impl Drop for ExtrasMut<'_> {
     fn drop(&mut self) {
-        match self.slot.as_deref() {
-            Some(e) if *e == NO_EXTRAS => *self.slot = None,
-            Some(_) => {}
-            None if self.local != NO_EXTRAS => *self.slot = Some(Box::new(std::mem::take(&mut self.local))),
-            None => {}
+        if self.slot.as_deref().is_some_and(|e| *e == NO_EXTRAS) {
+            *self.slot = None;
         }
     }
+}
+
+/// Extras that are all unset. Not inlined, so that the caller keeps no room for them on the stack.
+#[inline(never)]
+fn unset_extras() -> Box<NodeExtras> {
+    Box::default()
 }
