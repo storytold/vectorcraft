@@ -128,6 +128,7 @@ impl State {
         scratch.unknown.remove("brushes");
         // A plate's document has its symbols in the plate's ink already, and the pieces take it later.
         if let Some(plate) = &doc.brush_plate {
+            scratch.keep_inline_sizes_of(doc);
             for symbol in &mut scratch.symbols {
                 if let Some(art) = plate.source_symbol_art(&symbol.name) {
                     symbol.art = Arc::new(art.clone());
