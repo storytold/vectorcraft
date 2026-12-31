@@ -9170,15 +9170,11 @@ pub fn images_transform_art(stage: &Node) -> bool {
 /// and that no Rasterize effect makes one image of ([`images_copies`])?
 /// Type is too when its painted frame has effects, a brush or more than one fill or stroke: export and
 /// Expand Appearance take it apart into a group of the frame and the characters
-/// ([`Node::separate_type_path`]). A symbol instance is too when its active fill or stroke has a
-/// Rasterize effect ([`has_instance_row_raster`]).
+/// ([`Node::separate_type_path`]).
 pub(crate) fn places_no_image(n: &Node) -> bool {
     let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
-    let rasterizes = |fx: &[Effect]| fx.iter().any(|e| e.visible && e.id == crate::RASTERIZE);
-    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
     let apart = |frame: Node| (!frame.appearance.is_basic() || frame.appearance.items.iter().any(brushed)) && type_path_draws(&frame);
-    (instance && (active_fill(n).is_some_and(|f| rasterizes(&f.effects)) || active_stroke(n).is_some_and(|s| rasterizes(&s.effects))))
-        || n.type_path_shape().is_some_and(apart)
+    n.type_path_shape().is_some_and(apart)
         || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::has_crop_marks(n)
@@ -9434,8 +9430,7 @@ pub(crate) fn art_stage_maps_within(
 /// `None` for any other object, for one in perspective, and for one drawn through other art: with a 3D
 /// effect, Crop Marks, Vector Halftone, a color adjustment, a live-effect plug-in that paints what it
 /// returns, or copies that each carry the raster effects listed before them ([`copied_raster_at`])
-/// without a Rasterize effect that makes one image of them ([`images_copies`]), and for a symbol
-/// instance whose active fill or stroke has a Rasterize effect.
+/// without a Rasterize effect that makes one image of them ([`images_copies`]).
 pub fn placed_image_group(n: &Node) -> Option<Node> {
     own_image_group(n).or_else(|| {
         let own = || crate::rasterize_stage(n).is_some();

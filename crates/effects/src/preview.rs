@@ -3223,7 +3223,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         crate::geometric_clip_outline(&Node::group(n.id, images)).unwrap_or(outline)
     }
 
-    /// The contours, for measuring, of what raster effects on `n`, a path, type, an image or a symbol instance, clip to
+    /// The contours, for measuring, of what raster effects on `n`, an object as in [`Self::raster_stage`], clip to
     /// when a Rasterize effect drew it as an image ([`Self::image_places`]). Places that overlap can
     /// cancel each other out in it, which leaves its bounds as they are.
     fn image_outline(&self, n: &Node) -> Option<BezPath> {
@@ -3241,8 +3241,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         })
     }
 
-    /// The outline, with its fill rule, of the image that a Rasterize effect made of `n`, a path,
-    /// type, an image or a symbol instance, and the places it is drawn in: the box of an image on white, else the outline
+    /// The outline, with its fill rule, of the image that a Rasterize effect made of `n`, an object as in
+    /// [`Self::raster_stage`], and the places it is drawn in: the box of an image on white, else the outline
     /// of the art in the image, in every place the Transform effects after it put the image. `None`
     /// when no Rasterize effect on white is listed and no Transform effect moves the image.
     fn image_places(&self, n: &Node) -> Option<((BezPath, FillRule), Vec<Affine>)> {
@@ -3309,8 +3309,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(bounds)
     }
 
-    /// A path, type, an image or a symbol instance whose own Rasterize effect is followed by Transform
-    /// effects that move or copy its image ([`rasterize_stage`]), with those Transform effects hidden, and the maps that
+    /// A path, compound path, type, image, symbol instance, group, layer or live object whose own Rasterize
+    /// effect is followed by Transform effects that move or copy its image ([`rasterize_stage`]), with those Transform effects hidden, and the maps that
     /// place the image. `None` for any other object, and for one the renderer draws through other art
     /// (with a 3D effect, Crop Marks, Vector Halftone or a color adjustment), which makes one image of
     /// that art after its Transform effects.

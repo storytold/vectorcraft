@@ -1431,8 +1431,8 @@ fn first_mut(d: &mut Document) -> &mut Node {
 }
 
 /// The image that a Transform effect after Rasterize turns shows the symbol's art as the instance shows
-/// it: with the parts that a dynamic instance changes, stained by the instance's fill, and with the art
-/// of a symbol nested in it.
+/// it: with the parts that a dynamic instance changes, stained by the instance's fill, also with a
+/// Rasterize effect on that fill, and with the art of a symbol nested in it.
 #[test]
 fn the_turned_image_of_a_symbol_instance_shows_its_changes_and_nested_symbols() {
     let changed_part: Change = |d| {
@@ -1443,9 +1443,16 @@ fn the_turned_image_of_a_symbol_instance_shows_its_changes_and_nested_symbols() 
         let fill = FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
         first_mut(d).appearance.items = vec![AppearanceItem::Fill(fill)];
     };
-    let cases: [(&str, Change, [u8; 4]); 3] = [
+    let rasterized_stain: Change = |d| {
+        let params = hard(json!({"background": "transparent"}));
+        let effects = vec![Effect { id: "rasterize".into(), params, visible: true }];
+        let fill = FillLayer { effects, ..FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0))) };
+        first_mut(d).appearance.items = vec![AppearanceItem::Fill(fill)];
+    };
+    let cases: [(&str, Change, [u8; 4]); _] = [
         ("a changed part", changed_part, [0, 255, 0, 255]),
         ("a stain", stained, [0, 255, 0, 255]),
+        ("a rasterized stain", rasterized_stain, [0, 255, 0, 255]),
         ("a nested symbol", nest_mark, [255, 0, 0, 255]),
     ];
     let map = Affine::translate((20.0, 20.0)) * Affine::rotate(-30f64.to_radians()) * Affine::translate((-20.0, -20.0));

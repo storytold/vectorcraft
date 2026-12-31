@@ -1592,6 +1592,22 @@ fn the_image_of_a_symbol_instance_moves_about_the_center_of_its_art() {
     assert_eq!((&placed.kind, &placed.appearance.effects[..]), (&n.kind, &effects[..2]));
 }
 
+/// A Rasterize effect on the fill or stroke of a symbol instance leaves the image of the instance's own
+/// Rasterize effect in the places it has without that effect, with raster effects after those places too.
+#[test]
+fn a_rasterized_fill_or_stroke_leaves_the_places_of_an_instance_image() {
+    let effects = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30, "copies": 2})), shadow(5.0, 5.0, 2.0)];
+    let turn = |deg: f64| Affine::translate((50.0, 50.0)) * Affine::rotate(-deg.to_radians()) * Affine::translate((-50.0, -50.0));
+    for stroke in [false, true] {
+        let rasterized = |n: Node| with_row(n, stroke, vec![fx(crate::RASTERIZE, json!({}))]);
+        let (n, art) = instance(1, effects[..2].to_vec());
+        let maps = instance_places(&rasterized(n), &art);
+        assert!(maps.as_ref().is_some_and(|maps| same_maps(maps, &[turn(60.0), turn(30.0), Affine::IDENTITY])), "stroke {stroke}: {maps:?}");
+        let group = crate::placed_image_group(&rasterized(instance(1, effects.clone()).0)).expect("the shadow is around the images");
+        assert_eq!(group.appearance.effects[..], effects[2..], "stroke {stroke}");
+    }
+}
+
 /// A group, a layer and a blend without steps, each named, with `effects` and two squares in it: one over
 /// (0, 0) to (50, 50), and the same one moved 50 pt to the right by a Transform effect of its own.
 fn holders(effects: &[Effect]) -> [(&'static str, Node); 3] {
@@ -1865,25 +1881,18 @@ fn a_nested_symbol_instance_counts_by_its_paths_after_a_turn() {
     assert!((flat[0] * center).distance(center) > 0.1, "the second effect takes the turned triangle: {flat:?}");
 }
 
-/// A symbol instance in perspective, one whose active fill or stroke has a Rasterize effect of its own,
-/// one with a color adjustment and one whose symbol the document does not have place no image.
+/// A symbol instance in perspective, one with a color adjustment and one whose symbol the document does
+/// not have place no image.
 #[test]
 fn symbol_instances_drawn_through_other_art_place_no_image() {
     let effects = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))];
     let (n, art) = instance(1, effects());
     assert_eq!(instance_places(&n, &art).map(|maps| maps.len()), Some(1));
-    let row = |stroke| with_row(n.clone(), stroke, vec![fx(crate::RASTERIZE, json!({}))]);
     let mut adjusted = n.clone();
     adjusted.appearance.effects.insert(0, fx("adjust.hueSaturation", json!({"hue": 90})));
     let mut missing = n.clone();
     missing.kind = NodeKind::SymbolInstance { symbol: "Circle".into(), xf: Affine::IDENTITY };
-    let cases = [
-        ("in perspective", in_perspective(n.clone())),
-        ("a rasterized fill", row(false)),
-        ("a rasterized stroke", row(true)),
-        ("an adjustment", adjusted),
-        ("no symbol", missing),
-    ];
+    let cases = [("in perspective", in_perspective(n.clone())), ("an adjustment", adjusted), ("no symbol", missing)];
     for (what, n) in cases {
         assert_eq!(instance_places(&n, &art), None, "{what}");
     }
