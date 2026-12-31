@@ -1,12 +1,12 @@
 //! Texture › Craquelure, Mosaic Tiles and Patchwork: relief lit from the top, sizes in points, and
 //! the object's outline. Pointillize and Mezzotint in CMYK documents.
 
-use craft_geom::{Affine, Point};
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::json;
 use vectorcraft_doc::Effect;
 
 use super::*;
-use crate::{RasterFx, raster_effects};
+use crate::{PixelGrid, RasterFx, raster_effects};
 
 /// The side of the square rasters.
 const W: usize = 96;
@@ -18,7 +18,7 @@ fn space() -> PixelSpace {
         to_doc: Affine::IDENTITY,
         px: 1.0,
         center: Point::new(w / 2.0, w / 2.0),
-        size: craft_geom::Vec2::new(w, w),
+        size: Vec2::new(w, w),
         channels: Channels::Rgb,
         line: 1.0,
         extent: 0.5 * w.hypot(w),
@@ -527,4 +527,82 @@ fn thin_mosaic_grout_has_no_gaps() {
         let thinnest = (0..800).map(|k| widest(0.25 * f64::from(k))).fold(f64::INFINITY, f64::min);
         assert!(thinnest > 0.1 * grout, "{thinnest} points of {grout} between tiles of {tile} at {px} points a pixel");
     }
+}
+
+/// The tone that Mosaic Tiles gives the middle pixel of a raster of `n` × `n` pixels, `px` points
+/// each, far from the grout of a large tile, with the tiles turned by `turn`. `tone` is the art's at
+/// each place, in points from the middle.
+fn lit_in_a_tile(turn: Affine, (n, px): (usize, f64), tone: impl Fn(Vec2) -> u8) -> u8 {
+    let middle = 0.5 * n as f64 * px;
+    let pitch = 101.0;
+    let space = PixelSpace {
+        to_doc: Affine::scale(px),
+        px,
+        center: Point::new(middle, middle) - (turn * Point::new(0.5 * pitch, 0.5 * pitch)).to_vec2(),
+        ..space()
+    };
+    let at = |k: usize| (k as f64 + 0.5) * px - middle;
+    let mut art: Vec<u8> = (0..n * n)
+        .flat_map(|k| {
+            let v = tone(Vec2::new(at(k % n), at(k / n)));
+            [v, v, v, 255]
+        })
+        .collect();
+    let [a, b, c, d, _, _] = turn.as_coeffs();
+    let tiles = json!({"tileSize": pitch - 1.0, "groutWidth": 1, "_textureBasis": [a, b, c, d]});
+    fx("texture.mosaicTiles", tiles).apply(&mut art, n, n, &space);
+    art[(n * n / 2) * 4]
+}
+
+/// On art that gets lighter by 8 levels a point to the right, the light from the turned tiles' top
+/// darkens a pixel by as much as the tones rise from below it to above it: by the sine of the angle.
+#[test]
+fn a_reliefs_light_turns_by_the_angle_of_its_tiles() {
+    for degrees in [20.0f64, 45.0, 70.0, 90.0] {
+        let shown = lit_in_a_tile(craft_geom::rotate_deg(degrees), (17, 1.0), |q| (128.0 + 8.0 * q.x) as u8);
+        let want = 128.0 - 48.0 * degrees.to_radians().sin();
+        assert!((f64::from(shown) - want).abs() <= 2.0, "{degrees}°: {shown}, not {want}");
+    }
+}
+
+/// The shade beside an edge across the light is as narrow on tiles turned by 45° as on upright ones: it
+/// does not reach 2.6 points.
+#[test]
+fn the_shade_beside_an_edge_stays_narrow_on_turned_tiles() {
+    for degrees in [0.0, 45.0] {
+        let turn = craft_geom::rotate_deg(degrees);
+        let down = (turn * Point::new(0.0, 1.0)).to_vec2();
+        // Dark art that ends `far` points above the middle pixel.
+        let beside = |far: f64| lit_in_a_tile(turn, (65, 0.25), |q| if q.dot(down) < -far { 64 } else { 192 });
+        let (near, away) = (beside(0.5), beside(2.6));
+        assert!(near > 200, "{degrees}°: {near} beside the edge");
+        assert_eq!(away, 192, "{degrees}°: away from the edge");
+    }
+}
+
+/// The light on turned tiles reads no farther than Mosaic Tiles says in pixels of any size.
+#[test]
+fn turned_tiles_read_no_farther_than_they_say_in_pixels_of_any_size() {
+    let mut changed = 0;
+    for px in [0.3, 0.49, 0.6, 0.75, 0.9, 1.0, 1.2, 1.4, 2.0, 3.3, 14.0] {
+        let bounds = Rect::new(0.0, 0.0, 60.0 * px, 60.0 * px);
+        let reads = RasterFx::Pixel(fx("texture.mosaicTiles", json!({}))).reads_on(bounds, PixelGrid { px, line: 1.0 });
+        let far = (reads / px + 1e-9).floor() as usize;
+        for degrees in [10.0, 30.0, 45.0, 70.0] {
+            // Random gray art; past `keep` pixels from the middle, other art.
+            let drawn = |salt: u64, keep: usize| {
+                lit_in_a_tile(craft_geom::rotate_deg(degrees), (2 * far + 7, px), |q| {
+                    let (x, y) = ((q.x / px).round() as i64, (q.y / px).round() as i64);
+                    let near = x.unsigned_abs().max(y.unsigned_abs()) <= keep as u64;
+                    (255.0 * pixelate::rand(if near { salt } else { salt + 1000 }, x, y, 0)).round() as u8
+                })
+            };
+            for salt in 0..20 {
+                let whole = drawn(salt, 2 * far + 7);
+                assert_eq!(whole, drawn(salt, far), "pixels {px} pt wide, turned {degrees}°, art {salt}");
+                changed += usize::from(whole != drawn(salt, 0));
+            }
+        }
+    }
+    assert!(changed > 100, "the art around the middle counts: {changed}");
 }

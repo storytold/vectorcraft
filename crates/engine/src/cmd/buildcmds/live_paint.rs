@@ -94,12 +94,14 @@ pub(crate) fn is_face_or_edge(n: &Node) -> bool {
 }
 
 /// The source paths of Live Paint group `g` and the objects drawn in it besides its parts
-/// ([`others_in`]), with the group's text wrap options ([`Node::text_wrap_to_give`]).
+/// ([`others_in`]), with the group's text wrap options ([`Node::parts_with_text_wrap`]).
 fn released_parts(g: &Node) -> (Vec<Arc<Node>>, Vec<Arc<Node>>) {
-    let paths = source_nodes(g);
-    let wrap = g.text_wrap_to_give(paths.iter().chain(others_in(g)).map(Arc::as_ref));
-    let take = |c: &Arc<Node>| Node::with_text_wrap(c, wrap);
-    (paths.iter().map(take).collect(), others_in(g).map(take).collect())
+    let mut parts = source_nodes(g);
+    let paths = parts.len();
+    parts.extend(others_in(g).cloned());
+    let mut parts = g.parts_with_text_wrap(parts);
+    let others = parts.split_off(paths);
+    (parts, others)
 }
 
 /// Make `parts` (a sources group, faces and edges made again) the children of Live Paint group `g`,
@@ -535,21 +537,22 @@ impl LivePaintMove {
         self.join.is_some()
     }
 
+    /// Keep the sources group ahead of any row that would hide it from a lookup by name.
+    pub(crate) fn keep_sources_first(children: &mut [impl AsRef<Node>], src: NodeId) {
+        if let Some(at) = children.iter().position(|c| c.as_ref().id == src)
+            && children[..at].iter().any(|c| c.as_ref().name.as_deref() == Some(SOURCES_NAME))
+        {
+            children[..=at].rotate_right(1);
+        }
+    }
+
     /// After the rows were moved, now `moved` (in the order [`LivePaintMove::plan`] took them),
     /// make the faces and edges of the groups whose paths changed again, and add the rows that
     /// joined a group to it. → `moved` with the joined rows replaced by their group, once, and
     /// without the faces and edges that were made again.
     pub(crate) fn finish(self, d: &mut Document, sel: &mut Selection, moved: &[NodeId]) -> Result<Vec<NodeId>> {
-        // A moved object named like the sources group may now sit before it, where a lookup by name
-        // finds the object first. The group's own sources group goes back in front.
         if let Some((g, src)) = self.keep_sources {
-            let ch = d.children_mut(Some(g))?;
-            if let Some(at) = ch.iter().position(|c| c.id == src)
-                && ch[..at].iter().any(|c| c.name.as_deref() == Some(SOURCES_NAME))
-            {
-                let s = ch.remove(at);
-                ch.insert(0, s);
-            }
+            Self::keep_sources_first(d.children_mut(Some(g))?, src);
         }
         if self.join.is_none() && self.rebuild.is_empty() {
             return Ok(moved.to_vec());
@@ -669,27 +672,31 @@ pub(super) fn lp_expand(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = live_targets(s, p)?;
     check_named_editable(s, p, &targets, "livePaint.expand")?;
     s.edit_keeping_template_sources("Expand Live Paint", &targets, |d, sel| {
-        for g in &targets {
-            let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
-            // The default name goes; one the group was given stays.
-            if n.name.as_deref().is_some_and(|name| name.starts_with(b::LIVE_PAINT_PREFIX)) {
-                n.name = None;
+        // The box of the group holds its paths, also the faces and edges without paint.
+        d.keep_envelope_sources(&targets, |d| -> Result<()> {
+            for g in &targets {
+                let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
+                // The default name goes; one the group was given stays.
+                if n.name.as_deref().is_some_and(|name| name.starts_with(b::LIVE_PAINT_PREFIX)) {
+                    n.name = None;
+                }
+                {
+                    let mut e = n.extras_mut();
+                    e.trace = None;
+                    e.live_paint_gaps = None;
+                }
+                // Objects drawn in the group ([`others_in`]) stay, whatever they are named.
+                let src = b::sources(n).map(|c| c.id);
+                if let Some(ch) = n.children_mut() {
+                    ch.retain(|c| match c.name.as_deref() {
+                        _ if Some(c.id) == src => false,
+                        Some(FACE_NAME | EDGE_NAME) if c.path_data().is_some() => draws(c),
+                        _ => true,
+                    });
+                }
             }
-            {
-                let mut e = n.extras_mut();
-                e.trace = None;
-                e.live_paint_gaps = None;
-            }
-            // Objects drawn in the group ([`others_in`]) stay, whatever they are named.
-            let src = b::sources(n).map(|c| c.id);
-            if let Some(ch) = n.children_mut() {
-                ch.retain(|c| match c.name.as_deref() {
-                    _ if Some(c.id) == src => false,
-                    Some(FACE_NAME | EDGE_NAME) if c.path_data().is_some() => draws(c),
-                    _ => true,
-                });
-            }
-        }
+            Ok(())
+        })?;
         sel.set(targets.iter().copied());
         Ok(())
     })?;
