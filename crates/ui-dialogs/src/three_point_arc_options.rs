@@ -6,7 +6,7 @@
 //! (`join`) joins the arc to the open paths whose ends its ends are placed on. OK sets them with
 //! `tool.setOption {tool: "threePointArc", values: {direction, tangentSnap, join}}`; they last
 //! across tool switches and are saved with the preferences. `]` also switches `direction`, and J
-//! `join`, while an arc is drawn.
+//! `join`, while an arc is drawn. Reset puts the defaults back in the fields.
 
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
@@ -33,14 +33,16 @@ pub fn rows(app: &VectorcraftApp) -> ToolRows {
 /// Open the tool's options with their current values.
 pub fn open(app: &mut VectorcraftApp) -> Value {
     let ToolRows { params, fields, .. } = rows(app);
-    let (title, shown) = (tool_options::title(TOOL), params.clone());
+    let (title, shown, defaults) = (tool_options::title(TOOL), params.clone(), tool_options::default_fields(TOOL, &params));
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| tool_options::set_options(app, TOOL, form::json_of(&params, &result.fields));
     let opened = app.ui_ctx().and_then(|ctx| {
-        let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |f| ParamDialog::new(KIND, title.clone(), shown.clone()).values(Bind::bound(f)));
+        let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |f| {
+            ParamDialog::new(KIND, title.clone(), shown.clone()).values(Bind::bound(f)).reset_to(defaults.clone()).reset_button(true)
+        });
         host::open_held(app, dialog, ok)
     });
     if opened.is_none() {
-        app.status(tl!("No window to show the dialog in.").to_string());
+        app.status("No window to show the dialog in.");
     }
     json!({ "dialog": KIND })
 }

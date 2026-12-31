@@ -1526,6 +1526,8 @@ struct OutputFileStamp {
     created: Option<std::time::SystemTime>,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    identity: Option<vectorcraft_doc::source::FileId>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1540,6 +1542,8 @@ fn output_file_stamp(path: &str) -> Option<OutputFileStamp> {
             use std::os::unix::fs::MetadataExt;
             (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
         },
+        #[cfg(windows)]
+        identity: vectorcraft_doc::source::file_id(std::path::Path::new(path)),
     })
 }
 
@@ -4141,44 +4145,6 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
     restore_definitions(&mut bare.patterns, drawn.patterns, |p| &p.name);
     restore_definitions(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
     gather(&bare, used.nodes, true)
-}
-
-/// `d` without the opacity masks that an SVG Tiny 1.2 file leaves out ([`svg_tiny_source_art`]), its
-/// placed documents still placed. The masks in the art of placed files stay. `hidden`: the file keeps
-/// hidden layers and objects.
-pub(crate) fn without_svg_tiny_masks(d: &Document, hidden: bool) -> Document {
-    use super::clipboard::Clipboard;
-
-    let layers: Vec<Node> = d.layers.iter().map(|n| (**n).clone()).collect();
-    let baked = symbols_in_baked_art(d, &layers, hidden);
-    let resources = |doc: &mut Document, images: &mut Vec<Node>| {
-        for s in &mut doc.symbols {
-            s.art = vectorcraft_doc::symbol_overrides::root_shown(&s.art);
-            drop_masks_outside_images(d, hidden, baked.contains(&s.name), Arc::make_mut(&mut s.art), images);
-        }
-        let designs = doc.graph_designs.iter_mut().map(|g| &mut g.art);
-        for n in designs.chain(doc.patterns.iter_mut().flat_map(|p| &mut p.art)) {
-            drop_masks_outside_images(d, hidden, false, Arc::make_mut(n), images);
-        }
-    };
-    let mut bare = d.clone();
-    let mut images = vec![];
-    for l in &mut bare.layers {
-        drop_masks_outside_images(d, hidden, false, Arc::make_mut(l), &mut images);
-    }
-    resources(&mut bare, &mut vec![]);
-    // Only definitions that the remaining layer art reaches can supply raster candidates.
-    let used = Clipboard::gather(&bare, bare.layers.iter().map(|n| (**n).clone()).collect());
-    let mut reached = d.clone();
-    reached.symbols = used.symbols;
-    reached.patterns = used.patterns;
-    reached.graph_designs = used.graph_designs;
-    resources(&mut reached, &mut images);
-    let drawn = Clipboard::gather(d, images);
-    restore_definitions(&mut bare.symbols, drawn.symbols, |s| &s.name);
-    restore_definitions(&mut bare.patterns, drawn.patterns, |p| &p.name);
-    restore_definitions(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
-    bare
 }
 
 /// Put each of `drawn` in the place of the definition in `all` that its name means.
@@ -8729,6 +8695,24 @@ mod tests {
         write(&path, b"old artwork");
         files.stamps.insert(path.clone(), output_file_stamp(&path));
         assert!(!files.changed(true), "restoring the old plate is not a content change");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_notices_a_file_that_replaces_one_of_its_size_and_times() {
+        let dir = Folder::new("output-replaced-file");
+        let (path, new) = (dir.file("black.eps"), dir.file("black.new"));
+        write(&path, b"old artwork");
+        write(&new, b"new artwork");
+        let ((), files) = OutputFiles::capture(|| watch_output_file(&path));
+        assert!(!files.changed(false));
+        let meta = std::fs::metadata(&path).unwrap();
+        let times = std::fs::FileTimes::new().set_modified(meta.modified().unwrap());
+        #[cfg(windows)]
+        let times = std::os::windows::fs::FileTimesExt::set_created(times, meta.created().unwrap());
+        std::fs::File::options().write(true).open(&new).unwrap().set_times(times).unwrap();
+        std::fs::rename(&new, &path).unwrap();
+        assert!(files.changed(false));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -8,7 +8,8 @@ mod sha256;
 
 pub fn pinned() -> Option<PathBuf> {
     // This helper is compiled in both affinity and engine integration tests.
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/affinity");
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let dir = PathBuf::from(krate).join("../../corpus/affinity");
     let required = std::env::var_os("AFFINITY_CORPUS_REQUIRED").is_some_and(|v| v != "0");
     if !dir.exists() {
         assert!(!required, "required Affinity corpus absent: run `cargo xtask corpus --affinity`");

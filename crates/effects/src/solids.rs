@@ -411,6 +411,25 @@ pub(crate) fn solid_paint_sources(n: &Node) -> (Vec<Option<&AppearanceItem>>, Ve
     (own.into_iter().map(Some).collect(), paints)
 }
 
+/// Type `n` as the one path that a 3D effect takes from it: every outline of the type ([`profile`]),
+/// painted with its [`solid_paints`], whose gradients without a place are placed on the box that they
+/// fit on the type ([`mesh_paint::type_box`]). The meshes of the solids show the freeform gradients of type
+/// in perspective in one color each ([`vectorcraft_doc::NodeExtras::mesh_one_color`]), as those of the type
+/// itself do ([`mesh_paint::settled`]). `None` for other objects and type without outlines.
+pub(crate) fn type_as_path(n: &Node) -> Option<Node> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    let (path, rule) = profile(n)?;
+    let mut look = Appearance { items: solid_paints(n), ..Default::default() };
+    if look.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_))) {
+        look.pin_gradients(mesh_paint::type_box(n, t));
+    }
+    let mut shape = crate::group::shape_node(n.id, path, rule, look);
+    if n.projection().is_some() {
+        shape.extras_mut().mesh_one_color = [false, true, false];
+    }
+    Some(shape)
+}
+
 /// The faces effect `id` with parameters `p` builds from `path` about `bounds`, with every hole
 /// beveled.
 fn facets(id: &str, path: &PathData, rule: FillRule, bounds: Rect, p: &Value) -> Result<Vec<Facet>, String> {

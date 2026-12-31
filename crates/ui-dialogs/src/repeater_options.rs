@@ -101,43 +101,37 @@ pub fn open_on(app: &mut VectorcraftApp, node: NodeId) -> Result<(), String> {
     Ok(())
 }
 
-/// The dialog's rows for the Repeater options `values`, with distances in `lengths`. The options only the Grid layout
-/// reads come first, and only for a Grid.
+/// The dialog's rows for the Repeater options `values`, with distances in `lengths`, in the order of the Repeater panel.
+/// For a Grid, a section with the options only that layout reads comes first, with Rotation inside it.
 fn fields(values: &Map<String, Value>, lengths: LengthUnits) -> Vec<Param> {
     let layout = values.get("geometry").and_then(Value::as_str).unwrap_or_default();
-    let grid = layout == "grid";
-    let mut fields = if grid { grid_fields(values, lengths) } else { vec![] };
-    let own_path = follows_boundary_path(layout, values.get("pathOptions").unwrap_or(&Value::Null));
-    // A hex grid that matches its shape sets the angle, so the Rotation row is hidden with it on.
-    let own_angle = || hex_grids().into_iter().map(|(id, _)| id).filter(|id| *id != MATCH_SHAPE);
-    let conditions = |row: Param| match row.key.as_str() {
-        "angle" if grid => row.visible_when_in("hexGrid", own_angle()),
-        "angle" if own_path => row.disabled(),
-        "scaleMin" | "scaleMax" => row.enabled_when("scaling", "backdropContent"),
-        "toneRotation" => row.enabled_when("rotateByTone", true),
-        _ => row,
+    let mut fields = if layout == "grid" {
+        grid_fields(values, lengths)
+    } else {
+        let own_path = follows_boundary_path(layout, values.get("pathOptions").unwrap_or(&Value::Null));
+        rotation(values).map(|row| if own_path { row.disabled() } else { row }).into_iter().collect()
     };
+    fields.extend(slider(values, "copyRotation", tl!("Copy Rotation:"), -360.0, 360.0, UnitKind::Degrees));
     let modes = || vec![("none".to_owned(), tl!("None").into()), ("backdropContent".to_owned(), tl!("Backdrop Content").into())];
-    fields.extend([("scaling", tl!("Scaling")), ("colorizer", tl!("Colorizer"))].into_iter().filter_map(|(key, label)| {
+    fields.extend([("colorizer", tl!("Colorizer")), ("scaling", tl!("Scaling"))].into_iter().filter_map(|(key, label)| {
         let mode = values.get(key)?.as_str()?;
         Some(Param::new(key, label, ParamKind::choice(modes(), Some(mode.to_owned()))))
     }));
+    let scale = |key, text| slider(values, key, text, 0.0, 1000.0, UnitKind::Percent).map(|row| row.enabled_when("scaling", "backdropContent"));
+    fields.extend(scale("scaleMin", tl!(MINIMUM_SCALE)));
+    fields.extend(scale("scaleMax", tl!(MAXIMUM_SCALE)));
     fields.extend(switch(values, "rotateByTone", tl!("Rotate by Tone")));
-    fields.extend(
-        [
-            ("angle", tl!(ROTATION), -360.0, 360.0, UnitKind::Degrees),
-            ("copyRotation", tl!("Copy Rotation:"), -360.0, 360.0, UnitKind::Degrees),
-            ("scaleMin", tl!(MINIMUM_SCALE), 0.0, 1000.0, UnitKind::Percent),
-            ("scaleMax", tl!(MAXIMUM_SCALE), 0.0, 1000.0, UnitKind::Percent),
-            ("toneRotation", tl!(TONE_ROTATION), -360.0, 360.0, UnitKind::Degrees),
-        ]
-        .into_iter()
-        .filter_map(|(key, text, lo, hi, unit)| slider(values, key, text, lo, hi, unit).map(conditions)),
-    );
+    let tone = slider(values, "toneRotation", tl!(TONE_ROTATION), -360.0, 360.0, UnitKind::Degrees);
+    fields.extend(tone.map(|row| row.enabled_when("rotateByTone", true)));
     fields
 }
 
-/// The rows of the options only the Grid layout reads, in a section of their own.
+/// The Rotation row, if `values` has a number for it.
+fn rotation(values: &Map<String, Value>) -> Option<Param> {
+    slider(values, "angle", tl!(ROTATION), -360.0, 360.0, UnitKind::Degrees)
+}
+
+/// The rows of the Grid layout, in a section of their own: the options only that layout reads, and Rotation.
 fn grid_fields(values: &Map<String, Value>, lengths: LengthUnits) -> Vec<Param> {
     let mut fields = vec![Param::section(tl!("Grid"))];
     let number = |key: &str, text: &str| Some(Param::number(key, label(text), values.get(key)?.as_f64()?, 1.0, 3));
@@ -158,6 +152,9 @@ fn grid_fields(values: &Map<String, Value>, lengths: LengthUnits) -> Vec<Param> 
     fields.extend(shift("shiftX", tl!("Shift X:")).map(Param::beside_next));
     fields.extend(shift("shiftY", tl!("Shift Y:")));
     fields.extend(slider(values, "content", tl!("Content:"), 0.0, 1000.0, UnitKind::Percent));
+    // A hex grid that matches its shape sets the angle, so the Rotation row is hidden with it on.
+    let own_angle = hex_grids().into_iter().map(|(id, _)| id).filter(|id| *id != MATCH_SHAPE);
+    fields.extend(rotation(values).map(|row| row.visible_when_in("hexGrid", own_angle)));
     fields.extend(switch(values, "fixedTileCount", tl!("Fixed Tile Count")).map(spacing));
     fields.extend(switch(values, "verticalFirst", tl!("Vertical First")));
     let has_template = values.get("templateAreas").and_then(Value::as_u64).is_some_and(|areas| areas > 0);

@@ -988,6 +988,25 @@ fn discarded_white_character_overprints_keep_the_selected_type_edges() {
     }
 }
 
+/// A character stroke at 0% opacity draws nothing, so its overprint doesn't turn off the edge method of the fill.
+#[test]
+fn an_invisible_overprinting_character_stroke_keeps_the_selected_type_edges() {
+    let stroked = |anti_alias, stroke_opacity| {
+        let mut d = page(anti_alias, None);
+        let art = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+        let NodeKind::Text(t) = &mut Arc::make_mut(&mut art[0]).kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        style.stroke = Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+        (style.stroke_width, style.stroke_opacity, style.overprint_stroke) = (2.0, stroke_opacity, true);
+        d
+    };
+    let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+    let plain = alphas(&page(TypeAntiAlias::Crisp, None), &opts);
+    assert_eq!(alphas(&stroked(TypeAntiAlias::Crisp, 0.0), &opts), plain);
+    let [crisp, sharp] = [TypeAntiAlias::Crisp, TypeAntiAlias::Sharp].map(|a| alphas(&stroked(a, 1.0), &opts));
+    assert_eq!(crisp, sharp, "a visible overprinting stroke uses Sharp");
+}
+
 /// The warm draw count and source reads on a cached separation redraw with stable font inputs.
 fn cached_separation_source_reads(doc: &Document) -> (usize, usize) {
     let _fonts = crate::tests_fontchange::fonts_steady();
