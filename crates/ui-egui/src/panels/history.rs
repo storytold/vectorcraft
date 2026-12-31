@@ -423,6 +423,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
                 item
             });
+            crate::graphics::note_drawing(ui.ctx(), out.response.id);
             let requested = out.events.iter().find_map(|event| match event {
                 CollectionEvent::ContextMenu(request) => Some(request.key),
                 _ => None,
