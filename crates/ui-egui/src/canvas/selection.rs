@@ -363,7 +363,8 @@ fn centers_by_object(doc: &Document, root: Option<NodeId>, hides: ViewHides, opt
     let mut out = Vec::new();
     if let Some(id) = root {
         let Some(path) = doc.ancestry(id) else { return out };
-        // The passes that draw the object, at most one in Preview and one in Outline, each with the splits around it.
+        // The passes that draw the object, each with the splits around it: at most one in Preview, and those in Outline
+        // that differ in their splits.
         let mut passes: Vec<(bool, SourceClips)> = vec![(opts.outline, Vec::new())];
         for ancestor in path {
             let Some(node) = doc.node(ancestor).filter(|node| shown(node)) else { return out };
@@ -381,6 +382,7 @@ fn centers_by_object(doc: &Document, root: Option<NodeId>, hides: ViewHides, opt
                     clips.push((placed.inverse(), rect));
                 }
                 for &outline in outlines_inside(node, &opts) {
+                    // test-lint: allow repeat-scan-in-loop the list holds at most one pass for each trace around the object
                     if !inside.contains(&(outline, clips.clone())) {
                         inside.push((outline, clips.clone()));
                     }
