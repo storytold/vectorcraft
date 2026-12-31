@@ -2748,6 +2748,11 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.drawing_end(cx))
     }
 
+    /// The end of an open path that the active tool is drawing on from (see `Tool::continued_end`).
+    pub fn tool_continued_end(&mut self, view: ViewInfo) -> Option<vectorcraft_tools::ContinuedEnd> {
+        self.with_tool_cx(view, |t, cx| t.continued_end(cx))
+    }
+
     /// The outline of the active tool's brush tip while its center is at the pointer (see
     /// `Tool::pointer_ring`).
     pub fn tool_pointer_ring(&mut self, view: ViewInfo) -> Option<vectorcraft_tools::TipRing> {

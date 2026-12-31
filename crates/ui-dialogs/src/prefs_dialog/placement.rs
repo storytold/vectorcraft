@@ -162,6 +162,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "highlightNearestScissorsCut",
                     "showHandlesMultipleAnchors",
                     "hideAnchorsWithSelectionAndShapeTools",
+                    "markPathStart",
                     "hideCornerWidgetAbove",
                 ],
             ),
