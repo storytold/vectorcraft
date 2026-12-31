@@ -964,6 +964,7 @@ fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, 
         .collect()
 }
 
+/// Returns the text the Help Bar shows now and which parts are bold.
 pub(crate) fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, str>, bool)> {
     match crate::dialogs::three_d::hint(app) {
         Some(hint) => vec![(Cow::Borrowed(hint), false)],

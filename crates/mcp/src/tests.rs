@@ -3040,6 +3040,8 @@ fn b_turns_only_the_bounding_box_of_a_rotate_drag() {
         let r = call(&mut s, 4, "pointer_gesture", json!({"events": [{"kind": "up", "x": 150, "y": 190, "mods": mods}]}));
         assert_eq!(r["isError"], false, "{r}");
         assert_eq!(bounds(&mut s), before, "alt {alt}");
+        let doc: Value = serde_json::from_str(&text_of(&call(&mut s, 10, "inspect_document", json!({})))).unwrap();
+        assert!(doc["layers"][0]["children"][0]["rotation"].as_f64().is_some_and(|angle| angle != 0.0), "alt {alt}: {doc}");
         // With no drag, B chooses the Paintbrush.
         let r = call(&mut s, 5, "press_key", json!({"key": "b"}));
         assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["tool"], "paintbrush", "{r}");

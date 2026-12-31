@@ -235,31 +235,37 @@ fn a_box_only_drag_with_alt_makes_no_copy_and_one_undo_step() {
     assert_ne!(rig.art().0, bounds);
 }
 
-/// B between the press and the first move applies to the drag. A B held on after the release chooses no tool with
-/// Temporary Tool Keys off either, and the next B with no drag chooses the Paintbrush.
+/// B from the N key applies to the drag. With Temporary Tool Keys off, repeats after the drag
+/// leave the chosen tool alone. A fresh B press chooses the Paintbrush.
 #[test]
 fn b_chooses_the_paintbrush_only_outside_the_drag() {
     let mut rig = Rig::new();
     rig.h.app.session.prefs.hold_tool_keys = false;
     let (bounds, angle) = rig.art();
     let (start, end) = (rig.start, rig.end);
+    let b = |pressed, repeat| Event::Key { key: Key::B, physical_key: Some(Key::N), pressed, repeat, modifiers: NONE };
     rig.send(vec![Event::PointerMoved(start), button(start, true, NONE)]);
-    rig.send(vec![b_down()]);
+    rig.send(vec![b(true, false)]);
     assert_eq!(rig.tool(), "rotate");
     rig.send(vec![Event::PointerMoved(end)]);
     assert_eq!(rig.art().0, bounds);
     assert!((rig.art().1 - angle).abs() > 1.0);
     rig.release(NONE);
     for repeat in [true, false] {
-        rig.send(vec![key(Key::B, true, repeat, NONE)]);
+        rig.send(vec![b(true, repeat)]);
         rig.send(vec![]);
         assert_eq!(rig.tool(), "rotate", "a repeat marked {repeat}");
         // A click in between changes nothing about the key.
         rig.send(vec![Event::PointerMoved(start), button(start, true, NONE)]);
         rig.send(vec![button(start, false, NONE)]);
     }
-    rig.send(vec![b_up()]);
-    rig.send(vec![b_down(), b_up()]);
+    rig.send(vec![key(Key::V, true, false, NONE), key(Key::V, false, false, NONE)]);
+    assert_eq!(rig.tool(), "selection");
+    rig.send(vec![b(true, false)]);
+    rig.send(vec![]);
+    assert_eq!(rig.tool(), "selection");
+    rig.send(vec![b(false, false)]);
+    rig.send(vec![b(true, false), b(false, false)]);
     rig.send(vec![]);
     assert_eq!(rig.tool(), "paintbrush");
 }
@@ -286,6 +292,7 @@ fn b_switches_the_drag_in_a_floating_document_window() {
         return;
     }
     let mut rig = Rig::in_window(Harness::float_document);
+    rig.h.app.session.prefs.hold_tool_keys = false;
     let (bounds, angle) = rig.art();
     rig.drag(NONE);
     let turned = rig.art();
@@ -299,8 +306,12 @@ fn b_switches_the_drag_in_a_floating_document_window() {
     rig.send(vec![b_up()]);
     rig.send(vec![b_down(), b_up()]);
     assert_eq!(rig.art(), turned);
-    rig.send(vec![b_down(), b_up()]);
+    rig.send(vec![b_down()]);
     rig.release(NONE);
+    rig.send(vec![key(Key::B, true, true, NONE)]);
+    rig.send(vec![]);
+    assert_eq!(rig.tool(), "rotate");
+    rig.send(vec![b_up()]);
     assert_eq!(rig.art(), boxed);
     assert_eq!(rig.undo_steps(), ["Rotate Bounding Box"]);
 }

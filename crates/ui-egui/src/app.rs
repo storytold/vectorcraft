@@ -213,7 +213,7 @@ impl VectorcraftApp {
                 brush_rest: None,
                 brush_press: false,
                 escaped_press: false,
-                drag_took_key: false,
+                drag_took: Vec::new(),
                 screen_press: None,
                 screen_sample: None,
                 press_selection: None,

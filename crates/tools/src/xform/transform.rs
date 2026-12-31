@@ -797,10 +797,13 @@ impl TransformTool {
         Solved { angle, a, b, copy }
     }
 
-    /// B during a Rotate drag turns only the bounding box of the selected objects, or the art again,
-    /// by the angle the pointer is at. It does nothing with only ruler guides selected or while the
-    /// reference point is dragged.
+    /// B switches a Rotate drag between turning the bounding box and turning the artwork.
+    /// It does nothing during a reference point drag, with only ruler guides selected, or with
+    /// an object of a symbol instance's art selected.
     fn toggle_box_only(&mut self, cx: &ToolContext, mods: Mods) -> Vec<Action> {
+        if cx.selection.symbol_part.is_some() {
+            return vec![];
+        }
         let Some(d) = self.drag.as_mut().filter(|d| !d.pivot && !cx.selection.objects.is_empty()) else { return vec![] };
         d.box_only = !d.box_only;
         if !d.began {
@@ -3795,10 +3798,11 @@ mod tests {
         assert!(box_turn(&up).abs() > 1.0);
     }
 
-    /// A ruler guide has no bounding box: B is taken and the guide goes on turning. The same goes for a drag of the
-    /// reference point, which transforms nothing.
+    /// B does nothing during a ruler guide drag, a symbol part drag, or a reference point drag.
     #[test]
     fn b_does_nothing_without_a_box_to_turn() {
+        use vectorcraft_doc::{Appearance, Node, NodeKind, Symbol};
+
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         let g = d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 100.0));
         let mut s = Selection::default();
@@ -3810,6 +3814,21 @@ mod tests {
         t.pointer(&guide, &ev(PointerKind::Drag, 100.0, 350.0));
         assert!(t.key(&guide, B, Mods::default()).is_empty());
         assert_eq!(previewed(&t.pointer(&guide, &ev(PointerKind::Up, 100.0, 350.0))).0, ART);
+
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let rect = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+        let art = Node::group(NodeId(0), vec![rect.into()]);
+        d.symbols.push(Symbol { dynamic: true, name: "One".into(), art: art.into() });
+        let instance = d.alloc_id();
+        let kind = NodeKind::SymbolInstance { symbol: "One".into(), xf: Affine::IDENTITY };
+        d.insert(Some(d.layers[0].id), 0, Node::new(instance, kind)).unwrap();
+        s.set_symbol_part(instance, vec![0]);
+        let part = cx(&d, &s, &p);
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        t.pointer(&part, &ev(PointerKind::Down, 250.0, 150.0));
+        t.pointer(&part, &ev(PointerKind::Drag, 200.0, 200.0));
+        assert!(t.key(&part, B, Mods::default()).is_empty());
+        assert_eq!(previewed(&t.pointer(&part, &ev(PointerKind::Up, 200.0, 200.0))).0, ART);
 
         let (d, id) = doc_with_rect();
         let mut s = Selection::default();

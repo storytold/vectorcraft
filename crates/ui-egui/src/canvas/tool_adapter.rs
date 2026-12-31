@@ -458,11 +458,28 @@ impl<'a> SessionTool<'a> {
         self.app().session.tool_claims_key(EngineKey::Letter('b'), self.view)
     }
 
+    /// Gives a Rotate press one B, and notes the commands of the B chords, whose repeats choose no tool after the drag
+    /// ([`crate::caches::CanvasCache::drag_took`]).
+    fn send_switch(&self, shift: bool, alt: bool) {
+        let mut app = self.app();
+        app.canvas.drag_took.clear();
+        if let Some(keymap) = app.ui_ctx.as_ref().and_then(craft::ui::runtime::commands::keymap) {
+            for chord in LETTER_B {
+                match keymap.lookup(chord, false, &craft::keymap::Active::NONE) {
+                    craft::keymap::Lookup::Run(command) => app.canvas.drag_took.push(command.id),
+                    craft::keymap::Lookup::Cycle(commands) => app.canvas.drag_took.extend(commands.into_iter().map(|command| command.id)),
+                    _ => {}
+                }
+            }
+        }
+        drop(app);
+        self.send_key(EngineKey::Letter('b'), Mods { shift, alt, ..Mods::default() });
+    }
+
     /// Gives a Rotate press this pass's presses of B that `which` picks by their place and modifiers; whether the pass
     /// had a press of B at all. The repeats of a B held down switch nothing, and B with Ctrl or Cmd is a shortcut.
     fn send_switches(&self, which: impl Fn(usize, egui::Modifiers) -> bool) -> bool {
         use craft::ui::runtime::keys;
-        self.app().canvas.drag_took_key = true;
         let mut saw_press = false;
         for (place, event) in keys::pass_events(&self.ctx) {
             let egui::Event::Key { key: egui::Key::B, pressed: true, modifiers: mods, .. } = event else {
@@ -470,7 +487,7 @@ impl<'a> SessionTool<'a> {
             };
             saw_press = true;
             if !mods.ctrl && !mods.command && which(place, mods) && keys::key_repeat_at(&self.ctx, place) == Some(false) {
-                self.send_key(EngineKey::Letter('b'), Mods { shift: mods.shift, alt: mods.alt, ..Mods::default() });
+                self.send_switch(mods.shift, mods.alt);
             }
         }
         saw_press
@@ -482,7 +499,7 @@ impl<'a> SessionTool<'a> {
             return false;
         }
         if !self.send_switches(|_, mods| (mods.shift, mods.alt) == (chord.mods.shift, chord.mods.alt)) {
-            self.send_key(EngineKey::Letter('b'), Mods { shift: chord.mods.shift, alt: chord.mods.alt, ..Mods::default() });
+            self.send_switch(chord.mods.shift, chord.mods.alt);
         }
         true
     }
