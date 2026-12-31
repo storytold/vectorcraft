@@ -81,6 +81,8 @@ fn find_line(manifest: &str) -> Result<(usize, &str), String> {
     Err("no `version = \"…\"` in [workspace.package] of the root Cargo.toml".into())
 }
 
+/// Runs `version` with `args`: prints the workspace version of `root`, sets it, or with `check <file>` fails unless it is
+/// higher than every release tag in the file.
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let path = root.join("Cargo.toml");
     let text = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -211,6 +213,19 @@ mod tests {
         let tags = format!("{TAGS}v0.29.0-rc.1\n");
         assert!(above_releases("0.29.0-dev", &tags).unwrap_err().contains("version set 0.30.0-dev`"));
         assert!(above_releases("0.30.0-dev", &tags).unwrap().contains("the newest release, 0.29.0"));
+    }
+
+    #[test]
+    fn the_check_reads_the_manifest_and_the_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), MANIFEST).unwrap();
+        let tags = dir.path().join("tags");
+        let file = tags.to_str().unwrap();
+        assert!(run(dir.path(), &["check", file]).unwrap_err().contains(&format!("read {file}: ")));
+        std::fs::write(&tags, "v0.0.9\n").unwrap();
+        assert_eq!(run(dir.path(), &["check", file]), Ok(()));
+        std::fs::write(&tags, "v0.1.0\n").unwrap();
+        assert!(run(dir.path(), &["check", file]).unwrap_err().contains("the version is 0.1.0,"));
     }
 
     #[test]

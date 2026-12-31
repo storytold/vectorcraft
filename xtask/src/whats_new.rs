@@ -20,6 +20,8 @@ const PNG_END: &[u8] = b"IEND\xaeB`\x82";
 
 const USAGE: &str = "usage: cargo xtask whats-new [--dry-run | --version X.Y.Z[-pre]]\n       cargo xtask whats-new uncovered <pull requests file>";
 
+/// Runs `whats-new` with `args`: checks the list for the workspace version of `root` or for `--version`, and refuses a
+/// `-dev` version unless `--dry-run` is given; or lists the pull requests no entry covers.
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     match args {
         [] => {
@@ -321,15 +323,26 @@ const DRAWING: &[Feature] = &[
 
     #[test]
     fn a_version_between_releases_is_not_one_to_release() {
-        for args in [&[][..], &["--version", "0.29.0-dev"], &["--dry-run"]] {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("Cargo.toml"), "[workspace.package]\nversion = \"0.29.0-dev\"\n").unwrap();
-            // Only the dry run goes on to the list, which this folder does not have.
-            let error = run(dir.path(), args).unwrap_err();
-            let reason = if args == ["--dry-run"] { LIST } else { "between releases" };
-            assert!(error.contains(reason), "{args:?}: {error}");
+        let dir = tempfile::tempdir().unwrap();
+        let write = |file: &str, bytes: &[u8]| {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        write("Cargo.toml", b"[workspace.package]\nversion = \"0.29.0-dev\"\n");
+        write(LIST, SOURCE.as_bytes());
+        for picture in ["hex-grid-light", "hex-grid-dark", "avif-light", "avif-dark"] {
+            write(&format!("{PICTURES}/{picture}.png"), b"\x89PNG\r\n\x1a\n...IEND\xaeB`\x82");
         }
-        assert_eq!(releasable("0.29.0-rc.1"), Ok(()));
+        for args in [&[][..], &["--version", "0.29.0-dev"]] {
+            let error = run(dir.path(), args).unwrap_err();
+            assert!(error.contains("between releases"), "{args:?}: {error}");
+        }
+        assert_eq!(run(dir.path(), &["--version", "0.28.0-rc.1"]), Ok(()));
+        assert!(run(dir.path(), &["--version", "0.29.0-rc.1"]).unwrap_err().contains("set RELEASE to \"0.29\""));
+        assert_eq!(run(dir.path(), &["--dry-run"]), Ok(()));
+        std::fs::remove_file(dir.path().join(PICTURES).join("avif-dark.png")).unwrap();
+        assert!(run(dir.path(), &["--dry-run"]).unwrap_err().contains("avif-dark.png"));
     }
 
     #[test]
