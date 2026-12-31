@@ -175,6 +175,117 @@ fn expanding_an_intertwine_in_a_compound_shape_keeps_the_area() {
     }
 }
 
+/// A compound shape that subtracts an expanded Intertwine: the shape, the raised member and its marked copy.
+fn shape_with_a_raised_copy(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    let (base, group) = square_and_woven(s, true);
+    run(s, "select.set", json!({"ids": [base.0, group.0]}));
+    let shape = make(s, "subtract");
+    run(s, "select.set", json!({"ids": [group.0]}));
+    run(s, "object.expand", json!({"fill": false, "stroke": false}));
+    let mut copy = None;
+    node(s, shape).walk(&mut |n| copy = copy.or_else(|| n.extras().raised_copy.then_some(n.id)));
+    let copy = copy.unwrap();
+    let d = &s.doc().unwrap().doc;
+    let beside = d.node(d.parent_of(copy).unwrap()).unwrap().children().unwrap();
+    let member = beside.iter().find(|n| !n.extras().raised_copy && n.geometric_bounds().is_some_and(|b| b.x0.abs() < 1e-6)).unwrap().id;
+    (shape, member, copy)
+}
+
+/// The marked copy of a raised member that an edit moves or duplicates by itself, or whose member it
+/// deletes, adds its shape to the compound shape like any other clip group.
+#[test]
+fn a_raised_copy_edited_by_itself_adds_its_shape_again() {
+    // The base has 40,000, 15,000 of it under the two members; the copy is the 50 by 100 where they overlap.
+    // Moved 100 down, 50 of its 100 stay on the base.
+    let moved = json!({"dx": 0, "dy": 100});
+    for (command, params, wanted) in [("object.move", moved.clone(), 22_500.0), ("edit.duplicate", moved, 22_500.0)] {
+        let mut s = Session::new();
+        let (shape, _, copy) = shape_with_a_raised_copy(&mut s);
+        let (before, clips, marked) = area_and_copies(&node(&s, shape));
+        assert!((before - 25_000.0).abs() < 0.5, "{command}: {before}");
+        assert_eq!((clips, marked), (1, 1), "{command}");
+        run(&mut s, "select.set", json!({"ids": [copy.0]}));
+        run(&mut s, command, params);
+        let (after, clips, marked) = area_and_copies(&node(&s, shape));
+        assert!((after - wanted).abs() < 0.5, "{command}: {after}, not {wanted}");
+        assert_eq!(clips - marked, 1, "{command}: one clip group is a shape now");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(area_and_copies(&node(&s, shape)), (before, 1, 1), "{command}: undone");
+    }
+
+    // Without the member, only the other one (50 to 150) and the copy inside it are left.
+    let mut s = Session::new();
+    let (shape, member, copy) = shape_with_a_raised_copy(&mut s);
+    run(&mut s, "select.set", json!({"ids": [member.0]}));
+    run(&mut s, "edit.clear", json!({}));
+    assert!(!node(&s, copy).extras().raised_copy, "its member is gone");
+    run(&mut s, "select.set", json!({"ids": [copy.0]}));
+    run(&mut s, "object.move", json!({"dx": 0, "dy": 100}));
+    let (after, ..) = area_and_copies(&node(&s, shape));
+    assert!((after - 27_500.0).abs() < 0.5, "{after}");
+}
+
+/// The mark goes with a geometry effect on the art in the copy, and when the member is deleted while the copy
+/// is hidden. It stays when the copy has no member beside it and the whole shape moves, and when an object in
+/// a copy that no longer draws like its member is only renamed.
+#[test]
+fn a_raised_copy_keeps_its_mark_until_it_is_edited_apart() {
+    for (case, marked) in [("effect", false), ("hidden", false), ("grouped", true), ("renamed", true)] {
+        let mut s = Session::new();
+        let (shape, member, copy) = shape_with_a_raised_copy(&mut s);
+        let art = node(&s, copy).children().unwrap().iter().find(|c| !c.is_clipping_path()).unwrap().id;
+        match case {
+            "effect" => {
+                run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveV": 100}, "ids": [art.0], "item": null}));
+            }
+            "hidden" => {
+                run(&mut s, "object.setProps", json!({"id": copy.0, "visible": false}));
+                run(&mut s, "select.set", json!({"ids": [member.0]}));
+                run(&mut s, "edit.clear", json!({}));
+                run(&mut s, "object.setProps", json!({"id": copy.0, "visible": true}));
+            }
+            "grouped" => {
+                run(&mut s, "object.group", json!({"ids": [copy.0]}));
+                run(&mut s, "select.set", json!({"ids": [shape.0]}));
+                run(&mut s, "object.move", json!({"dx": 40, "dy": 0}));
+            }
+            _ => {
+                run(&mut s, "select.set", json!({"ids": [member.0]}));
+                run(&mut s, "object.move", json!({"dx": 0, "dy": 30}));
+                run(&mut s, "object.setProps", json!({"id": art.0, "name": "Over"}));
+            }
+        }
+        assert_eq!(node(&s, copy).extras().raised_copy, marked, "{case}");
+    }
+}
+
+/// The marked copy stays one, without a shape of its own, while an edit changes it together with its member,
+/// changes only that member, or changes nothing that it draws; so does an exact duplicate.
+#[test]
+fn a_raised_copy_edited_with_its_member_adds_no_shape() {
+    // Moved 30 down from beside the other member, the raised one covers 1,500 more of the base.
+    for (case, wanted) in [("shape", 25_000.0), ("both", 23_500.0), ("member", 23_500.0), ("name", 25_000.0), ("in place", 25_000.0)] {
+        let mut s = Session::new();
+        let (shape, member, copy) = shape_with_a_raised_copy(&mut s);
+        let ids = match case {
+            "shape" => json!([shape.0]),
+            "both" => json!([member.0, copy.0]),
+            "member" => json!([member.0]),
+            _ => json!([copy.0]),
+        };
+        run(&mut s, "select.set", json!({"ids": ids}));
+        match case {
+            "name" => run(&mut s, "object.setProps", json!({"id": copy.0, "name": "Over"})),
+            "in place" => run(&mut s, "edit.duplicate", json!({})),
+            _ => run(&mut s, "object.move", json!({"dx": 0, "dy": 30})),
+        };
+        assert!(node(&s, copy).extras().raised_copy, "{case}");
+        let (area, clips, marked) = area_and_copies(&node(&s, shape));
+        assert_eq!(clips, marked, "{case}: no clip group is a shape");
+        assert!((area - wanted).abs() < 0.5, "{case}: {area}, not {wanted}");
+    }
+}
+
 /// The marked copy of a raised member in a compound shape adds nothing to Offset Path, and no paint to
 /// a compound shape made of its group: that is the blue of the frontmost member, not the red of the copy.
 #[test]
