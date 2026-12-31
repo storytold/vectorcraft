@@ -55,9 +55,9 @@ enum Asked {
 
 /// Identifies a placed file answer by document address, nesting depth, what is asked, overprint
 /// settings (whether files are darkened, with Discard White Overprint, and on a brush plate) with
-/// whether overprinting characters count and unread files do not, and the addresses of the brush check
-/// and of the tile filter, if any.
-type FileAnswerKey = (usize, usize, Asked, ([bool; 3], [bool; 2]), [Option<usize>; 2]);
+/// whether overprinting characters count and unread files do not, and the addresses of the brush check,
+/// of the tile filter and of the file check, if any.
+type FileAnswerKey = (usize, usize, Asked, ([bool; 3], [bool; 2]), [Option<usize>; 3]);
 
 /// What [`SymbolBoxes::in_file`] found. Each answer comes with the document, held weakly so that
 /// no other one takes its address, and with the [`reads_revision`] it holds for when it depends on
@@ -213,6 +213,17 @@ impl SymbolBoxes<'_> {
         self
     }
 
+    /// Uses `draws_file` to leave out placed documents that are drawn without the art of their file, as a
+    /// saved preview or not at all, for a caller that reports lost blend modes. It gets the document that
+    /// holds the placed document and how many files that document is placed in. It is not asked about files
+    /// that a document prepared for output has mounted. Without it, a file that has not been read counts as
+    /// blending.
+    pub fn with_drawn_files(mut self, draws_file: fn(&Document, &PlacedDocument, usize) -> bool) -> Self {
+        self.draws_file = Some(draws_file);
+        self.blending.get_mut().clear();
+        self
+    }
+
     /// The overprints that [`Self::shown_art_blends`] counts as blending although the art is stored
     /// without a blend mode: those in placed files ([`Self::with_darkened_files`]), whether Discard White
     /// Overprint leaves the white ones there out, and those of brushed strokes, on a print plate. Those
@@ -228,9 +239,9 @@ impl SymbolBoxes<'_> {
     /// characters where they are drawn with Darken, but for those of type with a blend mode of its own.
     /// False for every other object. Art counts as blending when whether it is drawn that way is not
     /// known here, which draws the same picture: that of an instance whose overrides take the symbol's
-    /// blend modes away, of a placed document whose file has not been read (drawing it can read it), of
-    /// a brush whose stroke has no paint, of an overprinting brushed stroke that knocks out on the plate,
-    /// and of white characters that Discard White Overprint knocks out.
+    /// blend modes away, of a placed document whose file has not been read (drawing it can read it, see
+    /// [`Self::with_drawn_files`]), of a brush whose stroke has no paint, of an overprinting brushed
+    /// stroke that knocks out on the plate, and of white characters that Discard White Overprint knocks out.
     pub fn shown_art_blends(&self, n: &Node) -> bool {
         let mut shows = HashSet::new();
         self.named_art_blends(n, &mut shows) || shows.iter().any(|shown| self.art_blends(shown))
@@ -289,6 +300,9 @@ impl SymbolBoxes<'_> {
     /// picture whatever the answer is.
     fn placed_art_blends(&self, p: &PlacedDocument) -> bool {
         self.reads_files.set(true);
+        if self.draws_file.is_some_and(|draws_file| !draws_file(self.doc, p, self.file_depth)) {
+            return false;
+        }
         let read = p.art_read(Some(self.doc)).0;
         let not_read = read.as_ref().is_none_or(|read| read.preview) && self.doc.images.contains_key(&p.key);
         (not_read && !self.skips_unread) || read.is_some_and(|read| self.read_art_blends(&read))
@@ -328,7 +342,8 @@ impl SymbolBoxes<'_> {
         if self.file_depth >= MAX_DEPTH {
             return false;
         }
-        let rules = [self.is_brush.map(|check| check as usize), self.drawn_tile.map(|drawn| drawn as usize)];
+        let rules =
+            [self.is_brush.map(|check| check as usize), self.drawn_tile.map(|drawn| drawn as usize), self.draws_file.map(|draws| draws as usize)];
         let counted = (self.darkened_overprints(), [self.darkens_characters, self.skips_unread]);
         let key = (Arc::as_ptr(doc) as usize, self.file_depth, asked, counted, rules);
         let revision = reads_revision();
@@ -341,6 +356,7 @@ impl SymbolBoxes<'_> {
         let mut file = doc.symbol_boxes().with_darkened_files(self.darkens_files);
         file.is_brush = self.is_brush;
         file.drawn_tile = self.drawn_tile;
+        file.draws_file = self.draws_file;
         file.brush_plate |= self.brush_plate;
         file.darkens_characters = self.darkens_characters;
         file.skips_unread = self.skips_unread;

@@ -14,8 +14,8 @@ use vectorcraft_color::{BlendMode, cms};
 use vectorcraft_doc::open_fills::{fills_nothing, fills_only_closed};
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, StrokeLayer,
-    SymbolBoxes, TextObject, TextRun,
+    Appearance, AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, PlacedDocument, SliceKind, SliceOptions, SliceSource,
+    StrokeLayer, SymbolBoxes, TextObject, TextRun,
 };
 
 use super::jpeg::{self, ColorModel};
@@ -479,7 +479,11 @@ pub(crate) fn export_within(
         let mut base = doc.clone();
         base.layers.clear();
         let ro = RenderOptions { background: None, ..ro };
-        let boxes = doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush).with_drawn_tiles(vectorcraft_brush::drawn_tile);
+        let boxes = doc
+            .symbol_boxes()
+            .with_brush_check(vectorcraft_brush::is_brush)
+            .with_drawn_tiles(vectorcraft_brush::drawn_tile)
+            .with_drawn_files(draws_file);
         let brushes = BrushBlends::default();
         let symbols = blending_symbols(doc, &boxes, &brushes);
         let mut parts = Parts {
@@ -1156,6 +1160,13 @@ impl BrushBlends {
     }
 }
 
+/// Whether the layers show placed document `p` of `doc`, which is placed in `depth` files, with the art
+/// of its file. A file that cannot be read is drawn as its saved preview, a picture, or not at all.
+fn draws_file(doc: &Document, p: &PlacedDocument, depth: usize) -> bool {
+    let art = doc.images.get(&p.key).and_then(|blob| exact_placed_art(p, blob, depth));
+    matches!(art, Some(ExactPlacedArt::Document { saved_preview: false, .. }))
+}
+
 /// What blends inside `n` with what is below `n`. `over` tells whether an object paints over a layer
 /// already written.
 fn inner(n: &Node, by: Blending, over: &dyn Fn(&Node) -> bool) -> Inner {
@@ -1301,14 +1312,7 @@ fn blends_through(n: &Node, by: Blending) -> bool {
                 || n.type_path_shape().is_some_and(type_path)
                 || inline_blends(t, by)
         }
-        NodeKind::PlacedDocument(p) => {
-            // A file that is not read is drawn as its saved preview, a picture, or not at all.
-            let read = || match by.doc.images.get(&p.key).and_then(|blob| exact_placed_art(p, blob, 0)) {
-                Some(ExactPlacedArt::Document { saved_preview, .. }) => !saved_preview,
-                _ => false,
-            };
-            (by.boxes.document().mounted_placement(p).is_some() || read()) && by.boxes.shown_art_blends(n)
-        }
+        NodeKind::PlacedDocument(_) => by.boxes.shown_art_blends(n),
         NodeKind::Image(_) => items().any(|i| effects::gives_image_shape(i.effects())),
         NodeKind::SymbolInstance { symbol, .. } => by.symbols.contains(symbol) || by.boxes.overrides_blend(n, symbol),
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {

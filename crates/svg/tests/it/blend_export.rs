@@ -2096,6 +2096,59 @@ fn blend_modes_that_a_stroke_leaves_out_of_its_brush_tile_are_not_reported() {
     }
 }
 
+/// The canvas draws Multiply brush art straight onto the yellow below when shadows and glows are the
+/// stroke's only effects. SVG isolates the art with the shadow or glow, so the export warns and marks the
+/// filter's group. A blur makes a picture of the brush art, which blends with nothing below it on the canvas
+/// either.
+#[test]
+fn brush_art_that_blends_beside_a_shadow_or_glow_of_its_stroke_is_reported() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+
+    let warning = "blend modes of some fills and strokes with effects of their own do not blend with the art below them";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let effect = |id: &str| Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+    let blur = Effect { params: serde_json::json!({"radius": 1}), ..effect("blur.gaussian") };
+    let hidden = Effect { visible: false, ..drop_shadow() };
+    // The effects of the stroke, whether its path isolates, whether the canvas blends the brush art with the
+    // yellow, and whether the file loses that.
+    for (effects, isolated, blends, lost) in [
+        (vec![drop_shadow()], false, true, true),
+        (vec![effect("stylize.outerGlow")], false, true, true),
+        (vec![effect("stylize.innerGlow")], false, true, true),
+        (vec![drop_shadow()], true, false, false),
+        (vec![hidden], false, true, false),
+        (vec![blur.clone()], false, false, false),
+        (vec![drop_shadow(), blur], false, false, false),
+    ] {
+        let case = format!("{:?}, isolated: {isolated}", effects.iter().map(|e| (&e.id, e.visible)).collect::<Vec<_>>());
+        let drawn = |blend: BlendMode| {
+            let mut d = Document::new(20.0, 20.0);
+            let (yellow, mut art) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 255, 255]));
+            art.blend = blend;
+            store(&mut d, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let stroke = look.stroke_mut().unwrap();
+            stroke.brush = Some("Brush".into());
+            stroke.effects.clone_from(&effects);
+            let mut line = Node::path(d.alloc_id(), shapes::line(Point::new(0.0, 10.0), Point::new(20.0, 10.0)), look);
+            line.isolate = isolated;
+            add(&mut d, yellow);
+            add(&mut d, line);
+            (lost_blends(&d), render_artboard(&d))
+        };
+        let ((plain, svg), without) = drawn(BlendMode::Normal);
+        assert_eq!((plain, svg.contains("data-vc-blend-through")), (vec![], false), "{case}, art without a blend mode: {svg}");
+        let ((warnings, svg), with) = drawn(BlendMode::Multiply);
+        let want: &[&str] = if lost { &[warning] } else { &[] };
+        assert_eq!(warnings, want, "{case}: {svg}");
+        let differs = (0..20).any(|x| !within(with.over_white(x, 10), without.over_white(x, 10), 8));
+        assert_eq!(differs, blends, "{case}: the canvas");
+        if lost {
+            assert!(svg.contains("data-vc-blend-through"), "{case}: {svg}");
+        }
+    }
+}
+
 /// A masked group loses the blend mode of the corner tile used by the flipped copy in a repeat.
 #[test]
 fn a_corner_tile_of_a_flipped_repeat_reports_a_lost_blend_mode() {
