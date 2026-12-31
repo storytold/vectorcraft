@@ -21254,8 +21254,10 @@ folder row, all groups at once (those the find field and Show Swatch Kinds leave
 selects the group; on, each color group is a folder that a
 click or Enter opens, with Back to return), `toolStripsInRow` (off by default:
 on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `addToolSubmenus`
-(off by default. When enabled, the Add Tool… menu of a toolbar made with New Toolbar lists any available Remove Tool
-and Remove Command entries first, followed by the Add Tool, Add Command, and Add Menu Item submenus), `menuToggleCheckmarks` (Use Checkmarks for Menu Toggles, off by default.
+(on by default: the Add Tool… menu of a toolbar made with New Toolbar lists any available Remove Tool and Remove
+Command entries first, followed by the Add Tool, Add Command, and Add Menu Item submenus, and Add Tool has a submenu of
+tools for each heading; off, the menu lists every tool under its heading. Preferences saved before `defaultsVersion` 3
+switch to on once), `menuToggleCheckmarks` (Use Checkmarks for Menu Toggles, off by default.
 When enabled, menu toggles whose labels normally change with state use fixed labels. A checkmark shows that the setting is on.
 For example, Show Grid stays labeled Show Grid while the grid is visible), `windowPanelsInOneList` (Show All Panels in
 One List, off by default: the Window menu keeps specialized panels in the submenus Color Tools, Object Tools, Images,
