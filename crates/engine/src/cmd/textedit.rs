@@ -542,11 +542,7 @@ fn start_list(s: &mut Session, p: &Value) -> Result<Value> {
         let i = t.paragraphs_in(start, start).start;
         t.edit_paras(Some(i..i + 1), |para| {
             para.list = Some(list);
-            // A paragraph with no left or first-line indent gets the hanging indent.
-            if para.left_indent == 0.0 && para.first_line_indent == 0.0 {
-                para.left_indent = vectorcraft_doc::text::LIST_HANGING_INDENT;
-                para.first_line_indent = -vectorcraft_doc::text::LIST_HANGING_INDENT;
-            }
+            para.add_list_indent();
         });
         refresh_bounds(t);
         Ok(())
