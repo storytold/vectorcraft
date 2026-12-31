@@ -1579,6 +1579,34 @@ The original site's plain HTTP archive is no longer fetched or extracted. To ref
 review the mirror commit, original-file list, redistribution license, sizes and hashes together;
 do not replace expected hashes automatically in response to a download mismatch.
 
+## JavaScript conformance tests
+
+`cargo xtask test262` downloads [test262](https://github.com/tc39/test262), the ECMAScript conformance
+suite, at a pinned commit, checks the archive's SHA-256 and unpacks it into `corpus/test262/`. It then runs
+the tests in `crates/js/tests/test262.rs`, which parse the suite's files and run them in the script
+interpreter. `js-conformance.yml` runs the command when the interpreter, the command or the dependencies
+change. In other test runs these tests print `SKIPPED` and pass, because the suite is not there.
+
+Each group of tests writes a report, with a line for each run that fails, to a new folder in
+`target/test262/`. `xtask/test262-failures.txt` has the number of runs of each report, and the number of runs
+that fail in each folder of the suite. The command fails when its run gives other numbers:
+
+- More runs fail in a folder. Your change broke a test, or it runs a test that was skipped. The error lists
+  up to 20 failing runs more than the table has for that folder, so at least one of them is new.
+- A report has fewer runs. Your change skips tests that ran, for example because the interpreter no longer
+  reads their source.
+- Fewer runs fail, or a report has more runs. `cargo xtask test262 --update` writes the numbers of its run to
+  the table. Commit the table with your change.
+
+`--update` writes all the numbers of its run, including those that are worse. Fix what your change broke before
+you run it.
+
+To see which of the runs are new, run the command on `main` as well and compare the two folders of reports in
+`target/test262/`.
+
+The table does not name the tests that fail. When a change fixes one run of a folder and breaks another run of
+the same folder, the numbers stay the same and the command passes.
+
 ## Highlighted-text Eyedropper (2026-10-21)
 
 Switching from Type to Eyedropper preserves the highlighted character range and its overlay.
