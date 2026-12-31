@@ -5998,8 +5998,8 @@ undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`,
 `anchors`, `releaseOutside`, `drawBehind` and `keepBoxAngle` in `object.transform`; `keepBoxAngle` in `object.shear`; `big` and `fine` in `object.nudge`;
 `absolute` in `object.rotate`; `proportional` in `object.setBounds`; `patterns` in `object.align`, `object.distribute`,
 `object.distributeSpacing` and `object.pushTogether`; `visible`, `locked`, `isolate` and `knockoutShape` in `object.setProps`; and
-`invertPie`, `makeSidesEqual`, `relativeRadii`, `strokes` and `patterns` in `object.setLiveShape`. A null is read as a
-key left out.
+`invertPie`, `makeSidesEqual`, `relativeRadii`, `strokes` and `patterns` in `object.setLiveShape`. An explicit null is
+refused too, except in a saved step, where it reads as the key left out; omit the key instead.
 
 They also refuse a string or another value that is not a number with `` `opacity` must be a number, not "50" ``,
 naming the key, and leave the document and its undo history as they were: `opacity` in `object.setProps`; `radius` and
@@ -10075,8 +10075,9 @@ It returns `{key}`, the key object's id or null, with `guide`, the key guide's i
 
 `object.transformEachByKey {on?}` turns the Control bar's Transform Each switch on or off (without `on`, the other way) and returns `{on}`.
 An `on` value that is not true or false is an error. The switch is off by default, is saved with the preferences, and records no undo step. Plug-ins cannot call the command.
-The Control bar's Object Options group shows the switch when the selection has at least two whole objects at the outermost selected level, no selected ruler guides, and a key object with bounds at that level.
-While the switch is on, the Selection tool draws its bounding box and handles around the key object, and the Rotate, Scale, Shear and Reflect tools start from the key object's box and center.
+The Control bar's Object Options group shows the switch when the selection has at least two whole objects at the outermost selected level, no selected anchor points or ruler guides, and a key object with bounds at that level.
+While the switch is on, the Selection tool draws its bounding box and handles around the key object, and the Rotate, Scale, Shear and Reflect tools start from the key object's box, with its center as the default reference point.
+A reference point set in one of these tools with a click or a drag takes the place of that center, so a later drag with the tool transforms the key object about it. With the `reflectDragDrawsAxis` preference on, a Reflect drag reflects the key object across the line it draws instead. Each other object still transforms about its own center.
 Their drags send `keyObjectEach: true` with `object.transform` or `object.setBounds`: the key object takes the transform, and each other selected object scales, turns, slants or reflects as much about the center of its own bounding box, where the canvas shows it.
 A move takes all the objects the same way. A drag that copies (Alt) or that transforms pattern tiles alone (the backquote key) transforms the selection as one, about the box or center of the whole selection, and so do the tools' dialogs, the Free Transform tool, the shape tools' handles and the transform commands without `keyObjectEach`.
 Two clicks with the Reflect tool reflect the selection as one across the axis through the clicked points.

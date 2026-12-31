@@ -61,6 +61,24 @@ fn the_switch_is_off_at_first_and_saved_with_the_preferences() {
     assert!(!s.prefs.transform_key_object_each, "a refused value changes nothing");
 }
 
+/// A live command refuses an explicit null for `keyObjectEach`, and a saved step reads it as the key left out.
+#[test]
+fn a_null_mode_is_refused_live_and_left_out_in_a_saved_step() {
+    for (cmd, mut params) in [("object.setBounds", json!({"width": 40})), ("object.transform", json!({"matrix": TURN}))] {
+        let (mut plain, ..) = pair();
+        plain.replay(cmd, &params).unwrap();
+        params["keyObjectEach"] = Value::Null;
+        let (mut s, key, other) = pair();
+        let before = [key, other].map(|id| bounds(&s, id));
+        assert!(s.execute(cmd, &params).is_err(), "{cmd}");
+        assert_eq!([key, other].map(|id| bounds(&s, id)), before, "{cmd}");
+        s.replay(cmd, &params).unwrap();
+        let after = [key, other].map(|id| bounds(&s, id));
+        assert_ne!(after, before, "{cmd}");
+        assert_eq!(after, [key, other].map(|id| bounds(&plain, id)), "{cmd}");
+    }
+}
+
 /// A toggle records the resulting state, so replay keeps the switch on even if it starts on.
 #[test]
 fn replaying_a_toggle_sets_the_recorded_state() {
@@ -171,6 +189,34 @@ fn one_transform_takes_the_selection_without_a_key_object_to_measure_by() {
     assert_eq!(vectorcraft_doc::hit::transform_each_key(&st.doc, &st.selection), None);
     s.execute("object.transform", &turn(json!({}))).unwrap();
     assert_box(&s, other, turned_as_one.0, turned_as_one.1);
+}
+
+/// The previews of a drag take the centers that the first one measured, until something they are measured by changes.
+#[test]
+fn a_drag_measures_the_centers_once() {
+    let (mut s, _, other) = pair();
+    let turn = json!({"matrix": TURN, "keyObjectEach": true});
+    s.begin_interaction("Rotate").unwrap();
+    s.preview("object.transform", &turn).unwrap();
+    assert_box(&s, other, (60.0, 10.0), (20.0, 40.0));
+    let kept = s.doc().unwrap().interaction.as_ref().unwrap().own_centers.clone();
+    // A turn about (60, 0) in place of the center shows that a kept center is used.
+    let replace_kept = || {
+        let mut kept = kept.lock().unwrap();
+        let kept = kept.as_mut().unwrap();
+        assert_eq!(kept.centers, [(other, Point::new(60.0, 10.0))]);
+        kept.centers = vec![(other, Point::new(60.0, 0.0))];
+    };
+    replace_kept();
+    s.preview("object.transform", &turn).unwrap();
+    assert_box(&s, other, (50.0, 0.0), (20.0, 40.0));
+    // Another way to measure takes the place of the kept centers, and is kept in turn.
+    s.prefs.use_preview_bounds = !s.prefs.use_preview_bounds;
+    s.preview("object.transform", &turn).unwrap();
+    assert_box(&s, other, (60.0, 10.0), (20.0, 40.0));
+    replace_kept();
+    s.preview("object.transform", &turn).unwrap();
+    assert_box(&s, other, (50.0, 0.0), (20.0, 40.0));
 }
 
 /// Transform Again repeats what the transform did: each object about its own center after a drag of a key object, also

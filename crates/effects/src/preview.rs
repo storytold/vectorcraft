@@ -367,21 +367,39 @@ pub fn box_bounds_with(doc: &Document, ids: &[NodeId], m: Measure, square: bool)
     measure_bounds_at(doc, ids, m, angle, false).ok().flatten()
 }
 
-/// Measure each object's own box as in [`box_bounds_with`], sharing symbol and brush caches.
-/// Yield boxes in input order, skipping IDs without bounds.
+/// The box [`box_bounds_with`] gives each of `ids` alone, whatever was measured before it. Yield boxes
+/// in input order, skipping IDs without bounds.
+///
+/// The objects share the brushes and what was measured of symbols. Each has the whole limits of
+/// [`BrushBoxes`]. The work of measuring symbols is taken from one allowance until an object finds too
+/// little left. That object is then measured again with new boxes, so each object is measured at most
+/// twice, each time within the limits of a single measurement.
 pub fn individual_box_bounds_with<'a>(
     doc: &'a Document,
     ids: &'a [NodeId],
     m: Measure,
     square: bool,
 ) -> impl Iterator<Item = (NodeId, OrientedBox)> + 'a {
-    let symbols = doc.symbol_boxes().with_exact_geometry();
+    let mut symbols = doc.symbol_boxes().with_exact_geometry();
+    // Whether `symbols` measured an object before.
+    let mut used = false;
     let brushes = BrushBoxes::default();
     ids.iter().copied().filter_map(move |id| {
         let ids = std::slice::from_ref(&id);
         let angle = if square { 0.0 } else { doc.bbox_angle(ids) };
-        let bounds = measure_box_at(&symbols, &brushes, ids, m, angle, false).ok().flatten()?;
-        Some((id, bounds))
+        let measure = |symbols: &SymbolBoxes| measure_box_at(symbols, brushes.renew(), ids, m, angle, false).ok().flatten();
+        let mut bounds = measure(&symbols);
+        if used && symbols.shared_work_ran_out() {
+            symbols = symbols.unmeasured().with_exact_geometry();
+            bounds = measure(&symbols);
+        }
+        used = true;
+        if symbols.shared_work_ran_out() {
+            // This object takes more than the whole allowance, so the next one starts with new boxes.
+            symbols = symbols.unmeasured().with_exact_geometry();
+            used = false;
+        }
+        Some((id, bounds?))
     })
 }
 
@@ -4471,6 +4489,82 @@ mod tests {
             let separate = ids.map(|id| (id, box_bounds_with(&doc, &[id], measure, square).unwrap()));
             assert_eq!(boxes, separate);
         }
+    }
+
+    /// Asserts that [`individual_box_bounds_with`] gives each of `ids` the box it has alone, in this order and
+    /// in the other, and returns the boxes.
+    #[track_caller]
+    fn assert_measured_alone(doc: &Document, ids: &[NodeId]) -> Vec<OrientedBox> {
+        let measure = Measure { preview: true, glyphs: false };
+        let alone: Vec<_> = ids.iter().map(|id| (*id, box_bounds_with(doc, &[*id], measure, true).unwrap())).collect();
+        assert_eq!(individual_box_bounds_with(doc, ids, measure, true).collect::<Vec<_>>(), alone);
+        let back: Vec<_> = ids.iter().rev().copied().collect();
+        let mut turned: Vec<_> = individual_box_bounds_with(doc, &back, measure, true).collect();
+        turned.reverse();
+        assert_eq!(turned, alone);
+        alone.into_iter().map(|(_, b)| b).collect()
+    }
+
+    /// Brush art that takes the whole limit of a measurement leaves the brush art of the other objects in
+    /// their boxes.
+    #[test]
+    fn individual_boxes_hold_their_brush_art_after_an_object_past_the_limit() {
+        use craft_geom::SubPath;
+
+        let mut doc = Document::new(400.0, 300.0);
+        let mut brushes = vectorcraft_brush::library(&doc);
+        let round = brushes.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = round else { panic!("the 3 pt. Round brush") };
+        nib.size = 40.0;
+        vectorcraft_brush::store(&mut doc, &brushes);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(vectorcraft_doc::color::Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let layer = doc.layers[0].id;
+        let mut add = |points: &[Point]| {
+            let id = doc.alloc_id();
+            doc.insert(Some(layer), 0, Node::path(id, PathData::single(SubPath::polyline(points, false)), look.clone())).unwrap();
+            id
+        };
+        let line = [Point::new(100.0, 200.0), Point::new(200.0, 200.0)];
+        let zigzag: Vec<Point> = (0..=crate::MAX_LOOKED_AT).map(|i| Point::new(100.0 + (i % 100) as f64, 100.0 + (i % 2) as f64)).collect();
+        let ids = [add(&line), add(&zigzag), add(&line.map(|p| p + craft_geom::Vec2::new(0.0, 50.0)))];
+        let boxes = assert_measured_alone(&doc, &ids);
+        // The nib reaches 20 pt to each side of the lines.
+        let heights: Vec<f64> = boxes.iter().map(|b| b.rect.height()).collect();
+        assert!((heights[0] - 40.0).abs() < 1.0 && (heights[2] - 40.0).abs() < 1.0 && heights[1] < 5.0, "{heights:?}");
+    }
+
+    /// Turned instances whose art takes more than half of the measuring work each keep the box of their
+    /// art, and do not fall back to the box of the turned art box.
+    #[test]
+    fn individual_boxes_of_symbols_do_not_depend_on_the_work_of_the_others() {
+        use craft_geom::SubPath;
+        use vectorcraft_doc::color::Color;
+        use vectorcraft_doc::{OpacityMask, RepeatKind, RepeatSpec, Symbol, TileType};
+
+        // A linked mask of 36 Repeats of 250,000 copies counts 9 of the 16 million objects one measurement places.
+        let mut doc = Document::new(400.0, 300.0);
+        let dot = Arc::new(Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default_art()));
+        let grid =
+            RepeatKind::Grid { h_spacing: 1.0, v_spacing: 1.0, rows: 500, cols: 500, grid_type: TileType::Grid, flip_rows: false, flip_cols: false };
+        let grid = Arc::new(Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec { kind: grid, source: vec![dot] })));
+        let triangle = [Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)];
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut art = Node::path(NodeId(3), PathData::single(SubPath::polyline(&triangle, true)), look);
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(4), vec![grid; 36]), true)));
+        doc.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+        doc.raise_next_id(100);
+        let layer = doc.layers[0].id;
+        let ids = [45.0_f64, 40.0, 35.0].map(|angle| {
+            let id = doc.alloc_id();
+            let xf = Affine::translate((200.0, 100.0)) * Affine::rotate(angle.to_radians());
+            doc.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Masked".into(), xf })).unwrap();
+            id
+        });
+        let boxes = assert_measured_alone(&doc, &ids);
+        // At an eighth of a turn, the triangle is half as high as its turned art box.
+        let height = boxes[0].rect.height();
+        assert!((height - 100.0 / 2.0_f64.sqrt()).abs() < 1e-6, "{height}");
     }
 
     /// An instance shows the root of its symbol's art also when that is hidden, so a 3D effect of the root or
