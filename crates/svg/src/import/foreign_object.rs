@@ -305,6 +305,19 @@ fn has_height(declared: &HashMap<String, String>) -> bool {
     positioned && (set("inset") || set("top") && set("bottom")) || HEIGHTS.iter().any(|p| set(p) && !declared.get(*p).is_some_and(|v| is_zero(v)))
 }
 
+/// Box layout and decoration that editable area type cannot reproduce.
+pub(super) fn simplifies_box(declared: &HashMap<String, String>) -> bool {
+    has_background(declared)
+        || has_border(declared)
+        || has_shadow(declared)
+        || declared.iter().any(|(key, value)| match key.as_str() {
+            "display" => matches!(value.as_str(), "flex" | "inline-flex" | "grid" | "inline-grid"),
+            "position" => !matches!(value.as_str(), "static" | "initial" | "unset"),
+            k if k.starts_with("padding") || k.starts_with("margin") => !unset(value) && !value.split_whitespace().all(is_zero),
+            _ => false,
+        })
+}
+
 /// Do they paint its background?
 fn has_background(declared: &HashMap<String, String>) -> bool {
     BACKGROUNDS.iter().filter_map(|p| declared.get(*p)).any(|v| {

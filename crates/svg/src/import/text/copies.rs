@@ -234,10 +234,15 @@ impl Reader<'_> {
         *self.displayed.borrow_mut().entry(n.id()).or_insert_with(|| is_definition(n.tag_name().name()) || self.css.display_in_usvg(*n) != "none")
     }
 
+    // A converted label no longer requires the XHTML extension, just like its placeholder.
+    fn accepts(&self, n: XNode) -> bool {
+        usvg_reads(n) || is_foreign(n) && self.slot_of.contains_key(&n.id())
+    }
+
     /// Does element `n` show where something shows what it stands in, or links to it? Not one that isn't
     /// displayed or whose conditions don't hold, which usvg doesn't look at in a definition either.
     fn shows(&self, n: &XNode) -> bool {
-        self.reads(n) && (is_definition(n.tag_name().name()) || usvg_reads(*n)) && self.displays(n)
+        self.reads(n) && (is_definition(n.tag_name().name()) || self.accepts(*n)) && self.displays(n)
     }
 
     /// The children of `n` that stand in it, displayed or not: none in a shape, a text or a `<use>`, and
@@ -247,9 +252,9 @@ impl Reader<'_> {
         let holds = name.is_some_and(|name| name != "use" && !SHAPES.contains(&name));
         let is_switch = name == Some("switch");
         n.children()
-            .filter(move |c| holds && self.reads(c) && (!is_switch || usvg_reads(*c)))
+            .filter(move |c| holds && self.reads(c) && (!is_switch || self.accepts(*c)))
             .take(if is_switch { 1 } else { usize::MAX })
-            .filter(|c| !is_definition(c.tag_name().name()) && usvg_reads(*c))
+            .filter(|c| !is_definition(c.tag_name().name()) && self.accepts(*c))
     }
 
     /// The children of `n` that show in it ([`Self::standing`]).

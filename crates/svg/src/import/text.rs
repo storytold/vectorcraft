@@ -54,7 +54,7 @@ pub(super) use copies::needs_inline_styles;
 use super::budget::first_ids;
 use super::convert::made_up;
 use super::css::{self, Styles, XNode};
-use super::foreign_object::usvg_reads;
+use super::foreign_object::{self, is_foreign, usvg_reads};
 use super::{DEFAULT_FONT_SIZE, Edits, PT_PER_IN, budget, circles, depth, href, links, vector_effect};
 use crate::chunks::{self, Past};
 use crate::xml_escape;
@@ -768,7 +768,13 @@ fn replaced<'s>(
     // The slot of each text, by element, for the `<use>` elements below.
     let mut slot_of = HashMap::new();
     let mut inst = Instances::default();
+    let mut missing = foreign.iter().filter(|v| **v).count();
+    let mut shown = foreign.iter();
     for (t, style_t) in xml.descendants().filter(is_text).zip(style_xml.descendants().filter(is_text)) {
+        let html = is_foreign(t);
+        if html && (shown.next() != Some(&true) || t.ancestors().skip(1).any(|a| a.is_element() && !usvg_reads(a))) {
+            continue;
+        }
         let label = text_label(t);
         // CSS Masking Module Level 1 §6.1 (https://www.w3.org/TR/css-masking-1/#ClipPathElement):
         // text is clip path content only as a child of the `<clipPath>`.
@@ -783,7 +789,18 @@ fn replaced<'s>(
         if cx.css.own(style_t, "display").as_deref() == Some("none") || r.start < copied {
             continue;
         }
-        let built = if flowed { cx.build_flow(style_t, &label, warnings) } else { cx.build(style_xml, style_t, &label, warnings) };
+        let built = if html {
+            let Some((text, simplified)) = cx.label(style_t) else { continue };
+            if simplified {
+                inst.simplified.insert(slots.texts.len());
+            }
+            missing -= 1;
+            Some((text, vec![]))
+        } else if flowed {
+            cx.build_flow(style_t, &label, warnings)
+        } else {
+            cx.build(style_xml, style_t, &label, warnings)
+        };
         let Some((text, paints)) = built else { continue };
         let mut out = String::new();
         let index = slots.texts.len();
@@ -813,8 +830,11 @@ fn replaced<'s>(
         clip_uses(svg, xml, style_xml, &cx, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
         copies::text_uses(svg, xml, style_xml, &cx, copying, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
     }
-    if foreign.contains(&true) {
-        warnings.extend(labels::replace(svg, xml, style_xml, &cx, foreign, &mut slots, &mut edits));
+    warnings.extend(foreign_object::warning(missing));
+    match inst.simplified.len() {
+        0 => {}
+        1 => warnings.push("1 HTML label (foreignObject) was imported with simplified HTML styling".into()),
+        n => warnings.push(format!("{n} HTML labels (foreignObject) were imported with simplified HTML styling")),
     }
     if slots.texts.is_empty() {
         return (Cow::Borrowed(svg), slots);
@@ -843,12 +863,13 @@ fn holds(outer: &Range<usize>, inner: &Range<usize>) -> bool {
     outer.start <= inner.start && inner.end <= outer.end
 }
 
-/// Is `n` a text the import reads: a `<text>` or `<flowRoot>` outside style sheets?
+/// A candidate for editable text, including XHTML labels that can be shown by a `<use>`.
 fn is_text(n: &XNode) -> bool {
-    n.is_element()
-        && matches!(n.tag_name().name(), "text" | "flowRoot")
-        && n.tag_name().namespace() == Some(SVG_NS)
-        && !n.ancestors().any(|a| a.has_tag_name("style"))
+    is_foreign(*n)
+        || n.is_element()
+            && matches!(n.tag_name().name(), "text" | "flowRoot")
+            && n.tag_name().namespace() == Some(SVG_NS)
+            && !n.ancestors().any(|a| a.has_tag_name("style"))
 }
 
 /// The part `within` of `svg` with `edits` made: what takes the place of each range, an empty range
@@ -976,6 +997,8 @@ fn clip_uses(
 /// The slots made for texts as `<use>` elements show them ([`instance_slot`]).
 #[derive(Default)]
 struct Instances {
+    /// Count a simplified XHTML label only once, even through multiple uses.
+    simplified: HashSet<usize>,
     /// The `url(#…)` paints of each slot, by index.
     paints: Vec<Vec<String>>,
     /// The slot made for each text's slot and what the text inherits ([`Ctx::environment`]);
@@ -1089,7 +1112,17 @@ fn instance_slot(
         return shared;
     }
     let mut found = vec![];
-    let built = if style_t.tag_name().name() == "flowRoot" {
+    let built = if is_foreign(style_t) {
+        // If the instance cannot fit, keep the shared label and report the lost styling.
+        let built = shown.label(style_t);
+        if built
+            .as_ref()
+            .map_or_else(|| !matches!(shown.prop(style_t, "visibility").as_deref(), Some("hidden" | "collapse")), |(_, simplified)| *simplified)
+        {
+            inst.simplified.insert(shared);
+        }
+        built.map(|(text, _)| (text, vec![]))
+    } else if style_t.tag_name().name() == "flowRoot" {
         shown.build_flow(style_t, &label, &mut found)
     } else {
         shown.build(style_xml, style_t, &label, &mut found)
@@ -1291,7 +1324,11 @@ fn placeholder(
     {
         let _ = write!(style, "{p}:{};", css.own(style_t, p).as_deref().unwrap_or(initial));
     }
-    if let Some(v) = css.own(style_t, "visibility") {
+    // Only explicit visibility inside the label overrides a hidden ancestor. Other
+    // placeholders must still inherit visibility from each use.
+    if is_foreign(t) && style_t.descendants().skip(1).any(|n| n.is_element() && css.own(n, "visibility").as_deref() == Some("visible")) {
+        style.push_str("visibility:visible;");
+    } else if let Some(v) = css.own(style_t, "visibility") {
         let _ = write!(style, "visibility:{v};");
     }
     let _ = write!(out, " style=\"{}display:inline\">", xml_escape(&style));

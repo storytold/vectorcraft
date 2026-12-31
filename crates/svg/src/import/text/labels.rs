@@ -1,46 +1,29 @@
 //! SVG 2 §12.4 (<https://www.w3.org/TR/SVG2/embedded.html#ForeignObjectElement>).
 //! Read XHTML div, p, span and br as one area of type, without running HTML or resolving links.
 
-use super::super::foreign_object::{is_clear, is_foreign, usvg_reads, warning};
-use super::{
-    Affine, Ctx, Justify, Paint, PendingText, Range, Rect, TextKind, TextRun, TextSlots, XNode, placeholder, qualifier, roxmltree, solid, with_runs,
-};
+use super::super::foreign_object::{is_clear, is_foreign, simplifies_box};
+use super::{Affine, Ctx, FontDb, Justify, Paint, PendingText, Rect, TextKind, TextRun, XNode, solid, with_runs};
 use std::str::FromStr;
 use vectorcraft_doc::AreaFit;
 
-/// Pair each visible object with its original styles, as for SVG text. Leave an
-/// unsupported object intact so the warning still counts it exactly once.
-pub(super) fn replace(
-    svg: &str,
-    xml: &roxmltree::Document,
-    styles: &roxmltree::Document,
-    cx: &Ctx,
-    shown: &[bool],
-    slots: &mut TextSlots,
-    edits: &mut Vec<(Range<usize>, String)>,
-) -> Option<String> {
-    let objects = xml.descendants().filter(|n| is_foreign(*n));
-    let originals = styles.descendants().filter(|n| is_foreign(*n));
-    let mut missing = shown.iter().filter(|v| **v).count();
-    for ((n, original), visible) in objects.zip(originals).zip(shown) {
-        if !*visible || n.ancestors().skip(1).any(|a| a.is_element() && !usvg_reads(a)) {
-            continue;
-        }
-        let Some(q) = qualifier(svg, n) else { continue };
-        let Some(text) = cx.label(original) else { continue };
-        let mut out = String::new();
-        placeholder(&mut out, q, &cx.css, n, original, &slots.prefix, slots.texts.len(), text.marker, &[], true);
-        edits.push((n.range(), out));
-        slots.texts.push(text);
-        missing -= 1;
-    }
-    warning(missing)
-}
-
 impl Ctx {
-    fn label(&self, n: XNode) -> Option<PendingText> {
+    /// Each nested SVG establishes its own percentage basis in local user units.
+    fn label_viewport(&self, n: XNode) -> (f64, f64) {
+        let ancestors: Vec<_> = self.lineage(n).skip(1).filter(|a| a.has_tag_name((super::SVG_NS, "svg"))).collect();
+        let mut size = self.viewport;
+        for svg in ancestors.into_iter().rev().skip(1) {
+            let dimension = |key, basis| self.css.own(svg, key).and_then(|v| self.length(&v, self.font_size(svg), basis)).unwrap_or(basis);
+            size = match svg.attribute("viewBox").and_then(|v| svgtypes::ViewBox::from_str(v).ok()) {
+                Some(vb) if vb.w > 0.0 && vb.h > 0.0 => (vb.w, vb.h),
+                _ => (dimension("width", size.0), dimension("height", size.1)),
+            };
+        }
+        size
+    }
+
+    pub(super) fn label(&self, n: XNode) -> Option<(PendingText, bool)> {
         let length = |key, basis| self.length(self.css.own(n, key).as_deref().unwrap_or("0"), self.font_size(n), basis);
-        let (vw, vh) = self.viewport;
+        let (vw, vh) = self.label_viewport(n);
         let (x, y) = (length("x", vw)?, length("y", vh)?);
         let (w, h) = (length("width", vw)?, length("height", vh)?);
         if w <= 0.0 || h <= 0.0 || [x, y, x + w, y + h].iter().any(|v| !(*v as f32).is_finite()) {
@@ -51,18 +34,27 @@ impl Ctx {
             label.collect(self, child)?;
         }
         let mut obj = with_runs(label.runs);
-        obj.para.justify = label.align?;
-        // Diagram labels are often measured to the pixel in a font that isn't
-        // installed here. Let area type fit a wider substitute in the same box.
-        if obj.runs.iter().any(|r| r.style.no_break) {
-            obj.area.fit = AreaFit::ShrinkText { min_percent: AreaFit::DEFAULT_MIN_PERCENT };
+        obj.para.justify = label.align.first()?.1;
+        if label.align.iter().any(|(_, align)| *align != obj.para.justify) {
+            let mut styles = obj.paragraph_styles();
+            for (start, align) in label.align {
+                if let Some(style) = styles.get_mut(start) {
+                    style.justify = align;
+                }
+            }
+            obj.set_paragraph_styles(styles);
         }
+        // Wrapping and unbreakable text can both overflow with a substitute font.
+        obj.area.fit = AreaFit::ShrinkText { min_percent: AreaFit::DEFAULT_MIN_PERCENT };
         obj.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, w, h)) };
+        if vectorcraft_text::layout(FontDb::global(), &obj).overflow {
+            return None;
+        }
         obj.xf = Affine::translate((x, y));
         let marker = Rect::new(x, y, x + w, y + h);
         let servers = vec![(None, None); obj.runs.len()];
         let name = n.attribute("id").unwrap_or("").to_string();
-        Some(PendingText { name, obj, servers, rest: vec![], paints: 0, non_scaling: false, under: None, marker })
+        Some((PendingText { name, obj, servers, rest: vec![], paints: 0, non_scaling: false, under: None, marker }, label.simplified))
     }
 }
 
@@ -71,7 +63,9 @@ impl Ctx {
 #[derive(Default)]
 struct Label {
     runs: Vec<TextRun>,
-    align: Option<Justify>,
+    align: Vec<(usize, Justify)>,
+    paragraph: usize,
+    simplified: bool,
     pending: Option<char>,
 }
 
@@ -96,6 +90,7 @@ impl Label {
             if n.tag_name().namespace() != Some("http://www.w3.org/1999/xhtml") {
                 return None;
             }
+            self.simplified |= simplifies_box(&cx.css.declared(n));
             let block = match n.tag_name().name() {
                 "div" | "p" => true,
                 "span" => false,
@@ -103,7 +98,13 @@ impl Label {
                     if matches!(cx.prop(n, "visibility").as_deref(), Some("hidden" | "collapse")) {
                         return Some(());
                     }
-                    self.pending = None;
+                    if self.pending.take() == Some('\n')
+                        && let Some(last) = self.runs.last_mut()
+                    {
+                        last.text.push('\n');
+                        self.paragraph += 1;
+                    }
+                    self.paragraph += 1;
                     if let Some(last) = self.runs.last_mut() {
                         last.text.push('\n');
                     } else {
@@ -127,17 +128,37 @@ impl Label {
     }
 
     fn append(&mut self, cx: &Ctx, parent: XNode, text: &str) -> Option<()> {
+        let space = cx.prop(parent, "white-space");
+        let preserve = matches!(space.as_deref(), Some("pre" | "pre-wrap" | "break-spaces"));
+        let lines = preserve || space.as_deref() == Some("pre-line");
+        let align = match cx.prop(parent, "text-align").as_deref() {
+            Some("right" | "end") => Justify::Right,
+            Some("center") => Justify::Center,
+            _ => Justify::Left,
+        };
         let mut part = String::new();
         for ch in text.chars() {
-            if ch.is_ascii_whitespace() {
-                if self.pending.is_none() && (!part.is_empty() || self.runs.last().is_some_and(|r| !r.text.ends_with('\n'))) {
+            if !preserve && ch.is_ascii_whitespace() && !(lines && ch == '\n') {
+                let after_text = if part.is_empty() { self.runs.last().is_some_and(|r| !r.text.ends_with('\n')) } else { !part.ends_with('\n') };
+                if self.pending.is_none() && after_text {
                     self.pending = Some(' ');
                 }
-            } else {
-                if let Some(space) = self.pending.take() {
-                    part.push(space);
+                continue;
+            }
+            match self.pending.take() {
+                Some('\n') => {
+                    part.push('\n');
+                    self.paragraph += 1;
                 }
-                part.push(ch);
+                Some(' ') if ch != '\n' => part.push(' '),
+                _ => {}
+            }
+            if self.align.last().is_none_or(|(p, _)| *p != self.paragraph) {
+                self.align.push((self.paragraph, align));
+            }
+            part.push(ch);
+            if ch == '\n' {
+                self.paragraph += 1;
             }
         }
         if part.is_empty() {
@@ -146,18 +167,15 @@ impl Label {
         if is_foreign(parent) {
             return None;
         }
-        self.align.get_or_insert_with(|| match cx.prop(parent, "text-align").as_deref() {
-            Some("right" | "end") => Justify::Right,
-            Some("center") => Justify::Center,
-            _ => Justify::Left,
-        });
         // HTML glyphs take color, never an inherited SVG fill or stroke.
         let mut style = cx.elem(parent).style.clone();
         let color = cx.prop(parent, "color").unwrap_or_else(|| "black".into());
         let color = svgtypes::Color::from_str(&color).ok()?;
+        // Native solid character paint has no partial alpha.
+        self.simplified |= matches!(color.alpha, 1..=254);
         style.fill = if color.alpha == 0 { Paint::None } else { solid(color) };
         style.stroke = Paint::None;
-        style.no_break = cx.prop(parent, "white-space").as_deref() == Some("nowrap");
+        style.no_break = matches!(space.as_deref(), Some("nowrap" | "pre"));
         if let Some(last) = self.runs.last_mut().filter(|last| last.style == style) {
             last.text.push_str(&part);
         } else {

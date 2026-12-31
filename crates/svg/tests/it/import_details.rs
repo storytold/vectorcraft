@@ -2367,3 +2367,157 @@ fn html_content_with_other_art_or_nothing_to_show_is_not_reported() {
         assert_eq!(foreign_notes(&body), Vec::<String>::new(), "{body}");
     }
 }
+
+fn import_html_label(html: &str) -> (Document, Vec<String>) {
+    import_with_report(&svg(&foreign("", &format!(r#"<div xmlns="http://www.w3.org/1999/xhtml">{html}</div>"#)))).unwrap()
+}
+
+#[test]
+fn html_label_tiny_visible_overflow() {
+    let input = svg(&format!(r#"<foreignObject width="1" height="1" overflow="visible">{LABEL}</foreignObject>"#));
+    let (doc, warnings) = import_with_report(&input).unwrap();
+    let labels = texts(&doc);
+    if labels.is_empty() {
+        assert!(warnings.iter().any(|w| w.starts_with("1 object") && w.contains("foreignObject")));
+    } else {
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), labels[0]);
+        assert!(!layout.overflow && !layout.glyphs.is_empty());
+    }
+}
+
+#[test]
+fn html_label_wrapping_fits() {
+    let input = svg(
+        r#"<foreignObject width="75" height="19"><div xmlns="http://www.w3.org/1999/xhtml" style="font-size:16px">Hello world</div></foreignObject>"#,
+    );
+    let (doc, warnings) = import_with_report(&input).unwrap();
+    let t = texts(&doc)[0];
+    assert_eq!(t.plain_text(), "Hello world");
+    assert_frame(t, Rect::new(0.0, 0.0, 75.0, 19.0));
+    assert!(!vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).overflow, "{warnings:?}");
+}
+
+#[test]
+fn html_label_simplified_boxes() {
+    let styles = [
+        "padding:4px",
+        "margin-left:2px",
+        "display:flex;align-items:center",
+        "display:grid;justify-items:center",
+        "position:absolute;left:2px",
+        "background:red",
+        "border:1px solid red",
+        "box-shadow:1px 2px black",
+    ];
+    let mut missed = vec![];
+    for style in styles {
+        let (doc, warnings) = import_html_label(&format!(r#"<p style="{style}">Box</p>"#));
+        assert_eq!(texts(&doc)[0].plain_text(), "Box");
+        if !warnings.iter().any(|w| w.contains("simplified") && w.starts_with("1 ") && vectorcraft_svg::is_loss(w)) {
+            missed.push(style);
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[test]
+fn html_label_counts_separate_losses() {
+    let styled = foreign("", r#"<div xmlns="http://www.w3.org/1999/xhtml" style="padding:3px"><p style="background:red">A</p></div>"#);
+    let control = foreign("", r#"<button xmlns="http://www.w3.org/1999/xhtml">B</button>"#);
+    let (doc, warnings) = import_with_report(&svg(&format!("{styled}{styled}{control}<g display='none'>{styled}</g>"))).unwrap();
+    assert_eq!(texts(&doc).len(), 2);
+    assert!(warnings.iter().any(|w| w.starts_with("1 object") && w.contains("left out")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with("2 ") && w.contains("simplified")), "{warnings:?}");
+}
+
+#[test]
+fn html_label_mixed_use() {
+    let label = foreign("", LABEL);
+    let (doc, warnings) =
+        import_with_report(&svg(&format!(r##"<defs><g id="a"><text y="15">T</text>{label}</g></defs><use href="#a" font-size="21"/>"##))).unwrap();
+    let items = texts(&doc);
+    assert_eq!(items.len(), 2, "{warnings:?}");
+    assert_eq!(items[1].plain_text(), "Label");
+    assert_eq!(items[1].runs[0].style.size, items[0].runs[0].style.size);
+}
+
+#[test]
+fn html_label_use_styles() {
+    let label = foreign("", LABEL);
+    let (doc, warnings) = import_with_report(&svg(&format!(
+        r##"<defs><g id="a">{label}</g></defs><use href="#a" font-size="10" color="red"/><use href="#a" y="40" font-size="20" color="blue"/>"##
+    )))
+    .unwrap();
+    let items = texts(&doc);
+    assert_eq!(items.len(), 2, "{warnings:?}");
+    let a = &items[0].runs[0].style;
+    let b = &items[1].runs[0].style;
+    assert_eq!(a.size * 2.0, b.size);
+    assert_ne!(a.fill, b.fill);
+}
+
+#[test]
+fn html_label_visible_override() {
+    let label = foreign("", r#"<div xmlns="http://www.w3.org/1999/xhtml" style="visibility:visible">Shown</div>"#);
+    let (doc, warnings) = import_with_report(&svg(&format!(r#"<g visibility="hidden">{label}<text y="10">Hidden</text></g>"#))).unwrap();
+    assert_eq!(texts(&doc).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Shown"], "{warnings:?}");
+}
+
+#[test]
+fn html_label_nested_percentages() {
+    for geometry in [r#"viewBox="0 0 50 40" width="50" height="40""#, r#"width="25%" height="40""#] {
+        let (doc, _) = import_with_report(&svg(&format!(
+            r#"<svg {geometry}><foreignObject x="10%" y="10%" width="80%" height="90%">{LABEL}</foreignObject></svg>"#
+        )))
+        .unwrap();
+        assert_frame(texts(&doc)[0], Rect::new(5.0, 4.0, 45.0, 40.0));
+    }
+}
+
+#[test]
+fn html_label_empty_block() {
+    let (doc, _) = import_html_label("<div>A</div><div><br/></div><div>B</div>");
+    assert_eq!(texts(&doc)[0].plain_text(), "A\n\nB");
+}
+
+#[test]
+fn html_label_preserved_whitespace() {
+    for mode in ["pre-line", "pre", "pre-wrap", "break-spaces"] {
+        let (doc, _) = import_html_label(&format!(r#"<p style="white-space:{mode}">A  B&#10;C</p>"#));
+        let t = texts(&doc)[0];
+        assert_eq!(t.plain_text(), if mode == "pre-line" { "A B\nC" } else { "A  B\nC" }, "{mode}");
+        assert_eq!(t.runs[0].style.no_break, mode == "pre");
+    }
+}
+
+#[test]
+fn html_label_paragraph_alignment() {
+    let (doc, _) = import_html_label(r#"<p style="text-align:left">A</p><p style="text-align:right">B</p>"#);
+    let t = texts(&doc)[0];
+    assert_eq!(t.para_at(0).justify, vectorcraft_doc::Justify::Left);
+    assert_eq!(t.para_at(1).justify, vectorcraft_doc::Justify::Right);
+}
+
+#[test]
+fn html_label_partial_alpha() {
+    let (doc, warnings) = import_html_label(r#"<span style="color:rgba(255,0,0,0.5)">A</span>B"#);
+    assert_eq!(texts(&doc)[0].plain_text(), "AB");
+    assert!(warnings.iter().any(|w| w.contains("simplified")), "{warnings:?}");
+}
+
+#[test]
+fn html_label_hidden_use_does_not_duplicate_visible_use() {
+    let label = foreign("", LABEL);
+    let (doc, warnings) =
+        import_with_report(&svg(&format!(r##"<defs><g id="a">{label}</g></defs><use href="#a"/><use href="#a" visibility="hidden"/>"##))).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(texts(&doc).len(), 1);
+}
+
+#[test]
+fn html_label_xhtml_extension_survives_a_styled_copy() {
+    let label = foreign(r#"requiredExtensions="http://www.w3.org/1999/xhtml""#, LABEL);
+    let (doc, warnings) =
+        import_with_report(&svg(&format!(r##"<defs><g id="a"><text y="15">T</text>{label}</g></defs><use href="#a" font-size="21"/>"##))).unwrap();
+    assert_eq!(texts(&doc).len(), 2, "{warnings:?}");
+}

@@ -11,6 +11,7 @@ pub(super) const APPROXIMATED_FILTER: &str = "approximated: the document draws i
 /// changed. Writing the document over the file loses that.
 const LOSSES: &[&str] = &[
     "left out",
+    "with simplified HTML styling",
     "a placeholder keeps its place until it is relinked",
     "images can't be shown: ",
     files::EXTRA_CHANNELS,
