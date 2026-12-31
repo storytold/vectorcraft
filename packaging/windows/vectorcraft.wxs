@@ -45,9 +45,6 @@
       <ComponentRef Id="DesktopShortcut" />
     </Feature>
 
-    <!-- A desktop shortcut: the Shortcuts page's box (ticked), or INSTALLDESKTOPSHORTCUT="" on the
-         msiexec command line for none. Secure, so the wizard's choice reaches the install. -->
-    <Property Id="INSTALLDESKTOPSHORTCUT" Value="1" Secure="yes" />
     <!-- An update without one deletes the desktop shortcut that the old version installed.
          OLDDESKTOPSHORTCUT is its folder; while it is empty, nothing is deleted (see VectorcraftApp).
          The old version can be a 32-bit one and the new one 64-bit, or the reverse, and HKLM\Software
@@ -58,6 +55,33 @@
       <RegistrySearch Id="OldMachineDesktopShortcut32" Root="HKLM" Key="Software\VectorCraft" Name="DesktopShortcut" Type="raw" Bitness="always32" />
     </Property>
     <SetProperty Id="OLDDESKTOPSHORTCUT" Value="[DesktopFolder]" After="CostFinalize" Sequence="execute" Condition="WIX_UPGRADE_DETECTED AND NOT INSTALLDESKTOPSHORTCUT AND ((ALLUSERS = 1 AND OLDMACHINEDESKTOPSHORTCUT) OR (ALLUSERS &lt;&gt; 1 AND OLDUSERDESKTOPSHORTCUT))" />
+    <!-- A desktop shortcut: the Shortcuts page's box (ticked for a first install), or
+         INSTALLDESKTOPSHORTCUT=0 on the msiexec command line for none. Secure, so the wizard's
+         choice reaches the install. An update keeps the shortcut only if it is still on the desktop
+         (#13157): the ArtCraft Launcher updates with /passive and no properties, so deleting the
+         shortcut is the only way its users can say no. A value given on the command line wins.
+         AppSearch runs before the old version is removed, and before the wizard's scope page, so
+         both desktops are searched and the one for the chosen scope decides. -->
+    <Property Id="INSTALLDESKTOPSHORTCUT" Secure="yes" />
+    <Property Id="EXISTINGDESKTOPSHORTCUT_USER">
+      <!-- DesktopFolder follows the initial ALLUSERS. Read this user's expanded desktop path
+           independently, including redirected desktops, before the wizard can change scope. -->
+      <RegistrySearch Id="DesktopRegistryUser" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" Name="Desktop" Type="directory">
+        <DirectorySearch Id="DesktopSearchUser" Path="." Depth="0">
+          <FileSearch Name="VectorCraft.lnk" />
+        </DirectorySearch>
+      </RegistrySearch>
+    </Property>
+    <Property Id="EXISTINGDESKTOPSHORTCUT_MACHINE">
+      <RegistrySearch Id="DesktopRegistryMachine" Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" Name="Common Desktop" Type="directory">
+        <DirectorySearch Id="DesktopSearchMachine" Path="." Depth="0">
+          <FileSearch Name="VectorCraft.lnk" />
+        </DirectorySearch>
+      </RegistrySearch>
+    </Property>
+    <!-- After LaunchConditions: the scope page and FindRelatedProducts (WIX_UPGRADE_DETECTED) come
+         before it in both sequences. "first", so the execute sequence keeps the wizard's choice. -->
+    <SetProperty Id="INSTALLDESKTOPSHORTCUT" Action="CraftDesktopShortcutChoice" Value="1" After="LaunchConditions" Sequence="first" Condition="NOT INSTALLDESKTOPSHORTCUT AND (NOT WIX_UPGRADE_DETECTED OR (ALLUSERS = 1 AND EXISTINGDESKTOPSHORTCUT_MACHINE) OR (ALLUSERS &lt;&gt; 1 AND EXISTINGDESKTOPSHORTCUT_USER))" />
 
     <!-- The setup wizard: WixUI_InstallDir without its licence page (the code is MIT OR
          Apache-2.0; there is nothing to accept). A later NewDialog on the same button wins. -->
@@ -194,10 +218,10 @@
       </Component>
     </ComponentGroup>
 
-    <!-- Installed only with INSTALLDESKTOPSHORTCUT set (the Shortcuts page's box); removed with the
+    <!-- Installed only with INSTALLDESKTOPSHORTCUT = 1 (the Shortcuts page's box); removed with the
          app. A per-machine install puts it on the common desktop. `wix msi validate` reports ICE38,
          ICE43 and ICE57 for it: they take a desktop shortcut for per-user data, which it isn't here. -->
-    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="498F2D4C-E655-47F6-B406-2D4C449B8D26" Condition="INSTALLDESKTOPSHORTCUT">
+    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="498F2D4C-E655-47F6-B406-2D4C449B8D26" Condition="INSTALLDESKTOPSHORTCUT = 1">
       <Shortcut Id="DesktopShortcut" Name="VectorCraft" Description="VectorCraft vector illustration app" Target="[#VectorcraftExe]" WorkingDirectory="INSTALLFOLDER" />
       <RegistryValue Root="HKMU" Key="Software\VectorCraft" Name="DesktopShortcut" Value="1" Type="integer" KeyPath="yes" />
     </Component>
