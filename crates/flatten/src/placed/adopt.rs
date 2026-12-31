@@ -4,8 +4,9 @@
 //! already uses for something different gets a free variant (`Star 2`, `pdf-image-1 2`…) and the
 //! art's references follow, as does a design whose name a graph of the document gives for a design
 //! that the document lacks; a colour linked to a swatch the document defines differently keeps its
-//! colour, unlinked, and a graph lets go of a design that its file lacks and the document has. Text
-//! styles are left as they are: the art carries its own formatting.
+//! colour, unlinked, and a graph lets go of a design that its file lacks and the document has. Likewise
+//! art that names another resource that its file lacks and the document has gets a free variant of the
+//! name, which defines nothing. Text styles are left as they are: the art carries its own formatting.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -23,6 +24,7 @@ use vectorcraft_doc::{
 };
 pub use vectorcraft_engine_art::each_mut;
 use vectorcraft_engine_art::each_mut_with;
+use vectorcraft_render::effects::plain_transforms;
 use vectorcraft_tools::distort::perspective::{attachment, release};
 
 use super::routes::with_routes_of;
@@ -266,7 +268,9 @@ fn image_names<'a>(key: &str, embedded: bool, images: &'a Renames, rasters: &'a 
 }
 
 /// Names in `dst` for the `used` definitions of `src`: the same name when `dst` has none
-/// (copied) or one that is the `same` (shared), else a free variant (copied).
+/// (copied) or one that is the `same` (shared), else a free variant (copied). A name that `src` does
+/// not define shows nothing in its art: when `dst` defines it, it becomes a free variant that `dst`
+/// does not define either.
 fn names<'a, T>(
     used: impl Iterator<Item = &'a String> + Clone,
     src: &Definitions<'_, T>,
@@ -276,11 +280,12 @@ fn names<'a, T>(
     let mut out = Renames::new();
     let mut claimed: BTreeSet<String> = used.clone().cloned().collect();
     for name in used {
-        let Some(d) = src.get(name) else { continue };
-        let entry = match dst.get(name) {
-            None => (Some(name.clone()), true),
-            Some(e) if same(e, d) => (Some(name.clone()), false),
-            Some(_) => (Some(free_name(name, &mut claimed, dst)), true),
+        let entry = match (src.get(name), dst.get(name)) {
+            (None, None) => continue,
+            (None, Some(_)) => (Some(free_name(name, &mut claimed, dst)), false),
+            (Some(_), None) => (Some(name.clone()), true),
+            (Some(d), Some(e)) if same(e, d) => (Some(name.clone()), false),
+            (Some(_), Some(_)) => (Some(free_name(name, &mut claimed, dst)), true),
         };
         out.insert(name.clone(), entry);
     }
@@ -459,12 +464,19 @@ fn symbol_limit(dynamic: bool) -> usize {
 }
 
 /// Do symbol `ours` of `dst` and symbol `theirs` to place draw the same, with their connectors
-/// attached to the same objects of the art, whatever ids it has ([`same_art`])? `docs` are the documents
-/// that hold `ours` and `theirs`.
+/// attached to the same objects of the art, whatever ids it has ([`same_art`])? `ours` can also be what
+/// `theirs` became when it joined `dst` before, with its moves in the values of its effects
+/// ([`plain_transforms`]). `docs` are the documents that hold `ours` and `theirs`.
 fn same_symbol(dst: &Document, docs: [&Document; 2], ours: &Symbol, theirs: &Symbol) -> bool {
     let Symbol { name, art, dynamic } = ours;
-    let (ours, limit) = (std::slice::from_ref(art), symbol_limit(*dynamic));
-    *name == theirs.name && *dynamic == theirs.dynamic && same_art(dst, docs, ours, std::slice::from_ref(&theirs.art), limit)
+    let limit = symbol_limit(*dynamic);
+    let same = |theirs: &Arc<Node>| same_art(dst, docs, std::slice::from_ref(art), std::slice::from_ref(theirs), limit);
+    let same_when_joined = || {
+        let mut remaining = limit;
+        let mut joined = settled_one(&theirs.art, &mut remaining);
+        plain_transforms(Arc::make_mut(&mut joined)) && same(&joined)
+    };
+    *name == theirs.name && *dynamic == theirs.dynamic && (same(&theirs.art) || same_when_joined())
 }
 
 /// The variant has to rebuild the fitted art and retain its symbol options. Structural validity
@@ -1011,6 +1023,16 @@ fn reuse_image_copies(src: &Definitions<'_, ImageBlob>, dst: &Definitions<'_, Im
     }
 }
 
+/// Gives each image of `images` that `src` lacks the image of `dst` under its key. A key made from an
+/// image's bytes names the same image in every document.
+fn name_lacking_images(src: &Definitions<'_, ImageBlob>, dst: &Definitions<'_, ImageBlob>, images: &mut Renames) {
+    for (key, (new, _)) in images.iter_mut().filter(|(key, _)| src.get(key).is_none()) {
+        if dst.get(key).is_some_and(|blob| blob.content_key() == *key) {
+            *new = Some(key.clone());
+        }
+    }
+}
+
 /// The names of all resources: those of images, swatches and rewritten embedded rasters in `fixed`, and
 /// `plans` by [`ResourceKind`].
 fn resource_names<'a>(fixed: [&'a Renames; 3], plans: &'a [&mut Renames; 4]) -> ResourceNames<'a> {
@@ -1485,13 +1507,18 @@ fn held_names(
 /// Names in `dst` for the swatches the art uses. One that the document holds as its copy would be,
 /// with the links that a copy drops or renames (a tint or gradient whose base swatch `dst` defines
 /// differently), is shared. Another one that a raster prints goes by an alias, and the links to any
-/// other are dropped.
+/// other are dropped, as are those to a swatch that `dst` has and `src` does not.
 fn swatch_names(dst: &Document, src: &Document, used: &Used, plates: &mut PlateAliases, cmd: &str) -> Result<Renames> {
     let mut swatches = Renames::new();
     let mut waiting = vec![];
     for name in &used.swatches {
-        let Some(source) = src.swatch(name) else { continue };
         let held = dst.swatch(name);
+        let Some(source) = src.swatch(name) else {
+            if held.is_some() {
+                swatches.insert(name.clone(), (None, false));
+            }
+            continue;
+        };
         let ink = plates.inks.contains(name);
         let occupied = held.is_some() || (ink && (dst.swatch_name_taken(name) || plates.destination.contains(name)));
         if !occupied {
@@ -1891,6 +1918,20 @@ fn lacking_designs(d: &Document, brushes: &[Brush], beside: &[&Node]) -> BTreeSe
     names
 }
 
+/// An error for `cmd` when `dst` has no room for the graph designs `new_designs` ([`copies`]) or one of them has
+/// a name that is too long.
+fn check_new_designs(dst: &Document, new_designs: &[(&str, &str)], cmd: &str) -> Result<()> {
+    if !new_designs.is_empty() && dst.graph_designs.len() + new_designs.len() > GraphDesign::MAX {
+        return Err(vectorcraft_engine_base::bad(cmd, format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
+    }
+    // The graphs of a file can name any number of designs that it lacks, whose names are not free.
+    if let Some((name, _)) = new_designs.iter().find(|(_, new)| new.chars().count() > GraphDesign::MAX_NAME) {
+        let message = format!("no name of at most {} characters is free for the graph design {name:?}", GraphDesign::MAX_NAME);
+        return Err(vectorcraft_engine_base::bad(cmd, message));
+    }
+    Ok(())
+}
+
 /// The art `art` of a definition of `src` as `reid` copies it with ids of `dst`, with the Symbol Set Densities
 /// `src` records, which [`same_densities`] compares.
 fn own_copy(dst: &mut Document, src: &Document, art: &Node, reid: impl FnOnce(&mut Document, &Node) -> Node) -> Arc<Node> {
@@ -1934,6 +1975,7 @@ pub(super) fn adopt_beside(
     let RasterInks { swatches, images: renamed_images } = placed_raster_inks(dst, src, &used, cmd)?;
     let [src_images, dst_images] = [src, &*dst].map(|d| Definitions::new(d.images.iter().map(|(key, blob)| (key.as_str(), blob))));
     let mut images = names(listed(&used.images), &src_images, &dst_images, |a, b| a == b);
+    name_lacking_images(&src_images, &dst_images, &mut images);
     reuse_image_copies(&src_images, &dst_images, &used.images, &mut images);
     images.retain(|key, _| used.original_images.contains(key) || !renamed_images.contains_key(key.as_str()));
     let rasters = map_renamed_raster_keys(dst, src, &renamed_images, &images, cmd)?;
@@ -2044,14 +2086,7 @@ pub(super) fn adopt_beside(
         );
     }
     let new_designs = copies(&designs);
-    if !new_designs.is_empty() && dst.graph_designs.len() + new_designs.len() > GraphDesign::MAX {
-        return Err(vectorcraft_engine_base::bad(cmd, format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
-    }
-    // The graphs of a file can name any number of designs that it lacks, whose names are not free.
-    if let Some((name, _)) = new_designs.iter().find(|(_, new)| new.chars().count() > GraphDesign::MAX_NAME) {
-        let message = format!("no name of at most {} characters is free for the graph design {name:?}", GraphDesign::MAX_NAME);
-        return Err(vectorcraft_engine_base::bad(cmd, message));
-    }
+    check_new_designs(dst, &new_designs, cmd)?;
 
     // Nothing below fails.
     if let Some(plan) = plan {
@@ -2085,10 +2120,8 @@ pub(super) fn adopt_beside(
             def.name = new.to_string();
             refs(Arc::make_mut(&mut def.art), &mut masks, &mut rename);
             // The art takes ids of `dst`: those of `src` may name objects of `dst` already.
-            let mut dynamic_room = 0;
-            let room = if def.dynamic { &mut dynamic_room } else { &mut remaining };
-            let refused = super::settle_random_parts(std::slice::from_mut(&mut def.art), room);
-            random_blend_refused |= refused && !def.dynamic;
+            random_blend_refused |= super::settle_symbol(&mut def, &mut remaining);
+            plain_transforms(Arc::make_mut(&mut def.art));
             def.art = own_copy(dst, src, &def.art, Document::reid_stored);
             dst.symbols.push(def);
             SymbolOptions::of(src, old).give(dst, new);
@@ -2689,6 +2722,19 @@ mod linked_swatch_tests {
             assert_eq!(place(&mut d, &with_brush(ours)), "Nib", "{case}");
             let file = with_brush(theirs);
             assert_eq!([place(&mut d, &file), place(&mut d, &file)], ["Nib 2", "Nib 2"], "{case}");
+        }
+        // The path of an Objects on Path group in a key has no random value, so its id does not count.
+        let on_path = |path: u64| {
+            use vectorcraft_doc::objects_on_path::{CENTER, ObjectsOnPath};
+            let member = moving(702);
+            let record = ObjectsOnPath::new(NodeId(path), &[&member], CENTER, 0.0);
+            let mut key = Node::group(NodeId(701), vec![Arc::new(filled(path, Paint::None)), Arc::new(member)]);
+            key.extras_mut().objects_on_path = Some(Box::new(record));
+            Node::new(NodeId(700), NodeKind::Blend { children: vec![Arc::new(key), Arc::new(moving(703))], spec: Box::default() })
+        };
+        for path in [500, 900] {
+            let mut d = with_brush(on_path(500));
+            assert_eq!(place(&mut d, &with_brush(on_path(path))), "Nib", "path {path}");
         }
     }
 
@@ -3613,6 +3659,61 @@ mod reference_tests {
         }
     }
 
+    /// Placed art does not take the document's symbol, brush, image or swatch for one its file lacks: it
+    /// names one that the document lacks too, or drops the link of a swatch and keeps the color.
+    #[test]
+    fn placed_art_does_not_take_the_documents_definitions_for_those_its_file_lacks() {
+        let source = Document::new(10.0, 10.0);
+        let mut target = holding(Color::BLACK, 1, 2);
+        let before = target.clone();
+        for time in 1..=2 {
+            let mut art = art();
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            assert_eq!(names_in(&art), ["-", "-", "Nib 2", "Leaf 2", "texture 2"], "time {time}");
+            let graph = art[1].extras().graph.clone().unwrap();
+            let Some(Paint::Solid { color, .. }) = &graph.series_paints[0].fill else { panic!("a solid fill") };
+            assert_eq!(*color, Color::rgb8(255, 0, 0), "time {time}");
+            assert_eq!(held(&target), held(&before), "time {time}");
+            assert_eq!((&target.images, &target.swatches), (&before.images, &before.swatches), "time {time}");
+        }
+    }
+
+    /// A symbol of the file whose art shows a symbol that the file lacks does not show the document's of
+    /// that name. It is found again when the file is placed again.
+    #[test]
+    fn a_placed_symbol_does_not_show_the_documents_symbol_for_one_its_file_lacks() {
+        let shown = |name: &str| Node::new(NodeId(910), NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY });
+        let mut source = Document::new(10.0, 10.0);
+        source.symbols.push(Symbol { dynamic: false, name: "Card".into(), art: Arc::new(shown("Leaf")) });
+        let mut target = holding(Color::BLACK, 1, 2);
+        for time in 1..=2 {
+            let mut art = [shown("Card")];
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            assert!(matches!(&art[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Card"), "time {time}: {:?}", art[0].kind);
+            assert_eq!(held(&target).1, ["Leaf", "Card"], "time {time}");
+            let card = &target.symbols[1].art.kind;
+            assert!(matches!(card, NodeKind::SymbolInstance { symbol, .. } if symbol == "Leaf 2"), "time {time}: {card:?}");
+        }
+    }
+
+    /// An image key made from the bytes of the image, and the built-in Registration swatch, mean the same
+    /// in every document: art keeps them when its file does not hold them.
+    #[test]
+    fn placed_art_keeps_names_that_mean_the_same_in_every_document() {
+        let blob = ImageBlob::new("image/png", vec![7]);
+        let key = blob.content_key();
+        let mut target = Document::new(10.0, 10.0);
+        target.images.insert(key.clone(), blob);
+        let [.., mut solid] = art();
+        solid.appearance.effects[0].params = json!({"material": {"maps": {"baseColor": {"key": key}}}});
+        let marks =
+            Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::registration(), Paint::None, 0.0));
+        let mut placed = [solid, marks];
+        adopt(&mut target, &Document::new(10.0, 10.0), &mut placed, "file.place").unwrap();
+        assert_eq!(placed[0].appearance.material_texture_keys().next(), Some(key.as_str()));
+        assert!(placed[1].appearance.fill().unwrap().paint.is_registration());
+    }
+
     /// A graph lets go of a design its file lacks when the document has one of that name, and
     /// keeps the name otherwise.
     #[test]
@@ -4007,6 +4108,74 @@ mod naming_tests {
         adopt(&mut target, &source, &mut art, "file.place").unwrap();
         let NodeKind::SymbolInstance { symbol, .. } = &art[0].kind else { panic!("an instance") };
         assert_eq!(target.symbol_variant(symbol).map(|v| v.of), Some("Card".into()));
+    }
+
+    /// A placed variant stays one when a replacement turns an object about the port that a connector is attached
+    /// to, which changes the shape of that connector and not its ends.
+    #[test]
+    fn a_placed_variant_with_a_connector_to_a_turned_object_stays_a_variant() {
+        use craft_geom::{Point, Vec2};
+        use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+        use vectorcraft_doc::objects_on_path::{ObjectsOnPath, place, place_along};
+        const RIGHT_MIDDLE: u8 = 5;
+        let square = |half: f64| {
+            let art = shapes::rectangle(Rect::new(-half, -half, half, half));
+            Node::path(NodeId(1), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let wire = |id, route, path, start, end| {
+            let mut wire = Node::path(id, path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+            wire.extras_mut().connector = Some(Connector { route, start, end, keep_copied_route: false });
+            wire
+        };
+        let pin = Symbol { name: "Pin".into(), art: Arc::new(square(2.0)), dynamic: false };
+        let mut measured = Document::new(20.0, 20.0);
+        measured.symbols.push(pin.clone());
+        let boxes = measured.symbol_boxes();
+        let guide_route = |x: f64| Route::Straight.path(Point::new(0.0, -100.0), Point::new(x, 0.0), Vec2::ZERO, Vec2::ZERO);
+        let on_mark = Binding { object: NodeId(3), port: Port::Right };
+        let curve = |along: &Node| {
+            let (port, dir) = on_mark.resolve_on(&along.children().unwrap()[1], &boxes).unwrap();
+            assert!(port.distance(Point::new(0.0, -100.0)) < 1e-6, "the mark turns about its port: {port:?}");
+            Route::Curved.path(port, Point::new(-80.0, -60.0), dir, Vec2::ZERO)
+        };
+        let dot = instance("Dot");
+        let guide = wire(NodeId(2), Route::Straight, guide_route(50.0), None, Some(Binding { object: dot.id, port: Port::Right }));
+        let mut mark = instance("Pin");
+        mark.id = NodeId(3);
+        let on_path = ObjectsOnPath::new(guide.id, &[&mark], RIGHT_MIDDLE, 0.0);
+        let mut along = Node::group(NodeId(4), vec![Arc::new(guide), Arc::new(mark)]);
+        along.extras_mut().objects_on_path = Some(Box::new(on_path));
+        place(&mut along, &boxes);
+        let own = curve(&along);
+        let to_mark = wire(NodeId(6), Route::Curved, own.clone(), Some(on_mark), None);
+        let base = Arc::new(Node::group(NodeId(5), vec![Arc::new(dot), Arc::new(along.clone()), Arc::new(to_mark)]));
+        let variant = SymbolVariant { of: "Card".into(), swaps: vec![SymbolSwap { path: vec![0], symbol: "Star".into(), scale: [1.0; 2] }] };
+        let mut source = Document::new(20.0, 20.0);
+        source.symbols.extend([
+            pin,
+            Symbol { name: "Dot".into(), art: Arc::new(square(50.0)), dynamic: false },
+            Symbol { name: "Star".into(), art: Arc::new(square(25.0)), dynamic: false },
+            Symbol { name: "Card".into(), art: base.clone(), dynamic: true },
+        ]);
+        let mut changed = source.art_with_swaps(&base, &variant.swaps);
+        let mut turned = along.clone();
+        *Arc::make_mut(&mut turned.children_mut().unwrap()[0]).path_data_mut().unwrap() = guide_route(25.0);
+        place_along(&along, &mut turned, &boxes, Affine::IDENTITY);
+        let bent = curve(&turned);
+        assert_ne!(bent, own);
+        let children = Arc::make_mut(&mut changed).children_mut().unwrap();
+        children[1] = Arc::new(turned);
+        *Arc::make_mut(&mut children[2]).path_data_mut().unwrap() = bent.clone();
+        source.symbols.push(Symbol { name: "Card changed".into(), art: changed, dynamic: true });
+        source.set_symbol_variant("Card changed", Some(&variant));
+
+        let mut target = Document::new(20.0, 20.0);
+        let mut art = [instance("Card changed")];
+        adopt(&mut target, &source, &mut art, "file.place").unwrap();
+        let NodeKind::SymbolInstance { symbol, .. } = &art[0].kind else { panic!("an instance") };
+        assert_eq!(target.symbol_variant(symbol).map(|v| v.of), Some("Card".into()));
+        let placed = target.symbols.iter().find(|s| s.name == *symbol).unwrap();
+        assert_eq!(placed.art.children().unwrap()[2].path_data(), Some(&bent));
     }
 
     #[test]

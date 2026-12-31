@@ -11,7 +11,7 @@ use vectorcraft_doc::{ChangedMasks, Node};
 use vectorcraft_tools::builder::same_lp_paint;
 
 /// `art`, a base symbol's art with replacements in it, with the routes that `shown`, the art of the variant,
-/// has. Only a route that an edit of a symbol gives the connector too ([`Targets::moved_route`]) is taken from
+/// has. Only a route that an edit of a symbol gives the connector too ([`Targets::placed_route`]) is taken from
 /// there. The objects on such a connector are placed along it.
 pub(super) fn with_routes_of(art: Arc<Node>, shown: &Node, space: Space) -> Arc<Node> {
     routed_tree(&art, shown, space, &mut ChangedMasks::default()).unwrap_or(art)
@@ -59,7 +59,7 @@ fn with_route(art: &Node, shown: &Node, targets: &Targets) -> Option<Node> {
         return None;
     }
     let actual = targets.space.actual;
-    if !drawn_alike(&targets.moved_route(shown.id, new, path)?.transformed(actual), &route.transformed(actual)) {
+    if !drawn_alike(&targets.placed_route(shown.id, new, path)?.transformed(actual), &route.transformed(actual)) {
         return None;
     }
     let mut copy = art.clone();

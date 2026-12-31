@@ -11446,10 +11446,11 @@ already walks Image Trace. Short agent entry points:
   - A symbol, pattern or brush that `edit.paste` or `file.place` brings, or a graph design that `file.place` brings, is
     the document's own only when the sets in its art also have the same densities and its random Transform effects draw
     with the same values, which come from the ids of the objects in its art. Otherwise it comes in under a
-    numbered name. In a symbol whose graphs the paste draws again, the values in those graphs do not count. A paste into
-    the document that the objects were copied from compares nothing when it does not convert colors: it uses the
-    document's symbol, pattern or brush of the same name as it is now, also one changed after Copy. `edit.paste` keeps
-    the document's graph design of a name, with the densities it has. `brush.options`
+    numbered name. The densities of the sets that a graph draws do not count. In a symbol or pattern whose graphs the
+    paste draws again, neither do the random values of the objects in those graphs; the effects and the opacity mask
+    of the graph itself do. `edit.paste` into the document the art was copied from uses the symbol, pattern or brush
+    that has the name there, also when it was changed after the copy, unless the paste converts colors. `edit.paste`
+    keeps the document's graph design of a name, with the densities it has. `brush.options`
     with a pattern as a tile gives the tile the densities of the sets in that pattern.
   - A `method` or an attribute outside these values, a point's third number that isn't a number (in `symbol.spray`
     too, which does not use it), a `from` or `to` of `symbol.setDensity` or a `density` of `symbol.spray` outside
@@ -11565,7 +11566,7 @@ already walks Image Trace. Short agent entry points:
   added, removed or moved, a symbol that its art shows is redefined at another size, or the replacement symbol is
   redefined to hold it. Fourth, when `file.place` places a file in which a connector in the instance has a route that is
   neither the one in the dynamic symbol nor the one an edit of a symbol gives it, or in which the new route of a
-  connector changes how area type wraps in the instance.
+  connector changes how area type wraps, or the result of a Shaper Group, in the instance.
   `symbol.instance.reset {ids?|id?}` drops the selected instances' changes and brings their nested symbols back (the
   Properties panel's Reset). Without `ids` or `id` it is refused while an object of an instance's art is selected, as a
   nested instance selected with Direct Selection still is after `symbol.replace`: select the whole instance first, or
@@ -23852,14 +23853,17 @@ everywhere. The copy of a document placed at the bounds of its art is clipped to
 clipping path, by which the path keeps clipping. `object.expand` turns a blend that holds placed documents into its
 steps first, so each step is an editable copy placed as the canvas draws it. The objects of those copies count toward
 the generation limit that the blends share (see Expand). A tint or gradient swatch linked to a swatch that the document
-defines differently joins without that link. Another editable copy of the file uses the swatches, images, patterns and
-brushes that the first one brought.
+defines differently joins without that link. Art that names a symbol, pattern, brush, image, graph design or swatch
+that the placed file does not have does not take the document's one of that name. Two names mean the same in every
+document, and the art uses the document's: an image key made from the bytes of the image, and the built-in Registration
+swatch. Another editable copy of the file uses
+the swatches, images, patterns and brushes that the first one brought.
 
 The strokes, effects, pattern tiles and opacity masks in the art of the file's symbols
-take the size and place of the placed art. When the placement scales width and height by different amounts, stroke
-widths and the distances of effects take the mean scale, the square root of the two multiplied, so a Transform effect
-that moves art along one axis can leave it in another place than the placed file shows. A symbol whose art changes
-for that joins as a definition of its own: the file placed at two sizes can bring `Star` and `Star 2`. Art scaled by
+take the size and place of the placed art. The moves of Transform effects and the offsets of drop shadows turn and
+stretch with it. When the placement scales width and height by different amounts, stroke widths and the other
+distances of effects take the mean scale, the square root of the two multiplied, and an effect that cannot follow
+the stretch or a turn stays live and can look different from the placed file. A symbol whose art changes for that joins as a definition of its own: the file placed at two sizes can bring `Star` and `Star 2`. Art scaled by
 different amounts in width and height can bring several definitions of a symbol with 9-slice guides, and of the
 symbols that show it, for instances turned or sized differently. It is refused with an error when it needs over 1024 definitions besides one for each symbol of the
 file, when those extra definitions hold more objects or path anchors than a file may, with type, meshes, appearances
@@ -23895,7 +23899,8 @@ makes it follow the placement as with `random` on; `effect.setParams` drops that
 objects have a visible effect of this kind becomes a group of its key objects and steps when they fit the object limit
 and the blend has no color adjustment of its own. The effects of blends that stay live, those in the sources of repeats
 and those on a fill or stroke of a symbol instance keep `random` on, and can give other results.
-Blends in dynamic symbols stay live. Copied definitions share one object limit per resource adoption. Making a placed
+Blends in dynamic symbols stay live. Copied definitions share one object limit per resource adoption, and symbols share
+another one of that size before they are fitted to a placement that turns or scales the art. Making a placed
 document editable warns once if a blend in the placed art or a copied non-dynamic definition stays live because of the
 limit or a color adjustment. `file.place` without `link` does the same, and `action.batch` adds the warning to
 the row of a file that it places. `effect.expandAppearance` and legacy `.ai` export give the warning when such a blend is
@@ -34965,7 +34970,9 @@ recoloring and placing that art, and bringing it in from a library, keep the att
 Redefining or editing a symbol moves the ports of its instances. The connectors attached to them in opacity masks and in
 the art of other symbols, patterns, brushes and graph designs follow in the same undo step, as those on the layers do.
 So do the objects of an Objects on Path group whose path is such a connector. A connector there that is attached to an
-object on it, also by way of other connectors, keeps its route.
+object on it, also by way of other connectors, keeps its route. A Shaper Group with such a connector among its
+originals is made again, but a connector there that is attached to one of its faces keeps its route. On the layers, the
+objects of an Objects on Path group go back to their places on the path when a symbol in them changes size.
 In an instance of a dynamic symbol with a nested symbol replaced, a connector attached to the replacement goes to the
 port of the replacement, also when that has another size, and follows when its symbol is redefined or edited.
 Pasting, duplicating rows, Step and Repeat, Replace with Top Object, Release to Layers (Build) and graph designs attach

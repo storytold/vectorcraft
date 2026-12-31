@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::stored_art::ComparedCopyIds;
 use crate::{Appearance, ChangedMasks, Effect, GraphSpec, Node, NodeId, NodeKind, RepeatKind, Shared};
 
 /// The Transform effect's id.
@@ -380,25 +381,34 @@ pub fn settle_where(n: &mut Node, picks: &dyn Fn(NodeId) -> bool) {
 /// `art` with the random Transform effects of its objects, those in opacity masks too, at the values that the
 /// objects take by their ids ([`settle_own`]): definitions that differ only in ids draw the same when this gives
 /// the same for both. A blend with a random effect in its keys keeps them, since its steps are drawn with id 0,
-/// and becomes a group of the blend and of the keys with their values, which have id 0 there. The sources of a
-/// repeat stay. So do the objects in a graph that `redrawn` takes: they get other ids each time it is drawn.
+/// and becomes a group of the blend and of copies of the keys with their values, which have ids of their own
+/// there. The sources of a repeat stay. So do the objects in a graph that `redrawn` takes: they get other ids each
+/// time it is drawn.
 pub fn settled_to_compare(art: &[Arc<Node>], redrawn: &dyn Fn(&GraphSpec) -> bool) -> Vec<Arc<Node>> {
-    let (mut masks, mut key_masks) = (ChangedMasks::default(), ChangedMasks::default());
-    art.iter().map(|n| with_own_shares(n, redrawn, &mut masks, Some(&mut key_masks)).unwrap_or_else(|| n.clone())).collect()
+    let (mut masks, mut keys) = (ChangedMasks::default(), SettledKeys::default());
+    art.iter().map(|n| with_own_shares(n, redrawn, &mut masks, Some(&mut keys)).unwrap_or_else(|| n.clone())).collect()
+}
+
+/// What [`settled_to_compare`] keeps for the copies of the keys of blends.
+#[derive(Default)]
+struct SettledKeys {
+    /// The opacity masks in keys changed so far.
+    masks: ChangedMasks,
+    ids: ComparedCopyIds,
 }
 
 /// `n` as [`settled_to_compare`] gives it, or `None` when it stays as it is. `masks` has the opacity masks
-/// changed so far, and `key_masks` those in the keys of blends. Without it `n` is in such a key, and the keys of
-/// the blends in `n` settle in their place.
+/// changed so far. Without `keys`, `n` is in a key of a blend, and the keys of the blends in `n` settle in their
+/// place.
 fn with_own_shares(
     n: &Arc<Node>,
     redrawn: &dyn Fn(&GraphSpec) -> bool,
     masks: &mut ChangedMasks,
-    mut key_masks: Option<&mut ChangedMasks>,
+    mut keys: Option<&mut SettledKeys>,
 ) -> Option<Arc<Node>> {
     let mut own = settled(n).map(Arc::new);
     if let Some(mask) = n.extras().mask.as_deref()
-        && let Some(art) = masks.changed(&mask.art, |art, masks| with_own_shares(art, redrawn, masks, key_masks.as_deref_mut()))
+        && let Some(art) = masks.changed(&mask.art, |art, masks| with_own_shares(art, redrawn, masks, keys.as_deref_mut()))
         && let Some(mask) = Arc::make_mut(own.get_or_insert_with(|| n.clone())).extras_mut().mask.as_mut()
     {
         mask.art = art;
@@ -407,36 +417,29 @@ fn with_own_shares(
         return own;
     }
     if matches!(n.kind, NodeKind::Blend { .. })
-        && let Some(key_masks) = key_masks
+        && let Some(SettledKeys { masks, ids }) = keys
     {
-        let keys: Vec<_> = n.children().into_iter().flatten().map(|key| with_own_shares(key, redrawn, key_masks, None)).collect();
-        if keys.iter().all(Option::is_none) {
+        let settled: Vec<_> = n.children().into_iter().flatten().map(|key| with_own_shares(key, redrawn, masks, None)).collect();
+        if settled.iter().all(Option::is_none) {
             return own;
         }
-        let keys = keys.into_iter().zip(n.children().into_iter().flatten()).map(|(settled, key)| {
+        // With ids of their own, what names an object of the blend by its id does not find two of them.
+        let keys = settled.into_iter().zip(n.children().into_iter().flatten()).map(|(settled, key)| {
             let mut key = settled.unwrap_or_else(|| key.clone());
-            clear_ids(&mut key);
+            ids.number(&mut key);
             key
         });
         let blend = own.unwrap_or_else(|| n.clone());
         return Some(Arc::new(Node::group(NodeId(0), std::iter::once(blend).chain(keys).collect())));
     }
     for (at, child) in n.children().into_iter().flatten().enumerate() {
-        if let Some(changed) = with_own_shares(child, redrawn, masks, key_masks.as_deref_mut())
+        if let Some(changed) = with_own_shares(child, redrawn, masks, keys.as_deref_mut())
             && let Some(child) = Arc::make_mut(own.get_or_insert_with(|| n.clone())).children_mut().and_then(|children| children.get_mut(at))
         {
             *child = changed;
         }
     }
     own
-}
-
-/// Gives `n` and every object in it, opacity masks left out, id 0, so that what names an object by its id finds
-/// the one that `n` is a copy of.
-fn clear_ids(n: &mut Arc<Node>) {
-    let n = Arc::make_mut(n);
-    n.id = NodeId(0);
-    n.children_mut().into_iter().flatten().for_each(clear_ids);
 }
 
 /// [`settle_deep`], for hidden effects too, for `n` and for the art of the opacity masks in it, but those
@@ -741,7 +744,7 @@ mod tests {
             let [a, b, blended, repeated, graph] = settled[0].children().unwrap().as_slice() else { panic!("five members") };
             let [blended, first, second] = blended.children().unwrap().as_slice() else { panic!("the blend and two keys") };
             assert_eq!([first, second].map(|key| moved(key)), [11, 12].map(|id| (30.0 * share(id, 2), false)));
-            assert_eq!([first.id, second.id], [NodeId(0); 2], "a link by id finds the key in the blend");
+            assert!(first.id.0 > 17 && second.id.0 > 17 && first.id != second.id, "a link by id finds the key in the blend");
             assert_eq!([a, b].map(|n| moved(n)), [8, 10].map(|id| (30.0 * share(id, 2), false)));
             let [a, b] = [a, b].map(|n| &n.extras().mask.as_ref().unwrap().art);
             assert_eq!(moved(a), (30.0 * share(9, 2), false));

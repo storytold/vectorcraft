@@ -3699,6 +3699,205 @@ fn a_connector_placed_on_a_connector_in_stored_art_moves_its_free_end_with_the_g
     assert!(guide_after.distance(port) < 1e-6, "the guide starts at the port: {guide_after:?}, {port:?}");
     assert!(member_after[0].distance(port) < 1e-6, "the bound end follows the port: {member_after:?}, {port:?}");
     assert!(member_after[1].distance(member_before[1] + shift) < 1e-6, "the free end follows the guide: {member_before:?} to {member_after:?}");
+    let drawn: Vec<usize> = hub_wires(&s).values().map(|path| path.subpaths[0].anchors.len()).collect();
+    assert_eq!(drawn, [2, 3], "the member was moved without a turn and still doubles back");
+}
+
+/// The connectors in the art of symbol Hub, by id, each with its path.
+fn hub_wires(s: &Session) -> std::collections::BTreeMap<NodeId, craft_geom::PathData> {
+    let mut found = std::collections::BTreeMap::new();
+    s.doc().unwrap().doc.symbol("Hub").unwrap().art.walk(&mut |n| {
+        if n.extras().connector.is_some() {
+            found.insert(n.id, n.path_data().unwrap().clone());
+        }
+    });
+    found
+}
+
+/// The route of connector `id` in the art of Hub between its ports as they are now. A free end is where it is.
+fn hub_route(s: &Session, id: NodeId) -> craft_geom::PathData {
+    use craft_geom::Vec2;
+    let d = &s.doc().unwrap().doc;
+    let mut nodes = std::collections::HashMap::new();
+    d.symbol("Hub").unwrap().art.walk(&mut |n| {
+        nodes.insert(n.id, n);
+    });
+    let connector = nodes[&id].extras().connector.unwrap();
+    let anchors = &nodes[&id].path_data().unwrap().subpaths[0].anchors;
+    let boxes = d.symbol_boxes();
+    let [(a, a_dir), (b, b_dir)] = [(connector.start, anchors.first().unwrap().p), (connector.end, anchors.last().unwrap().p)]
+        .map(|(end, at)| end.map_or((at, Vec2::ZERO), |end| end.resolve_on(nodes[&end.object], &boxes).unwrap()));
+    connector.route.path(a, b, a_dir, b_dir)
+}
+
+/// How far the points and handles of `a` are from those of `b` at most.
+fn path_distance(a: &craft_geom::PathData, b: &craft_geom::PathData) -> f64 {
+    let (a, b) = (&a.subpaths[0].anchors, &b.subpaths[0].anchors);
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).flat_map(|(a, b)| [a.p.distance(b.p), a.h_in.distance(b.h_in), a.h_out.distance(b.h_out)]).fold(0.0, f64::max)
+}
+
+/// Hub with two connectors to the top port of Dot, each the guide of one object that is placed at its start and
+/// turns there about a port: an instance of symbol Pin, which has a curved connector on that port, and an elbow
+/// connector, which starts at a square. Returns the ids of the curved and the elbow connector.
+fn hub_with_turning_ports() -> (Session, [NodeId; 2]) {
+    use craft_geom::{Affine, Point, Vec2};
+    use std::sync::Arc;
+    use vectorcraft_doc::connector::{Port, Route};
+    let mut ids = [NodeId(0); 2];
+    let s = session_with_hub(|d, dot| {
+        let pin = vectorcraft_doc::Symbol { name: "Pin".into(), ..d.symbol("Dot").unwrap().clone() };
+        d.symbols.push(pin);
+        let wire = |d: &mut Document, route: Route, [from, to]: [Point; 2], start: (NodeId, Port)| {
+            let mut wire = Arc::unwrap_or_clone(level_wire(d, [from.x, to.x], [Some(start), None]));
+            *wire.path_data_mut().unwrap() = route.path(from, to, Vec2::ZERO, Vec2::ZERO);
+            wire.extras_mut().connector.as_mut().unwrap().route = route;
+            wire
+        };
+        // The object is on the guide with the reference point `pivot` of its bounds.
+        let on_guide = |d: &mut Document, from: f64, member: Node, pivot: u8| {
+            let mut guide = Arc::unwrap_or_clone(level_wire(d, [from, 100.0], [None, Some((dot, Port::Top))]));
+            guide.transform(Affine::translate((0.0, -4.0)), false);
+            let mut group = Arc::unwrap_or_clone(on_path_of(d, Arc::new(guide), member));
+            group.extras_mut().objects_on_path.as_mut().unwrap().pivot = pivot;
+            Arc::new(group)
+        };
+        let xf = Affine::translate((46.0, 96.0)) * Affine::scale_non_uniform(0.4, 0.4);
+        let pin = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Pin".into(), xf });
+        let curved = wire(d, Route::Curved, [Point::new(10.0, 10.0), Point::new(300.0, 200.0)], (pin.id, Port::Right));
+        let square = craft_geom::shapes::rectangle(Rect::new(15.0, 91.0, 25.0, 101.0));
+        let square = Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+        let elbow = wire(d, Route::Elbow, [Point::new(20.0, 96.0), Point::new(60.0, 116.0)], (square.id, Port::Center));
+        ids = [curved.id, elbow.id];
+        vec![on_guide(d, 50.0, pin, 5), Arc::new(curved), on_guide(d, 20.0, elbow, 0), Arc::new(square)]
+    });
+    (s, ids)
+}
+
+/// In the art of a symbol, a port that stays where it is but turns with an object on a connector takes the
+/// curve of a connector there along, and an elbow connector that is turned about its own port gets upright legs
+/// again, as on the layers. One that keeps the route of its copy does so until its port moves away.
+#[test]
+fn a_port_that_turns_in_place_in_stored_art_routes_its_connector_again() {
+    for keep in [false, true] {
+        let (mut s, wires) = hub_with_turning_ports();
+        s.edit("Keep Routes", |d, _| {
+            fn keep_routes(n: &mut Node, wires: &[NodeId], keep: bool) {
+                if wires.contains(&n.id) {
+                    n.extras_mut().connector.as_mut().unwrap().keep_copied_route = keep;
+                }
+                n.children_mut().into_iter().flatten().for_each(|c| keep_routes(std::sync::Arc::make_mut(c), wires, keep));
+            }
+            let hub = d.symbols.iter_mut().find(|symbol| symbol.name == "Hub").unwrap();
+            keep_routes(std::sync::Arc::make_mut(&mut hub.art), &wires, keep);
+            Ok(())
+        })
+        .unwrap();
+        let was = hub_wires(&s);
+        for id in wires {
+            assert!(path_distance(&was[&id], &hub_route(&s, id)) < 1e-6, "on its route at first: {:?}", was[&id]);
+        }
+        let tall = rect(&mut s, 300.0, 200.0, 40.0, 120.0);
+        s.execute("symbol.update", &json!({"name": "Dot", "ids": [tall.0], "keepArt": true})).unwrap();
+        let now = hub_wires(&s);
+        for id in wires {
+            let (was, now, route) = (&was[&id], &now[&id], hub_route(&s, id));
+            assert!(was.subpaths[0].anchors[0].p.distance(now.subpaths[0].anchors[0].p) < 1e-6, "the port stays: {was:?} to {now:?}");
+            assert_eq!(path_distance(now, &route) < 1e-6, !keep, "keep: {keep}, {now:?}, routed {route:?}");
+        }
+        let curved = wires[0];
+        assert_eq!(path_distance(&was[&curved], &now[&curved]) < 1e-6, keep, "keep: {keep}, {was:?} to {now:?}");
+        // Another edit of the symbol that changes no port leaves the routes as they are.
+        s.execute("symbol.update", &json!({"name": "Dot", "ids": [tall.0], "keepArt": true})).unwrap();
+        assert_eq!(hub_wires(&s), now, "keep: {keep}");
+    }
+}
+
+/// A connector keeps its drawn path when its guide and port move together, with either value of `keep_copied_route`.
+#[test]
+fn a_connector_that_follows_its_port_along_a_guide_keeps_its_drawn_path() {
+    use craft_geom::{Affine, Point, Vec2};
+    use std::sync::Arc;
+    use vectorcraft_doc::connector::{Binding, Port, Route};
+    // Two instances of Dot and a connector between their top ports, along which `member` is placed at the first.
+    fn between_dots(d: &mut Document, first: NodeId, member: impl FnOnce(&mut Document) -> (Node, u8)) -> [Arc<Node>; 2] {
+        let xf = Affine::translate((200.0, 100.0)) * Affine::scale_non_uniform(0.4, 0.4);
+        let second = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
+        let mut guide = Arc::unwrap_or_clone(level_wire(d, [100.0, 200.0], [Some((first, Port::Top)), Some((second.id, Port::Top))]));
+        guide.transform(Affine::translate((0.0, -4.0)), false);
+        let (member, pivot) = member(d);
+        let mut group = Arc::unwrap_or_clone(on_path_of(d, Arc::new(guide), member));
+        group.extras_mut().objects_on_path.as_mut().unwrap().pivot = pivot;
+        [second, group].map(Arc::new)
+    }
+    for keep in [true, false] {
+        let (mut wire, mut badge) = (NodeId(0), NodeId(0));
+        let mut s = session_with_hub(|d, dot| {
+            // The square on the connector in Badge is the top of its art.
+            let xf = Affine::translate((100.0, 100.0)) * Affine::scale_non_uniform(0.4, 0.4);
+            let first = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
+            let mut parts = between_dots(d, first.id, |d| {
+                let square = craft_geom::shapes::rectangle(Rect::new(90.0, 86.0, 110.0, 106.0));
+                (Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art()), 4)
+            })
+            .to_vec();
+            parts.push(Arc::new(first));
+            let art = Arc::new(Node::group(d.alloc_id(), parts));
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Badge".into(), art, dynamic: false });
+            // The top port of the instance of Badge is where the connector in Hub starts.
+            let mut held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+            let end = Binding { object: held.id, port: Port::Top };
+            let (top, _) = end.resolve_on(&held, &d.symbol_boxes()).unwrap();
+            held.transform(Affine::translate(Point::new(100.0, 96.0) - top), false);
+            badge = held.id;
+            let mut parts = between_dots(d, dot, |d| {
+                let mut member = Arc::unwrap_or_clone(level_wire(d, [100.0, 140.0], [Some((held.id, Port::Top)), None]));
+                // Give the straight connector a bent path whose top-left corner is at its port.
+                *member.path_data_mut().unwrap() = Route::Elbow.path(Point::new(100.0, 96.0), Point::new(140.0, 120.0), Vec2::ZERO, Vec2::ZERO);
+                member.extras_mut().connector.as_mut().unwrap().keep_copied_route = keep;
+                wire = member.id;
+                (member, 0)
+            })
+            .to_vec();
+            parts.push(Arc::new(held));
+            parts
+        });
+        let was = hub_wires(&s)[&wire].clone();
+        let route = hub_route(&s, wire);
+        let (drawn, routed) = (&was.subpaths[0].anchors, &route.subpaths[0].anchors);
+        assert!(drawn[0].p.distance(routed[0].p) < 1e-6, "starts on its port with keep_copied_route = {keep}");
+        assert_ne!(drawn.len(), routed.len(), "starts with a different path with keep_copied_route = {keep}");
+        let tall = rect(&mut s, 300.0, 200.0, 40.0, 120.0);
+        s.execute("symbol.update", &json!({"name": "Dot", "ids": [tall.0], "keepArt": true})).unwrap();
+        let now = hub_wires(&s)[&wire].clone();
+        let d = &s.doc().unwrap().doc;
+        let held = d.symbol("Hub").unwrap().art.children().unwrap().iter().find(|c| c.id == badge).unwrap();
+        let (port, _) = Binding { object: badge, port: Port::Top }.resolve_on(held, &d.symbol_boxes()).unwrap();
+        assert!(
+            (port.y - 88.0).abs() < 1e-6 && now.subpaths[0].anchors[0].p.distance(port) < 1e-6,
+            "on its port with keep_copied_route = {keep}: {port:?}, {now:?}"
+        );
+        let moved = was.transformed(Affine::translate((0.0, -8.0)));
+        assert!(path_distance(&moved, &now) < 1e-6, "keep_copied_route = {keep}: {was:?} to {now:?}");
+    }
+}
+
+/// A connector in stored art that was turned with that art keeps its drawn path when a symbol changes and its
+/// ports do not.
+#[test]
+fn a_connector_drawn_turned_in_stored_art_keeps_its_path_while_its_ports_stay() {
+    use craft_geom::{Anchor, Point};
+    use vectorcraft_doc::connector::Port;
+    let mut s = session_with_hub(|d, dot| {
+        let mut wire = std::sync::Arc::unwrap_or_clone(level_wire(d, [104.0, 300.0], [Some((dot, Port::Right)), None]));
+        wire.path_data_mut().unwrap().subpaths[0].anchors.insert(1, Anchor::corner(Point::new(200.0, 130.0)));
+        vec![std::sync::Arc::new(wire)]
+    });
+    let was = hub_wires(&s);
+    assert_eq!(was.values().next().unwrap().subpaths[0].anchors.len(), 3, "the path as drawn: {was:?}");
+    let other = rect(&mut s, 300.0, 200.0, 40.0, 120.0);
+    s.execute("symbol.new", &json!({"name": "Other", "ids": [other.0]})).unwrap();
+    assert_eq!(hub_wires(&s), was);
 }
 
 /// A connector in stored art that is the path of an object it is attached to keeps its route, because it would
@@ -3772,6 +3971,120 @@ fn a_new_route_in_a_symbol_moves_what_depends_on_the_size_of_the_symbol() {
     s.execute("symbol.update", &json!({"name": "Dot", "ids": [narrow.0], "keepArt": true})).unwrap();
     let now = measured(&s);
     assert!(now.0 < was.0 - 1.0 && now.1 < was.1 - 1.0, "{was:?} to {now:?}");
+}
+
+/// The id in the result of a command.
+fn made(r: Value) -> NodeId {
+    NodeId(r["id"].as_u64().unwrap())
+}
+
+/// A connector on the layer from `start` to the right port of the object `to`.
+fn wire_to_right(s: &mut Session, start: [i32; 2], to: NodeId) -> NodeId {
+    made(s.execute("connector.create", &json!({"start": start, "end": {"object": to.0, "port": "right"}})).unwrap())
+}
+
+/// A session with an instance of symbol Badge, which holds a square of symbol Dot from x 80 to x 120 and a
+/// connector from x 20 to its right port. [`redefine_dot`] makes Badge narrower.
+fn session_with_badge() -> (Session, NodeId) {
+    let mut s = session();
+    let square = rect(&mut s, 80.0, 20.0, 40.0, 40.0);
+    let dot = made(s.execute("symbol.new", &json!({"name": "Dot", "ids": [square.0]})).unwrap());
+    let inner = wire_to_right(&mut s, [20, 40], dot);
+    let badge = made(s.execute("symbol.new", &json!({"name": "Badge", "ids": [dot.0, inner.0]})).unwrap());
+    (s, badge)
+}
+
+/// Redefine symbol Dot as a square of half its width.
+fn redefine_dot(s: &mut Session) {
+    let narrow = rect(s, 300.0, 200.0, 20.0, 40.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [narrow.0], "keepArt": true})).unwrap();
+}
+
+/// The right port of the object `to` on the layers, where the connector `wire` ends.
+fn port_with_wire(s: &Session, wire: NodeId, to: NodeId) -> craft_geom::Point {
+    use vectorcraft_doc::connector::{Binding, Port};
+    let d = &s.doc().unwrap().doc;
+    let (port, _) = Binding { object: to, port: Port::Right }.resolve(d, &d.symbol_boxes()).unwrap();
+    let end = node(s, wire).path_data().unwrap().subpaths[0].anchors.last().unwrap().p;
+    assert!(end.distance(port) < 1e-6, "the connector ends at {end:?}, not at the port {port:?}");
+    port
+}
+
+/// A new route in symbol Badge changes its size, and with it the type in symbol Label that Badge is an inline
+/// graphic in. A connector on the layer that is attached to an instance of Label follows without a symbol
+/// being edited.
+#[test]
+fn a_new_route_in_a_symbol_moves_a_connector_to_type_with_the_symbol_in_it() {
+    let (mut s, _) = session_with_badge();
+    let text = made(s.execute("text.create", &json!({"x": 20, "y": 250, "text": "ab", "size": 20})).unwrap());
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Badge", "scale": 1})).unwrap();
+    let label = made(s.execute("symbol.new", &json!({"name": "Label", "ids": [text.0]})).unwrap());
+    let wire = wire_to_right(&mut s, [380, 40], label);
+    let was = port_with_wire(&s, wire, label);
+    redefine_dot(&mut s);
+    assert!(s.doc().unwrap().doc.symbol_edit.is_none());
+    let now = port_with_wire(&s, wire, label);
+    assert!(now.distance(was) > 1.0, "{was:?} to {now:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(port_with_wire(&s, wire, label), was);
+}
+
+/// In the art of a symbol, a Shaper Group with a connector among its originals is made again from the route that
+/// the connector gets when a symbol is redefined. Its faces and strokes keep their ids.
+#[test]
+fn a_shaper_group_in_stored_art_follows_the_new_route_of_its_connector() {
+    let mut s = session();
+    let square = rect(&mut s, 80.0, 20.0, 40.0, 40.0);
+    let dot = made(s.execute("symbol.new", &json!({"name": "Dot", "ids": [square.0]})).unwrap());
+    let frame = rect(&mut s, 30.0, 10.0, 30.0, 60.0);
+    let wire = wire_to_right(&mut s, [20, 40], dot);
+    // The scribble takes the face above the connector away.
+    let scribble = json!({"points": [[35, 15], [55, 30]], "ids": [frame.0, wire.0]});
+    let shaper = made(s.execute("shaper.scribble", &scribble).unwrap());
+    s.execute("symbol.new", &json!({"name": "Hub", "ids": [dot.0, shaper.0]})).unwrap();
+    // The right end of the faces and strokes, which is that of the connector, and their ids.
+    let result = |s: &Session| {
+        let hub = s.doc().unwrap().doc.symbol("Hub").unwrap().art.clone();
+        let group = hub.children().unwrap().iter().find(|n| n.extras().shaper.is_some()).unwrap();
+        let (originals, shown) = group.children().unwrap().split_first().unwrap();
+        let connector = originals.children().unwrap().iter().find(|n| n.extras().connector.is_some()).unwrap();
+        let end = connector.path_data().unwrap().subpaths[0].anchors.last().unwrap().p.x;
+        let right = shown.iter().filter_map(|n| n.geometric_bounds()).map(|b| b.x1).fold(f64::MIN, f64::max);
+        assert!((right - end).abs() < 1e-6, "the strokes end at {right}, the connector at {end}");
+        (right, shown.iter().map(|n| n.id).collect::<Vec<_>>())
+    };
+    let was = result(&s);
+    redefine_dot(&mut s);
+    let now = result(&s);
+    assert!(now.0 < was.0 - 1.0, "{} to {}", was.0, now.0);
+    assert_eq!(now.1, was.1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(result(&s), was);
+}
+
+/// A new route in a symbol changes the size of an instance in an Objects on Path group on the layer. The
+/// instance goes back to its place on the path, and a connector attached to it follows.
+#[test]
+fn an_object_on_a_path_goes_back_when_a_new_route_changes_its_symbol() {
+    use craft_geom::Point;
+    let (mut s, badge) = session_with_badge();
+    let path = made(s.execute("shape.line", &json!({"x1": 100, "y1": 250, "x2": 350, "y2": 250})).unwrap());
+    s.execute("object.objectsOnPath.attach", &json!({"path": path.0, "ids": [badge.0]})).unwrap();
+    let wire = wire_to_right(&mut s, [380, 40], badge);
+    // The box of the instance, with its middle at the start of the path.
+    let placed = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let bounds = d.node(badge).unwrap().geometric_bounds_with(&d.symbol_boxes()).unwrap();
+        assert!(bounds.center().distance(Point::new(100.0, 250.0)) < 1e-6, "{bounds:?}");
+        port_with_wire(s, wire, badge);
+        bounds
+    };
+    let was = placed(&s);
+    redefine_dot(&mut s);
+    let now = placed(&s);
+    assert!(now.width() < was.width() - 1.0, "{was:?} to {now:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(placed(&s), was);
 }
 
 /// While symbol Outer is edited, a redefined symbol moves a connector in the art of Badge, and with it the

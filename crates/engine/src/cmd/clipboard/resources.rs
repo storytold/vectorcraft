@@ -1501,7 +1501,7 @@ fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
     same_relinked(r, ours, theirs, same_definition)
 }
 
-/// A comparison of the art of two definitions.
+/// Compares the art of two definitions.
 type SameArt = fn(&[Arc<Node>], &[Arc<Node>]) -> bool;
 
 /// Is `ours` the same by `same` as `theirs` relinked by `r`, both without their graphic style links?
@@ -4181,7 +4181,8 @@ mod tests {
     }
 
     /// Stored art whose ids give a random Transform effect other values is not the same, and a copy that holds
-    /// the values is. The ids of a graph's objects do not count when the graph is drawn again.
+    /// the values is. The id of the path in an Objects on Path group in a blend does not count, nor do the ids of a
+    /// graph's objects when the graph is drawn again.
     #[test]
     fn stored_art_is_compared_with_its_random_values() {
         use vectorcraft_doc::{Appearance, NodeId, random_transform::settle_own};
@@ -4206,6 +4207,23 @@ mod tests {
             assert_eq!(same_definition(&[Arc::new(square(3))], &[Arc::new(theirs)]), same);
         }
         assert!(same_design(&[Arc::new(square(3))], &[Arc::new(square(8))]), "a graph draws the design with other ids");
+
+        // A blend whose first key is an Objects on Path group of a path and an object that moves at random.
+        let on_path = |[path, member]: [u64; 2]| {
+            use vectorcraft_doc::objects_on_path::{CENTER, ObjectsOnPath};
+            let member = square(member);
+            let record = ObjectsOnPath::new(NodeId(path), &[&member], CENTER, 0.0);
+            let line = craft_geom::shapes::line(craft_geom::Point::ORIGIN, craft_geom::Point::new(50.0, 0.0));
+            let mut key = Node::group(NodeId(21), vec![Arc::new(Node::path(NodeId(path), line, Appearance::default_art())), Arc::new(member)]);
+            key.extras_mut().objects_on_path = Some(Box::new(record));
+            Node::new(NodeId(20), NodeKind::Blend { children: vec![Arc::new(key), Arc::new(square(22))], spec: Box::default() })
+        };
+        let ours = on_path([4, 3]);
+        for (ids, same) in [([4, 3], true), ([8, 3], true), ([4, 8], false)] {
+            let theirs = on_path(ids);
+            assert_eq!(same_brush(&r, &brush(&ours), &brush(&theirs)), same, "{ids:?}");
+            assert_eq!(same_definition(&[Arc::new(ours.clone())], &[Arc::new(theirs)]), same, "{ids:?}");
+        }
 
         // A graph drawn with a design that is drawn again, one that stays, and an object beside them.
         let art = |[again, stays, beside]: [u64; 3]| {
