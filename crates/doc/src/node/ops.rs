@@ -1266,8 +1266,8 @@ impl Node {
     /// end point, the place a generator's art is drawn again at, with what `sc` scales, the axes a
     /// graph's art is drawn along (also when the boxes keep their angles, as in a shear), the boxes
     /// a path stands for between 9-slice guides and in a repeat, the box and the art that its
-    /// gradients follow, the group whose bounds its effects use, and the transform an open parametric
-    /// slice keeps in its object data.
+    /// gradients follow, the group whose bounds its effects use, the object that a Repeat measures in
+    /// place of its art, and the transform an open parametric slice keeps in its object data.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling, masks: &mut TransformedMasks) {
         let Some(e) = self.extras_if_any() else { return };
         if let Some(graph) = &mut e.graph {
@@ -1291,7 +1291,7 @@ impl Node {
         if let Some(art) = &mut e.gradient_art {
             Arc::make_mut(art).transform(a, true);
         }
-        if let Some(whole) = &mut e.measured_as {
+        for whole in [&mut e.measured_as, &mut e.laid_out_as].into_iter().flatten() {
             Arc::make_mut(whole).transform_scaled(a, sc, masks);
         }
     }

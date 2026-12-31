@@ -732,6 +732,7 @@ impl From<NodeWire> for Node {
             laid_out_in: None,
             slicing_box: None,
             layout_box: None,
+            laid_out_as: None,
             gradient_box: None,
             gradient_art: None,
             pixelated: w.pixelated,

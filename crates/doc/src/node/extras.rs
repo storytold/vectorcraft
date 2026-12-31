@@ -529,6 +529,10 @@ pub struct NodeExtras {
     /// ([`Node::geometric_bounds`]), so the guide path that stands for a template layer has the box
     /// with those squares here. Documents do not save it.
     pub layout_box: Option<Rect>,
+    /// On an object of a Repeat's source in which print replaced type and symbol instances with the art
+    /// they draw: the object with them, which the Repeat measures and names in place of this one to lay
+    /// out its copies. Copies keep it. Documents do not save it.
+    pub laid_out_as: Option<std::sync::Arc<Node>>,
     /// The box that the freeform gradients painting this path fit, when it is not the box of the
     /// path: a piece that a clipping path leaves of a shape has the box of the whole shape, by whose
     /// size the gradient's points spread. A 3D effect sets it on the pieces its meshes are built
@@ -648,6 +652,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     laid_out_in: None,
     slicing_box: None,
     layout_box: None,
+    laid_out_as: None,
     gradient_box: None,
     gradient_art: None,
 };

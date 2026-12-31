@@ -2821,10 +2821,18 @@ fn resets_envelope_frame(content: &[Arc<Node>], transform: Affine) -> bool {
     })
 }
 
+/// The object that a Repeat measures to lay out the copies of `n`, an object of its source
+/// ([`crate::NodeExtras::laid_out_as`]).
+fn laid_out(n: &Arc<Node>) -> &Arc<Node> {
+    n.extras().laid_out_as.as_ref().unwrap_or(n)
+}
+
 /// Share nested layout measurements across source bounds and copy budgeting. Sets
 /// `interrupted` when a nested layout or the shared measurement allowance stopped early; the
 /// bounds returned at the document's own axes are then the nested layouts' estimates.
 fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_type: Option<bool>, interrupted: &Cell<bool>) -> Option<Rect> {
+    // An envelope measures the art that it bends.
+    let n = if blank_type.is_none() { laid_out(n) } else { n };
     // A placed Grid can replace a symbol instance by a group while keeping its layout square.
     if blank_type.is_none()
         && let Some(b) = n.extras().layout_box
@@ -2970,15 +2978,6 @@ fn overlap_member_bounds(clip: &Arc<Node>, m: Affine, count: &NestedCount, blank
     }
 }
 
-/// The box of `node` by which a Repeat without a hex grid lays out the copies of its source: type has its
-/// layout box, symbol instances are squares, and [`crate::NodeExtras::layout_box`] stands for the art that has
-/// one. The nested Repeats that fit symbol art measure the art of the symbols of `doc`.
-pub fn repeat_source_box(node: &Arc<Node>, doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes();
-    let count = NestedCount::new(None).with_template_symbols(Some(&symbols));
-    measured_node_bounds(node, Affine::IDENTITY, &count, None, &Cell::new(false))
-}
-
 /// The bounds of source art in `m`: with `symbol_art`, symbol instances are measured by the art of
 /// their symbols, otherwise by the square that stands for a symbol.
 fn source_node_bounds(n: &Arc<Node>, m: Affine, symbol_art: bool, count: &NestedCount, interrupted: &Cell<bool>) -> Option<Rect> {
@@ -2996,6 +2995,7 @@ fn source_node_bounds(n: &Arc<Node>, m: Affine, symbol_art: bool, count: &Nested
 /// of a symbol does. The box of turned copies can be larger than their art, and flipped copies of a
 /// Grid can draw past it ([`turned_grid_excess`]).
 fn fitted_node_bounds(n: &Arc<Node>, m: Affine, drawn_repeats: bool, count: &NestedCount, interrupted: &Cell<bool>) -> Option<Rect> {
+    let n = laid_out(n);
     match &n.kind {
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Compound { .. } | NodeKind::Intertwine { .. } => n
             .editing_children()
@@ -3825,6 +3825,7 @@ impl RepeatSpec {
         self.repeated()
             .iter()
             .map(|node| {
+                let node = laid_out(node);
                 let bounds = measure(node, Affine::IDENTITY)?;
                 let framed = if frame == Affine::IDENTITY { Some(bounds) } else { measure(node, frame) };
                 Some(SourceBox { bounds, framed })
@@ -4122,7 +4123,10 @@ impl RepeatSpec {
                 let symbols = doc.symbol_boxes();
                 let mut instances = false;
                 for n in self.repeated() {
-                    n.walk(&mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }) || c.extras().layout_box.is_some());
+                    n.walk(&mut |c| {
+                        let x = c.extras();
+                        instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }) || x.layout_box.is_some() || x.laid_out_as.is_some();
+                    });
                 }
                 let authored = || self.repeated().iter().filter_map(|n| n.geometric_bounds_with(&symbols)).reduce(|a, b| a.union(b));
                 self.copies_bounds(|| if instances { authored() } else { self.source_bounds() }, &symbols)
@@ -4592,7 +4596,7 @@ impl RepeatSpec {
                 let enclosing = |node: &Arc<Node>| {
                     let stopped = Cell::new(false);
                     let estimated = measured_node_bounds(node, Affine::IDENTITY, count.geometry(), None, &stopped);
-                    let bounds = if stopped.get() { estimated } else { symbols.quickly(|| node.geometric_bounds_with(symbols)) };
+                    let bounds = if stopped.get() { estimated } else { symbols.quickly(|| laid_out(node).geometric_bounds_with(symbols)) };
                     Some(SourceBox::enclosing(bounds?, frame))
                 };
                 boxes = self.repeated().iter().map(enclosing).collect();
