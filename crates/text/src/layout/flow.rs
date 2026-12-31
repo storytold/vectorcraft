@@ -98,7 +98,8 @@ fn line_start_credit(para: &ParaStyle, glyph: &SGlyph, before: Option<mojikumi::
     // What is left of the bracket's own space: the character before it can have taken some of it off.
     let half = MojikumiRules::of(para.mojikumi).flush_start.then(|| punct_half(glyph, Punct::Opening, vertical)).flatten();
     let own_lead = before.and_then(|gap| gap.own_lead);
-    half.map(|half| (half - glyph.lead.max(0.0)).max(0.0)).or_else(|| own_lead.map(|lead| lead - glyph.lead)).unwrap_or(0.0)
+    let flush = half.map(|half| (half - glyph.lead.max(0.0)).min(glyph.adv).max(0.0));
+    flush.or_else(|| own_lead.map(|lead| lead - glyph.lead)).unwrap_or(0.0)
 }
 
 /// Every-line composition of paragraph glyphs `sg` if applicable (area text, justified or ragged,
@@ -215,7 +216,9 @@ fn compose_para(
         let mut values = Vec::with_capacity(sg.len());
         for (j, glyph) in sg.iter().enumerate() {
             let pair = pairs.get(j).copied().flatten();
-            let start = set.filter(|_| !rtl).and_then(|set| mojikumi::edge_spacing(set, glyph, true, glyph.adv - start_credit(j), cx.vertical));
+            let start_advance = glyph.adv - start_credit(j);
+            let start = set.filter(|_| !rtl).and_then(|set| mojikumi::edge_spacing(set, glyph, true, start_advance, cx.vertical));
+            let first = mojikumi::line_start_gap(pairs, sg, j, start_advance - start.map_or(0.0, |gap| gap.shrink), cx.vertical);
             let end = set.and_then(|set| mojikumi::edge_spacing(set, glyph, false, glyph.adv - end_credit(j + 1), cx.vertical));
             let room = |gap: Option<mojikumi::PairSpacing>| gap.map_or((0.0, 0.0), |gap| (gap.stretch, gap.shrink));
             let (end_stretch, end_shrink) = room(end);
@@ -224,6 +227,7 @@ fn compose_para(
                 pair: pair.map(|gap| (gap.stretch, gap.shrink)),
                 spread: if pair.is_none_or(|gap| gap.preset) { spread(j) } else { 0.0 },
                 start: room(start),
+                start_loss: pair.zip(first).map_or(0.0, |(gap, first)| gap.shrink - first.shrink),
                 end: (end_stretch, end_shrink + mark),
                 hyphen: pair.map_or(0.0, |gap| gap.change),
             });
@@ -541,6 +545,20 @@ impl ParagraphData<'_, '_> {
                 *full = paired_line_end(para, glyph, (lost, wakan), pair, rules, vertical);
             }
         }
+    }
+
+    /// Limits the gap after glyph `index`, the first of a line that [`ParagraphData::start_line`] has
+    /// set, to the advance the glyph has there ([`mojikumi::line_start_gap`]), and returns how far the
+    /// gap can close. `None` when the paragraph's Mojikumi does not control the gap.
+    fn limit_first_gap(&mut self, index: usize, vertical: bool) -> Option<f64> {
+        let glyph = self.sg.get(index)?;
+        let pairs = self.custom_pairs.as_deref_mut()?;
+        let set = self.para.mojikumi_set.as_deref().filter(|_| !self.rtl);
+        let start = set.and_then(|set| mojikumi::edge_spacing(set, glyph, true, glyph.adv, vertical));
+        let advance = glyph.adv - start.map_or(0.0, |start| start.shrink);
+        let gap = mojikumi::line_start_gap(pairs, &self.sg, index, advance, vertical)?;
+        *pairs.get_mut(index)? = Some(gap);
+        Some(gap.shrink)
     }
 
     /// Kurikaeshi Moji Shori: the character a repeat mark at byte `at` of `text` could stand for,
@@ -1034,7 +1052,7 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
     let mut line_in_paragraph = 0;
     let mut index = 0;
     let mut emitted_empty_continuation = false;
-    let custom_gaps: Vec<_> =
+    let mut custom_gaps: Vec<_> =
         paragraph.custom_pairs.iter().flatten().map(|pair| pair.map(|pair| CustomGap { change: pair.change, shrink: pair.shrink })).collect();
     loop {
         let pm = if index >= n
@@ -1045,6 +1063,9 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
             paragraph.pm
         };
         paragraph.start_line(index, cx.vertical);
+        if let (Some(shrink), Some(Some(gap))) = (paragraph.limit_first_gap(index, cx.vertical), custom_gaps.get_mut(index)) {
+            gap.shrink = shrink;
+        }
         let placement = PlacementContext {
             para: paragraph.para,
             pr: &paragraph.pr,

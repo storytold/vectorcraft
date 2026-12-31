@@ -177,6 +177,8 @@ pub(crate) struct CustomSpacing {
     /// How far the gap after the glyph also stretches when the line is spread over its CJK gaps.
     pub spread: f64,
     pub start: (f64, f64),
+    /// How much less the gap after the glyph closes on a line that starts with the glyph.
+    pub start_loss: f64,
     pub end: (f64, f64),
     /// What a line ending in a hyphen after the glyph takes off its advance.
     pub hyphen: f64,
@@ -228,6 +230,9 @@ fn candidate_capacity(
         if has_word_space {
             shrink += original.word.1 + original.letter.1;
         }
+    }
+    if range.len() > 1 {
+        shrink -= custom[range.start].start_loss;
     }
     let first = custom[range.start].start;
     let end = if hyphen { (0.0, 0.0) } else { edge.end };

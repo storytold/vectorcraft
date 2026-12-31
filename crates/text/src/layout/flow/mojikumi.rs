@@ -270,20 +270,40 @@ fn keep_advances(pairs: &mut [Option<PairSpacing>], sg: &[SGlyph], vertical: boo
     let mut reserved = 0.0;
     for index in 0..pairs.len() {
         let before = std::mem::take(&mut reserved);
-        let next_change = pairs.get(index + 1).and_then(Option::as_ref).map_or(0.0, |pair| pair.change);
+        let from_mark = mark_room(pairs, sg, index, vertical);
         let (Some(Some(pair)), Some(left)) = (pairs.get_mut(index), sg.get(index)) else { continue };
         let room = (left.adv - before).max(0.0);
         if let (Some(after), Some(mark)) = (pair.before_mark, sg.get(index + 1)) {
             let after = after.min(room);
             pair.before_mark = Some(after);
             let own = leading_space(mark, vertical).min(mark.adv.max(0.0));
-            let mark_room = mark.adv.min(mark.adv - next_change - trailing_space(mark, false, vertical)).max(0.0);
-            pair.shrink = pair.shrink.min(room + own.min(mark_room));
+            pair.shrink = pair.shrink.min(room + from_mark);
             reserved = own.min((pair.shrink - after).max(0.0));
         } else {
             pair.shrink = pair.shrink.min(room);
         }
     }
+}
+
+/// How much of its leading space the mark after gap `index` can give up, whether or not a line ends
+/// after the mark.
+fn mark_room(pairs: &[Option<PairSpacing>], sg: &[SGlyph], index: usize, vertical: bool) -> f64 {
+    let Some(mark) = sg.get(index + 1) else { return 0.0 };
+    let next_change = pairs.get(index + 1).and_then(Option::as_ref).map_or(0.0, |pair| pair.change);
+    let advance = mark.adv.min(mark.adv - next_change - trailing_space(mark, false, vertical)).max(0.0);
+    leading_space(mark, vertical).min(advance)
+}
+
+/// The gap after glyph `index` when that glyph starts a line and has `advance` left there, which can
+/// be less than inside a line: the gap closes no further than that advance and the space it takes
+/// off the mark after it.
+pub(super) fn line_start_gap(pairs: &[Option<PairSpacing>], sg: &[SGlyph], index: usize, advance: f64, vertical: bool) -> Option<PairSpacing> {
+    let mut gap = pairs.get(index).copied().flatten()?;
+    let advance = advance.max(0.0);
+    let from_mark = gap.before_mark.map_or(0.0, |after| (gap.shrink - after).max(0.0).min(mark_room(pairs, sg, index, vertical)));
+    gap.before_mark = gap.before_mark.map(|after| after.min(advance));
+    gap.shrink = gap.shrink.min(advance + from_mark);
+    Some(gap)
 }
 
 /// The logical gap between neighboring drawing clusters, stored on the last glyph of the

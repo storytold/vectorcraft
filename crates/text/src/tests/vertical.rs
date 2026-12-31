@@ -2290,6 +2290,59 @@ fn a_tracked_middle_dot_shares_its_advance_between_the_gaps_beside_it() {
     assert_eq!(rounded_advances(&l), [20.0, 3.0, 11.0, 20.0]);
 }
 
+/// The gap after a middle dot that starts a line closes only as far as the advance that the rule for
+/// the line's start leaves the dot, and the every-line composer breaks the line there.
+#[test]
+fn a_tracked_middle_dot_at_the_start_of_a_justified_line_keeps_its_advance_nonnegative() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let mut set = MojikumiSet::new("Dots".into(), Mojikumi::None);
+    set.set_spacing(MojikumiClass::LineStart, MojikumiClass::MiddleDot, MojikumiSpacing::new(0, 0, 0, 0).unwrap());
+    set.set_spacing(MojikumiClass::MiddleDot, MojikumiClass::OpeningBracket, MojikumiSpacing::new(0, 750, 750, 0).unwrap());
+    let set = std::sync::Arc::new(set);
+    let lay = |rest: &str, measure| {
+        let mut t = full_width_type("・", Mojikumi::None, false, Some(measure));
+        let plain = t.runs[0].style.clone();
+        t.runs[0].style.tracking = -600.0;
+        t.runs.push(TextRun::new(rest, plain));
+        t.para.mojikumi_set = Some(set.clone());
+        t.para.composer = Composer::EveryLine;
+        t.para.justify = Justify::JustifyAll;
+        layout(&db, &t)
+    };
+    // The 8 pt dot has 3 pt at the line's start. The gap after it closes by 13 pt: the 3 pt of the
+    // dot and the 10 pt before the bracket's ink.
+    let l = lay("「二", 30.0);
+    assert_eq!(l.lines.len(), 1);
+    assert_eq!(rounded_advances(&l), [0.0, 10.0, 20.0]);
+    // The same line with one more character is 50 pt at its narrowest.
+    assert_eq!(lay("「二三", 50.0).lines.len(), 1);
+    assert_eq!(lay("「二三", 49.0).lines.len(), 2);
+}
+
+/// A preset that sets an opening bracket flush with the line's start takes no more off the bracket
+/// than the advance that negative tracking leaves it.
+#[test]
+fn a_tracked_bracket_set_flush_at_a_lines_start_has_no_negative_advance() {
+    use vectorcraft_doc::Mojikumi;
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    for vertical_type in [false, true] {
+        for m in [Mojikumi::GyomatsuYakumonoHankaku, Mojikumi::BetaGumi] {
+            let advances = |tracking| {
+                let mut t = full_width_type("「", m, vertical_type, None);
+                let plain = t.runs[0].style.clone();
+                t.runs[0].style.tracking = tracking;
+                t.runs.push(TextRun::new("二", plain));
+                rounded_advances(&layout(&db, &t))
+            };
+            assert_eq!(advances(0.0), [10.0, 20.0], "{m:?} vertical {vertical_type}");
+            assert_eq!(advances(-750.0), [0.0, 20.0], "{m:?} vertical {vertical_type}");
+        }
+    }
+}
+
 /// The gap before a mark that ends a justified line closes only as far as the character before it
 /// and the mark, without the space the line's end takes off it, have advance left.
 #[test]
