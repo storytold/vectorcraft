@@ -68,6 +68,7 @@ pub(super) fn encode_flattening(
     // the pixels it produced.
     let hidden = super::export::HiddenArtwork::Omitted;
     let mut prepared = vec![];
+    let mut flattened = None;
     let mut lost = LostImages::default();
     let mut blends_lost = false;
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
@@ -79,7 +80,9 @@ pub(super) fn encode_flattening(
         (prepared, lost) = (warnings, missed);
         let art = flat.as_ref().unwrap_or(doc);
         blends_lost = writes_blend_loss(art, &rects, kind, &lost);
-        vectorcraft_metafile::export_regions(art, &rects, kind)
+        let out = vectorcraft_metafile::export_regions(art, &rects, kind);
+        flattened = flat;
+        out
     };
     let outs = if trims_inner_lobes() { with_raster_lobe_fallbacks(write) } else { write() }.map_err(|e| bad(C, e))?;
     let mut enc = Encoded::default();
@@ -100,16 +103,23 @@ pub(super) fn encode_flattening(
     let regions: Vec<Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
     // The writer finds only the finished pixels of raster effects.
     lost.note_over(doc, Some(&rects), hidden, true, &mut enc.warnings);
+    lost.note_unturned(doc, Some(&rects), hidden, true, &mut enc.warnings);
+    // A WMF or PICT writes one color for a pattern.
+    if kind != Kind::Emf {
+        lost.omit_pattern_tiles();
+    }
+    lost.note_resolution_over(doc, flattened.as_ref().unwrap_or(doc), Some(&rects), hidden, true, &mut enc.warnings);
     // Only an EMF clips the art to its artboard; a WMF or PICT writes it whole, past the edge too.
     if kind == Kind::Emf {
         enc.warnings.extend(crate::cmd::fonts::export_type_warnings(doc, &doc.layers, Some(&regions)));
     } else {
-        enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+        enc.warnings.extend(crate::cmd::fonts::whole_art_warnings(doc, &doc.layers, Some(&regions)));
     }
     enc.add_warnings(prepared);
     enc.add_warnings(blends_lost.then_some(BLENDS_LOST));
     enc.metafile_changes_look |= blends_lost;
     enc.areas = Some(regions);
+    enc.held = super::HeldArt { hidden, masks: false, tiles: kind == Kind::Emf, non_printing: true };
     Ok(enc)
 }
 

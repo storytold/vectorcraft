@@ -173,6 +173,24 @@ fn smooth_net(rows: usize, cols: usize, points: &[Point], r: usize, c: usize) ->
     transposed(&down.map(|col| col.map(Vec2::to_point)))
 }
 
+/// The grid `points` of `rows` by `cols` patches, and the ranges `us` and `vs` of it to measure. One patch
+/// between two sides runs straight, so the grid is cut to the range there, which is then all of it. Cut
+/// as a cubic curve ([`curve_piece`]), a straight line loses digits far past its ends.
+fn cut_straight(rows: usize, cols: usize, points: &[Point], mut us: [f64; 2], mut vs: [f64; 2]) -> (Vec<Point>, [f64; 2], [f64; 2]) {
+    const WHOLE: [f64; 2] = [0.0, 1.0];
+    let mut points = points.to_vec();
+    if cols == 1 && us != WHOLE {
+        points = points.as_chunks().0.iter().flat_map(|[a, b]: &[Point; 2]| us.map(|u| a.lerp(*b, u))).collect();
+        us = WHOLE;
+    }
+    if rows == 1 && vs != WHOLE {
+        let (top, bottom) = points.split_at(cols + 1);
+        points = vs.into_iter().flat_map(|v| top.iter().zip(bottom).map(move |(a, b)| a.lerp(*b, v))).collect();
+        vs = WHOLE;
+    }
+    (points, us, vs)
+}
+
 /// A top object's patch over a rectangle of the (u, v) plane, by the points of its sides at every
 /// place across (`us`) and down (`vs`) where one of them has a point. The sides run straight
 /// between those places.
@@ -314,7 +332,8 @@ pub(in crate::live) fn surface_extent(kind: &EnvelopeKind, src: Rect, frame: Aff
             if across == 0 || down == 0 || grid_len(*rows, *cols) != Some(points.len()) {
                 return None;
             }
-            patches_extent(down, across, us, vs, |r, c| smooth_net(down, across, points, r, c))
+            let (points, us, vs) = cut_straight(down, across, points, us, vs);
+            patches_extent(down, across, us, vs, |r, c| smooth_net(down, across, &points, r, c))
         }
         EnvelopeKind::TopObject { path, corners, axes } => {
             let sides = Sides::new(&Coons::from_top_object_in(path, *corners, axes.and_then(CornerAxes::frame))?, us, vs);
@@ -374,6 +393,32 @@ mod tests {
             assert_close(what, &kind, [0.0, 1.0], [0.0, 1.0], 0.02);
             assert_close(what, &kind, [-0.3, 0.45], [0.7, 1.4], 0.05);
         }
+    }
+
+    /// A mesh of one patch has straight sides, so far past them its surface and the box round it are as
+    /// exact as the corners. The patch leans and narrows. A mesh with one patch one way and more the
+    /// other way is held as closely as its curved side allows.
+    #[test]
+    fn a_straight_patch_is_measured_exactly_far_past_its_sides() {
+        let corners = [Point::new(-65.3, -231.7), Point::new(-45.1, -229.9), Point::new(-64.2, -211.3), Point::new(-46.7, -212.1)];
+        let (us, vs) = ([10.5, 15.5], [15.5, 17.5]);
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points: corners.to_vec(), handles: vec![] };
+        let on_lines = |u: f64, v: f64| corners[0].lerp(corners[1], u).lerp(corners[2].lerp(corners[3], u), v);
+        let surface = surface_of(&kind, Rect::ZERO, Affine::IDENTITY);
+        let far = us.map(|u| vs.map(|v| (surface(u, v), on_lines(u, v))));
+        for (got, want) in far.into_iter().flatten() {
+            assert!(got.distance(want) < 1e-9, "{got:?}, not {want:?}");
+        }
+        let want = box_of(us.into_iter().flat_map(|u| vs.map(|v| on_lines(u, v))));
+        let got = surface_extent(&kind, Rect::ZERO, Affine::IDENTITY, us, vs).unwrap();
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-9), "{got:?}, not {want:?}");
+
+        let points = uneven_grid();
+        let column = EnvelopeKind::Mesh { rows: 5, cols: 1, points: points.clone(), handles: vec![] };
+        let row = EnvelopeKind::Mesh { rows: 1, cols: 5, points, handles: vec![] };
+        assert_close("a column", &column, [1.5, 3.0], [0.2, 1.1], 0.05);
+        assert_close("a row", &row, [0.2, 1.1], [-2.0, -0.5], 0.05);
     }
 
     /// A top object with curved and jagged sides is held on its patch and past it.

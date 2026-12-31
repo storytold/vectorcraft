@@ -106,7 +106,11 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 ),
                 session.documents().iter().map(|doc| doc.uid).collect::<Vec<_>>(),
                 file_capabilities(app),
-                (prefs.export_for_screens_extended, vectorcraft_render::effects::stroke::trim_key()),
+                (
+                    prefs.export_for_screens_extended,
+                    vectorcraft_render::effects::stroke::trim_key(),
+                    vectorcraft_ui_dialogs::panels::asset_export::thumb_drops(),
+                ),
             ),
         ),
         "attributes" => generation(ctx, id, (ui.attributes_panel.clone(), session.recent_urls.clone())),

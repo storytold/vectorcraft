@@ -162,13 +162,18 @@ fn option_json(key: &str, x: f64) -> Value {
 }
 
 /// `shape.flare`'s params for a flare at `c` drawn with the Flare Tool Options `o` (as the tool
-/// reports them, [`Tool::options`]): with Rays or Rings off it has none. Its rays and its rings'
+/// reports them, [`Tool::options`]): with Rays or Rings off it has none, and a diameter below 1 pt is
+/// 1 pt, the least the command takes. Its rays and its rings'
 /// direction are turned by General › Constrain Angle `constrain` (degrees counter-clockwise); at 0°
 /// and whole turns they are the options' as they are, without a `rotation`.
 pub fn flare_params(o: &Value, c: Point, constrain: f64) -> Value {
     let mut v = json!({ "cx": c.x, "cy": c.y });
     for (key, default, ..) in FLARE_OPTIONS {
         v[key] = o.get(key).cloned().unwrap_or_else(|| option_json(key, default));
+    }
+    // The option goes down to 0, and a flare is at least 1 pt across.
+    if v["diameter"].as_f64().is_some_and(|d| d < 1.0) {
+        v["diameter"] = json!(1.0);
     }
     for (on, key) in [("raysOn", "rays"), ("ringsOn", "rings")] {
         if o.get(on).and_then(Value::as_bool) == Some(false) {
@@ -1019,6 +1024,9 @@ mod tests {
         assert_eq!(p["longest"].as_f64(), Some(300.0));
         t.set_option("raysOn", &json!(false));
         assert_eq!(t.params(Point::ZERO, 1.0, None)["rays"].as_u64(), Some(0));
+        // A flare placed with a diameter option of 0 is 1 pt across.
+        t.set_option("diameter", &json!(0));
+        assert_eq!(flare_params(&t.options(), Point::ZERO, 0.0)["diameter"].as_f64(), Some(1.0));
     }
 
     /// The last `shape.flare` preview of `a`.

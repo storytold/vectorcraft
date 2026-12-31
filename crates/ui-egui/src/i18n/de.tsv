@@ -811,6 +811,12 @@ font-technology	Variable	Variabel
 	Edit Path	Pfad bearbeiten
 	Mask	Maske
 	Crop Marks	Schnittmarken
+page-box	Art	Grafik
+page-box	Bleed	Anschnitt
+page-box	Bounding Box	Begrenzungsrahmen
+page-box	Crop	Zuschnitt
+page-box	Media	Medien
+page-box	Trim	Endformat
 	Crop To	Beschneiden auf
 	Crystallize Tool	Kristallisieren-Werkzeug
 	CSS Properties	CSS-Eigenschaften
@@ -9739,7 +9745,7 @@ breakText	Glyphs	Glyphen
 @msg	give a pattern name or select an object painted with a pattern	geben Sie einen Musternamen an, oder wählen Sie ein mit einem Muster gefärbtes Objekt aus
 @msg	give at least one of clip, invert, disabled, linked	geben Sie mindestens eines von clip, invert, disabled, linked an
 @msg	give color, none, swatch or gradient	geben Sie color, none, swatch oder gradient an
-@msg	give color, none, swatch, gradient or opacity	geben Sie color, none, swatch, gradient oder opacity an
+@msg	give color, none, swatch, gradient, pattern or opacity	geben Sie color, none, swatch, gradient, pattern oder opacity an
 @msg	give dataBase64	geben Sie dataBase64 an
 @msg	give either at (a click) or area (a path drawn around the overlaps)	geben Sie entweder at (einen Klick) oder area (einen um die Überlappungen gezeichneten Pfad) an
 @msg	give formats or a preset, not both	geben Sie formats oder eine Vorgabe an, nicht beides

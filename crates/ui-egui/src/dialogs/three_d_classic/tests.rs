@@ -188,8 +188,11 @@ fn map_offsets_keep_the_points_a_document_unit_converts_to() {
     assert_eq!(set_map_value(&mut fields, "mapY", json!(-ten_mm)), Ok(()));
     let stored = maps_of(&fields).into_iter().find(|m| m.surface == 1).map(|m| (m.x, m.y));
     assert_eq!(stored, Some((ten_mm, -ten_mm)), "the typed offset is stored unrounded");
-    assert_eq!(set_map_value(&mut fields, "mapX", json!(GRAPHIC_MAX_OFFSET * 2.0)), Ok(()));
-    assert_eq!(maps_of(&fields).first().map(|m| m.x), Some(GRAPHIC_MAX_OFFSET), "the offset still keeps to its bounds");
+    let refusal = set_map_value(&mut fields, "mapX", json!(GRAPHIC_MAX_OFFSET * 2.0)).unwrap_err();
+    assert!(refusal.contains(&format!("to {GRAPHIC_MAX_OFFSET}")), "{refusal}");
+    assert_eq!(maps_of(&fields).first().map(|m| m.x), Some(ten_mm), "a refused offset leaves the map as it was");
+    assert_eq!(set_map_value(&mut fields, "mapX", json!(GRAPHIC_MAX_OFFSET + 1e-9)), Ok(()), "the end converted from another unit");
+    assert_eq!(maps_of(&fields).first().map(|m| m.x), Some(GRAPHIC_MAX_OFFSET), "the offset keeps to its bounds");
 
     // A frame without a box edit leaves those numbers as they are.
     let rect = art_rect((20.0, 10.0));

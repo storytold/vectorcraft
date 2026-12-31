@@ -38,8 +38,10 @@ use craft::ui::text::{HexField, NumberField};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Model};
 use vectorcraft_color::gradient::{MIDPOINT_RANGE, TintSource};
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::inks::{SpotInks, shown_gradient_paint};
+use vectorcraft_engine::cmd::color_is_finite;
 
 use super::color_context::ColorContext;
 use super::host::{HeldOptions, open_held_with, preview_canvas};
@@ -216,6 +218,28 @@ pub(super) fn set_color(fields: &mut DialogFields, c: Color) {
     fields.set("color", FieldValue::Json(json!(c)));
 }
 
+/// Sets the color row from outside it: `color` as a hex code or a color object, `hex` as a hex code the row's next
+/// draw takes as typed in Hex Color, or `hsb` as hue, saturation and brightness in degrees and percent. `null` clears
+/// `hex` and `hsb`. A hex code with an alpha part is refused, as `swatch.edit` refuses it.
+fn set_color_field(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if value.is_null() && key != "color" {
+        fields.remove(key);
+        return Ok(());
+    }
+    let reads = match (key, &value) {
+        ("color" | "hex", Value::String(hex)) => !hex_with_alpha(hex) && Color::from_hex(hex).is_some(),
+        ("color", _) => serde_json::from_value::<Color>(value.clone()).is_ok_and(|color| color_is_finite(&color)),
+        ("hsb", _) => serde_json::from_value::<[f32; 3]>(value.clone())
+            .is_ok_and(|hsb| hsb.iter().zip([360.0, 100.0, 100.0]).all(|(v, max)| (0.0..=max).contains(v))),
+        _ => false,
+    };
+    if !reads {
+        return Err(FieldRefusal::Rejects(&value).message(key));
+    }
+    fields.set(key, FieldValue::Json(value));
+    Ok(())
+}
+
 fn is_spot(fields: &DialogFields) -> bool {
     fields.text("type") == Some("spot")
 }
@@ -315,7 +339,8 @@ pub(super) fn colour_rows(gamut: Gamut<'static>) -> Vec<Param> {
         Param::custom("color", tl!("Color").to_owned(), move |ui, fields, context| {
             cms::with_active(profiles.clone(), || edit_colour(ui, fields, &gamut, context))
         })
-        .companions(["hex", "hsb"]),
+        .companions(["hex", "hsb"])
+        .on_set(set_color_field),
     ]
 }
 
@@ -1811,7 +1836,16 @@ mod tests {
                     assert_eq!(draft.to_rgba8(1.0)[..3], [0x33, 0x66, 0x99], "{owner}, new={new}");
                 });
                 assert_eq!(cms::active().settings().rgb, other, "drawing the row restores the active profiles");
-                host.with(|h| h.set_json_field(&ctx, id, "hex", json!("invalid"))).unwrap();
+                for (field, value) in [
+                    ("hex", json!("invalid")),
+                    ("hex", json!("#ff000080")),
+                    ("color", json!("invalid")),
+                    ("color", json!("ff000080")),
+                    ("color", json!(null)),
+                    ("hsb", json!([400, 0, 0])),
+                ] {
+                    assert!(host.with(|h| h.set_json_field(&ctx, id, field, value)).is_err(), "{field}");
+                }
                 crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
                 assert_eq!(with_dialog(&app, id, |d| color_of(d.fields())), Some(draft), "invalid hex keeps the draft");
                 host.with(|h| h.confirm_by_id(&ctx, id));

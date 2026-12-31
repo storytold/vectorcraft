@@ -9,7 +9,7 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
-use craft_geom::{Point, Vec2};
+use craft_geom::{Affine, Point, Vec2};
 
 use super::brushstrokes::MARGIN;
 use super::patches::{Canvas, FAINT};
@@ -153,6 +153,14 @@ impl Art {
             from.iter().map(of).collect()
         });
         Some(art)
+    }
+
+    /// Lay out what is drawn from here on in `space` as `turn` carries it ([`PixelSpace::carried`]). The
+    /// object's bounds and its surface lie along the page's axes, so they are read before.
+    fn carry(&mut self, space: &PixelSpace, turn: Affine) {
+        if let Some(place) = Place::new(&space.carried(turn), self.w, self.h) {
+            self.place = place;
+        }
     }
 
     /// Whether the colors are the black ink of a CMYK object. Shading that darkens goes in its other
@@ -436,8 +444,9 @@ pub(super) fn soft_summed(boxes: [usize; 3], len: usize) -> impl FnMut(&mut [f32
 /// drag its colors, so marks narrower than they are long break up into hatching. They cover its
 /// busy areas and the dark side of its edges, over a band that widens with `width` (1..24), and
 /// leave paper on colors that are lighter than those around them. Its flat areas stay paper, `paper`
-/// (0..50) from black to white. `pressure` (0..15) is how much paper the lines hide.
-pub(super) fn colored_pencil(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, width: f64, pressure: f64, paper: f64) {
+/// (0..50) from black to white. `pressure` (0..15) is how much paper the lines hide. `turn` turns
+/// the lines.
+pub(super) fn colored_pencil(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, (width, pressure, paper): (f64, f64, f64), turn: Affine) {
     if ![width, pressure, paper].iter().all(|v| v.is_finite()) {
         return;
     }
@@ -462,6 +471,7 @@ pub(super) fn colored_pencil(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
     for (k, _) in uncovered(px, &art.place, space).filter(|(_, continued)| continued.is_none()) {
         beside[k] = 255.0;
     }
+    art.carry(space, turn);
     let len = w * h;
     // How much of the lines the paper shows through.
     let mut bare = Plane::new();
@@ -839,8 +849,17 @@ pub(super) fn rough_pastels_reach(length: f64) -> f64 {
 /// Rough Pastels: the object under strokes that drag its colors up to the right, farther for a
 /// higher `length` (0..40). The `surface` breaks them up: its raised parts keep the object's own
 /// colors. A higher `detail` (1..20) makes each stroke stand out more from those beside it. The
-/// white of the paper within the object's bounds is dragged in as well. Coverage is kept.
-pub(super) fn rough_pastels(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, length: f64, detail: f64, surface: &Surface) {
+/// white of the paper within the object's bounds is dragged in as well. `turn` turns the strokes and
+/// not the surface. Coverage is kept.
+pub(super) fn rough_pastels(
+    px: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    space: &PixelSpace,
+    (length, detail): (f64, f64),
+    turn: Affine,
+    surface: &Surface,
+) {
     if ![length, detail].iter().all(|v| v.is_finite()) || !surface.usable() {
         return;
     }
@@ -858,6 +877,7 @@ pub(super) fn rough_pastels(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixe
     // where the surface is steep.
     let deep = 0.15 * surface.relief.clamp(0.0, 50.0) as f32;
     let strokes: Plane = surface.shades(&art.place).into_iter().map(|shade| (0.4 - deep * shade).clamp(0.0, 1.0)).collect();
+    art.carry(space, turn);
     // Pastel has more contrast than the art, around a middle gray that keeps its tone. Black ink gets
     // none: with the other inks' it would count twice.
     let (contrast, middle) = (if art.black_ink() { 1.0 } else { 1.4 }, 113.0);

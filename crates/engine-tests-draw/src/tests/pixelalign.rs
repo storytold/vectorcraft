@@ -1871,6 +1871,37 @@ fn mask_art_in_a_pixel_aligned_symbol_snaps() {
     assert!(whole(&pts), "{pts:?}");
 }
 
+/// A linked mask stays shared when pixel alignment snaps both paths the same way.
+#[test]
+fn symbol_options_keeps_a_shared_linked_mask_when_paths_snap_together() {
+    use std::sync::Arc;
+
+    let mut s = new_doc();
+    let square = "M10 20 L20.5 20 L20.5 30.5 L10 30.5 Z";
+    let a = path(&mut s, square, 2.0);
+    let b = path(&mut s, square, 2.0);
+    s.execute("symbol.new", &json!({"name": "Px", "ids": [a, b]})).unwrap();
+    let m = path(&mut s, "M12 22 L18 22 L18 28 L12 28 Z", 2.0);
+    let before = {
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mask = vectorcraft_doc::OpacityMask::new((*d.remove(NodeId(m)).unwrap()).clone(), true);
+        let art = Arc::make_mut(&mut d.symbols.iter_mut().find(|sym| sym.name == "Px").unwrap().art);
+        let children = art.children_mut().unwrap();
+        for child in children.iter_mut() {
+            Arc::make_mut(child).extras_mut().mask = Some(Box::new(mask.clone()));
+        }
+        children[0].geometric_bounds()
+    };
+
+    s.execute("symbol.options", &json!({"name": "Px", "alignToPixelGrid": true})).unwrap();
+
+    let d = &s.doc().unwrap().doc;
+    let children = d.symbols.iter().find(|sym| sym.name == "Px").unwrap().art.children().unwrap();
+    assert_ne!(children[0].geometric_bounds(), before);
+    let [a, b] = [0, 1].map(|i| &children[i].extras().mask.as_ref().unwrap().art);
+    assert!(Arc::ptr_eq(a, b));
+}
+
 /// A path in the art of an unlinked opacity mask in a pixel-aligned symbol's art snaps as the mask
 /// is drawn at the symbol's natural size.
 #[test]
@@ -1975,6 +2006,72 @@ fn an_instance_in_an_opacity_mask_snaps_with_its_symbol() {
     assert!(moved["warning"].is_string(), "{moved}");
     let resized = s.execute("object.setBounds", &json!({"basis": "page", "width": 160, "proportional": true})).unwrap();
     assert!(resized.get("warning").is_none(), "{resized}");
+}
+
+/// Objects that share an opacity mask share it with its instance snapped to whole points.
+#[test]
+fn objects_go_on_sharing_an_opacity_mask_whose_instance_snaps() {
+    let mut s = new_doc();
+    path(&mut s, "M10.3 20.6 L40.7 20.6 L40.7 30.3 L10.3 30.3 Z", 2.0);
+    s.execute("symbol.new", &json!({"name": "Px"})).unwrap();
+    let shown = s.execute("symbol.place", &json!({"name": "Px", "x": 100.3, "y": 200.7})).unwrap()["id"].as_u64().unwrap();
+    let ids = [80, 90].map(|x| path(&mut s, &format!("M{x} 180 L160 180 L160 240 L{x} 240 Z"), 1.0));
+    {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let art = (*d.remove(NodeId(shown)).unwrap()).clone();
+        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        for id in ids {
+            d.node_mut(NodeId(id)).unwrap().extras_mut().mask = Some(Box::new(mask.clone()));
+        }
+    }
+    s.execute("symbol.options", &json!({"name": "Px", "alignToPixelGrid": true})).unwrap();
+    let art = |id| s.doc().unwrap().doc.node(NodeId(id)).unwrap().extras().mask.clone().unwrap().art;
+    let [a, b] = ids.map(art);
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+    let NodeKind::SymbolInstance { xf, .. } = &a.kind else { panic!("the mask art is not the instance") };
+    let [.., e, f] = xf.as_coeffs();
+    assert!(whole(&[(e, f)]), "{e} {f}");
+}
+
+/// Paths that share a linked opacity mask go on sharing it when Align to Pixel Grid, or an edit of
+/// their strokes after it, snaps them the same way.
+#[test]
+fn paths_go_on_sharing_an_opacity_mask_that_follows_their_snap() {
+    use std::sync::Arc;
+
+    let mask_art = |s: &Session, id: u64| s.doc().unwrap().doc.node(NodeId(id)).unwrap().extras().mask.clone().unwrap().art;
+    // Each edit gives a 3 point stroke an even weight or removes it, so the edges go from half points to whole ones.
+    for (command, params) in [
+        ("stroke.set", json!({"weight": 2})),
+        ("stroke.weightDown", json!({})),
+        ("paint.setStroke", json!({"none": true})),
+        ("appearance.clear", json!({})),
+        ("appearance.removeItem", json!({"index": 1})),
+        ("appearance.setItem", json!({"index": 1, "weight": 2})),
+        ("appearance.copyFrom", json!({})),
+    ] {
+        let mut s = new_doc();
+        let source = path(&mut s, "M200 200 L220 200 L220 220 L200 220 Z", 2.0);
+        let ids = [0, 1].map(|_| path(&mut s, "M10 20 L20.5 20 L20.5 30.5 L10 30.5 Z", 3.0));
+        let art = path(&mut s, "M12 22 L18 22 L18 28 L12 28 Z", 2.0);
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mask = vectorcraft_doc::OpacityMask::new((*d.remove(NodeId(art)).unwrap()).clone(), true);
+        for id in ids {
+            d.node_mut(NodeId(id)).unwrap().extras_mut().mask = Some(Box::new(mask.clone()));
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+
+        s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+        let [a, b] = ids.map(|id| mask_art(&s, id));
+        assert!(Arc::ptr_eq(&a, &b), "aligned");
+        assert_ne!(a.geometric_bounds(), mask.art.geometric_bounds(), "aligned");
+
+        let params = if command == "appearance.copyFrom" { json!({"source": source, "ids": ids}) } else { params };
+        s.execute(command, &params).unwrap();
+        let [after, other] = ids.map(|id| mask_art(&s, id));
+        assert!(Arc::ptr_eq(&after, &other), "{command}");
+        assert_ne!(after.geometric_bounds(), a.geometric_bounds(), "{command}");
+    }
 }
 
 /// An instance snapped to whole points takes the art of its linked opacity mask along by the same

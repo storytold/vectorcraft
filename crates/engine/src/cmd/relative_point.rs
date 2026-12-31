@@ -85,7 +85,7 @@ impl RelativePoint {
     }
 
     /// The page point at this place of `ids`, for a place from [`RelativePoint::of_outline`].
-    pub(crate) fn in_outline(self, s: &Session, ids: &[NodeId]) -> Option<Point> {
+    fn in_outline(self, s: &Session, ids: &[NodeId]) -> Option<Point> {
         let outline = outline_box(s, ids)?;
         self.resolve(Boxes { shown: outline, outline })
     }
@@ -113,11 +113,25 @@ impl RelativePoint {
         self.part.iter().chain(&self.points).all(|v| v.abs() <= NO_SIZE)
     }
 
-    /// The `originRel` param: `[rx, ry]` in parts of the box's width and height, or
+    /// The `originRel` param of a transform: `[rx, ry]` in parts of the box's width and height, or
     /// `[rx, ry, dx, dy]` with the distances in points along an axis without a size.
     pub(crate) fn to_param(self) -> Value {
+        if self.points == [0.0; 2] { json!(self.part) } else { self.to_effect_param() }
+    }
+
+    /// The `originRel` param of an SVG filter: always `[rx, ry, dx, dy]`, since
+    /// [`RelativePoint::for_effect`] measures two numbers in another box.
+    pub(crate) fn to_effect_param(self) -> Value {
         let ([rx, ry], [dx, dy]) = (self.part, self.points);
-        if dx == 0.0 && dy == 0.0 { json!([rx, ry]) } else { json!([rx, ry, dx, dy]) }
+        json!([rx, ry, dx, dy])
+    }
+
+    /// The page point that the `originRel` param of an SVG filter gives on `ids`: beside their outline
+    /// for the four numbers recorded now, and in the box that the Transform panel measures for the two
+    /// that earlier versions saved.
+    pub(crate) fn for_effect(s: &Session, ids: &[NodeId], param: &Value) -> Option<Point> {
+        let place = Self::from_param(param)?;
+        if param.as_array()?.len() == 2 { place.in_objects(s, ids) } else { place.in_outline(s, ids) }
     }
 
     /// The place that an `originRel` param gives ([`RelativePoint::to_param`]), or `None` when it is

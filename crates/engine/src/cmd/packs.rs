@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Install Language Pack",
             [],
             None,
-            "{locale: language tag (a pack's locale from proof.packs, like nl or pt-br)} downloads the pack, checks its sha256 and installs it; spelling in that language uses it at once, in every open document, and so does hyphenation when the pack has patterns that the language reads (see hyphenation in proof.packs). Needs downloading on, which only the person using a Craft app can turn on. Refused under automation roots (the store is outside them). Opens nothing. In the desktop app it runs in the background → {locale, started: true}: follow it with proof.packs (installing, then installed or errors); elsewhere it keeps typing in progress as its own undo step and returns once installed → {locale, installed: true, warning?: string (the selected characters moved within their thread to where they cannot be selected, so nothing is selected)}",
+            "{locale: language tag (a pack's locale from proof.packs, like nl or pt-br)} downloads the pack, checks its sha256 and installs it; spelling in that language uses it at once, in every open document, and so does hyphenation when the pack has patterns that the language reads (see hyphenation in proof.packs). Needs downloading on, which only the person using a Craft app can turn on. Refused under automation roots (the store is outside them). Opens nothing. In the desktop app it runs in the background → {locale, started: true}: follow it with proof.packs (installing, then installed or errors); elsewhere it keeps typing in progress as its own undo step and returns once installed → {locale, installed: true, warning?, warningDetails? (as text.rescanFonts reports)}",
             always,
             install
         ),
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Language Pack",
             [],
             None,
-            "{locale} removes the installed pack (not while it installs; refused under automation roots); that language is no longer checked or hyphenated with it, and typing in progress is kept as its own undo step first → {locale, installed: false, warning?: string (as in proof.installPack)}",
+            "{locale} removes the installed pack (not while it installs; refused under automation roots); that language is no longer checked or hyphenated with it, and typing in progress is kept as its own undo step first → {locale, installed: false, warning?, warningDetails? (as in proof.installPack)}",
             always,
             remove
         ),
@@ -129,11 +129,9 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `reply` of a command that changed the packs, once every open document's type is laid out with
-/// them: with a warning when the selected text `before` was lost.
+/// them, with the warnings of [`super::fonts::measure_again`], which keeps the selected text `before`.
 fn laid_out_again(s: &mut Session, before: Option<(NodeId, usize, usize)>, mut reply: Value) -> Value {
-    if super::fonts::measure_again(s, before) {
-        reply["warning"] = json!(super::FONT_REFLOW_SELECTION_WARNING);
-    }
+    super::fonts::include_reflow_warnings(&mut reply, &super::fonts::measure_again(s, before));
     reply
 }
 

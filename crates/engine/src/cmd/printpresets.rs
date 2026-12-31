@@ -95,7 +95,7 @@ pub fn changes(set: &PrintSettings, base: &PrintSettings) -> Vec<Value> {
 impl Session {
     /// Every print preset: [Default], then the saved ones.
     pub fn print_presets(&self) -> Vec<PrintPreset> {
-        let mut v = vec![PrintPreset { name: DEFAULT_PRESET.into(), settings: PrintSettings::default() }];
+        let mut v = vec![PrintPreset { name: DEFAULT_PRESET.into(), settings: self.default_print_settings() }];
         v.extend(self.prefs.print_presets.iter().cloned());
         v
     }
@@ -103,7 +103,7 @@ impl Session {
     /// The settings of the print preset `name` ([Default] or a saved one, any case).
     pub fn print_preset_settings(&self, name: &str) -> Option<PrintSettings> {
         if is_default(name) {
-            return Some(PrintSettings::default());
+            return Some(self.default_print_settings());
         }
         self.print_saved_index(name).and_then(|i| self.prefs.print_presets.get(i)).map(|p| p.settings.clone())
     }
@@ -124,13 +124,14 @@ impl Session {
     }
 }
 
-fn row(p: PrintPreset, built_in: bool) -> Value {
-    let changed = changes(&p.settings, &PrintSettings::default());
+fn row(p: PrintPreset, built_in: bool, default: &PrintSettings) -> Value {
+    let changed = changes(&p.settings, default);
     json!({ "name": p.name, "builtIn": built_in, "settings": p.settings, "changed": changed })
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
-    let rows: Vec<Value> = s.print_presets().into_iter().enumerate().map(|(i, p)| row(p, i == 0)).collect();
+    let default = s.default_print_settings();
+    let rows: Vec<Value> = s.print_presets().into_iter().enumerate().map(|(i, p)| row(p, i == 0, &default)).collect();
     Ok(json!({ "presets": rows }))
 }
 
@@ -149,7 +150,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     // A saved preset changes from its own settings unless `preset` says where to start.
     let base = match super::recorded_text(p, "preset", C)? {
         Some(b) => s.print_preset_settings(b).ok_or_else(|| bad(C, format!("no print preset named `{b}` (see print.presets.list)")))?,
-        None => saved.as_ref().map(|old| old.settings.clone()).unwrap_or_default(),
+        None => saved.as_ref().map_or_else(|| s.default_print_settings(), |old| old.settings.clone()),
     };
     let base = serde_json::to_value(base).map_err(|e| EngineError::Other(e.to_string()))?;
     let settings = settings_over(C, base, p)?;

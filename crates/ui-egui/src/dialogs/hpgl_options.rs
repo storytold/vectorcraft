@@ -17,7 +17,7 @@ use craft::theme::{Rgba, Srgba};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Radio, RadioGroup, Swatch};
 use craft::ui::contract::{Bind, Politeness, Props as _, Scroll, Show as _, ShowContainer as _};
-use craft::ui::dialog::DialogId;
+use craft::ui::dialog::{DialogId, FieldRefusal};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -26,6 +26,7 @@ use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
 use vectorcraft_cad::hpgl::write::MAX_PENS;
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_ui_dialogs::drawing_options::{hpgl_defaults, hpgl_rows};
 
 use super::export_host::{self, After, Export, Open};
@@ -147,7 +148,24 @@ fn pens_param() -> Param {
         shown.output
     })
     .companions([SET_ASIDE, PEN_ERROR])
+    .on_set(set_pens)
     .full_width()
+}
+
+/// Sets the pens from outside the row: `null` for One Pen per Color, or the pen table as [`MAX_PENS`] `"#rrggbb"`
+/// colors at most. The row's other fields are its own.
+fn set_pens(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if key != "pens" {
+        return Err(FieldRefusal::ReadOnly.message(key));
+    }
+    let hex = |digits: &str| digits.len() == 6 && digits.bytes().all(|c| c.is_ascii_hexdigit());
+    let color = |pen: &Value| pen.as_str().and_then(|pen| pen.strip_prefix('#')).is_some_and(hex);
+    let table = value.as_array().is_some_and(|pens| (1..=MAX_PENS).contains(&pens.len()) && pens.iter().all(color));
+    if !table && !value.is_null() {
+        return Err(format!("{}: it takes null or a list of 1 to {MAX_PENS} #rrggbb colors", FieldRefusal::Rejects(&value).message(key)));
+    }
+    fields.set(key, FieldValue::Json(value));
+    Ok(())
 }
 
 /// What the pens rows asked for in one run.
@@ -275,7 +293,7 @@ pub(super) fn pen_ask(app: &mut VectorcraftApp, id: DialogId, selection: bool) {
 pub(super) fn automatic_pens(app: &VectorcraftApp, fields: &DialogFields, selection: bool) -> Result<Vec<String>, String> {
     let st = app.session.active().ok_or("no document")?;
     let (doc, params) = source(st, fields, selection)?;
-    fileio::hpgl::automatic_pens(&doc, &params)
+    fileio::hpgl::automatic_pens(&doc, &params, LinkBase::of(st))
 }
 
 /// The document an export from a dialog holding `fields` writes and the export params it reads, as
@@ -358,7 +376,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     let st = app.session.active().ok_or("no document")?;
     // A bad option or artboard choice, nothing selected, or no art to export keeps the dialog open.
     let (source, checked) = source(st, fields, open.selection)?;
-    fileio::hpgl::check(&source, &checked)?;
+    fileio::hpgl::check(&source, &checked, LinkBase::of(st))?;
     let remembered = Value::Object(map.into_iter().filter(|(k, _)| !PER_EXPORT.contains(&k.as_str())).collect());
     let exported = super::export_as::exported(open.selection, params);
     let f = fileio::format("hpgl").ok_or("no HP-GL encoder")?;

@@ -24,7 +24,7 @@ fn artboard_range_follows_its_artboard_switch() {
     ] {
         let mut h = window();
         match format {
-            "png" => crate::dialogs::open_export_as(h.state_mut(), Some(format), &json!({})),
+            "png" => crate::dialogs::open_export_as(h.state_mut(), Some(format), &json!({})).unwrap(),
             "svg" => svg_options::open(h.state_mut(), svg_options::Mode::Export, Some("/tmp/out.svg")),
             _ => {
                 save_options::open(h.state_mut(), "file.saveAs", fileio::format(format).unwrap(), "/tmp/out", false);

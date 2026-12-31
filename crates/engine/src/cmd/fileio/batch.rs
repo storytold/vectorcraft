@@ -209,8 +209,11 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     }
     let mut cmds = p.get("commands").and_then(Value::as_array).ok_or_else(|| bad("command.batch", "missing commands"))?.clone();
     let label = crate::cmd::recorded_text(p, "label", "command.batch")?.unwrap_or("Batch").to_string();
-    // The active artboard the app passes, for the steps that act on it.
-    let artboard = p.get("artboard").and_then(Value::as_u64);
+    // The active artboard the app passes, for the steps that act on it. A null counts as left out, as with `discard`.
+    let artboard = match p.get("artboard") {
+        None | Some(Value::Null) => None,
+        Some(_) => crate::cmd::recorded_index(p, "artboard", "command.batch")?.map(|n| n as u64),
+    };
     // `fileAccess: false` runs the steps with no file access, as a panel plug-in's answer runs. The
     // journal entry keeps it, so a replay skips the same files.
     let (no_files, require_save_path) = execution_options(p)?;
@@ -428,7 +431,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     }
     if s.previewing || keep_shape_selection {
         // The preview or shape trail records the resolved steps in its own journal entry.
-        s.batch_origins = live_steps.map(|live| live.origins).unwrap_or_default();
+        s.step_origins = live_steps.map(|live| live.origins).unwrap_or_default();
         s.note_journal("commands", Value::Array(cmds));
     } else {
         // The batch journals itself, whichever document it ends in.
@@ -444,16 +447,19 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry.clone()));
-        s.note_entry_art(&crate::action_art::next_ids(&start), s.journal.len() - 1);
-        let live = if let Some(steps) = live_steps {
+        let art_before = crate::action_art::next_ids(&start);
+        s.note_entry_art(&art_before, s.journal.len() - 1);
+        let live = if let Some(LiveSteps { commands, made, .. }) = live_steps {
             let mut e = entry;
             if let Some(o) = e.as_object_mut() {
-                o.insert("commands".into(), Value::Array(steps.commands));
+                o.insert("commands".into(), Value::Array(commands));
             }
             let stroke_before = s.active().and_then(|st| start.iter().find(|before| before.uid == st.uid)).and_then(|before| {
                 crate::cmd::actionstudio::StrokeSelectionSnapshot::capture(before, &before.doc, &before.selection, "command.batch")
             });
-            s.record_action_studio_after("command.batch", &e, Vec::new(), stroke_before, None)
+            // Its steps already hold their origins.
+            s.step_origins.clear();
+            s.record_action_studio_after("command.batch", &e, stroke_before, None, &art_before, made)
         } else {
             None
         };
@@ -795,6 +801,14 @@ fn name_artboards(s: &Session, id: &str, params: &mut Value, artboard: Option<u6
     fit_unnamed
 }
 
+/// The steps of a batch as the Action Studio list records them.
+#[derive(Default)]
+struct LiveSteps {
+    commands: Vec<Value>,
+    /// The type that steps made, when a later step can name it ([`crate::action_art::links_own_steps`]).
+    made: Vec<vectorcraft_doc::MadeArt>,
+}
+
 /// Run the steps → their results. Each runs inside an interaction of the document active when it
 /// starts (one for all the steps in that document), so a step may open, switch or close documents.
 /// A step that acts on the active artboard ([`crate::ON_ACTIVE_ARTBOARD`]) and names none gets
@@ -832,6 +846,7 @@ fn run_steps(
     // An action that plays in several batches gives each one the art of the steps before it.
     let (mut art, paced) = s.begin_action_batch();
     s.begin_step_art();
+    let links_steps = !s.previewing && live.is_some() && crate::action_art::links_own_steps(cmds);
     let mut results = Vec::with_capacity(cmds.len());
     let mut resolved: Vec<ResolvedStep> = Vec::with_capacity(cmds.len());
     for mut c in std::mem::take(cmds) {
@@ -999,6 +1014,9 @@ fn run_steps(
             && !s.previewing
             && let Some(live) = live.as_deref_mut()
         {
+            if links_steps {
+                live.made.extend(s.step_made_type(&step_art, live.commands.len()));
+            }
             live.commands.push(recorded_batch_step(&c, origin));
         }
         resolved.push((c, groups, origin));
@@ -1026,6 +1044,8 @@ fn step_note_request(s: &Session, requested: Option<&Value>, prepared: &Value, a
 struct LiveSteps {
     /// The steps as the list keeps them. A preview's are made from its journal entry when it is committed.
     commands: Vec<Value>,
+    /// The type that steps made, when a later step can name it ([`crate::action_art::links_own_steps`]).
+    made: Vec<vectorcraft_doc::MadeArt>,
     /// The origins that a preview's steps gave, by the step's place in its journal entry.
     origins: StepOrigins,
 }

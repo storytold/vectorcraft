@@ -14,7 +14,7 @@ use crate::solids::graphics::{self, SymbolArt};
 use crate::solids::wireframe::{WireFace, wireframe_params};
 use crate::solids::{
     Build, Profile, Scope, built_group, is_container, members, object_profile, object_shapes, own_shape, past_effect, profile, reshape_members,
-    resolve_for, solid_members, solid_paints, solid_shapes, union_bounds, without_instance_pathfinder,
+    resolve_for, solid_members, solid_paints, solid_shapes, union_bounds, without_idle_pathfinder, without_shown_three_d,
 };
 use crate::util::{flag, num, text};
 use crate::{GeomContext, is_geometry, merged_params};
@@ -1186,6 +1186,7 @@ fn surface_meshes_of(
             art,
             opacity: 1.0,
             object: (opacity * member).clamp(0.0, 1.0),
+            recolor: None,
         };
         out.push(crate::SolidMesh { graphics: Some(graphics), ..crate::SolidMesh::plain(side, color) });
     }
@@ -1365,10 +1366,31 @@ pub fn revolve_art_draft_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// plane behind every fill and stroke; opaque Normal object effects keep one image with shadows.
 /// Check, Bounds and Draw use the same layer plan.
 pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warning: &mut Option<String>) -> Option<Node> {
-    let check_only = build == Build::Check;
+    art_with_adjustments(doc, n, expand, build, warning).map(|(art, _)| art)
+}
+
+/// [`art_reporting`]'s art and whether the build used a source recolored by the object's own adjustments.
+pub(crate) fn art_with_adjustments(
+    doc: Option<&Document>,
+    n: &Node,
+    expand: bool,
+    build: Build,
+    warning: &mut Option<String>,
+) -> Option<(Node, bool)> {
     if !has_revolve(n) {
         return None;
     }
+    let recolored =
+        crate::rendered::draw_recolored(doc, n, true, build, warning, |source, build, warning| art_from_source(doc, source, expand, build, warning));
+    if let Some(art) = recolored {
+        return Some((art, true));
+    }
+    art_from_source(doc, n, expand, build, warning).map(|art| (art, false))
+}
+
+/// The Revolve art built from `n` with its source paints.
+fn art_from_source(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warning: &mut Option<String>) -> Option<Node> {
+    let check_only = build == Build::Check;
     let object = n;
     let n = &*match resolve_for(doc, n, "Revolve", None) {
         Ok(n) => n,
@@ -1381,7 +1403,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
         }
     };
     if is_container(n) {
-        return group_art(doc, n, expand, build, warning).map(|art| without_instance_pathfinder(object, art));
+        return group_art(doc, n, expand, build, warning).map(|art| without_idle_pathfinder(object, art));
     }
     let (path, rule) = profile(n)?;
     let mut children = vec![];
@@ -1406,7 +1428,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
         let item = surface_item(&shape.items)?;
         let later = n.appearance.effects.get(index + 1..).unwrap_or_default();
         let image = surface_image(ImageFor { doc, id: n.id, build, apart: false }, fx, later, shape, warning);
-        if check_only {
+        if check_only || build.gives_up(warning) {
             return None;
         }
         if let Some((behind, image)) = image {
@@ -1432,7 +1454,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
         // effects are told they sit on.
         let originals: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| crate::paints(i)).collect();
         let own = own_shape(n, path, rule, originals.iter().map(|i| (*i).clone()).collect())?;
-        remaining = crate::without_geometry(&own.ran, n.id.0);
+        remaining = without_shown_three_d(crate::without_geometry(&own.ran, n.id.0));
         // The object's Transform effects, applied to the shape above, transform the items' raster
         // effects too.
         let mut items = own.shape.items.clone();
@@ -1452,11 +1474,11 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
                 // behind every item's art, as the shaded faces' shadow does.
                 let later = item.effects().get(index + 1..).unwrap_or_default();
                 let image = surface_image(ImageFor { doc, id: n.id, build, apart: true }, fx, later, &shape, warning);
-                if check_only {
+                if check_only || build.gives_up(warning) {
                     continue;
                 }
                 if let Some((behind, mut image)) = image {
-                    let effects: Vec<Effect> = later.iter().filter(|e| !is_revolve(&e.id)).cloned().collect();
+                    let effects: Vec<Effect> = later.iter().filter(|e| !crate::is_three_d(&e.id)).cloned().collect();
                     for mut plane in behind {
                         Arc::make_mut(&mut plane).appearance.effects = effects.clone();
                         shadows.push(plane);
@@ -1468,19 +1490,21 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
                 if crate::solids::renders_wireframe(fx) {
                     let mut art = wire_art(n.id, [(p, rule)], p.bounds()?, fx, fx_options(fx))?;
                     Arc::make_mut(&mut art).appearance.effects =
-                        item.effects().iter().skip(index + 1).filter(|e| !is_revolve(&e.id)).cloned().collect();
+                        item.effects().iter().skip(index + 1).filter(|e| !crate::is_three_d(&e.id)).cloned().collect();
                     children.push(art);
                     continue;
                 }
                 let (mut art, kept) = object_surface(doc, n, &shape, fx, expand, later, &mut copies)?;
-                art.appearance.effects = item.effects().iter().skip(index + 1).filter(|e| !is_revolve(&e.id)).cloned().collect();
+                art.appearance.effects = item.effects().iter().skip(index + 1).filter(|e| !crate::is_three_d(&e.id)).cloned().collect();
                 if let Some(b) = p.bounds()
                     && let Some(mut shadow) = shadow_of(n.id, fx, p, item, b, rule_options(fx, rule), kept).ok()?
                 {
                     // The shadow keeps its own blur (the light's Softness) below the later effects.
                     shadow.appearance.effects.extend(art.appearance.effects.iter().cloned());
+                    crate::solids::flag_solid_art(&mut shadow);
                     shadows.push(Arc::new(shadow));
                 }
+                crate::solids::flag_solid_art(&mut art);
                 children.push(Arc::new(art));
             } else {
                 let path = &own.shape.path;
@@ -1494,6 +1518,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
     let mut art = n.clone();
     art.kind = NodeKind::Group { children, clip: false };
     art.appearance = Appearance { effects: remaining, ..Default::default() }.into();
+    crate::solids::flag_solid_art(&mut art);
     Some(art)
 }
 
@@ -1537,7 +1562,9 @@ fn surface_image(to: ImageFor, fx: &Effect, later: &[Effect], shape: &Profile, w
             };
             match to.build {
                 Build::Bounds => crate::solids::rendered::bounds_art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some),
-                Build::Draw | Build::Draft => crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some),
+                Build::Draw | Build::Draft | Build::DrawImage | Build::DraftImage => {
+                    crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some)
+                }
                 _ => image_for(to, &lighting, &meshes, settings).map(|image| image.map(|image| (vec![], image))),
             }
         })
@@ -1788,7 +1815,7 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
     // surfaces and on the shadow plane; the shaded faces when it can't be made.
     let later = n.appearance.effects.get(index + 1..).unwrap_or_default();
     let image = members_image(ImageFor { doc, id: n.id, build, apart: false }, fx, later, shapes, b, options, warning);
-    if check_only {
+    if check_only || build.gives_up(warning) {
         return None;
     }
     if let Some(image) = image {

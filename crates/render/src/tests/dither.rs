@@ -58,6 +58,17 @@ fn a_dithered_shallow_gradient_has_no_bands_where_the_plain_one_does() {
     }
 }
 
+/// On the ink planes, dither's noise adds no cyan or yellow to a magenta gradient.
+#[test]
+fn a_dithered_gradient_has_only_its_own_inks_on_the_ink_planes() {
+    let b = Rect::new(0.0, 0.0, 64.0, 4.0);
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.5, 0.0, 0.0))];
+    let g = GradientPaint::new(Gradient { dither: true, ..Gradient::new(GradientKind::Linear, stops) });
+    let [noisy, plain] = [true, false].map(|fill| dither::rasterize(&g, b, b, 64, 4, [0..64, 0..4], crate::ink::Ink::Cmy, fill));
+    assert!(noisy.data() != plain.data(), "the magenta has noise");
+    assert_eq!(noisy.data().iter().filter(|p| [p.r, p.b] != [255; 2]).count(), 0, "cyan and yellow stay without ink");
+}
+
 #[test]
 fn dithered_renders_are_the_same_every_time() {
     let d = doc(shallow(GradientKind::Radial, true), Paint::None);

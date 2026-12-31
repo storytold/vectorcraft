@@ -29,6 +29,7 @@ use craft_geom::{Point, Vec2};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, Selection, TabAlign, TabStop, TextKind, TextObject};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 
 use super::Live;
 use crate::VectorcraftApp;
@@ -365,6 +366,7 @@ fn aim_at_targets(app: &mut VectorcraftApp, targets: &[IndentTarget], params: &m
     if super::character::text_editing(app).is_none() {
         let mut seen = HashSet::new();
         params["ids"] = json!(targets.iter().map(|p| p.id).filter(|id| seen.insert(*id)).collect::<Vec<_>>());
+        params[TYPE_SELECTION] = json!(true);
     }
     super::paragraph::target_paragraphs(app, params)
 }
@@ -601,8 +603,8 @@ fn apply(app: &mut VectorcraftApp, stops: &[TabStop]) -> bool {
     let params = if let Some((id, a, b)) = editing {
         match super::character::text_story(app) {
             // After Select All in threaded text: every paragraph of every frame.
-            Some(story) => json!({"stops": stops_json(stops), "ids": story.iter().map(|f| f.0).collect::<Vec<_>>()}),
-            None => json!({"stops": stops_json(stops), "ids": [id.0], "start": a, "end": b}),
+            Some(story) => json!({"stops": stops_json(stops), "ids": story.iter().map(|f| f.0).collect::<Vec<_>>(), TYPE_SELECTION: true}),
+            None => json!({"stops": stops_json(stops), "ids": [id.0], "start": a, "end": b, TYPE_SELECTION: true}),
         }
     } else {
         let mut p = json!({"stops": stops_json(stops)});

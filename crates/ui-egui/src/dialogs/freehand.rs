@@ -25,7 +25,7 @@ use craft::behavior::{EditEvent, EditEvents};
 use craft::draw::ui::brush_settings::{TipAngle, TipEllipse};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
-use craft::ui::dialog::{FieldRefusal, dialog_id};
+use craft::ui::dialog::dialog_id;
 use craft::ui::display::{Picture, PictureSize, Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
@@ -41,6 +41,7 @@ use vectorcraft_brush::Variation;
 
 use super::form;
 use super::host::{HeldOk, open_held};
+use super::set_rules::{number_in, set_choice, set_number_in};
 use super::tool_options::{self, KeptSwitch, ToolRows};
 use super::variation::variation_param;
 use crate::VectorcraftApp;
@@ -145,14 +146,18 @@ fn fidelity_round(v: f64) -> f64 {
 /// output, including the value typed or stepped to as a proposal, then its commit, or the cancel that
 /// restores `v`. The Contextual Task Bar shows the Smooth tool's.
 pub(crate) fn fidelity_field(ui: &mut Ui, id: &str, v: f64, tool: &str) -> NumberOutput {
+    fidelity_number(Some(v), tool).id_salt(id.to_owned()).show(ui)
+}
+
+/// The Fidelity field of tool `tool` over `v`, for a caller that adds its own id, label or edit target. The Control bar
+/// shows it.
+pub(crate) fn fidelity_number(v: Option<f64>, tool: &str) -> NumberField<'static> {
     let min = vectorcraft_tools::draw2::min_fidelity(tool);
-    NumberField::new(tl!("Fidelity"), Bind::given(Some(v)))
-        .id_salt(id.to_owned())
+    NumberField::new(tl!("Fidelity"), Bind::given(v))
         .range(min..=100.0)
         .unit_kind(fidelity_unit(tool))
         .fixed_decimals(2)
         .stepper(|v, dir, scale| fidelity_step(v, f64::from(dir) * scale))
-        .show(ui)
 }
 
 /// The Fidelity row: a logarithmic slider from the tool's lowest Fidelity to [`FIDELITY_MAX`] with the field at its
@@ -347,9 +352,7 @@ fn within_row(key: &'static str, check_label: &'static str, field_label: &'stati
         shown.output
     })
     .on_set(|fields: &mut DialogFields, field: &str, value: Value| {
-        let Some(v) = value.as_f64().filter(|x| x.is_finite() && (0.0..=100.0).contains(x)) else {
-            return Err(FieldRefusal::Rejects(&value).message(field));
-        };
+        let v = number_in(field, &value, (0.0, 100.0))?;
         if v == 0.0
             && let Some(prev) = fields.number(field).filter(|x| *x > 0.0)
         {
@@ -362,6 +365,26 @@ fn within_row(key: &'static str, check_label: &'static str, field_label: &'stati
         Ok(())
     })
     .full_width()
+}
+
+/// The values that `tool`'s tip row `key` (`angle`, `roundness` or `size`) takes, and those that its Variation takes.
+fn tip_ranges(tool: &str, key: &str) -> ((f64, f64), (f64, f64)) {
+    match key {
+        "angle" => ((-180.0, 180.0), (0.0, 180.0)),
+        // The flattest tip, in percent: the Blob Brush takes 0, the Eraser 1.
+        "roundness" => ((if tool == "blobBrush" { 0.0 } else { 1.0 }, 100.0), (0.0, 100.0)),
+        _ => ((0.1, 1000.0), (0.0, 1000.0)),
+    }
+}
+
+/// Sets a tip value, its menu (`<key>Mode`) or its Variation (`<key>Variation`) from outside the row.
+fn set_tip_value(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if key.ends_with("Mode") {
+        return set_choice(fields, key, &value, Variation::ALL.iter().map(|mode| mode.id()));
+    }
+    let of = key.strip_suffix("Variation");
+    let (range, spread) = tip_ranges(fields.text("tool").unwrap_or_default(), of.unwrap_or(key));
+    set_number_in(fields, key, &value, if of.is_some() { spread } else { range })
 }
 
 /// The rows of tool `tool`'s dialog: those of `present` (the option keys the tool reports), in the order the
@@ -390,12 +413,14 @@ fn params(tool: &str, present: &[&str]) -> Vec<Param> {
         );
     }
     if has("angleMode") {
-        // The flattest tip, in percent: the Blob Brush takes 0, the Eraser 1.
-        let least = if tool == "blobBrush" { 0.0 } else { 1.0 };
-        rows.push(variation_param("angle", tl!("Angle:"), UnitKind::Degrees, 0, (-180.0, 180.0), (0.0, 180.0), &Variation::ALL));
-        rows.push(variation_param("roundness", tl!("Roundness:"), UnitKind::Percent, 0, (least, 100.0), (0.0, 100.0), &Variation::ALL));
+        let varied = |key: &'static str, label: &'static str, unit, decimals| {
+            variation_param(key, label, unit, decimals, tip_ranges(tool, key), &Variation::ALL, set_tip_value)
+        };
+        let ((least, _), _) = tip_ranges(tool, "roundness");
+        rows.push(varied("angle", tl!("Angle:"), UnitKind::Degrees, 0));
+        rows.push(varied("roundness", tl!("Roundness:"), UnitKind::Percent, 0));
         rows.push(Param::custom("tip", "", move |ui, fields, cx| tip_row(ui, fields, cx, least / 100.0)).full_width());
-        rows.push(variation_param("size", tl!("Size:"), UnitKind::Points, 1, (0.1, 1000.0), (0.0, 1000.0), &Variation::ALL));
+        rows.push(varied("size", tl!("Size:"), UnitKind::Points, 1));
     }
     let has_options = ["fill", "altSmooth", "keepSelected", "mergeOnlySelection", "editWithin", "closeWithin", "join", "livePreview", "liveFit"]
         .into_iter()

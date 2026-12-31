@@ -40,6 +40,10 @@ mod tests {
         assert!(set(&app, &[("layout", json!("column")), ("columns", json!(2))]).is_err(), "one column has no count");
         assert!(set(&app, &[("layout", json!("row")), ("columns", json!(2))]).is_err(), "one row has no count");
         assert!(set(&app, &[("layout", json!("gridByRow")), ("columns", json!(2))]).is_ok());
+        for columns in [json!(0), json!(4), json!(1.5)] {
+            let refusal = set(&app, &[("columns", columns)]).unwrap_err();
+            assert!(refusal.contains("from 1 to 3"), "{refusal}");
+        }
     }
 
     /// The spacing confirmed last is the one the dialog opens with next time (#4558).
@@ -159,6 +163,48 @@ mod tests {
             panel.frame();
             assert!(panel.app().any_dialog_open(), "leaving {name} keeps the dialog open");
             assert_eq!(fields(&panel.app()), before, "leaving {name} on text that is not a number restores its value");
+        }
+    }
+
+    /// A Columns or Spacing entry outside the range is moved into it, and a line under the field gives the range
+    /// until another value lands.
+    #[test]
+    fn a_columns_or_spacing_entry_outside_the_range_shows_the_range() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        for (name, key, most, line) in [("Columns:", "columns", 4.0, "between 1 and 4"), ("Spacing:", "spacing", 100_000.0, "between")] {
+            let mut panel = Panel::new(app(4), crate::tests::picks::dialogs);
+            panel.room(egui::vec2(900.0, 900.0));
+            open_from_menu(&mut panel.app());
+            set(&panel.app(), &[("layout", json!("gridByRow"))]).unwrap();
+            panel.frame();
+            let mut enter = |text: &str| {
+                panel.click_role(name, Role::SPIN_BUTTON);
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.type_text(text);
+                panel.key(Key::Tab, Modifiers::NONE);
+                panel.frame();
+                panel.frame();
+                let value = fields(&panel.app())[key].as_f64();
+                (value, panel.texts().iter().filter(|(text, _)| text.contains(line)).count())
+            };
+            assert_eq!(enter("9999999"), (Some(most), 1), "{name}");
+            assert_eq!(enter("3"), (Some(3.0), 0), "{name} in its range");
+            assert_eq!(enter("9999999").1, 1, "{name}");
+            for (last, refused, shown) in [("none", true, true), ("moveArtwork", false, false)] {
+                let batch = [(key.to_owned(), json!(3)), (last.to_owned(), json!(true))];
+                let answer = {
+                    let app = panel.app();
+                    let (ctx, id) = (app.ui_ctx().clone().unwrap(), open_id(&app));
+                    app.dialogs().unwrap().with(|host| host.set_json_fields(&ctx, id, &batch))
+                };
+                assert_eq!(answer.is_err(), refused, "{name}");
+                panel.frame();
+                let noted = panel.texts().iter().any(|(text, _)| text.contains(line));
+                assert_eq!(noted, shown, "{name} set from outside the dialog, refused: {refused}");
+            }
         }
     }
 

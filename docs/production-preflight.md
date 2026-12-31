@@ -31,9 +31,10 @@ browser pick gives no path to link to. These actions do not apply an automatic f
 or change artwork just by checking it.
 
 Results refresh after document edits, Undo/Redo, document switches and changes to the panel's
-options. During an interaction the panel waits for the edit to finish. External files are
-checked again every two seconds while the panel is visible; **Recheck** runs immediately. The panel reuses the grouping of finding rows until
-its cached report changes (#13332).
+options. During an interaction the panel waits for the edit to finish. When the initial font scan
+holds up the report, Preflight announces the refreshed results or the error that prevented them.
+External files are checked again every two seconds while the panel is visible; **Recheck** runs
+immediately. The panel reuses the grouping of finding rows until its cached report changes (#13332).
 
 PDF and Screen inspect visible artwork intersecting the chosen artboards. Print reuses the saved
 Print settings with the chosen artboards, including which layers print and what fits on the

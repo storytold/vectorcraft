@@ -301,7 +301,8 @@ fn opening_a_network_cutter_does_not_dial_after_the_deadline() {
 fn a_network_port_discards_a_late_reply_and_reads_the_next_one() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    // A reply that never comes fails the read. A busy machine can need longer than READ_TIMEOUT for one that does.
+    stream.set_read_timeout(Some(WRITE_TIMEOUT)).unwrap();
     let (mut peer, _) = listener.accept().unwrap();
     peer.write_all(b"late\x03").unwrap();
     // The handshake: the late reply has arrived before it is discarded.

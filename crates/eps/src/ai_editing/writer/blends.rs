@@ -49,10 +49,10 @@ use super::{MAX_NEST, Writer, Xy, clip_path, hide, paint_objects_in, texts};
 use crate::ai_ops;
 use crate::import::{
     BLEND_PLUGIN, EVEN_ALONG_CURVES_KEY, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, holds_blend, holds_type,
-    laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read, wrapped_around,
+    laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read,
 };
 
-pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, Fill to Stroke as Rings, or Blend Stroke Edges, blends that keep contour starts other than the ones the keys match best, blends with geometry effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths, groups and blends, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type in the art of a graph, blends of type with text wrap options or in a group with them in a document with area type, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend of type or a blend that is written as its steps itself, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and blends that hold other blends or that make another number of steps at the reduced scale of a large canvas are written as their steps in the editing data for other apps";
+pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, Fill to Stroke as Rings, or Blend Stroke Edges, blends that keep contour starts other than the ones the keys match best, blends with geometry effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths, groups and blends, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type in the art of a graph, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend of type or a blend that is written as its steps itself, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and blends that hold other blends or that make another number of steps at the reduced scale of a large canvas are written as their steps in the editing data for other apps";
 
 /// How far (pt) the lengths a blend counts its steps from may move when written (coordinates are
 /// written to 4 decimals and read back through art space) without changing a count.
@@ -151,10 +151,6 @@ impl Writer<'_> {
         // The reader wraps the area type of the steps around the wrap objects above it, which the
         // steps of a live blend don't.
         if texts.iter().any(|t| matches!(t.kind, TextKind::Area { .. })) && self.has_text_wrap() {
-            return None;
-        }
-        // The reader keeps the drawn steps of a blend of type that area type wraps around.
-        if !texts.is_empty() && self.is_wrapped_around(n.id) {
             return None;
         }
         if !keys.iter().all(|k| self.type_reads_back(k)) {
@@ -380,13 +376,6 @@ impl Writer<'_> {
             doc.walk(|n| wraps |= n.extras().wrap.is_some());
             wraps
         })
-    }
-
-    /// Does area type wrap around blend `id` ([`wrapped_around`])?
-    fn is_wrapped_around(&mut self, id: NodeId) -> bool {
-        let doc = self.doc;
-        let blends = self.wrapped_blends.get_or_insert_with(|| wrapped_around(doc, &|n| matches!(n.kind, NodeKind::Blend { .. })));
-        blends.contains(&id)
     }
 
     /// Is all the type in key object `k` type that the reader makes the same type of again: type the
@@ -714,7 +703,7 @@ fn bends_tiles(n: &Node) -> bool {
 }
 
 /// The symbols that object `n` draws the art of: an instance's, and those of type's inline graphics.
-fn symbols_shown(n: &Node) -> impl Iterator<Item = &str> {
+pub(super) fn symbols_shown(n: &Node) -> impl Iterator<Item = &str> {
     let (instance, text) = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => (Some(symbol.as_str()), None),
         NodeKind::Text(t) => (None, Some(t)),

@@ -342,7 +342,7 @@ fn chip_geom(gp: &GradientPaint, bounds: Bounds) -> GradientGeom {
     // The chip shows the shape the gradient has on its object: its aspect, with a mirrored conic turning the same way,
     // and its focal point at the same place in the ellipse.
     if gp.gradient.kind.is_centered()
-        && let Some(placed) = gp.geom.filter(|g| g.aspect.is_finite())
+        && let Some(placed) = gp.geom.or(gp.shape).filter(|g| g.aspect.is_finite()).map(|g| g.drawn_as(gp.gradient.kind))
     {
         // A thinner ellipse would fall between the points a chip is sampled at.
         geom.aspect = placed.aspect.abs().clamp(CHIP_ASPECT_MIN, 1.0 / CHIP_ASPECT_MIN).copysign(placed.aspect);

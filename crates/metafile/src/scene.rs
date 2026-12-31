@@ -369,12 +369,22 @@ impl<'a> Scene<'a> {
             self.ops.push(Op::Clip { path: self.region.to_path(0.1), rule: FillRule::NonZero });
         }
         for l in &doc.layers {
-            self.node(l, false);
+            self.layer(l);
         }
         if self.clips {
             self.ops.push(Op::Unclip);
         }
         (self.ops, self.warnings)
+    }
+
+    /// Writes top-level layer `l`. In a format that does not clip, the art of 9-sliced symbols has no
+    /// clipped cells, also in the art that live objects and type are written as.
+    fn layer(&mut self, l: &Node) {
+        if self.clips {
+            self.node(l, false);
+        } else {
+            vectorcraft_effects::without_slice_clips(|| self.node(l, false));
+        }
     }
 
     /// The operations of each top-level layer of the document, in its paint order, and the
@@ -383,7 +393,7 @@ impl<'a> Scene<'a> {
         let doc = self.doc;
         let mut layers = Vec::with_capacity(doc.layers.len());
         for l in &doc.layers {
-            self.node(l, false);
+            self.layer(l);
             layers.push(std::mem::take(&mut self.ops));
         }
         (layers, self.warnings)
@@ -611,7 +621,12 @@ impl<'a> Scene<'a> {
         }
         // The stroke lobes baked into the outline are reported once art is written inside it.
         let region = (!self.whole_tiles).then_some(self.region);
-        let (outline, lobes) = shown_clip(region, || vectorcraft_effects::clip_outline_for_output(clip_path));
+        let mut has_region = false;
+        let (outline, lobes) = shown_clip(region, || {
+            let outline = vectorcraft_effects::clip_outline_for_output(clip_path);
+            has_region = outline.is_some();
+            outline
+        });
         if let Some((path, rule)) = outline {
             let start = self.painted;
             let outer_crop = self.crop;
@@ -639,8 +654,8 @@ impl<'a> Scene<'a> {
                 self.ops.push(Op::Unclip);
             }
         }
-        if let Some(s) = &paint.stroke {
-            self.node(s, false);
+        if let Some(s) = clip_path.strokes_over_clip(paint.stroke, || has_region) {
+            self.node(&s, false);
         }
     }
 
@@ -1140,27 +1155,10 @@ impl ImageColor {
     /// darkness is that of the pixels in sRGB, converted from the gray or RGB ICC profile the image
     /// embeds. `None` when the image can't be decoded.
     fn pixels(self, doc: &Document, blob: &ImageBlob) -> Option<image::RgbaImage> {
-        use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb, rgba16_in_srgb, source_profile};
-        // Not turned upright, as the canvas reads the pixels.
-        let opts = craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() };
-        let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).ok()?;
-        let (w, h, gray) = (img.width(), img.height(), img.layout().is_gray());
-        // Pixels that can't be converted stay as they are, as on the canvas.
-        let mut rgba = match source_profile(img.icc.as_deref(), !gray) {
-            // 16-bit samples are converted before they lose their low byte, which keeps the steps of
-            // dark tones that a profile spreads apart.
-            Some(profile) if img.sample_type() == craft_image_codecs::SampleType::U16 => {
-                let mut deep = img.to_rgba16();
-                let _converted = rgba16_in_srgb(deep.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
-                deep.into_iter().map(|v| (v >> 8) as u8).collect()
-            }
-            Some(profile) => {
-                let mut rgba = img.to_rgba8();
-                let _converted = rgba_in_srgb(rgba.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
-                rgba
-            }
-            None => img.to_rgba8(),
-        };
+        let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).ok()?;
+        let (w, h) = (img.width(), img.height());
+        // Converted and rounded as the canvas does it. Pixels that can't be converted stay as they are.
+        let mut rgba = vectorcraft_doc::source_icc::shown_rgba8(&img);
         let pixels = rgba.as_chunks_mut::<4>().0;
         let full = shown_rgb8(doc, &self.color);
         // The color is tinted in its own model, then converted, once for each darkness.

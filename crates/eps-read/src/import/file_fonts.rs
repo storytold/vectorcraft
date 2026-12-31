@@ -39,6 +39,8 @@ struct Gathered {
     glyphs: Vec<FileGlyph>,
     /// Each character's glyph, by its index in `glyphs`.
     chars: HashMap<char, usize>,
+    /// Characters that type in it shows in the fallback font ([`FileFontGlyphs::leave_out`]).
+    left_out: HashSet<char>,
     /// Whether the font built from it has glyphs of a program: one that can't be written stays in `glyphs`, for
     /// [`FileFontGlyphs::fits`], and isn't in the font.
     writes: bool,
@@ -64,6 +66,7 @@ impl FileFontGlyphs {
             info: info(),
             glyphs: vec![],
             chars: HashMap::new(),
+            left_out: HashSet::new(),
             writes: false,
         });
         self.index.insert((family.to_string(), style.to_string()), i);
@@ -88,9 +91,13 @@ impl FileFontGlyphs {
     /// earlier in `glyphs`, that differs in outline or advance (a font keeps one glyph per
     /// character), and the font has room for the characters it doesn't have yet and can be written
     /// with their outlines and advances ([`can_write_file_glyph`], [`can_write_file_advance`])? Each
-    /// glyph is compared with the one its character has, once, as PDF import does.
+    /// glyph is compared with the one its character has, once, as PDF import does. A character left
+    /// out of the font ([`Self::leave_out`]) can't be drawn in it.
     pub fn fits(&self, font: usize, glyphs: &[FileGlyph]) -> bool {
         let Some(f) = self.fonts.get(font) else { return false };
+        if glyphs.iter().any(|g| f.left_out.contains(&g.ch)) {
+            return false;
+        }
         let mut new: HashMap<char, &FileGlyph> = HashMap::new();
         for g in glyphs {
             let kept = f.chars.get(&g.ch).and_then(|&k| f.glyphs.get(k)).or_else(|| new.get(&g.ch).copied());
@@ -126,6 +133,22 @@ impl FileFontGlyphs {
             return true;
         }
         false
+    }
+
+    /// Leave `chars` out of font `font`, so that they show in the fallback font: whether that can be
+    /// done, as the font has a glyph for none of them.
+    pub fn leave_out(&mut self, font: usize, chars: HashSet<char>) -> bool {
+        let Some(f) = self.fonts.get_mut(font) else { return false };
+        let free = !chars.iter().any(|ch| f.chars.contains_key(ch));
+        if free {
+            f.left_out.extend(chars);
+        }
+        free
+    }
+
+    /// Whether font `font` has a glyph for `ch`.
+    pub fn has(&self, font: usize, ch: char) -> bool {
+        self.fonts.get(font).is_some_and(|f| f.chars.contains_key(&ch))
     }
 
     /// The bytes of the outlines gathered.

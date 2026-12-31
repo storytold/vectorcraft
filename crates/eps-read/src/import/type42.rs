@@ -81,8 +81,8 @@ impl Font {
         Self { data, chars: OnceCell::new(), names: RefCell::new(HashMap::new()), work: Cell::new(0) }
     }
 
-    /// Whether [`glyph`] draws glyph `gid`: a `glyf` outline, not glyph 0 or a glyph that the
-    /// font's `VARC` table draws.
+    /// Whether [`glyph`] draws glyph `gid`: a `glyf` outline, not a glyph that the font's `VARC`
+    /// table draws.
     pub fn drawn(&self, gid: u32) -> bool {
         FontRef::new(&self.data).is_ok_and(|font| in_glyf(&font, gid))
     }
@@ -153,8 +153,7 @@ fn is_char(c: char) -> bool {
 /// The character `post` table glyph name `name` says (`uni20AC`, a single character), when it
 /// says one [`is_char`] accepts.
 pub(super) fn post_name_char(name: &str) -> Option<char> {
-    let c = super::text::glyph_char(name);
-    (c != '\u{2022}' || name == "bullet").then_some(c).filter(|c| is_char(*c))
+    super::text::glyph_char(name).filter(|c| is_char(*c))
 }
 
 /// Most composite glyphs inside one another in a glyph the font reader (`skrifa`) draws.
@@ -171,9 +170,6 @@ const MAX_POINTS: usize = 65_535;
 /// drawn: the count goes through the components as the font reader does and ends where that ends,
 /// or as soon as it passes `most`.
 pub(super) fn glyph_ops(data: &[u8], gid: u32, most: u64) -> u64 {
-    if gid == 0 {
-        return 0;
-    }
     let Ok(font) = FontRef::new(data) else { return 0 };
     let (Ok(loca), Ok(glyf)) = (font.loca(None), font.glyf()) else { return 0 };
     let mut reading = Reading { loca, glyf, parts: 0, points: 0, work: 0, most: most.saturating_mul(4) };
@@ -237,12 +233,12 @@ impl Reading<'_> {
 /// Whether glyph `gid` of `font` is drawn from its `glyf` table ([`Font::drawn`]).
 fn in_glyf(font: &FontRef, gid: u32) -> bool {
     let varc = font.varc().and_then(|varc| varc.coverage());
-    gid != 0 && font.glyf().is_ok() && !varc.is_ok_and(|coverage| coverage.get(GlyphId::new(gid)).is_some())
+    font.glyf().is_ok() && !varc.is_ok_and(|coverage| coverage.get(GlyphId::new(gid)).is_some())
 }
 
 /// Glyph `gid` of TrueType font `data`: its outline and advance width, in ems (y up), or `None`
-/// when the font can't be read. Outlines come from `glyf`. Glyph zero and glyphs covered by
-/// `VARC` keep their advance width and draw nothing.
+/// when the font can't be read. Outlines come from `glyf`, also that of glyph 0, which a font shows
+/// for missing characters. Glyphs covered by `VARC` keep their advance width and draw nothing.
 pub(super) fn glyph(data: &[u8], gid: u32) -> Option<(BezPath, f64)> {
     let font = FontRef::new(data).ok()?;
     let upem = f64::from(font.metrics(Size::unscaled(), LocationRef::default()).units_per_em);

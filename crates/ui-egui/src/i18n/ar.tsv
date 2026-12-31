@@ -3199,6 +3199,12 @@ swatch	Copper	نحاسي
 	Crop Image	اقتصاص الصورة
 	Crop Marks	علامات الاقتصاص
 @msg	crop rectangle doesn't overlap the image	مستطيل الاقتصاص لا يتداخل مع الصورة
+page-box	Art	العمل الفني
+page-box	Bleed	النزف
+page-box	Bounding Box	المربع المحيط
+page-box	Crop	الاقتصاص
+page-box	Media	حجم الوسائط
+page-box	Trim	الحجم النهائي
 	Crop To	اقتصاص إلى
 @msg	cropTo is not a crop box	قيمة cropTo ليست مربع اقتصاص
 	Cross	صليب
@@ -4887,7 +4893,7 @@ file-filter	Flattener presets	الإعدادات المسبقة للمسطِّح
 @msg	give base: "none", "hard", "soft" or a set's name	قدّم base: "none" أو "hard" أو "soft" أو اسم مجموعة
 @msg	give both `start` and `end` [x, y] (or neither)	قدّم كلاً من `start` و`end` [x, y] (أو لا شيء منهما)
 @msg	give color, none, swatch or gradient	قدّم color أو none أو swatch أو gradient
-@msg	give color, none, swatch, gradient or opacity	قدّم color أو none أو swatch أو gradient أو opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	قدّم color أو none أو swatch أو gradient أو pattern أو opacity
 @msg	give corners of the path: anchors where its sides meet at an angle	قدّم زوايا المسار: نقاط الإرساء التي تلتقي فيها جوانبه بزاوية
 @msg	give dataBase64	قدّم dataBase64
 @msg	give either `start` for a new path or `id`, not both	حدد إما `start` لمسار جديد أو `id`، لا كليهما
