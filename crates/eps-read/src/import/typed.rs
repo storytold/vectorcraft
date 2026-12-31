@@ -256,7 +256,9 @@ mod tests {
         let marks = 4096;
         let groups = vec![0; marks + 1];
         let order = (0..groups.len()).rev().collect();
-        assert_eq!(groups_in_order(order, &groups).collect::<Vec<_>>(), [0..marks + 1]);
+        let mut visited = groups_in_order(order, &groups);
+        assert_eq!(visited.next(), Some(0..marks + 1));
+        assert_eq!(visited.next(), None);
     }
 
     /// Keep the moves of leading visual spaces before the text origin.

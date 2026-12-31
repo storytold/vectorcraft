@@ -717,6 +717,23 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// `undef`: remove a key from a dictionary, also a glyph name that it only lists ([`Self::glyph_listed`]).
+    fn undef(&mut self) -> Res {
+        let k = self.pop()?;
+        let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+        let d = self.pop_dict()?;
+        // Only what is put back later keeps the key of an entry removed.
+        if self.keeps_old_values() {
+            self.keep_key(&k, &key)?;
+        }
+        self.insert(&d, key.clone(), None)?;
+        if let Some(removed) = self.glyph_listed(&d, &key)? {
+            self.keep_key_in(&removed, &k, &key)?;
+            self.insert(&removed, key, Some(Obj::Null))?;
+        }
+        Ok(())
+    }
+
     /// Count looking `key` up on the dictionary stack: one operation for each 16 dictionaries, and
     /// each of them reads a name whole, one operation for each 256 bytes of it.
     fn spend_lookup(&mut self, key: &Key) -> Res {
@@ -1873,20 +1890,7 @@ impl<'a> Interp<'a> {
                     None => self.push(Obj::Bool(false))?,
                 }
             }
-            Undef => {
-                let k = self.pop()?;
-                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
-                let d = self.pop_dict()?;
-                // Only what is put back later keeps the key of an entry removed.
-                if self.keeps_old_values() {
-                    self.keep_key(&k, &key)?;
-                }
-                self.insert(&d, key.clone(), None)?;
-                if let Some(removed) = self.glyph_listed(&d, &key)? {
-                    self.keep_key_in(&removed, &k, &key)?;
-                    self.insert(&removed, key, Some(Obj::Null))?;
-                }
-            }
+            Undef => self.undef()?,
             CurrentDict => {
                 let d = self.dicts.last().cloned().ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
                 self.push(Obj::Dict(d))?;

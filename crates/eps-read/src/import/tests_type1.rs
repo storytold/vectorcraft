@@ -372,8 +372,8 @@ fn text_that_a_line_would_reorder_keeps_the_files_order() {
     let r = helvetica_with("dup 200 /afii57664 put", "10 20 moveto (A\\3101) [20 20 20] xshow");
     let drawn: Vec<(char, f64)> = texts(&r).iter().flat_map(drawn_at).collect();
     assert_eq!(drawn.iter().map(|d| d.0).collect::<String>(), "A\u{5D0}1");
-    let steps: Vec<f64> = drawn.windows(2).map(|w| w[1].1 - w[0].1).collect();
-    assert!(steps.iter().all(|x| (x - 20.0).abs() < 0.05), "{drawn:?}");
+    let steps: Vec<f64> = drawn.windows(2).map(|w| ((w[1].1 - w[0].1) * 10.0).round() / 10.0).collect();
+    assert_eq!(steps, [20.0, 20.0], "{drawn:?}");
 }
 
 /// Keep a Hebrew word together when another stretch uses separate objects.
