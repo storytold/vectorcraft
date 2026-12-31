@@ -435,7 +435,8 @@ fn warped_symbols<'a>(doc: &'a Document, symbols: &BTreeMap<String, StyledMap>, 
     warped
 }
 
-/// The symbols and patterns of a document whose own art, copied, loses the Warp of a path.
+/// The symbols and patterns of a document whose own art, copied, loses the Warp of a path
+/// ([`WarpedArt::of`]), or another geometry effect ([`WarpedArt::of_distorts`]).
 #[derive(Default)]
 pub(in crate::ai_editing) struct WarpedArt<'a> {
     symbols: HashSet<&'a str>,
@@ -468,8 +469,30 @@ impl<'a> WarpedArt<'a> {
         patterns: &BTreeMap<String, StyledMap>,
         tiles: &HashSet<String>,
     ) -> Self {
-        let symbols = doc.symbols.iter().filter(|s| copy_loses_warp(symbols.get(&s.name)));
-        let patterns = doc.patterns.iter().filter(|p| tiles.contains(&p.name) || copy_loses_warp(patterns.get(&p.name)));
+        Self::losing(doc, symbols, patterns, tiles, loses_warp)
+    }
+
+    /// [`Self::of`] for the other geometry effects on a path ([`loses_distort`]), with `tiles` the
+    /// patterns of [`distorted_tiles`].
+    pub(in crate::ai_editing) fn of_distorts(
+        doc: &'a Document,
+        symbols: &BTreeMap<String, StyledMap>,
+        patterns: &BTreeMap<String, StyledMap>,
+        tiles: &HashSet<String>,
+    ) -> Self {
+        Self::losing(doc, symbols, patterns, tiles, loses_distort)
+    }
+
+    /// [`Self::of`] for the paths that `loses` names.
+    fn losing(
+        doc: &'a Document,
+        symbols: &BTreeMap<String, StyledMap>,
+        patterns: &BTreeMap<String, StyledMap>,
+        tiles: &HashSet<String>,
+        loses: fn(&Node) -> bool,
+    ) -> Self {
+        let symbols = doc.symbols.iter().filter(|s| copy_loses(symbols.get(&s.name), loses));
+        let patterns = doc.patterns.iter().filter(|p| tiles.contains(&p.name) || copy_loses(patterns.get(&p.name), loses));
         WarpedArt { symbols: symbols.map(|s| s.name.as_str()).collect(), patterns: patterns.map(|p| p.name.as_str()).collect() }
     }
 
@@ -3381,8 +3404,15 @@ impl Writer<'_> {
     }
 
     /// Warns that the objects of the opacity masks in pattern `name`, whose definition holds copies of
-    /// its art without ids ([`Self::folded_art`]), are written without their art styles.
+    /// its art without ids ([`Self::folded_art`]), are written without their art styles, and notes it
+    /// among the patterns that lose the geometry effects of a path ([`Self::warn_warped_patterns`]).
     pub(super) fn lost_folded_styles(&mut self, name: &str) {
+        if copy_loses_warp(self.pattern_styled.get(name)) {
+            self.warped_patterns.insert(name.to_string());
+        }
+        if copy_loses_distort(self.pattern_styled.get(name)) {
+            self.distorted_tiles.insert(name.to_string());
+        }
         if self.pattern_styled.get(name).is_some_and(|styled| styled.values().any(|n| loses_look(n))) {
             self.warn(FOLDED_STYLES);
         }
@@ -4355,7 +4385,7 @@ impl Writer<'_> {
     /// with a Warp, or an effect on a fill or stroke ([`loses_warp`]), has one only where the reader keeps
     /// it live ([`Self::path_reads`]) with a check, taken before those symbols take theirs, and warns when
     /// it is written without.
-    pub(super) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
+    pub(in crate::ai_editing) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
         let NodeKind::Text(t) = &orig.kind else { return self.with_object_style(n, orig) };
         // In a group that is written again without its style, the type is looked at again.
         let at_group = self.at_group();

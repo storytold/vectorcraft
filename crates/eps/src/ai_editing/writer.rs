@@ -848,11 +848,14 @@ pub(super) struct Writer<'a> {
     /// The patterns whose tile art loses the Warp of a path ([`styles::warped_patterns`]), and those
     /// defined by one repeat of their tiling whose opacity masks do ([`styles::copy_loses_warp`]).
     pub(super) warped_patterns: HashSet<String>,
-    /// The patterns whose tile art loses another geometry effect of a path ([`styles::distorted_tiles`]).
+    /// The patterns whose tile art loses another geometry effect of a path ([`styles::distorted_tiles`]),
+    /// and those defined by one repeat whose opacity masks do ([`styles::copy_loses_distort`]).
     pub(super) distorted_tiles: HashSet<String>,
     /// The symbols and patterns whose art loses the Warp of a path where [`Self::drawn_art`] has a copy
     /// of it.
     pub(super) warped_art: styles::WarpedArt<'a>,
+    /// The symbols and patterns whose art loses another geometry effect of a path there.
+    pub(super) distorted_art: styles::WarpedArt<'a>,
     /// The groups whose pieces may be written with a style of the effects beside their Pathfinder effects
     /// ([`styles::applied_groups`]).
     pub(super) applied_groups: HashSet<NodeId>,
@@ -1217,6 +1220,7 @@ impl<'a> Writer<'a> {
             warped_patterns: HashSet::new(),
             distorted_tiles: HashSet::new(),
             warped_art: styles::WarpedArt::default(),
+            distorted_art: styles::WarpedArt::default(),
             applied_groups: HashSet::new(),
             defined_groups: HashSet::new(),
             styles: styles::Styles::new(doc),
@@ -2092,6 +2096,28 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Warn when pattern `name`, written as its tiles, loses the Warp or another geometry effect of a
+    /// path in its art or in the opacity masks there.
+    fn warn_tile_copy(&mut self, name: &str) {
+        if self.warped_patterns.contains(name) || styles::copy_loses_warp(self.pattern_styled.get(name)) {
+            self.warn(WARPED_PATHS);
+        }
+        if self.distorted_tiles.contains(name) || styles::copy_loses_distort(self.pattern_styled.get(name)) {
+            self.warn(DISTORTED_PATHS);
+        }
+    }
+
+    /// Warn when object `n` of `doc`, written as its art, has an envelope that copies art which loses
+    /// the Warp or another geometry effect of a path ([`styles::WarpedArt::bent_in`]).
+    fn warn_bent_copy(&mut self, doc: &Document, n: &Node) {
+        if self.warped_art.bent_in(doc, n) {
+            self.warn(WARPED_PATHS);
+        }
+        if self.distorted_art.bent_in(doc, n) {
+            self.warn(DISTORTED_PATHS);
+        }
+    }
+
     /// Warn when hidden members of `n` are written without the geometry effects of its others, or
     /// left out of the definition `n` is in.
     fn hidden_effects(&mut self, n: &Node) {
@@ -2747,8 +2773,8 @@ impl<'a> Writer<'a> {
             let ((g, copies), made) = self.expanded_in_room(expand, |(g, _)| g);
             self.take_made_copies(made);
             // Without a warning, `n` itself is in the data too, with what it shows.
-            if warning.is_some() && self.warped_art.bent_in(doc, n) {
-                self.warn(WARPED_PATHS);
+            if warning.is_some() {
+                self.warn_bent_copy(doc, n);
             }
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
             let painted = self.painted;
@@ -3710,12 +3736,7 @@ impl<'a> Writer<'a> {
                 self.drawn += 1;
                 self.copied += 1;
                 let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
-                if self.warped_patterns.contains(pattern) || styles::copy_loses_warp(self.pattern_styled.get(pattern)) {
-                    self.warn(WARPED_PATHS);
-                }
-                if self.distorted_tiles.contains(pattern) || styles::copy_loses_distort(self.pattern_styled.get(pattern)) {
-                    self.warn(DISTORTED_PATHS);
-                }
+                self.warn_tile_copy(pattern);
                 let page_doc = std::mem::replace(&mut self.doc, doc);
                 // The region in the pattern's space, where the offsets are.
                 let mut clip = region.clone();

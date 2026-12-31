@@ -839,6 +839,7 @@ fn export_held_inner(
     w.own_strokes = refused.own_strokes.clone();
     if scale == 1.0 {
         w.warped_art = writer::WarpedArt::of(doc, &symbol_styled, &pattern_styled, &w.warped_patterns);
+        w.distorted_art = writer::WarpedArt::of_distorts(doc, &symbol_styled, &pattern_styled, &w.distorted_tiles);
     }
     (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
     (w.unbaked_type, w.expanded_type) = (unbaked_type, expanded_type);

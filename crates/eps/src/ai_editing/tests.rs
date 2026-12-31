@@ -26682,15 +26682,17 @@ fn a_warped_path_where_no_object_has_a_style_gives_the_warning() {
     put(&mut doc, g);
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(!out.warnings.iter().any(|w| w == writer::WARPED_PATHS), "{:?}", out.warnings);
-    // A document of a knockout shape alone, on artboards that need a large canvas.
-    for (effects, warned) in [(vec![arc()], true), (vec![], false)] {
+    // A document of a knockout shape alone, on artboards that need a large canvas, with a Warp on its
+    // fill, with Zig Zag on the object and with neither.
+    let zig_zag = fx("distort.zigZag", serde_json::json!({"size": 4.0, "relative": false}));
+    for (on_fill, on_object, warned) in [(vec![arc()], vec![], true), (vec![], vec![zig_zag], true), (vec![], vec![], false)] {
         let mut doc = Document::new(20_000.0, 100.0);
-        let mut n = rect(&mut doc, filled(effects));
+        let mut n = rect(&mut doc, Appearance { effects: on_object, ..filled(on_fill) });
         n.knockout_shape = true;
         put(&mut doc, n);
         assert!(super::canvas_scale(&doc) != 1.0);
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(!out.warnings.iter().any(|w| w == writer::WARPED_PATHS), "{:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::WARPED_PATHS || w == writer::DISTORTED_PATHS), "{:?}", out.warnings);
         assert_eq!(out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), warned, "{:?}", out.warnings);
     }
 }
@@ -26699,8 +26701,9 @@ fn a_warped_path_where_no_object_has_a_style_gives_the_warning() {
 /// where the save writes a copy of that art, which has no art styles: one repeat of a pattern of
 /// bricks, a pattern written as its tiles, an instance written as its symbol's art, instances and type
 /// with an effect (also in a pattern's tile, in a blend, and of a symbol that places the masked one),
-/// an inline graphic, and an instance and a pattern fill in an envelope written as its art. The same
-/// art without the Warp doesn't give it, nor does an instance in an envelope written live.
+/// an inline graphic, and an instance and a pattern fill in an envelope written as its art. A path with
+/// Zig Zag on the object there gives the warning about geometry effects other than a Warp. The same
+/// art without these effects gives neither, nor does an instance in an envelope written live.
 #[test]
 fn a_warped_path_in_a_copied_mask_gives_the_warning() {
     // GUARDS: the copies were written without the Warp and without a warning.
@@ -26846,18 +26849,21 @@ fn a_warped_path_in_a_copied_mask_gives_the_warning() {
         ("a bent instance in a disabled mask", bent_disabled, false, Some(writer::ENVELOPES)),
     ];
     for (what, make, tiles, other) in copied {
-        for (effects, warned) in [(vec![arc()], true), (vec![], false)] {
+        // A Warp on the fill, Zig Zag on the object and neither, with how often each warning is given.
+        let zig_zag = fx("distort.zigZag", serde_json::json!({"size": 4.0, "relative": false}));
+        for (on_fill, on_object, want) in [(vec![arc()], vec![], (1, 0)), (vec![], vec![zig_zag], (0, 1)), (vec![], vec![], (0, 0))] {
             let mut doc = Document::new(200.0, 100.0);
             let mut fill = FillLayer::new(solid(LEAF));
-            fill.effects = effects;
-            let bent = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 40.0)), vec![AppearanceItem::Fill(fill)]);
+            fill.effects = on_fill;
+            let mut bent = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 40.0)), vec![AppearanceItem::Fill(fill)]);
+            bent.appearance.effects = on_object;
             let art = masked_square(&mut doc, bent);
             make(&mut doc, art);
             let export = || export_ai_editing(&doc, &opts()).unwrap();
             let out = if tiles { as_tiles(export) } else { export() };
-            let count = out.warnings.iter().filter(|w| *w == writer::WARPED_PATHS).count();
-            assert_eq!(count, usize::from(warned), "{what}, warned {warned}: {:?}", out.warnings);
-            assert!(other.is_none_or(|other| out.warnings.iter().any(|w| w == other)), "{what}, warned {warned}: {:?}", out.warnings);
+            let count = |warning: &str| out.warnings.iter().filter(|w| *w == warning).count();
+            assert_eq!((count(writer::WARPED_PATHS), count(writer::DISTORTED_PATHS)), want, "{what}: {:?}", out.warnings);
+            assert!(other.is_none_or(|other| out.warnings.iter().any(|w| w == other)), "{what}, {want:?}: {:?}", out.warnings);
         }
     }
     // An envelope written live has the instance itself in its contents.
@@ -34349,13 +34355,15 @@ fn a_member_hidden_for_itself_covers_no_copy_of_a_hidden_group() {
 
 /// Objects whose Transform makes copies are written with their style up to as many as the reader
 /// checks in one file ([`crate::import::MAX_COPY_CHECKS`]); the next is written as its drawn
-/// look, with the warning about links left out.
+/// look, with the warnings about links and geometry effects left out.
 #[test]
 fn objects_with_copies_past_the_readers_checks_are_written_without_their_link() {
     let most = crate::import::MAX_COPY_CHECKS;
     for (count, left_out) in [(most, false), (most + 1, true)] {
         let out = export_ai_editing(&repeated_squares(count), &opts()).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), left_out, "{count}: {:?}", out.warnings);
+        for lost in [writer::STYLE_LINKS, writer::DISTORTED_PATHS] {
+            assert_eq!(out.warnings.iter().any(|w| w == lost), left_out, "{count}, {lost}: {:?}", out.warnings);
+        }
         assert_eq!(shown(&out.program).matches("(Repeated) XW").count(), most, "{count}");
     }
 }
@@ -34417,7 +34425,8 @@ fn objects_with_copies_in_two_groups_written_without_their_effects_keep_their_li
 }
 
 /// An object whose last copy lies under the rest of it opens as its drawn look, so it is written as
-/// that look, with the warning about links left out, and takes none of the reader's checks.
+/// that look, with the warnings about links and geometry effects left out, and takes none of the
+/// reader's checks.
 #[test]
 fn an_object_whose_last_copy_does_not_show_is_written_without_its_link() {
     let most = crate::import::MAX_COPY_CHECKS;
@@ -34433,7 +34442,9 @@ fn an_object_whose_last_copy_does_not_show_is_written_without_its_link() {
     n.extras_mut().graphic_style = Some(10);
     doc.insert(Some(layer), 0, n).unwrap();
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
+    for lost in [writer::STYLE_LINKS, writer::DISTORTED_PATHS] {
+        assert!(out.warnings.iter().any(|w| w == lost), "{lost}: {:?}", out.warnings);
+    }
     let program = shown(&out.program);
     assert_eq!((program.matches("(Turned) XW").count(), program.matches("(Repeated) XW").count()), (0, most));
 }
@@ -35397,15 +35408,27 @@ fn live_effects(n: &Node) -> usize {
     count
 }
 
-/// A path that no art style is looked for has the warning too: one in a symbol's own art and a
-/// clipping path. A guide, which draws nothing, and a path that keeps its effect have none.
+/// A path that no art style is looked for has the warning too: one in a symbol's own art or a
+/// pattern's tile, one cut to type and a clipping path. A guide, which draws nothing, and a path that
+/// keeps its effect have none.
 #[test]
 fn a_distorted_path_outside_the_styled_objects_gives_the_warning() {
+    type Make = fn(&mut Document, Node) -> Node;
     let jagged = |doc: &mut Document| plain_rect(doc, "D", vec![fx("distort.zigZag", serde_json::json!({"size": 4.0, "relative": false}))]);
-    let cases: [(&str, bool, fn(&mut Document, Node) -> Node); 4] = [
+    let cases: [(&str, bool, Make); _] = [
         ("symbol", true, |doc, n| {
             doc.symbols.push(Symbol { dynamic: false, name: "Edge".into(), art: Arc::new(n) });
             instance(doc, "Edge", Affine::IDENTITY)
+        }),
+        ("pattern", true, |doc, n| {
+            let mut def = vectorcraft_doc::PatternDef::new("Edge", vec![Arc::new(n)]);
+            def.tile = Rect::new(0.0, 0.0, 80.0, 60.0);
+            doc.patterns.push(def);
+            painted(doc, shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), vec![tiled_fill("Edge", Affine::IDENTITY)])
+        }),
+        ("cut to type", true, |doc, n| {
+            let cutter = label(doc, 20.0, 40.0, "Type");
+            group(doc, vec![cutter, n], true)
         }),
         ("clipping path", true, |doc, mut n| {
             if let NodeKind::Path { clipping, .. } = &mut n.kind {
