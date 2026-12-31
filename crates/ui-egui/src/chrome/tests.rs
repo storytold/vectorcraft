@@ -1456,6 +1456,19 @@ fn the_control_bar_s_switches_name_their_shortcut_in_the_hover_text() {
     }
 }
 
+#[test]
+fn the_safe_mode_button_names_its_shortcut_in_the_hover_text() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("shortcuts.set", json!({"id": "help.safeMode", "shortcut": "Shift+F11", "force": true})).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(400.0, 200.0), |app, ui| super::Trailing::Safe.show(app, ui));
+    let at = bar.named("Safe Mode").rect.center();
+    bar.frame(vec![egui::Event::PointerMoved(at)]).advance(2.0).frame(vec![]).frame(vec![]);
+    let named = crate::keymap::with_keys("Safe Mode…", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+    let shown = bar.texts();
+    assert!(shown.iter().any(|text| text.text == named), "{named} in {shown:?}");
+}
+
 fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {
     let tree = bar.tree();
     let rows: Vec<_> = tree

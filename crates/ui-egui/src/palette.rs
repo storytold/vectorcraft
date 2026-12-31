@@ -2135,7 +2135,15 @@ mod tests {
         for (engine, ui) in WRAPPED {
             assert!(ids.contains(*ui) && !ids.contains(*engine), "{ui} listed, {engine} not");
         }
-        for id in ["ui.panelView", "toolbar.addTool", "plugin.dialog", crate::shortcuts::switches::TOGGLE, crate::scripts_menu::COMMAND] {
+        for id in [
+            "ui.panelView",
+            "toolbar.addTool",
+            "plugin.dialog",
+            "window.swatchLibrary",
+            "ui.colorGuideLimit",
+            crate::shortcuts::switches::TOGGLE,
+            crate::scripts_menu::COMMAND,
+        ] {
             assert!(menus::UI_COMMANDS.iter().any(|c| c.0 == id), "{id} is a UI command");
             assert!(!ids.contains(id), "{id} needs a param");
         }

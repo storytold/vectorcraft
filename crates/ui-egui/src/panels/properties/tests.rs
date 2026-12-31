@@ -288,6 +288,26 @@ fn several_paths_offer_group_clipping_mask_and_unite() {
     assert!(panel.shows("Group") && !panel.shows("Unite"), "path and type");
 }
 
+#[test]
+fn the_unite_quick_action_names_the_shortcut_for_a_permanent_unite() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = new_app();
+    let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 40.0, 40.0, 40.0, 40.0));
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| super::selection_sections::quick_actions(app, ui, false));
+    let named = crate::keymap::with_keys("Unite", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+    for (compound, mods, expected) in [(false, Modifiers::NONE, true), (true, Modifiers::NONE, false), (true, Modifiers::ALT, true)] {
+        panel.app().ui.shape_modes_compound = compound;
+        panel.frame_with(vec![Event::ModifiersChanged(mods)]);
+        panel.hover("Unite");
+        panel.advance(2.0);
+        panel.frame();
+        panel.frame();
+        assert_eq!(!panel.painted(&named).is_empty(), expected, "{:?}", panel.texts());
+    }
+}
+
 /// #6333: the Unite Quick Action is the Pathfinder panel's Shape Mode. A click unites the paths;
 /// Alt-click makes a compound shape; the Compound Shapes setting swaps the two; selected members of
 /// a compound shape take Add.

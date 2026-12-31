@@ -606,15 +606,26 @@ fn action_icon(id: &str, tools: crate::icons::ToolIcons) -> Option<&'static str>
 /// One Quick Actions button, the `place.0`th of `place.1`, with its context menu: Move Left, Move Right and Remove
 /// from Quick Actions. Unite is the Pathfinder panel's Shape Mode, which the caller runs: it returns whether Alt was
 /// held when Unite was clicked, and `None` for any other button or no click.
-pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool, tools: crate::icons::ToolIcons) -> Option<bool> {
+pub(super) fn button(
+    ui: &mut Ui,
+    action: &Shown,
+    unite_tip: Option<&str>,
+    place: (usize, usize),
+    rtl: bool,
+    tools: crate::icons::ToolIcons,
+) -> Option<bool> {
     let mut response = None;
     let mut unite = None;
     // A menu owned by a dimmed button takes no clicks, so the row around the button owns the menu and a right click
     // on the button opens it while the command is off.
     let row = Row::new()
         .show(ui, |ui, _| {
-            let button =
-                if action.id == UNITE { Button::new(action.label.clone()) } else { Button::command(action.run.clone()).label(action.label.clone()) };
+            let button = if action.id == UNITE {
+                let button = Button::new(action.label.clone());
+                if let Some(tip) = unite_tip { button.tooltip(tip.to_owned()) } else { button }
+            } else {
+                Button::command(action.run.clone()).label(action.label.clone())
+            };
             let button = match action_icon(&action.id, tools) {
                 Some(icon) => button.icon(IconId::new(icon)),
                 None => button,
@@ -636,6 +647,13 @@ pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bo
 
 /// The Unite Quick Action's command.
 pub(super) const UNITE: &str = "object.pathfinder.unite";
+
+/// The shortcut tooltip of the Unite Quick Action, when shown.
+pub(super) fn unite_tip(app: &VectorcraftApp, ctx: &egui::Context, actions: &[Shown]) -> Option<String> {
+    let unite = actions.iter().find(|action| action.enabled && action.id == UNITE)?;
+    let members = !vectorcraft_engine::cmd::selected_member_modes(&app.session).is_empty();
+    super::super::pathfinder::shape_mode_shortcut_tip(app, UNITE, &unite.label, members, ctx.input(|i| i.modifiers.alt))
+}
 
 /// Move Left, Move Right and Remove from Quick Actions for the Quick Action `action`, the `place.0`th of `place.1`.
 fn edit_items(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) {

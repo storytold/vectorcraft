@@ -1417,6 +1417,23 @@ fn reset_transformation_is_enabled_for_a_transformed_instance_and_resets_it() {
     assert!(close(xf(&p.app()), master), "the Control bar's Reset resets the instance: {:?} vs {master:?}", xf(&p.app()));
 }
 
+#[test]
+fn symbol_bar_reset_names_its_shortcut_in_the_hover_text() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = leaf_and_dot();
+    let leaf = instance_of(&app, "Leaf").expect("a Leaf instance");
+    app.run("select.set", json!({"ids": [leaf.0]})).unwrap();
+    app.run("object.rotate", json!({"angle": 30})).unwrap();
+    app.run("shortcuts.set", json!({"id": "symbol.instance.resetTransform", "shortcut": "Shift+F11", "force": true})).unwrap();
+    let mut panel = harness(app, symbol_bar);
+    panel.hover("Reset");
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    let named = crate::keymap::with_keys("Reset Transformation", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+    assert!(!panel.painted(&named).is_empty(), "{:?}", panel.texts());
+}
+
 /// The Control bar's Edit Symbol names the shortcut of its command in its hover text, and names none while a symbol
 /// nested in a dynamic instance is selected, which the shortcut does not edit.
 #[test]

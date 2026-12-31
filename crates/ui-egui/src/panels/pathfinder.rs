@@ -129,6 +129,8 @@ fn tip(name: &str, op: &str) -> TooltipSpec {
     TooltipSpec::new(name.to_string()).disabled_text(tl!(selection_hint(minimum_operands(op))).to_string())
 }
 
+const UNITE_ALT_HINT: &str = tl_later!("Hold Alt to unite a single path");
+
 fn selection_hint(minimum: usize) -> &'static str {
     if minimum == 1 { "Select Art" } else { "Select two or more objects, or a group" }
 }
@@ -157,6 +159,25 @@ pub(crate) fn shape_mode(app: &mut VectorcraftApp, op: &str, mode: ShapeMode, me
     }
 }
 
+/// The shortcut tooltip for a Shape Mode that runs its Pathfinder command.
+pub(crate) fn shape_mode_shortcut_tip(app: &VectorcraftApp, command: &str, name: &str, members: bool, alt: bool) -> Option<String> {
+    if members || alt != app.ui.shape_modes_compound {
+        return None;
+    }
+    let chords = crate::menus::all_shortcuts_of(app, command);
+    (!chords.is_empty()).then(|| crate::keymap::with_keys(name, &chords))
+}
+
+/// The modifier, setting and shortcut inputs of the retained Shape Mode buttons.
+pub(crate) fn shortcut_inputs(app: &VectorcraftApp, ctx: &egui::Context) -> impl PartialEq + Send + Sync + use<> {
+    let chords = crate::menus::command_chords(app);
+    (
+        ctx.input(|i| i.modifiers.alt),
+        app.ui.shape_modes_compound,
+        SHAPE_MODES.map(|(_, _, op)| chords(&CommandRef::new(format!("object.pathfinder.{op}")))),
+    )
+}
+
 /// The four Shape Mode buttons, in [`SHAPE_MODES`]'s order, each with the icon `icons` names for
 /// it: the Pathfinder panel's and the Properties panel's. A click goes through [`shape_mode`].
 pub(crate) fn shape_mode_buttons(app: &mut VectorcraftApp, ui: &mut Ui, icons: [&'static str; 4]) {
@@ -168,6 +189,7 @@ pub(crate) fn shape_mode_buttons(app: &mut VectorcraftApp, ui: &mut Ui, icons: [
     let mixed = !modes.is_empty() && shared.is_none();
     // Selected members can always take a mode.
     let count = if modes.is_empty() { n } else { n.max(2) };
+    let alt = ui.input(|i| i.modifiers.alt);
     for (((_, label, op), mode), icon) in SHAPE_MODES.into_iter().zip(ShapeMode::ALL).zip(icons) {
         let glyph = ShapeModeGlyph { icon: IconId::new(icon), mixed };
         // The glyph paints the icon in its own inks, so it is used only for the question mark (mixed modes
@@ -175,14 +197,11 @@ pub(crate) fn shape_mode_buttons(app: &mut VectorcraftApp, ui: &mut Ui, icons: [
         let spec = if mixed { IconSpec::glyph(&glyph) } else { IconSpec::svg(IconId::new(icon)) };
         let value = if mixed { Mixed::Mixed } else { Mixed::Same(shared == Some(mode)) };
         let name = operation_name(op).unwrap_or(label);
-        let makes_compound = ui.input(|i| i.modifiers.alt) != app.ui.shape_modes_compound;
-        let tooltip = if op == "unite" && count == 1 && makes_compound && app.ui.shape_modes_compound {
-            TooltipSpec::new(tl!("Hold Alt to unite a single path").to_string())
-        } else if modes.is_empty() && !makes_compound {
-            // A click runs the operation's command, so the hover text names its shortcuts ([`shape_mode`]).
-            tip(&crate::menus::name_with_keys(app, name, &format!("object.pathfinder.{op}")), op)
+        let tooltip = if op == "unite" && count == 1 && app.ui.shape_modes_compound && !alt {
+            TooltipSpec::new(tl!(UNITE_ALT_HINT).to_string())
         } else {
-            tip(name, op)
+            let shortcut = shape_mode_shortcut_tip(app, &format!("object.pathfinder.{op}"), name, !modes.is_empty(), alt);
+            tip(shortcut.as_deref().unwrap_or(name), op)
         };
         let out = ToggleButton::new(name.to_string(), Bind::given(value))
             .icon(spec)
@@ -294,12 +313,6 @@ mod tests {
         crate::i18n::set_current(crate::i18n::Lang::EN);
         let mut panel = Panel::new(two_squares(), show);
         panel.app().run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
-        let hovered = |panel: &mut Panel| {
-            panel.hover("Unite");
-            panel.advance(2.0);
-            panel.frame();
-            panel.frame();
-        };
         let named = crate::keymap::with_keys("Unite", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
         for (compound, mods, wanted) in [
             (false, Modifiers::NONE, [1, 0]),
@@ -310,10 +323,53 @@ mod tests {
         ] {
             panel.app().ui.shape_modes_compound = compound;
             panel.frame_with(vec![egui::Event::ModifiersChanged(mods)]);
-            hovered(&mut panel);
+            hover_unite(&mut panel);
             let shown = [named.as_str(), "Unite"].map(|text| panel.painted(text).len());
             assert_eq!(shown, wanted, "compound {compound}, {mods:?}: {:?}", panel.texts());
         }
+    }
+
+    fn hover_unite(panel: &mut Panel) {
+        panel.hover("Unite");
+        panel.advance(2.0);
+        panel.frame();
+        panel.frame();
+    }
+
+    #[test]
+    fn a_shape_mode_omits_the_shortcut_for_a_selected_compound_shape_member() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = two_squares();
+        app.run("object.compoundShape.make", json!({"mode": "subtract"})).unwrap();
+        let st = app.session.active().unwrap();
+        let shape = st.doc.node(st.selection.objects[0]).unwrap();
+        let member = shape.children().unwrap().last().unwrap().id;
+        app.run("select.set", json!({"ids": [member.0]})).unwrap();
+        assert_eq!(vectorcraft_engine::cmd::selected_member_modes(&app.session), [ShapeMode::Subtract]);
+        app.run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
+        let mut panel = Panel::new(app, show);
+        hover_unite(&mut panel);
+        let named = crate::keymap::with_keys("Unite", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+        assert!(!panel.painted("Unite").is_empty());
+        assert!(panel.painted(&named).is_empty(), "{:?}", panel.texts());
+    }
+
+    #[test]
+    fn unite_on_one_path_shows_the_alt_hint_and_then_the_shortcut() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = two_squares();
+        let path = app.session.active().unwrap().selection.objects[0];
+        app.run("select.set", json!({"ids": [path.0]})).unwrap();
+        app.ui.shape_modes_compound = true;
+        app.run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
+        let mut panel = Panel::new(app, show);
+        hover_unite(&mut panel);
+        assert!(!panel.painted(UNITE_ALT_HINT).is_empty(), "{:?}", panel.texts());
+        panel.frame_with(vec![egui::Event::ModifiersChanged(Modifiers::ALT)]);
+        hover_unite(&mut panel);
+        let named = crate::keymap::with_keys("Unite", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+        assert!(!panel.painted(&named).is_empty(), "{:?}", panel.texts());
+        assert!(panel.painted(UNITE_ALT_HINT).is_empty());
     }
 
     /// Whether the panel menu's Trap… row is enabled, as the panel menu shows it.
