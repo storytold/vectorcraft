@@ -71,13 +71,16 @@ pub(super) fn type_box(n: &Node, t: &TextObject) -> Rect {
 }
 
 /// The type path of type `n` when it gives the solids their paint ([`super::solid_paints`]): it is
-/// painted, and the object has no paint of its own.
+/// painted, and the object has no paint of its own. It is the path after its own geometry effects
+/// ([`super::after_own_effects`]).
 pub(super) fn type_frame(n: &Node) -> Option<PathData> {
     if n.appearance.items.iter().any(crate::paints) {
         return None;
     }
     let frame = n.type_path_shape().filter(|frame| frame.appearance.items.iter().any(crate::paints))?;
-    frame.path_data().filter(|path| path.bounds().is_some()).cloned()
+    let mut subpaths = vec![];
+    crate::geometry::measuring_effects(|| super::walk_type_shapes(&frame, &mut |_, path| subpaths.extend(path.subpaths.iter().cloned())));
+    Some(PathData::new(subpaths)).filter(|path| path.bounds().is_some())
 }
 
 /// Is `paint` a freeform gradient, whose points spread by the size of the box it paints?

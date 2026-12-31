@@ -2715,6 +2715,12 @@ impl Drop for SolidShapes {
     }
 }
 
+/// What `make` makes as the shapes of a solid ([`SolidShapes`]).
+pub(crate) fn in_solid_shapes<R>(make: impl FnOnce() -> R) -> R {
+    let _shapes = SolidShapes::enter();
+    make()
+}
+
 /// Is the art being made what a 3D effect around it builds from ([`SolidShapes`])?
 pub(crate) fn makes_solid_shapes() -> bool {
     SOLID_SHAPES.get()

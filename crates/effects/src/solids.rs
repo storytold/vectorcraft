@@ -1,5 +1,6 @@
 //! Extrude & Bevel, Inflate, Rotate, Extrude & Bevel (Classic) and Rotate (Classic) as live, shaded vector art,
 //! shared by the canvas and every exporter. Like Revolve, the source path stays editable and the effect draws its 3D faces.
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -346,11 +347,35 @@ pub(crate) fn profile(n: &Node) -> Option<(PathData, FillRule)> {
         NodeKind::Text(_) => {
             let _paths = crate::reshape::PathShapes::enter();
             let mut subpaths = vec![];
-            crate::outline_text(n)?.walk(&mut |c| subpaths.extend(c.path_data().into_iter().flat_map(|p| p.subpaths.iter().cloned())));
+            walk_type_shapes(&crate::outline_text(n)?, &mut |_, p| subpaths.extend(p.subpaths.iter().cloned()));
             (!subpaths.is_empty()).then(|| (PathData::new(subpaths), FillRule::NonZero))
         }
         _ => None,
     }
+}
+
+/// Call `each` with the paths of `outlined`, the outlines of type, and their outlines, as they are after
+/// the geometry effects on them ([`after_own_effects`]).
+fn walk_type_shapes(outlined: &Node, each: &mut dyn FnMut(&Node, &PathData)) {
+    outlined.walk(&mut |c| {
+        if c.path_data().is_some() {
+            after_own_effects(c).walk(&mut |c| {
+                if let Some(path) = c.path_data() {
+                    each(c, path);
+                }
+            });
+        }
+    });
+}
+
+/// Path `c`, one of the outlines of type, after its geometry effects, as the canvas draws it: its type
+/// path can have effects of its own. Those of its fills and strokes stay on them. A path with a 3D effect
+/// stays as it is.
+fn after_own_effects(c: &Node) -> Cow<'_, Node> {
+    if !crate::has_geometry(&c.appearance.effects) {
+        return Cow::Borrowed(c);
+    }
+    crate::group::in_solid_shapes(|| crate::reshape::own_effects_art(None, c)).map_or(Cow::Borrowed(c), Cow::Owned)
 }
 
 /// What a 3D effect paints `n` with: its own fills and strokes, else, for type that has none, the
@@ -362,8 +387,8 @@ pub(crate) fn solid_paints(n: &Node) -> Vec<AppearanceItem> {
     }
     let mut runs = vec![];
     if let Some(outlined) = crate::outline_text(n) {
-        outlined.walk(&mut |c| {
-            if runs.is_empty() && c.path_data().is_some() {
+        walk_type_shapes(&outlined, &mut |c, path| {
+            if runs.is_empty() && !path.is_empty() {
                 runs = c.appearance.items.iter().filter(|i| crate::paints(i)).cloned().collect();
             }
         });
