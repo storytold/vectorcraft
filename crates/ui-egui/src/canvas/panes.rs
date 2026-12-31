@@ -172,7 +172,8 @@ impl PaneSource {
         let mut cache = cache_key(app, ctx, st, env.tokens.tokens(), cv, (pw, ph, ppp), (pixel, smooth_images, followed, placed));
         // The current document's drag and Image Trace hold are not this document's, and this view has
         // its own Outline or Preview.
-        (cache.dragging, cache.trace_source, cache.outline) = (false, None, v.outline);
+        cache.dragging = false;
+        (cache.outline, cache.trace_source) = super::raster::canvas_trace_inputs(app, Some(w));
         cache.backdrop = backdrop(app, st, v.outline);
         let opts = frame_options(app, &cache, st.shown_mask(), smooth_images);
         let (fw, fh, view) = frame_view(pixel, (pw, ph), cv, ppp);
