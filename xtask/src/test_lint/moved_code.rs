@@ -977,7 +977,9 @@ mod tests {
         let c = "crates/c/src/tests.rs";
         assert_eq!(since(&[(A, WAITS)], &[(B, WAITS), (c, WAITS)]), [sleep(c, 4)], "one removal stands for one addition");
         let twice = format!("{WAITS}\n{WAITS}");
-        assert_eq!(since(&[(A, WAITS)], &[(A, &twice)]).len(), 1, "beside the code it copies");
+        // Two tests with one name are a hit of `name-clash` too.
+        let sleeps = since(&[(A, WAITS)], &[(A, &twice)]).into_iter().filter(|(.., rule)| *rule == "sleep").count();
+        assert_eq!(sleeps, 1, "beside the code it copies");
     }
 
     #[test]
