@@ -1390,15 +1390,26 @@ fn a_glyph_whose_colours_are_left_out_is_filled_and_stroked_as_outlines() {
     use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_as, solid_png};
     const FAMILY: &str = "Realtext Oversized";
     FontDb::global().add_font(colour_bitmap_font_as(FAMILY, true, &solid_png(1025, COLOUR_LARGE)).unwrap());
-    let written = |text: &str| {
+    let styled = |text: &str| {
         let mut run = unpainted(text, 24.0);
         run.style.font_family = FAMILY.into();
-        ops(&fill_under_stroke(vec![run], 24.0, 1.0, 1.0))
+        fill_under_stroke(vec![run], 24.0, 1.0, 1.0)
     };
-    assert!(written("F").contains("2 Tr"), "other glyphs are filled and stroked text");
-    let written = written(&format!("{COLOUR_CHAR}F"));
+    assert!(ops(&styled("F")).contains("2 Tr"), "other glyphs are filled and stroked text");
+    let written = ops(&styled(&format!("{COLOUR_CHAR}F")));
     assert!(!written.contains("2 Tr") && written.contains("3 Tr"), "outlines with invisible text");
     assert!(!written.contains("/Type3"), "no bitmap in either");
+
+    let glyph = pdf(&styled(&COLOUR_CHAR.to_string()), false);
+    let mut filled = false;
+    let mut stroked = false;
+    import_as(&glyph.bytes, TextAs::Text).walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            filled |= n.appearance.has_drawn_fill();
+            stroked |= n.appearance.has_drawn_stroke();
+        }
+    });
+    assert!(filled && stroked, "the glyph's outline is filled and stroked");
 }
 
 /// Type whose characters have no paint, styled by a see-through solid fill under (or over) a
