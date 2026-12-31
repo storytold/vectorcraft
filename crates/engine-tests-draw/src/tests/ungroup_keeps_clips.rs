@@ -77,6 +77,34 @@ fn catalog_offers_ungroup_and_release_only_for_their_selection_targets() {
     assert!(enabled(&s, "object.ungroup"));
 }
 
+/// Ungroup and Release Clipping Mask run with `ids` or `includeClipGroups` while the catalogue does not offer them for
+/// the selection, and Ungroup's reason for a kept clip group is the warning that running it gives.
+#[test]
+fn commands_not_offered_for_the_selection_run_with_their_own_params() {
+    let mut s = session();
+    let path = rect(&mut s, 0.0);
+    let group = plain_group(&mut s, 100.0);
+    let clips = [300.0, 400.0].map(|x| clip_group(&mut s, x));
+    let offered = |s: &Session, id: &str| find_command(id).unwrap().offered(s);
+    keep_clips(&mut s, true);
+
+    s.execute("select.set", &json!({"ids": [path.0]})).unwrap();
+    assert!(offered(&s, "object.ungroup").is_err());
+    s.execute("object.ungroup", &json!({"ids": [group.0]})).unwrap();
+    assert!(!exists(&s, group), "the group named in ids is taken apart");
+
+    s.execute("select.set", &json!({"ids": [path.0]})).unwrap();
+    assert!(offered(&s, "object.clippingMask.release").is_err());
+    s.execute("object.clippingMask.release", &json!({"ids": [clips[0].0]})).unwrap();
+    assert!(!exists(&s, clips[0]), "the clip group named in ids is released");
+
+    let kept = ungroup(&mut s, &[clips[1]], json!({})).unwrap();
+    let reason = offered(&s, "object.ungroup").unwrap_err();
+    assert_eq!(kept["warning"], json!(reason));
+    ungroup(&mut s, &[clips[1]], json!({"includeClipGroups": true})).unwrap();
+    assert!(!exists(&s, clips[1]), "includeClipGroups takes the clip group apart");
+}
+
 #[test]
 fn off_by_default_ungroup_takes_a_clip_group_apart() {
     let mut s = session();

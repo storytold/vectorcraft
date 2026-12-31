@@ -1222,7 +1222,7 @@ pub(crate) fn refusal(app: &VectorcraftApp, command: &CommandRef) -> Option<Stri
     let why = match crate::menus::why_off(app, id)? {
         Some(why) => Some(why),
         // Dimmed before the engine was asked (no Appearance subject, an input method composing).
-        None => vectorcraft_engine::find_command(id).and_then(|c| (c.enabled)(&app.session).err()),
+        None => vectorcraft_engine::find_command(id).and_then(|c| c.offered(&app.session).err()),
     };
     Some(match why {
         Some(why) => vectorcraft_engine::EngineError::Disabled(id.to_string(), why).to_string(),

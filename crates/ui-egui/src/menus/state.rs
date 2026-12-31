@@ -423,7 +423,7 @@ pub fn enabled(app: &VectorcraftApp, id: &str) -> bool {
 /// covering the document leaves the control on: its edit shows the document ([`reveal_changed`]).
 pub(crate) fn control_enabled(app: &VectorcraftApp, id: &str) -> bool {
     match vectorcraft_engine::find_command(id) {
-        Some(c) if home_covers_document(app) => (c.enabled)(&app.session).is_ok(),
+        Some(c) if home_covers_document(app) => c.offered(&app.session).is_ok(),
         _ => enabled(app, id),
     }
 }
@@ -479,7 +479,7 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
         return Some(None);
     }
     if let Some(c) = vectorcraft_engine::find_command(id) {
-        return match (c.enabled)(&app.session) {
+        return match c.offered(&app.session) {
             Ok(()) if matches!(id, "graph.setData" | "graph.setType" | "graph.column" | "graph.marker") => {
                 let has_graph = *graph_selection.get_or_insert_with(|| {
                     #[cfg(test)]

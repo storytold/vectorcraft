@@ -288,14 +288,21 @@ pub(crate) fn input_schema(schema: &Value) -> Value {
 }
 
 impl CommandSpec {
-    pub fn info(&self, s: &Session) -> CommandInfo {
-        // The catalogue describes what the current selection supports with default parameters.
-        // Keep execution checks separate: callers can pass ids or override includeClipGroups.
-        let e = (self.enabled)(s).and_then(|()| match self.id {
-            "object.ungroup" if !selection_has_ungroup_target(s) => Err("no group to ungroup in the selection".into()),
-            "object.clippingMask.release" if !selection_has_clipping_release_target(s) => Err("no clipping mask to release in the selection".into()),
+    /// Whether menus, controls and the command catalogue offer the command, else why not: its [`Self::enabled`] check,
+    /// and for Ungroup and Release Clipping Mask also an object in the selection that they act on with default
+    /// parameters. [`Session::execute`] asks `enabled` alone, since its caller can pass `ids` or `includeClipGroups`.
+    pub fn offered(&self, s: &Session) -> std::result::Result<(), String> {
+        (self.enabled)(s)?;
+        match self.id {
+            "object.ungroup" => object::can_ungroup_selection(s),
+            "object.clippingMask.release" => object::can_release_clipping_selection(s),
             _ => Ok(()),
-        });
+        }
+    }
+
+    /// The command's metadata, enabled while it is [`Self::offered`].
+    pub fn info(&self, s: &Session) -> CommandInfo {
+        let e = self.offered(s);
         let schema = self.schema.map(vectorcraft_apischema::ParamSchema::to_json);
         CommandInfo {
             id: self.id,
