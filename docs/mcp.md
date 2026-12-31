@@ -10416,7 +10416,7 @@ group like any other. Inside such an object the clip group adds its shape once i
 its member, gets a geometry effect or another object, or is copied to another place by itself, and once the member that
 it draws like is deleted or moved to another object. This also holds when it is in a group without its member and the edit
 changes that group. It stays without a shape when an edit changes only its member, both of them together, or only the
-stacking order.
+stacking order, and so does the new one when it is duplicated together with another object, also in a group.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object

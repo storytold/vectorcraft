@@ -218,6 +218,23 @@ fn a_raised_copy_edited_by_itself_adds_its_shape_again() {
         assert_eq!(area_and_copies(&node(&s, shape)), (before, 1, 1), "{case}: undone");
     }
 
+    // Two groups with a marked copy each, duplicated together.
+    let mut s = Session::new();
+    let (shape, _, copy) = shape_with_a_raised_copy(&mut s);
+    run(&mut s, "select.set", json!({"ids": [copy.0]}));
+    run(&mut s, "edit.duplicate", json!({}));
+    let twin = selected(&s)[0];
+    let groups = [copy, twin].map(|id| {
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "object.group", json!({}))["id"].clone()
+    });
+    assert_eq!(area_and_copies(&node(&s, shape)).1, 2, "a copy in each group");
+    run(&mut s, "select.set", json!({"ids": groups}));
+    run(&mut s, "edit.duplicate", json!({"dx": 0, "dy": 100}));
+    let (after, clips, marked) = area_and_copies(&node(&s, shape));
+    assert!((after - wanted).abs() < 0.5, "two groups: {after}, not {wanted}");
+    assert_eq!((clips, marked), (4, 2), "both duplicates are shapes");
+
     // Without the member, only the other one (50 to 150) and the copy inside it are left.
     let mut s = Session::new();
     let (shape, member, copy) = shape_with_a_raised_copy(&mut s);
@@ -269,7 +286,14 @@ fn a_raised_copy_keeps_its_mark_until_it_is_edited_apart() {
 /// effect without that member, and stays when the member is in the group too.
 #[test]
 fn a_raised_copy_keeps_its_mark_only_with_the_member_it_draws_like() {
-    let cases = [("repainted", false), ("member away", false), ("group effect", false), ("with the other", false), ("with its own", true)];
+    let cases = [
+        ("repainted", false),
+        ("member away", false),
+        ("group effect", false),
+        ("with the other", false),
+        ("with its own", true),
+        ("both edited", true),
+    ];
     for (case, marked) in cases {
         let mut s = Session::new();
         let (_, member, copy) = shape_with_a_raised_copy(&mut s);
@@ -296,6 +320,11 @@ fn a_raised_copy_keeps_its_mark_only_with_the_member_it_draws_like() {
             "group effect" => {
                 let group = grouped(&mut s, &[copy.0]);
                 run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveV": 100}, "ids": [group], "item": null}));
+            }
+            "both edited" => {
+                grouped(&mut s, &[other.0, copy.0]);
+                run(&mut s, "select.set", json!({"ids": [member.0, copy.0]}));
+                run(&mut s, "object.move", json!({"dx": 0, "dy": 30}));
             }
             _ => {
                 let beside = if marked { member } else { other };
