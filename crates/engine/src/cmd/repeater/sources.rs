@@ -1,4 +1,4 @@
-//! Commands for the source list in Repeater Style.
+//! Commands for the source list in the Repeater panel.
 
 use std::sync::Arc;
 

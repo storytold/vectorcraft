@@ -13,8 +13,9 @@ use crate::{UiState, VectorcraftApp};
 /// What VectorCraft saves between runs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppSettings {
-    /// The UI state with the engine preferences (`engine_prefs`).
-    pub ui: UiState,
+    /// The UI state with the engine preferences (`engine_prefs`). Boxed: it takes tens of kilobytes, and the settings
+    /// store passes the settings by value through many calls.
+    pub ui: Box<UiState>,
 }
 
 impl Settings for AppSettings {
@@ -48,7 +49,7 @@ pub fn parse_legacy(bytes: &[u8]) -> Result<(AppSettings, Vec<SectionError>), St
     if !read.intact {
         errors.push(SectionError { section: "docking".into(), message: "part of the saved layout could not be read and was reset".into() });
     }
-    Ok((AppSettings { ui: read.ui }, errors))
+    Ok((AppSettings { ui: Box::new(read.ui) }, errors))
 }
 
 /// Reads `saved` as `T`, one value at a time when it does not fit whole. A value that does not fit is
@@ -159,7 +160,7 @@ fn name_current_action_set(raw: &mut Value) {
 /// The settings `app` would save now. What a start resets (the status line, the popped-out panel,
 /// the palette) is left at its default, so it never makes a change to save.
 pub fn from_app(app: &VectorcraftApp) -> AppSettings {
-    let mut ui = app.ui.clone();
+    let mut ui = Box::new(app.ui.clone());
     ui.palette_open = false;
     ui.palette_query.clear();
     ui.status.clear();
@@ -214,7 +215,7 @@ impl<'de> Deserialize<'de> for AppSettings {
         #[derive(Default, Deserialize)]
         #[serde(default)]
         struct Saved {
-            ui: UiState,
+            ui: Box<UiState>,
             #[serde(rename = "fontsFolderConfined")]
             fonts: Option<Value>,
             #[serde(rename = "pluginsFolderConfined")]

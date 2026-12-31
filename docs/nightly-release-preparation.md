@@ -169,7 +169,9 @@ The build switch is `VECTORCRAFT_BUILD_CHANNEL=nightly-v1`, which `apps/vectorcr
 into `cfg(vectorcraft_nightly_v1)`; the identity is `VECTORCRAFT_VERSION`
 (`X.Y.Z-nightly.YYYYMMDD.<run>.<attempt>.g<sha12>`), also accepted from
 `VECTORCRAFT_OVERRIDE_VERSION`, which is the name this repository's packaging scripts already pass
-to cargo. A nightly build without that identity refuses to build.
+to cargo. A nightly build without that identity refuses to build. `apps/vectorcraft-cli/build.rs` reads
+the same variables, so the `vectorcraft-cli` of the Linux packages answers `--version` with
+`vectorcraft-cli <version>`.
 
 The executable answers `--version`, `-V` and the Launcher's `--launch-profile nightly-v1
 --profile-root <abs> --version` before root validation, logging, IPC or any window, with exactly
