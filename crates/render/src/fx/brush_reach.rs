@@ -863,6 +863,35 @@ pub(super) fn keep_live_brush_art(n: &Node, art: Option<Rect>) {
     });
 }
 
+/// What `measure` returns, which measures `drawn`, a copy of `n` without the hidden objects, guides and
+/// template layers in it, or `n` itself. The brush art of the two is the same, so what [`keep_live_brush_art`]
+/// keeps for the copy goes to `n` when [`keeping_live_brush_art`] lists `n`. The copy is listed only while
+/// `measure` runs, so no address of a dropped copy stays in the list.
+pub(crate) fn keeping_brush_art_for<T>(n: &Node, drawn: &Node, measure: impl FnOnce() -> T) -> T {
+    /// Takes the copy off the list when dropped, and gives its brush art to the object it stands for.
+    struct StandIn {
+        of: *const Node,
+        copy: *const Node,
+    }
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            LIVE_BRUSH_ART.with_borrow_mut(|kept| {
+                if let Some(art) = kept.remove(&self.copy).flatten() {
+                    kept.insert(self.of, Some(art));
+                }
+            });
+        }
+    }
+
+    let (of, copy) = (std::ptr::from_ref(n), std::ptr::from_ref(drawn));
+    let listed = of != copy && LIVE_BRUSH_ART.with_borrow(|kept| kept.contains_key(&of));
+    let _stand_in = listed.then(|| {
+        LIVE_BRUSH_ART.with_borrow_mut(|kept| kept.insert(copy, None));
+        StandIn { of, copy }
+    });
+    measure()
+}
+
 /// Is `n` a group or layer without effects, whose brush art is that of its members?
 fn holds_plain_members(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !has_object_fx(n) && !effects::has_pathfinder(n)

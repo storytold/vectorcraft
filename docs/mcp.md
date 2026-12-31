@@ -16561,7 +16561,9 @@ a shadow or outer glow has one, each fill and stroke becomes an object or an ima
 art behind the object as on the canvas, where the pixels that a blur, feather or Rasterize effect makes of a fill or
 stroke have its blend mode. PDF export does the same. A stroke of no weight can draw only through its effects, such as a
 Rasterize effect with a white background. Expand Appearance makes one image of an object with such a stroke. PDF and SVG
-export make a separate image of the stroke when the object is a path or compound path (VectorCraft's own rule). When one
+export make a separate image of the stroke when the object is a path or compound path (VectorCraft's own rule). When a
+Rasterize effect is the last raster effect of the object itself, not of one of its fills or strokes, Expand Appearance
+and PDF and SVG export make one image of all its fills and strokes instead, without a separate image of a stroke. When one
 image has to hold effects with a blend mode, as for a fill with both a Multiply Drop Shadow and a Gaussian Blur, the
 image does not blend with the art behind it, and the
 result says so in `warning` and the export in its `warnings` list (VectorCraft's own rule). `file.print` and EMF, WMF and PICT export give it

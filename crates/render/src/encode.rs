@@ -1394,7 +1394,7 @@ fn drawn_bounds_as(
             // cull by. An export's box ends where the letters and their strokes do, and that brush art.
             let letters = letters && fx::export_measures_paint(symbols, kept.as_ref().unwrap_or(n));
             let measure = |kept: Option<&Node>, held: Option<&Arc<Node>>, renderer: Option<&mut crate::Renderer>| match kept.unwrap_or(n) {
-                drawn if letters => fx::export_cull_bounds(symbols, drawn),
+                drawn if letters => fx::keeping_brush_art_for(n, drawn, || fx::export_cull_bounds(symbols, drawn)),
                 drawn => crate::bounds::effect_bounds_with(symbols, drawn, held.filter(|_| kept.is_none()), renderer),
             };
             // A new object, type and brushed live art, measured once a pass by the object held in the

@@ -1889,17 +1889,21 @@ pub(crate) fn shadows_hold_row(n: &Node, row: usize) -> bool {
 /// group of one path per fill and stroke (each keeping its own effects, so each gets an image of
 /// its own) under the object's transparency and effects. Also one with a single fill or stroke, and
 /// type ([`effects::split_type_rows`]), where that keeps their blend modes ([`splits_for_blends`]).
-/// `None` for other objects.
+/// Knockout Group is off on the group, whatever it is on `n`: the canvas draws the object as one element,
+/// whose fills and strokes never knock each other out. `None` for other objects.
 fn split_items(out: &mut Document, n: &Node) -> Option<Node> {
     let blends = splits_for_blends(n);
-    if matches!(n.kind, NodeKind::Text(_)) {
-        return if blends { effects::split_type_rows(out, n) } else { None };
+    let mut split = if matches!(n.kind, NodeKind::Text(_)) {
+        if blends { effects::split_type_rows(out, n) } else { None }
+    } else if blends || splits_items(n) {
+        expand_split_path(out, n, &mut |d, path, rule, st| Some(stroke_piece(d, path, rule, st)), blends, false)
+    } else {
+        None
+    }?;
+    if matches!(split.kind, NodeKind::Group { .. }) {
+        split.knockout = Knockout::Off;
     }
-    if !blends && !splits_items(n) {
-        return None;
-    }
-    let weightless = n.appearance.items.iter().any(|i| effects::draws(i) && !effects::paints(i));
-    expand_split_path(out, n, &mut |d, path, rule, st| Some(stroke_piece(d, path, rule, st)), blends || weightless, false)
+    Some(split)
 }
 
 /// The group of one path per fill and stroke of `n`. With `one_element` they composite as one element in

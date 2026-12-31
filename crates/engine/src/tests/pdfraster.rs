@@ -2212,22 +2212,31 @@ fn a_fill_stays_a_path_beside_the_image_of_a_stroke_of_no_weight() {
     }
 }
 
-/// The path of a fill and the image of a stroke of no weight stay one element of the knockout group around
-/// them, so the image does not knock out the fill.
+/// The path of a fill and the image of a stroke, also one of no weight, never knock each other out, whatever
+/// Knockout Group is on the path and on the group around it.
 #[test]
-fn a_fill_and_the_image_of_a_stroke_of_no_weight_are_one_knockout_element() {
-    let (mut d, mut n) = over_blue_square(false);
-    let mut row = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
-    row.effects = vec![white_rasterize()];
-    n.appearance.items.push(AppearanceItem::Stroke(row));
-    let id = n.id;
-    let mut around = Node::group(d.alloc_id(), vec![Arc::new(n)]);
-    around.knockout = Knockout::On;
-    let around_id = around.id;
-    add(&mut d, around);
+fn a_fill_and_the_image_of_a_stroke_are_one_knockout_element() {
+    for weight in [0.0, 4.0] {
+        for (outer, own) in [(Knockout::On, Knockout::Neutral), (Knockout::On, Knockout::On), (Knockout::Neutral, Knockout::On)] {
+            let (mut d, mut n) = over_blue_square(false);
+            let mut row = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), weight);
+            row.blend = vectorcraft_color::BlendMode::Multiply;
+            row.effects = vec![white_rasterize()];
+            n.appearance.items.push(AppearanceItem::Stroke(row));
+            n.knockout = own;
+            let id = n.id;
+            let mut around = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+            around.knockout = outer;
+            let around_id = around.id;
+            add(&mut d, around);
 
-    let flat = crate::flatten_raster_effects(&d).unwrap();
-    assert_eq!([around_id, id].map(|id| flat.node(id).unwrap().knockout), [Knockout::On, Knockout::Off]);
+            let flat = crate::flatten_raster_effects(&d).unwrap();
+            let split = flat.node(id).unwrap();
+            let what = format!("weight {weight}, {own:?} in {outer:?}");
+            assert_eq!(split.children().map(Vec::len), Some(2), "{what}");
+            assert_eq!([flat.node(around_id).unwrap().knockout, split.knockout], [outer, Knockout::Off], "{what}");
+        }
+    }
 }
 
 /// The image of a path has the blend mode of its stroke of no weight with a white Rasterize background
