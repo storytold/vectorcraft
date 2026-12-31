@@ -585,14 +585,14 @@ preflight-output	Screen	ეკრანი
 	Reopen the color adjustment after reverting the drawing	ნახაზი წინა ვერსიაზე დაბრუნდა: ფერის კორექცია ხელახლა გახსენით
 	This adjustment can only apply to the document where it was opened.	ეს კორექცია მხოლოდ იმ დოკუმენტზე გამოიყენება, რომელშიც გაიხსნა.
 	Snap Tolerance:	მიბმის დაშვება:
-	Always Export Group as Block Reference	ჯგუფის ყოველთვის ბლოკის მიმართვად ექსპორტირება
+	Always Export Group as Block Reference	ჯგუფის ყოველთვის ბლოკის ეგზემპლარად ექსპორტირება
 	Unit	ერთეული
 	Tones	ტონები
 	Adjustments	კორექცია
 	Review	განხილვა
 	The active document changed. Review the export selection and try again.	აქტიური დოკუმენტი შეიცვალა. გადაამოწმეთ, რა არის მონიშნული ექსპორტისთვის, და სცადეთ ხელახლა.
-	Finish the current edit before drawing the flare	ბლიკის დახატვამდე დაასრულეთ მიმდინარე რედაქტირება
-	Return to the original drawing to place or edit the flare	ბლიკის განსათავსებლად ან რედაქტირებისთვის საწყის ნახაზს დაუბრუნდით
+	Finish the current edit before drawing the flare	ანარეკლის დახატვამდე დაასრულეთ მიმდინარე რედაქტირება
+	Return to the original drawing to place or edit the flare	ანარეკლის განსათავსებლად ან რედაქტირებისთვის საწყის ნახაზს დაუბრუნდით
 	Return to the original drawing to flatten its transparency	გამჭვირვალობის გასაბრტყელებლად საწყის ნახაზს დაუბრუნდით
 	This graphic style belongs to the document that opened the dialog.	ეს გრაფიკული სტილი ეკუთვნის დოკუმენტს, რომლიდანაც დიალოგი გაიხსნა.
 	Return to the original drawing to apply Vector Halftone	ვექტორული ნახევარტონის გამოსაყენებლად საწყის ნახაზს დაუბრუნდით
@@ -653,7 +653,7 @@ preflight-output	Screen	ეკრანი
 	Runs the scripts in the Startup Scripts folder when VectorCraft starts and before each script from File › Scripts; not in Safe Mode.	გაშვების სკრიპტების საქაღალდის სკრიპტებს ასრულებს VectorCraft-ის გაშვებისას და მენიუდან „ფაილი › სკრიპტები“ გაშვებული ყოველი სკრიპტის წინ; უსაფრთხო რეჟიმში — არა.
 	Save sends a document the hosting page opened back to the page under the file's name and in its format; a file VectorCraft can't save back still asks. Off, the first Save asks for a name and a format.	„შენახვა“ ჰოსტ-გვერდიდან გახსნილ დოკუმენტს იმავე გვერდს უბრუნებს, ფაილის სახელითა და ფორმატით; თუ VectorCraft-ს ფაილის უკან შენახვა არ შეუძლია, მაინც გეკითხებათ. გამორთულისას პირველი „შენახვა“ სახელსა და ფორმატს გეკითხებათ.
 	Select an unselected path when the Width tool or its Width Point Edit dialog changes its variable-width stroke. Turn this off to keep the previous selection instead.	მოუნიშნავი ტრაექტორია მოინიშნება, როცა სიგანის ხელსაწყო ან მისი დიალოგი „სიგანის წერტილის რედაქტირება“ მის ცვლადი სიგანის კონტურს ცვლის. წინა მონიშვნის შესანარჩუნებლად გამორთეთ.
-	Select what the drawing and type tools make: shapes, arcs, spirals, flares, Pencil, Paintbrush and Blob Brush strokes, Smart Connector lines, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.	მოინიშნება ის, რასაც ხატვისა და ტექსტის ხელსაწყოები ქმნის: ფიგურები, რკალები, სპირალები, ბლიკები, ფანქრის, ფუნჯისა და ლაქის ფუნჯის შტრიხები, ჭკვიანი შემაერთებლის ხაზები, კალმისა და მრუდის ტრაექტორიები დასრულების შემდეგ და ტექსტი, როცა აკრეფას შეწყვეტთ, მათ შორის ზომის დიალოგიდან შექმნილიც. წინა მონიშვნის შესანარჩუნებლად გამორთეთ.
+	Select what the drawing and type tools make: shapes, arcs, spirals, flares, Pencil, Paintbrush and Blob Brush strokes, Smart Connector lines, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.	მოინიშნება ის, რასაც ხატვისა და ტექსტის ხელსაწყოები ქმნის: ფიგურები, რკალები, სპირალები, ანარეკლები, ფანქრის, ფუნჯისა და ლაქის ფუნჯის შტრიხები, ჭკვიანი შემაერთებლის ხაზები, კალმისა და მრუდის ტრაექტორიები დასრულების შემდეგ და ტექსტი, როცა აკრეფას შეწყვეტთ, მათ შორის ზომის დიალოგიდან შექმნილიც. წინა მონიშვნის შესანარჩუნებლად გამორთეთ.
 	Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.	აჩვენებს სახელურს რადიალური გამეორების ცენტრში, როცა ის ერთადერთი მონიშნული ობიექტია; გადაათრიეთ, რომ გადაიტანოთ წრე, რომელზეც ეგზემპლარებია განლაგებული.
 	Shows lines where art lines up with an edge or center, and dotted guides where art meets a gridline. With this off, Snap to Glyph does not apply.	აჩვენებს ხაზებს იქ, სადაც ნახატი კიდეს ან ცენტრს უსწორდება, და წერტილოვან დამხმარე ხაზებს იქ, სადაც ნახატი ბადის ხაზს ხვდება. გამორთულისას „გლიფზე მიბმა“ არ მოქმედებს.
 	Shows the shadows around artboards in normal Preview.	აჩვენებს ჩრდილებს სამუშაო დაფების გარშემო ჩვეულებრივი წინასწარი ნახვისას.
@@ -1237,7 +1237,7 @@ preflight-output	Screen	ეკრანი
 @msg	EPS {field} `{s}`: {allowed}	EPS {field} `{s}`: {allowed}
 @msg	Error.prototype.toString was called on a value that is not an object	Error.prototype.toString გამოძახებულია მნიშვნელობაზე, რომელიც ობიექტი არ არის
 @msg	Export for Screens writes png, png8, jpg, webp, gif, tiff, bmp, tga, psd, svg, svgz, pdf, eps, ai or vectorcraft	„ეკრანებისთვის ექსპორტირება“ წერს png, png8, jpg, webp, gif, tiff, bmp, tga, psd, svg, svgz, pdf, eps, ai ან vectorcraft ფორმატებს
-@msg	Flare click coordinates must be finite numbers	ბლიკის დაწკაპუნების კოორდინატები სასრული რიცხვები უნდა იყოს
+@msg	Flare click coordinates must be finite numbers	ანარეკლის დაწკაპუნების კოორდინატები სასრული რიცხვები უნდა იყოს
 @msg	Function.prototype.toString was called on a value that is not a function	Function.prototype.toString გამოძახებულია მნიშვნელობაზე, რომელიც ფუნქცია არ არის
 @msg	GIF encoding failed: the palette image is malformed	GIF-ის კოდირება ვერ მოხერხდა: პალიტრის გამოსახულება დაზიანებულია
 @msg	GIF encoding failed: {e}	GIF-ის კოდირება ვერ მოხერხდა: {e}
@@ -1641,7 +1641,7 @@ preflight-output	Screen	ეკრანი
 @msg	`{n}` can't be merged	`{n}`: შერწყმა შეუძლებელია
 @msg	`{n}` can't be moved	`{n}`: გადატანა შეუძლებელია
 @msg	`{n}` is not a colour swatch	`{n}` ფერის ნიმუში არ არის
-@msg	`{n}` isn't a solid colour	`{n}` მყარი ფერი არ არის
+@msg	`{n}` isn't a solid colour	`{n}` ერთგვაროვანი ფერი არ არის
 @msg	`{n}`: colour groups hold solid colours only	`{n}`: ფერთა ჯგუფები მხოლოდ მყარ ფერებს შეიცავს
 @msg	`{other}` doesn't trace an image	`{other}` გამოსახულების ვექტორიზაციას არ ახდენს
 @msg	`{s}`: the step's references copy in more than {_1} MB of values	`{s}`: ნაბიჯის მიმართვებს {_1} MB-ზე მეტი მნიშვნელობა შემოაქვს
@@ -1882,7 +1882,7 @@ preflight-output	Screen	ეკრანი
 @msg	colorMode must be rgb or cmyk, not `{m}`	colorMode უნდა იყოს rgb ან cmyk და არა `{m}`
 @msg	colorModel must be {own} (the document's mode), grayscale or bitmap	colorModel უნდა იყოს {own} (დოკუმენტის რეჟიმი), grayscale ან bitmap
 @msg	colour groups can't go into colour groups	ფერთა ჯგუფები ფერთა ჯგუფებში ვერ მოთავსდება
-@msg	colour, mode and spot apply to solid-colour swatches only	ფერი, რეჟიმი და სპოტ-ფერი მხოლოდ მყარი ფერის ნიმუშებს ეხება
+@msg	colour, mode and spot apply to solid-colour swatches only	ფერი, რეჟიმი და სპოტ-ფერი მხოლოდ ერთგვაროვანი ფერის ნიმუშებს ეხება
 @msg	column {column}: `{cell}` is a `%` column of graph data files, which are not read	სვეტი {column}: `{cell}` დიაგრამის მონაცემთა ფაილების `%` სვეტია, ასეთი ფაილები კი არ იკითხება
 @msg	column {column}: `{cell}` names `{name}`, which is a {_1} variable	სვეტი {column}: `{cell}` ასახელებს ცვლადს `{name}`, რომელიც {_1} ტიპისაა
 @msg	column {column}: `{cell}` names no variable	სვეტი {column}: `{cell}` არცერთ ცვლადს არ ასახელებს
@@ -2115,7 +2115,7 @@ preflight-output	Screen	ეკრანი
 @msg	is a prompt's answer, whose `value` must be a string or null	არის prompt-ის პასუხი, რომლის `value` უნდა იყოს სტრიქონი ან null
 @msg	is an alert's answer, whose `value` must be "ok"	არის alert-ის პასუხი, რომლის `value` უნდა იყოს "ok"
 @msg	is longer than 16 KiB	16 KiB-ზე გრძელია
-@msg	it draws its image through a clipping path	ის თავის გამოსახულებას მომჭრელი ტრაექტორიით ხატავს
+@msg	it draws its image through a clipping path	ის თავის გამოსახულებას მოჭრის ტრაექტორიით ხატავს
 @msg	it draws no image	ის გამოსახულებას არ ხატავს
 @msg	it is larger than {MAX_DICTIONARY_FILE_BYTES} bytes	ის {MAX_DICTIONARY_FILE_BYTES} ბაიტზე დიდია
 @msg	it isn't a file	ეს ფაილი არ არის
@@ -2455,8 +2455,8 @@ preflight-output	Screen	ეკრანი
 @msg	on must be true or false	on უნდა იყოს true ან false
 @msg	only groups, layers, type and images have a Contents (Characters) row	შიგთავსის (სიმბოლოების) სტრიქონი მხოლოდ ჯგუფებს, შრეებს, ტექსტსა და გამოსახულებებს აქვს
 @msg	only interior mesh lines can be deleted	შეიძლება მხოლოდ ბადის შიდა ხაზების წაშლა
-@msg	only solid colours can be added (not gradients or patterns)	შეიძლება მხოლოდ მყარი ფერების დამატება (არა გრადიენტების ან პატერნების)
-@msg	only solid-colour swatches can be spot colours	სპოტ-ფერი შეიძლება იყოს მხოლოდ მყარი ფერის ნიმუში
+@msg	only solid colours can be added (not gradients or patterns)	შეიძლება მხოლოდ ერთგვაროვანი ფერების დამატება (არა გრადიენტების ან პატერნების)
+@msg	only solid-colour swatches can be spot colours	სპოტ-ფერი შეიძლება იყოს მხოლოდ ერთგვაროვანი ფერის ნიმუში
 @msg	only this Affinity file's embedded preview could be read: use File › Open to see it with its warning, or export SVG or PDF from Affinity first	Affinity-ის ამ ფაილიდან მხოლოდ ჩაშენებული წინასწარი ხედის წაკითხვა მოხერხდა: გაფრთხილებასთან ერთად მის სანახავად გამოიყენეთ ფაილი › გახსნა, ან ჯერ Affinity-დან გააკეთეთ SVG-ის ან PDF-ის ექსპორტი
 @msg	only this Affinity file's embedded preview could be read; use File › Open to see it with its warning	Affinity-ის ამ ფაილიდან მხოლოდ ჩაშენებული წინასწარი ხედის წაკითხვა მოხერხდა; გაფრთხილებასთან ერთად მის სანახავად გამოიყენეთ ფაილი › გახსნა
 @msg	onto, above, below, icon and a column place belong to window.panel.float and window.panel.dock	onto, above, below, icon და სვეტის ადგილი ეკუთვნის window.panel.float-სა და window.panel.dock-ს
@@ -2913,7 +2913,7 @@ preflight-output	Screen	ეკრანი
 @msg	too many layers for PSD (at most 32767)	PSD-ისთვის ზედმეტად ბევრი შრეა (მაქსიმუმ 32767)
 @msg	too many overlapping paths for Shaper	ფორმირებისთვის ზედმეტად ბევრი გადაფარვადი ტრაექტორიაა
 @msg	too many quantifiers	ზედმეტად ბევრი კვანტიფიკატორი
-@msg	too many saved clips	ზედმეტად ბევრი შენახული მომჭრელი ტრაექტორია
+@msg	too many saved clips	ზედმეტად ბევრი შენახული მოჭრის ტრაექტორია
 @msg	too many saved graphics states	ზედმეტად ბევრი შენახული გრაფიკული მდგომარეობა
 @msg	too many swatch exchange blocks	ფერის ნიმუშების გაცვლის ზედმეტად ბევრი ბლოკი
 @msg	toolbar (a toolbar's name) must be a string	toolbar (ხელსაწყოთა ზოლის სახელი) სტრიქონი უნდა იყოს
@@ -3650,7 +3650,7 @@ preflight-output	Screen	ეკრანი
 	Text Wrap	ტექსტის გარსშემოვლება
 	Text Wrap Options…	ტექსტის გარსშემოვლების პარამეტრები…
 	Clipping Mask	მომჭრელი ნიღაბი
-	Edit Clipping Path	მომჭრელი ტრაექტორიის რედაქტირება
+	Edit Clipping Path	მოჭრის ტრაექტორიის რედაქტირება
 	Compound Path	შედგენილი ტრაექტორია
 	Compound Shape	შედგენილი ფიგურა
 	Artboards	სამუშაო დაფები
@@ -3905,7 +3905,7 @@ preflight-output	Screen	ეკრანი
 	Crop Marks	ჭრის ნიშნები
 	Distort & Transform	დეფორმაცია და გარდაქმნა
 	Free Distort…	თავისუფალი დეფორმაცია…
-	Pucker & Bloat…	შეკუმშვა და გაბერვა…
+	Pucker & Bloat…	შეჭმუხვნა და გაბერვა…
 	Roughen…	გაუხეშება…
 	Transform…	გარდაქმნა…
 	Tweak…	შესწორება…
@@ -4783,7 +4783,7 @@ lighting	Light	სინათლე
 	Ellipse Tool	ელიფსის ხელსაწყო
 	Eraser Tool	საშლელის ხელსაწყო
 	Eyedropper Tool	პიპეტის ხელსაწყო
-	Flare Tool	ბლიკის ხელსაწყო
+	Flare Tool	ანარეკლის ხელსაწყო
 	Free Transform Tool	თავისუფალი გარდაქმნის ხელსაწყო
 	Gradient Tool	გრადიენტის ხელსაწყო
 	Group Selection Tool	ჯგუფის მონიშვნის ხელსაწყო
@@ -4811,8 +4811,8 @@ lighting	Light	სინათლე
 	Polar Grid Tool	პოლარული ბადის ხელსაწყო
 	Polygon Tool	მრავალკუთხედის ხელსაწყო
 	Print Tiling Tool	ბეჭდვის ფილების ხელსაწყო
-	Pucker Tool	შეკუმშვის ხელსაწყო
-	Puppet Warp Tool	თოჯინური დეფორმაციის ხელსაწყო
+	Pucker Tool	შეჭმუხვნის ხელსაწყო
+	Puppet Warp Tool	მარიონეტული დეფორმაციის ხელსაწყო
 	Radar Graph Tool	რადარული დიაგრამის ხელსაწყო
 	Rectangle Cut Tool	მართკუთხედით ჭრის ხელსაწყო
 	Rectangle Tool	მართკუთხედის ხელსაწყო
@@ -5905,7 +5905,7 @@ digits	Malayalam	მალაიალამური
 	Eyedropper Picks Up:	პიპეტი იღებს:
 	Focal Fill	ფოკუსური შევსება
 	Focal Stroke	ფოკუსური კონტური
-	Miter Limit	მახვილის ზღვარი
+	Miter Limit	მახვილი კუთხის ზღვარი
 	Point Sample	წერტილოვანი ნიმუში
 	Raster Sample Size:	რასტრის ნიმუშის ზომა:
 	Weight	სისქე
@@ -5937,7 +5937,7 @@ digits	Malayalam	მალაიალამური
 	Rating:	შეფასება:
 	Remove “{keyword}”	„{keyword}“-ის მოცილება
 	Separate several keywords with commas.	რამდენიმე საკვანძო სიტყვა გამოყავით მძიმეებით.
-	Flare Tool Options	ბლიკის ხელსაწყოს პარამეტრები
+	Flare Tool Options	ანარეკლის ხელსაწყოს პარამეტრები
 	Rings	რგოლები
 	Brightness:	სიკაშკაშე:
 	Growth:	ზრდა:
@@ -5967,7 +5967,7 @@ digits	Malayalam	მალაიალამური
 	Include Cmy Blacks	CMY შავების ჩართვა
 	Make all bleed settings the same	ჭრისპირა არის ყველა მნიშვნელობის გატოლება
 	Make the bleed values differ	ჭრისპირა არის სხვადასხვა მნიშვნელობა
-	Miter Limit:	მახვილის ზღვარი:
+	Miter Limit:	მახვილი კუთხის ზღვარი:
 	Radius 1	რადიუსი 1
 	Radius 2	რადიუსი 2
 	Radius1	რადიუსი1
@@ -6817,8 +6817,8 @@ theme	Appearance	იერსახე
 	Move in Perspective	პერსპექტივაში გადატანა
 	Move Plane	სიბრტყის გადატანა
 	Nudge in Perspective	პერსპექტივაში მიწევა
-	Puppet Warp	თოჯინური დეფორმაცია
-	Puppet Warp Pins	თოჯინური დეფორმაციის სამაგრები
+	Puppet Warp	მარიონეტული დეფორმაცია
+	Puppet Warp Pins	მარიონეტული დეფორმაციის სამაგრები
 	Show Perspective Grid	პერსპექტივის ბადის ჩვენება
 	Width Point	სიგანის წერტილი
 	Width Profile	სიგანის პროფილი
@@ -7446,8 +7446,8 @@ theme	Appearance	იერსახე
 	Clear All Tabs	ყველა ტაბულაციის გასუფთავება
 	Set Tab Stops	ტაბულაციის გაჩერებების დაყენება
 	Tab Stops	ტაბულაციის გაჩერებები
-	Flare	ბლიკი
-	Edit Flare	ბლიკის რედაქტირება
+	Flare	ანარეკლი
+	Edit Flare	ანარეკლის რედაქტირება
 	Rays	სხივები
 	Rectangle	მართკუთხედი
 	Paintbrush	ფუნჯი
@@ -8760,7 +8760,7 @@ font-technology	Variable	ცვლადი
 @msg	select a Live Paint group	მონიშნეთ ცოცხალი შეღებვის ჯგუფი
 @msg	select a blend	მონიშნეთ გადასვლა
 @msg	select a clip group	მონიშნეთ მომჭრელი ჯგუფი
-@msg	select a flare	მონიშნეთ ბლიკი
+@msg	select a flare	მონიშნეთ ანარეკლი
 @msg	select a gradient mesh	მონიშნეთ გრადიენტული ბადე
 @msg	select a linked image: an embedded one has no file	მონიშნეთ დაკავშირებული გამოსახულება: ჩაშენებულს ფაილი არ აქვს
 @msg	select a repeat	მონიშნეთ გამეორება
@@ -9043,7 +9043,7 @@ font-technology	Variable	ცვლადი
 @msg	it ends inside a layer	ის შრის შიგნით მთავრდება
 @msg	it ends inside a multi-layer mask	ის მრავალშრიანი ნიღბის შიგნით მთავრდება
 @msg	a multi-layer mask's operators are out of order	მრავალშრიანი ნიღბის ოპერატორები არასწორი თანმიმდევრობითაა
-@msg	a multi-layer mask needs one clipping path	მრავალშრიან ნიღაბს ერთი მომჭრელი ტრაექტორია სჭირდება
+@msg	a multi-layer mask needs one clipping path	მრავალშრიან ნიღაბს ერთი მოჭრის ტრაექტორია სჭირდება
 @msg	a group crosses a multi-layer mask	ჯგუფი მრავალშრიან ნიღაბს კვეთს
 @msg	it has art outside its layers	მას შრეების გარეთ ნახატი აქვს
 @msg	it has more than {MAX_NODES} objects	მას {MAX_NODES}-ზე მეტი ობიექტი აქვს
@@ -9138,7 +9138,7 @@ font-technology	Variable	ცვლადი
 @msg	damaged parts of the drawing were left out	ნახაზის დაზიანებული ნაწილები გამოტოვებულია
 @msg	CDR pages longer than 163,830 pt were opened at that length, and art near their edges lies outside the artboard	163 830 pt-ზე გრძელი CDR-ის გვერდები ამ სიგრძით გაიხსნა და მათ კიდეებთან ახლოს მყოფი გრაფიკა სამუშაო დაფის გარეთაა
 @msg	this CMX file can't be read ({why})	ამ CMX ფაილის წაკითხვა შეუძლებელია ({why})
-@msg	CMX text, images, rectangles, ellipses, clipping paths and other objects VectorCraft doesn't read yet were left out	CMX-ის ტექსტები, გამოსახულებები, მართკუთხედები, ელიფსები, მომჭრელი ტრაექტორიები და სხვა ობიექტები, რომლებსაც VectorCraft ჯერ ვერ კითხულობს, გამოტოვებულია
+@msg	CMX text, images, rectangles, ellipses, clipping paths and other objects VectorCraft doesn't read yet were left out	CMX-ის ტექსტები, გამოსახულებები, მართკუთხედები, ელიფსები, მოჭრის ტრაექტორიები და სხვა ობიექტები, რომლებსაც VectorCraft ჯერ ვერ კითხულობს, გამოტოვებულია
 @msg	CMX fills other than uniform colors were left out	CMX-ის შევსებები, გარდა ერთგვაროვანი ფერებისა, გამოტოვებულია
 @msg	colors in CMX color models VectorCraft doesn't read were opened as black	CMX-ის იმ ფერის მოდელების ფერები, რომლებსაც VectorCraft ვერ კითხულობს, შავად გაიხსნა
 @msg	CMX library colors that the file stores only by number were opened as black spot colors	CMX-ის ბიბლიოთეკის ფერები, რომლებსაც ფაილი მხოლოდ ნომრით ინახავს, შავ სპოტ-ფერებად გაიხსნა
@@ -9422,7 +9422,7 @@ arrowhead	Feather	ბუმბული
 	Vertical Align	ვერტიკალური სწორება
 	Save Selection	მონიშნულის შენახვა
 	Twirl	დახვევა
-	Pucker	შეკუმშვა
+	Pucker	შეჭმუხვნა
 	Bloat	გაბერვა
 	Scallop	დაკბილვა
 	Wrinkle	დანაოჭება
@@ -9578,7 +9578,7 @@ arrowhead	Feather	ბუმბული
 @msg	Revolve (Classic)	ბრუნვა (კლასიკური)
 @msg	Rotate (Classic)	შემობრუნება (კლასიკური)
 @msg	This effect	ეს ეფექტი
-@msg	clipping paths	მომჭრელი ტრაექტორიები
+@msg	clipping paths	მოჭრის ტრაექტორიები
 @msg	other objects	სხვა ობიექტები
 @msg	{label} requires a group holding a shape with at least two anchors	{label}: საჭიროა ჯგუფი, რომელიც შეიცავს ფიგურას მინიმუმ ორი საყრდენი წერტილით
 @msg	Revolve requires a group holding a shape with at least two anchors	ბრუნვა: საჭიროა ჯგუფი, რომელიც შეიცავს ფიგურას მინიმუმ ორი საყრდენი წერტილით
@@ -9602,7 +9602,7 @@ arrowhead	Feather	ბუმბული
 @msg	{BEVEL_PROFILE} must be 2 to {most} [x, y] points, each share between 0 and 1, from [0, 0] (the cap's edge) to [1, 1] (the side wall)	{BEVEL_PROFILE} უნდა შეიცავდეს 2-დან {most}-მდე [x, y] წერტილს, თითოეული წილი 0-სა და 1-ს შორის, [0, 0]-დან (თავსახურის კიდე) [1, 1]-მდე (გვერდითი კედელი)
 @msg	{_1} can't build solids from this art: its symbol instances, blends and clipping groups hold too many objects	{_1}: ამ ნახატიდან სხეულების შექმნა შეუძლებელია: მისი სიმბოლოს ეგზემპლარები, გადასვლები და მომჭრელი ჯგუფები ზედმეტად ბევრ ობიექტს შეიცავს
 @msg	{label} can't build a solid from the instance of symbol "{symbol}": the symbol's art isn't available	{label}: სიმბოლოს „{symbol}“ ეგზემპლარიდან სხეულის შექმნა შეუძლებელია: სიმბოლოს ნახატი მიუწვდომელია
-@msg	{_1}: the clipping path is too complex to cut the art with	{_1}: მომჭრელი ტრაექტორია ზედმეტად რთულია ნახატის მოსაჭრელად
+@msg	{_1}: the clipping path is too complex to cut the art with	{_1}: მოჭრის ტრაექტორია ზედმეტად რთულია ნახატის მოსაჭრელად
 @msg	{_1} takes at most {MAX_MEMBERS} objects	{_1}: მაქსიმუმ {MAX_MEMBERS} ობიექტი
 @msg	{_1} can't build solids from art nested more than {MAX_DEPTH} levels deep	{_1}: შეუძლებელია სხეულების შექმნა {MAX_DEPTH} დონეზე ღრმად ჩადგმული ნახატიდან
 @msg	Revolve paint is too complex for this surface; reduce Segments or simplify the gradient	ბრუნვის საღებავი ზედმეტად რთულია ამ ზედაპირისთვის; შეამცირეთ სეგმენტები ან გაამარტივეთ გრადიენტი
@@ -9968,7 +9968,7 @@ imageTrace	Outline	კონტური
 @msgplural	{_1} left {n} object under the brush as it was ({_2}): it reshapes paths only|{_1} left {n} objects under the brush as they were ({_2}): it reshapes paths only	ხელსაწყომ „{_1}“ ფუნჯის ქვეშ {n} ობიექტი უცვლელად დატოვა ({_2}): ის მხოლოდ ტრაექტორიების ფორმას ცვლის|ხელსაწყომ „{_1}“ ფუნჯის ქვეშ {n} ობიექტი უცვლელად დატოვა ({_2}): ის მხოლოდ ტრაექტორიების ფორმას ცვლის
 liquify-tool	Warp	გაღუნვა
 liquify-tool	Twirl	დახვევა
-liquify-tool	Pucker	შეკუმშვა
+liquify-tool	Pucker	შეჭმუხვნა
 liquify-tool	Bloat	გაბერვა
 liquify-tool	Scallop	დაკბილვა
 liquify-tool	Crystallize	კრისტალიზაცია
@@ -10246,9 +10246,9 @@ liquify-list-end	{0}, {1}	{0} და {1}
 @msg	select an Objects on Path group	მონიშნეთ ტრაექტორიაზე ობიექტების ჯგუფი
 @msg	choose the object to detach with its Select/Move widget	მოსახსნელი ობიექტი აირჩიეთ მისი არჩევა/გადატანის ვიჯეტით
 @msg	a path inside a compound path, blend, envelope, repeat or Intertwine group can't take objects	შედგენილ ტრაექტორიაში, გადასვლაში, გარსში, გამეორებაში ან გადახლართვის ჯგუფში მყოფ ტრაექტორიაზე ობიექტების მიმაგრება ვერ ხერხდება
-@msg	a clipping path can't take objects	მომჭრელ ტრაექტორიაზე ობიექტების მიმაგრება ვერ ხერხდება
+@msg	a clipping path can't take objects	მოჭრის ტრაექტორიაზე ობიექტების მიმაგრება ვერ ხერხდება
 @msg	objects inside a blend, envelope, repeat or Intertwine group can't be attached to a path	გადასვლაში, გარსში, გამეორებაში ან გადახლართვის ჯგუფში მყოფი ობიექტების ტრაექტორიაზე მიმაგრება ვერ ხერხდება
-@msg	a clipping path can't be attached to a path	მომჭრელი ტრაექტორიის ტრაექტორიაზე მიმაგრება ვერ ხერხდება
+@msg	a clipping path can't be attached to a path	მოჭრის ტრაექტორიის ტრაექტორიაზე მიმაგრება ვერ ხერხდება
 	Registration:	საბაზისო წერტილი:
 @msg	span must be "object" or "selection", got {v}	span უნდა იყოს "object" ან "selection", მიღებულია {v}
 @msg	span: "selection" places a `gradient`, not a swatch	span: "selection" ათავსებს `gradient`-ს და არა ფერის ნიმუშს
@@ -11244,7 +11244,7 @@ axis	Y Axis	Y ღერძი
 @msg	no symbol `{n}` in `{_1}`	`{_1}`-ში სიმბოლო `{n}` არ არის
 @msg	no symbol library `{key}` (see symbol.libraries)	სიმბოლოების ბიბლიოთეკა `{key}` არ არის (იხ. symbol.libraries)
 @msg	the document has no symbols to save	დოკუმენტში შესანახი სიმბოლოები არ არის
-@msg	Trap: select two or more objects filled with solid colours	ტრეპინგი: მონიშნეთ მყარი ფერით შევსებული ორი ან მეტი ობიექტი
+@msg	Trap: select two or more objects filled with solid colours	ტრეპინგი: მონიშნეთ ერთგვაროვანი ფერით შევსებული ორი ან მეტი ობიექტი
 @msg	Trap: no edges of different colours meet among the selected objects	ტრეპინგი: მონიშნულ ობიექტებს შორის განსხვავებული ფერის კიდეები ერთმანეთს არ ეხება
 @msg	thickness must be from 0.01 to 5000 pt	thickness უნდა იყოს 0,01-დან 5000 pt-მდე
 @msg	heightWidth must be from 1 to 1000 %	heightWidth უნდა იყოს 1-დან 1000 %-მდე
