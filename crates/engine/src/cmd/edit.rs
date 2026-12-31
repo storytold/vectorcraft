@@ -33,6 +33,15 @@ pub fn specs() -> Vec<CommandSpec> {
             super::newdoc::file_new
         ),
         cmd!("file.close", "Close", ["File"], Some("Cmd+W"), "{index?}", has_doc, file_close),
+        cmd!(
+            query "document.list",
+            "List Open Documents",
+            [],
+            None,
+            "{} → {documents: [{index, title, dirty}], activeIndex: index or null}: open documents in tab order, with the zero-based indices document.activate takes, their displayed tab titles (not paths), and whether they have unsaved changes; does not activate or modify documents",
+            always,
+            doc_list
+        ),
         cmd!("document.activate", "Activate Document", [], None, "{index}", always, doc_activate),
         cmd!(
             "document.move",
@@ -277,6 +286,12 @@ fn file_close(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("file.close", "no such document"));
     }
     ok()
+}
+
+fn doc_list(s: &mut Session, _: &Value) -> Result<Value> {
+    let documents: Vec<_> =
+        s.documents().iter().enumerate().map(|(index, d)| json!({"index": index, "title": d.title(), "dirty": d.is_dirty()})).collect();
+    Ok(json!({"documents": documents, "activeIndex": s.active_index()}))
 }
 
 fn doc_activate(s: &mut Session, p: &Value) -> Result<Value> {

@@ -100,6 +100,24 @@ fn copying_never_replaces_a_file() {
     assert!(!dest.join("huge.otf").exists() && !dest.join("folder.otf").exists());
 }
 
+/// A copy asks the write guard for its own path, as each other write does.
+#[test]
+fn a_write_guard_keeps_a_font_out_of_the_folder() {
+    let (_dir, root) = folder("guarded");
+    let (src, dest) = (root.join("src"), root.join("dest"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    for name in ["a.otf", "b.otf"] {
+        std::fs::write(src.join(name), name).unwrap();
+    }
+    let refused = dest.join("a.otf");
+    let guard = std::rc::Rc::new(move |path: &Path| if path == refused { Err("this file stays out".to_owned()) } else { Ok(()) });
+    let r = crate::file_access::with_write_guard(guard, || copy_into(&[src.join("a.otf"), src.join("b.otf")], &dest));
+    assert_eq!(r.skipped, [(src.join("a.otf"), "this file stays out".to_string())]);
+    assert_eq!(r.copied, [(src.join("b.otf"), dest.join("b.otf"))]);
+    assert!(!dest.join("a.otf").exists());
+}
+
 #[test]
 fn only_font_files_are_copied() {
     let (_dir, root) = folder("allowed");

@@ -64,11 +64,13 @@ serde_json = { workspace = true }
 [package.metadata.craft]
 reads = [
     "apps/vectorcraft/src/agent_settings.rs",
+    "apps/vectorcraft/src/build_channel.rs",
     "apps/vectorcraft/src/linux_malloc.rs",
     "apps/vectorcraft/src/mac_fonts.rs",
     "apps/vectorcraft/src/prefs_dir.rs",
     "apps/vectorcraft/src/profile.rs",
     "apps/vectorcraft/src/system_fonts.rs",
     "apps/vectorcraft/src/windows_cores.rs",
+    "apps/vectorcraft/windows_stack.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
 ]

@@ -120,7 +120,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pattern Options",
             ["Window", "Pattern Options"],
             None,
-            "{name? (default: the pattern being edited), newName? (trimmed; blank: the name is kept), tileType?, brickOffset?, width?, height?, proportional?: bool (a new width changes the height in proportion, or a height given alone the width, as the Pattern Options panel's Constrain Width and Height Proportions link does), hSpacing?, vSpacing?, sizeTileToArt?: bool, moveTileWithArt?: bool (in pattern editing mode, a move of all of the tile art moves the tile with it; off for a new pattern), overlap?: {h: left|right, v: top|bottom}, copies?: 3|5|7|9, dimCopies?: %, showTileEdge?: bool, showSwatchBounds?: bool (outline the part of the tiling the swatch repeats, dashed)}",
+            "{name? (default: the pattern being edited), newName? (trimmed; blank: the name is kept), tileType?, brickOffset?, width?, height?, proportional?: bool (a new width changes the height in proportion, or a height given alone the width, as the Pattern Options panel's Constrain Width and Height Proportions link does), hSpacing?, vSpacing?, sizeTileToArt?: bool (the tile fits the art plus the spacing, and fits it again when an edit gives a symbol in it another size), moveTileWithArt?: bool (in pattern editing mode, a move of all of the tile art moves the tile with it; off for a new pattern), overlap?: {h: left|right, v: top|bottom}, copies?: 3|5|7|9, dimCopies?: %, showTileEdge?: bool, showSwatchBounds?: bool (outline the part of the tiling the swatch repeats, dashed)}",
             has_doc,
             pattern_options
         ),
@@ -388,7 +388,7 @@ pub(crate) fn set_pattern(
     }
     let mut art: Option<Vec<Arc<Node>>> = art.map(|art| {
         let parts: Vec<Arc<Node>> = art.iter().filter(|n| !n.is_ruler_guide()).cloned().map(Arc::new).collect();
-        vectorcraft_flatten::repeats::copies(d, &parts).into_iter().map(Arc::new).collect()
+        d.reid_stored_parts(&parts).into_iter().map(Arc::new).collect()
     });
     for n in art.iter_mut().flatten() {
         Document::drop_ruler_guides(n);
@@ -448,11 +448,11 @@ pub(crate) fn set_pattern(
     Ok(())
 }
 
-/// Copies of `art` with new ids. An error when they would copy the opacity masks its objects share into
-/// too many objects ([`check_shared_masks`]).
+/// Copies of tile art `art` with new ids ([`Document::reid_stored_parts`]). An error when they would copy
+/// the opacity masks its objects share into too many objects ([`check_shared_masks`]).
 fn copies(d: &mut Document, art: &[Arc<Node>]) -> Result<Vec<Node>> {
     check_shared_masks(art.iter().map(|n| &**n))?;
-    Ok(vectorcraft_flatten::repeats::copies(d, art))
+    Ok(d.reid_stored_parts(art))
 }
 
 /// Enter pattern editing mode for `name`: a top layer with copies of the tile art.
