@@ -110,9 +110,9 @@ pub static SERVED_FONTS: &[ServedFace] = include!(concat!(env!("OUT_DIR"), "/cra
 pub static LANGUAGE_NAME_FACES: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/language_name_faces.rs"));
 
 /// A craft-fonts face the web (wasm32) build fetches from beside the wasm instead of embedding,
-/// listed in `crates/text/web-fonts.txt` (empty unless built with `CRAFT_FONTS_DIR`). Fetched into
-/// the document font database by `apps/vectorcraft-web/src/fonts.rs`; copied into the site by
-/// `cargo xtask web-fonts`.
+/// listed in `crates/text/web-fonts.txt` (empty unless built with `CRAFT_FONTS_DIR`). A face that is
+/// not `demand` is fetched into the document font database by `apps/vectorcraft-web/src/fonts.rs`.
+/// `cargo xtask web-fonts` copies the files into the site.
 pub struct WebFont {
     pub family: &'static str,
     pub style: &'static str,
@@ -123,7 +123,8 @@ pub struct WebFont {
     pub demand: bool,
     /// ISO 15924 scripts the face is for (its craft-fonts manifest row), e.g. `"Hang"`.
     pub scripts: &'static [&'static str],
-    /// Site-relative URL, `fonts/<first 16 hex digits of the SHA-256>/<file name>`.
+    /// Site-relative URL, `fonts/<first 16 hex digits of the SHA-256>/<file name>`. The site has no file
+    /// there for a `demand` face, which is only at its `SERVED_FONTS` URL.
     pub url: &'static str,
     /// Subresource Integrity value, `sha256-<base64>`; the browser rejects other bytes.
     pub integrity: &'static str,

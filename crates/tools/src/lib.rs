@@ -123,8 +123,7 @@ pub enum Overlay {
     /// A line segment (smart guide, handle line).
     Line { a: Point, b: Point, color: [u8; 3], dashed: bool },
     /// An insertion caret or its direction tick, drawn in the canvas theme and blinked by the canvas.
-    /// `at` is the caret's byte offset in the text: carets among overflowing text that is not shown
-    /// share one place and differ only there.
+    /// `at` is the caret's byte offset in the text, which can change while the caret keeps its place.
     TextCaret { a: Point, b: Point, dashed: bool, at: usize },
     /// An anchor square: filled = selected.
     Anchor { p: Point, color: [u8; 3], filled: bool, size: f32 },
@@ -1200,8 +1199,11 @@ pub(crate) mod testutil {
             constrain_angle: 0.0,
             keyboard_increment: 1.0,
             freeform_point: None,
+            freeform_point_added: false,
+            freeform_point_removed: false,
             raster_sample: 1,
             preview_bounds: false,
+            transform_key_object_each: false,
             scale_strokes: false,
             scale_symbol_art_strokes: false,
             glyph_bounds: false,

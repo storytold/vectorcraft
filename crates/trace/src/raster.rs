@@ -15,6 +15,9 @@ pub enum TraceError {
         "this trace would make more than {max} anchor points, more than the document can show smoothly: raise Noise, lower Paths or Colors, or pick a lower-fidelity preset"
     )]
     TooComplex { max: usize },
+    /// Flat Logo: finding the outline that each hole belongs to would take too long.
+    #[error("this logo has too many holes in detailed outlines to trace: raise Noise, or use Color mode instead")]
+    TooManyHoles,
     /// The caller of [`crate::trace_watched`] stopped the trace.
     #[error("the trace was cancelled")]
     Cancelled,

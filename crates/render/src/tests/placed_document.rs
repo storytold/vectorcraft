@@ -420,6 +420,8 @@ static GATE_HOLDER: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync:
 const ONE_READ: &[u8] = b"counted reads";
 /// The bytes of a file whose loads are counted and that cannot be read.
 const UNREADABLE: &[u8] = b"counted failures";
+/// The end of the bytes of the files whose art casts a shadow past the page. Their loads are counted too.
+const SHADOWED: &[u8] = b"shadowed";
 
 /// [`blue_page`] once the gate opens, except on the thread that shut it. Every test here
 /// registers it: the first registration stays, so all of them must agree (open, it is
@@ -430,7 +432,7 @@ fn gated_blue_page(p: &PlacedDocument, bytes: &std::sync::Arc<Vec<u8>>) -> Optio
         LATER_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((p.key.clone(), std::thread::current().id()));
         LOADER_STARTED.notify_all();
     }
-    if bytes == ONE_READ || bytes == UNREADABLE {
+    if bytes == ONE_READ || bytes == UNREADABLE || bytes.ends_with(SHADOWED) {
         placed_document::arrived(&p.key, true);
     }
     wait_for_gate();
@@ -2653,12 +2655,14 @@ fn on_screen_a_file_placed_directly_and_in_another_file_is_drawn_as_output_in_bo
     assert_eq!(dark(&render(&d, false)), [true, true], "output");
     render(&d, true);
     settle();
-    let revision = vectorcraft_doc::placed_document::reads_revision();
+    let loads = || [outer, inner].map(placed_document::loads);
+    let before = loads();
+    assert!(before[0] > 0 && before[1] > 0, "both files were loaded: {before:?}");
     for frame in 0..4 {
         assert_eq!(dark(&render(&d, true)), [true, true], "frame {frame}");
         settle();
     }
-    assert_eq!(vectorcraft_doc::placed_document::reads_revision(), revision, "nothing is read again");
+    assert_eq!(loads(), before, "neither file is loaded again");
 }
 
 /// A file placed in a file that an effect shows is read in the background as well, also when the
@@ -3086,6 +3090,10 @@ fn a_reshaped_placed_document_draws_with_a_brush_that_shows_a_symbol_of_its_file
         assert!(img.pixel(44, 60)[0] > 192, "own brush {own}: the document's brush: {:?}", img.pixel(44, 60));
         let bounds = crate::drawn_bounds(&d, d.node(NodeId(60)).unwrap()).unwrap();
         assert!(bounds.y1 < 53.0, "own brush {own}: measured as drawn: {bounds:?}");
+        let (boxes, art) = (d.symbol_boxes(), d.node(NodeId(60)).unwrap());
+        let shared = crate::drawn_bounds_with_brush_art_each(&boxes, |measure| measure(art)).unwrap();
+        let apart = crate::drawn_bounds_with_brush_art_apart(|measure| measure(&boxes, art)).unwrap();
+        assert!(shared.y1 < 53.0 && apart.y1 < 53.0, "own brush {own}: with the file's brush art: {shared:?}, {apart:?}");
         let made_once = r.brushes.made;
         assert!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels == img.pixels, "own brush {own}: the next frame draws the same");
         assert_eq!(r.brushes.made, made_once, "own brush {own}: the next frame keeps the brush art");
@@ -3935,6 +3943,36 @@ fn read_drawn_files_reads_the_files_of_brush_art_and_leaves_out_hidden_ones() {
     placed_document::read_drawn_files(&d);
     assert!(read(brushed), "the brush draws it");
     assert!(!read(hidden), "nothing draws it");
+}
+
+/// A document that shows more files than stay read is measured with all of them read: the brush art of the
+/// first file and of the last one both count, also when it is measured again.
+#[test]
+fn output_is_measured_with_every_file_read_past_the_limit() {
+    let _serial = serial();
+    const SIZE: usize = 4 << 20;
+    const FILES: usize = 72;
+    let brushed = || {
+        let mut bytes = b"nib measured with many".to_vec();
+        bytes.resize(SIZE, b' ');
+        bytes
+    };
+    // Its box is (10, 10)–(90, 50), and its nib paints 20 pt left of x 10.
+    let mut d = doc_with("nib-many-first", &brushed());
+    let l = d.layers[0].id;
+    let id = |i: usize| 100 + u64::try_from(i).unwrap();
+    for i in 1..FILES {
+        let last = i + 1 == FILES;
+        let key = format!("nib-many-{i}");
+        d.images.insert(key.clone(), ImageBlob::new("application/json", if last { brushed() } else { vec![0; SIZE] }));
+        // The last one is mirrored in the same box.
+        let xf = if last { Affine::new([-2.0, 0.0, 0.0, 2.0, 90.0, 10.0]) } else { Affine::translate((10.0, 10.0)) * Affine::scale(2.0) };
+        d.insert(Some(l), i, placed_node(id(i), &key, 40.0, 20.0, xf)).unwrap();
+    }
+    for time in ["first", "again"] {
+        let b = encode::read_output_bounds(&d).unwrap();
+        assert!(b.x0 < -5.0 && b.x1 > 105.0, "measured {time}: {b:?}");
+    }
 }
 
 /// The brush art of a placed file in a hidden layer paints over the orange on the layer below: with

@@ -776,7 +776,8 @@ pub struct Session {
     /// Result of the last desktop DCS plate content check.
     pub(crate) plate_scan: Option<link_watch::PlateScan>,
     /// Whether a desktop view of the links was shown since the last look, so that the next look compares
-    /// the contents of linked files and plate files with their links.
+    /// the contents of linked files and plate files with their links. It stays set until a look starts a
+    /// comparison, which none does while an earlier comparison runs.
     pub(crate) link_checks_requested: bool,
     /// Recovered print artwork retained between desktop Preflight panel refreshes.
     pub(crate) preflight_print_art: cmd::print::PreviewArtCache,
@@ -860,6 +861,6 @@ pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
-pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard};
+pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard, shell};
 #[cfg(test)]
 mod tests;

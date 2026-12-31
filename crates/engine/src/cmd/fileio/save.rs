@@ -24,8 +24,8 @@ use super::super::links::{LinkBase, LinkPaths};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param, switch_or};
 use super::load::{WrittenFile, load_source_with};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, LossySource, file_stem, format, format_for_name, is_loss_of,
-    read_document_file, same_file, with_compression_pref, write_encoded,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, LossySource, format, format_for_name, is_loss_of, read_document_file,
+    same_file, with_compression_pref, write_encoded,
 };
 use crate::{DocState, Prefs};
 
@@ -387,7 +387,7 @@ fn read_save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     // Save writes the document's own file; the other modes only where they are told to.
     let path =
         path.or_else(|| (mode == SaveMode::Save && !st.converted && !st.recovered && format.id == st.format).then(|| st.path.clone()).flatten());
-    let stem = file_stem(st.path.as_deref().unwrap_or(&source.title));
+    let stem = st.save_stem();
     let ext = format.extensions[0];
     let name = match mode {
         SaveMode::Copy => format!("{stem} copy.{ext}"),
@@ -988,11 +988,12 @@ const LINKS_LEFT_OUT: &[&str] = &["placed document", " files that the saved file
 const LINKS_NOT_LOOKED_FOR: &[&str] = &["placed document", " may link to files that the saved file does not include"];
 
 /// Parts of the notes that count or list what they are about: RGB colors and images in a CMYK
-/// document, placed documents and linked images written as their previews, placed documents whose linked
-/// files are not included or may not be, and missing fonts.
-const COUNTING: [&[&str]; 6] = [
+/// document, placed documents and linked images written as their previews, placed documents that show
+/// nothing, placed documents whose linked files are not included or may not be, and missing fonts.
+const COUNTING: [&[&str]; 7] = [
     &[vectorcraft_pdf::CMYK_DOCUMENT],
     &["placed document", " output as "],
+    &["placed document", " nothing: neither "],
     &["linked image", " output as "],
     LINKS_LEFT_OUT,
     LINKS_NOT_LOOKED_FOR,
