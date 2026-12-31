@@ -1807,6 +1807,22 @@ fn the_isolation_bars_controls_have_screen_reader_names() {
     assert_eq!(shown(&mut bar, Role::BUTTON), ["Exit Symbol Editing Mode"]);
 }
 
+/// While a pattern is edited over a narrow canvas, the isolation bar's buttons go to a new line with their names whole.
+#[test]
+fn the_isolation_bars_buttons_wrap_with_whole_names() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("object.pattern.make", json!({"name": "Dots", "width": 20, "height": 20})).unwrap();
+    let mut bar = isolation_shown(app);
+    bar.room(egui::vec2(150.0, 700.0)).settle();
+    let texts = bar.fixture.texts();
+    let button = |name: &str| texts.iter().find(|t| t.text == name && !t.elided).map(|t| t.rect);
+    let [copy, _, cancel] = ["Save a Copy", "Done", "Cancel"].map(|name| button(name).unwrap_or_else(|| panic!("{name} is cut or missing")));
+    assert!(cancel.top() > copy.bottom(), "Cancel is on a line under Save a Copy: {copy:?} {cancel:?}");
+}
+
 /// The Control bar's Isolate Selected Object isolates a path inside a group that Direct
 /// Selection selected, and Exit Isolation Mode leaves with the path selected. Type, symbol
 /// instances, blends, two objects and an envelope's contents get no isolate button, and pattern
@@ -5237,6 +5253,59 @@ fn compact_tabs_shrinks_standard_document_tabs_but_not_large_tabs() {
     for at in 0..2 {
         assert!((large_compact[at] - large_standard[at]).abs() < 0.01, "large tab {at} keeps its height: {large_compact:?} vs {large_standard:?}");
     }
+}
+
+/// The Control bar has the Transform Each switch while a key object is set. It is off when it first shows. A click on it
+/// makes a drag of the bounding box scale each object about its own center, and the saved preferences keep the choice.
+#[test]
+fn the_control_bar_transform_each_switch_shows_with_a_key_object() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    const SWITCH: &str = "Transform Each";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 400})).unwrap();
+    let rect = |app: &mut crate::VectorcraftApp, x: f64| {
+        app.run("shape.rectangle", json!({"x": x, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone()
+    };
+    let (key, other) = (rect(&mut app, 100.0), rect(&mut app, 500.0));
+    app.run("select.set", json!({"ids": [key, other]})).unwrap();
+    app.select_tool("selection");
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(2400.0, 300.0));
+    assert!(bar.settle().find(SWITCH).is_none(), "no key object");
+    bar.app().run("select.key", json!({"id": key})).unwrap();
+    let on = |bar: &mut Shown| {
+        let switch = bar.settle().named(SWITCH);
+        bar.tree().toggled_of(switch.node)
+    };
+    assert_eq!(on(&mut bar), Some(Mixed::Same(false)), "off at first");
+
+    // Drags the key object's lower right corner 40 points out both ways, and takes it back. The box the canvas shows and
+    // the center and width of the other object before that.
+    let drag = |bar: &Shown| {
+        let mut app = bar.app();
+        let view = vectorcraft_engine::ViewInfo::default();
+        for (kind, at) in [(PointerKind::Down, 140.0), (PointerKind::Drag, 180.0), (PointerKind::Up, 180.0)] {
+            app.session.pointer(&PointerEvent::new(kind, at, at), view).unwrap();
+        }
+        let r = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other.as_u64().unwrap())).unwrap().geometric_bounds().unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+        (r.center().x, r.width())
+    };
+    bar.click(SWITCH);
+    assert_eq!(on(&mut bar), Some(Mixed::Same(true)));
+    let (center, width) = drag(&bar);
+    assert!((center - 520.0).abs() < 1e-6 && (width - 80.0).abs() < 1e-6, "twice as wide in place: {center}, {width}");
+    let saved = bar.app().session.prefs.to_json();
+    let read: vectorcraft_engine::Prefs = serde_json::from_value(saved).unwrap();
+    assert!(read.transform_key_object_each);
+
+    bar.click(SWITCH);
+    assert_eq!(on(&mut bar), Some(Mixed::Same(false)));
+    // The corner is no handle of the box around both objects.
+    assert_eq!(drag(&bar).1, 40.0);
+    bar.app().run("select.key", json!({})).unwrap();
+    assert!(bar.settle().find(SWITCH).is_none(), "the key object is let go");
 }
 
 /// The Control bar has the Keep Bounding Box Square to the Page button with the Selection and Free Transform tools. A

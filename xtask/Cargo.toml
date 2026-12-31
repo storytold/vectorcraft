@@ -19,6 +19,6 @@ tempfile = "3"
 resvg = { version = "0.48", default-features = false }
 
 # The files of other crates that this crate compiles, for CI's test selection. The test lint takes the
-# default swatch names from swatch.rs.
+# default swatch names from swatch.rs and the names of the built-in workspaces from workspaces.rs.
 [package.metadata.craft]
-reads = ["crates/text/build/web_fonts.rs", "crates/text/build/font_folder.rs", "crates/color/src/swatch.rs", "crates/engine/src/cmd/params/text.rs", "crates/ui-egui/src/shortcut_editor/params_doc.rs"]
+reads = ["crates/text/build/web_fonts.rs", "crates/text/build/font_folder.rs", "crates/color/src/swatch.rs", "crates/engine/src/cmd/params/text.rs", "crates/ui-egui/src/shortcut_editor/params_doc.rs", "crates/ui-egui/src/workspaces.rs"]

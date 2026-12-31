@@ -259,6 +259,19 @@ fn turned_type_gives_no_thickness_or_place_of_its_line() {
     }
 }
 
+/// The opacity of a character fill and stroke is in the colors CSS gives them.
+#[test]
+fn see_through_characters_give_see_through_colors() {
+    let mut d = doc();
+    let [red, blue] = [Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255)].map(Paint::solid);
+    let st = CharStyle { fill: red, fill_opacity: 0.5, stroke: blue, stroke_opacity: 0.25, stroke_width: 2.0, ..CharStyle::default() };
+    let n = text(&mut d, "Halo", st);
+    let id = add(&mut d, n);
+    let r = one(&d, id, &CssOptions::default());
+    assert_eq!(prop(&r, "color"), Some("rgba(255, 0, 0, 0.5)"), "{r:?}");
+    assert_eq!(prop(&r, "-webkit-text-stroke"), Some("2px rgba(0, 0, 255, 0.25)"), "{r:?}");
+}
+
 /// Area type that Shrink Text to Fit scales down gives the size, spacing and leading it draws at.
 #[test]
 fn shrunk_area_type_gives_the_size_it_draws_at() {

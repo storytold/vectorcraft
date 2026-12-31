@@ -184,7 +184,8 @@ fn shapes_that_are_no_glyph_list_no_font() {
     let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 40})).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({"ids": [rect]})).unwrap();
     let r = query(&mut s, json!({}), bundled());
-    assert_eq!(r, json!({"fonts": [], "shapes": 1, "more": false, "truncated": false, "installed": {"read": 0, "skipped": 0}}));
+    let installed = json!({"read": 0, "skipped": 0});
+    assert_eq!(r, json!({"fonts": [], "shapes": 1, "more": false, "imagesNotRead": [], "truncated": false, "installed": installed}));
     // Live type alone holds no shape to compare.
     let t = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "live"})).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({"ids": [t]})).unwrap();
@@ -198,7 +199,8 @@ fn a_font_that_matches_only_combining_marks_is_not_listed() {
     let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "\u{312}", "size": 40, "font": "Source Sans 3", "style": "Regular"}));
     s.execute("select.set", &json!({"ids": [g]})).unwrap();
     let r = query(&mut s, json!({}), bundled());
-    assert_eq!(r, json!({"fonts": [], "shapes": 1, "more": false, "truncated": false, "installed": {"read": 0, "skipped": 0}}));
+    let installed = json!({"read": 0, "skipped": 0});
+    assert_eq!(r, json!({"fonts": [], "shapes": 1, "more": false, "imagesNotRead": [], "truncated": false, "installed": installed}));
     // After a base, the mark counts with it.
     let g = outlined(&mut s, json!({"x": 40, "y": 200, "text": "x\u{312}", "size": 40, "font": "Source Sans 3", "style": "Regular"}));
     s.execute("select.set", &json!({"ids": [g]})).unwrap();

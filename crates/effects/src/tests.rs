@@ -3145,6 +3145,19 @@ fn scribble_does_not_cross_holes() {
     }
     // The bar below the notch is still hatched.
     assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(50.0, 82.5)), 0);
+    // An arch (opening at the bottom, the notch x 30..70 from y 10): the third row (y 12.5) is the
+    // first with two spans. The line of the bar goes on in one of them, and not across to the other.
+    let arch = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (70.0, 100.0), (70.0, 10.0), (30.0, 10.0), (30.0, 100.0), (0.0, 100.0)];
+    let arch = PathData::single(SubPath::polyline(&arch.map(|(x, y)| Point::new(x, y)), true));
+    let params = json!({"angle": 0, "variation": 0, "curviness": 0, "strokeWidth": 2, "spacing": 5});
+    let out = run("stylize.scribble", params, &arch).to_bezpath();
+    assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(0.0, 10.0)), 0, "the bar's line goes on in the left side");
+    for x in [15.0, 85.0] {
+        assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(x, 12.5)), 0, "the side at x {x} is hatched");
+    }
+    for y in [12.5, 17.5, 52.5] {
+        assert_eq!(craft_geom::kurbo::Shape::winding(&out, Point::new(50.0, y)), 0, "scribble covers the notch at y {y}");
+    }
 }
 
 /// Scribble stops at the count that passes the steps left for 3D geometry, in the middle of a row
@@ -3169,10 +3182,36 @@ fn scribble_stops_at_the_steps_left() {
     let (nothing, row) = within(0);
     assert!(nothing && row >= u64::from(COLUMNS) * 4, "{row}");
     // The first span of the second row looks at the lines of the first row, then at every edge for
-    // each of them. Refused at either count, it is the last span that counts.
+    // the nearest of them. Refused at either count, it is the last span that counts.
     let lines = u64::from(COLUMNS);
     assert_eq!(within(2 * row + lines - 1), (true, 2 * row + lines));
     assert_eq!(within(2 * row + lines), (true, 3 * row + lines));
+    // That line fits, so the second span looks at no edge for the others: it looks at the lines again,
+    // and then at every edge for the line of its own column.
+    assert_eq!(within(3 * row + lines), (true, 3 * row + 2 * lines));
+    assert_eq!(within(3 * row + 2 * lines), (true, 4 * row + 2 * lines));
+}
+
+/// A span joins the nearest line whose join stays inside the shape, the earlier of two at the same
+/// distance, and the lines farther away than that one are not tested.
+#[test]
+fn scribble_joins_the_nearest_line_that_fits() {
+    use std::cell::RefCell;
+    let lines = [(9.0, 0), (4.0, 3), (1.0, 2), (4.0, 1), (6.0, 4)];
+    let join = |blocked: &[usize]| {
+        let tested = RefCell::new(vec![]);
+        let pick = crate::stylize::nearest_join(&mut lines.to_vec(), 7, |k| {
+            tested.borrow_mut().push(k);
+            blocked.contains(&k)
+        });
+        (pick, tested.into_inner())
+    };
+    assert_eq!(join(&[]), (Ok(Some(2)), vec![2]));
+    assert_eq!(join(&[2]), (Ok(Some(1)), vec![2, 1]));
+    assert_eq!(join(&[2, 1, 3]), (Ok(Some(4)), vec![2, 1, 3, 4]));
+    assert_eq!(join(&[0, 1, 2, 3, 4]), (Ok(None), vec![2, 1, 3, 4, 0]));
+    // Each test counts every edge: with room for two, the third is refused.
+    assert_eq!(vectorcraft_three_d::within_geometry_work(14, || join(&[2, 1])), (Err(()), vec![2, 1]));
 }
 
 #[test]

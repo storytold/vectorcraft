@@ -78,6 +78,7 @@ pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Aff
     if let Some(f) = fill {
         for r in &mut text.runs {
             r.style.fill = f.paint.clone();
+            r.style.fill_opacity = 1.0;
             r.style.fill_source_inks = f.source_inks.clone();
         }
     }
@@ -86,7 +87,8 @@ pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Aff
         if (painted || fill.is_some()) && glyphs_overlap(lay, s, width) {
             return None;
         }
-        let drawn = StrokeLayer { width, ..s.clone() };
+        // The element has the opacity of a stroke alone.
+        let drawn = StrokeLayer { width, opacity: 1.0, ..s.clone() };
         for r in &mut text.runs {
             r.style.set_stroke_layer(&drawn);
         }

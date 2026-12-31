@@ -581,6 +581,15 @@ fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Whether effects `a` and `b` read the same values ([`same_value`]), the defaults that they leave out included.
+pub(crate) fn same_params(a: &Effect, b: &Effect) -> bool {
+    let (a, b) = (crate::merged_params(&a.id, &a.params), crate::merged_params(&b.id, &b.params));
+    match (&a, &b) {
+        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(key, a)| b.get(key).is_some_and(|b| same_value(a, b))),
+        _ => a == b,
+    }
+}
+
 /// Whether the Transform effect with params `p` moves at random, or did when its values were
 /// settled ([`RANDOM_SETTLED`]).
 pub(crate) fn is_random(p: &Value) -> bool {

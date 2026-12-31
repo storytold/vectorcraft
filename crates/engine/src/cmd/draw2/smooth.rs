@@ -1127,27 +1127,31 @@ const REACH_SLIVER: f64 = 1.0 / 64.0;
 fn split_at_reach(c: CubicBez, near: &dyn Fn(Point) -> bool, radius: f64) -> Reach {
     const STEPS: u32 = 32;
     let step = 1.0 / f64::from(STEPS);
+    // A segment without handles is evaluated as a line, whose points have exactly the x of an upright
+    // one and the y of a level one.
+    let line = (c.p1 == c.p0 && c.p2 == c.p3).then(|| SubPath::polyline(&[c.p0, c.p3], false));
+    let point = |t: f64| line.as_ref().map_or_else(|| c.eval(t), |line| line.segment_point(0, t));
     // Back from the end in reach to the first sample outside, then halving to the crossing.
-    let Some(outside) = (1..=STEPS).map(|i| 1.0 - f64::from(i) * step).find(|t| !near(c.eval(*t))) else { return Reach::Whole };
+    let Some(outside) = (1..=STEPS).map(|i| 1.0 - f64::from(i) * step).find(|t| !near(point(*t))) else { return Reach::Whole };
     let (mut lo, mut hi) = (outside, outside + step);
     for _ in 0..20 {
         let mid = (lo + hi) / 2.0;
-        if near(c.eval(mid)) {
+        if near(point(mid)) {
             hi = mid;
         } else {
             lo = mid;
         }
     }
-    // A straight segment's parts stay straight, their handles on their ends.
-    let straight = c.p1 == c.p0 && c.p2 == c.p3;
-    let part = |range| {
-        let s = c.subsegment(range);
-        if straight { CubicBez::new(s.p0, s.p0, s.p3, s.p3) } else { s }
-    };
     if hi <= 0.02 {
         return Reach::Whole;
     }
-    let (far, reach) = (part(0.0..hi), part(hi..1.0));
+    let (far, reach) = if line.is_some() {
+        // The parts have no handles either.
+        let at = point(hi);
+        (CubicBez::new(c.p0, c.p0, at, at), CubicBez::new(at, at, c.p3, c.p3))
+    } else {
+        (c.subsegment(0.0..hi), c.subsegment(hi..1.0))
+    };
     if polygon_len(reach) <= REACH_SLIVER * radius { Reach::End } else { Reach::Split(far, reach) }
 }
 
@@ -1708,6 +1712,30 @@ mod tests {
     use super::*;
 
     include!("../../tests/support/cmd/draw2/smooth/tests.rs");
+
+    /// The formula of a cubic misses these lines by a rounding error at many places on them.
+    #[test]
+    fn a_line_split_at_the_reach_stays_exactly_upright_or_level() {
+        for (from, to) in [((882.7, 57.3), (882.7, 310.9)), ((57.3, 882.7), (310.9, 882.7))] {
+            let (from, to) = (Point::from(from), Point::from(to));
+            for k in 1..20 {
+                let limit = 60.0 + 12.0 * f64::from(k);
+                // A reach that ends exactly on the line takes in all of it past the limit.
+                let near = |q: Point| q.x.min(q.y) > limit && q.x.max(q.y) <= 882.7;
+                let Reach::Split(far, reach) = split_at_reach(CubicBez::new(from, from, to, to), &near, 12.0) else {
+                    panic!("no split at {limit}");
+                };
+                let at = far.p3;
+                assert!(at.x.min(at.y) >= limit - 0.1 && at.x.min(at.y) <= limit + 0.1, "{at:?} for {limit}");
+                assert_eq!(at.x.max(at.y), 882.7);
+                assert_eq!((far, reach), (CubicBez::new(from, from, at, at), CubicBez::new(at, at, to, to)));
+            }
+            // A sliver on either side of the edge of the reach is not split off.
+            let past = |limit: f64| split_at_reach(CubicBez::new(from, from, to, to), &|q| q.x.min(q.y) > limit, 12.0);
+            assert!(matches!(past(57.4), Reach::Whole));
+            assert!(matches!(past(310.85), Reach::End));
+        }
+    }
 
     #[test]
     fn a_closed_refit_with_no_anchor_to_spare_rotates_to_a_surviving_start() {

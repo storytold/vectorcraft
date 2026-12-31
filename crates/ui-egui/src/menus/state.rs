@@ -277,6 +277,18 @@ pub(crate) fn all_shortcuts_of(app: &VectorcraftApp, key: &str) -> Arc<[Chord]> 
     command_chords(app)(&crate::keymap::command_of(key))
 }
 
+/// `name` with every shortcut of command `id`, for the hover text of a button that runs it.
+pub(crate) fn name_with_keys(app: &VectorcraftApp, name: &str, id: &str) -> String {
+    crate::keymap::with_keys(name, &all_shortcuts_of(app, id))
+}
+
+/// The hover text of a button named `name` that runs `command` and explains it with `help`: `help` alone while the
+/// command has no shortcut, else the name with every shortcut on a line above it.
+pub(crate) fn help_with_keys(app: &VectorcraftApp, name: &str, help: &str, command: &CommandRef) -> String {
+    let chords = command_chords(app)(command);
+    if chords.is_empty() { help.to_owned() } else { format!("{}\n{help}", crate::keymap::with_keys(name, &chords)) }
+}
+
 /// The shortcut each command shows, as [`shortcut_of`] reads it, for a caller that asks for many: the
 /// keymap is read once. `None` for every command before the window's first frame.
 pub(crate) fn command_shortcuts(app: &VectorcraftApp) -> impl Fn(&CommandRef) -> Option<Chord> + '_ {

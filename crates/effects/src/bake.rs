@@ -229,6 +229,11 @@ thread_local! {
     /// still generate ([`charged_to_repeaters`],
     /// [`with_repeaters_charged`]), out of [`vectorcraft_doc::live::MAX_GENERATED`].
     static REPEATER_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// What the same objects may still generate in the art of the opacity masks that an export leaves out,
+    /// all of them together. `None` outside a bake and while such art is baked ([`UnwrittenMask`]).
+    static UNWRITTEN_MASKS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether an [`UnwrittenMask`] is held.
+    static IN_UNWRITTEN_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The steps group's id and how many more baked member objects it can hold. Cleared on overflow.
     static STEP_ROOM: std::cell::Cell<Option<(NodeId, usize)>> = const { std::cell::Cell::new(None) };
     /// How many objects the hidden Repeaters that [`charged_to_repeaters`] does not take from
@@ -489,6 +494,7 @@ impl RepeaterBudget {
         if outermost {
             let limit = vectorcraft_doc::live::max_generated();
             REPEATER_LEFT.with(|c| c.set(Some(limit)));
+            UNWRITTEN_MASKS_LEFT.set(Some(limit));
             DISCARDED_STEPS_LEFT.set(limit);
         }
         Self(outermost)
@@ -499,6 +505,7 @@ impl Drop for RepeaterBudget {
     fn drop(&mut self) {
         if self.0 {
             REPEATER_LEFT.with(|c| c.set(None));
+            UNWRITTEN_MASKS_LEFT.set(None);
             HIDDEN_REPEATERS.with(|c| c.set(0));
             DISCARDED_STEPS_LEFT.set(vectorcraft_doc::live::MAX_GENERATED);
             made::Counts::default().put_back();
@@ -1756,6 +1763,9 @@ struct MaskKey {
     /// What the export writes in the layer it is in ([`Placing::layers`]), which decides whether its
     /// objects count as written or omitted art ([`made::Counts`]).
     layers: Option<WrittenLayers>,
+    /// Whether it is in the art of an opacity mask that the export leaves out ([`UnwrittenMask`]), whose
+    /// objects count as omitted art.
+    unwritten_mask: bool,
 }
 
 impl MaskKey {
@@ -1769,6 +1779,7 @@ impl MaskKey {
             undrawn: PLACE.get() == Place::Undrawn,
             shows: SHOWS.get(),
             layers: PLACING.with(|p| p.borrow().as_ref().map(|p| p.layers.get())),
+            unwritten_mask: IN_UNWRITTEN_MASK.get(),
         }
     }
 }
@@ -1872,7 +1883,7 @@ pub struct WrittenLayers {
     /// The art of opacity masks, whose live effects are baked then. An export that leaves masks out
     /// does not spend what distorted Repeaters may generate on them, and those in the placed files that
     /// only masks show take what the other art leaves. The symbol instances in masks are placed either
-    /// way.
+    /// way. Without masks, what they generate counts apart from the other art ([`UnwrittenMask`]).
     pub masks: bool,
     /// The art of pattern tiles, baked then for the patterns that the written art uses.
     pub tiles: bool,
@@ -2570,20 +2581,68 @@ impl Placing {
 /// is art that the limit on the instance or object around it refused ([`made::instance_refused`]) or whose copies
 /// count for each object that has the mask ([`copies::counts_alone`]). A hidden root is baked as the
 /// shown one that a mask draws, and stays hidden. An effect left incomplete in the art is reported
-/// only by an export that writes masks.
+/// only by an export that writes masks. In one that leaves them out, the art takes nothing from what the
+/// other art may generate ([`UnwrittenMask`]), and what does not fit in it leaves the written art as it is
+/// ([`made::omitted`]).
 fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
     let placing = PLACING.with(|p| p.borrow().clone())?;
+    let apart = if placing.layers.get().masks { None } else { UnwrittenMask::enter() };
+    if apart.is_some() { discarding_losses(|| bake_mask_art(d, art, &placing)) } else { bake_mask_art(d, art, &placing) }
+}
+
+/// While held, the live objects in the art of an opacity mask that the export leaves out are charged to
+/// [`UNWRITTEN_MASKS_LEFT`] and not to [`REPEATER_LEFT`], and the objects that baking adds to that art count
+/// as omitted ([`made::Counts`]). Holds what is left of [`REPEATER_LEFT`].
+struct UnwrittenMask(Option<usize>);
+
+impl UnwrittenMask {
+    /// `None` in a mask that has entered it already, and in the copies or steps of an object that is charged
+    /// whole ([`IN_REPEATER`]).
+    fn enter() -> Option<Self> {
+        if IN_REPEATER.get() {
+            return None;
+        }
+        let room = UNWRITTEN_MASKS_LEFT.take()?;
+        IN_UNWRITTEN_MASK.set(true);
+        Some(Self(REPEATER_LEFT.replace(Some(room))))
+    }
+}
+
+impl Drop for UnwrittenMask {
+    fn drop(&mut self) {
+        IN_UNWRITTEN_MASK.set(false);
+        UNWRITTEN_MASKS_LEFT.set(REPEATER_LEFT.replace(self.0));
+    }
+}
+
+/// [`baked_mask_art`] in the export that `placing` tells of.
+fn bake_mask_art(d: &mut Document, art: &Arc<Node>, placing: &Placing) -> Option<Arc<Node>> {
     let alone = copies::counts_alone(art);
     let key = MaskKey::here(art);
     if !alone && let Some(baked) = placing.mask_again(key) {
         return baked;
     }
     let before = Before::now();
-    let mut bake = || with_blend(false, || bake_node(d, &symbol_overrides::root_shown(art)));
-    // An export that leaves masks out loses nothing when an effect in one is incomplete.
-    let baked = if placing.layers.get().masks { bake() } else { crate::geometry::measuring_effects(bake) };
+    let shown = symbol_overrides::root_shown(art);
+    let mut bake = || with_blend(false, || bake_node(d, &shown));
+    let mut refused = false;
+    let baked = if placing.layers.get().masks || made::instance_refused() {
+        bake()
+    } else {
+        // An export that leaves masks out loses nothing when an effect in one is incomplete or does not fit.
+        crate::geometry::measuring_effects(|| {
+            made::omitted(&shown, || {
+                let baked = bake();
+                refused = made::instance_refused();
+                baked
+            })
+        })
+    };
     let baked = baked.map(|baked| Arc::new(Node { visible: art.visible, ..baked }));
-    if !alone && let Some(kept) = before.baked(art, baked.clone()) {
+    if !alone
+        && !refused
+        && let Some(kept) = before.baked(art, baked.clone())
+    {
         placing.masks.borrow_mut().insert(key, kept);
     }
     baked
@@ -3437,8 +3496,10 @@ pub fn paints_type_in_more_than_one_look(n: &Node) -> bool {
     }
     let own = n.appearance.items.iter().any(paints);
     let mut looks = t.runs.iter().filter(|run| run.inline.is_none() && !run.text.trim().is_empty()).filter_map(|run| {
-        let stroke = run.style.has_stroke().then_some((&run.style.stroke, run.style.stroke_width));
-        (stroke.is_some() || !run.style.fill.is_none()).then_some((&run.style.fill, stroke))
+        let style = &run.style;
+        let stroke = style.has_stroke().then_some((&style.stroke, style.stroke_opacity, style.stroke_width));
+        let fill = (!style.fill.is_none()).then_some((&style.fill, style.fill_opacity));
+        (stroke.is_some() || fill.is_some()).then_some((fill, stroke))
     });
     let first = looks.next();
     if first.is_some_and(|first| own || looks.any(|look| look != first)) {
@@ -3582,7 +3643,7 @@ pub fn take_live_effects(doc: &Document, art: &mut Node, from: &Node, clipping: 
 /// limits it is drawn with. An evaluation around this one is not charged for the art and does not
 /// fail for an effect or a stroke outline left incomplete in it, and its room for copies isn't taken
 /// by it ([`vectorcraft_doc::live::with_copy_room`]).
-fn builds_three_d_art(doc: Option<&Document>, n: &Node) -> bool {
+pub(crate) fn builds_three_d_art(doc: Option<&Document>, n: &Node) -> bool {
     let refusals = vectorcraft_doc::live::generation_refusals();
     let built = || vectorcraft_doc::live::without_copy_room(|| crate::three_d_bounds_art_in(doc, n)).is_some();
     crate::measuring_effects(|| crate::geometry::with_drawn_outlines(|| vectorcraft_doc::live::without_second_charge(refusals, built)))
@@ -3606,21 +3667,41 @@ fn flat_steps_knock_out(n: &Node) -> bool {
 /// whether solids are built does not depend on their Knockout Groups, and asking at each level would
 /// take twice the time for each blend around.
 pub(crate) fn draws_flat_steps(doc: Option<&Document>, n: &Node) -> bool {
-    thread_local! {
-        static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    /// Lets the next object be asked again when dropped.
-    struct Asked;
-    impl Drop for Asked {
-        fn drop(&mut self) {
-            ASKED.set(false);
-        }
-    }
-    if !flat_steps_knock_out(n) || ASKED.replace(true) {
+    if !flat_steps_knock_out(n) {
         return false;
     }
-    let _asked = Asked;
+    let Some(_asked) = Asked::enter() else { return false };
     !builds_three_d_art(doc, n)
+}
+
+/// [`builds_three_d_art`] for type `n` that an envelope is to bend. Type in the art of an object that is
+/// asked about, such as in a symbol on its faces, is taken to build it, as asking at each level would take
+/// twice the time for each object around.
+pub(crate) fn bends_with_three_d_art(doc: Option<&Document>, n: &Node) -> bool {
+    let Some(_asked) = Asked::enter() else { return true };
+    builds_three_d_art(doc, n)
+}
+
+thread_local! {
+    /// Is an object on this thread asked about ([`Asked`])?
+    static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Held while [`draws_flat_steps`] or [`bends_with_three_d_art`] asks about an object, so that they do
+/// not ask about the objects in it.
+struct Asked;
+
+impl Asked {
+    /// `None` while another is held.
+    fn enter() -> Option<Self> {
+        if ASKED.replace(true) { None } else { Some(Self) }
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        ASKED.set(false);
+    }
 }
 
 /// Is `n` a blend that has only color adjustments of its own, which it takes on its steps?

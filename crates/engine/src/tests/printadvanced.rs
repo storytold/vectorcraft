@@ -2525,6 +2525,792 @@ fn simulated_character_outlines_keep_the_art_of_a_projected_solid_flat() {
     }
 }
 
+/// A Repeat lays out its copies by the layout box of type and by the square that stands for a symbol
+/// instance. Print gives it the letters and the symbol art, and the copies stay where they are on the canvas,
+/// on the page and in a symbol, also when the source is in a group, a blend or a clip group, when the fill of
+/// a group around it becomes art, and when type is already measured as another object. A Radial Repeat places
+/// its copies by the middle of that box.
+#[test]
+fn simulated_character_outlines_keep_the_copies_of_a_repeat_in_place() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatSpec};
+    use vectorcraft_render::effects::has_own_paint;
+
+    /// An instance of a symbol of `glyph` and a square beside it.
+    fn chip_instance(doc: &mut Document, glyph: Node) -> Node {
+        let chip = patch(doc, "Repeated chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(chip)]);
+        define(doc, "Chip", art);
+        instance(doc, "Chip instance", "Chip", Affine::IDENTITY)
+    }
+    fn repeated(doc: &mut Document, source: &str) -> Node {
+        let mut glyph = text(doc, true, &[]);
+        match source {
+            "type" => glyph,
+            "type measured as another object" => {
+                let measured = patch(doc, "Measured", Color::BLACK, Rect::new(0.0, 0.0, 30.0, 40.0));
+                glyph.extras_mut().laid_out_as = Some(Arc::new(measured));
+                glyph
+            }
+            "symbol" | "symbol in a Radial Repeat" => chip_instance(doc, glyph),
+            "symbol in a group" => {
+                let placed = chip_instance(doc, glyph);
+                let beside = patch(doc, "Beside", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
+                Node::group(doc.alloc_id(), vec![Arc::new(placed), Arc::new(beside)])
+            }
+            "symbol in a filled group" => {
+                // The pieces of type with Crop Marks share ids, so the group's fill becomes art first.
+                let marked = crop_marked_text(doc, true);
+                let placed = chip_instance(doc, marked);
+                let mut beside = patch(doc, "Beside", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
+                let measured = patch(doc, "Measured", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 40.0));
+                beside.extras_mut().laid_out_as = Some(Arc::new(measured));
+                let mut group = Node::group(doc.alloc_id(), vec![Arc::new(beside), Arc::new(placed)]);
+                group.appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+                group
+            }
+            "blend" => {
+                let mut end = text(doc, true, &[]);
+                end.transform(Affine::translate((60.0, 0.0)), false);
+                let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+                Node::new(doc.alloc_id(), NodeKind::Blend { children: vec![Arc::new(glyph), Arc::new(end)], spec })
+            }
+            "clip group" => stroked_type_clip(doc, &Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))),
+            _ => panic!("no source {source}"),
+        }
+    }
+
+    fn repeat_in(node: &Node) -> RepeatSpec {
+        let mut found = None;
+        node.walk(&mut |n| {
+            if let NodeKind::Repeat(repeat) = &n.kind {
+                found = Some(repeat.clone());
+            }
+        });
+        found.expect("the Repeat stays live")
+    }
+    let sources = [
+        "type",
+        "type measured as another object",
+        "symbol",
+        "symbol in a Radial Repeat",
+        "symbol in a group",
+        "symbol in a filled group",
+        "blend",
+        "clip group",
+    ];
+    for source in sources {
+        for in_symbol in [false, true] {
+            let case = format!("{source}, in a symbol: {in_symbol}");
+            let mut doc = Document::new(300.0, 100.0);
+            let before = Arc::new(repeated(&mut doc, source));
+            let spec = if source == "symbol in a Radial Repeat" {
+                RepeatSpec::radial(vec![before.clone()], 9, None)
+            } else {
+                RepeatSpec::grid(vec![before.clone()], 5.0, 7.0)
+            };
+            let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+            let shown = repeat_in(&repeat).transforms(Some(&doc));
+            assert_eq!(shown.len(), 9, "{case}");
+            if in_symbol {
+                // A separate overprinting text object makes the containing instance enter the outline pass.
+                let companion = text(&mut doc, true, &[]);
+                let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(repeat)]);
+                define(&mut doc, "Artwork", art);
+                let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+                insert(&mut doc, placed);
+            } else {
+                insert(&mut doc, repeat);
+            }
+
+            outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+            let printed = repeat_in(&doc.layers[0]);
+            let art = &printed.repeated()[0];
+            assert_ne!(art.geometric_bounds(), before.geometric_bounds(), "{case}: the art has another box");
+            if source == "symbol in a filled group" && !in_symbol {
+                assert!(has_own_paint(&before) && !has_own_paint(art), "{case}: the fill of the group is art");
+            }
+            let copies = printed.transforms(Some(&doc));
+            assert_eq!(copies.len(), shown.len(), "{case}");
+            for (copy, canvas) in copies.iter().zip(&shown) {
+                let off = (copy.translation() - canvas.translation()).hypot();
+                assert!(off < 1e-6, "{case}: {copy:?} in print, {canvas:?} on the canvas");
+            }
+        }
+    }
+}
+
+/// A Repeat around a Grid turns its source, and the Grid lays out its copies again by the turned type or symbol
+/// instance. In print the Grid measures the object that its art stands for, turned the same way, also when the
+/// object is turned, sheared or flipped itself and when a second Repeat turns the first one.
+#[test]
+fn simulated_character_outlines_keep_the_copies_of_a_turned_grid_in_place() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    /// The copies of the Grid in `node` as the first copy of the Repeats around it draws them.
+    fn drawn_grid(node: &Node, doc: &Document) -> Vec<Affine> {
+        let mut outermost = None;
+        node.walk(&mut |n| {
+            if let NodeKind::Repeat(repeat) = &n.kind
+                && outermost.is_none()
+            {
+                outermost = Some(repeat.clone());
+            }
+        });
+        let repeat = outermost.expect("a live Repeat");
+        if matches!(repeat.kind, RepeatKind::Grid { .. }) {
+            return repeat.transforms(Some(doc));
+        }
+        drawn_grid(&repeat.expand(Some(doc))[0], doc)
+    }
+    /// A Grid of type, or of an instance of a square symbol with type, placed by `xf`, in a one-copy Radial
+    /// Repeat for each of `turns`.
+    fn turned_grid(doc: &mut Document, of_symbol: bool, xf: Affine, turns: &[f64]) -> Node {
+        let mut glyph = text(doc, true, &[]);
+        let source = if of_symbol {
+            let square = patch(doc, "Square", Color::BLACK, Rect::new(-10.0, -10.0, 10.0, 10.0));
+            let art = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(glyph)]);
+            define(doc, "Square", art);
+            instance(doc, "Square instance", "Square", xf)
+        } else {
+            glyph.transform(xf, false);
+            glyph
+        };
+        let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(source)], 5.0, 7.0)));
+        for &turn in turns {
+            let mut radial = RepeatSpec::radial(vec![Arc::new(repeat)], 1, None);
+            let RepeatKind::Radial { start_angle, end_angle, .. } = &mut radial.kind else { panic!("a Radial Repeat") };
+            (*start_angle, *end_angle) = (turn, turn);
+            repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(radial));
+        }
+        repeat
+    }
+
+    let placements = [
+        ("turned", craft_geom::rotate_deg(45.0)),
+        ("sheared", Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0])),
+        ("flipped", craft_geom::rotate_deg(30.0) * Affine::scale_non_uniform(-1.0, 1.0)),
+    ];
+    for of_symbol in [true, false] {
+        for (placed, xf) in placements {
+            for turns in [&[-45.0][..], &[-45.0, 30.0]] {
+                let case = format!("{placed}, symbol: {of_symbol}, turns: {turns:?}");
+                let mut doc = Document::new(300.0, 100.0);
+                let repeat = turned_grid(&mut doc, of_symbol, xf, turns);
+                let shown = drawn_grid(&repeat, &doc);
+                assert_eq!(shown.len(), 9, "{case}");
+                insert(&mut doc, repeat);
+
+                outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+                doc.layers[0].walk(&mut |n| {
+                    assert!(!matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }), "{case}: art in place of {n:?}");
+                });
+                let printed = drawn_grid(&doc.layers[0], &doc);
+                assert_eq!(printed.len(), shown.len(), "{case}");
+                for (copy, canvas) in printed.iter().zip(&shown) {
+                    let off = (copy.translation() - canvas.translation()).hypot();
+                    assert!(off < 1e-6, "{case}: {copy:?} in print, {canvas:?} on the canvas");
+                }
+                if of_symbol && placed == "turned" && turns.len() == 1 {
+                    // The square is upright again, so the pitch is its width and the spacing.
+                    let pitch = (printed[1].translation() - printed[0].translation()).hypot();
+                    assert!((pitch - 25.0).abs() < 1e-6, "{case}: {pitch}");
+                }
+            }
+        }
+    }
+}
+
+/// The source of a Repeater for a test of its layout: overprinting type, an instance of a symbol of it and a
+/// square, which can be at 0% opacity, or a Grid Repeat of it.
+fn repeater_source(doc: &mut Document, source: &str) -> Node {
+    use vectorcraft_doc::RepeatSpec;
+
+    let glyph = text(doc, true, &[]);
+    match source {
+        "type" => glyph,
+        "symbol" | "symbol with clear art" => {
+            let mut chip = patch(doc, "Repeated chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+            if source == "symbol with clear art" {
+                chip.opacity = 0.0;
+            }
+            let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(chip)]);
+            define(doc, "Chip", art);
+            instance(doc, "Chip instance", "Chip", Affine::IDENTITY)
+        }
+        "Repeat" => Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(glyph)], 5.0, 7.0))),
+        _ => panic!("no source {source}"),
+    }
+}
+
+/// Asserts that the Repeater `spec` of `doc` places the same copies of the same sources in print as on the canvas,
+/// also in the document that flattening makes, without the art at 0% opacity.
+fn assert_repeater_prints_in_place(mut doc: Document, spec: vectorcraft_doc::RepeatSpec, case: &str) {
+    let shown = spec.transforms_by_source(Some(&doc));
+    assert!(shown.len() > 1, "{case}: the Repeater draws copies: {shown:?}");
+    let repeater = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+    insert(&mut doc, repeater);
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    let flattened = crate::cmd::flatten::without_clear_art(&doc);
+    for (printed_doc, step) in [(&doc, "outlined"), (&*flattened, "without clear art")] {
+        let NodeKind::Repeat(printed) = &printed_doc.layers[0].children().unwrap()[0].kind else { panic!("{case}: the Repeater stays live") };
+        let mut left = 0;
+        printed.repeated()[0].walk(&mut |n| left += usize::from(matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })));
+        assert_eq!(left, 0, "{case}, {step}: the source is outlined");
+        let copies = printed.transforms_by_source(Some(printed_doc));
+        assert_eq!(copies.len(), shown.len(), "{case}, {step}");
+        for ((copy, source), (canvas, canvas_source)) in copies.iter().zip(&shown) {
+            assert_eq!(source, canvas_source, "{case}, {step}");
+            let off = copy.as_coeffs().iter().zip(canvas.as_coeffs()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            assert!(off < 1e-6, "{case}, {step}: {copy:?} in print, {canvas:?} on the canvas");
+        }
+    }
+}
+
+/// A Repeater measures its source along its own axes, a cell that fits the art of symbols (as in a hex grid)
+/// measures that art with the boxes of the type in it, a Repeater that places its sources in turn centers each
+/// of them on its cells, and a Template fits each one to its area. Print lays out the same copies.
+#[test]
+fn simulated_character_outlines_keep_the_copies_of_every_repeater_in_place() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_sources::SourceSelection;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    for source in ["type", "symbol", "symbol with clear art", "Repeat"] {
+        for layout in ["upright", "symbol art", "in turn", "Template"] {
+            for angle in [0.0, 30.0] {
+                let mut doc = Document::new(300.0, 100.0);
+                let mut art = repeater_source(&mut doc, source);
+                art.name = Some("Tile".to_string());
+                let beside = patch(&mut doc, "Beside", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 8.0));
+                let sources = if layout == "in turn" { vec![Arc::new(art), Arc::new(beside)] } else { vec![Arc::new(art)] };
+                let boundary = patch(&mut doc, "Boundary", Color::WHITE, Rect::new(0.0, 0.0, 100.0, 100.0));
+                let mut spec = RepeatSpec::repeater(sources, Arc::new(boundary));
+                let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+                (grid.extent_w, grid.extent_h, grid.space_x, grid.space_y) = (20.0, 15.0, 5.0, 5.0);
+                grid.angle = angle;
+                match layout {
+                    "symbol art" => grid.symbol_art = true,
+                    "in turn" => grid.source_selection = SourceSelection::Cycle,
+                    "Template" => {
+                        let area = TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 20.0, 15.0) };
+                        grid.geometry = RepeaterGeometry::Template;
+                        grid.template = RepeaterTemplate::new(vec![area]).map(Box::new);
+                    }
+                    _ => {}
+                }
+                assert_repeater_prints_in_place(doc, spec, &format!("{source}, {layout}, axes turned by {angle}"));
+            }
+        }
+    }
+}
+
+/// A Template matches an instance without a name of its own to an area by the name of its symbol. Print
+/// replaces the instance with its art, and the Template still places it.
+#[test]
+fn simulated_character_outlines_keep_unnamed_instances_in_the_areas_of_a_template() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let mut doc = Document::new(300.0, 100.0);
+    let mut placed = repeater_source(&mut doc, "symbol");
+    placed.name = None;
+    let boundary = patch(&mut doc, "Boundary", Color::WHITE, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(placed)], Arc::new(boundary));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.geometry = RepeaterGeometry::Template;
+    grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Chip".into(), bounds: Rect::new(0.0, 0.0, 20.0, 15.0) }]).map(Box::new);
+    assert_repeater_prints_in_place(doc, spec, "an unnamed instance");
+}
+
+/// An envelope maps from the square that stands for a symbol instance, here past the top left corner of the
+/// other object in it. Print gives the instance its art, and the envelope still maps from the box that it has
+/// on the canvas, on the page and in a symbol, also for instances in perspective and with a 3D effect.
+#[test]
+fn simulated_character_outlines_keep_the_box_an_envelope_maps_from() {
+    use vectorcraft_doc::live::envelope_source;
+    use vectorcraft_render::effects::{EXTRUDE, expanded_live_group, new_effect};
+
+    fn envelope_in(doc: &Document) -> Node {
+        let mut found = None;
+        doc.layers[0].walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Envelope { .. }) {
+                found = Some(n.clone());
+            }
+        });
+        found.expect("the envelope stays live")
+    }
+    let cases = [(false, false, false), (true, false, false), (true, true, false), (false, false, true), (true, false, true)];
+    for (projected, solid, in_symbol) in cases {
+        let case = format!("projected: {projected}, solid: {solid}, in a symbol: {in_symbol}");
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Envelope chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(chip)]);
+        define(&mut doc, "Chip", art);
+        let mut placed = instance(&mut doc, "Chip instance", "Chip", Affine::IDENTITY);
+        if projected {
+            attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+        }
+        if solid {
+            placed.appearance.effects.push(new_effect(EXTRUDE, &json!({})).unwrap());
+        }
+        let anchor = patch(&mut doc, "Warp bounds", Color::BLACK, Rect::new(0.0, 0.0, 200.0, 80.0));
+        let envelope = print_envelope(&mut doc, vec![Arc::new(anchor), Arc::new(placed)], 55.0);
+        let drawn = |doc: &Document, envelope: &Node| {
+            let art = expanded_live_group(Some(doc), envelope);
+            named(&art, "Envelope chip").expect("the symbol art").geometric_bounds().unwrap()
+        };
+        let source = envelope_source(&envelope).unwrap().bounds;
+        assert!(source.x0 < -5.0 && source.y0 < -5.0, "{case}: the square is past the other object: {source:?}");
+        let shown = (!solid).then(|| drawn(&doc, &envelope));
+        if in_symbol {
+            define(&mut doc, "Artwork", envelope);
+            let outer = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+            insert(&mut doc, outer);
+        } else {
+            insert(&mut doc, envelope);
+        }
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        assert!(named(&doc.layers[0], "Envelope chip").is_some(), "{case}: print replaces the instance with its art");
+        let envelope = envelope_in(&doc);
+        let kept = envelope_source(&envelope).unwrap().bounds;
+        let same = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().map(|d| d.abs()).fold(0.0, f64::max) < 0.05;
+        assert!(same(kept, source), "{case}: {kept:?} in print, {source:?} on the canvas");
+        if let Some(shown) = shown {
+            let printed = drawn(&doc, &envelope);
+            assert!(same(printed, shown), "{case}: {printed:?} in print, {shown:?} on the canvas");
+        }
+    }
+}
+
+/// Type "H" with a red Extrude & Bevel fill of its own over black characters, which can overprint.
+fn type_with_a_3d_fill(doc: &mut Document, overprints: bool) -> Node {
+    type_with_a_3d_row(doc, overprints, "extruded fill")
+}
+
+/// Type "H" over black characters, which can overprint, with the red fill or stroke that `row` names: an
+/// "extruded fill", also of type "in perspective", a "revolved fill" or an "extruded stroke".
+fn type_with_a_3d_row(doc: &mut Document, overprints: bool, row: &str) -> Node {
+    use vectorcraft_render::effects::{EXTRUDE, REVOLVE, new_effect};
+
+    let mut word = text(doc, overprints, &[]);
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let effect = if row == "revolved fill" { new_effect(REVOLVE, &json!({"segments": 8})) } else { new_effect(EXTRUDE, &json!({})) };
+    if row == "extruded stroke" {
+        word.appearance = Appearance::basic(Paint::None, red, 4.0).into();
+        word.appearance.stroke_mut().unwrap().effects.push(effect.unwrap());
+    } else {
+        word.appearance = Appearance::basic(red, Paint::None, 0.0).into();
+        word.appearance.fill_mut().unwrap().effects.push(effect.unwrap());
+    }
+    if row == "extruded fill in perspective" {
+        attach_projection(&mut word, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]).to_array());
+    }
+    word
+}
+
+/// Characters of type with a 3D effect on its own fill or stroke paint nothing, so their overprints change
+/// nothing in print, on the page and in an envelope: the type prints as the canvas draws it without them.
+#[test]
+fn simulated_character_outlines_keep_type_with_a_3d_fill_as_it_is_drawn() {
+    let blank = pixels(&Document::new(300.0, 100.0), RenderOptions::default());
+    let rows = ["extruded fill", "extruded fill in perspective", "revolved fill", "extruded stroke"];
+    for (row, bent) in rows.into_iter().flat_map(|row| [(row, false), (row, true)]) {
+        let fixture = |overprints| {
+            let mut doc = Document::new(300.0, 100.0);
+            let word = type_with_a_3d_row(&mut doc, overprints, row);
+            let art = if bent { print_envelope(&mut doc, vec![Arc::new(word)], 55.0) } else { word };
+            insert(&mut doc, art);
+            doc
+        };
+        let (mut doc, page) = (fixture(true), pixels(&fixture(false), RenderOptions::default()));
+        assert!(page != blank, "{row}, bent: {bent}: the faces are on the page");
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut overprints = vec![];
+        doc.layers[0].walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                overprints.push(t.runs[0].style.overprint_fill);
+            }
+        });
+        assert_eq!(overprints, [false], "{row}, bent: {bent}: the type stays type, without the overprint");
+        let printed = pixels(&doc, RenderOptions::default());
+        assert!(printed == page, "{row}, bent: {bent}: print draws what the canvas draws");
+    }
+}
+
+/// Type with a 3D effect on its own fill, which can overprint, beside a chip in the object that `holder`
+/// names, a group, a symbol instance or a repeat with an effect or fill of its own, in an envelope when `bent`.
+/// A "-row" holder has a Transform effect on a fill of its own, which is "hidden", "clear" (at 0% opacity), the
+/// "lower" one of two, or the "top" one.
+fn type_with_a_3d_fill_in(holder: &str, overprints: bool, bent: bool) -> Document {
+    use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, RepeatKind, RepeatSpec};
+
+    let mut doc = Document::new(300.0, 100.0);
+    let word = type_with_a_3d_fill(&mut doc, overprints);
+    let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(60.0, 10.0, 90.0, 40.0));
+    let group = Node::group(doc.alloc_id(), vec![Arc::new(word), Arc::new(chip)]);
+    let mut art = if holder.ends_with("instance") {
+        define(&mut doc, "Artwork", group);
+        instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY)
+    } else if holder.ends_with("repeat") {
+        let mut grid = RepeatSpec::grid(vec![Arc::new(group)], 2.0, 2.0);
+        if let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 2);
+        }
+        Node::new(doc.alloc_id(), NodeKind::Repeat(grid))
+    } else if holder == "distorted Repeater" {
+        let boundary = patch(&mut doc, "Boundary", Color::WHITE, Rect::new(0.0, 0.0, 100.0, 60.0));
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(group)], Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = true;
+        let effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true }];
+        grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+        Node::new(doc.alloc_id(), NodeKind::Repeat(spec))
+    } else {
+        group
+    };
+    let effect = match holder.split(' ').next() {
+        Some("moved") => Some(("distort.transform", json!({"moveH": 3}))),
+        Some("shadowed") => Some(("stylize.dropShadow", json!({}))),
+        Some("adjusted") => Some(("adjust.brightnessContrast", json!({"brightness": 40}))),
+        Some("combined") => Some(("pathfinder.add", json!({}))),
+        _ => None,
+    };
+    art.appearance.effects.extend(effect.map(|(id, params)| Effect { id: id.into(), params, visible: true }));
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    if holder.ends_with("filled group") {
+        art.appearance.items = Appearance::basic(blue, Paint::None, 0.0).items;
+    } else if let Some((row, _)) = holder.split_once("-row ") {
+        // A repeat draws none of its own fills, and an instance takes the effects of its topmost one.
+        let mut fill = FillLayer::new(if holder.ends_with("repeat") { blue } else { Paint::None });
+        fill.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true });
+        fill.visible = row != "hidden";
+        fill.opacity = if row == "clear" { 0.0 } else { 1.0 };
+        art.appearance.items = vec![AppearanceItem::Fill(fill)];
+        if row == "lower" {
+            art.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::None)));
+        }
+    }
+    if bent {
+        // The frame holds the box of the instance and its art, so both give the envelope the same bounds.
+        let frame =
+            Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 200.0, 80.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+        art = print_envelope(&mut doc, vec![Arc::new(frame), Arc::new(art)], 15.0);
+    }
+    insert(&mut doc, art);
+    doc
+}
+
+/// Type with a 3D effect on its own fill stays type in a symbol instance and in a group with a Transform
+/// effect too, where print gives the pixels of the canvas. So it does on the page in a group with a fill of its
+/// own, also with a raster effect, as that fill paints the outlines beside the type. It becomes outlines where
+/// an object around it draws from those: a symbol instance or repeat with an effect, a Repeater whose boundary
+/// distorts it, a group with a Pathfinder effect, and a group with a fill of its own that has a geometry effect
+/// or is in an envelope. On the page, a raster effect or color adjustment of the symbol instance or repeat is
+/// such an effect too, as the canvas then draws the type in it as outlines. An envelope bends that
+/// type with its faces and puts such an effect on the bent art, so the type stays type there. The Transform
+/// effect of a fill of an instance counts when the art takes it: not when the fill is hidden, at 0% opacity or
+/// below another one. That of a fill of a repeat does not count.
+#[test]
+fn simulated_character_outlines_outline_type_with_a_3d_fill_for_what_takes_its_outlines() {
+    let blank = pixels(&Document::new(300.0, 100.0), RenderOptions::default());
+    // Whether the type stays type on the page and in an envelope.
+    let holders = [
+        ("plain instance", [true, true]),
+        ("moved instance", [false, false]),
+        ("shadowed instance", [false, true]),
+        ("adjusted instance", [false, true]),
+        ("hidden-row instance", [true, true]),
+        ("clear-row instance", [true, true]),
+        ("lower-row instance", [true, true]),
+        ("top-row instance", [false, false]),
+        ("shadowed repeat", [false, true]),
+        ("top-row repeat", [true, true]),
+        ("distorted Repeater", [false, false]),
+        ("moved group", [true, true]),
+        ("filled group", [true, false]),
+        ("shadowed filled group", [true, false]),
+        ("moved filled group", [false, false]),
+        ("combined group", [false, false]),
+    ];
+    for (holder, [on_page, in_envelope]) in holders {
+        for (bent, stays) in [(false, on_page), (true, in_envelope)] {
+            let mut doc = type_with_a_3d_fill_in(holder, true, bent);
+            outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+            let mut type_left = 0;
+            doc.layers[0].walk(&mut |n| type_left += usize::from(matches!(n.kind, NodeKind::Text(_))));
+            assert_eq!(type_left, usize::from(stays), "{holder}, bent: {bent}");
+            if stays {
+                let shown = pixels(&type_with_a_3d_fill_in(holder, false, bent), RenderOptions::default());
+                assert!(shown != blank, "{holder}, bent: {bent}: the art is on the page");
+                let printed = pixels(&doc, RenderOptions::default());
+                assert!(printed == shown, "{holder}, bent: {bent}: print draws what the canvas draws");
+            }
+        }
+    }
+}
+
+/// How many type objects are in the first layer of `doc`.
+fn type_objects(doc: &Document) -> usize {
+    let mut found = 0;
+    doc.layers[0].walk(&mut |n| found += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    found
+}
+
+/// A group with a 3D effect builds its solids from the own fills and strokes of the type in it, at any depth
+/// of its groups, and leaves out the characters, so that type stays type: print draws the solids of the
+/// canvas, which are the same for characters of any color. Overprinting type becomes outlines when only the
+/// characters paint some of it, when it has an effect or an inline graphic itself, when a symbol instance is
+/// beside it, when a group in the 3D group or an envelope around it moves it, and when the 3D group has a fill
+/// or a Vector Bevel of its own too.
+#[test]
+fn simulated_character_outlines_keep_the_painted_type_of_a_3d_group() {
+    use vectorcraft_doc::Effect;
+    use vectorcraft_render::effects::{EXTRUDE, REVOLVE, VECTOR_BEVEL, new_effect};
+
+    let blank = pixels(&Document::new(300.0, 100.0), RenderOptions::default());
+    let red = || Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let moved = || Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true };
+    let fixture = |what: &str, overprints: bool, characters: Color| {
+        let mut doc = Document::new(300.0, 100.0);
+        let dot = patch(&mut doc, "Dot", Color::BLACK, Rect::new(0.0, 0.0, 8.0, 8.0));
+        define(&mut doc, "Dot symbol", dot);
+        let inlines: &[&str] = if what == "with an inline graphic" { &["Dot symbol"] } else { &[] };
+        let mut word = if what == "type with a 3D fill" { type_with_a_3d_fill(&mut doc, overprints) } else { text(&mut doc, overprints, inlines) };
+        if !["type with a 3D fill", "characters"].contains(&what) {
+            word.appearance = red().into();
+        }
+        if what == "moved type" {
+            word.appearance.effects.push(moved());
+        }
+        let NodeKind::Text(t) = &mut word.kind else { panic!("expected text") };
+        t.runs[0].style.fill = Paint::solid(characters);
+        let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(60.0, 10.0, 90.0, 40.0));
+        let mut members = vec![Arc::new(word), Arc::new(chip)];
+        if what == "beside a symbol instance" {
+            members.push(Arc::new(instance(&mut doc, "Dot", "Dot symbol", Affine::IDENTITY)));
+        }
+        if ["beside characters", "beside hidden characters", "beside non-overprinting characters"].contains(&what) {
+            let mut characters = text(&mut doc, overprints && what != "beside non-overprinting characters", &[]);
+            characters.visible = what != "beside hidden characters";
+            members.push(Arc::new(characters));
+        }
+        if ["nested", "nested moved group"].contains(&what) {
+            let mut inner = Node::group(doc.alloc_id(), members);
+            inner.appearance.effects.extend((what == "nested moved group").then(moved));
+            members = vec![Arc::new(inner)];
+        }
+        let mut art = Node::group(doc.alloc_id(), members);
+        if what == "filled group" {
+            art.appearance = red().into();
+        }
+        if what == "beveled" {
+            art.appearance.effects.push(new_effect(VECTOR_BEVEL, &json!({})).unwrap());
+        }
+        let effect = if what == "revolved" { new_effect(REVOLVE, &json!({"segments": 8})) } else { new_effect(EXTRUDE, &json!({})) };
+        art.appearance.effects.push(effect.unwrap());
+        if what == "bent" {
+            art = print_envelope(&mut doc, vec![Arc::new(art)], 15.0);
+        }
+        insert(&mut doc, art);
+        doc
+    };
+    let cases = [
+        ("type with a 3D fill", true),
+        ("flat", true),
+        ("nested", true),
+        ("revolved", true),
+        ("beside hidden characters", true),
+        ("characters", false),
+        ("beside characters", false),
+        ("beside non-overprinting characters", false),
+        ("moved type", false),
+        ("with an inline graphic", false),
+        ("beside a symbol instance", false),
+        ("nested moved group", false),
+        ("beveled", false),
+        ("filled group", false),
+        ("bent", false),
+    ];
+    let green = Color::rgb(0.0, 1.0, 0.0);
+    for (what, stays) in cases {
+        let mut doc = fixture(what, true, Color::BLACK);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        // On the page, print leaves the non-overprinting sibling as type.
+        let siblings_left = usize::from(["beside hidden characters", "beside non-overprinting characters"].contains(&what));
+        assert_eq!(type_objects(&doc), usize::from(stays) + siblings_left, "{what}");
+        if stays {
+            let shown = pixels(&fixture(what, false, Color::BLACK), RenderOptions::default());
+            assert!(shown != blank, "{what}: the solids are on the page");
+            assert!(pixels(&fixture(what, false, green), RenderOptions::default()) == shown, "{what}: the canvas leaves out the characters");
+            assert!(pixels(&doc, RenderOptions::default()) == shown, "{what}: print draws what the canvas draws");
+        }
+    }
+}
+
+/// Inserts `art` into `doc` in the object that `around` names: a group with a blue fill, or a clip group or the
+/// first layer with a clipping path that cuts it.
+fn insert_in_holder(doc: &mut Document, art: Node, around: &str) {
+    if around == "filled group" {
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+        group.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+        return insert(doc, group);
+    }
+    let region = patch(doc, "Region", Color::BLACK, Rect::new(0.0, 0.0, 75.0, 100.0));
+    if around == "clipping layer" {
+        insert(doc, region);
+        insert(doc, art);
+        return Arc::make_mut(&mut doc.layers[0]).set_clips(true);
+    }
+    let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(region), Arc::new(art)]);
+    clip.set_clips(true);
+    insert(doc, clip);
+}
+
+/// On the page, a clip group or clipping layer draws the objects in it as they are inside its path, so type
+/// with 3D solids stays type in a filled group or a 3D group in it. The fill of a group does not change the
+/// type in a filled group, a clip group or a symbol instance in that group either, and paints nothing for the
+/// instance. The type becomes outlines in a group with a Transform effect and in an envelope in a filled group.
+#[test]
+fn simulated_character_outlines_keep_type_with_3d_solids_in_clip_groups_and_filled_groups() {
+    use vectorcraft_doc::Effect;
+    use vectorcraft_render::effects::{EXTRUDE, new_effect};
+
+    let blank = pixels(&Document::new(300.0, 100.0), RenderOptions::default());
+    let fixture = |what: &str, around: &str, overprints: bool| {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut word = type_with_a_3d_fill(&mut doc, overprints);
+        if what == "3D group" {
+            word.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        }
+        let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(60.0, 10.0, 90.0, 40.0));
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(word), Arc::new(chip)]);
+        match what {
+            "3D group" => art.appearance.effects.push(new_effect(EXTRUDE, &json!({})).unwrap()),
+            "filled group" => art.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0).into(),
+            "moved group" => art.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true }),
+            "envelope" => art = print_envelope(&mut doc, vec![Arc::new(art)], 15.0),
+            "symbol instance" => {
+                define(&mut doc, "Artwork", art);
+                art = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+            }
+            "clip group" => {
+                let region = patch(&mut doc, "Inner region", Color::BLACK, Rect::new(5.0, 0.0, 70.0, 100.0));
+                art = Node::group(doc.alloc_id(), vec![Arc::new(region), Arc::new(art)]);
+                art.set_clips(true);
+            }
+            _ => panic!("no object {what}"),
+        }
+        insert_in_holder(&mut doc, art, around);
+        doc
+    };
+    let cases = [
+        ("3D group", "clip group", true),
+        ("3D group", "clipping layer", true),
+        ("filled group", "clip group", true),
+        ("filled group", "clipping layer", true),
+        ("filled group", "filled group", true),
+        ("clip group", "filled group", true),
+        ("symbol instance", "filled group", true),
+        ("moved group", "filled group", false),
+        ("envelope", "filled group", false),
+    ];
+    for (what, around, stays) in cases {
+        let mut doc = fixture(what, around, true);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        assert_eq!(type_objects(&doc), usize::from(stays), "{what} in a {around}");
+        if stays {
+            let shown = pixels(&fixture(what, around, false), RenderOptions::default());
+            assert!(shown != blank, "{what} in a {around}: the art is on the page");
+            assert!(pixels(&doc, RenderOptions::default()) == shown, "{what} in a {around}: print draws what the canvas draws");
+        }
+    }
+}
+
+/// Vector Bevel draws from the character paint in place of the 3D fill, so print outlines the type.
+/// Vector Halftone samples the solids, with or without Clip to Art, so the type stays type.
+#[test]
+fn simulated_character_outlines_outline_type_whose_own_effect_draws_in_place_of_its_3d_fill() {
+    use vectorcraft_render::effects::{VECTOR_BEVEL, addons::halftone::HALFTONE, new_effect};
+
+    let blank = pixels(&Document::new(300.0, 100.0), RenderOptions::default());
+    let cases = [
+        (None, json!({}), true),
+        (Some(VECTOR_BEVEL), json!({}), false),
+        (Some(HALFTONE), json!({}), true),
+        (Some(HALFTONE), json!({"clip": false}), true),
+    ];
+    for (effect, params, stays) in cases {
+        let fixture = |overprints| {
+            let mut doc = Document::new(300.0, 100.0);
+            let mut word = type_with_a_3d_fill(&mut doc, overprints);
+            word.appearance.effects.extend(effect.map(|id| new_effect(id, &params).unwrap()));
+            insert(&mut doc, word);
+            doc
+        };
+        let mut doc = fixture(true);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        assert_eq!(type_objects(&doc), usize::from(stays), "{effect:?}, {params}");
+        if stays {
+            let shown = pixels(&fixture(false), RenderOptions::default());
+            assert!(shown != blank, "{effect:?}, {params}: the art is on the page");
+            assert!(pixels(&doc, RenderOptions::default()) == shown, "{effect:?}, {params}: print draws what the canvas draws");
+        }
+    }
+}
+
+/// An envelope in a repeat with effects bends type with a 3D fill with its faces before those effects, so the
+/// type stays type in it. It becomes outlines in an envelope in a repeat with a Pathfinder effect, which takes
+/// the shapes that the envelope bends, and in a repeat with effects in the envelope.
+#[test]
+fn simulated_character_outlines_keep_type_with_a_3d_fill_in_an_envelope_in_a_repeat() {
+    use vectorcraft_doc::{Effect, RepeatKind, RepeatSpec};
+
+    let blank = pixels(&Document::new(300.0, 100.0), RenderOptions::default());
+    let repeat = |doc: &mut Document, art: Node, (id, params): (&str, Value)| {
+        let mut grid = RepeatSpec::grid(vec![Arc::new(art)], 2.0, 2.0);
+        if let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 2);
+        }
+        let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(grid));
+        repeat.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+        repeat
+    };
+    let moved = || ("distort.transform", json!({"moveH": 3}));
+    let cases = [
+        ("moved repeat", moved(), true, true),
+        ("shadowed repeat", ("stylize.dropShadow", json!({})), true, true),
+        ("combined repeat", ("pathfinder.add", json!({})), true, false),
+        ("repeat in the envelope", moved(), false, false),
+    ];
+    for (what, effect, envelope_inside, stays) in cases {
+        let fixture = |overprints: bool| {
+            let mut doc = Document::new(300.0, 100.0);
+            let word = type_with_a_3d_fill(&mut doc, overprints);
+            let art = if envelope_inside {
+                let bent = print_envelope(&mut doc, vec![Arc::new(word)], 15.0);
+                repeat(&mut doc, bent, effect.clone())
+            } else {
+                let copies = repeat(&mut doc, word, effect.clone());
+                print_envelope(&mut doc, vec![Arc::new(copies)], 15.0)
+            };
+            insert(&mut doc, art);
+            doc
+        };
+        let mut doc = fixture(true);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        assert_eq!(type_objects(&doc), usize::from(stays), "{what}");
+        if stays {
+            let shown = pixels(&fixture(false), RenderOptions::default());
+            assert!(shown != blank, "{what}: the art is on the page");
+            assert!(pixels(&doc, RenderOptions::default()) == shown, "{what}: print draws what the canvas draws");
+        }
+    }
+}
+
 /// The symbol instances with a 3D effect in a blend beside the type of an instance in perspective build
 /// their solids from the art on the plane, as groups with that effect do.
 #[test]
@@ -2919,6 +3705,61 @@ fn simulated_character_outlines_distort_the_effects_of_groups_in_envelopes() {
     };
     assert_eq!(live_effects(true), 0, "Distort Appearance bends the group's Zig Zag with the art");
     assert!(live_effects(false) > 0, "without Distort Appearance the effect applies to the bent art");
+}
+
+/// The tiles of a pattern fill in a symbol instance in perspective, in an envelope that bends pattern fills,
+/// print where the canvas draws them.
+#[test]
+fn simulated_character_outlines_bend_the_pattern_tiles_of_a_projected_instance_where_the_canvas_does() {
+    use vectorcraft_doc::PatternDef;
+    use vectorcraft_doc::pattern::pattern_paint;
+    use vectorcraft_render::effects;
+
+    /// The boxes of the painted tiles in `n`, where the geometry effects on them and on the groups around
+    /// them put them.
+    fn motifs(doc: &Document, n: &Node) -> Vec<Rect> {
+        if let Some(children) = n.children() {
+            let drawn = effects::evaluate_container(Some(doc), n);
+            let members = drawn.as_ref().and_then(Node::children).unwrap_or(children);
+            return members.iter().flat_map(|c| motifs(doc, c)).collect();
+        }
+        let painted = n.appearance.fill().is_some_and(|fill| !fill.paint.is_none());
+        if !painted || n.name.as_deref() != Some("Motif") {
+            return vec![];
+        }
+        let moved = effects::bake_appearance(Some(doc), n);
+        vec![moved.as_ref().unwrap_or(n).geometric_bounds().expect("the box of a tile")]
+    }
+    let mut doc = Document::new(300.0, 100.0);
+    let motif = patch(&mut doc, "Motif", Color::BLACK, Rect::new(0.0, 0.0, 3.0, 3.0));
+    let mut pattern = PatternDef::new("Tiles", vec![Arc::new(motif)]);
+    pattern.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    doc.patterns.push(pattern);
+    let mut patterned = patch(&mut doc, "Patterned", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+    patterned.appearance = Appearance::basic(pattern_paint("Tiles"), Paint::None, 0.0).into();
+    define(&mut doc, "Chip", patterned);
+    let mut placed_chip = instance(&mut doc, "Chip instance", "Chip", Affine::IDENTITY);
+    attach_projection(&mut placed_chip, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+    let mut envelope = print_envelope(&mut doc, vec![Arc::new(placed_chip)], 55.0);
+    if let NodeKind::Envelope { options, .. } = &mut envelope.kind {
+        (options.distort_appearance, options.distort_pattern_fills) = (true, true);
+    }
+    let shown = motifs(&doc, &effects::expanded_live_group(Some(&doc), &envelope));
+    let companion = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+    define(&mut doc, "Artwork", art);
+    let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+    insert(&mut doc, placed);
+
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    let printed = motifs(&doc, &doc.layers[0]);
+    assert!(shown.len() > 9, "the fill has more than one row of tiles: {shown:?}");
+    assert_eq!(printed.len(), shown.len());
+    // The effect on the placed artwork's fill moves the tiles 3 pt to the right.
+    for (printed, shown) in printed.iter().zip(&shown) {
+        let off = [printed.x0 - 3.0 - shown.x0, printed.y0 - shown.y0, printed.x1 - 3.0 - shown.x1, printed.y1 - shown.y1];
+        assert!(off.iter().all(|d| d.abs() < 0.05), "{printed:?} in print, {shown:?} on the canvas");
+    }
 }
 
 #[test]
@@ -3640,8 +4481,9 @@ fn simulated_character_outlines_give_inline_graphics_in_clipping_type_their_own_
 }
 
 /// The fill of a group or layer in the document paints the region that clipping type in it clips to, and
-/// not the frame and the character strokes that the type paints beside its clip group. The outlines have
-/// ids of their own.
+/// not the frame and the character strokes that the type paints beside its clip group. It paints nothing for
+/// symbol instances, as on the canvas, except for those that an envelope around the group bends. The outlines
+/// have ids of their own.
 #[test]
 fn simulated_character_outlines_leave_the_paint_of_clipping_type_out_of_group_fills() {
     use vectorcraft_doc::{Effect, RepeatSpec};
@@ -3691,6 +4533,21 @@ fn simulated_character_outlines_leave_the_paint_of_clipping_type_out_of_group_fi
         let group = in_group(doc);
         print_envelope(doc, vec![Arc::new(group)], 55.0)
     }
+    fn clip_instance(doc: &mut Document) -> Node {
+        let clip = stroked_clip(doc);
+        define(doc, "Clip symbol", clip);
+        instance(doc, "First", "Clip symbol", Affine::IDENTITY)
+    }
+    fn in_bent_instance(doc: &mut Document) -> Node {
+        let placed = clip_instance(doc);
+        let bent = print_envelope(doc, vec![Arc::new(placed)], 55.0);
+        filled(doc, vec![bent])
+    }
+    fn in_bent_group_of_an_instance(doc: &mut Document) -> Node {
+        let placed = clip_instance(doc);
+        let group = filled(doc, vec![placed]);
+        print_envelope(doc, vec![Arc::new(group)], 55.0)
+    }
     fn in_repeat(doc: &mut Document) -> Node {
         let clip = stroked_clip(doc);
         let copies = repeat(doc, clip);
@@ -3702,10 +4559,12 @@ fn simulated_character_outlines_leave_the_paint_of_clipping_type_out_of_group_fi
     let cases: [(&str, Art, usize); _] = [
         ("a filled group", in_group, 1),
         ("a filled layer", in_layer, 1),
-        ("symbol instances in a filled group", in_instances, 2),
+        ("symbol instances in a filled group", in_instances, 0),
         ("a filled group in a repeat", in_repeated_group, 1),
         ("a filled group with a Transform effect in a repeat", in_repeated_moved_group, 1),
         ("a filled group in an envelope", in_envelope, 1),
+        ("a symbol instance in an envelope in a filled group", in_bent_instance, 0),
+        ("a symbol instance in a filled group in an envelope", in_bent_group_of_an_instance, 1),
         ("a repeat in a filled group", in_repeat, 9),
     ];
     for (what, art, regions) in cases {
