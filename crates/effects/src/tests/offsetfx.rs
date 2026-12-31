@@ -10,6 +10,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeId, NodeKind, StrokeLayer};
 
 use super::{close, fx};
+use crate::offset::kept::OFFSETS_MADE;
 use crate::{GeomContext, apply_geometry_with, offset_filled};
 
 /// Two squares that wind alike, one inside the other.
@@ -98,11 +99,15 @@ fn a_closed_line_and_a_tiny_square_beside_a_hole_still_grow() {
     }
 }
 
+/// A star of 31 points, each joined to the 15th after it.
+fn many_pointed_star() -> PathData {
+    let point = |i: u32| Point::new(50.0, 50.0) + 50.0 * kurbo::Vec2::from_angle(f64::from(i * 15 % 31) * std::f64::consts::TAU / 31.0);
+    PathData::single(SubPath::polyline(&(0..31).map(point).collect::<Vec<_>>(), true))
+}
+
 #[test]
 fn a_path_whose_outline_is_too_complex_to_offset_is_offset_as_it_is() {
-    // A star of 31 points, each joined to the 15th after it.
-    let point = |i: u32| Point::new(50.0, 50.0) + 50.0 * kurbo::Vec2::from_angle(f64::from(i * 15 % 31) * std::f64::consts::TAU / 31.0);
-    let star = PathData::single(craft_geom::SubPath::polyline(&(0..31).map(point).collect::<Vec<_>>(), true));
+    let star = many_pointed_star();
     let offset = |p: &PathData| craft_pathops::try_offset_path(p, 3.0, Join::Miter, 4.0);
     let outline = crate::offset::fill_outline(&star, FillRule::EvenOdd, false).unwrap();
     assert!(offset(&outline).is_err());
@@ -110,6 +115,42 @@ fn a_path_whose_outline_is_too_complex_to_offset_is_offset_as_it_is() {
     let expected = Ok(offset(&star).unwrap());
     assert_eq!(offset_fill(), expected);
     assert_eq!(crate::noting_incomplete_effects(offset_fill), (expected, true));
+}
+
+/// Measuring an object and then painting it makes its offset once, and so does showing an earlier value
+/// again. Other values and another path get offsets of their own.
+#[test]
+fn the_live_effect_makes_each_offset_once() {
+    let run = |d: &str, offset: f64| {
+        let before = OFFSETS_MADE.get();
+        let out = effect(d, FillRule::EvenOdd, offset);
+        (out, OFFSETS_MADE.get() - before)
+    };
+    let (nested, moved) = ("M318.91 10h80v80h-80zM338.91 30h40v40h-40z", "M318.92 10h80v80h-80zM338.92 30h40v40h-40z");
+    let (first, made) = run(nested, 3.0);
+    assert_eq!(made, 1);
+    assert_eq!(run(nested, 3.0), (first.clone(), 0));
+    let (inset, made) = run(nested, -3.0);
+    assert_eq!(made, 1);
+    assert_ne!(inset, first);
+    assert_eq!(run(moved, 3.0).1, 1);
+    assert_eq!(run(nested, 3.0), (first, 0));
+    let direct = offset_filled(&path(nested), FillRule::EvenOdd, -3.0, Join::Miter, 4.0).unwrap();
+    assert_eq!(inset, direct.to_bezpath());
+}
+
+/// An offset left incomplete is reported each time the effect gives it, also when it was kept.
+#[test]
+fn a_kept_offset_is_still_reported_as_incomplete() {
+    let star = many_pointed_star();
+    let ctx = GeomContext { rule: FillRule::EvenOdd, ..GeomContext::default() };
+    let effects = [fx("path.offsetPath", json!({"offset": 3.0}))];
+    let run = || crate::noting_incomplete_effects(|| apply_geometry_with(&effects, &star, star.bounds().unwrap(), &ctx));
+    let before = OFFSETS_MADE.get();
+    let first = run();
+    assert!(first.1);
+    assert_eq!(run(), first);
+    assert_eq!(OFFSETS_MADE.get() - before, 1);
 }
 
 /// `d` filled by the even-odd rule, with a stroke of its own alone.

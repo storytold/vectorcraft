@@ -646,7 +646,8 @@ pub(crate) fn check_effect_pathfinder(id: &str, effect: &str, params: &Value) ->
 /// The type of the values in `params` of effect `effect`, as command `id` was given them: a key
 /// the effect has a dialog default for takes a value of its default's type, a key only the
 /// effect's params description names takes the type the effect reads ([`undefaulted_type`]), and
-/// an installed effect plug-in's take the types its manifest gives them. The `style` of Crop Marks
+/// an installed effect plug-in's take the types its manifest gives them. A key with a list of choices
+/// takes one of its words ([`vectorcraft_render::effects::choice_words`]), and the `style` of Crop Marks
 /// is `roman` or `japanese`. A number given as text (`"10 pt"`), `true` for a number, `1` for a
 /// switch and `null` for either are refused, except the null defaults for Halftone screening.
 fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
@@ -671,6 +672,11 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
             // (A colour is also taken as `[r, g, b]` or as a colour object.)
             Some(Value::String(_)) if v.is_number() || v.is_boolean() => return Err(bad(id, format!("`{key}` must be a string"))),
             _ => {}
+        }
+        if let Some(choice) = vectorcraft_render::effects::choice_words(effect, key)
+            && !choice.takes(v)
+        {
+            return Err(bad(id, format!("`{key}` must be one of {}", choice.words.join(", "))));
         }
     }
     // Crop Marks draw one of two styles.
