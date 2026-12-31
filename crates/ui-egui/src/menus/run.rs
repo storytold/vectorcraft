@@ -453,7 +453,8 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "file.export.png" => io::export(app, Some("png"), s("path"), p),
         "file.documentSetup" => crate::dialogs::open_document_setup(app),
-        "edit.preferences" => crate::prefs_dialog::open_command(app, s("category").as_deref(), s("setting").as_deref()),
+        "edit.preferences" => only_params(p, &["category", "setting"])
+            .and_then(|()| crate::prefs_dialog::open_command(app, s("category").as_deref(), s("setting").as_deref())),
         #[cfg(not(target_arch = "wasm32"))]
         "prefs.agents" => crate::agents::command(app, p),
         #[cfg(target_arch = "wasm32")]

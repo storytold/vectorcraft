@@ -83,6 +83,7 @@ pub(crate) struct SettingName {
     /// The key of its row; `None` for one of the buttons that share a row, and for a setting that a page of the
     /// framework or of the language packs draws.
     pub(crate) key: Option<&'static str>,
+    /// Its name in English, as its row or button shows it.
     pub(crate) english: String,
     /// Its name in the language asked for.
     pub(crate) shown: String,
@@ -570,11 +571,17 @@ pub(crate) fn open_at(app: &mut VectorcraftApp, key: &str) -> Result<(), String>
 }
 
 /// Runs `edit.preferences`: opens the window on the page `category`, or at the row `setting`, as [`open_at`] does, with
-/// the keyboard focus on its control.
+/// the keyboard focus on its control when the control can take it. A window that is open keeps its edits.
 pub(crate) fn open_command(app: &mut VectorcraftApp, category: Option<&str>, setting: Option<&str>) -> Result<Value, String> {
     match (category, setting) {
         (Some(_), Some(_)) => return Err("give `category` or `setting`, not both".into()),
         (None, Some(key)) => locate(app, key, PreferencesState::focus_result)?,
+        (category, None) if is_open(app) => {
+            let page = category.and_then(|name| categories(app).find(|page| page.eq_ignore_ascii_case(name)));
+            if let (Some(w), Some(page)) = (app.prefs.as_deref_mut(), page) {
+                w.state.selected = page.to_string();
+            }
+        }
         (category, None) => open(app, category),
     }
     Ok(Value::Null)

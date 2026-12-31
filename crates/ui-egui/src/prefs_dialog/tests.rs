@@ -375,14 +375,53 @@ fn the_command_opens_at_a_setting_with_the_focus_on_its_control() {
     assert!(panel.focused_role("Keyboard Increment", Role::SPIN_BUTTON));
 }
 
+/// A dimmed setting scrolls into view and takes no focus.
+#[test]
+fn the_command_shows_a_dimmed_setting_without_the_focus() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "showToolTips", "value": false})).unwrap();
+    let label = spec("showToolCards").expect("a preference").label;
+    let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    panel.app().run("edit.preferences", json!({"setting": "showToolCards"})).unwrap();
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert!(panel.in_view(label), "the row is in view");
+    assert!(!panel.focused(label));
+}
+
 #[test]
 fn the_command_refuses_a_setting_it_cannot_show() {
     let mut a = app();
-    for params in
-        [json!({"setting": "nothing"}), json!({"setting": "hostSaveInPlace"}), json!({"setting": "keyboardIncrement", "category": "General"})]
-    {
+    for params in [
+        json!({"setting": "nothing"}),
+        json!({"setting": "hostSaveInPlace"}),
+        json!({"setting": "keyboardIncrement", "category": "General"}),
+        json!({"settting": "keyboardIncrement"}),
+    ] {
         assert!(a.run("edit.preferences", params.clone()).is_err(), "{params}");
         assert!(!is_open(&a), "{params}");
+    }
+}
+
+/// The command goes to a page or a setting of a window that is open and keeps the edits in it.
+#[test]
+fn the_command_keeps_the_edits_of_an_open_window() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("General"));
+    set_in_window(&mut a, "alignPushTogether", PrefValue::Bool(true));
+    for (params, shown) in [
+        (json!({"category": "units"}), "Units"),
+        (json!({"setting": "rotationLevelGuides"}), "Smart Guides"),
+        (json!({}), "Smart Guides"),
+        (json!({"category": "nothing"}), "Smart Guides"),
+    ] {
+        a.run("edit.preferences", params.clone()).unwrap();
+        assert_eq!(page(&a), Some(shown), "{params}");
+        assert_eq!(field(&a, "alignPushTogether"), json!(true), "{params}");
     }
 }
 
