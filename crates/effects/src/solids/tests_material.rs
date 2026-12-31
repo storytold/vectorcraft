@@ -280,7 +280,7 @@ fn issue_1407_twisted_perspective_bevel_bands_meet() {
     params["rotationX"] = json!(20.0);
     params["rotationY"] = json!(-30.0);
     let params = crate::merged_params(EXTRUDE, &params);
-    let facets = side_facets(path, FillRule::NonZero, path.bounds().unwrap_or(Rect::ZERO), &params)
+    let facets = side_facets(path, FillRule::NonZero, path.bounds().unwrap_or(Rect::ZERO), &params, 0.0)
         .unwrap_or_else(|e| panic!("twisted perspective bevel: {e}"));
     bevel_highlights_meet(&facets);
 }
