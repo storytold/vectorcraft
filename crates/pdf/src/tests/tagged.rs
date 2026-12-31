@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::text::{Bullet, ParaList};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan, SliceKind,
-    SliceOptions, StrokeLayer, Symbol, TextKind, TextObject, TextRun,
+    Appearance, AppearanceItem, CharStyle, ColorMode, Document, Effect, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan,
+    SliceKind, SliceOptions, StrokeLayer, Symbol, TextKind, TextObject, TextRun,
 };
 
 use crate::encrypt::{Lexer, Obj, Tok};
@@ -1020,6 +1020,19 @@ fn color_glyphs_drawn_as_art_have_actual_text() {
             let pdf = tagged(&d, json!({}));
             let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
             assert_eq!(p.actual.as_deref(), actual, "{family}: {p:?}");
+        }
+        // They are drawn after the soft mask of a gradient without ink that fades.
+        let none = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+        for (opacity, actual) in [(1.0, None), (0.0, Some(text.as_str()))] {
+            let stops = vec![GradientStop::new(0.0, none), GradientStop { opacity, ..GradientStop::new(1.0, none) }];
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            let st = CharStyle { font_family: family.into(), fill, overprint_fill: true, ..style() };
+            let t = TextObject::point(Point::new(20.0, 60.0), &text, st);
+            let mut d = doc(vec![Node { blend: BlendMode::Multiply, ..Node::new(NodeId(0), NodeKind::Text(Box::new(t))) }]);
+            d.color_mode = ColorMode::Cmyk;
+            let pdf = tagged(&d, json!({}));
+            let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+            assert_eq!(p.actual.as_deref(), actual, "{family}, second stop at {opacity}: {p:?}");
         }
     }
 }

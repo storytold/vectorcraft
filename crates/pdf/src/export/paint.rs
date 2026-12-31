@@ -3023,8 +3023,17 @@ impl Exporter<'_> {
     /// With [`Exporter::ink_colors`] the stops and points are separated into the document's inks.
     /// Where the most pixels a side would make the image coarser, it covers only what `page`, the
     /// part of the drawing space that shows, has of `area` ([`vectorcraft_color::gradient::image_area`]).
-    pub(super) fn field_image(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) {
-        let Some(b) = vectorcraft_color::freeform::painted_box(bounds) else { return };
+    /// False when no image was drawn.
+    pub(super) fn field_image(
+        &mut self,
+        s: &mut Surface,
+        g: &vectorcraft_color::GradientPaint,
+        bounds: Rect,
+        area: Rect,
+        fill: bool,
+        page: Rect,
+    ) -> bool {
+        let Some(b) = vectorcraft_color::freeform::painted_box(bounds) else { return false };
         let area = area.abs();
         let on_page = self.on_page(s);
         // How many points a unit across and down is, on the page and in the stream being drawn.
@@ -3035,14 +3044,14 @@ impl Exporter<'_> {
         let sizes = |area: Rect| scales.map(|(across, down)| (area.width() * across, area.height() * down));
         let whole = sizes(area);
         if whole.iter().any(|(w, h)| !w.is_finite() || !h.is_finite()) || whole.iter().all(|&(w, h)| w.max(h) <= 1e-9) {
-            return;
+            return false;
         }
         let freeform = g.gradient.kind == GradientKind::Freeform;
         let max = if freeform { MAX_FIELD_PX } else { MAX_GRADIENT_PX };
         let density = self.doc.raster_effects_ppi / 72.0;
         // The limit on pixels is met first where the area is drawn larger.
         let largest = [scales[0].0.max(scales[1].0), scales[0].1.max(scales[1].1)];
-        let Some(area) = vectorcraft_color::gradient::image_area(area, page, largest, density, max) else { return };
+        let Some(area) = vectorcraft_color::gradient::image_area(area, page, largest, density, max) else { return false };
         // Cap each space separately so a tile keeps at least its stream resolution on each side.
         let [(page_cols, page_rows), (stream_cols, stream_rows)] = sizes(area).map(|(w, h)| {
             let k = density.min(max / w.max(h));
@@ -3065,11 +3074,12 @@ impl Exporter<'_> {
         }
         let img = spot_image.or_else(|| self.process_image(g, (b, on_page), area, (cols, rows), fill, spot));
         let (Some(img), Some(size)) = (img, Size::from_wh(area.width() as f32, area.height() as f32)) else {
-            return;
+            return false;
         };
         s.push_transform(&xf(Affine::translate(area.origin().to_vec2())));
         s.draw_image(img, size);
         s.pop();
+        true
     }
 
     /// Gradient `g`, placed on `bounds`, over `area` as an image of `cols` × `rows` pixels in process

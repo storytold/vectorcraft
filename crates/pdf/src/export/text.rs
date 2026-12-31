@@ -143,12 +143,12 @@ impl Exporter<'_> {
             let fill = &run.style.fill;
             // Colour bitmap glyphs (emoji) real text doesn't write: all of them, or those it leaves.
             let mut images: Option<Vec<usize>> = None;
+            let mut as_outlines = false;
             let overprint = PaintOverprint::Character(run.style.overprint_fill);
             overprint.draw_non_contour(self, s, fill, BlendMode::Normal, |ex, s| {
                 s.push_transform(&text_space);
                 let page = text_page.unwrap_or(page);
-                // An area paint fills outlines, over which the characters are written as invisible text.
-                let as_outlines = ex.area_paint(fill, true);
+                as_outlines = ex.fills_outlines(fill, glyphs.of(i).map(|(_, g)| g));
                 ex.without_ink(
                     s,
                     fill,
@@ -202,11 +202,11 @@ impl Exporter<'_> {
             }
             s.pop();
             // Characters with neither fill nor stroke (a scanned page's recognized text), or whose
-            // fill is drawn as art (a dithered gradient's image, a pattern: outlines, not text),
+            // fill is drawn as art ([`Self::fills_outlines`]: a dithered gradient's image, a pattern),
             // are still text: written invisible (rendering mode 3), so they can still be selected
             // and searched.
             let unpainted = fill.is_none() && !run.style.has_stroke();
-            if let Some(text) = plain.as_deref().filter(|_| unpainted || self.area_paint(fill, true)) {
+            if let Some(text) = plain.as_deref().filter(|_| unpainted || as_outlines) {
                 self.invisible = true;
                 crate::forms::form(s, Mark::Invisible, |s| {
                     s.push_transform(&text_space);
@@ -281,6 +281,26 @@ impl Exporter<'_> {
         if let Some(outer) = outer {
             self.end_tag(s, outer, n.id, t, &layout);
         }
+    }
+
+    /// Whether `fill` fills the outlines of a run's characters (`glyphs`), over which they are written as
+    /// invisible text: an area paint ([`Self::area_paint`]), or a gradient without ink drawn through a soft
+    /// mask ([`Self::without_ink`]) in a run with color glyphs. Those paint themselves, whatever the fill, so
+    /// they are drawn after the outlines and not as text in that mask.
+    fn fills_outlines<'g>(&mut self, fill: &Paint, mut glyphs: impl Iterator<Item = &'g PositionedGlyph>) -> bool {
+        if self.area_paint(fill, true) {
+            return true;
+        }
+        let Paint::Gradient(g) = fill else { return false };
+        let masked = self.holds_groups() && self.inkless_blend(g) == Some(true);
+        if !masked || !glyphs.any(|g| g.image.is_some() || g.colour.is_some()) {
+            return false;
+        }
+        // Invisible text skips color glyphs.
+        if let Tagging::Inside(tag) = &mut self.tagging {
+            tag.written = false;
+        }
+        true
     }
 
     /// Start the type object `n` (`t` laid out as `layout`) in the structure tree, for

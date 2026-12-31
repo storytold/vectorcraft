@@ -3379,14 +3379,14 @@ impl Exporter<'_> {
     }
 
     /// Fill `area` and a margin around it with gradient `g`, placed on `bounds`, of a fill (`fill`) or a stroke,
-    /// for a mask of its opacities. False, with nothing drawn, for an area or a gradient PDF can't hold.
+    /// for a mask of its opacities. False, with nothing drawn, for an area or a gradient PDF can't hold, and for
+    /// an image of the gradient of which the page shows nothing.
     pub(super) fn fade(&mut self, ms: &mut Surface, g: &GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) -> bool {
         let area = area.inflate(1.0, 1.0);
         let Some(path) = to_path(ms, &area.to_path(0.1)) else { return false };
         let paint = Paint::Gradient(Box::new(g.clone()));
         if self.area_paint(&paint, fill) {
-            self.gradient_area(ms, g, bounds, area, fill, page);
-            return true;
+            return self.gradient_area(ms, g, bounds, area, fill, page);
         }
         let Some(paint) = self.paint(ms, &paint, bounds) else { return false };
         ms.set_stroke(None);
@@ -3407,24 +3407,31 @@ impl Exporter<'_> {
         bounds: Rect,
         page: Rect,
     ) -> bool {
+        let paint = Paint::Gradient(Box::new(g.clone()));
         if st.path_gradient().is_none() {
-            let reach = st.reach();
-            return self.fade(ms, g, st.paint_bounds(bounds), bp.control_box().inflate(reach, reach), false, page);
+            // An image or repeated stops cover no more than the stroke paints, where that can be outlined.
+            let outlined = self.area_paint(&paint, false).then(|| craft_geom::PathData::from_bezpath(bp));
+            let region = outlined.and_then(|path| stroke::try_outline_region_placed(&path, r, st, self.tile_placement).ok());
+            let area = match region {
+                Some(region) if region.is_empty() => return false,
+                Some(region) => region.to_bezpath().bounding_box(),
+                None => bp.control_box().inflate(st.reach(), st.reach()),
+            };
+            return self.fade(ms, g, st.paint_bounds(bounds), area, false, page);
         }
-        let st = StrokeLayer { paint: Paint::Gradient(Box::new(g.clone())), opacity: 1.0, ..st.clone() };
+        let st = StrokeLayer { paint, opacity: 1.0, ..st.clone() };
         self.stroke_path(ms, (bp, path), r, (&st, PaintOverprint::Object(false)), bounds, page);
         true
     }
 
-    /// [`Self::area`] of gradient `g`, which has no contours, clipped by the caller.
+    /// [`Self::area`] of gradient `g`, which has no contours, clipped by the caller. False when nothing was drawn.
     #[inline(never)]
-    fn gradient_area(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) {
+    fn gradient_area(&mut self, s: &mut Surface, g: &GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) -> bool {
         let pixels = g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill);
         // A linear or radial gradient that repeats or reflects is drawn by `padded`.
-        let drawn = !pixels && self.padded(s, g, bounds, area, page);
-        if !drawn && (pixels || g.gradient.kind != GradientKind::Diamond || !self.diamond(s, g, bounds, area, page)) {
-            self.field_image(s, g, bounds, area, fill, page);
-        }
+        (!pixels && self.padded(s, g, bounds, area, page))
+            || (!pixels && g.gradient.kind == GradientKind::Diamond && self.diamond(s, g, bounds, area, page))
+            || self.field_image(s, g, bounds, area, fill, page)
     }
 
     /// [`Self::area`] of pattern `name` placed by `at`; nothing, with a warning, when it is missing.
@@ -4462,8 +4469,7 @@ impl Exporter<'_> {
             if st.opacity < 1.0 && !masked {
                 if plate && covers(s, page) {
                     // The individual brush paints blend against the plate below the stroke.
-                    let alpha = constant_mask(s, page, st.opacity);
-                    s.push_mask(alpha);
+                    ex.push_constant_mask(s, page, st.opacity);
                 } else {
                     if plate {
                         ex.warn(OPACITY_KNOCKS_OUT);
@@ -6329,6 +6335,42 @@ mod tests {
             surface.finish();
             written.finish();
             assert_eq!(exporter.warnings.contains(&OPACITY_KNOCKS_OUT.to_string()), !masked, "shear {shear}");
+        }
+    }
+
+    /// An overprinting gradient without ink that fades, in an object with a blend mode, is a color without ink
+    /// where its mask is painted. Where the mask holds nothing, the gradient is drawn itself, with a warning.
+    #[test]
+    fn a_fading_inkless_gradient_without_a_mask_is_drawn_itself_and_knocks_out() {
+        use vectorcraft_color::{Gradient, GradientStop};
+
+        let mut d = Document::new(20.0, 20.0);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let stops = [1.0, 0.0].map(|opacity| GradientStop { opacity, ..GradientStop::new(1.0 - opacity, NO_INK) });
+        let own = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))));
+        let page = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let settings = crate::PdfSettings::default();
+        for (paints, expected) in [(true, (Some(Paint::solid(NO_INK)), true, false)), (false, (Some(own.clone()), false, true))] {
+            let mut exporter = Exporter::new(&d, &settings);
+            exporter.overprint = true;
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(20.0, 20.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 20.0);
+            surface.push_blend_mode(blend(BlendMode::Screen));
+            let mut drawn = None;
+            PaintOverprint::Object(true).draw(&mut exporter, &mut surface, &own, BlendMode::Normal, |ex, s| {
+                ex.without_ink(
+                    s,
+                    &own,
+                    |ex, ms, g| paints && ex.fade(ms, g, page, page, true, page),
+                    |ex, s, paint| drawn = ex.paint(s, paint, page).map(|_| paint.clone()),
+                );
+            });
+            surface.pop();
+            surface.finish();
+            written.finish();
+            let warned = exporter.warnings.iter().any(|w| w == GRADIENTS_KNOCK_OUT);
+            assert_eq!((drawn, exporter.masked, warned), expected, "{:?}", exporter.warnings);
         }
     }
 
