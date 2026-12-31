@@ -1392,6 +1392,18 @@ pub fn file_stem(name: &str) -> String {
     std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string())
 }
 
+/// A document title without the file extension it can end in: `Poster.svg` gives `Poster`, while
+/// `project.v2` stays whole, because `v2` is not the extension of a format the app knows. A format's
+/// id that is no extension of it (`template`) stays too, as does `drafts/.svg`, whose last path
+/// component starts with its only dot.
+pub fn title_stem(title: &str) -> String {
+    let known = |ext: &str| format(ext).is_some_and(|f| f.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)));
+    match title.rsplit_once('.') {
+        Some((stem, ext)) if std::path::Path::new(title).extension().is_some() && known(ext) => stem.to_string(),
+        _ => title.to_string(),
+    }
+}
+
 /// The name an imported preset `base` takes: `base` if `taken` doesn't claim it, else for a name
 /// that ends in a space and a number ("Logo Package 2") the first free name with a higher number
 /// ("Logo Package 3"), and for any other name the first free "base 2", "base 3"… ([`unique_name`]).

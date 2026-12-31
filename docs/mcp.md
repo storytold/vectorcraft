@@ -25457,7 +25457,9 @@ and an area being restored or discarded is held, so two apps launched together n
 `file.recovery.list` → `{copies: [{file, title, path, format, saved, open, running}], location}` (`open`: the copy of a
 document open here; `running`: kept by another VectorCraft that is running). `file.recovery.restore {file?}` opens
 copies left behind (default: all) as `"<name> [Recovered]"`: modified, and Save asks where to save them (suggesting
-their original file); the copy moves into this app's area. When cancellation stops a batch after at
+their original file); the copy moves into this app's area. `<name>` is the `title` the list gives, without a file
+extension or an earlier ` [Recovered]` or ` [Converted]`; a copy whose details are missing keeps the title stored in
+it. When cancellation stops a batch after at
 least one copy opens, the engine result lists those copies with `"cancelled": true`. An MCP request
 canceled by the client gets no reply. With `--connect`, cancellation while waiting for the app's
 reply drops the connection, and the restore can finish in the app. Check `file.recovery.list` and
