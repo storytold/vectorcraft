@@ -6218,14 +6218,14 @@ mod candidate_tests {
     fn exhausted_story_line_work_leaves_the_file_to_its_page() {
         use crate::import::tests_native::{native_with_text, unsplit_text_document};
         let data = native_with_text("", &unsplit_text_document(&[("A\r", 0, (8200.0, 8200.0), (0.0, 0.0), 0.0)]));
-        let story = Texts::read(data.as_bytes()).unwrap().story(0).unwrap();
+        let story = Texts::read(data.as_bytes()).unwrap().story(0).map(Arc::new).unwrap();
         let template = (50.0, 50.0);
         let lines = story.line_starts(template);
         let [(_, (x, y))] = lines.as_slice() else { panic!("expected one story line") };
         let text = TextObject::point(craft_geom::Point::new(*x, *y), "A", vectorcraft_doc::CharStyle::default());
         let shown = [vec![Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(text))))]];
         let infos = [SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None, key: false }];
-        let stories = [Some(Arc::new(story))];
+        let stories = [Some(story)];
         let read = |work| {
             slot_content(
                 &infos,
