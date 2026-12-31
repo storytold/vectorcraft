@@ -652,6 +652,33 @@ pub(crate) fn drawn_own_solids_art(symbols: &SymbolBoxes, n: &Node) -> Option<No
     Some(without_carried_marks(&art).into_owned())
 }
 
+/// The map by which the own geometry effects of `n`, an object of `doc`, move the objects in it from where
+/// they draw without those effects to where the canvas draws them: the identity without such effects, and
+/// the map of the Transform effects together when `n` is a group, layer or Intertwine group with no other
+/// ones. `None` when a Transform effect makes copies, for any other geometry effect, a 3D effect, a
+/// perspective or another object with geometry effects, and when an effect is left out because its result
+/// would be too large.
+pub fn container_map(doc: &Document, n: &Node) -> Option<Affine> {
+    let solid = n.appearance.effects.iter().any(|e| e.visible && crate::is_three_d(&e.id));
+    if n.projection().is_some() || (solid && holds_members(n)) {
+        return None;
+    }
+    let effects = geometry_effects(n);
+    if effects.is_empty() {
+        return Some(Affine::IDENTITY);
+    }
+    let moves = effects.iter().all(|e| e.id == "distort.transform") && !crate::geometry_makes_copies(&n.appearance.effects);
+    if !moves || !holds_members(n) {
+        return None;
+    }
+    let doc = Some(doc);
+    let carry = crate::group::measuring_beside_members(|| match &n.kind {
+        NodeKind::Intertwine { children } => crate::group::container_carry(doc, &intertwine_group(n, children), true),
+        _ => crate::group::container_carry(doc, n, false),
+    });
+    carry?.map()
+}
+
 /// `n`, a path, compound path, type or an image whose Rasterize image Transform effects place
 /// ([`rasterize_stage`]), as the areas that its images paint, for the pointer: a group of a path over
 /// each image, turned and scaled with it, that has a hard shadow without an offset, which covers what
