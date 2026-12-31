@@ -565,7 +565,8 @@ impl Renderer {
     /// the last check ([`vectorcraft_doc::placed_document::reads_state`]), along with kept live expansions
     /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
     /// that hold type, a placed document or a symbol instance when the fonts have changed
-    /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. The same rules
+    /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. A symbol in an opacity mask
+    /// counts where a Repeat measures it ([`measures_symbol_art`]). The same rules
     /// apply to bounds kept for a pass over artboards, except that [`Self::let_go_of_pass_brush_art`]
     /// drops all of those that hold brush art. The places of the Rasterize images of type
     /// ([`crate::fx::rasterize_stage`]) and the regions that clipping paths of type clip to
@@ -575,32 +576,32 @@ impl Renderer {
         let reads = vectorcraft_doc::placed_document::reads_state();
         if reads != self.placed_reads {
             self.placed_reads = reads;
-            self.pass_bounds.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_bounds.retain(|_, e| !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.let_go_of_pass_brush_art();
-            self.pass_result_art.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_result_art.retain(|_, e| !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.geom.retain(|_, e| !crate::holds_placed_document(&e.node) && !holds_named_art(&e.node));
             self.forget_wide_layers(|n| crate::holds_placed_document(n) || holds_named_art(n));
-            self.live.expanded.retain(|e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.live.expanded.retain(|e| !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             // The Transform effects of a symbol instance turn about the box of its art, and those of a group
             // about the box of the placed documents and the instances in it.
-            self.fx_stages.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.fx_stages.retain(|_, e| !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.painted_clips.clear();
         }
         let fonts = vectorcraft_text::layout_inputs();
         if fonts != self.layout_fonts {
             self.layout_fonts = fonts;
-            self.pass_bounds.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_bounds.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.let_go_of_pass_brush_art();
-            self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_named_art(&e.node));
             self.forget_wide_layers(|n| crate::holds_type(n) || crate::holds_placed_document(n) || holds_named_art(n));
             // The region that a clipping path of type clips to is the outlines of its glyphs.
-            self.clips.retain(|(node, _, _, text, _)| !text && !crate::holds_placed_document(node) && !holds_instance(node));
+            self.clips.retain(|(node, _, _, text, _)| !text && !crate::holds_placed_document(node) && !measures_symbol_art(node));
             self.snapped_clips.clear();
             self.painted_clips.clear();
             // The places of the Rasterize image of type follow the outlines of its glyphs, and symbol
             // art and placed documents can hold type.
-            self.fx_stages.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.fx_stages.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
         }
     }
 
@@ -612,12 +613,13 @@ impl Renderer {
         self.pass_brushes.clear();
     }
 
-    /// Drop the cached bounds of symbol instances, of type with inline graphics, of brushed strokes and
-    /// of the objects that hold them when `doc`'s symbols are not those of the document last drawn (by
-    /// name and art): those bounds measured symbol art, that in brush art too ([`holds_named_art`]).
-    /// They follow the symbols' 9-slice guides and natural sizes too. Likewise drop those, and the ones
-    /// of objects measured by a 3D effect's art and of the objects that hold them, when the brush
-    /// library has changed.
+    /// Drop the cached bounds of symbol instances, of type with inline graphics, of 3D effects with symbols
+    /// on their faces, of brushed strokes and of the objects that hold them when `doc`'s symbols are not
+    /// those of the document last drawn (by name and art): those bounds measured symbol art, that in brush
+    /// art too ([`holds_named_art`]). They follow the symbols' 9-slice guides and natural sizes too. What
+    /// was found in the documents of this frame ([`Self::doc_inputs`]) is then found again.
+    /// Likewise drop those, and the ones of objects measured by a 3D effect's art and of the objects that
+    /// hold them, when the brush library has changed.
     /// Also run [`Self::check_reads_and_fonts`].
     pub(crate) fn check_symbols(&mut self, doc: &Document) {
         self.check_reads_and_fonts();
@@ -643,9 +645,14 @@ impl Renderer {
             // The copies of a repeat are placed by the size of the symbol art in them, and the outline of
             // placed images holds the inline graphics of the type in them.
             self.clips.retain(|(node, ..)| !measures_symbol_art(node));
-            self.snapped_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !holds_instance(&n)));
+            self.snapped_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !measures_symbol_art(&n)));
             // An image on white is as large as the brush art in it.
             self.painted_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !holds_named_art(&n)));
+            // Between frames, `doc` may be the document of the last frame, edited in place: what 3D art
+            // reads from it is looked up again.
+            for ((_, address), _) in self.doc_inputs.iter_mut().flatten() {
+                *address = 0;
+            }
             self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();
         }
         // Brushed strokes are measured by their brush definitions, 3D art with the art its brushed
@@ -759,9 +766,9 @@ impl Renderer {
             self.paint_names = names;
         }
         if stale {
-            self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
+            self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !measures_symbol_art(&e.0) && !crate::holds_placed_document(&e.0));
             self.let_go_of_pass_brush_art();
-            self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
+            self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !measures_symbol_art(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|e| !effects::has_plugin_effect(&e.node));
             // The members of a group, symbol art and placed documents can hold a plug-in effect.
             self.fx_stages.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
@@ -1989,8 +1996,8 @@ impl Renderer {
             let mut used = self.symbol_nodes;
             let repainted = self.repaints_three_d(f, n, symbol);
             let art = f.source_symbol(symbol).filter(|_| repainted).map_or(&sym.art, |source| &source.art);
-            let placed = match f.doc.symbol_slice_map(symbol, xf) {
-                Some(m) => self.sliced_art(f.doc, art, &m, xf, n, &mut used),
+            let placed = match f.symbols.slice_map(symbol, xf) {
+                Some(m) => self.sliced_art(f.symbols, art, &m, xf, n, &mut used),
                 None => {
                     let count = art.count() as u64;
                     let placed = vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(art, xf, None, Some(n)), count));

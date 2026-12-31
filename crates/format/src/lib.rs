@@ -322,8 +322,8 @@ impl SaveOptions {
 }
 
 /// Is the document in `b` at most `limit` bytes as pretty-printed JSON, indented as a pretty file
-/// holds it? Serializing stops as soon as it is past the limit, so a large document costs no more
-/// than `limit` bytes of work.
+/// holds it? Serializing stops when a buffer of it passes the limit, so most of a large document is
+/// not serialized.
 fn pretty_size_at_most(b: &Body, limit: usize) -> bool {
     struct Capped {
         left: usize,
@@ -338,7 +338,7 @@ fn pretty_size_at_most(b: &Body, limit: usize) -> bool {
         }
     }
     // The document is a member of the file's top-level object, indented one level more.
-    write_body(Indent { inner: Capped { left: limit }, on: true }, b.v1.as_ref(), &b.d, true).is_ok()
+    write_body(&mut Indent { inner: Capped { left: limit }, on: true }, b.v1.as_ref(), &b.d, true).is_ok()
 }
 
 /// The document as [`save_to`] writes it, with the images it lists outside the document.
@@ -705,7 +705,7 @@ fn save_to_within(doc: &Document, o: &SaveOptions, limits: Limits, budget: Budge
     let mut images = None;
     if !blobs.is_empty() && (!o.profiles.is_empty() || o.pdf.is_some()) {
         let mut scan = KeyScan::new(std::io::sink());
-        write_body(std::io::BufWriter::with_capacity(JSON_CHUNK, &mut scan), v1.as_ref(), &d, pretty)?;
+        write_body(&mut scan, v1.as_ref(), &d, pretty).map_err(encode_err)?;
         images = Some(entries.images(&scan.keys, &mut out_blobs));
     }
     let profiles: BTreeMap<&str, Image> = o.profiles.iter().map(|(name, icc)| (name.as_str(), out_blobs.image(ICC_MIME, icc, false))).collect();
@@ -725,26 +725,7 @@ fn save_to_within(doc: &Document, o: &SaveOptions, limits: Limits, budget: Budge
         let mut scan = KeyScan::new(document);
         // Without blobs no key matters.
         scan.active = images.is_none() && !blobs.is_empty();
-        let mut buffered = std::io::BufWriter::with_capacity(JSON_CHUNK, &mut scan);
-        match v1.as_ref() {
-            Some(v) => {
-                if pretty {
-                    serde_json::to_writer_pretty(&mut buffered, v)
-                } else {
-                    serde_json::to_writer(&mut buffered, v)
-                }
-            }
-            None => {
-                if pretty {
-                    serde_json::to_writer_pretty(&mut buffered, &d)
-                } else {
-                    serde_json::to_writer(&mut buffered, &d)
-                }
-            }
-        }
-        .map_err(std::io::Error::other)?;
-        buffered.flush()?;
-        drop(buffered);
+        write_body(&mut scan, v1.as_ref(), &d, pretty)?;
         let used = std::mem::take(&mut scan.keys);
         Ok(images.unwrap_or_else(|| entries.images(&used, &mut out_blobs)))
     })
@@ -795,17 +776,21 @@ fn encode_err(e: impl std::fmt::Display) -> FormatError {
     FormatError::Encode(e.to_string())
 }
 
-/// The document's JSON: its version 1 form `v1`, else `d` (generic, not `dyn Write`: serde_json
-/// writes token by token).
-fn write_body(w: impl Write, v1: Option<&serde_json::Value>, d: &Document, pretty: bool) -> Result<(), FormatError> {
+/// The document's JSON: its version 1 form `v1`, else `d`, through a buffer of [`JSON_CHUNK`] bytes.
+/// `w` is a `dyn Write`, because the program holds a copy of the code that writes a document for each
+/// type of writer.
+fn write_body(w: &mut dyn Write, v1: Option<&serde_json::Value>, d: &Document, pretty: bool) -> std::io::Result<()> {
+    let mut buffered = std::io::BufWriter::with_capacity(JSON_CHUNK, w);
     match v1 {
-        Some(v) => write_json(w, v, pretty),
-        None => write_json(w, d, pretty),
+        Some(v) => write_json(&mut buffered, v, pretty),
+        None => write_json(&mut buffered, d, pretty),
     }
+    .map_err(std::io::Error::other)?;
+    buffered.flush()
 }
 
-fn write_json(w: impl Write, v: &impl Serialize, pretty: bool) -> Result<(), FormatError> {
-    if pretty { serde_json::to_writer_pretty(w, v) } else { serde_json::to_writer(w, v) }.map_err(encode_err)
+fn write_json(w: &mut std::io::BufWriter<&mut dyn Write>, v: &impl Serialize, pretty: bool) -> serde_json::Result<()> {
+    if pretty { serde_json::to_writer_pretty(w, v) } else { serde_json::to_writer(w, v) }
 }
 
 pub fn load(bytes: &[u8]) -> Result<Document, FormatError> {
@@ -870,7 +855,11 @@ pub fn load_file_from(file: Source<'_>) -> Result<NativeFile, FormatError> {
 
 /// [`load_file`] with a compressed file refused when its JSON, or the data after it (images,
 /// profiles, the preview), unpacks to more than `max` bytes (at most [`MAX_JSON`] and
-/// [`MAX_BLOBS`]), or, when it lacks the marker after its JSON, when all of it does.
+/// [`MAX_BLOBS`]), or, when it lacks the marker after its JSON, when all of it does. Finding the
+/// entries has one budget, the limits of the JSON and the data together. An entry that starts
+/// inside another reads the file again from the start, and each such read counts the bytes
+/// unpacked or the compressed bytes, whichever are more. The last pass to the end of the file,
+/// which checks it, isn't counted.
 pub fn load_file_capped(bytes: &[u8], max: u64) -> Result<NativeFile, FormatError> {
     let caps = Limits::capped(max);
     let file = unpack::Unpacked::within_capped(bytes, caps.json, caps.whole, caps.blobs)?;
@@ -989,6 +978,9 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
     // limit.
     let current_file = f.version >= PLACED_SINCE;
     f.document.migrate_twist_angles(|| current_file && vectorcraft_doc::twist::written_clockwise(generator(file.json()).as_deref()));
+    // Saved by VectorCraft 0.27 or earlier: art with a built-in painted style takes the look the style
+    // has today, as today's filters draw its earlier settings black, white or flat.
+    f.document.migrate_painted_styles(|| generator(file.json()));
     // The bytes after the JSON, read in one pass: the images' first, then the profiles'.
     let entries: Vec<[u64; 2]> = f.images.values().chain(f.profiles.values()).filter_map(|i| i.blob).collect();
     let tail = file.entries(&entries)?;
@@ -2551,6 +2543,43 @@ mod tests {
             let old = load(&save(&d, false)).unwrap();
             assert_eq!((old.version, angle(&old)), (vectorcraft_doc::FORMAT_VERSION, -40.0), "document version {version}");
             assert_eq!(angle(&load(&save(&old, false)).unwrap()), -40.0, "saved again, it is not turned twice");
+        }
+    }
+
+    /// Art with a built-in painted style saved by 0.27 opens with the style's look of today, still linked to it.
+    #[test]
+    fn painted_styles_of_an_earlier_app_open_with_their_looks_of_today() {
+        use serde_json::json;
+        use vectorcraft_doc::{Effect, GraphicStyle};
+        let library = vectorcraft_doc::style_libs::builtin_style_library("painted-sketched").unwrap();
+        let watercolor = json!({"brushDetail": 8.0, "shadowIntensity": 2.0, "texture": 2.0});
+        let pastels = json!({
+            "strokeLength": 8.0,
+            "strokeDetail": 9.0,
+            "texture": "canvas",
+            "scaling": 100.0,
+            "relief": 5.0,
+            "lightDirection": "topLeft",
+            "invert": false
+        });
+        for (name, effect, params) in [("Washed Blue", "artistic.watercolor", watercolor), ("Pastel Heather", "artistic.roughPastels", pastels)] {
+            let today = library.style(name).unwrap().appearance.clone();
+            let before = Appearance { effects: vec![Effect { id: effect.into(), params, visible: true }], ..today.clone() };
+            let mut d = Document::new(100.0, 100.0);
+            d.version = 3;
+            d.graphic_styles.push(GraphicStyle { id: 7, ..GraphicStyle::new(name, before.clone()) });
+            let (l, id) = (d.layers[0].id, d.alloc_id());
+            let mut node = Node::path(id, shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0)), before.clone());
+            node.extras_mut().graphic_style = Some(7);
+            d.insert(Some(l), 0, node).unwrap();
+            let mut file: serde_json::Value = serde_json::from_slice(&save(&d, false)).unwrap();
+            for (app, want) in [("VectorCraft 0.27.0", &today), ("VectorCraft 0.28.0", &before)] {
+                file["generator"] = app.into();
+                let back = load(&serde_json::to_vec(&file).unwrap()).unwrap();
+                let style = back.graphic_style(name).unwrap();
+                let node = back.node(id).unwrap();
+                assert_eq!((&*node.appearance, &style.appearance, node.extras().graphic_style), (want, want, Some(style.id)), "{name}, {app}");
+            }
         }
     }
 

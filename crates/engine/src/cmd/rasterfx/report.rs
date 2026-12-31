@@ -193,14 +193,20 @@ struct PreviewSources {
     limited: BTreeSet<String>,
     placed: BTreeSet<String>,
     placed_limited: BTreeSet<String>,
+    placed_without_file: BTreeSet<String>,
 }
 
 impl PreviewSources {
+    fn is_empty(&self) -> bool {
+        [&self.keys, &self.limited, &self.placed, &self.placed_limited, &self.placed_without_file].iter().all(|keys| keys.is_empty())
+    }
+
     fn extend(&mut self, sources: &Self) {
         self.keys.extend(sources.keys.iter().cloned());
         self.limited.extend(sources.limited.iter().cloned());
         self.placed.extend(sources.placed.iter().cloned());
         self.placed_limited.extend(sources.placed_limited.iter().cloned());
+        self.placed_without_file.extend(sources.placed_without_file.iter().cloned());
     }
 }
 
@@ -231,9 +237,12 @@ impl SvgPreviews {
         }
     }
 
-    /// Counts `keys`, placed documents past the limits of drawing that the SVG shows nothing of.
-    pub(in crate::cmd) fn left_out(&self, keys: BTreeSet<String>) {
-        self.direct.borrow_mut().placed_limited.extend(keys);
+    /// Counts the placed documents that the SVG shows nothing of: those past the limits of drawing, and those
+    /// whose files are not in the document.
+    pub(in crate::cmd) fn left_out(&self, past_limits: BTreeSet<String>, without_file: BTreeSet<String>) {
+        let mut direct = self.direct.borrow_mut();
+        direct.placed_limited.extend(past_limits);
+        direct.placed_without_file.extend(without_file);
     }
 
     pub(in crate::cmd) fn warn(self, warnings: &mut Vec<String>) {
@@ -247,6 +256,7 @@ impl SvgPreviews {
         super::super::links::warn_image_preview_limit(sources.limited.len(), warnings);
         super::super::place::document::warn_placed_previews(sources.placed.len(), warnings);
         super::super::place::document::warn_placed_preview_limit(sources.placed_limited.len(), warnings);
+        super::super::place::document::warn_placed_without_file(sources.placed_without_file.len(), warnings);
     }
 }
 
@@ -634,7 +644,7 @@ impl FlattenReport {
     }
 
     pub fn track_svg_previews(&mut self, doc: &Document) {
-        if doc.images.values().any(vectorcraft_doc::ImageBlob::is_proxy) || doc.has_placed() {
+        if doc.images.values().any(vectorcraft_doc::ImageBlob::is_proxy) || super::super::links::with_brush_art(doc).has_placed() {
             self.svg_previews = Some(Default::default());
         }
     }
@@ -657,6 +667,7 @@ impl FlattenReport {
             limited: fallbacks.image_read_limit,
             placed: fallbacks.placed,
             placed_limited: fallbacks.placed_read_limit,
+            placed_without_file: fallbacks.placed_without_file,
         };
         // A staged Rasterize image can itself be drawn into a subsequent effect image.
         for input in inputs {
@@ -664,7 +675,7 @@ impl FlattenReport {
                 sources.extend(&generated.sources);
             }
         }
-        if sources.keys.is_empty() && sources.limited.is_empty() && sources.placed.is_empty() && sources.placed_limited.is_empty() {
+        if sources.is_empty() {
             return;
         }
         let sources = Arc::new(sources);

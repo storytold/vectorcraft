@@ -208,7 +208,7 @@ fn apply(app: &mut VectorcraftApp, event: ActionsEvent) {
         ActionsEvent::BeginRecording { into, .. } => begin_recording(app, into),
         ActionsEvent::StopRecording => run(app, STOP_RECORDING, json!({})),
         ActionsEvent::PlaySet(_) => {
-            app.status(tl!("Select an action to play"));
+            app.status("Select an action to play");
             Ok(())
         }
         ActionsEvent::NewAction => command(app, ActionsPanelCommands::NewAction),

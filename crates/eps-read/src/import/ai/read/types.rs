@@ -62,6 +62,55 @@ impl NodeRoom {
     }
 }
 
+/// How many times the parts that objects may hold are read, for the styles that their objects don't take.
+pub(super) const STYLE_READS: usize = 16;
+
+/// The room for the parts ([`crate::import::ai::style::ArtStyle::parts`]) of the graphic styles that the
+/// objects of an import take: each object holds its own.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StyleRoom {
+    /// The most parts the objects hold.
+    most: usize,
+    held: usize,
+    /// The parts of the styles read for an object, whether it took them or not.
+    read: usize,
+}
+
+impl StyleRoom {
+    /// The room for `most` parts.
+    pub(super) fn of(most: usize) -> Self {
+        Self { most, held: 0, read: 0 }
+    }
+
+    /// Counts the reading of a style of `parts` for one more object. Without room for the object to hold
+    /// them, or for reading them, it isn't counted and returns false.
+    pub(super) fn read(&mut self, parts: usize) -> bool {
+        let read = self.read.saturating_add(parts);
+        let fits = self.held.saturating_add(parts) <= self.most && read <= self.most.saturating_mul(STYLE_READS);
+        if fits {
+            self.read = read;
+        }
+        fits
+    }
+
+    /// Counts what the reader of a definition, lent this room, read since: `after` is what it has left. What
+    /// its objects hold counts once the definition is kept.
+    pub(super) fn take_reads(&mut self, after: Self) {
+        self.read = after.read;
+    }
+
+    /// An object took the style of `parts` that was read for it.
+    pub(super) fn hold(&mut self, parts: usize) {
+        self.held = self.held.saturating_add(parts);
+    }
+
+    /// The parts that the objects hold.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.held
+    }
+}
+
 /// The most objects all the blends of one import may lay out to be checked (each twice) and made
 /// live; past it, blends keep their drawn steps. In a blend of type an object counts as more than one
 /// by the type, members and anchors in it, and in other blends by the members and anchors laid out past
@@ -1148,6 +1197,11 @@ pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be ke
 /// the effects that aren't read, or without the style where more of it isn't.
 pub(crate) const APPEARANCE_LEFT_OUT: &str =
     "effects, fills or strokes that VectorCraft can't read and the file has no drawing of were left out of their objects";
+
+/// The note when an object has no [`StyleRoom`] for its style. It keeps its drawn look if it has one.
+/// Otherwise it keeps what it was written with and takes the style's transparency where the style applies.
+pub(crate) const STYLES_PAST_LIMIT: &str =
+    "objects whose graphic styles have more fills, strokes and effects together than VectorCraft reads came in without their live appearance";
 
 /// The note for definitions of symbols, patterns and brush art left out because the file has more of them
 /// ([`MAX_SYMBOLS`], [`MAX_PATTERNS`], [`crate::import::ai::brush::MAX_BRUSH_ART`]) or more objects

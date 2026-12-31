@@ -84,11 +84,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
     let Some(pick) = app.object_dialogs.artboard_guide_label.take() else { return };
     let Some(answer) = answer.ok() else { return };
     let Some(st) = app.session.active().filter(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks) == pick.document) else {
-        app.status(tl!("The active document changed while the Color Picker was open"));
+        app.status("The active document changed while the Color Picker was open");
         return;
     };
     let Some(indices) = pick.boards.iter().map(|id| st.doc.artboards.iter().position(|board| board.id == *id)).collect::<Option<Vec<_>>>() else {
-        app.status(tl!("This artboard was removed."));
+        app.status("This artboard was removed.");
         return;
     };
     let picked = answer.picked.color;
