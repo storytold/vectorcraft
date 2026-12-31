@@ -2753,9 +2753,44 @@ fn artboard_bounds_follow_smart_blur_coverage() {
     }
 }
 
-/// A symbol instance gives the layer painted bounds but contributes no clipping outline.
+/// Feather and Create Clipping Mask cut the evaluated art of a layer to all that it paints, so a symbol
+/// instance beside a path counts on the artboard where it shows, and only there.
 #[test]
-fn feather_reaches_past_a_layer_without_an_outline() {
+fn artboard_bounds_keep_a_symbol_instance_under_a_layers_feather_and_clipped_image() {
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    for fx in [
+        effect("stylize.feather", serde_json::json!({"radius": 10})),
+        effect("rasterize", serde_json::json!({"background": "transparent", "clippingMask": true, "addAround": 20})),
+    ] {
+        let id = fx.id.clone();
+        // The members are the clipping path, a path at x 0 to 100 and one at x 500 to 600.
+        let mut d = clipping_layer_with("pathfinder.trap");
+        let xf = Affine::translate((500.0, 0.0));
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf });
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.set_clips(false);
+        let members = layer.children_mut().unwrap();
+        members[2] = Arc::new(instance);
+        let square = members[1].clone();
+        layer.appearance.effects.extend([effect("distort.transform", serde_json::json!({"moveV": 200})), fx]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: square });
+
+        let mut renderer = Renderer::new();
+        let image = renderer.render(&d, 640, 400, Affine::IDENTITY, &RenderOptions::default());
+        for (x, paints) in [(545_u32, true), (605, false)] {
+            assert_eq!(drawn_pixels(&image, x..x + 10, 245..255) > 0, paints, "{id}: pixels at x {x}");
+            let board = Rect::new(f64::from(x), 245.0, f64::from(x + 10), 255.0);
+            let bounds = renderer.art_bounds_on(&d, board);
+            assert_eq!(bounds.is_some(), paints, "{id}: bounds on the board at x {x}: {bounds:?}");
+            assert_eq!(crate::encode::art_bounds_on(&d, board), bounds, "{id}: both entry points measure the instance at x {x}");
+        }
+    }
+}
+
+/// The Feather of a layer that holds only a symbol instance stays within the instance's art, though a
+/// clipping path made of that layer has no region.
+#[test]
+fn feather_stays_within_a_symbol_instance() {
     let mut d = Document::new(100.0, 100.0);
     let piece = Rect::new(20.0, 20.0, 80.0, 80.0);
     let art = Node::path(d.alloc_id(), rect(piece), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
@@ -2767,7 +2802,7 @@ fn feather_reaches_past_a_layer_without_an_outline() {
     assert!(crate::effects::clip_outline(layer).is_none());
 
     let reach = crate::fx::reach_on_sides(&d.symbol_boxes(), &d.layers[0]);
-    assert_eq!(reach.of(&[piece], &crate::fx::SideBudget::default()), vec![piece.inflate(15.0, 15.0)]);
+    assert_eq!(reach.of(&[piece], &crate::fx::SideBudget::default()), vec![piece]);
 }
 
 /// A white Rasterize image and Crop Marks make a layer's Pathfinder result count as one box,
