@@ -531,7 +531,8 @@ pub struct NodeExtras {
     pub layout_box: Option<Rect>,
     /// On an object of a Repeat's source in which print replaced type and symbol instances with the art
     /// they draw: the object with them, which the Repeat measures in place of this one to lay out its
-    /// copies, and whose name matches it to an area of a Template. Copies keep it. Documents do not save it.
+    /// copies, and whose name matches it to an area of a Template. A clone keeps it, and the copies that the
+    /// Repeat expands to do not. Documents do not save it.
     pub laid_out_as: Option<std::sync::Arc<Node>>,
     /// The box that the freeform gradients painting this path fit, when it is not the box of the
     /// path: a piece that a clipping path leaves of a shape has the box of the whole shape, by whose
