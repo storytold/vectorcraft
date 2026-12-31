@@ -25,6 +25,8 @@ pub(crate) struct OwnCenters {
     pub(crate) drawn: bool,
     pub(crate) measure: vectorcraft_render::effects::preview::Measure,
     pub(crate) square: bool,
+    /// The [`vectorcraft_doc::stroke_geometry::trim_key`] the strokes were measured with.
+    pub(crate) trim: u64,
     pub(crate) centers: Vec<(NodeId, craft_geom::Point)>,
 }
 

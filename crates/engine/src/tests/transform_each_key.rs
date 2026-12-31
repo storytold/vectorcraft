@@ -217,6 +217,10 @@ fn a_drag_measures_the_centers_once() {
     replace_kept();
     s.preview("object.transform", &turn).unwrap();
     assert_box(&s, other, (50.0, 0.0), (20.0, 40.0));
+    // So does another setting for the inner lobes of the strokes.
+    let trims = vectorcraft_doc::stroke_geometry::trims_inner_lobes();
+    vectorcraft_doc::stroke_geometry::with_trim_inner_lobes(!trims, || s.preview("object.transform", &turn)).unwrap();
+    assert_box(&s, other, (60.0, 10.0), (20.0, 40.0));
 }
 
 /// Transform Again repeats what the transform did: each object about its own center after a drag of a key object, also

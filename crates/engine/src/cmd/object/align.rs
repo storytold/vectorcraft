@@ -53,10 +53,13 @@ impl Session {
     pub(crate) fn box_centers(&self, ids: &[NodeId], drawn: bool) -> Vec<(NodeId, Point)> {
         let Ok(st) = self.doc() else { return vec![] };
         let (measure, square) = (self.bounds_measure(), self.prefs.bounding_box_stays_square);
+        let trim = vectorcraft_doc::stroke_geometry::trim_key();
         let on_baseline = st.interaction.as_ref().filter(|it| Arc::ptr_eq(&it.doc, &st.doc));
         let mut kept = on_baseline.map(|it| it.own_centers.lock().unwrap_or_else(PoisonError::into_inner));
         let same = |known: &&OwnCenters| {
-            known.doc.as_ptr() == Arc::as_ptr(&st.doc) && known.ids == ids && (known.drawn, known.measure, known.square) == (drawn, measure, square)
+            known.doc.as_ptr() == Arc::as_ptr(&st.doc)
+                && known.ids == ids
+                && (known.drawn, known.measure, known.square, known.trim) == (drawn, measure, square, trim)
         };
         if let Some(known) = kept.as_ref().and_then(|kept| kept.as_ref()).filter(same) {
             return known.centers.clone();
@@ -65,7 +68,7 @@ impl Session {
         let centers: Vec<_> =
             effects::preview::individual_box_bounds_with(&shown, ids, measure, square).map(|(id, bounds)| (id, bounds.center())).collect();
         if let Some(kept) = &mut kept {
-            **kept = Some(OwnCenters { doc: Arc::downgrade(&st.doc), ids: ids.to_vec(), drawn, measure, square, centers: centers.clone() });
+            **kept = Some(OwnCenters { doc: Arc::downgrade(&st.doc), ids: ids.to_vec(), drawn, measure, square, trim, centers: centers.clone() });
         }
         centers
     }
