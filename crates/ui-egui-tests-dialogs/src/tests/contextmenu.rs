@@ -96,9 +96,17 @@ fn the_context_menu_offers_the_applicable_expand_action() {
     assert!(app.any_dialog_open());
 }
 
+/// Escape pressed and let go. egui takes another press of a key that was never let go for the repeat of a held
+/// key, which closes no menu.
+fn escape_key() -> Vec<Event> {
+    let key = |pressed| Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    vec![key(true), key(false)]
+}
+
 /// Escape, which closes an open menu.
 fn escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    frame(app, ctx, vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    frame(app, ctx, escape_key());
+    assert_eq!(app.ui.context_menu_at, None, "Escape closes the menu");
 }
 
 /// The labels of the menu's rows, submenus and headings included, depth first. A spelling suggestion
@@ -668,6 +676,24 @@ fn right_click_where_three_intertwined_objects_overlap_arranges_the_nearest_one(
     click(&mut app, &ctx, p, PointerButton::Secondary);
     assert!(app.ui.context_intertwine.is_none());
     assert!(has(&app, "Arrange") && !has_command(&app, "object.intertwine.arrange"), "{:?}", labels(&app));
+    // A Transform effect draws the group 100 lower. The commands get the place without the effect, for a
+    // click on the drawn art, and in Outline view for a click on the objects.
+    escape(&mut app, &ctx);
+    app.run("effect.apply", json!({"effect": "distort.transform", "params": {"moveV": 100}, "ids": [g.0], "item": null})).unwrap();
+    for (outline, y) in [(false, 200.0), (true, 100.0)] {
+        if outline {
+            escape(&mut app, &ctx);
+            app.run("view.outline", json!({})).unwrap();
+        }
+        assert_eq!(app.outline_view(), outline);
+        let p = screen(&app, 169.0, y);
+        click(&mut app, &ctx, p, PointerButton::Secondary);
+        let arrange = commands(&app).into_iter().find(|(id, _)| id == "object.intertwine.arrange");
+        let (_, params) = arrange.unwrap_or_else(|| panic!("no arranging, Outline view: {outline}"));
+        assert_eq!(params["member"], json!(a.0), "Outline view: {outline}");
+        let at = Point::new(params["at"][0].as_f64().unwrap(), params["at"][1].as_f64().unwrap());
+        assert!(at.distance(Point::new(169.0, 100.0)) < 0.5, "Outline view: {outline}, {at:?}");
+    }
 }
 
 /// Every label the context menu can show is a menu string, so complete catalogs must translate it.
@@ -779,7 +805,7 @@ impl CanvasMenu {
     }
 
     fn escape(&mut self) {
-        self.frame(vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        self.frame(escape_key());
     }
 }
 

@@ -673,6 +673,8 @@ pub struct Renderer {
     /// a supersampled render draws its larger frame, so outlines stay one output pixel wide. Type
     /// outlines and dotted guides scale by it too.
     hairline: f64,
+    /// The object being drawn, when it is a thin strip that lies beside another ([`thin::side_by_side`]).
+    beside_strip: Option<NodeId>,
     /// The colorized images stacked on one pixel grid in the document last drawn
     /// ([`Self::stack_of`]).
     stacks: Option<stacked::Stacks>,
