@@ -3855,7 +3855,9 @@ outside the SVG's viewport.
 and an Intertwine group, or a group or symbol instance with effects, that holds one of those, can get more room than
 its brush art takes. It gets more when the object holds a placed file, or an object with Rasterize, an SVG
 filter, Radial Blur or an inverted Vector Halftone without Clip to Art, and past the 4,096 objects that one measurement
-makes. Each copy in a repeat counts as a group and the objects in it, and each step of a blend as the objects in it.
+makes. It also keeps room for the miters of a brushed stroke whose brush the document lacks or that an effect reshapes,
+and in a blend that has a key with a stroke without a brush.
+Each copy in a repeat counts as a group and the objects in it, and each step of a blend as the objects in it.
 Each blend, envelope and repeat counts too. Blends and envelopes on other artboards count as well. A repeat, group or
 symbol instance that lies off the artboard, with the most room its brushes could take, counts only when it holds one of
 the things that [Use Preview Bounds](#use-preview-bounds) lists for Fit to Artwork Bounds. A symbol instance or

@@ -765,8 +765,7 @@ fn paints_in(symbols: &SymbolBoxes, n: &Node, area: Rect) -> bool {
     let boxes_meet =
         |symbols: &SymbolBoxes| painted_reach(symbols, n).is_some_and(meets) || unspiked_bounds(symbols, &without_undrawn(n)).is_some_and(meets);
     if let Some(art) = made_live_brush_art(symbols, n) {
-        // `symbols` can have kept measures of symbol art with room for brush art.
-        let own = symbols.unmeasured();
+        let own = boxes_beside_brush_art(symbols, n);
         return art.is_some_and(meets) || crate::brush_fx::without_brush_art(|| boxes_meet(&own));
     }
     boxes_meet(symbols) || brush_art_bounds(symbols, n).is_some_and(meets)
@@ -2261,8 +2260,7 @@ fn live_brush_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, paint
         return None;
     }
     let art = counted_brush_art(symbols, &Default::default(), n)?;
-    // `symbols` keep the measures of symbol art they made with room for brush art.
-    let symbols = symbols.unmeasured();
+    let symbols = boxes_beside_brush_art(symbols, n);
     let bare = crate::brush_fx::without_brush_art(|| cull_bounds_in(&symbols, n, after_reshape, false, painted_results, work));
     Some(craft_geom::union_opt(bare, art))
 }
@@ -2283,6 +2281,40 @@ fn counted_brush_art(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLo
     let art = made_brush_art_bounds_with(symbols, brushes, n, &left);
     LIVE_BRUSHES_LEFT.set(Some(left.get()));
     art
+}
+
+/// New boxes for the document of `symbols`, to measure what `n` draws besides its brush art once all of
+/// that is made ([`counted_brush_art`]): [`crate::brush_fx::without_brush_art`] measures with them. A
+/// brushed stroke does not draw its line, so they leave no room for the miter spikes of that line
+/// ([`SymbolBoxes::beside_brush_art`]), unless something in `n` can draw such a line
+/// ([`can_draw_brushed_lines`]). `symbols` may have kept measures of symbol art with room for brush art.
+pub(crate) fn boxes_beside_brush_art<'d>(symbols: &SymbolBoxes<'d>, n: &Node) -> SymbolBoxes<'d> {
+    let own = symbols.unmeasured();
+    if can_draw_brushed_lines(symbols, n) { own } else { own.beside_brush_art() }
+}
+
+/// Can an object in `n`, or in the art of the symbols it shows, draw the line of a brushed stroke: a stroke
+/// whose brush the document lacks, one that an effect reshapes or paints in another way, or a step of a
+/// blend between brushed keys and keys with plain strokes? Strokes without a paint count, as a symbol
+/// instance can paint them.
+fn can_draw_brushed_lines(symbols: &SymbolBoxes, n: &Node) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    fn strokes(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::StrokeLayer> {
+        n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None })
+    }
+    let plain_key = |key: &Node| {
+        let plain = |c: &Node| strokes(c).any(|s| s.brush.is_none());
+        key.try_walk(&mut |c| if plain(c) { Break(()) } else { Continue(()) }).is_break()
+    };
+    let draws_line = |c: &Node| {
+        let lost = strokes(c).any(|s| s.brush.is_some() && !vectorcraft_brush::draws_with_brush(symbols, s));
+        let reshaped = || effects::has_geometry(&c.appearance.effects) || c.appearance.items.iter().any(|i| effects::has_geometry(item_effects(i)));
+        lost || reshaped()
+            || effects::has_painted_effects(c)
+            || matches!(&c.kind, NodeKind::Blend { children, .. } if children.iter().any(|key| plain_key(key)))
+    };
+    let found = |c: &Node| draws_line(c) || shown_symbol_art_holds(symbols, c, "brushed lines", &draws_line);
+    n.try_walk(&mut |c| if found(c) { Break(()) } else { Continue(()) }).is_break()
 }
 
 /// Is `n`, or an object in it, an instance of a symbol whose art draws a brushed stroke? As in
@@ -5414,6 +5446,52 @@ mod tests {
         let plain = measure(line.clone());
         line.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
         assert_eq!(measure(line), plain);
+    }
+
+    /// A brushed stroke draws its line when the document lacks the brush, an effect reshapes the object or one
+    /// of its rows, or a blend has a key with a plain stroke, in symbol art too.
+    #[test]
+    fn brushed_strokes_draw_their_line_only_where_the_brush_does_not() {
+        use vectorcraft_color::{Color, Paint};
+
+        type Change = fn(&mut Node);
+        let roughen = || Effect { id: "distort.roughen".into(), params: json!({}), visible: true };
+        let line = |id: u64, change: Change| {
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let mut n = Node::path(NodeId(id), shapes::line(craft_geom::Point::new(0.0, 0.0), craft_geom::Point::new(0.0, 20.0)), look);
+            n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            change(&mut n);
+            n
+        };
+        let blend = |change: Change| {
+            let children = vec![Arc::new(line(1, |_| {})), Arc::new(line(2, change))];
+            Node::new(NodeId(3), NodeKind::Blend { children, spec: Box::default() })
+        };
+        let unknown: Change = |n| n.appearance.stroke_mut().unwrap().brush = Some("Not in the library".into());
+        let unpainted: Change = |n| {
+            let stroke = n.appearance.stroke_mut().unwrap();
+            (stroke.brush, stroke.paint) = (Some("Not in the library".into()), Paint::None);
+        };
+        let plain: Change = |n| n.appearance.stroke_mut().unwrap().brush = None;
+        let mut object = line(1, |_| {});
+        object.appearance.effects.push(roughen());
+        let mut row = line(1, |_| {});
+        row.appearance.stroke_mut().unwrap().effects.push(roughen());
+        for (what, n, draws) in [
+            ("a brushed line", line(1, |_| {}), false),
+            ("a brush the document lacks", line(1, unknown), true),
+            ("such a stroke without a paint", line(1, unpainted), true),
+            ("an effect on the object", object, true),
+            ("an effect on the stroke", row, true),
+            ("a blend of brushed keys", blend(|_| {}), false),
+            ("a blend with a plain key", blend(plain), true),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(n.clone()) });
+            let symbols = doc.symbol_boxes();
+            assert_eq!(can_draw_brushed_lines(&symbols, &n), draws, "{what}");
+            assert_eq!(can_draw_brushed_lines(&symbols, &instance_of(9, "Art")), draws, "{what}, in a symbol");
+        }
     }
 
     /// A square, object `id`.
