@@ -421,7 +421,7 @@ fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     match str_param(p, "path") {
         Some(path) => {
-            fileio::write_file(path, text.as_bytes())?;
+            fileio::write_data_file(s, path, text.as_bytes(), C)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),

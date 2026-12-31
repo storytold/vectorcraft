@@ -210,7 +210,7 @@ pub(crate) fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(json!({ "name": listed, "path": super::fileio::shown_path(&path) }))
         }
         (None, Some(path)) => {
-            super::fileio::write_file(path, xmp.as_bytes())?;
+            super::fileio::write_data_file(s, path, xmp.as_bytes(), SAVE)?;
             Ok(json!({ "path": path }))
         }
         (None, None) => Ok(json!({ "data": xmp })),

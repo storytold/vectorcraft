@@ -240,10 +240,65 @@ fn access_refusal_takes_precedence_over_the_drawing_check() {
     let roots = AutomationRoots::new(&[dir.as_path()], &[allowed.as_path()]).unwrap();
     confine(roots.as_ref(), || {
         let expected = check_write(&link.to_string_lossy()).unwrap_err();
-        let e = s.execute("document.exportPdf", &json!({"path": link})).unwrap_err().to_string();
-        assert_eq!(e, expected);
+        for id in ["document.exportPdf", "prefs.export"] {
+            let e = s.execute(id, &json!({"path": link})).unwrap_err().to_string();
+            assert_eq!(e, expected, "{id}");
+        }
     });
     assert_eq!(std::fs::read(&drawing).unwrap(), before);
+}
+
+/// Commands that write something else than the drawing refuse a link to it, also one with the
+/// drawing's extension, and write any other file.
+#[test]
+fn a_data_file_does_not_replace_the_open_drawing_through_a_link() {
+    let dir = TempDir::new("data-files-drawing");
+    let (mut s, drawing) = saved_session(&dir);
+    run(&mut s, "variable.define", &json!({"name": "Title", "kind": "text"}));
+    run(&mut s, "flattener.presets.save", &json!({"name": "Press", "preset": "high"}));
+    let before = std::fs::read(&drawing).unwrap();
+    for (id, name, mut p) in [
+        ("swatch.library.save", "Colors.gpl", json!({})),
+        ("flattener.presets.export", "Flattening.json", json!({})),
+        ("print.presets.export", "Print.json", json!({"names": ["[Default]"]})),
+        ("prefs.export", "Settings.json", json!({})),
+        ("prefs.export", "Settings.vectorcraft", json!({})),
+        ("file.info.saveTemplate", "Info.xmp", json!({})),
+        ("document.exportForWeb.saveColorTable", "Colors.act", json!({"format": "gif"})),
+        ("dataset.export", "Data.csv", json!({})),
+        ("variable.saveLibrary", "Data.xml", json!({})),
+    ] {
+        let link = dir.join(name);
+        std::fs::hard_link(&drawing, &link).unwrap();
+        p["path"] = json!(link.to_string_lossy());
+        let e = s.execute(id, &p).unwrap_err().to_string();
+        assert!(e.contains(id) && e.contains(name) && e.contains("the file of an open document"), "{id}: {e}");
+        assert_eq!(std::fs::read(&drawing).unwrap(), before, "{id}");
+        std::fs::remove_file(&link).unwrap();
+        run(&mut s, id, &p);
+        assert_ne!(std::fs::read(&link).unwrap(), before, "{id} writes the file that is no link");
+    }
+}
+
+/// The documents that are not in front count too, and so does a file that reading left something out of.
+#[test]
+fn a_data_file_keeps_the_files_of_every_open_document() {
+    let dir = TempDir::new("data-files-documents");
+    let (mut s, drawing) = saved_session(&dir);
+    run(&mut s, "file.new", &json!({"width": 10, "height": 10}));
+    let source = dir.join("source.eps");
+    std::fs::write(&source, b"the original").unwrap();
+    read_with_losses(&mut s, &source);
+    run(&mut s, "file.new", &json!({"width": 10, "height": 10}));
+    for (file, reason) in [(&drawing, "the file of an open document"), (&source, "hidden layers")] {
+        let before = std::fs::read(file).unwrap();
+        let link = dir.join("Settings.json");
+        std::fs::hard_link(file, &link).unwrap();
+        let e = s.execute("prefs.export", &json!({"path": link})).unwrap_err().to_string();
+        assert!(e.contains(reason) && !e.contains("acknowledgeLoss"), "{e}");
+        assert_eq!(std::fs::read(file).unwrap(), before, "{reason}");
+        std::fs::remove_file(&link).unwrap();
+    }
 }
 
 /// PDF export can write an extensionless link to the open PDF because the written format matches.

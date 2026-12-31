@@ -1411,7 +1411,8 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = json!({ "count": lib.len() });
     let doc = super::links::with_previews_apart(&lib.doc);
     let bytes = vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
-    s.brush_libraries.write(p, &lib.name, BRUSHES_EXT, FileData::Binary(bytes), &mut out, C)?;
+    let files = super::fileio::DataFiles::of(s, C);
+    s.brush_libraries.write(p, &lib.name, BRUSHES_EXT, FileData::Binary(bytes), &mut out, &files)?;
     Ok(out)
 }
 

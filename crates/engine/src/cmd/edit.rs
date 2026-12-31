@@ -562,7 +562,7 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     });
     if let (Some(d), Some(pixels)) = (diff_path, diff) {
         let bytes = png::encode(&pixels, iw, ih, &png::PngOptions { ppi: None, interlaced: false }).map_err(EngineError::Other)?;
-        super::fileio::write_file(d, &bytes)?;
+        super::fileio::write_data_file(s, d, &bytes, C)?;
         out["diffPath"] = json!(d);
     }
     if !warnings.is_empty() {

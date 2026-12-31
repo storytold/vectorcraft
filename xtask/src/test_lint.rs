@@ -415,7 +415,8 @@
 //! of them read a user's file whole ([`whole_file`]).
 //!
 //! Every run also compares the files that the engine, the text crate and the interface read and write
-//! directly with a list, whichever lines a change has ([`direct_files`]).
+//! directly with a list, whichever lines a change has ([`direct_files`]). It does the same with the engine
+//! functions that write a file without looking at the open drawings ([`drawing_write`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit` or `crates/testkit-core`), an item under `#[cfg(test)]` or
@@ -471,6 +472,7 @@ mod dev_dependency;
 mod direct_files;
 mod document_date;
 mod double_borrow;
+mod drawing_write;
 mod dropped_edit;
 mod dropped_frame;
 mod dropped_notes;
@@ -1625,7 +1627,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         hits.sort();
         print!("{}", report(&hits, sources.len()));
         let repo = crate::repo_files(root)?;
-        for checked in [unseeded_random::check(root, &repo), whole_file::check(root, &repo), direct_files::check(root, &repo)] {
+        for checked in
+            [unseeded_random::check(root, &repo), whole_file::check(root, &repo), direct_files::check(root, &repo), drawing_write::check(root, &repo)]
+        {
             if let Err(problems) = checked {
                 println!("{problems}");
             }
@@ -1639,6 +1643,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     unseeded_random::check(root, &repo)?;
     whole_file::check(root, &repo)?;
     direct_files::check(root, &repo)?;
+    drawing_write::check(root, &repo)?;
     let shared = shared_method::check(root, &files);
     let base = resolve_base(root, opts.base)?;
     let mut found = hits_since(root, &base, &files, ci_env, &lints_off)?;

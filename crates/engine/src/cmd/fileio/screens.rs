@@ -28,7 +28,8 @@ use super::naming::{self, NameParts};
 use super::screens_last::first_folders;
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, Format, LossySource, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite,
-    create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, writable, write_file,
+    create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, writable,
+    write_data_file,
 };
 
 mod covered;
@@ -1677,7 +1678,7 @@ pub(super) fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     match str_param(p, "path") {
         Some(path) => {
-            write_file(path, text.as_bytes())?;
+            write_data_file(s, path, text.as_bytes(), EXPORT)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),

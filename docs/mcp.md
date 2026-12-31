@@ -5702,6 +5702,12 @@ DWG file of Export for Screens links to are checked when their turn comes too. `
 such a write only when reading the document's file left things out. A link that gets the format of the document's file
 may be written, and so may the file's own path. For an image opened with import options, a link is refused in every
 format.
+The commands that write something else than the drawing refuse a link to the file of any open document, whatever its
+extension is: libraries, presets, settings, shortcuts, actions, variables, data sets, File Info templates, color tables,
+composite fonts, reports, extracted images, comparison pictures, `ui.render` and `ui.screenshot`. They also refuse a file
+that an open document was read from when reading it left things out, and they do not take `acknowledgeLoss`. The own path
+of a document that was read whole may be written. The font exports refuse the file of an open document by any path, also
+when a link to it appears while the font is made.
 Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
 Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
 Replacement confirmation retains prepared artwork and collected package files. OK resumes only unwritten outputs.

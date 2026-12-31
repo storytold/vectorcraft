@@ -127,7 +127,7 @@ pub(super) fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
     let text = serde_json::to_string_pretty(&PresetFile { format: PRESET_FORMAT.into(), presets }).map_err(|e| bad(C, e.to_string()))?;
     match str_param(p, "path") {
         Some(path) => {
-            crate::cmd::fileio::write_file(path, text.as_bytes())?;
+            crate::cmd::fileio::write_data_file(s, path, text.as_bytes(), C)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),
