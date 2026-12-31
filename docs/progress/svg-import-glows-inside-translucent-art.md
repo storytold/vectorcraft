@@ -6,9 +6,9 @@ A raw Feather opens live over opaque art. It also opens live with a final silhou
 
 A list can mix the CSS functions `blur()` and `drop-shadow()` with `<filter>` elements. When no live effect draws one of the elements, import can keep the elements as SVG filters and turn the functions into live effects. A step comes from the `<filter>` element whose region, color space, primitives and subregions it has on that object. If several elements fit that can draw differently, or document styles make the origin of a step ambiguous, import uses the fallback with a warning. CSS functions recognized on import use no recorded blend mode.
 
-Import writes the resolved regions of later filters in user units so they use the original art's bounds. For the first or only kept filter, import resolves the region against the viewport when `filterUnits="userSpaceOnUse"` and any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. Box-unit primitives, linked files, a namespace prefix, or too little room within the XML limit can prevent rewriting. In a list of only `url()` filters, the filter then keeps its written region. In a list with a CSS function, those limits or use in an alpha mask trigger the fallback.
+Import writes the resolved regions of later filters in user units so they use the original art's bounds. For the first or only kept filter, import resolves the region against the viewport when `filterUnits="userSpaceOnUse"` and any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. Box-unit primitives, linked files, or too little room within the XML limit can prevent rewriting. In a list of only `url()` filters, the filter then keeps its written region. In a list with a CSS function, those limits or use in an alpha mask trigger the fallback.
 
-Import also writes a side of a primitive's subregion that is a percentage or has a unit in user units, as the viewport measures it.
+Import also writes a side of a primitive's subregion that is a percentage or has a unit in user units, as the viewport measures it. With linked files or too little room within the XML limit, these sides stay as written.
 
 Not yet: a raw Inner Glow from another program can still differ from the live effect over art that holds a filter, because the live effect follows the outline of a group.
 

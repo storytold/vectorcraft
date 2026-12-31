@@ -2103,23 +2103,34 @@ fn css_functions_in_a_list_with_a_kept_filter_are_live() {
         assert_eq!(render_artboard(&d).over_white(110, 60), [255; 3], "{list} cuts off the moved art");
     }
     // An unsupported mixed list is left out with a warning.
-    let prefixed = format!(
-        r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="prefixed" filterUnits="userSpaceOnUse" width="50%" {}"#,
-        hue.replace("</filter>", "</svg:filter>")
-    );
     let masked =
         format!(r#"<mask id="m" mask-type="alpha">{}</mask><rect width="200" height="120" mask="url(#m)"/>"#, rect(&format!("{shadow} url(#s)")));
-    for body in [
-        format!(r#"<g transform="scale(2 1)">{}</g>"#, rect("blur(2px) url(#s)")),
-        rect("blur(2px) url(#units)"),
-        rect("blur(2px) url(#prefixed)"),
-        rect("url(#prefixed) blur(2px)"),
-        masked,
-    ] {
-        let (d, warnings) = open(&format!("{defs}{prefixed}{body}"));
+    for body in [format!(r#"<g transform="scale(2 1)">{}</g>"#, rect("blur(2px) url(#s)")), rect("blur(2px) url(#units)"), masked] {
+        let (d, warnings) = open(&format!("{defs}{body}"));
         assert!(matches!(warnings.as_slice(), [w] if w.contains("isn't supported")), "{body}: {warnings:?}");
         assert_eq!(effect_ids(&d), Vec::<String>::new(), "{body}");
         assert_eq!(filters_in_masks(&d), 0, "{body}");
+    }
+}
+
+/// A filter element with a namespace prefix gets its region as resolved too, the first in a list and a later one.
+#[test]
+fn a_kept_filter_with_a_namespace_prefix_uses_the_viewport() {
+    let filter = r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="50%"><svg:feColorMatrix type="hueRotate" values="120"/></svg:filter>"#;
+    for (list, expected) in [
+        ("url(#f)", ["svg.filter"].as_slice()),
+        ("url(#f) blur(2px)", ["svg.filter", "blur.gaussian"].as_slice()),
+        ("blur(2px) url(#f)", ["blur.gaussian", "svg.filter"].as_slice()),
+    ] {
+        let (d, warnings) = open(&format!(r#"<defs>{filter}</defs><rect x="60" y="30" width="100" height="60" fill="red" filter="{list}"/>"#));
+        assert!(warnings.is_empty(), "{list}: {warnings:?}");
+        let fx = effects(&d);
+        assert_eq!(fx.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), expected, "{list}");
+        let kept: Vec<_> = fx.iter().filter_map(|e| e.params["xml"].as_str()).collect();
+        assert!(
+            matches!(kept.as_slice(), [xml] if xml.starts_with("<svg:filter ") && xml.contains(r#"width="100""#) && !xml.contains('%')),
+            "{list}: {kept:?}"
+        );
     }
 }
 

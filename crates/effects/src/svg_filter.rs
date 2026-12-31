@@ -1670,7 +1670,7 @@ pub fn measured_sides(n: roxmltree::Node) -> impl Iterator<Item = &'static str> 
 
 /// Filter `xml` (a rebuilt one, [`rebuilt`]) whose primitives are in units of the object's box, with `region`
 /// and the lengths that usvg measures against that box written in user units for an object whose box is `b`.
-/// `None` when `b` has no size or a side of a subregion is in another unit.
+/// `None` when `b` has no size, or when a side of the region or of a subregion is not finite.
 fn in_user_units(xml: &str, region: Rect, b: Rect) -> Option<String> {
     if !(b.width() > 0.0 && b.height() > 0.0) {
         return None;
@@ -1688,19 +1688,40 @@ fn in_user_units(xml: &str, region: Rect, b: Rect) -> Option<String> {
     edited(xml, edits)
 }
 
+/// How many boxes `v`, a side of a subregion in units of the object's box, is as usvg reads it: a percentage as
+/// that share of the box, and a length with another unit as its number of user units. `None` when `v` isn't a
+/// length: usvg then ignores the side.
+fn boxes_of(v: &str) -> Option<f64> {
+    use svgtypes::LengthUnit as Unit;
+    let l = <svgtypes::Length as std::str::FromStr>::from_str(v).ok()?;
+    // A filter holds no font size, so usvg measures em and ex against that of its options.
+    let em = || f64::from(options().font_size);
+    let per_unit = match l.unit {
+        Unit::None | Unit::Px => 1.0,
+        Unit::Percent => return Some(l.number / 100.0),
+        Unit::Em => em(),
+        Unit::Ex => em() / 2.0,
+        Unit::In => 96.0,
+        Unit::Cm => 96.0 / 2.54,
+        Unit::Mm => 96.0 / 25.4,
+        Unit::Pt => 96.0 / 72.0,
+        Unit::Pc => 16.0,
+    };
+    Some(l.number * per_unit)
+}
+
 /// The lengths of primitive `n` in units of the box `b` as attributes in user units ([`in_user_units`]).
+/// `None` when a side of its subregion is not finite there.
 fn user_lengths(n: roxmltree::Node, b: Rect) -> Option<Attributes> {
     let (w, h) = (b.width(), b.height());
     let mut set: Attributes = vec![];
     for (k, from, size) in [("x", b.x0, w), ("y", b.y0, h), ("width", 0.0, w), ("height", 0.0, h)] {
-        if let Some(v) = n.attribute(k) {
-            let l = <svgtypes::Length as std::str::FromStr>::from_str(v).ok()?;
-            let share = match l.unit {
-                svgtypes::LengthUnit::None => l.number,
-                svgtypes::LengthUnit::Percent => l.number / 100.0,
-                _ => return None,
-            };
-            set.push((k, (from + share * size).to_string()));
+        if let Some(boxes) = n.attribute(k).and_then(boxes_of) {
+            let v = from + boxes * size;
+            if !v.is_finite() {
+                return None;
+            }
+            set.push((k, v.to_string()));
         }
     }
     let pair = |k: &str| match numbers(n.attribute(k)?)?.as_slice() {
@@ -2436,7 +2457,7 @@ impl SvgFilterFx {
 
     /// [`Self::written_xml`] for an object whose box without its strokes, which an SVG viewer measures, is
     /// `viewer_box`. When that is not `user_box`, the lengths of a shadow are in user units also when they are
-    /// past what SVG import reads.
+    /// past what SVG import reads, and `None` when they can't be written so.
     pub fn written_xml_on(&self, user_box: Rect, viewer_box: Option<Rect>) -> Option<String> {
         let form = self.svg11_form()?;
         let (w, h) = (1e-6 * user_box.width(), 1e-6 * user_box.height());
@@ -2446,12 +2467,13 @@ impl SvgFilterFx {
                 .all(|(d, most)| d.abs() <= *most)
         };
         let same_box = viewer_box.is_some_and(near);
-        if self.boxed_shadow
-            && let Some(out) = in_user_units(&form, self.region_in(user_box), user_box)
-            && is_short_enough_written(&out, 0)
-            && (!same_box || check(&out).is_ok())
-        {
-            return Some(out);
+        let has_size = user_box.width() > 0.0 && user_box.height() > 0.0;
+        if self.boxed_shadow && has_size {
+            let out = in_user_units(&form, self.region_in(user_box), user_box).filter(|out| is_short_enough_written(out, 0));
+            // In units of the box, a viewer that measures another box would draw another shadow.
+            if !same_box || out.as_ref().is_some_and(|out| check(out).is_ok()) {
+                return out;
+            }
         }
         let out = self.with_region(&form, user_box)?;
         is_short_enough_written(&out, 0).then_some(out)

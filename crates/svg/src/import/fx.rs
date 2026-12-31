@@ -488,9 +488,8 @@ impl KeptStep<'_> {
             *subregions = read;
         }
         if needs_region {
-            let unprefixed = source.xml.strip_prefix("<filter").is_some_and(|s| s.starts_with(char::is_whitespace));
             let resolved = super::importer::region_rect(filter.rect());
-            if source.box_units || !unprefixed || ![resolved.x0, resolved.y0, resolved.x1, resolved.y1].into_iter().all(f64::is_finite) {
+            if source.box_units || ![resolved.x0, resolved.y0, resolved.x1, resolved.y1].into_iter().all(f64::is_finite) {
                 return false;
             }
             *region = Some(resolved);

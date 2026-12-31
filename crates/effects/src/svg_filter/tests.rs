@@ -1827,6 +1827,25 @@ fn a_shadow_in_box_units_is_written_in_user_units() {
     }
 }
 
+/// A side of a shadow's subregion with a unit counts as that many boxes when a viewer measures another box. An
+/// em is the 12 units that the filter is drawn with.
+#[test]
+fn a_boxed_shadow_keeps_a_subregion_with_units() {
+    let xml = r#"<filter id="s" primitiveUnits="objectBoundingBox"><feDropShadow x="0.5px" y="25%" width="2px" height="1em" dx="0.25" dy="1" stdDeviation="0.01"/></filter>"#;
+    let f = filter(json!({ "xml": xml }));
+    let out = f.written_xml_on(Rect::new(100.0, 50.0, 140.0, 58.0), None).unwrap();
+    let doc = roxmltree::Document::parse(&out).unwrap();
+    let root = doc.root_element();
+    assert_eq!(root.attribute("primitiveUnits"), Some("userSpaceOnUse"));
+    let sized: Vec<_> = root.children().filter(|n| n.has_attribute("width")).collect();
+    let [shadow] = sized.as_slice() else { panic!("{out}") };
+    assert_eq!(["x", "y", "width", "height"].map(|k| shadow.attribute(k).unwrap()), ["120", "52", "80", "96"]);
+    // A box whose region is past the largest number has no lengths in user units.
+    let huge = Rect::new(0.0, 0.0, f64::MAX, 8.0);
+    assert_eq!(f.written_xml_on(huge, None), None);
+    assert!(f.written_xml(huge).is_some_and(|out| out.contains(r#"primitiveUnits="objectBoundingBox""#)));
+}
+
 /// An absolute length in the region of a filter in units of the object's box counts as that many boxes.
 #[test]
 fn a_boxed_shadow_keeps_a_region_with_units() {
