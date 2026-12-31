@@ -617,6 +617,7 @@ fn find_in_folder_params(app: &VectorcraftApp) -> Value {
 
 /// The images and placed documents whose files are missing, whatever the panel shows.
 fn missing_links(app: &mut VectorcraftApp) -> Vec<u64> {
+    // Unlike the command, this doesn't read the plate files of DCS images.
     let list = app.session.links_view_list(&json!({ "show": "missing" })).unwrap_or_default();
     ids(&list["links"].as_array().into_iter().flatten().collect::<Vec<_>>(), |_| true)
 }
