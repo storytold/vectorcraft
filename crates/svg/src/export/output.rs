@@ -615,16 +615,11 @@ impl Writer<'_> {
         }
         let mut lines = vec![(2, format!("{open}>"))];
         for g in guides {
-            let mut s = if g.slant().is_some() {
-                // An angled guide keeps its line: its angle, and its distance from the file's origin square to it.
-                let Some(line) = g.mapped(self.xf) else { continue };
-                let pos = self.num(line.pos);
-                match line.slant() {
-                    Some(angle) => format!("<vectorcraft:guide orientation=\"angled\" position=\"{pos}\" angle=\"{angle}\""),
-                    None => {
-                        format!("<vectorcraft:guide orientation=\"{}\" position=\"{pos}\"", if line.vertical { "vertical" } else { "horizontal" })
-                    }
-                }
+            let mut s = if let Some(angle) = g.slant() {
+                // An angled guide keeps its line: its angle, and its distance from the file's origin square to
+                // it. The file only moves the origin, so an angle however near an axis stays as it is.
+                let pos = self.num(g.moved(self.xf.translation()).pos);
+                format!("<vectorcraft:guide orientation=\"angled\" position=\"{pos}\" angle=\"{angle}\"")
             } else {
                 let at = self.xf * Point::new(g.pos, g.pos);
                 let pos = self.num(if g.vertical { at.x } else { at.y });

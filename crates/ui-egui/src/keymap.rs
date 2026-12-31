@@ -251,14 +251,20 @@ fn defaults_of(key: &str, p: Platform) -> Vec<Binding> {
 
 /// Returns canvas paste bindings from the active keymap, or the defaults before the keymap is built.
 pub fn paste_bindings(keymap: Option<&craft::keymap::Keymap>, platform: Platform) -> Vec<Binding> {
+    bindings_where(keymap, platform, |id| id.starts_with("edit.paste"))
+}
+
+/// Returns the bindings of Copy and Cut from the active keymap, or the defaults before the keymap is built.
+pub fn copy_bindings(keymap: Option<&craft::keymap::Keymap>, platform: Platform) -> Vec<Binding> {
+    bindings_where(keymap, platform, |id| matches!(id, "edit.copy" | "edit.cut"))
+}
+
+/// The bindings of the commands whose id `wanted` accepts, as [`paste_bindings`] reads them.
+fn bindings_where(keymap: Option<&craft::keymap::Keymap>, platform: Platform, wanted: impl Fn(&str) -> bool) -> Vec<Binding> {
     if let Some(keymap) = keymap {
-        keymap.catalog().iter().filter(|def| def.command.id.starts_with("edit.paste")).flat_map(|def| keymap.bindings(&def.command)).collect()
+        keymap.catalog().iter().filter(|def| wanted(&def.command.id)).flat_map(|def| keymap.bindings(&def.command)).collect()
     } else {
-        vectorcraft_engine::command_specs()
-            .iter()
-            .filter(|spec| spec.id.starts_with("edit.paste"))
-            .flat_map(|spec| defaults_of(spec.id, platform))
-            .collect()
+        vectorcraft_engine::command_specs().iter().filter(|spec| wanted(spec.id)).flat_map(|spec| defaults_of(spec.id, platform)).collect()
     }
 }
 

@@ -1895,6 +1895,44 @@ fn libraries_are_kept_in_files_across_sessions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Deleting a library asks the write guard, as each other write does. A refused delete keeps the
+/// library and its file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_guard_keeps_a_library() {
+    let dir = vectorcraft_testkit::TempDir::new("guarded-library");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    let id = run(&mut s, "library.create", json!({"name": "Kept"}))["id"].as_str().unwrap().to_string();
+    let file = dir.join(format!("{id}.vclibrary"));
+    let bytes = std::fs::read(&file).unwrap();
+    let guard = std::rc::Rc::new(|_: &std::path::Path| Err("this file stays".to_owned()));
+    let refused = vectorcraft_engine_base::file_access::with_write_guard(guard, || s.execute("library.delete", &json!({"library": id})));
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("this file stays"), "{error}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(run(&mut s, "library.list", json!({}))["libraries"][0]["name"], "Kept");
+}
+
+/// A refused file keeps the links to it too: the guard is asked about all of them before the first goes.
+#[cfg(unix)]
+#[test]
+fn a_write_guard_on_a_library_file_keeps_its_links() {
+    let dir = vectorcraft_testkit::TempDir::new("guarded-library-links");
+    let (file, link) = (dir.join("Brand.vclibrary"), dir.join("Alias.vclibrary"));
+    std::fs::write(&file, json!({"name": "Brand"}).to_string()).unwrap();
+    std::os::unix::fs::symlink("Brand.vclibrary", &link).unwrap();
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    let guard = std::rc::Rc::new(|path: &std::path::Path| if path.ends_with("Brand.vclibrary") { Err("this file stays".to_owned()) } else { Ok(()) });
+    let refused = vectorcraft_engine_base::file_access::with_write_guard(guard, || s.execute("library.delete", &json!({"library": "Brand"})));
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("this file stays"), "{error}");
+    assert!(file.is_file() && std::fs::symlink_metadata(&link).is_ok());
+    run(&mut s, "library.delete", json!({"library": "Brand"}));
+    assert!(!file.exists() && std::fs::symlink_metadata(&link).is_err());
+}
+
 /// The document `g` stores.
 fn stored(g: &cmd::library::LibraryGraphic) -> vectorcraft_doc::Document {
     vectorcraft_format::load(&vectorcraft_format::base64_decode(&g.data).unwrap()).unwrap()

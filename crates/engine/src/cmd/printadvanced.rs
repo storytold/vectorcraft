@@ -402,8 +402,10 @@ fn paints(node: &Node) -> bool {
 
 /// Can interpolating `keys` give a step a flagged character row with paint? A step takes its
 /// flags from one key and its paint from both, so the flag and the paint may come from different
-/// keys. Symbol references can repaint characters, so keys holding them count as inking.
-fn blend_may_ink(keys: &[Arc<Node>]) -> bool {
+/// keys. Paint that `white` discards in every key stays paper white in the steps and gives no ink.
+/// Symbol references can repaint characters, so keys holding them count as inking.
+fn blend_may_ink(keys: &[Arc<Node>], white: &DiscardWhite) -> bool {
+    let inks = |paint: &Paint| !paint.is_none() && !white.discards(paint);
     let (mut fill_flag, mut fill_paint, mut stroke_flag, mut stroke_paint, mut stroke_width, mut references) =
         (false, false, false, false, false, false);
     for key in keys {
@@ -413,9 +415,9 @@ fn blend_may_ink(keys: &[Arc<Node>]) -> bool {
                     references |= run.inline.is_some();
                     let style = &run.style;
                     fill_flag |= style.overprint_fill;
-                    fill_paint |= !style.fill.is_none();
+                    fill_paint |= inks(&style.fill);
                     stroke_flag |= style.overprint_stroke;
-                    stroke_paint |= !style.stroke.is_none();
+                    stroke_paint |= inks(&style.stroke);
                     stroke_width |= style.stroke_width > 0.0;
                 }
             }
@@ -838,7 +840,7 @@ impl<'a> CharacterOutlines<'a> {
             NodeKind::Blend { children, .. } => {
                 // Interpolation can produce visible ink even when a key is hidden or has no drawn ink.
                 // At the drawing limit, a step can take a key's flag and a paint mixed from both keys.
-                if scan == CharacterScan::DrawnInk && !blend_may_ink(children) {
+                if scan == CharacterScan::DrawnInk && !blend_may_ink(children, &self.white) {
                     return Ok(false);
                 }
                 for child in children {
@@ -1049,7 +1051,7 @@ impl<'a> CharacterOutlines<'a> {
     fn expand_character_blend(&self, node: &Node, depth: usize, inline_depth: u32) -> Result<Option<Node>> {
         let NodeKind::Blend { children, .. } = &node.kind else { return Ok(None) };
         // Steps whose flagged rows can never take paint draw no simulated ink.
-        if !blend_may_ink(children) || !self.reaches_characters(node, depth, inline_depth, CharacterScan::PossibleFlags)? {
+        if !blend_may_ink(children, &self.white) || !self.reaches_characters(node, depth, inline_depth, CharacterScan::PossibleFlags)? {
             return Ok(None);
         }
         let steps = self.reserving(|reserve| live::expand_live_hooks(node, live::Hooks { reserve: Some(reserve), ..Default::default() }))?;

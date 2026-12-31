@@ -1475,7 +1475,8 @@ impl crate::Document {
 
     /// Run each replacement in order, keeping the surrounding envelope boxes once for the batch.
     /// A target inside another target also keeps the envelopes around its own edit, since the batch
-    /// skips envelopes inside the outer target.
+    /// skips envelopes inside the outer target. Only targets in the layers are looked at for that: a target in
+    /// the art of a mask or a definition that is inside another one there does not keep the envelopes between them.
     pub fn keep_envelope_sources_each<E>(&mut self, ids: &[NodeId], mut edit: impl FnMut(&mut Self, NodeId) -> Result<(), E>) -> Result<(), E> {
         let paths = self.index_paths(ids.iter().copied());
         let nested: std::collections::HashSet<_> = paths

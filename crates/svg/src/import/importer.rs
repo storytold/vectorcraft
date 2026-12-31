@@ -1012,7 +1012,7 @@ impl Importer {
     /// object in `g`: it fades before them, or they start at its outline and it has a shadow, glow, blur or
     /// Feather, which effects listed after it follow.
     fn effects_stay_around(&self, g: &usvg::Group, effects: &[vectorcraft_doc::Effect], only: &Node) -> bool {
-        let from_outline = || effects.iter().all(|e| e.id != "svg.filter") && self.filter_metadata.start_at_outline(g.filters());
+        let from_outline = || effects.iter().all(|e| e.id != "svg.filter") && self.filter_metadata.start_at_outline(g);
         let reshaped = || vectorcraft_effects::paints_silhouette(false, &vectorcraft_effects::raster_effects(&only.appearance.effects));
         only.opacity != 1.0 || from_outline() && reshaped()
     }
@@ -1178,7 +1178,7 @@ impl Importer {
                 art.appearance.effects.push(effect);
             }
             let last = at + 1 == filters.len();
-            if last || fx::is_function(f, &self.filter_sources) || painted.is_none_or(|b| fits_region(b, f.rect(), ts)) {
+            if last || fx::is_function(f, &self.filter_sources, fx::object_box(g)) || painted.is_none_or(|b| fits_region(b, f.rect(), ts)) {
                 continue;
             }
             cuts += 1;
@@ -1213,7 +1213,8 @@ impl Importer {
     /// its region. [`Self::filter_steps`] cuts to those of the others. A filter that didn't import (drawn
     /// without it) clips nothing, and neither does a CSS function ([`fx::is_function`]).
     fn filter_regions(&mut self, g: &usvg::Group, ts: Affine, n: Node) -> Option<Node> {
-        let Some(last) = g.filters().last().filter(|f| !fx::is_function(f, &self.filter_sources) && self.filters_live(g, ts)) else {
+        let object = fx::object_box(g);
+        let Some(last) = g.filters().last().filter(|f| !fx::is_function(f, &self.filter_sources, object) && self.filters_live(g, ts)) else {
             return Some(n);
         };
         let id = n.id;

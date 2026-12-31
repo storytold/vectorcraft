@@ -2,7 +2,9 @@
 //! painted with spot inks, each ink in an image of its own colorized with its swatch
 //! ([`vectorcraft_doc::NodeExtras::colorize`]), multiplied over an image of the process colors.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_image_codecs::{ChannelLayout, SampleType};
@@ -21,13 +23,16 @@ use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, I
 use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 
 use definitions::{Definitions, Question};
+pub(crate) use definitions::{own_symbols, walk_with_enabled_masks};
 use repainted::{copy_symbols, leaves_mixes};
 
+use crate::apply::{MAX_STEP_NODES, any_drawn_member};
 use crate::inks::{InkPixels, divided};
 use crate::options::FlattenOptions;
 
 mod definitions;
 mod mixes;
+pub(crate) mod opened;
 pub(crate) mod repainted;
 
 /// The most inks a DeviceN color space has in PDF and PostScript, which write an image with spot
@@ -349,7 +354,8 @@ impl Spots {
         }
         let on_process_plates: BTreeSet<String> = separate.into_iter().flatten().filter(|name| spot_color(d, name).is_none()).cloned().collect();
         let definitions = (!on_process_plates.is_empty()).then(|| Definitions::new(d));
-        let mut found = Found { separate, any_mode: separate.is_some_and(|s| !s.is_empty()), on_process_plates, definitions, ..Default::default() };
+        let any_mode = separate.is_some_and(|s| !s.is_empty());
+        let mut found = Found { separate, any_mode, on_process_plates, definitions, ..Default::default() };
         found.visit(d, art, true).then_some(())?;
         let mut other_spots: Vec<String> = vec![];
         if found.registration {
@@ -733,6 +739,16 @@ struct Copied {
     names: BTreeSet<String>,
 }
 
+/// How many more objects [`Found::members`] looks at in the steps of blends.
+#[derive(Clone)]
+struct StepObjectsLeft(Rc<Cell<usize>>);
+
+impl Default for StepObjectsLeft {
+    fn default() -> Self {
+        Self(Rc::new(Cell::new(MAX_STEP_NODES)))
+    }
+}
+
 /// What [`Spots::of`] and [`FlattenedSpots::of`] find in some art.
 #[derive(Default)]
 struct Found<'a> {
@@ -765,6 +781,7 @@ struct Found<'a> {
     needs_plates: bool,
     /// Whether a fill, stroke, character or image color overprints.
     overprints: bool,
+    step_objects_left: StepObjectsLeft,
 }
 
 impl Found<'_> {
@@ -830,7 +847,7 @@ impl Found<'_> {
         }
         let own = self.takes(n.blend)
             && e.color_mask.is_none()
-            && e.mask.as_ref().is_none_or(|m| plain(&m.art))
+            && e.mask.as_ref().is_none_or(|m| m.disabled || plain(&m.art))
             && self.takes_effects(&n.appearance.effects)
             && n.appearance.items.iter().all(|i| self.item(d, i));
         let shown = own
@@ -864,7 +881,18 @@ impl Found<'_> {
                 NodeKind::Image(_) => self.image(d, n),
                 _ => true,
             };
-        shown && n.children().is_none_or(|ch| ch.iter().all(|c| self.visit(d, c, false)))
+        shown && self.members(d, n)
+    }
+
+    /// [`Self::visit`] for the members of `n`. The steps of a blend also draw the hidden objects and the
+    /// guides in its keys ([`any_drawn_member`]). `false` too past [`Self::step_objects_left`].
+    fn members(&mut self, d: &Document, n: &Node) -> bool {
+        if !matches!(n.kind, NodeKind::Blend { .. }) {
+            return n.children().is_none_or(|ch| ch.iter().all(|c| self.visit(d, c, false)));
+        }
+        let StepObjectsLeft(left) = self.step_objects_left.clone();
+        let found = RefCell::new(self);
+        !any_drawn_member(n, |c| !found.borrow_mut().visit(d, c, false), &left)
     }
 
     fn item(&mut self, d: &Document, item: &AppearanceItem) -> bool {
@@ -965,7 +993,7 @@ pub fn stops_need_color_mix(method: GradientMethod, a: &GradientStop, b: &Gradie
 /// brushes? Plates recolor those, which would change the mask.
 fn plain(n: &Node) -> bool {
     let mut plain = true;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+    walk_with_enabled_masks(n, &mut |n| {
         plain &= !matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
             && !matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
             && !vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }))
@@ -1090,7 +1118,7 @@ fn keep_overprints(n: &mut Node, keeps: &dyn Fn(&Paint, Place) -> bool) {
     if n.colorize_overprints() && !n.extras().colorize.as_deref().is_some_and(|p| keeps(p, Place::Image)) {
         n.extras_mut().colorize_overprint = false;
     }
-    if n.extras().mask.is_some()
+    if n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
         && let Some(mask) = &mut n.extras_mut().mask
     {
         keep_overprints(Arc::make_mut(&mut mask.art), &|_, _| false);
@@ -1364,5 +1392,34 @@ fn colorize(n: &mut Node, paint: &Paint) {
     }
     for c in n.children_mut().into_iter().flatten() {
         colorize(Arc::make_mut(c), paint);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId};
+
+    use super::*;
+
+    /// The blends in some art share the limit on the objects in the steps that they make from hidden keys.
+    /// Art past it is not drawn ink by ink.
+    #[test]
+    fn blends_share_the_limit_on_step_objects() {
+        let blend = |id: u64| {
+            let key = |id| {
+                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let mut key = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+                key.visible = false;
+                Arc::new(key)
+            };
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+            Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: vec![key(id + 1), key(id + 2)], spec: Box::new(spec) }))
+        };
+        let (d, art) = (Document::new(20.0, 20.0), Node::group(NodeId(1), vec![blend(10), blend(20)]));
+        let visits = |step_objects_left| Found { step_objects_left, ..Default::default() }.visit(&d, &art, true);
+        let left = |count| StepObjectsLeft(Rc::new(Cell::new(count)));
+        assert_eq!([visits(left(2)), visits(left(1))], [true, false]);
+        assert!(visits(StepObjectsLeft::default()), "a new search");
     }
 }

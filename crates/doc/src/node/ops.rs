@@ -341,9 +341,9 @@ impl Node {
     /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
     /// place? On a group or layer that is no clip group it combines the members. On a clip group it does
     /// nothing, on its 3D art either. Any other object gives it faces to combine when it has 3D faces
-    /// ([`Node::has_faces`]) and shows no image, which no 3D effect builds faces from
-    /// ([`Node::shows_image_in`], with the symbols and placed documents of `doc`). The letters of type are
-    /// combined before that group is made ([`Node::combines_letters`]).
+    /// ([`Node::has_faces`]), shows no image, which no 3D effect builds faces from, and holds no more
+    /// objects than a 3D effect takes ([`Node::shows_image_in`], with the symbols and placed documents of
+    /// `doc`). The letters of type are combined before that group is made ([`Node::combines_letters`]).
     pub(crate) fn runs_pathfinder(&self, doc: Option<&crate::Document>) -> bool {
         self.runs_pathfinder_looking(doc).0
     }
@@ -448,6 +448,19 @@ impl Node {
     /// A guide of either kind: a ruler guide, or a path made into a guide.
     pub fn is_guide(&self) -> bool {
         matches!(self.kind, NodeKind::RulerGuide { .. } | NodeKind::Path { guide: true, .. })
+    }
+
+    /// Whether this object is a guide, or holds shown objects (a group, a compound path, a live object)
+    /// that are all guides or hold only guides. The boundary of a Repeater does not count. The clipping
+    /// path of a clip group does, shown or not.
+    pub fn holds_only_guides(&self) -> bool {
+        if self.is_guide() {
+            return true;
+        }
+        let (boundary, clip) = (self.repeater_boundary(), self.clipping_path_index());
+        let counts = |i: usize, c: &Node| (c.visible || Some(i) == clip) && Some(c.id) != boundary;
+        let mut held = self.children().into_iter().flatten().enumerate().filter(|(i, c)| counts(*i, c)).map(|(_, c)| c).peekable();
+        held.peek().is_some() && held.all(|c| c.holds_only_guides())
     }
 
     /// This object without the paths made into guides among the members of its groups, layers,

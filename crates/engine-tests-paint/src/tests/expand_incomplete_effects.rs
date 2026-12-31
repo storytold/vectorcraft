@@ -256,6 +256,26 @@ fn the_fill_step_keeps_a_gradient_under_an_outline_too_complex_to_make() {
     refuses(&mut s, "object.expand", json!({"object": false, "stroke": false}), error, "outline effect");
 }
 
+/// `object.expand.info` reports no gradient for a gradient stroke that Outline Stroke with `onArt`
+/// can't outline in full, as the Fill step leaves the path as it is.
+#[test]
+fn expand_info_reports_no_gradient_of_an_outline_too_complex_to_make() {
+    let (mut s, id) = crate::tests_outlinestroke::filled_path_with_complex_stroke();
+    let gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+    edit(&mut s, id, |n| {
+        if let Some(stroke) = n.appearance.stroke_mut() {
+            stroke.paint = vectorcraft_color::Paint::Gradient(Box::new(gradient));
+        }
+    });
+    let outline = vectorcraft_render::effects::new_effect("path.outlineStroke", &json!({"onArt": true})).unwrap();
+    add_effect(&mut s, id, outline);
+    select(&mut s, &[id]);
+    let info = s.execute("object.expand.info", &json!({})).unwrap();
+    assert_eq!((&info["fill"], &info["gradient"]), (&json!(false), &json!(false)));
+    let only_fill = s.execute("object.expand", &json!({"object": false, "stroke": false}));
+    assert!(only_fill.is_err(), "{only_fill:?}");
+}
+
 /// The Fill step has nothing to do on a path whose painted plug-in draws plain colors, so another
 /// effect of the path that can't be applied is not its reason to fail.
 #[test]

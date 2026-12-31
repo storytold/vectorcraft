@@ -1,19 +1,21 @@
-//! The Tangent Circle Tool's radius dialog, which a click on the second segment opens when the
-//! tool's Ask For Circle Radius option is on. It starts at the radius of the circle the click found,
-//! and each radius previews on the canvas the circle of that radius touching the two segments
-//! nearest the click ([`tangent_circle::radius_circle`]). A radius that gives no circle there shows
-//! the tool's note and leaves OK off, as does an edit to either segment after the click. OK draws
-//! the circle with `shape.circleThroughPoints` in one undo step, and with Auto-Update Default on
-//! also sets the tool's `radius` to the one given when it is in the tool's range; Cancel draws nothing.
+//! The Tangent Circle Tool's radius dialog, which opens when a click on the second segment finds a
+//! circle and Ask For Circle Radius is on. Its Diameter and Radius, each of which updates the
+//! other, start at the size of the circle the click found, and each radius previews on the canvas
+//! the circle of that radius touching the two segments nearest the click
+//! ([`tangent_circle::radius_circle`]). A radius that gives no circle there shows the tool's note
+//! and leaves OK off, as does an edit to either segment after the click. OK draws the circle with
+//! `shape.circleThroughPoints` in one undo step. With Auto-Update Default on, OK also sets the
+//! tool's `radius` if the given radius is in the tool's range. Cancel draws nothing.
 
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamResult};
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_tools::addons::tangent_circle;
 
+use super::tangent_circle::{size_fields, size_rows};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 use crate::dialogs::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
@@ -25,6 +27,8 @@ pub const KIND: &str = tangent_circle::RADIUS_DIALOG;
 const DRAW: &str = "shape.circleThroughPoints";
 /// The error for a radius outside the tool's range.
 const RADIUS_RANGE: &str = "`radius` must be from 0.01 to 1000000 pt";
+/// The same range as a diameter, shown with [`RADIUS_RANGE`].
+const DIAMETER_RANGE: &str = "`diameter` must be from 0.02 to 2000000 pt";
 
 /// The open radius dialog: the dialog, what the tool found (the segments, the click and its circle), the id of the
 /// document the click was in (`DocState::uid`), the circle last looked for and the live preview.
@@ -63,12 +67,11 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) {
         take_preview(app, &mut old).cancel(app);
     }
     let lengths = general_lengths(app);
-    let fields = DialogFields::from_pairs([("radius", FieldValue::Number(radius))]);
-    // The field has no bounds: a radius typed outside the tool's range is kept as typed and shows [`RADIUS_RANGE`].
+    let fields = DialogFields::from_pairs(size_fields(radius));
+    // The fields have no bounds, so an out-of-range value stays as typed and the dialog shows both field ranges.
     let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
-        let rows = vec![Param::number("radius", tl!("Radius:"), radius, 1.0, 2).length(lengths)];
-        ParamDialog::new(KIND, tl!("Tangent Circle"), rows).values(Bind::bound(fields)).previews_on(true, canvas)
+        ParamDialog::new(KIND, tl!("Tangent Circle"), size_rows(radius, lengths).to_vec()).values(Bind::bound(fields)).previews_on(true, canvas)
     });
     let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(|app| {
         if let Some(mut open) = app.addon_dialogs.tangent_radius.take() {
@@ -156,6 +159,11 @@ fn shown(why: &str) -> String {
     if why == tangent_circle::NO_CIRCLE { tl!(tangent_circle::NO_CIRCLE).to_string() } else { crate::i18n::msg(why) }
 }
 
+/// The lines the dialog shows under its rows for `why`: a radius outside the tool's range gives the range of each field.
+fn note_lines(why: &str) -> Vec<String> {
+    if why == RADIUS_RANGE { vec![shown(DIAMETER_RANGE), shown(RADIUS_RANGE)] } else { vec![shown(why)] }
+}
+
 /// Once a frame: previews the circle of the radius the dialog holds, or rolls the preview back and shows why there
 /// is none, with OK off.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
@@ -182,11 +190,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     // A target layer locked or hidden after the circle previewed refuses the draw: OK stays off. The preview stays,
     // since rolling it back would also roll back the edit that locked or hid the layer.
     open.note = found.err().or_else(|| target_refusal(app));
-    let ready = open.note.as_deref().map_or(Ok(()), |why| Err(Label::from(shown(why))));
+    let notes = open.note.as_deref().map_or_else(Vec::new, note_lines);
+    let ready = if notes.is_empty() { Ok(()) } else { Err(Label::from(notes.join(" "))) };
     app.addon_dialogs.tangent_radius = Some(open);
     host.with(|h| {
         if let Some(d) = h.get_mut_by_id::<HostedParamDialog>(id) {
-            d.set_notes(ready.as_ref().err().cloned().into_iter().collect());
+            d.set_notes(notes.into_iter().map(Label::from).collect());
             d.set_ready(ready);
         }
     });
@@ -200,7 +209,7 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
         Ok(found) => found,
         Err(why) => {
             app.addon_dialogs.tangent_radius = Some(open);
-            return Err(shown(&why));
+            return Err(note_lines(&why).join(" "));
         }
     };
     let auto = app.session.tool_options_of(tangent_circle::ID).get("autoUpdateDefault").and_then(Value::as_bool) == Some(true);
@@ -220,6 +229,7 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use craft::ui::contract::Role;
     use serde_json::{Value, json};
     use vectorcraft_engine::{Session, ViewInfo};
     use vectorcraft_tools::addons::tangent_circle as tool;
@@ -227,6 +237,7 @@ mod tests {
 
     use crate::VectorcraftApp;
     use crate::addons::dialogs::tests::{cancel, confirm, dialog_id, frame, read, set};
+    use crate::testing::panel_harness::Panel;
 
     fn count(app: &VectorcraftApp) -> usize {
         app.session.doc().unwrap().doc.layers[0].children().unwrap().len()
@@ -343,15 +354,30 @@ mod tests {
         press_ok_while_off(&mut app);
         assert_eq!(count(&app), paths);
         // A radius outside the tool's range (as a control request can set it) is an error.
-        for bad in [json!(0), json!(-20), json!(2e6)] {
-            set(&app, id, "radius", bad.clone());
+        for (key, bad) in [
+            ("radius", json!(0)),
+            ("radius", json!(-20)),
+            ("radius", json!(2e6)),
+            ("radius", json!(f64::MAX)),
+            ("radius", json!(f64::MIN)),
+            ("diameter", json!(0.01)),
+            ("diameter", json!(2_000_002)),
+        ] {
+            set(&app, id, key, bad.clone());
+            let diameter = read(&app, id, |f| f.number("diameter")).unwrap();
+            assert!(diameter.is_finite(), "{bad}");
+            assert_eq!(diameter.is_sign_negative(), bad.as_f64().unwrap().is_sign_negative(), "{bad}");
             frame(&mut app);
             assert_eq!(note(&app).as_deref(), Some(super::RADIUS_RANGE), "{bad}");
             press_ok_while_off(&mut app);
             assert_eq!(count(&app), paths, "{bad}");
         }
-        // Back at 20, previewed again; Cancel draws nothing and leaves no undo step.
-        set(&app, id, "radius", json!(20));
+        // Each field updates the other. Back at a radius of 20, previewed again; Cancel draws nothing and leaves no
+        // undo step.
+        set(&app, id, "radius", json!(15));
+        assert_eq!(read(&app, id, |f| f.number("diameter")), Some(30.0));
+        set(&app, id, "diameter", json!(40));
+        assert_eq!(read(&app, id, |f| f.number("radius")), Some(20.0));
         frame(&mut app);
         assert_eq!(count(&app), paths + 1);
         cancel(&app, id);
@@ -374,7 +400,7 @@ mod tests {
         click(&mut app, 150.0, 300.0, false);
         click(&mut app, 300.0, 350.0, true);
         let id = dialog_id(&app);
-        assert_eq!(read(&app, id, |f| f.number("radius")), Some(tool::RADIUS));
+        assert_eq!(read(&app, id, |f| (f.number("diameter"), f.number("radius"))), (Some(2.0 * tool::RADIUS), Some(tool::RADIUS)));
         set(&app, id, "radius", json!(12));
         frame(&mut app);
         cancel(&app, id);
@@ -382,11 +408,42 @@ mod tests {
         assert_eq!(app.session.tool_options_of(tool::ID)["radius"], json!(tool::RADIUS));
         click(&mut app, 300.0, 350.0, true);
         let id = dialog_id(&app);
-        set(&app, id, "radius", json!(10));
+        set(&app, id, "diameter", json!(20));
         frame(&mut app);
         assert!(press_ok(&mut app), "{}", app.ui.status);
         assert_eq!((count(&app), undo_steps(&app)), (paths + 2, steps + 2));
         assert_eq!(app.session.tool_options_of(tool::ID)["radius"], json!(10.0));
+    }
+
+    #[test]
+    fn the_radius_dialog_shows_both_ranges_until_the_diameter_is_corrected() {
+        let mut panel = Panel::new(app_with_lines(&[100, 140]), crate::testing::picks::dialogs);
+        panel.room(egui::vec2(800.0, 600.0));
+        let paths = count(&panel.app());
+        click(&mut panel.app(), 150.0, 100.0, false);
+        click(&mut panel.app(), 200.0, 140.0, false);
+        panel.frame();
+        let id = dialog_id(&panel.app());
+        assert_eq!(count(&panel.app()), paths + 1);
+
+        let type_diameter = |panel: &mut Panel, text: &str| {
+            panel.click_role("Diameter", Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text(text);
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+            panel.frame();
+        };
+        type_diameter(&mut panel, "2000002 pt");
+        assert_eq!(read(&panel.app(), id, |f| f.number("diameter")), Some(2_000_002.0));
+        assert_eq!(count(&panel.app()), paths);
+        for reason in [super::DIAMETER_RANGE, super::RADIUS_RANGE].map(super::shown) {
+            assert!(!panel.painted(&reason).is_empty(), "missing dialog note {reason}");
+        }
+        assert!(!panel.enabled("OK"));
+        type_diameter(&mut panel, "40 pt");
+        assert_eq!(read(&panel.app(), id, |f| f.number("diameter")), Some(40.0));
+        assert_eq!(count(&panel.app()), paths + 1);
+        assert!(panel.enabled("OK"));
     }
 
     #[test]
@@ -639,9 +696,12 @@ mod tests {
         click(&mut app, 200.0, 140.0, false);
         let id = dialog_id(&app);
         let ctx = crate::addons::dialogs::tests::ctx(&app);
-        for bad in [json!("x"), Value::Null] {
-            assert!(app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, "radius", bad.clone())).is_err(), "{bad}");
+        let sizes = |app: &VectorcraftApp| read(app, id, |f| (f.number("diameter"), f.number("radius")));
+        let opened = sizes(&app);
+        for (key, bad) in [("radius", json!("x")), ("radius", Value::Null), ("diameter", json!("x")), ("diameter", Value::Null)] {
+            assert!(app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, key, bad.clone())).is_err(), "{key} {bad}");
             frame(&mut app);
+            assert_eq!(sizes(&app), opened, "{key} {bad}");
             assert_eq!(note(&app), None, "{bad}");
             assert_eq!(count(&app), paths + 1, "{bad}");
         }
