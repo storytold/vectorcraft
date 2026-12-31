@@ -7,7 +7,7 @@
 //! as the free memory has room.
 
 use std::collections::HashMap;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::sync::Arc;
 
 use craft_vectorcraft_format::{Entries, marker_at, split_tail};
@@ -23,11 +23,12 @@ const DISK_CHUNK: u64 = 1 << 20;
 /// Most bytes reserved for an entry before any of it is unpacked.
 const RESERVE_MAX: usize = 64 << 20;
 
-/// The error of unpacking a file: that of reading it from the disk, else that its data is damaged.
+/// Keep source errors and work limits separate from gzip errors.
 fn damaged(e: io::Error) -> FormatError {
     match e.downcast::<SourceError>() {
         Ok(e) => e.into(),
-        Err(e) => FormatError::NotVectorcraft(format!("damaged compressed data: {e}")),
+        Err(e) if e.kind() == io::ErrorKind::OutOfMemory => SourceError::Memory.into(),
+        Err(e) => e.downcast::<FormatError>().unwrap_or_else(|e| FormatError::NotVectorcraft(format!("damaged compressed data: {e}"))),
     }
 }
 
@@ -119,7 +120,7 @@ pub(crate) struct Unpacked<'a> {
     /// Most bytes the entries after the JSON may have together ([`MAX_BLOBS`] for each chunk unless
     /// capped).
     max_blobs: Most,
-    /// Most bytes unpacked to find them in a streamed file ([`MAX_WORK`] for each chunk unless capped).
+    /// Work limit for entry reads and restarts ([`MAX_WORK`] for each chunk unless capped).
     max_work: u64,
     /// Must a streamed file's data after the JSON end within `max_blobs` bytes
     /// ([`Self::within_capped`])?
@@ -319,7 +320,7 @@ impl<'a> Unpacked<'a> {
         self.entries_within(wanted, work)
     }
 
-    /// [`Self::entries`], unpacking at most `work` bytes of a streamed file to find them.
+    /// Read the entries within the work limit. Count encoded input on each restart.
     fn entries_within(self, wanted: &[[u64; 2]], work: u64) -> Result<Vec<Entry>, FormatError> {
         let (max_blob, max_blobs, capped) = (self.max_blob, self.max_blobs, self.capped);
         // Entries of an uncompressed file are bounded by the bytes it has.
@@ -387,7 +388,7 @@ impl<'a> Unpacked<'a> {
                 let mut copied = 0u64;
                 let mut order: Vec<usize> = (0..wanted.len()).collect();
                 order.sort_by_key(|&i| wanted.get(i).map_or(0, |w| w[0]));
-                let mut s = Stream { r: Box::new(io::Cursor::new(read).chain(rest)), pos: 0, file, at, left: work };
+                let mut s = Stream { r: Box::new(io::Cursor::new(read).chain(rest)), replay: None, pos: 0, file, at, left: work };
                 // How far into the data the stream has been: the bytes copied stay within it.
                 let mut seen = 0u64;
                 for i in order {
@@ -405,10 +406,8 @@ impl<'a> Unpacked<'a> {
                     }
                     done.insert(w, slot.clone());
                 }
-                // To the end, so the stream's checksum is verified as before. A capped file's data
-                // must end within its cap from its start: one byte more is over the budget.
-                s.left = if capped { max_blobs.all.checked_sub(s.pos).ok_or(FormatError::TooBig)? } else { max_blobs.all };
-                s.skip(if capped { s.left.saturating_add(1) } else { max_blobs.all })?;
+                let remaining = if capped { max_blobs.all.checked_sub(s.pos).ok_or(FormatError::TooBig)? } else { max_blobs.all };
+                s.finish(remaining, capped)?;
             }
         }
         Ok(out)
@@ -478,55 +477,135 @@ fn within(wanted: &[[u64; 2]], each: Most, all: Most) -> Result<(), FormatError>
     Ok(())
 }
 
+struct ReplayInput<'a> {
+    reader: BufReader<io::Take<SourceReader<'a>>>,
+    /// Encoded bytes from the current decoder position to the end of the source.
+    remaining: u64,
+    /// Encoded bytes the decoder may consume in this operation.
+    left: u64,
+}
+
+impl BufRead for ReplayInput<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.remaining == 0 {
+            return Ok(&[]);
+        }
+        if self.left == 0 {
+            return Err(io::Error::other(FormatError::TooBig));
+        }
+        // Limit the source read as well as the bytes visible from an earlier fill.
+        let limit = self.left.min(self.remaining);
+        self.reader.get_mut().set_limit(limit);
+        let buf = self.reader.fill_buf()?;
+        let len = buf.len().min(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(&buf[..len])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.reader.consume(n);
+        self.left -= n as u64;
+        self.remaining -= n as u64;
+    }
+}
+
+impl Read for ReplayInput<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let n = self.fill_buf()?.read(out)?;
+        self.consume(n);
+        Ok(n)
+    }
+}
+
 /// The data after a compressed file's JSON, being unpacked.
 struct Stream<'a> {
     r: Box<dyn Read + 'a>,
-    /// Where `r` is in the data after the JSON.
+    replay: Option<flate2::bufread::GzDecoder<ReplayInput<'a>>>,
+    /// Position of the active reader in the data after the JSON.
     pos: u64,
     file: Source<'a>,
     /// Where the data after the JSON starts in the unpacked stream.
     at: u64,
     /// Remaining work budget for entries, gaps before them, and any restart from the beginning.
-    /// The default is [`MAX_WORK`]. A capped preview budgets only the tail, since it reads one
+    /// The default is [`MAX_WORK`] per chunk. A capped preview budgets only the tail, since it reads one
     /// entry in order. [`Unpacked::within_capped`] also budgets for replaying the JSON.
     left: u64,
 }
 
-/// Most bytes unpacked to read a streamed file's entries: the entries and the gaps between them
-/// ([`MAX_BLOBS`] in a file a writer made, where they follow each other), and the JSON once more.
+/// Work per chunk for entries, gaps, and replay of the JSON and marker.
 /// The entries' lengths alone don't bound it: one byte asked for at a far offset unpacks all
 /// that lies before it, and each entry behind the last one starts the stream over (#1699).
 const MAX_WORK: u64 = MAX_BLOBS + MAX_JSON;
 
 impl Stream<'_> {
-    /// Count `n` bytes unpacked against the budget.
     fn spend(&mut self, n: u64) -> Result<(), FormatError> {
         self.left = self.left.checked_sub(n).ok_or(FormatError::TooBig)?;
         Ok(())
     }
 
-    /// Unpack and drop up to `n` bytes → how many there were.
+    fn read_with(&mut self, n: u64, read: impl FnOnce(&mut dyn Read) -> io::Result<u64>) -> Result<u64, FormatError> {
+        let cap = n.min(self.left.saturating_add(1));
+        let (got, encoded) = match &mut self.replay {
+            Some(dec) => {
+                let got = read(&mut (&mut *dec).take(cap)).map_err(damaged)?;
+                // The first delta includes the gzip header read by the constructor.
+                (got, self.left - dec.get_ref().left)
+            }
+            None => (read(&mut (&mut self.r).take(cap)).map_err(damaged)?, 0),
+        };
+        self.spend(got.max(encoded))?;
+        if let Some(dec) = &mut self.replay {
+            dec.get_mut().left = self.left;
+        }
+        Ok(got)
+    }
+
     fn skip(&mut self, n: u64) -> Result<u64, FormatError> {
-        // One byte past the budget at most, so going over it is seen without doing the work.
-        let skipped = io::copy(&mut (&mut self.r).take(n.min(self.left.saturating_add(1))), &mut io::sink()).map_err(damaged)?;
-        self.spend(skipped)?;
-        self.pos += skipped;
+        let skipped = self.read_with(n, |r| io::copy(r, &mut io::sink()))?;
+        self.pos = self.pos.checked_add(skipped).ok_or(FormatError::TooBig)?;
         Ok(skipped)
+    }
+
+    fn restart(&mut self, offset: u64) -> Result<bool, FormatError> {
+        let prefix = self.at.checked_add(offset).ok_or(FormatError::TooBig)?;
+        if let Some(old) = self.replay.take() {
+            // These bytes came from the source but the decoder did not consume them.
+            self.spend(old.get_ref().reader.buffer().len() as u64)?;
+        }
+        self.r = Box::new(io::empty());
+        // Use a fixed buffer size because discarded input counts against the work limit.
+        let reader = BufReader::with_capacity(8 << 10, self.file.reader(0).take(self.left));
+        let input = ReplayInput { reader, remaining: self.file.len(), left: self.left };
+        self.replay = Some(flate2::bufread::GzDecoder::new(input));
+        let skipped = self.read_with(prefix, |r| io::copy(r, &mut io::sink()))?;
+        self.pos = skipped.saturating_sub(self.at);
+        Ok(skipped == prefix)
+    }
+
+    fn finish(mut self, remaining: u64, capped: bool) -> Result<(), FormatError> {
+        let r: &mut dyn Read = match &mut self.replay {
+            Some(dec) => {
+                // The final pass cannot restart. Allow all remaining encoded bytes, including the footer.
+                let input = dec.get_mut();
+                input.left = input.remaining;
+                dec
+            }
+            None => self.r.as_mut(),
+        };
+        let drained = io::copy(&mut (&mut *r).take(remaining), &mut io::sink()).map_err(damaged)?;
+        // Only a capped reader must reject one more byte of unrequested output.
+        if capped && drained == remaining && io::copy(&mut r.take(1), &mut io::sink()).map_err(damaged)? != 0 {
+            return Err(FormatError::TooBig);
+        }
+        Ok(())
     }
 
     /// The entry at `offset`, `len` bytes long (`None`: the data ends before it does).
     fn entry(&mut self, offset: u64, len: u64) -> Result<Option<Vec<u8>>, FormatError> {
-        if offset < self.pos {
-            // Entries out of order or overlapping (only hand-made files): unpack again from the
-            // start.
-            let mut dec = GzDecoder::new(self.file.reader(0));
-            let skipped = io::copy(&mut (&mut dec).take(self.at.min(self.left.saturating_add(1))), &mut io::sink()).map_err(damaged)?;
-            self.spend(skipped)?;
-            if skipped < self.at {
-                return Ok(None);
-            }
-            self.r = Box::new(dec);
-            self.pos = 0;
+        if offset < self.pos && !self.restart(offset)? {
+            return Ok(None);
         }
         let gap = offset - self.pos;
         if self.skip(gap)? < gap {
@@ -534,22 +613,23 @@ impl Stream<'_> {
         }
         let mut bytes = Vec::new();
         let n = usize::try_from(len).map_err(|_| FormatError::TooBig)?;
-        // The length is the file's word: reserve up to a bound, and more as that much data is there.
-        bytes.try_reserve_exact(n.min(RESERVE_MAX)).map_err(|_| FormatError::TooBig)?;
-        let most = len.min(self.left.saturating_add(1));
-        let mut got = (&mut self.r).take(most.min(RESERVE_MAX as u64)).read_to_end(&mut bytes).map_err(damaged)? as u64;
-        while (RESERVE_MAX as u64..most).contains(&got) {
-            // As much again as is there, and never past the length.
-            let more = got.min(most - got);
-            usize::try_from(more).ok().and_then(|more| bytes.try_reserve_exact(more).ok()).ok_or(SourceError::Memory)?;
-            let read = (&mut self.r).take(more).read_to_end(&mut bytes).map_err(damaged)? as u64;
-            got += read;
-            if read < more {
-                break;
+        let most = n.min(usize::try_from(self.left.saturating_add(1)).unwrap_or(usize::MAX));
+        let first = most.min(RESERVE_MAX);
+        bytes.try_reserve_exact(first).map_err(|_| FormatError::TooBig)?;
+        let got = self.read_with(most as u64, |r| {
+            let mut got = (&mut *r).take(first as u64).read_to_end(&mut bytes)?;
+            while (RESERVE_MAX..most).contains(&got) {
+                let more = got.min(most - got);
+                bytes.try_reserve_exact(more).map_err(|_| io::Error::other(SourceError::Memory))?;
+                let read = (&mut *r).take(more as u64).read_to_end(&mut bytes)?;
+                got += read;
+                if read < more {
+                    break;
+                }
             }
-        }
-        self.spend(got)?;
-        self.pos += got;
+            Ok(got as u64)
+        })?;
+        self.pos = self.pos.checked_add(got).ok_or(FormatError::TooBig)?;
         Ok((got == len).then_some(bytes))
     }
 }
@@ -607,12 +687,75 @@ mod tests {
         // entries larger than the cap together, or data that goes on past the cap after the
         // entries, are refused.
         let capped = |cap: u64| Unpacked::within_capped(&file, 64, MAX_UNPACKED, cap).unwrap();
+        let mut body = b"{}".to_vec();
+        body.extend(crate::BLOB_MAGIC);
+        body.extend([7u8; 128]);
+        let replayed = gzip(&body);
+        let read = |file: &[u8]| Unpacked::within_capped(file, 64, MAX_UNPACKED, 128).and_then(|u| u.entries(&[[1, 2], [2, 1], [127, 1]]));
+        assert!(read(&replayed).is_ok());
+        body.push(7);
+        assert!(matches!(read(&gzip(&body)), Err(FormatError::TooBig)));
+        let mut damaged = replayed;
+        let trailer = damaged.len() - 8;
+        damaged[trailer] ^= 1;
+        assert!(matches!(read(&damaged), Err(FormatError::NotVectorcraft(_))));
         assert_eq!(capped(4096).entries(&[[0, 16]]).unwrap(), vec![Some(Arc::new(tail[..16].to_vec()))]);
         assert!(matches!(capped(4095).entries(&[[0, 16]]), Err(FormatError::TooBig)));
         assert!(matches!(capped(4095).entries(&[[4095, 1]]), Err(FormatError::TooBig)));
         assert!(matches!(capped(16).entries(&[[4000, 1]]), Err(FormatError::TooBig)));
         assert!(matches!(capped(16).entries(&[[0, 17]]), Err(FormatError::TooBig)));
         assert_eq!(Unpacked::new(&file).unwrap().entries(&[[4000, 1]]).unwrap(), vec![Some(Arc::new(vec![tail[4000]]))]);
+    }
+
+    /// Entries that start the stream again each read the compressed bytes before them again, which
+    /// count against the work budget though they unpack to little: a prefix of empty stored blocks
+    /// costs its compressed length on every restart.
+    #[test]
+    fn restarting_the_stream_is_charged_for_the_compressed_bytes_it_reads() {
+        let stored = |data: &[u8], last: bool| {
+            let n = u16::try_from(data.len()).unwrap();
+            let mut block = vec![u8::from(last), n as u8, (n >> 8) as u8, !n as u8, (!n >> 8) as u8];
+            block.extend(data);
+            block
+        };
+        let mut body = b"{}".to_vec();
+        body.extend(crate::BLOB_MAGIC);
+        let tail = [0u8, 7, 8];
+        let mut file = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+        // 4000 blocks of no data, 20,000 bytes that unpack to nothing.
+        for _ in 0..4000 {
+            file.extend(stored(&[], false));
+        }
+        file.extend(stored(&body, false));
+        file.extend(stored(&tail, true));
+        let all: Vec<u8> = body.iter().chain(&tail).copied().collect();
+        let mut crc = flate2::Crc::new();
+        crc.update(&all);
+        file.extend(crc.sum().to_le_bytes());
+        file.extend((all.len() as u32).to_le_bytes());
+        let read = |wanted: &[[u64; 2]], work: u64| {
+            let u = Unpacked::new(&file).unwrap();
+            assert!(matches!(u.tail, Tail::Stream { .. }), "read as a stream");
+            u.entries_within(wanted, work)
+        };
+        // An entry inside the one before it starts the stream over.
+        // Leave a one-byte gap so the three bytes copied fit within the three bytes visited.
+        let wanted = [[1, 2], [2, 1]];
+        assert_eq!(read(&wanted, 1 << 20).unwrap(), vec![Some(Arc::new(vec![7, 8])), Some(Arc::new(vec![8]))]);
+        assert!(matches!(read(&wanted, 8000), Err(FormatError::TooBig)));
+
+        // Empty blocks after the first replayed byte also count, whether in a gap or an entry.
+        let mut after = file[..10].to_vec();
+        after.extend(stored(&[1], false));
+        for _ in 0..4000 {
+            after.extend(stored(&[], false));
+        }
+        after.extend(stored(&[2], true));
+        for gap in [0, 1] {
+            let mut stream = Stream { r: Box::new(io::empty()), replay: None, pos: 3, file: Source::Borrowed(&after), at: 0, left: 8000 };
+            assert_eq!(stream.entry(0, 1).unwrap(), Some(vec![1]));
+            assert!(matches!(stream.entry(1 + gap, 1), Err(FormatError::TooBig)));
+        }
     }
 
     /// #3587: a compressed file's JSON is capped wherever the cap runs, so a small gzip that
