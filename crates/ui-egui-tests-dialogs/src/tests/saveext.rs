@@ -191,7 +191,10 @@ fn a_name_given_its_extension_that_another_open_document_has_asks_for_another_na
 fn a_clients_save_as_to_the_file_of_another_open_document_fails() {
     let (mut app, _picker, dir, other) = beside_another_open("open-elsewhere-client");
     let (before, was) = (std::fs::read(&other).unwrap(), files(&app));
+    // As the control channel runs a client's request.
+    app.ui.answering_control = true;
     let r = crate::testing::control_reply(&mut app, "engine.execute", json!({"command": "file.saveAs", "params": {"path": other}}));
+    app.ui.answering_control = false;
     assert_eq!(r["ok"], false, "{r}");
     assert!(r["error"].to_string().contains("open in another document"), "{r}");
     assert!(!app.any_dialog_open());
