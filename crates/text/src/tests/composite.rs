@@ -612,6 +612,40 @@ fn drawn_fonts_leave_out_line_breaks() {
     assert_eq!(drawn_families(&db, &accent), [["JetBrains Mono", "Source Sans 3"]]);
 }
 
+/// A list marker and a tab leader draw glyphs at a tab, so the part that the tab falls in counts for
+/// them, in outlined and in live type. A tab without either still counts for nothing.
+#[test]
+fn fonts_of_markers_and_tab_leaders_count_in_type_of_tabs_alone() {
+    use vectorcraft_doc::text::{NumberStyle, ParaList, TabAlign, TabStop};
+
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Tabs"));
+    let plain = TextObject::point(Point::ZERO, "\t", style("Tabs", 20.0));
+    let mut listed = plain.clone();
+    listed.para.list = Some(ParaList::numbered(NumberStyle::Arabic));
+    let mut led = plain.clone();
+    led.para.tabs = vec![TabStop { position: 100.0, align: TabAlign::Left, leader: ".".into(), align_on: '.' }];
+
+    let lay = layout(&db, &listed);
+    let marker = lay.glyphs[lay.markers.first().expect("a list marker").glyphs.start].font_id;
+    assert_eq!(marker, face_id(&db, "JetBrains Mono"), "CONTROL: the marker takes the part of the tab");
+    let lay = layout(&db, &led);
+    let tab = lay.glyphs.first().expect("the tab");
+    assert!(!tab.outline.elements().is_empty(), "CONTROL: the leader is drawn");
+    assert_eq!(tab.font_id, face_id(&db, "JetBrains Mono"), "CONTROL: the leader takes the part of the tab");
+
+    let roman = BTreeSet::from([("JetBrains Mono".to_string(), "Regular".to_string())]);
+    for (what, t, expected) in [("plain", &plain, BTreeSet::new()), ("listed", &listed, roman.clone()), ("led", &led, roman)] {
+        assert_eq!(db.drawn_fonts(t, &layout(&db, t)), std::slice::from_ref(&expected), "{what}");
+        let mut written = WrittenType::default();
+        written.note_live(&db, t, &|_| false);
+        assert_eq!(written.live_fonts, expected, "{what}");
+        let mut carried = WrittenType::default();
+        carried.note_live(&db, t, &|_| true);
+        assert_eq!(carried.live_fonts, BTreeSet::new(), "{what}: the document carries the font");
+    }
+}
+
 /// Type of a placed file counts the parts of that file's composite font, also when the document has
 /// another of the same name.
 #[test]
