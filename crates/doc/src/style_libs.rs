@@ -409,10 +409,12 @@ fn solid(h: &str) -> Paint {
     Paint::solid(hex(h))
 }
 
+/// A solid fill of the hex color `h`.
 pub(crate) fn fill(h: &str) -> FillLayer {
     FillLayer::new(solid(h))
 }
 
+/// A solid stroke of the hex color `h`, `width` points wide.
 pub(crate) fn stroke(h: &str, width: f64) -> StrokeLayer {
     StrokeLayer::new(solid(h), width)
 }

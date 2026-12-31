@@ -6,15 +6,20 @@ use super::tests_paint::{image, space};
 use crate::{RasterFx, effect_catalog, raster_effects};
 
 /// The filters that turn a square or a circle of one light blue wholly black or white with their
-/// defaults, and why. The built-in graphic styles use none of them on a flat fill.
-const BLACK_OR_WHITE: [(&str, &str); 7] = [
-    ("artistic.fresco", "a tone that fills most of the object is among its darkest fifth"),
-    ("artistic.watercolor", "the clear part of the bounds is white, so the only tone is the darkest"),
-    ("sketch.charcoal", "a flat area is bare paper"),
-    ("sketch.photocopy", "only edges are drawn"),
-    ("sketch.stamp", "a tone lighter than the balance is paper"),
-    ("sketch.tornEdges", "a tone lighter than the balance is paper"),
-    ("stylize.glowingEdges", "only edges are drawn, on black"),
+/// defaults: the shape, the color it gets, and why.
+const BLACK_OR_WHITE: [(&str, &str, &str, &str); 12] = [
+    ("artistic.fresco", "square", "black", "a tone that fills most of the object is among its darkest fifth"),
+    ("artistic.fresco", "circle", "black", "a tone that fills most of the object is among its darkest fifth"),
+    ("artistic.watercolor", "circle", "black", "the clear part of the bounds is white, so the only tone is the darkest"),
+    ("sketch.charcoal", "square", "white", "a flat area is bare paper"),
+    ("sketch.charcoal", "circle", "white", "a flat area is bare paper"),
+    ("sketch.photocopy", "square", "white", "only edges are drawn"),
+    ("sketch.stamp", "square", "white", "a tone lighter than the balance is paper"),
+    ("sketch.stamp", "circle", "white", "a tone lighter than the balance is paper"),
+    ("sketch.tornEdges", "square", "white", "a tone lighter than the balance is paper"),
+    ("sketch.tornEdges", "circle", "white", "a tone lighter than the balance is paper"),
+    ("stylize.glowingEdges", "square", "black", "only edges are drawn, on black"),
+    ("stylize.glowingEdges", "circle", "black", "only edges are drawn, on black"),
 ];
 
 #[test]
@@ -26,20 +31,26 @@ fn few_filters_turn_a_shape_of_one_color_black_or_white() {
         let [x, y] = [x, y].map(|v| v as f64 + 0.5 - 40.0);
         if x.hypot(y) <= 40.0 { color } else { [0; 4] }
     });
-    // Is all that `src` covers of one color, black or white, once `id` is applied?
-    let blank = |id: &str, params: &serde_json::Value, src: &[u8]| {
-        let effect = Effect { id: id.into(), params: params.clone(), visible: true };
+    let mut found = vec![];
+    for info in effect_catalog().iter().filter(|e| e.raster) {
+        let effect = Effect { id: info.id.into(), params: info.defaults.clone(), visible: true };
         let effects = raster_effects(&[effect]);
-        let Some(RasterFx::Pixel(filter)) = effects.first() else { return false };
-        let mut out = src.to_vec();
-        filter.apply(&mut out, side, side, &space(side, side));
-        let (out, src) = (out.as_chunks::<4>().0, src.as_chunks::<4>().0);
-        let covered: Vec<[u8; 3]> = out.iter().zip(src).filter(|(_, s)| s[3] == 255).map(|(&[r, g, b, _], _)| [r, g, b]).collect();
-        assert!(covered.len() > 4000, "{id}: {} covered pixels", covered.len());
-        [[0; 3], [255; 3]].iter().any(|end| covered.iter().all(|c| c == end))
-    };
-    let mut found: Vec<&str> =
-        effect_catalog().iter().filter(|e| e.raster && [&square, &circle].iter().any(|src| blank(e.id, &e.defaults, src))).map(|e| e.id).collect();
-    found.sort_unstable();
-    assert_eq!(found, BLACK_OR_WHITE.map(|(id, _)| id));
+        let Some(RasterFx::Pixel(filter)) = effects.first() else { continue };
+        for (shape, src) in [("square", &square), ("circle", &circle)] {
+            let mut out = src.clone();
+            filter.apply(&mut out, side, side, &space(side, side));
+            // The colors of the pixels inside the shape that are still drawn.
+            let pixels = out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0);
+            let drawn: Vec<[u8; 3]> = pixels.filter(|(o, s)| s[3] == 255 && o[3] > 0).map(|(&[r, g, b, _], _)| [r, g, b]).collect();
+            assert!(drawn.len() > 2000, "{} on the {shape}: {} pixels are drawn", info.id, drawn.len());
+            for (name, end) in [("black", [0; 3]), ("white", [255; 3])] {
+                // A few pixels at the edge can have another color.
+                if drawn.iter().filter(|c| **c == end).count() * 10 >= drawn.len() * 9 {
+                    found.push((info.id, shape, name));
+                }
+            }
+        }
+    }
+    found.sort_by_key(|(id, ..)| *id);
+    assert_eq!(found, BLACK_OR_WHITE.map(|(id, shape, name, _)| (id, shape, name)));
 }

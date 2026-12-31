@@ -1,6 +1,6 @@
-//! Art with the built-in painted styles of VectorCraft 0.27 and earlier. Their filters draw a shape
-//! of one color differently since 0.28: Watercolor and Ink Outlines turned such art black, Charcoal
-//! turned it white and the others left it flat. An appearance that is exactly one of those looks
+//! Art with the built-in painted styles of VectorCraft 0.27 and earlier. Since 0.28 the filters of
+//! those styles, with the settings they had, leave a flat shape black, white or without a texture.
+//! An appearance that is exactly one of those looks
 //! takes the look of the style of that name today when its document opens
 //! ([`Document::migrate_painted_styles`]) or its graphic style library file (`.vcstyles`, before
 //! version 3) is read ([`crate::style_libs::read`]). Any other appearance stays as it is, a painted
@@ -111,14 +111,19 @@ fn update_tree(n: &mut Arc<Node>, take: &dyn Fn() -> bool) {
 }
 
 /// [`update`] the looks in JSON `v` (brush definitions): those of objects, type paths and Shaper
-/// edits are the JSON objects with `items` and `effects`.
+/// edits are the JSON objects with `items` and `effects`. Their other members are kept.
 fn update_brushes(v: &mut Value, take: &dyn Fn() -> bool) {
     let is_look = v.get("items").is_some() && v.get("effects").is_some();
     let now = if is_look { Appearance::deserialize(&*v).ok().and_then(|a| today(&a)) } else { None };
-    if let Some(now) = now.filter(|_| take()).and_then(|now| serde_json::to_value(&**now).ok()) {
-        *v = now;
-        return;
+    let now = now.filter(|_| take()).and_then(|now| serde_json::to_value(&**now).ok());
+    match (v, now) {
+        (Value::Object(look), Some(Value::Object(now))) => look.extend(now),
+        (v, _) => update_members(v, take),
     }
+}
+
+/// [`update_brushes`] the members of `v`.
+fn update_members(v: &mut Value, take: &dyn Fn() -> bool) {
     match v {
         Value::Object(m) => m.values_mut().for_each(|v| update_brushes(v, take)),
         Value::Array(a) => a.iter_mut().for_each(|v| update_brushes(v, take)),
@@ -211,6 +216,61 @@ mod tests {
         }
     }
 
+    /// Shaper edits, type paths, symbols, graph designs and the pattern that Cancel puts back.
+    #[test]
+    fn earlier_painted_styles_change_in_edits_type_paths_and_definitions() {
+        use crate::shaper::{FaceEdit, FaceSelector, ShaperSpec};
+        let (before, now) = &LOOKS[0];
+        let mut d = Document::new(100.0, 100.0);
+        d.version = 3;
+        let face = FaceEdit {
+            selector: FaceSelector { sources: vec![0], anchor: craft_geom::Point::ZERO },
+            erase: false,
+            erase_edges: false,
+            paint_source: None,
+            merge: None,
+            paint: Some(before.clone()),
+        };
+        let mut shaper = Node::group(d.alloc_id(), vec![]);
+        shaper.extras_mut().shaper = Some(Box::new(ShaperSpec { faces: vec![face], edges: vec![] }));
+        let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "a", crate::CharStyle::default());
+        text.type_path_paint = Some(Box::new(before.clone()));
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, shaper).unwrap();
+        d.insert(Some(l), 1, text).unwrap();
+        let art = |id| Arc::new(square(id, before.clone()));
+        d.symbols.push(crate::Symbol { name: "Mark".into(), art: art(900), dynamic: false });
+        d.graph_designs.push(crate::GraphDesign { name: "Bar".into(), art: art(901) });
+        let original = PatternDef::new("Tile", vec![art(902)]);
+        d.pattern_edit = Some(crate::PatternEdit { pattern: "Tile".into(), layer: l, original: Some(original) });
+        d.migrate_painted_styles(|| Some(EARLIER.into()));
+        let children = d.layers[0].children().unwrap();
+        let NodeKind::Text(text) = &children[1].kind else { panic!("the second object is text") };
+        let original = d.pattern_edit.as_ref().and_then(|e| e.original.as_ref()).unwrap();
+        let got = [
+            children[0].extras().shaper.as_ref().unwrap().faces[0].paint.as_ref().unwrap(),
+            text.type_path_paint.as_deref().unwrap(),
+            &*d.symbols.last().unwrap().art.appearance,
+            &*d.graph_designs.last().unwrap().art.appearance,
+            &*original.art[0].appearance,
+        ];
+        assert_eq!(got, [&**now; 5]);
+    }
+
+    /// A brush keeps the members this version does not read, and a look it cannot read.
+    #[test]
+    fn a_brush_keeps_its_other_members() {
+        let (before, now) = &LOOKS[0];
+        let mut look = serde_json::to_value(before).unwrap();
+        look["later"] = json!(1);
+        let broken = json!({"items": 5, "effects": []});
+        let mut brush = json!({"typePath": look, "appearance": broken});
+        update_brushes(&mut brush, &|| true);
+        assert_eq!((&brush["typePath"]["later"], &brush["appearance"]), (&json!(1), &broken));
+        assert_eq!(Appearance::deserialize(&brush["typePath"]).unwrap(), **now);
+    }
+
     #[test]
     fn painted_styles_stay_in_a_document_a_later_app_saved() {
         let (before, _) = &LOOKS[0];
@@ -220,6 +280,7 @@ mod tests {
         d.version = FULL_AMOUNT_SINCE;
         d.migrate_painted_styles(|| Some(EARLIER.into()));
         assert_eq!(looks(&d), all(before), "a document of version 4");
+        d.migrate_painted_styles(|| panic!("the app is not read for a document of version 4"));
         // A file that names no app is from an earlier one.
         d.version = 1;
         d.migrate_painted_styles(|| None);
