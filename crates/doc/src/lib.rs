@@ -178,7 +178,7 @@ pub use graph::{
     SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, TickLength, ValueAxisSide, default_gray, default_series_color,
 };
 pub use hit::{Hit, HitKind};
-pub use links::{LinkInfo, PlacementOptions};
+pub use links::{LinkInfo, LinkedPixels, PlacementOptions};
 pub use live::{
     BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSplit, EnvelopeKind,
     GradientMesh, MeshPoint,

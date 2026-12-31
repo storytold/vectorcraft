@@ -29,7 +29,7 @@ use vectorcraft_text::{FontDb, FontFace, FontWait, GlyphNeeds};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
-use super::imagepolicy::{ImageAnswer, ImageProfile, keep_policy_note};
+use super::imagepolicy::{ImageAnswer, ImageProfile, keep_policy_note, note_untagged};
 use super::losses::{LossySource, document_losses};
 use super::pdfimport::LoadOptions;
 use super::reader::{self, FileInput, Reader, Reading, Source as FileSource};
@@ -1669,12 +1669,30 @@ impl<'a> FileBytes<'a> {
         }
     }
 
-    /// The file read as a raster image.
+    /// The file read as a raster image, which tells whether its RGB numbers have a profile
+    /// ([`RasterImage::untagged`]).
     pub(crate) fn raster_image(self) -> Result<RasterImage> {
-        match self {
+        let bytes = self.bytes();
+        if super::pcraftread::is_pcraft(bytes) {
+            let (mut img, stores_rgb) = super::pcraftread::image_of(self.into())?;
+            note_untagged(&mut img, "pcraft", self.into(), Some(stores_rgb))?;
+            return Ok(img);
+        }
+        let mut img = match self {
             Self::Borrowed(bytes) => raster_image(bytes),
             Self::Shared(bytes) => raster_image_shared(bytes),
-        }
+        }?;
+        let format = detect("", bytes).map_or("", |format| format.id);
+        let stores_rgb = match format {
+            "tiff" => Some(vectorcraft_doc::cmyk::tiff_is_rgb(bytes)),
+            "psd" | "psb" => Some(psdread::untagged_rgb(bytes)),
+            // A Targa file has no signature. Its palette counts as RGB.
+            "" if super::tgaread::is_targa(bytes) => Some(!super::tgaread::is_gray(bytes)),
+            "" => Some(!super::freehand::is_gray(bytes)),
+            _ => None,
+        };
+        note_untagged(&mut img, format, self.into(), stores_rgb)?;
+        Ok(img)
     }
 
     /// The file to read so that what holds it doesn't hold much spare room: a shared buffer with more
@@ -1951,9 +1969,13 @@ fn reading_to_place<T>(name: &str, options: &LoadOptions, read: impl FnOnce(&Rea
 }
 
 /// The image of the raster image file `name` (`source`) for File › Place, read by the reader of `format`
-/// that File › Open uses.
+/// that File › Open uses. It tells whether its RGB numbers have a profile ([`RasterImage::untagged`]).
 pub(crate) fn image_to_place(name: &str, format: &Format, source: FileSource<'_>, options: &LoadOptions) -> Result<RasterImage> {
-    reading_to_place(name, options, |reading| image_of(format, source, reading))
+    reading_to_place(name, options, |reading| {
+        let mut img = image_of(format, source, reading)?;
+        note_untagged(&mut img, format.id, source, reading.stores_rgb.get())?;
+        Ok(img)
+    })
 }
 
 /// The parts of the file `name` (`source`) of `format` that File › Place of its page `page` (1-based) reads,

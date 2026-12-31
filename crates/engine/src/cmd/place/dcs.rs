@@ -159,6 +159,7 @@ pub(crate) fn read(bytes: &[u8], path: Option<&str>) -> Result<DcsArt> {
         clip,
         note: None,
         icc_left_out: false,
+        untagged: false,
         embedded_profile: None,
         gray: false,
     };
