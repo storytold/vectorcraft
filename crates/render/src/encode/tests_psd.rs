@@ -1234,8 +1234,10 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, NodeKind, PlacedDocument, Symbol, placed_document};
 
-    /// A 100 × 60 file with `art`, placed over the page.
+    /// A 100 × 60 file with `art`, placed over the page. The file holds the images that `b` holds so far.
     fn placed(b: &mut DocBuilder, key: &str, art: Node) -> Node {
+        let mut file = Document::new(100.0, 60.0);
+        file.images = b.doc.images.clone();
         let p = PlacedDocument {
             link: LinkInfo::new("/art/card.vectorcraft"),
             key: key.into(),
@@ -1247,7 +1249,7 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
             placement: Default::default(),
         };
         let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
-        placed_document::prime(&p, blob.bytes.clone(), (Document::new(100.0, 60.0), art, Rect::new(0.0, 0.0, 100.0, 60.0)));
+        placed_document::prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 100.0, 60.0)));
         b.doc.images.insert(key.into(), blob);
         Node::new(b.alloc(), NodeKind::PlacedDocument(Box::new(p)))
     }
@@ -1294,7 +1296,7 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
     });
     assert!(export_lost(&unpainted, PsdOptions::default()).1.is_empty(), "a stroke of None draws no brush art");
     let preview = first_artboard_png(&doc(), 32).unwrap().unwrap();
-    for in_brush in [false, true] {
+    for how in ["on the page", "in a brush", "in another file", "in another file in a brush"] {
         let build = |missing: bool| {
             shaded(|b| {
                 let art = multiply(grey(b, "Shade"));
@@ -1310,13 +1312,16 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
                     b.doc.images.insert(p.key.clone(), blob);
                     n = Node::new(b.alloc(), NodeKind::PlacedDocument(p));
                 }
-                let n = if in_brush { brushed(b, n, black.clone()) } else { n };
+                if how.starts_with("in another file") {
+                    n = placed(b, &format!("psd-blending around, {how}, missing {missing}"), n);
+                }
+                let n = if how.ends_with("in a brush") { brushed(b, n, black.clone()) } else { n };
                 b.add(n);
             })
         };
         let lost = |missing: bool| export_lost(&build(missing), PsdOptions::default()).1;
-        assert_eq!(lost(false), ["Shading"], "a file that is read, in a brush: {in_brush}");
-        assert!(lost(true).is_empty(), "a file that is not read draws no blend mode, in a brush: {in_brush}");
+        assert_eq!(lost(false), ["Shading"], "a file that is read, {how}");
+        assert!(lost(true).is_empty(), "a file that is not read draws no blend mode, {how}");
     }
 }
 
