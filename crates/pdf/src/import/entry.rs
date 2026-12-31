@@ -1127,6 +1127,8 @@ fn read_pages(
     if only_text && !art_boxes {
         return Err(PdfError::PlaceholderOnly);
     }
+    // The first id after the pages' own objects.
+    let art_end = vectorcraft_doc::NodeId(b.next);
     // The groups' layers stack as the pages mark them (the art outside them stays where it was
     // drawn): a group that first paints on a later page doesn't go on top of the others. Art that
     // overlaps keeps the order the pages paint it in, where some order of the layers does that.
@@ -1239,6 +1241,7 @@ fn read_pages(
         user_unit,
         srgb_but,
         apart,
+        art_pages: crate::ArtPages::new(b.pages.starts, art_end),
     })))
 }
 
