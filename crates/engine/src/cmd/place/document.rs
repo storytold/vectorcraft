@@ -27,7 +27,7 @@ use vectorcraft_color::cms::{self, Intent, ProfileKind};
 use vectorcraft_doc::links::{hash_bytes, hash_reader};
 use vectorcraft_doc::placed_document::{
     MAX_DEPTH, MAX_PLACED_READS, PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, caller_number, full_bytes, full_bytes_cached, key_for, link_folder,
-    read, read_cached_file, reads_revision, saved_preview, unread_links,
+    read, read_cached_same_file, reads_revision, saved_preview, unread_links,
 };
 use vectorcraft_doc::source::{Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
@@ -1330,7 +1330,10 @@ fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeMap<(String, Stri
             return true;
         }
         seen.insert(file, depth);
-        let inner = || self::read(&p, &full_bytes(&p, read.doc.images.get(&p.key)?)?);
+        let inner = || {
+            let bytes = full_bytes(&p, read.doc.images.get(&p.key)?)?;
+            read_cached_same_file(&p, &bytes).or_else(|| self::read(&p, &bytes))
+        };
         seen.len() <= MAX_PLACED_READS && inner().is_some_and(|inner| is_whole(&inner, depth + 1, seen))
     })
 }
@@ -1368,7 +1371,7 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
     // Kept for when the file can't be read again whole.
     let mut last = None;
     if let Some((read, placed_reads, preview)) = remembered {
-        let kept = cms::with_active(cms.clone(), || read_cached_file(p, bytes.as_ref()?));
+        let kept = cms::with_active(cms.clone(), || read_cached_same_file(p, bytes.as_ref()?));
         if placed_reads == reads_revision() && kept.as_ref().is_some_and(|kept| read.ptr_eq(&Arc::downgrade(kept))) {
             note_preview_colors(&p.key, &preview, cms);
             return Some(preview);
@@ -1379,7 +1382,9 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
     }
     let made_again = bytes.and_then(|bytes| {
         cms::with_active(cms.clone(), || {
-            let read = read(p, &bytes).filter(|read| is_whole(read, 0, &mut BTreeMap::new()))?;
+            let whole = |read: &Arc<ReadDocument>| is_whole(read, 0, &mut BTreeMap::new());
+            // The read kept for another buffer of the same bytes is the one that the canvas draws.
+            let read = read_cached_same_file(p, &bytes).filter(whole).or_else(|| read(p, &bytes).filter(whole))?;
             // The files placed in it are read now.
             let placed_reads = reads_revision();
             let failed = vectorcraft_render::decode_failures();
@@ -2398,7 +2403,7 @@ fn expand_copies(
     let mut fits = BTreeSet::new();
     for (id, at, clip) in copies {
         vectorcraft_doc::cancel::check()?;
-        let (children, threads) = super::copies(d, &nodes, &src.text_threads);
+        let (children, threads) = super::copies(d, &src, &nodes, &src.text_threads);
         let mut art: Vec<Node> = children.into_iter().map(Arc::unwrap_or_clone).collect();
         fitted.show(at, &mut art);
         let mut children: Vec<Arc<Node>> = art.into_iter().map(Arc::new).collect();
@@ -2670,6 +2675,20 @@ mod tests {
         let blue = now();
         assert_ne!(blue, red, "the preview shows the new art of the placed file");
         assert_eq!(now(), blue);
+    }
+
+    /// Two buffers of the same file produce identical preview bytes from its held read.
+    #[test]
+    fn a_file_in_a_second_buffer_has_the_preview_of_its_read() {
+        let (first, second) = (file("preview-two-buffers"), file("preview-two-buffers"));
+        assert!(!Arc::ptr_eq(&first.1.bytes, &second.1.bytes));
+        let _kept = prime_file(&first, &[], Color::rgb(1.0, 0.0, 0.0));
+        let cms = vectorcraft_color::cms::active();
+        let of = |blob: &ImageBlob| super::current_preview(&placement(&first.0), blob, &cms);
+        let made = of(&second.1).expect("a preview of the read");
+        for blob in [&first.1, &second.1] {
+            assert_eq!(of(blob).as_deref(), Some(made.as_ref()), "both buffers show the same preview");
+        }
     }
 
     /// A search for a file among more equal files than it looks through says that it reached its limit.
