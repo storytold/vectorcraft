@@ -7095,6 +7095,10 @@ mod tests {
         params[vectorcraft_effects::STROKE_BOUNDS] = 1.into();
         assert!(writer.object_style(&stroked, &path).is_some());
         assert!(writer.object_style(&plain, &path).is_none());
+        // Without a drawn look, as before a pattern is defined, the style reads whether or not the switch is on.
+        let (appearance, outline) = placed_appearance(&stroked, &path, &writer.gradients, &doc).unwrap();
+        let on = PaintOn::Object(outline.as_ref().map(|p| (p, object_rule(&path))));
+        assert!(writer.reads_without_patterns(&path, &appearance, on));
     }
 
     /// A path with a Warp that the object limit leaves out gives back what it took of the page: the

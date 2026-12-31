@@ -603,6 +603,30 @@ mod unchanged_tests {
 
     include!("../tests/support/dialogs/three_d/unchanged_tests.rs");
 
+    /// The dialog opens with the numbers and switches that the effect draws with, whichever way a file stores
+    /// them, and leaves the stored values as they are.
+    #[test]
+    fn the_three_d_dialog_opens_with_the_values_that_the_effect_draws_with() {
+        let effect = vectorcraft_effects::EXTRUDE;
+        for (depth, cap) in [(json!(30.0), json!(false)), (json!("30 pt"), json!(0))] {
+            let h = existing_effect(effect);
+            let node = h.app().session.active().unwrap().selection.objects[0];
+            {
+                let mut app = h.app();
+                let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+                let stored = &mut doc.node_mut(node).unwrap().appearance.effects[0].params;
+                stored["depth"] = depth.clone();
+                stored["cap"] = cap.clone();
+            }
+            h.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+            let fields = h.fields();
+            assert_eq!((fields.number("depth"), fields.bool("cap")), (Some(30.0), Some(false)), "{depth} {cap}");
+            let app = h.app();
+            let stored = &app.session.active().unwrap().doc.node(node).unwrap().appearance.effects[0].params;
+            assert_eq!((&stored["depth"], &stored["cap"]), (&depth, &cap));
+        }
+    }
+
     #[test]
     fn refused_three_d_preview_confirmation_retries_the_same_draft() {
         let effect = vectorcraft_effects::CLASSIC_EXTRUDE;
