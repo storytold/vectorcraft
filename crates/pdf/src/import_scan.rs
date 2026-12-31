@@ -598,6 +598,13 @@ struct TilingPaint<'p> {
     external: bool,
 }
 
+impl TilingPaint<'_> {
+    /// Whether no tiling pattern is selected, neither one of the file nor one with external data.
+    fn is_empty(&self) -> bool {
+        self.stream.is_none() && !self.external
+    }
+}
+
 #[derive(Clone, Default)]
 struct ImageState<'p> {
     font: Option<u128>,
@@ -2608,7 +2615,7 @@ impl<'p> Walker<'_, 'p> {
         // Type 3 glyphs ignore clipping-only mode and still draw. Invisible text
         // draws neither the glyph procedure nor its current mask.
         if state.text_mode == 3
-            || (state.font.is_none() && (state.text_mode == 7 || (state.mask.is_none() && state.tiling.iter().all(Option::is_none))))
+            || (state.font.is_none() && (state.text_mode == 7 || (state.mask.is_none() && state.tiling.iter().all(TilingPaint::is_empty))))
         {
             return;
         }
