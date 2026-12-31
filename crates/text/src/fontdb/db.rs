@@ -585,9 +585,7 @@ impl FontDb {
             // either is cleared or sees the new count ([`FontDb::load_family_for_style`] checks it
             // under the record's lock, taking `sys` inside it, so `sys` is released first here).
             {
-                let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-                sys.scans = sys.scans.wrapping_add(1);
-                sys.misses.clear();
+                self.sys.lock().unwrap_or_else(|e| e.into_inner()).forget_misses();
             }
             self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -613,7 +611,8 @@ impl FontDb {
     /// found (native only). Font data is loaded when a cataloged family is first resolved. Faces
     /// loaded from files the scan no longer finds, and from files written again since they were
     /// read (another size or modification time), are dropped; the next lookup loads the file as it
-    /// is now. Returns the number of installed faces cataloged.
+    /// is now. All cached file coverage is cleared because a replacement may have the same stamp.
+    /// Returns the number of installed faces cataloged.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_system_fonts(&self) -> usize {
         // The first scan waits for nothing: a guard is made only for a database already cataloged.
@@ -656,8 +655,8 @@ impl FontDb {
         // A font installed since may cover the characters no font did: they are looked for again.
         {
             let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-            sys.scans = sys.scans.wrapping_add(1);
-            sys.misses.clear();
+            sys.forget_misses();
+            sys.coverage.clear();
             sys.file_searches = 0;
             sys.shaping_searches = 0;
         }

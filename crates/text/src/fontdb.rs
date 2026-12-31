@@ -27,12 +27,15 @@ mod db;
 mod dirs;
 mod document;
 mod face;
+#[cfg(not(target_arch = "wasm32"))]
+mod file_coverage;
 mod glyph_pen;
 mod gsub;
 mod host;
 mod installed;
 mod kern_order;
 mod lookup;
+mod mark_sets;
 mod names;
 mod opened;
 mod scan;
