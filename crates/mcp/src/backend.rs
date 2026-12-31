@@ -78,7 +78,7 @@ enum Limit {
 }
 
 /// How to start an app that a client with folders may use.
-const START: &str =
+pub(crate) const START: &str =
     "start it with `vectorcraft --control <port> --automation-read-root <dir> --automation-write-root <dir>` and folders inside those given to `mcp`";
 /// How to start an app that a client without folders may use.
 const START_ANY_FILE: &str =

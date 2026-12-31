@@ -946,10 +946,7 @@ fn a_remote_app_needs_folders_inside_the_commands() {
         (None, "didn't say which folders"),
     ] {
         let refused = connect(folders.clone()).map(drop);
-        assert!(
-            refused.as_ref().is_err_and(|e| e.contains(why) && e.contains("--automation-read-root <dir> --automation-write-root <dir>")),
-            "{folders:?}: {refused:?}"
-        );
+        assert!(refused.as_ref().is_err_and(|e| e.contains(why) && e.contains(crate::backend::START)), "{folders:?}: {refused:?}");
     }
 }
 
