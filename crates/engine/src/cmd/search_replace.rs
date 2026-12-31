@@ -1027,7 +1027,8 @@ fn collect_candidates(s: &Session, query: &SearchQuery, cmd: &str) -> Result<Vec
             };
             if !query.include_locked_hidden {
                 walk_selectable(doc, iso, |n| {
-                    if is_art_node(n) && in_scope(n) {
+                    let locked_guide = guides_locked && matches!(n.kind, NodeKind::Path { guide: true, .. });
+                    if is_art_node(n) && !locked_guide && in_scope(n) {
                         out.push(n.id);
                     }
                     !matches!(n.kind, NodeKind::Compound { .. })
