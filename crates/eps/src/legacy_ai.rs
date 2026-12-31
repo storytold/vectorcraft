@@ -397,7 +397,12 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
     let omits_tile = |name: &str| hidden == HiddenObjects::Omit && !hidden_tiles.contains(name);
     // Hidden objects written for a hidden layer only do not keep an effect off the art that a visible layer
     // shows too.
-    let in_visible = Shown::by(doc, doc.layers.iter().filter(|l| omits(l)).collect(), true);
+    let mut in_visible = Shown::by(doc, doc.layers.iter().filter(|l| omits(l)).collect(), true);
+    if !in_hidden_tiles.is_empty() || !hidden_tiles.is_empty() {
+        let beyond = Shown::beyond_objects(doc, doc.layers.iter().filter(|l| omits(l)).map(|l| &**l).collect());
+        in_visible.symbols.extend(beyond.symbols);
+        in_visible.patterns.extend(beyond.patterns);
+    }
     let splits_symbol = |name: &str| omits_symbol(name) || in_visible.symbols.contains(name);
     let splits_tile = |name: &str| omits_tile(name) || in_visible.patterns.contains(name);
     for symbol in &mut prepared.symbols {
@@ -425,7 +430,7 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
             empty_hidden(layer, None);
         }
     }
-    empty_hidden_in_tiles(&mut prepared.patterns, &omits_tile, &boxes);
+    empty_unwritten_in_tiles(&mut prepared.patterns, &omits_tile, &boxes);
     let sketched = Sketched::split(doc, &mut prepared, &copies, &splits_symbol);
     let mut out = Prepared::default();
     for omit in [false, true] {
@@ -722,11 +727,11 @@ impl Shown {
 }
 
 /// Add the names of the patterns that paint `n` and the objects in it. `omit` as in [`Shown::by`],
-/// `root_shown`: `n` is drawn also when it is hidden. `in_blend`: `n` is in a blend, whose steps can show a
-/// fill or stroke that is not drawn itself ([`written_paints`]).
+/// `root_shown`: `n` is drawn also when it is hidden. `in_blend`: `n` is in a blend, whose steps can show an
+/// object, fill or stroke that is not drawn itself ([`written_paints`]).
 fn add_patterns<'a>(n: &'a Node, omit: bool, root_shown: bool, in_blend: bool, painted: &mut HashSet<&'a str>) {
     use vectorcraft_doc::swatches::{node_paints, override_paints};
-    if n.opacity <= 0.0 || (omit && !root_shown && !n.visible) {
+    if !in_blend && (n.opacity <= 0.0 || (omit && !root_shown && !n.visible)) {
         return;
     }
     let mut add = |p: &'a Paint| {
@@ -1905,16 +1910,20 @@ fn empty_hidden(n: &mut Arc<Node>, boxes: Option<&SymbolBoxes>) {
     }
 }
 
-/// Take the art out of the hidden objects in the tiles of the `patterns` whose names `omits` is true for
-/// ([`empty_hidden`]). `boxes` measure the instances in it: the box of a tile's art, which takes in the hidden
-/// objects, decides how many tiles a fill draws.
-fn empty_hidden_in_tiles(patterns: &mut [vectorcraft_doc::PatternDef], omits: &dyn Fn(&str) -> bool, boxes: &SymbolBoxes) {
+/// Take the art that is not written out of the tiles of `patterns` ([`without_unwritten_bakes`]), that of the
+/// hidden objects in those whose names `omits` is true for included ([`empty_hidden`]). `boxes` measure the
+/// instances in it: the box of a tile's art, which takes in the hidden objects, decides how many tiles a fill
+/// draws.
+fn empty_unwritten_in_tiles(patterns: &mut [vectorcraft_doc::PatternDef], omits: &dyn Fn(&str) -> bool, boxes: &SymbolBoxes) {
     for pattern in patterns {
-        if omits(&pattern.name) {
-            let mut art = Arc::new(Node::group(NodeId(0), std::mem::take(&mut pattern.art)));
-            empty_hidden(&mut art, Some(boxes));
-            pattern.art = Arc::make_mut(&mut art).children_mut().map(std::mem::take).unwrap_or_default();
+        let mut art = Arc::new(Node::group(NodeId(0), std::mem::take(&mut pattern.art)));
+        if let Some(left) = without_unwritten_bakes(&art, true, boxes) {
+            art = Arc::new(left);
         }
+        if omits(&pattern.name) {
+            empty_hidden(&mut art, Some(boxes));
+        }
+        pattern.art = Arc::make_mut(&mut art).children_mut().map(std::mem::take).unwrap_or_default();
     }
 }
 
@@ -1957,7 +1966,8 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool, live_til
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             // A clipping path is written as its outline. One without an outline hides the clipped art.
             let clip = n.clipping_path();
-            unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden, live_tiles))
+            let painted_clip = || clip.is_some_and(|clip| clip.opacity > 0.0 && written_paints(clip).any(live_paint));
+            (unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden, live_tiles)) || painted_clip())
                 && clip.is_none_or(|clip| vectorcraft_effects::clip_outline(clip).is_some())
         }
         NodeKind::Image(_) => n.is_distorted_image(),

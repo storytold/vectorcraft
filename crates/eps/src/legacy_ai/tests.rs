@@ -6654,6 +6654,72 @@ fn a_symbol_in_a_nested_tile_is_reported() {
     assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((60, 119)));
 }
 
+/// A symbol in the tile of a pattern that fills a clipping path counts as written, and one in a tile that no
+/// path is filled with does not.
+#[test]
+fn a_symbol_in_the_tile_of_a_clipping_path_counts_as_written() {
+    for painted in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let [mark, member] = [(); 2].map(|()| Arc::new(shape(&mut doc, square.clone(), red(), Paint::None)));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: mark });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        let mut clip = tiled(&mut doc, "Tile", instance);
+        if !painted {
+            clip.appearance.set_fill(Paint::None);
+        }
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), member], clip: true });
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        assert_eq!(writes_live_objects(&doc, HiddenObjects::Layer), painted);
+    }
+}
+
+/// The steps of a blend can show a key that is hidden or at 0% opacity, so the pattern of one counts as
+/// shown. In a group that of such an object does not.
+#[test]
+fn the_pattern_of_an_unseen_blend_key_counts_as_shown() {
+    for (in_blend, hidden) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let dot = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+        let mut key = tiled(&mut doc, "Tile", dot);
+        if hidden {
+            key.visible = false;
+        } else {
+            key.opacity = 0.0;
+        }
+        let last = shape(&mut doc, shapes::rectangle(Rect::new(150.0, 10.0, 170.0, 30.0)), red(), Paint::None);
+        let children = vec![Arc::new(key), Arc::new(last)];
+        let kind = if in_blend { NodeKind::Blend { children, spec: Box::default() } } else { NodeKind::Group { children, clip: false } };
+        let root = Arc::new(Node::new(doc.alloc_id(), kind));
+        let shown = Shown::by(&doc, vec![&root], true);
+        assert_eq!(shown.patterns.contains("Tile"), in_blend, "in a blend: {in_blend}, hidden: {hidden}");
+    }
+}
+
+/// A symbol at 0% opacity in a tile is not placed when the effects in the tile are applied, so its art takes
+/// nothing from the limits on expanded objects.
+#[test]
+fn a_transparent_symbol_in_a_tile_is_not_expanded() {
+    for opacity in [0.0, 1.0] {
+        let mut doc = Document::new(200.0, 100.0);
+        let [mut mark, mut beside] = [(); 2].map(|()| shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None));
+        for moved in [&mut mark, &mut beside] {
+            moved.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+        }
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        instance.opacity = opacity;
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(beside), Arc::new(instance)]);
+        let filled = tiled(&mut doc, "Tile", art);
+        doc.insert(doc.default_layer(), 0, filled).unwrap();
+        let baked = bake_written(&doc, HiddenObjects::Layer).doc.unwrap();
+        let mut squares = 0;
+        let count = &mut |n: &Node| squares += usize::from(matches!(n.kind, NodeKind::Path { .. }) && !n.appearance.fill_paint().is_none());
+        baked.patterns.iter().flat_map(|p| &p.art).for_each(|art| art.walk(count));
+        assert_eq!(squares, if opacity > 0.0 { 2 } else { 1 }, "opacity {opacity}");
+    }
+}
+
 /// A symbol in a tile, and a fill that a template layer keeps a group in the tile from having, are reported
 /// when a fill with the pattern is drawn, and not when it is turned off, at 0% opacity or on a stroke
 /// without a width.
