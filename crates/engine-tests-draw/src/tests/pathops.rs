@@ -3840,7 +3840,7 @@ fn a_precision_set_after_a_scale_past_its_range_is_kept() {
 }
 
 /// Soft Mix's Mixing Rate is compared by value: 50 over a stored 50.0 records no undo step, and 51
-/// is an edit.
+/// is an edit. The same goes for a rate stored as text and for a switch stored as a number.
 #[test]
 fn a_soft_mix_rate_set_to_its_value_records_no_step() {
     let mut s = session();
@@ -3854,6 +3854,13 @@ fn a_soft_mix_rate_set_to_its_value_records_no_step() {
     assert_eq!((first_effect_params(&s)["mixingRate"].clone(), steps(&s)), (json!(50.0), before), "50 over 50.0: no step");
     assert_ne!(s.execute("effect.setParams", &json!({"index": 0, "params": {"mixingRate": 51}})).unwrap(), json!({"ids": []}));
     assert_eq!((first_effect_params(&s)["mixingRate"].clone(), steps(&s)), (json!(51), before + 1), "51 is an edit");
+    // A file can store the rate as text and a switch as a number: they are the values that are drawn too.
+    let stored = json!({"mixingRate": "50 %", "removeRedundantPoints": 1, "afterPaint": 0});
+    let of = s.doc().unwrap().selection.objects[0];
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(of).unwrap().appearance.effects[0].params = stored.clone();
+    let same = json!({"index": 0, "params": {"mixingRate": 50, "removeRedundantPoints": true, "afterPaint": false}});
+    assert_eq!(s.execute("effect.setParams", &same).unwrap(), json!({"ids": []}));
+    assert_eq!((first_effect_params(&s), steps(&s)), (stored, before + 1), "the stored values stay");
 }
 
 /// A single group containing multiple overlapping paths is accepted by Crop.

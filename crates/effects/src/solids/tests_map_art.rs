@@ -602,6 +602,9 @@ fn shade_artwork_and_invisible_geometry_change_what_is_drawn() {
     };
     assert!(count(&params(json!({}))) > 1);
     assert_eq!(count(&params(json!({"mapInvisible": true}))), 1);
+    // A file can store the switches as numbers.
+    assert_eq!(count(&params(json!({"mapInvisible": 1}))), 1);
+    assert_eq!([0, 1].map(|shade| filled(&params(json!({"mapShade": shade})), RED).len()), [1, 0]);
     // Without a map Invisible Geometry leaves the solid as it is, and Wireframe draws no art.
     let plain = object(CLASSIC_EXTRUDE, json!({"mapInvisible": true}));
     assert!(count(&solid_art_in(Some(&d), &plain).unwrap()) > 0);

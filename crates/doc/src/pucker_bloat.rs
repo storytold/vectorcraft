@@ -9,8 +9,9 @@
 
 use serde_json::{Value, json};
 
+use crate::random_transform::number;
 use crate::style_libs::StyleLibrary;
-use crate::{Document, Effect, twist};
+use crate::{Document, Effect};
 
 const PUCKER_BLOAT: &str = "distort.puckerBloat";
 const AMOUNT: &str = "amount";
@@ -24,7 +25,7 @@ pub(crate) const FULL_AMOUNT_SINCE: u32 = 4;
 /// last limit changes the amount. An effect without a readable amount moves nothing and stays as
 /// it is.
 fn scale(e: &mut Effect, k: f64) -> bool {
-    let Some(amount) = twist::number(&e.params, AMOUNT) else { return false };
+    let Some(amount) = number(&e.params, AMOUNT) else { return false };
     let Value::Object(m) = &mut e.params else { return false };
     let scaled = amount.clamp(-LIMIT, LIMIT) * k;
     m.insert(AMOUNT.into(), json!(scaled.clamp(-LIMIT, LIMIT)));

@@ -1762,7 +1762,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
                     &fallback
                 }
             };
-            let st = match p.get("width").and_then(Value::as_f64) {
+            let st = match util::number(p, "width") {
                 Some(w) => std::borrow::Cow::Owned(StrokeLayer { width: w, ..base.clone() }),
                 None => std::borrow::Cow::Borrowed(base),
             };
