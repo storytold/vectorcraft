@@ -1749,8 +1749,16 @@ fn hidden_layer_members_leave_the_center_of_rasterized_copies() {
     assert!(!same_maps(&maps, &want), "the hidden group member changes the center");
 }
 
-/// A group in perspective, one with a color adjustment, one with a 3D effect and a template layer place no
-/// image.
+/// The art of a group in perspective is on the plane already, so its image is placed as that of any group.
+#[test]
+fn a_group_in_perspective_places_its_image() {
+    let [(_, group), ..] = holders(&[fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))]);
+    let want = holder_places(&group).expect("the group places its image");
+    let maps = holder_places(&in_perspective(group)).expect("so does the one in perspective");
+    assert!(same_maps(&maps, &want), "{maps:?}, expected {want:?}");
+}
+
+/// A group with a color adjustment, one with a 3D effect and a template layer place no image.
 #[test]
 fn groups_drawn_through_other_art_place_no_image() {
     let [(_, group), (_, layer), _] = holders(&[fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))]);
@@ -1765,7 +1773,6 @@ fn groups_drawn_through_other_art_place_no_image() {
         *template = true;
     }
     let cases = [
-        ("in perspective", in_perspective(group.clone())),
         ("an adjustment", with_first(fx("adjust.hueSaturation", json!({"hue": 90})))),
         ("a 3D effect", with_first(fx("threeD.extrude", json!({"depth": 20})))),
         ("a template layer", traced),

@@ -4,4 +4,4 @@ A Transform effect listed after a Rasterize effect of a group, a layer or a live
 
 A symbol instance that becomes a group, as with Break Link to Symbol, keeps the image where it was, since the group follows the same order. A symbol instance whose fill or stroke has a Rasterize effect too now has its own Rasterize image turned and scaled in the same way.
 
-Rasterize still makes its image of the moved art for a group, layer or live object in perspective, with a 3D effect, Crop Marks, Vector Bevel, Vector Halftone, a color adjustment or a live-effect plug-in that paints, for a template layer, for a Shaper group, and for one inside a group or layer whose own geometry effects reshape it.
+Rasterize still makes its image of the moved art for a group, layer or live object with a 3D effect, Crop Marks, Vector Bevel, Vector Halftone, a color adjustment or a live-effect plug-in that paints, for a template layer, for a Shaper group, and for one inside a group or layer whose own geometry effects reshape it.
