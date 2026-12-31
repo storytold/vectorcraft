@@ -16055,18 +16055,17 @@ On type, a Pathfinder effect combines the letters, with the underlines and strik
 run: the canvas, exports, `effect.expandAppearance` and `type.createOutlines` have the shapes it leaves, and the type
 stays editable. The art of color glyphs, inline graphics and the painted frame or path of the type take no part. The
 fills and strokes that the type itself has paint the combined shapes. With a 3D effect it combines the faces instead, and
-type that is a clipping path clips by all its letters. Past the limits of a live Pathfinder, and when Add would unite letters
-that cross each other too often to combine, the letters stay as they are, an export that draws them says so in its `warnings`,
-and `type.createOutlines` returns an error and changes nothing.
+type that is a clipping path clips by all its letters. Past the limits of a live Pathfinder, and when the letters
+cross each other too often to combine (with every effect but Hard Mix and Soft Mix), the letters stay as they are, an
+export that draws them says so in its `warnings`, and `type.createOutlines` returns an error and changes nothing.
 On a path, an image, a symbol instance or a live object without a 3D effect, a Pathfinder effect draws nothing.
 
 On a group or layer, a Pathfinder effect combines its members as they draw. A group or layer inside it with a visible
 Pathfinder effect of its own takes part as the shapes that effect leaves, before the group's geometry effects. When the
-shapes to unite cross each other too often to combine, which are all the shapes with Add, and the shapes of one member
-with Subtract, Minus Back, Intersect or Exclude, or of the object in front with Crop, the group draws its members without
-the effect, as it does past the limits of a live Pathfinder. An export says so in its `warnings`, as it does for a
-compound shape. In both cases, its members take part with their own shapes instead, which count toward the limits of the
-effect around it.
+shapes cross each other too often to combine, the group draws its members without the effect, as it does past the limits
+of a live Pathfinder. An export says so in its `warnings`, as it does for a compound shape. In both cases, its members
+take part with their own shapes instead, which count toward the limits of the effect around it. Hard Mix and Soft Mix
+draw nothing of shapes that cross too often to combine.
 Type in the group, and in a compound shape, takes part with its inline graphics where the canvas draws them. Add,
 Intersect, Exclude, Subtract and Minus Back take the letters and the graphics as one shape in the style of the type (in
 the style of the front graphic when the type has no letters), and the other operations take the art of each graphic as

@@ -3253,10 +3253,22 @@ fn operand_shapes(
 }
 
 /// What `op` leaves of `shapes`. The shape that Unite makes has the key of the front shape in it. Fails when
-/// Unite is refused by the path operations. The other operations leave nothing then.
+/// the path operations refuse `op`. A refused Divide leaves nothing instead ([`refused_divide`]). When the
+/// sweep cannot outline some of the pieces, the others stand and the effect is incomplete.
 fn combine_shapes(op: PathfinderOp, shapes: &[po::Shape], weaves: &[po::Weave], precision: f64) -> Result<Vec<po::Shape>, po::PathOpsError> {
-    let Some(front) = shapes.last().filter(|_| op == PathfinderOp::Unite) else {
+    if op == PathfinderOp::Divide {
         return Ok(po::pathfinder_woven(op, shapes, weaves, precision));
+    }
+    let Some(front) = shapes.last().filter(|_| op == PathfinderOp::Unite) else {
+        let pieces = po::try_pathfinder_woven(op, shapes, weaves, precision);
+        if matches!(pieces, Err(po::PathOpsError::Degenerate)) {
+            let found = po::pathfinder_woven(op, shapes, weaves, precision);
+            if !found.is_empty() {
+                crate::note_incomplete_effect();
+                return Ok(found);
+            }
+        }
+        return pieces;
     };
     let refs: Vec<(&PathData, FillRule)> = shapes.iter().map(|s| (&s.path, s.rule)).collect();
     let (united, used) = unite_usable(&refs, precision)?;

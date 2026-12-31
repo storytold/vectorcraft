@@ -13249,22 +13249,25 @@ fn dense_bars(id: u64, across: bool) -> Arc<Node> {
     Arc::new(Node::path(NodeId(id), PathData::new((0..1100).flat_map(bar).collect()), black()))
 }
 
-/// Add on members that cross too often to combine leaves them as they are, and says so to an edit that
-/// requires whole effects. Around it, an operation takes the members with their own shapes.
+/// A Pathfinder effect other than Hard Mix and Soft Mix on members that cross too often to combine leaves
+/// them as they are, and says so to an edit that requires whole effects. Around it, an operation takes the
+/// members with their own shapes.
 #[test]
-fn add_on_members_too_complex_to_combine_draws_them() {
-    let group =
-        with_effect(Node::group(NodeId(10), vec![dense_bars(1, true), dense_bars(2, false)]), effect("pathfinder.add", serde_json::json!({})));
-    let members = group.children().unwrap();
-    assert!(within_budget(members.iter().map(|c| &**c)), "the budget of the operation takes them");
-    assert_eq!(pathfinder_children(None, &group, None).as_ref(), Some(members));
-    assert!(leaves_members_apart(None, &group, None));
-    assert_eq!(crate::try_whole_effects(|| pathfinder_children(None, &group, None)), Err(crate::IncompleteEffect));
-    let drawn = evaluate_container(None, &group).unwrap().geometric_bounds();
-    assert_eq!(drawn, Some(Rect::new(0.0, 0.0, 550.0, 550.0)));
-    let taken: Vec<u64> = operands(&group, None).iter().map(|l| l.id.0).collect();
-    assert_eq!(taken, [1, 2], "the shapes that take part in an operation around it");
-    assert_eq!(combined_paths(&group), None, "letters that cross as often stay apart");
+fn pathfinder_effects_on_members_too_complex_to_combine_draw_them() {
+    for op in ["add", "intersect", "exclude", "subtract", "minusBack", "divide", "trim", "merge", "crop", "outline"] {
+        let effect = effect(&format!("pathfinder.{op}"), serde_json::json!({}));
+        let group = with_effect(Node::group(NodeId(10), vec![dense_bars(1, true), dense_bars(2, false)]), effect);
+        let members = group.children().unwrap();
+        assert!(within_budget(members.iter().map(|c| &**c)), "{op}: the budget of the operation takes them");
+        assert_eq!(pathfinder_children(None, &group, None).as_ref(), Some(members), "{op}");
+        assert!(leaves_members_apart(None, &group, None), "{op}");
+        assert_eq!(crate::try_whole_effects(|| pathfinder_children(None, &group, None)), Err(crate::IncompleteEffect), "{op}");
+        let drawn = evaluate_container(None, &group).unwrap().geometric_bounds();
+        assert_eq!(drawn, Some(Rect::new(0.0, 0.0, 550.0, 550.0)), "{op}");
+        let taken: Vec<u64> = operands(&group, None).iter().map(|l| l.id.0).collect();
+        assert_eq!(taken, [1, 2], "{op}: the shapes that take part in an operation around it");
+        assert_eq!(combined_paths(&group), None, "{op}: letters that cross as often stay apart");
+    }
 }
 
 /// A path whose coordinates no operation takes is left out, and the other shapes are combined: in a
