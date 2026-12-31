@@ -16,12 +16,18 @@
 //! parameter of that name too, and one with the name `p` counts as well. The functions in [`KEEPS`] keep such a
 //! read.
 //!
-//! The rule does not follow a local of another name that holds the params, and it does not look into a list or an
-//! object that a parameter holds.
+//! A local of any name that a `let` gives the result of one of [`MERGES`] holds those of an effect in every crate,
+//! as in `let merged = merged_params(id, params);`.
+//!
+//! The rule does not follow another local of another name that holds the params, and it does not look into a list
+//! or an object that a parameter holds.
 
-use super::flow::{arguments, callables};
+use super::flow::{Span, arguments, callables, plain_let};
 use super::loops::shipped;
-use super::{File, Hit, Rule, contains, is_ident, matching, norm, skip_ws, words};
+use super::{File, Hit, Rule, block_close, contains, is_ident, matching, norm, skip_ws, words};
+
+/// The functions that return the parameters of an effect as they are stored.
+const MERGES: &[&str] = &["merged_params", "upgrade_params"];
 
 /// The methods that read a number or a switch of one JSON type only.
 const READS: &[&str] = &["as_f64", "as_i64", "as_u64", "as_bool"];
@@ -95,23 +101,53 @@ struct Read {
 fn reads(file: &File, module_cfgs: &[String]) -> Vec<Read> {
     let in_effect_crate = EFFECT_CRATES.iter().any(|dir| file.path.starts_with(dir));
     let names: &[&str] = if in_effect_crate { &["params", "p"] } else { &["params"] };
-    if !names.iter().any(|name| contains(&file.m, name.as_bytes())) {
+    if !names.iter().chain(MERGES).any(|name| contains(&file.m, name.as_bytes())) {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let m = m.as_slice();
-    let found: Vec<(usize, String)> = names
+    let merged = merged_locals(m);
+    let mut uses: Vec<(usize, usize)> = names
         .iter()
         .flat_map(|name| words(m, name.as_bytes(), 0, m.len()).into_iter().map(move |at| (at, *name)))
         .filter(|&(at, name)| is_of_effect(m, at, name, in_effect_crate))
-        .filter_map(|(at, name)| Some((at, how_read(m, value_end(m, at + name.len())?)?)))
+        .map(|(at, name)| (at, at + name.len()))
         .collect();
+    for (name, (from, to)) in &merged {
+        let own = words(m, name.as_bytes(), *from, *to).into_iter().filter(|&at| !m[..at].trim_ascii_end().ends_with(b"."));
+        uses.extend(own.map(|at| (at, at + name.len())));
+    }
+    uses.sort_unstable();
+    uses.dedup();
+    let found: Vec<(usize, String)> = uses.into_iter().filter_map(|(at, end)| Some((at, how_read(m, value_end(m, end)?)?))).collect();
     if found.is_empty() {
         return vec![];
     }
     let functions = callables(m);
     let around = |at: usize| functions.iter().filter(|c| c.scope.is_none() && c.body.0 < at && at < c.body.1).max_by_key(|c| c.body.0);
     found.into_iter().map(|(at, how)| Read { at, function: around(at).map(|c| c.name.clone()).unwrap_or_default(), how }).collect()
+}
+
+/// The locals whose whole value is a call of one of [`MERGES`], each with the part of its block after the `let`.
+fn merged_locals(m: &[u8]) -> Vec<(String, Span)> {
+    if !MERGES.iter().any(|name| contains(m, name.as_bytes())) {
+        return vec![];
+    }
+    let merges = |(from, to): Span| {
+        let open = m[from..to].iter().position(|&c| c == b'(')? + from;
+        let path = m[from..open].trim_ascii_end();
+        let name = &path[path.iter().rposition(|&c| !is_ident(c)).map_or(0, |at| at + 1)..];
+        let is_whole = matching(m, open).is_some_and(|close| m[close + 1..to].trim_ascii().is_empty());
+        (is_whole && MERGES.iter().any(|merge| merge.as_bytes() == name)).then_some(())
+    };
+    words(m, b"let", 0, m.len())
+        .into_iter()
+        .filter_map(|at| {
+            let (name, value) = plain_let(m, at)?;
+            merges(value)?;
+            Some((name, (value.1, block_close(m, at))))
+        })
+        .collect()
 }
 
 /// Whether `word`, `params` or `p`, at `at` can hold the parameters of an effect. A field `p` holds a point.
@@ -266,6 +302,22 @@ mod tests {
         ] {
             assert_eq!(count_in("crates/eps", &format!("let v = {read};")), hits, "{read}");
             assert_eq!(count_in("crates/engine", &format!("let v = {read};")), 0, "{read}: the parameters of a command");
+        }
+    }
+
+    /// A local that holds the merged parameters of an effect is reported whatever its name is, and in every crate.
+    #[test]
+    fn a_read_of_merged_params_is_reported_under_any_name() {
+        for (body, hits) in [
+            ("let merged = effects::merged_params(&e.id, &e.params);\n    let on = merged.get(ink_keys(ink).1).and_then(Value::as_bool);", 1),
+            ("let mut now: Value = upgrade_params(id, given);\n    let n = now[\"radius\"].as_f64();", 1),
+            ("let params = merged_params(id, given);\n    let n = params[\"radius\"].as_f64();", 1),
+            ("let drawn = drawn_params(id, given);\n    let n = drawn[\"radius\"].as_f64();", 0),
+            ("let render = merged_params(id, given)[\"render\"].clone();\n    let n = render[\"resolution\"].as_f64();", 0),
+            ("let merged = merged_params(id, given);\n    let n = num(&merged, \"radius\", 5.0) + of.merged[\"radius\"].as_f64();", 0),
+            ("if own {\n        let values = merged_params(id, given);\n    }\n    let n = values[\"radius\"].as_f64();", 0),
+        ] {
+            assert_eq!(["crates/ui-egui", "crates/effects"].map(|dir| count_in(dir, body)), [hits; 2], "{body}");
         }
     }
 

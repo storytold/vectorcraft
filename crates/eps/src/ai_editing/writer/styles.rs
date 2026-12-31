@@ -1886,8 +1886,7 @@ fn word(p: &Value, key: &str) -> Option<String> {
 
 /// `p`'s entry `key` as the switch that the effect draws with, stored as a boolean or as a number.
 fn flag(p: &Value, key: &str) -> Option<bool> {
-    let read = p.get(key).is_some_and(|v| v.is_boolean() || v.is_number());
-    read.then(|| random_transform::flag(p, key, false))
+    p.get(key).and_then(random_transform::read_switch)
 }
 
 impl Writer<'_> {
@@ -6509,8 +6508,9 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 /// `#rrggbb`. A Warp's or Free Distort's map `version` is left out: the file holds the effect's
 /// settings, and the reader gives every one it reads the newest map, so a warp saved before the
 /// version existed is written with its settings as before. An object whose Free Distort would draw
-/// another way is told apart by [`distorts_apart`]. A Warp's or Twist's `strokeBounds` counts only when
-/// it is on: the reader infers it from the drawn look. A Feather's `wide` is left out too: the file holds
+/// another way is told apart by [`distorts_apart`]. A switch that the defaults leave out
+/// ([`vectorcraft_effects::is_optional_switch`]) counts only when it is on; the reader infers a Warp's or
+/// Twist's `strokeBounds` from the drawn look. A Feather's `wide` is left out too: the file holds
 /// its radius alone, and the reader gives every one it reads the wide fade. A Pathfinder effect's Pathfinder Options are the
 /// ones it draws with, the defaults where it holds none, and no Divide and Outline Will Remove
 /// Unpainted Artwork for an operation that doesn't use it. Its precision is the text of the number
@@ -6519,10 +6519,12 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 /// An explicit Transform `stackOrder: "below"` is left out when no brushed stroke is painted,
 /// since the reader omits it and only brushed strokes paint differently with it set; `"above"` stays.
 /// A number stored as text and a switch stored as a number are the ones that the effect draws with
-/// ([`typed_values`]).
+/// ([`vectorcraft_effects::drawn_params`]).
 fn normalized_params(e: &Effect, brushed: bool) -> Value {
-    let mut p = vectorcraft_effects::merged_params(&e.id, &e.params);
-    typed_values(&e.id, &mut p);
+    let mut p = vectorcraft_effects::drawn_params(&e.id, &e.params);
+    if let Value::Object(m) = &mut p {
+        m.retain(|key, v| !vectorcraft_effects::is_optional_switch(&e.id, key) || *v == Value::Bool(true));
+    }
     if vectorcraft_effects::takes_pathfinder_options(&e.id) {
         let mut options = vectorcraft_effects::PathfinderEffectOptions::from_params(&p);
         options.remove_unpainted &= crate::import::pathfinder_removes_unpainted(&e.id);
@@ -6536,15 +6538,6 @@ fn normalized_params(e: &Effect, brushed: bool) -> Value {
         && let Value::Object(m) = &mut p
     {
         m.remove("version");
-    }
-    if vectorcraft_effects::takes_stroke_bounds(&e.id) {
-        let on = random_transform::flag(&p, vectorcraft_effects::STROKE_BOUNDS, false);
-        if let Value::Object(m) = &mut p {
-            m.remove(vectorcraft_effects::STROKE_BOUNDS);
-            if on {
-                m.insert(vectorcraft_effects::STROKE_BOUNDS.into(), true.into());
-            }
-        }
     }
     if e.id == "stylize.feather"
         && let Value::Object(m) = &mut p
@@ -6570,24 +6563,6 @@ fn normalized_params(e: &Effect, brushed: bool) -> Value {
         }
     }
     p
-}
-
-/// Store each parameter in `p` of effect `id` whose default is a number or a switch as a number or a
-/// boolean, the one that the effect draws with. A value that the effect does not read stays, and so does a
-/// Pathfinder effect's `precision`, which it takes from a number only.
-fn typed_values(id: &str, p: &mut Value) {
-    let Some(Value::Object(defaults)) = vectorcraft_effects::default_params(id) else { return };
-    let number_only = |key: &str| key == "precision" && vectorcraft_effects::takes_pathfinder_options(id);
-    for (key, default) in defaults.iter().filter(|(key, _)| !number_only(key)) {
-        let typed = match default {
-            Value::Number(_) if !p[key].is_number() => num(p, key).map(Value::from),
-            Value::Bool(_) => flag(p, key).map(Value::Bool),
-            _ => None,
-        };
-        if let Some(v) = typed {
-            p[key] = v;
-        }
-    }
 }
 
 /// How far apart two numbers may read in [`near`]: a number written to 4 decimals, then converted
@@ -7049,13 +7024,16 @@ mod tests {
         }
     }
 
-    /// Stroke Bounds stored as a number is written as the switch that the Warp draws with.
+    /// A switch that the defaults of an effect leave out is compared as on when it is stored as `1`, and is
+    /// left out when it is off.
     #[test]
-    fn stroke_bounds_stored_as_a_number_is_written_as_the_switch() {
-        let key = vectorcraft_effects::STROKE_BOUNDS;
-        for (stored, written) in [(serde_json::json!(1), Some(true)), (serde_json::json!(true), Some(true)), (serde_json::json!(0), None)] {
-            let warp = Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 50.0, key: stored}), visible: true };
-            assert_eq!(normalized_params(&warp, false).get(key).and_then(Value::as_bool), written, "{stored}");
+    fn a_switch_without_a_default_counts_only_when_it_is_on() {
+        use serde_json::json;
+        for (id, key) in [("warp.arc", vectorcraft_effects::STROKE_BOUNDS), ("blur.gaussian", "linear"), ("path.outlineStroke", "onArt")] {
+            for (stored, compared) in [(json!(1), Some(true)), (json!(true), Some(true)), (json!(0), None), (json!(false), None)] {
+                let effect = Effect { id: id.into(), params: json!({ key: stored }), visible: true };
+                assert_eq!(normalized_params(&effect, false).get(key).and_then(Value::as_bool), compared, "{id}: {stored}");
+            }
         }
     }
 

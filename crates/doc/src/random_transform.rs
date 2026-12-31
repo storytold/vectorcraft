@@ -55,14 +55,19 @@ pub fn num(p: &Value, key: &str, default: f64) -> f64 {
     number(p, key).unwrap_or(default)
 }
 
-/// Parameter `key` of the effect params `p` as a switch: `true` or `false`, or a number, which is on unless
-/// it is 0. `default` for any other value.
-pub fn flag(p: &Value, key: &str, default: bool) -> bool {
-    match p.get(key) {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
-        _ => default,
+/// The switch that an effect reads `v` as: `true` or `false`, or a number, which is on unless it is 0. `None`
+/// for any other value.
+pub fn read_switch(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => Some(n.as_f64().is_some_and(|v| v != 0.0)),
+        _ => None,
     }
+}
+
+/// Parameter `key` of the effect params `p` as a switch ([`read_switch`]), or `default` without a readable one.
+pub fn flag(p: &Value, key: &str, default: bool) -> bool {
+    p.get(key).and_then(read_switch).unwrap_or(default)
 }
 
 /// How many copies the Transform effect with params `p` makes, at most 1,000. It makes none with its

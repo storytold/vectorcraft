@@ -1901,11 +1901,12 @@ fn has_options(id: &str) -> bool {
         || vectorcraft_effects::default_params(id).is_some_and(|d| d.as_object().is_some_and(|o| !o.is_empty()))
 }
 
-/// The values the inline editor lists: the effect's own values over its defaults, with earlier keys
-/// in their current form (Scribble's one `variation` as its Path Overlap and Spacing variations)
-/// and, as its dialog shows it, Rasterize's resolution as its preset.
+/// The values the inline editor lists: the effect's own values over its defaults, as the numbers and
+/// switches that it draws with, with earlier keys in their current form (Scribble's one `variation` as
+/// its Path Overlap and Spacing variations) and, as its dialog shows it, Rasterize's resolution as its
+/// preset.
 fn editor_params(e: &Effect) -> serde_json::Map<String, Value> {
-    let mut values = match vectorcraft_effects::merged_params(&e.id, &e.params) {
+    let mut values = match vectorcraft_effects::drawn_params(&e.id, &e.params) {
         Value::Object(m) => m,
         _ => serde_json::Map::new(),
     };

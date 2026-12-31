@@ -3323,6 +3323,27 @@ fn earlier_3d_values_stored_as_text_are_upgraded_as_numbers() {
     }
 }
 
+/// Text that an effect reads as a number becomes that number, and a number that it reads as a switch the
+/// switch. A value that the effect draws with its default for stays as it is.
+#[test]
+fn drawn_params_hold_the_numbers_and_switches_that_the_effect_draws_with() {
+    for (id, key, stored, drawn) in [
+        ("blur.gaussian", "radius", json!("8 pt"), json!(8.0)),
+        ("blur.gaussian", "radius", json!(8), json!(8)),
+        ("blur.gaussian", "radius", json!("wide"), json!("wide")),
+        ("blur.gaussian", "linear", json!(1), json!(true)),
+        ("path.outlineStroke", "width", json!("30 pt"), json!(30.0)),
+        ("path.outlineStroke", "onArt", json!(0), json!(false)),
+        ("distort.transform", "objects", json!(0), json!(false)),
+        ("pathfinder.divide", "removeUnpainted", json!(1), json!(true)),
+        ("pathfinder.divide", "precision", json!("5 pt"), json!("5 pt")),
+        (crate::EXTRUDE, "depth", json!("30 pt"), json!(30.0)),
+        (crate::EXTRUDE, "environmentRotation", json!("90"), json!("90")),
+    ] {
+        assert_eq!(drawn_params(id, &json!({ key: stored }))[key], drawn, "{id} {key}: {stored}");
+    }
+}
+
 /// A Warp or Twist with `strokeBounds` bends the path in the box of what its strokes paint, and one on
 /// a fill in the box of the outline.
 #[test]
