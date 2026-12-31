@@ -1,5 +1,8 @@
 use super::actual_text::{ActualGlyph, ActualLetter};
-use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
+use super::brackets::{as_drawn, turned_brackets};
+use super::cid::{
+    CidText, FaceMatch, FontInfo, MAX_UNSURE_GLYPHS, comparable, font_chars, identify_glyph, matching_face, nearer_face, replacement, unify_radical,
+};
 use super::entry::{
     AI_VIEW, ALPHA_KEY, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_BLENDS_APART, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART,
     HIDDEN_ART_MOVED, LAYERS_CLIPPED_TOGETHER, MASK_HIDES_BELOW, MASK_SHARED, MASKS_SHOW_BELOW, MAX_NESTED, OBJECT_MEMORY, OUTLINE_MEMORY,
@@ -172,6 +175,7 @@ impl<'p> Builder<'p> {
             cid_text: HashMap::new(),
             font_chars: HashMap::new(),
             matched: HashMap::new(),
+            undecided: HashMap::new(),
             identified: HashMap::new(),
             versions: HashMap::new(),
             mask: None,
@@ -4355,8 +4359,6 @@ impl<'p> Builder<'p> {
         self.push_node(node);
     }
 
-    /// The family and style of font `key` (drawing glyph `o`): the installed face of its PostScript
-    /// name, else the available family its name reads as; whether it is available.
     /// The character of glyph `glyph` of font `key` that no mapping names, found by its outline in
     /// the installed face of the font's name ([`identify_glyph`]); cached per glyph.
     fn identified_char(&mut self, key: u128, glyph: u32, o: &craft::pdf::interpret::font::OutlineGlyph) -> Option<char> {
@@ -4368,6 +4370,51 @@ impl<'p> Builder<'p> {
         c
     }
 
+    /// The installed face that draws the PDF glyph for `c` in font `key`, whose name is that of `face`
+    /// ([`matching_face`]); `None` when none does. It is kept for the font once a glyph tells it. After
+    /// [`MAX_UNSURE_GLYPHS`] that told nothing it is the one nearest to any of them.
+    fn match_face(
+        &mut self,
+        key: u128,
+        face: &Arc<vectorcraft_text::FontFace>,
+        c: char,
+        outline: &BezPath,
+    ) -> Option<Arc<vectorcraft_text::FontFace>> {
+        let matched = match matching_face(face, c, outline) {
+            FaceMatch::Face(face) => Some(face),
+            FaceMatch::Blank => {
+                self.undecided.entry(key).or_default();
+                return Some(face.clone());
+            }
+            FaceMatch::Unlike => None,
+            FaceMatch::Unsure(off, near) => {
+                let (compared, nearest) = self.undecided.entry(key).or_default();
+                *compared += 1;
+                *nearest = nearer_face(nearest.take(), (off, near));
+                if *compared < MAX_UNSURE_GLYPHS {
+                    return Some(face.clone());
+                }
+                nearest.as_ref().map(|(_, face)| face.clone())
+            }
+        };
+        self.matched.insert(key, matched.clone());
+        matched
+    }
+
+    /// `look` has the face that a glyph of its font just told: the glyphs before it in the open and parked
+    /// lines and in the open span, which took the face of the font's name, take it too.
+    fn settle_face(&mut self, look: &Look) {
+        if !self.matched.contains_key(&look.font) || self.undecided.remove(&look.font).is_none() {
+            return;
+        }
+        for line in self.parked.iter_mut().map(|(line, _)| line).chain(&mut self.text) {
+            line.take_face(look);
+        }
+        self.actual.take_face(look);
+    }
+
+    /// The family and style of font `key` (drawing glyph `o`): the installed face of its PostScript
+    /// name, else the available family its name reads as; whether it is available.
     fn font_name(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph) -> FontInfo {
         if let Some(n) = self.font_names.get(&key) {
             return n.clone();
@@ -4626,6 +4673,8 @@ impl<'p> Builder<'p> {
         // vowel sign, an anusvara), which stays on its line (#5235).
         let horizontal = self.fonts.get(&key).is_some_and(|f| f.vertical.is_none());
         let upright = !horizontal && width.is_some_and(|w| w.abs() <= 1.0);
+        // Inside a span with replacement text, the glyph keeps the character of the file's map, to compare the two.
+        let text = as_drawn(text, || (!authored && !upright).then(|| o.outline()));
         let mut info = self.font_name(key, o);
         // A font the file doesn't carry is drawn with a stand-in: its glyphs can't tell which
         // style of the installed family it is, so the name decides.
@@ -4638,12 +4687,13 @@ impl<'p> Builder<'p> {
                 // A glyph that can't be compared (several characters, a vertical form) or that
                 // shows nothing (invisible text) decides nothing: it takes the face of its name
                 // until one that can be compared does.
-                None if paint.is_none() || comparable(&text, upright).is_none() => Some(face.clone()),
-                None => {
-                    let m = matching_face(face, &text, o, upright);
-                    self.matched.insert(key, m.clone());
-                    m
-                }
+                None => match comparable(&text, upright).filter(|_| paint.is_some()) {
+                    Some(c) => self.match_face(key, face, c, &o.outline()),
+                    None => {
+                        self.undecided.entry(key).or_default();
+                        Some(face.clone())
+                    }
+                },
             };
             // Invisible text shows no glyphs that could differ: it keeps the face of its name.
             let Some(f) = decided.or_else(|| paint.is_none().then(|| face.clone())) else {
@@ -4687,6 +4737,7 @@ impl<'p> Builder<'p> {
             fill: if stroke.is_none() { paint } else { None },
             stroke,
         };
+        self.settle_face(&look);
         if authored {
             let stroke = drawn.and_then(|(_, stroke)| stroke);
             self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: text, stroke, ctm, overprint, upright });
@@ -4900,13 +4951,13 @@ pub(super) fn glyph_run(
 /// The characters of one glyph in the order they are drawn: a PDF names a ligature's characters
 /// in logical order (lam then alef for لا), while a horizontal line of type is gathered glyph by
 /// glyph in visual order and only then put back in logical order. Right-to-left characters are
-/// turned round here so that putting the line back restores them.
-fn visual_glyph_text(text: String) -> String {
+/// turned round here, and their brackets mirrored, so that putting the line back restores them.
+pub(super) fn visual_glyph_text(text: String) -> String {
     if text.chars().nth(1).is_none() {
         return text;
     }
     let Some((order, _)) = vectorcraft_text::logical_order(&text) else { return text };
-    let chars: Vec<char> = text.chars().collect();
+    let chars = turned_brackets(&text);
     order.iter().filter_map(|&i| chars.get(i)).collect()
 }
 
@@ -5379,6 +5430,38 @@ mod tests {
     use super::super::state::rgba_png;
     use super::*;
     use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    #[test]
+    fn unsure_glyphs_keep_the_nearest_face_seen() {
+        let nearest = (0..MAX_UNSURE_GLYPHS).fold(None, |best, glyph| {
+            let deviation = if glyph == 1 { 0.25 } else { 0.5 };
+            nearer_face(best, (deviation, glyph))
+        });
+        assert_eq!(nearest.map(|(_, glyph)| glyph), Some(1));
+    }
+
+    #[test]
+    fn blank_glyphs_do_not_settle_the_face_or_use_its_comparison_budget() {
+        let db = vectorcraft_text::FontDb::global();
+        let face = db.face(vectorcraft_text::FALLBACK_FAMILY, "Regular").unwrap();
+        let space = face.glyph_for(' ');
+        assert_ne!(space, 0);
+        assert!(db.outline(&face, space).elements().is_empty());
+        with_builder(16, usize::MAX, |b| {
+            let blank = BezPath::new();
+            for _ in 0..MAX_UNSURE_GLYPHS {
+                let used = b.match_face(1, &face, ' ', &blank).expect("the named face stays in use");
+                assert_eq!(used.id(), face.id());
+                assert!(!b.matched.contains_key(&1), "a blank glyph settled the style");
+                assert_eq!(b.undecided.get(&1).map(|(compared, _)| *compared), Some(0));
+            }
+            let scale = 1000.0 / face.units_per_em();
+            let ink = Affine::scale_non_uniform(scale, -scale) * db.outline(&face, face.glyph_for('H')).as_ref().clone();
+            assert!(!ink.elements().is_empty());
+            b.match_face(1, &face, 'H', &ink).expect("the letter matches");
+            assert_eq!(b.matched.get(&1).and_then(Option::as_ref).map(|f| f.id()), Some(face.id()));
+        });
+    }
 
     /// What `f` gives of a builder that has begun a page, with `objects` left and at most `length`
     /// path elements of glyph outlines kept.
