@@ -7,6 +7,7 @@ use egui::{Context, Pos2, RawInput, Rect, vec2};
 use serde_json::json;
 use vectorcraft_doc::{Document, Node};
 use vectorcraft_engine::Session;
+use vectorcraft_ui_dialogs::panels::symbols;
 
 use crate::VectorcraftApp;
 
@@ -135,10 +136,10 @@ fn a_close_empties_the_kept_renderers() {
     assert_eq!(held(&objects), 0);
 }
 
-/// The pictures of a document's symbols go with it, also from the recording of a Symbols panel that is hidden.
+/// Symbol pictures go with their document, even if the store evicted a picture still held by a hidden panel's recording.
 #[test]
 fn a_close_drops_the_symbol_pictures() {
-    for hidden in [false, true] {
+    for (hidden, evicted) in [(false, false), (true, false), (true, true)] {
         let (mut app, ctx, _) = app_with_a_square();
         app.run("symbol.new", json!({"name": "Dot"})).unwrap();
         show_panel(&mut app, &ctx, "symbols");
@@ -147,9 +148,14 @@ fn a_close_drops_the_symbol_pictures() {
             app.run("window.panel.close", json!({"panel": "symbols"})).unwrap();
             frames(&mut app, &ctx, 2);
         }
+        if evicted {
+            symbols::testing::evict_pictures(&ctx);
+            symbols::forget_dropped_symbols(&ctx);
+            assert!(textures(&ctx, "symbols") > 0, "the kept drawing still holds the evicted picture");
+        }
 
         close(&mut app);
         frames(&mut app, &ctx, 1);
-        assert_eq!(textures(&ctx, "symbols"), 0, "hidden: {hidden}");
+        assert_eq!(textures(&ctx, "symbols"), 0, "hidden: {hidden}, evicted: {evicted}");
     }
 }
