@@ -1081,7 +1081,7 @@ The `label()` of a type outside the interface, such as `Dither::label`, gives an
 
 `ctx.data_mut(|d| …)` locks the egui context while the closure runs. A call of the same context in the closure, such as `ctx.content_rect()` or `ctx.input(…)`, waits for a lock that is never released: a debug build panics after ten seconds, and a release build hangs. `held-context` reports such a call in the code and in the tests. Take the value before the closure, or let the closure give what the next call needs. Two calls that only read (`data`, `memory` and `options`) do not wait for each other.
 
-The rule compares names, so it misses `ctx` inside `ui.data_mut`, and a function that the closure gives the context to. When the two are different contexts, write `// test-lint: allow held-context <reason>` on the line above the inner call.
+The rule compares names, so it misses `ctx` inside `ui.data_mut`, and a function that the closure gives the context to. It does not report a call in a `move` closure, or in a closure or an `async` block that the closure returns, as in `ctx.data_mut(|_| || ctx.request_repaint())`: these can run after the lock is released. It does report a call in any other inner closure, also when that closure runs later. For such a closure, or when the two are different contexts, write `// test-lint: allow held-context <reason>` on the line above the inner call.
 
 ### Command params of the wrong type
 
@@ -1144,7 +1144,7 @@ The rule does not follow a `mod $name;` in a macro. For a file that is loaded in
 
 ### Tests of a message that is gone
 
-A test that compares with a message fails when a change words the message differently, and a check that a status does not have the old text passes whatever the code does. `removed-message` takes the messages of at least four words that the change removes from code that ships. It reports each test that compares with exactly one of these texts: with `==`, `!=`, `assert_eq!` or `assert_ne!`, or as the argument of `contains`, `starts_with` or `ends_with`.
+A test that compares with a message fails when a change words the message differently, and a check that a status does not have the old text passes whatever the code does. `removed-message` takes the messages of at least four words that the change removes from code that ships, which a file that only a `#[cfg(test)] mod support;` loads does not. It reports each test that compares with exactly one of these texts: with `==`, `!=`, `assert_eq!` or `assert_ne!`, or as the argument of `contains`, `starts_with` or `ends_with`.
 
 The rule does not report a text that something in the repository can still give: another literal that has it, a `format!` template that can write it, a literal that is a part of it, or a script, a fixture or a translation with the text. It reports nothing when the change edits `Cargo.lock` or adds a line that names a crate of craft-libs, because the message can then come from there. It misses a test that has only a part of the message. `--all` leaves this rule out.
 
@@ -1152,9 +1152,9 @@ To keep such a check, write `// test-lint: allow removed-message <reason>` on th
 
 ### Pages that name a file that is gone
 
-`stale-path` reads the Markdown files of the repository. It reports a path between backticks, such as a file under `crates` or the folder of a crate, that the repository does not have. A change that moves or deletes a file has to correct every page that names it. A path that was already wrong counts when the change adds or edits its line, but not when the change moves the line there from a page that it deletes or renames. `cargo xtask test-lint --all` lists each such path, except those in a crate that the repository does not have.
+`stale-path` reads the Markdown files of the repository. It reports a path between backticks, such as a file under `crates` or the folder of a crate, that the repository does not have. A change that moves or deletes a file has to correct every page that names it. A path that was already wrong counts when the change adds or edits its line, but not when the change moves the line there from a page that it deletes or renames. A copy of such a line counts. `cargo xtask test-lint --all` lists each such path, except those in a crate that the repository does not have.
 
-The rule reads paths that start at the root of the repository. It leaves out code blocks, paths with a `*` or a `{…}`, folders inside a crate, files that Git ignores, and paths next to the name of a `craft-` repository or crate, such as "in craft-libs". It does not read the comments in the source files, and it does not check that a file has the test that a page names.
+The rule reads paths that start at the root of the repository. It leaves out code blocks, also in block quotes and list items, paths with a `*` or a `{…}`, folders inside a crate, files that Git ignores, and paths next to the name of a `craft-` repository or crate, such as "in craft-libs". It does not read the comments in the source files, and it does not check that a file has the test that a page names.
 
 To keep a path, as on a page about the past, write `<!-- test-lint: allow stale-path <reason> -->` before it on its line, or at the end of the line above. A line of a paragraph that starts with a comment ends the paragraph, and Markdown shows the rest of that line without its formatting.
 

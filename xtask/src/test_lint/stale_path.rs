@@ -10,11 +10,13 @@
 //!
 //! - the base has it, so the change moved or deleted it, on whichever line of whichever page it stands;
 //! - or the change adds the path to the page or edits its line. A line that comes from a page which the change
-//!   deletes or renames is not a new one.
+//!   deletes or renames is not a new one. Each line of the base accounts for one such line, so a copy of a line
+//!   counts.
 //!
 //! It does not report a path of a crate that the repository never had, such as one of craft-libs, or one with
-//! the name of a `craft-` repository or crate just before or after it. It leaves out code blocks, paths
-//! that Git ignores, paths with a `*` or a `{…}`, and folders inside a crate. It does not read the comments of
+//! the name of a `craft-` repository or crate just before or after it. It leaves out code blocks, with a fence
+//! or with four spaces, also those in a block quote or a list item ([`blocks`]). It leaves out paths that Git
+//! ignores, paths with a `*` or a `{…}`, and folders inside a crate. It does not read the comments of
 //! the source files, or check that a test which the page names is in the file.
 //!
 //! It reads each line by itself. When code between backticks goes over the end of a line, it can miss a path in
@@ -25,10 +27,13 @@
 //! line, or at the end of the line above. A line of a paragraph that starts with a comment ends the paragraph,
 //! and Markdown shows the rest of that line without its formatting.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use super::{ALLOW, Hit, MAX_FILE, Rule, git, git_search, parallel, read_git_blob_verbatim, read_small, texts_at};
+use super::{ALLOW, Hit, Rule, git, git_search, parallel, read_small, texts_at};
+use blocks::Blocks;
+
+mod blocks;
 
 /// The folders whose folders are the crates of the workspace.
 const CRATES: [&str; 2] = ["crates", "apps"];
@@ -68,42 +73,69 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     let now: HashSet<&String> = files.iter().collect();
     let gone: Vec<String> = before.0.iter().filter(|path| path.ends_with(".md") && !now.contains(path)).cloned().collect();
     let gone = texts_at(root, base, &gone)?;
-    let moved: HashSet<&str> = gone.values().flat_map(|text| named(text)).map(|(_, line, _)| line).collect();
-    // Not a line that was in a code block or under an allow comment.
-    let was_there =
-        |line: &str, old: Option<&str>| moved.contains(line) || old.is_some_and(|old| named(old).iter().any(|(_, before, _)| *before == line));
-    let counts = |line: &str, path: &str, old: Option<&str>| before.has(path) || !was_there(line, old);
-    hits(root, files, &before, &|page| read_git_blob_verbatim(root, base, page, MAX_FILE), &counts)
+    let mut moved = Places::default();
+    gone.values().for_each(|text| moved.add(text));
+
+    let mut hits = vec![];
+    let found = without_file(root, files, &before);
+    let pages: Vec<String> = found.iter().map(|(page, _)| page.clone()).collect();
+    let old = texts_at(root, base, &pages)?;
+    for (page, places) in &found {
+        let mut stayed = Places::default();
+        old.get(page).into_iter().for_each(|text| stayed.add(text));
+        for (at, line, path) in places {
+            if before.has(path) || !(stayed.take(line, path) || moved.take(line, path)) {
+                hits.push(hit(page, *at, path));
+            }
+        }
+    }
+    not_ignored(root, hits)
 }
 
 /// Every path of the pages that has no file, in the crates and folders that the work tree has.
 pub(super) fn all(root: &Path, files: &[String]) -> Result<Vec<Hit>, String> {
-    hits(root, files, &Tree(BTreeSet::new()), &|_| None, &|_, _, _| true)
+    let found = without_file(root, files, &Tree(BTreeSet::new()));
+    not_ignored(root, found.iter().flat_map(|(page, places)| places.iter().map(move |(at, _, path)| hit(page, *at, path))).collect())
 }
 
-/// The paths without a file in the pages among `files`, when `before` or the work tree has their crate and
-/// `counts` accepts them by the line, the path and the text that `read_old` gives for the page.
-fn hits(
-    root: &Path,
-    files: &[String],
-    before: &Tree,
-    read_old: &(dyn Fn(&str) -> Option<String> + Sync),
-    counts: &(dyn Fn(&str, &str, Option<&str>) -> bool + Sync),
-) -> Result<Vec<Hit>, String> {
+/// How often each path stands on a line with a certain text. A line in a code block or under an allow comment
+/// does not count.
+#[derive(Default)]
+struct Places(HashMap<(String, String), usize>);
+
+impl Places {
+    /// Adds the lines of the page `text`.
+    fn add(&mut self, text: &str) {
+        for (_, line, path) in named(text) {
+            *self.0.entry((line.to_owned(), path.to_owned())).or_default() += 1;
+        }
+    }
+
+    /// Whether `path` still stands on such a line, of which this takes one out.
+    fn take(&mut self, line: &str, path: &str) -> bool {
+        let left = self.0.get_mut(&(line.to_owned(), path.to_owned())).filter(|left| **left > 0);
+        left.map(|left| *left -= 1).is_some()
+    }
+}
+
+/// The paths of a page, each with the number and the text of its line.
+type OnPage = Vec<(usize, String, String)>;
+
+/// The pages among `files` that name a path without a file, when `before` or the work tree has its crate.
+fn without_file(root: &Path, files: &[String], before: &Tree) -> Vec<(String, OnPage)> {
     let now = Tree(files.iter().cloned().collect());
     let pages: Vec<&String> = files.iter().filter(|path| path.ends_with(".md")).collect();
     let found = parallel::map(&pages, |page| {
-        let Some(text) = read_small(root, page) else { return vec![] };
-        let mut gone = named(&text);
-        gone.retain(|(_, _, path)| !now.has(path) && (now.has_home(path) || before.has(path)));
-        if gone.is_empty() {
-            return vec![];
-        }
-        let old = read_old(page);
-        gone.retain(|(_, line, path)| counts(line, path, old.as_deref()));
-        gone.into_iter().map(|(at, _, path)| hit(page, at, path)).collect::<Vec<Hit>>()
+        let text = read_small(root, page).unwrap_or_default();
+        let is_gone = |path: &str| !now.has(path) && (now.has_home(path) || before.has(path));
+        let gone = named(&text).into_iter().filter(|(_, _, path)| is_gone(path));
+        ((*page).clone(), gone.map(|(at, line, path)| (at, line.to_owned(), path.to_owned())).collect::<OnPage>())
     });
-    let mut found: Vec<Hit> = found.into_iter().flatten().collect();
+    found.into_iter().filter(|(_, places)| !places.is_empty()).collect()
+}
+
+/// The hits of `found` without the paths that Git ignores, in the order of their pages and lines.
+fn not_ignored(root: &Path, mut found: Vec<Hit>) -> Result<Vec<Hit>, String> {
     let paths: BTreeSet<&str> = found.iter().map(path_in).collect();
     let ignored = ignored(root, &paths.into_iter().collect::<Vec<&str>>())?;
     found.retain(|hit| !ignored.contains(path_in(hit)));
@@ -136,24 +168,10 @@ fn hit(page: &str, line: usize, path: &str) -> Hit {
 fn named(text: &str) -> Vec<(usize, &str, &str)> {
     let allow = format!("{ALLOW}{} ", Rule::StalePath.id());
     let mut found = vec![];
-    // The fence of the code block that the line is in.
-    let mut code: Option<&str> = None;
-    let mut allowed = false;
+    let (mut blocks, mut allowed) = (Blocks::default(), false);
     for (n, line) in text.lines().enumerate() {
         let above = std::mem::replace(&mut allowed, line.contains(&allow));
-        let fence = fence(line);
-        if let Some(open) = code {
-            // The end of the block has a fence as long as the start, and nothing after it.
-            if fence.starts_with(open) && line.trim() == fence {
-                code = None;
-            }
-            continue;
-        }
-        if !fence.is_empty() {
-            code = Some(fence);
-            continue;
-        }
-        if above || allowed {
+        if blocks.is_code(line) || above || allowed {
             continue;
         }
         for (from, to) in code_spans(line) {
@@ -190,15 +208,6 @@ fn code_spans(line: &str) -> Vec<(usize, usize)> {
         spans.extend(close.map(|_| (from, runs[first - 1].0)));
     }
     spans
-}
-
-/// The three or more `` ` `` or `~` that `line` starts with, or an empty text.
-fn fence(line: &str) -> &str {
-    let line = line.trim_start();
-    let length = |mark: char| line.len() - line.trim_start_matches(mark).len();
-    let length = length('`').max(length('~'));
-    // A `` ``` `` with a `` ` `` after it is code in a line.
-    if length < 3 || (line.starts_with('`') && line[length..].contains('`')) { "" } else { &line[..length] }
 }
 
 /// The path of a file or a crate that `span` is, without the lines after its `:`.
@@ -294,6 +303,11 @@ mod tests {
         assert_eq!(hits(&[CODE], &[CODE, (PAGE, &format!("```\nls\n```\n{page}"))]), on(4), "after a code block");
         let below = format!("# Page\n\n{page}");
         assert_eq!(hits(&[CODE, (PAGE, page)], &[CODE, (PAGE, &below)]), [], "a line that moves");
+        let copied = format!("{below}\n{page}");
+        assert_eq!(hits(&[CODE, (PAGE, page)], &[CODE, (PAGE, &copied)]), on(5), "a copy of the line");
+        assert_eq!(hits(&[CODE, (PAGE, &copied)], &[CODE, (PAGE, &copied)]), [], "a line that was there twice");
+        let twice = "`crates/eps/src/gone.rs` replaces `crates/eps/src/gone.rs`.\n";
+        assert_eq!(hits(&[CODE, (PAGE, twice)], &[CODE, (PAGE, twice)]), [], "a path twice on a line");
         let (repo, _, files) = repo(&[CODE], &[CODE, (PAGE, page)]);
         assert_eq!(all(repo.path(), &files).unwrap().len(), 1);
     }
@@ -305,6 +319,8 @@ mod tests {
         assert_eq!(hits(&[CODE, old], &[CODE, (PAGE, page)]), []);
         assert_eq!(hits(&[CODE, old], &[CODE, (PAGE, &page.replace("reader", "writer"))]), on(1), "an edited line");
         assert_eq!(hits(&[CODE, old], &[CODE, old, (PAGE, page)]), on(1), "a page that stays");
+        let second = ("docs/second.md".to_owned(), 1);
+        assert_eq!(hits(&[CODE, old], &[CODE, (PAGE, page), ("docs/second.md", page)]), [second], "two pages with the line");
         let code = format!("```\n{page}```\n");
         assert_eq!(hits(&[CODE, ("docs/old.md", &code)], &[CODE, (PAGE, page)]), on(1), "from a code block of the old page");
         assert_eq!(hits(&[CODE, (PAGE, &code)], &[CODE, (PAGE, page)]), on(1), "from a code block of the same page");
@@ -339,8 +355,14 @@ mod tests {
             "```\n`crates/eps/src/arc.rs`\n```",
             "~~~text\n`crates/eps/src/arc.rs`\n```\n`crates/eps/src/arc.rs`\n~~~",
             "````\n```\n`crates/eps/src/arc.rs`\n```\n`crates/eps/src/arc.rs`\n````",
+            "> ```\n> `crates/eps/src/arc.rs`\n> ```",
+            "- ```\n  `crates/eps/src/arc.rs`\n  ```",
+            "Code:\n\n    `crates/eps/src/arc.rs`",
         ] {
             assert_eq!(hits(&[CODE, ignore], &[CODE, ignore, (PAGE, text)]), [], "{text}");
+        }
+        for text in ["- a\n\n    `crates/eps/src/arc.rs`", "> ```\n> a\n\n`crates/eps/src/arc.rs`"] {
+            assert_eq!(hits(&[CODE], &[CODE, (PAGE, text)]), on(text.lines().count()), "{text}");
         }
     }
 

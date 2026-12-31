@@ -5,9 +5,11 @@
 //! whatever the code does.
 //!
 //! The rule takes the string literals of at least [`WORDS`] words that the change takes out of code that ships.
+//! A file that only a `#[cfg(test)] mod support;` loads does not ship.
+//!
 //! It reports a literal with exactly one of these texts that a test compares: an operand of `==`, `!=`,
-//! `assert_eq!` or `assert_ne!`, also in `Some(…)`, `Ok(…)` or `Err(…)`, or the argument of `contains`,
-//! `starts_with` or `ends_with`.
+//! `assert_eq!` or `assert_ne!`, also in `Some(…)`, `Ok(…)`, `Err(…)` or parentheses, or the argument of
+//! `contains`, `starts_with` or `ends_with`.
 //!
 //! It leaves a text alone when something in the repository can still give it:
 //!
@@ -27,8 +29,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use super::{
-    File, Hit, Rule, allows, changed_files, enclosing_open, git, git_search, in_regions, is_allowed, is_ident, is_scanned, is_test_file, literals_in,
-    loops, mask, matching, parallel, read_small, split_args, texts_at, unescape,
+    File, Hit, Overrides, Rule, allows, cached_read, changed_files, discover_path_overrides, enclosing_open, git, git_search, in_regions, is_allowed,
+    is_ident, is_scanned, is_test_file, literals_in, loops, mask, matching, module_cfgs, parallel, path_overrides, read_small, skip_ws, split_args,
+    texts_at, unescape, with_root_routes,
 };
 
 /// The fewest words of a message. The code can put a shorter one together from single words.
@@ -44,19 +47,31 @@ type Removed = BTreeMap<String, String>;
 /// The tests that compare with a message that the change since `base` removed. `files` are the files of the
 /// work tree.
 pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit>, String> {
-    let changed: Vec<String> = changed_files(root, base)?.into_iter().collect();
-    let before = texts_at(root, base, &changed)?;
+    let changed = changed_files(root, base)?;
+    let before = texts_at(root, base, &changed.iter().cloned().collect::<Vec<_>>())?;
     let now: Vec<(&String, String)> = changed.iter().filter_map(|path| Some((path, read_small(root, path)?))).collect();
     let has_library = |(path, text): &(&String, String)| gains_library(before.get(*path).map_or("", String::as_str), text);
     if now.iter().any(has_library) || !git(root, &["diff", "--name-only", base, "--", "Cargo.lock"])?.is_empty() {
         return Ok(vec![]);
     }
-    let mut removed = Removed::new();
-    for path in &changed {
-        let texts = before.get(path).map(|src| messages(path, src)).unwrap_or_default();
-        removed.extend(texts.into_iter().map(|text| (text, path.clone())));
+    let with_messages = |path: &String, src: &str| Some((path.clone(), messages(path, src))).filter(|(_, texts)| !texts.is_empty());
+    let old: Vec<(String, Vec<String>)> = changed.iter().filter_map(|path| with_messages(path, before.get(path)?)).collect();
+    if old.is_empty() {
+        return Ok(vec![]);
     }
-    let still_there: HashSet<String> = now.iter().flat_map(|(path, src)| messages(path, src)).collect();
+    let read = cached_read(|path| read_small(root, path));
+    let read_old = cached_read(|path| if changed.contains(path) { before.get(path).cloned() } else { read(path) });
+    let overrides = with_root_routes(discover_path_overrides(root, None, &read), files);
+    let mut old_overrides = with_root_routes(discover_path_overrides(root, None, &read_old), files);
+    // The search in the work tree does not find a file that the change deletes.
+    for (child, routes) in path_overrides(before.iter().map(|(path, src)| (path.as_str(), src.as_str()))) {
+        old_overrides.entry(child).or_default().extend(routes);
+    }
+
+    let old = that_ship(old, &read_old, &old_overrides);
+    let mut removed: Removed = old.into_iter().flat_map(|(path, texts)| texts.into_iter().map(move |text| (text, path.clone()))).collect();
+    let new = that_ship(now.iter().filter_map(|(path, src)| with_messages(path, src)).collect(), &read, &overrides);
+    let still_there: HashSet<String> = new.into_iter().flat_map(|(_, texts)| texts).collect();
     removed.retain(|text, _| !still_there.contains(text));
 
     let mut hits = vec![];
@@ -71,11 +86,26 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
         return Ok(vec![]);
     }
     let shipping: Vec<&String> = files.iter().filter(|path| is_scanned(path) && !is_test_file(path) && !path.starts_with("xtask/")).collect();
-    let made = parallel::map(&shipping, |path| read_small(root, path).map(|src| made_by(path, &src, &removed)).unwrap_or_default());
-    for text in made.into_iter().flatten() {
-        removed.remove(&text);
+    let made = parallel::map(&shipping, |path| {
+        let texts = made_by(path, &read_small(root, path)?, &removed);
+        (!texts.is_empty()).then(|| ((*path).clone(), texts))
+    });
+    for (_, texts) in that_ship(made.into_iter().flatten().collect(), &read, &overrides) {
+        removed.retain(|text, _| !texts.contains(text));
     }
     Ok(hits.into_iter().filter(|(text, _)| removed.contains_key(text)).map(|(_, hit)| hit).collect())
+}
+
+/// Those of the files `found`, each with texts of it, that code which ships can load: no `cfg` on a `mod`
+/// declaration above them keeps them to test builds.
+fn that_ship(
+    found: Vec<(String, Vec<String>)>,
+    read: &dyn Fn(&str) -> Option<String>,
+    overrides: &Overrides,
+) -> impl Iterator<Item = (String, Vec<String>)> {
+    let paths: Vec<String> = found.iter().map(|(path, _)| path.clone()).collect();
+    let cfgs = module_cfgs(&paths, read, overrides);
+    found.into_iter().filter(move |(path, _)| !cfgs.get(path).is_some_and(|preds| preds.iter().any(|pred| loops::test_only(pred))))
 }
 
 /// Whether `new` has a line that names a crate of craft-libs and that `old` does not have.
@@ -90,7 +120,7 @@ fn gains_library(old: &str, new: &str) -> bool {
     new.lines().map(str::trim).any(|line| names_one(line) && !old.contains(line))
 }
 
-/// The messages in the code of `src` that ships.
+/// The messages in the code of `src` that ships when its module does.
 fn messages(path: &str, src: &str) -> Vec<String> {
     let file = File::new(path, src);
     let Some(m) = loops::shipped(&file, &[]) else { return vec![] };
@@ -161,8 +191,10 @@ fn is_compared(m: &[u8], from: usize, to: usize) -> bool {
     let mut to = to + m[to..].iter().take_while(|&&c| c == b'#').count();
     loop {
         for method in [&b".to_owned()"[..], b".to_string()", b".into()"] {
-            if m[to..].starts_with(method) {
-                to += method.len();
+            // A chain can go on in the next line.
+            let after = skip_ws(m, to);
+            if m[after..].starts_with(method) {
+                to = after + method.len();
             }
         }
         while from > 0 && (m[from - 1].is_ascii_whitespace() || m[from - 1] == b'&') {
@@ -184,9 +216,16 @@ fn is_compared(m: &[u8], from: usize, to: usize) -> bool {
             (b"assert_eq" | b"assert_ne", true) => return place < 2,
             (b"contains" | b"starts_with" | b"ends_with", false) => return args.len() == 1 && m[..start].ends_with(b"."),
             (b"Some" | b"Ok" | b"Err", false) if args.len() == 1 => (from, to) = (start, close + 1),
+            (b"", false) if groups(m, open) && args[0].1 == close => (from, to) = (open, close + 1),
             _ => return false,
         }
     }
+}
+
+/// Whether the `(` at `open`, with no name just before it, starts an expression. After `>`, `)` or `]` it starts
+/// the arguments of a call.
+fn groups(m: &[u8], open: usize) -> bool {
+    !matches!(m[..open].trim_ascii_end().last(), Some(b'>' | b')' | b']'))
 }
 
 /// The messages of `removed` that a literal of the code of `src` that ships can write or be a part of.
@@ -236,6 +275,7 @@ mod tests {
 
     const APP: &str = "crates/app/src/lib.rs";
     const TESTS: &str = "crates/app/src/tests.rs";
+    const SUPPORT: &str = "crates/app/src/support.rs";
     const OLD: &str = "the file has no artboard to export";
     const NEW: &str = "there is no artboard to export";
     const NONE: [usize; 0] = [];
@@ -261,7 +301,8 @@ mod tests {
         let found = since(root, &tree, &crate::repo_files(root).unwrap()).unwrap();
         if !found.is_empty() {
             let failed = finish(&found, 0, 1, "main").unwrap_err();
-            assert!(failed.contains("[removed-message]") && failed.contains(OLD) && failed.contains(APP), "{failed}");
+            let from = if base.iter().any(|(path, _)| *path == SUPPORT) { SUPPORT } else { APP };
+            assert!(failed.contains("[removed-message]") && failed.contains(OLD) && failed.contains(from), "{failed}");
         }
         assert!(found.iter().all(|hit| hit.path == TESTS));
         found.iter().map(|hit| hit.line).collect()
@@ -288,6 +329,10 @@ mod tests {
             format!("assert_eq!(status(), Some(\"{OLD}\"));"),
             format!("assert_eq!(status(), r#\"{OLD}\"#);"),
             format!("assert!(export().unwrap_err() == \"{OLD}\");"),
+            format!("assert_ne!(status(), (\"{OLD}\"));"),
+            format!("assert_eq!(status(), Some(&(\"{OLD}\".to_owned())));"),
+            format!("assert!((\"{OLD}\") != status());"),
+            format!("assert_eq!(status(), \"{OLD}\"\n        .to_owned());"),
             format!("assert!(!status().contains(\"{OLD}\"));"),
             format!("assert!(status().starts_with(&\"{OLD}\"));"),
         ] {
@@ -300,6 +345,10 @@ mod tests {
         let compared = format!("assert_eq!(export().unwrap_err(), \"{OLD}\");");
         let given = test(&format!("let given = \"{OLD}\";\n    {compared}"));
         assert_eq!(after_change(&given), NONE, "a text of the test");
+        for call in ["parse::<Status>", "handlers[0]", "handler()", "show"] {
+            let called = test(&format!("assert_eq!({call}(\"{OLD}\"), 1);\n    {compared}"));
+            assert_eq!(after_change(&called), NONE, "the argument of {call}");
+        }
         let longer = test(&format!("{compared}\n    assert_eq!(status(), \"Error: {OLD}\");"));
         assert_eq!(after_change(&longer), [3], "a longer text that a test compares with");
         assert_eq!(after_change(&longer.replace("assert_eq!(status(), ", "show(")), NONE, "a longer text of the test");
@@ -324,6 +373,32 @@ mod tests {
         assert_eq!(other("crates/app/src/i18n/cs.tsv", &format!("@msg\t{OLD}\tnelze")), [3], "the source of a translation");
         assert_eq!(other("crates/app/src/i18n/en-gb.tsv", &format!("@msg\tother\t{OLD}")), NONE, "a translation");
         assert_eq!(other("Cargo.lock", "version = 4\n"), [3], "a file that Git does not track");
+    }
+
+    #[test]
+    fn a_module_that_only_test_builds_load_does_not_ship() {
+        let tests = test(&format!("assert_ne!(status(), \"{OLD}\");"));
+        let note = format!("pub const NOTE: &str = \"{OLD}\";\n");
+        let (shipped, gated) = ("mod support;\n", "#[cfg(test)]\nmod support;\n");
+        // The change deletes the text of the module.
+        let removed = |app: &str| {
+            let base = [(APP, app), (SUPPORT, note.as_str()), (TESTS, tests.as_str())];
+            hits(&base, &[base[0], (SUPPORT, "pub const NOTE: &str = \"\";\n"), base[2]])
+        };
+        assert_eq!((removed(shipped), removed(gated)), (vec![3], vec![]));
+        // The change deletes the module too.
+        let deleted = |app: &str| {
+            let base = [(APP, app), (SUPPORT, note.as_str()), (TESTS, tests.as_str())];
+            hits(&base, &[(APP, "fn f() {}\n"), base[2]])
+        };
+        assert_eq!((deleted(shipped), deleted(gated)), (vec![3], vec![]));
+        // The module has a part of the message.
+        let part = "pub const END: &str = \"no artboard to export\";\n";
+        let given = |app: &str| {
+            let old = format!("{app}fn e() -> &'static str {{ \"{OLD}\" }}\n");
+            hits(&[(APP, &old), (TESTS, &tests)], &[(APP, app), (SUPPORT, part), (TESTS, &tests)])
+        };
+        assert_eq!((given(shipped), given(gated)), (vec![], vec![3]));
     }
 
     #[test]

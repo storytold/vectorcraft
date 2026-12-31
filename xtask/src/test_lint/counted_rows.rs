@@ -15,13 +15,13 @@
 //!   of ranges has the size that its format gives it.
 //! - A list whose length an assertion of the file compares with the same number (`assert_eq!(CASES.len(), 12)`).
 //!   The assertion has to name this list: `Other::CASES`, `other::CASES` and a `CASES` declared in a block
-//!   closer to the assertion are other lists. A name that different builds import from different places can
-//!   be any of them, and a file that a `#[path]` or an `include!` loads can be a module of any name.
+//!   closer to the assertion are other lists. A name that different test builds import from different places
+//!   can be any of them, and a file that a `#[path]` or an `include!` loads can be a module of any name.
 //!
 //! A file whose `mod` declaration holds only in test builds (`#[cfg(test)] mod cases;`) is test code.
 
 use super::flow::{type_name, unborrowed};
-use super::loops::test_only;
+use super::loops::{is_word, test_only};
 use super::tag_count::comparisons;
 use super::{
     File, Hit, Rule, angle_end, associated_item_header, block_close, can_run_in_tests, cfg_requires_test, cfgs_at, enclosing_block, in_regions,
@@ -208,13 +208,14 @@ fn item_named(file: &File, name: &[u8], at: usize, pos: usize) -> bool {
 
 /// The names of the modules or types that `alias` can stand for at `pos`: the one that the closest import
 /// in force there renames (`use a::cases as alias;`), or `alias` itself without one, and the ones of the
-/// imports that only some builds have (`#[cfg(feature = "x")] use a::cases as alias;`).
+/// imports that only some builds have (`#[cfg(feature = "x")] use a::cases as alias;`). An import that no test
+/// build has does not count, nor does one in a block further out than the import in force.
 fn names_of(file: &File, alias: &str, pos: usize) -> Vec<String> {
     let m = &file.m;
     let module = inline_module_blocks(m, pos);
-    let mut names = vec![];
-    let closest = words(m, b"use", 0, m.len())
+    let (in_force, conditional): (Vec<_>, Vec<_>) = words(m, b"use", 0, m.len())
         .into_iter()
+        .filter(|&at| cfgs_at(&file.cfgs, at).iter().all(|(pred, _, _)| can_run_in_tests(pred)))
         .filter_map(|at| {
             let tree = norm_words(&m[at + 3..statement_end(m, at)]);
             let name = use_leaves(&tree).into_iter().find_map(|leaf| {
@@ -224,15 +225,26 @@ fn names_of(file: &File, alias: &str, pos: usize) -> Vec<String> {
             })?;
             let scope = enclosing_block(m, at).map_or(0, |(open, _)| open + 1);
             let visible = scope <= pos && pos < block_close(m, at) && inline_module_blocks(m, at) == module;
-            if visible && !is_there(file, at, pos) {
-                names.push(name);
-                return None;
-            }
-            visible.then_some((scope, name))
+            visible.then(|| (scope, name, is_there(file, at, pos)))
         })
-        .max_by_key(|(scope, _)| *scope);
-    names.push(closest.map_or_else(|| alias.to_owned(), |(_, name)| name));
-    names
+        .partition(|&(.., is_there)| is_there);
+    let (closest, name, _) = in_force.into_iter().max_by_key(|&(scope, ..)| scope).unwrap_or_else(|| (0, alias.to_owned(), true));
+    let others = conditional.into_iter().filter(|&(scope, ..)| scope >= closest).map(|(_, name, _)| name);
+    others.chain([name]).collect()
+}
+
+/// Where the type of the qualified path `open..end` ends: at the `as` in front of its trait, outside the arguments
+/// of the type, or at `end` without one.
+fn qualified_type_end(m: &[u8], open: usize, end: usize) -> usize {
+    let mut at = open + 1;
+    while at < end && !is_word(m, at, b"as") {
+        at = match m[at] {
+            b'<' => angle_end(m, at),
+            b'(' | b'[' | b'{' => matching(m, at).map_or(end, |close| close + 1),
+            _ => at + 1,
+        };
+    }
+    at.min(end)
 }
 
 /// Whether the type of the qualified path at `pos`, `<Kind>` or `<a::Kind<u8> as Names>`, names the type `own`.
@@ -240,8 +252,7 @@ fn qualifies(file: &File, pos: usize, own: &str) -> bool {
     let m = &file.m;
     let open = skip_ws(m, pos);
     let end = angle_end(m, open);
-    let to = words(m, b"as", open, end).last().copied().unwrap_or(end);
-    let text = norm(&m[open + 1..to]);
+    let text = norm(&m[open + 1..qualified_type_end(m, open, end)]);
     // The types in the arguments of the type have lists of their own.
     let path = text.split(['<', '>']).next().unwrap_or_default().trim_end_matches(':');
     let name = path.rsplit("::").next().unwrap_or(path);
@@ -292,7 +303,8 @@ fn module_leads_to(file: &File, mut parts: Vec<&str>, mut from_here: Vec<String>
     // A `#[path]` or an `include!` can load the file under any name.
     let reaches = |parts: &[&str]| {
         if file.alternate_module {
-            parts.iter().rev().zip(modules.iter().rev()).all(|(a, b)| a == b)
+            // The crate root has no inline module.
+            (!parts.is_empty() || modules.is_empty()) && parts.iter().rev().zip(modules.iter().rev()).all(|(a, b)| a == b)
         } else {
             ends_alike(parts, &file_modules(file.path, modules))
         }
@@ -490,6 +502,8 @@ mod tests {
             ("impl Names for Kind {\nLIST}\n", "<r#Kind as Names>::NAMES"),
             ("impl Kind {\nLIST}\n", "<Kind>::NAMES"),
             ("impl<T> Names for Kind<T> {\nLIST}\n", "<super::Kind::<u8> as Names>::NAMES"),
+            ("impl<T> Names<T> for Kind {\nLIST}\n", "<Kind as Names<<Row as Source>::Item>>::NAMES"),
+            ("impl<T> Names for Kind<T> {\nLIST}\n", "<Kind<<Row as Source>::Item> as Names>::NAMES"),
             ("impl Kind {\nLIST}\nuse super::Kind as K;\n", "<K>::NAMES"),
             ("impl Names for Kind {\nLIST}\nuse super::Kind as K;\n", "<K as Names>::NAMES"),
             (
@@ -525,6 +539,9 @@ mod tests {
                 "impl Kind {\nLIST}\n#[cfg(feature = \"x\")]\nuse super::Other as K;\n#[cfg(not(feature = \"x\"))]\nuse super::Third as K;\n",
                 "K::NAMES",
             ),
+            ("impl<T> Names<T> for Kind {\nLIST}\n", "<Other as Names<<Kind as Source>::Item>>::NAMES"),
+            ("impl Kind {\nLIST}\n#[cfg(any())]\nuse super::Kind as K;\nuse super::Other as K;\n", "K::NAMES"),
+            ("impl Kind {\nLIST}\n#[cfg(not(test))]\nuse super::Kind as K;\n#[cfg(test)]\nuse super::Other as K;\n", "K::NAMES"),
             ("mod a {\nLIST}\n", "b::NAMES"),
             ("mod a {\nLIST}\nuse self::b as fixtures;\n", "fixtures::NAMES"),
             ("mod a {\nmod b {\nLIST}\n}\nuse a::{c as fixtures};\n", "fixtures::NAMES"),
@@ -539,6 +556,12 @@ mod tests {
             let src = format!("{src}fn t() {{\nassert_eq!({asserted}.len(), 9);\n}}\n");
             assert_eq!(found(&src), 1, "{src}");
         }
+        // An import in the function hides the one of some builds outside it.
+        let hidden = |inner: &str| {
+            let outer = "impl Kind {\nLIST}\n#[cfg(feature = \"x\")]\nuse super::Kind as K;\n";
+            found(&format!("{outer}fn t() {{\n{inner}use super::Other as K;\nassert_eq!(K::NAMES.len(), 9);\n}}\n"))
+        };
+        assert_eq!((hidden(""), hidden("#[cfg(unix)]\n")), (1, 0));
         // `Self` is the type of the block around it.
         let own = |name: &str| found(&format!("impl Kind {{\nLIST}}\nimpl {name} {{\nfn t() {{\nassert_eq!(Self::NAMES.len(), 9);\n}}\n}}\n"));
         assert_eq!((own("Kind"), own("Other")), (0, 1));
@@ -571,6 +594,9 @@ mod tests {
         let elsewhere = asserted("crate::cases::a::NAMES");
         assert_eq!((found(&elsewhere, true), found(&elsewhere, false)), (0, 1));
         assert_eq!(found(&asserted("crate::cases::b::NAMES"), true), 1, "a list of another inline module");
+        assert_eq!(found(&asserted("crate::NAMES"), true), 1, "a list of the crate root");
+        let of_file = format!("{list}fn t() {{\nassert_eq!(crate::NAMES.len(), 9);\n}}\n");
+        assert_eq!((found(&of_file, true), found(&of_file, false)), (0, 1), "a crate root that includes the file");
     }
 
     #[test]

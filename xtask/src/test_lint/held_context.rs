@@ -12,9 +12,14 @@
 //! It misses a call on another name of the same context, such as `ctx` inside `ui.data_mut`, a function that
 //! gets the context, and the other methods of the context. It leaves out a closure that has the name without a
 //! `.` before the call, which can be a parameter or a local of its own, and a call in a `move` closure
-//! inside it, which can run later.
+//! inside it, which can run later. It also leaves out a call in a closure or an `async` block that is itself
+//! the value the closure returns.
+//!
+//! It does not follow another closure without `move`, such as one that a local or a `Box::new(…)` takes out of
+//! the closure, and reports a call in it.
 
 use super::flow::{arguments, receiver};
+use super::loops::is_word;
 use super::{
     File, Hit, Rule, calls_at, closure_body_start, closure_params_end, contains, enclosing_open, is_ident, matching, norm, skip_ws, split_args,
     statement_end, words,
@@ -80,7 +85,8 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             continue;
         }
         for inner in locks.iter().filter(|inner| end < inner.at && inner.at < to && inner.of == outer.of) {
-            if !(outer.writes || inner.writes) || is_rebound(m, first, end, inner.at) || can_run_later(m, end, inner.at) {
+            let runs_later = can_run_later(m, end, inner.at) || is_returned(m, end, to, inner.at);
+            if !(outer.writes || inner.writes) || is_rebound(m, first, end, inner.at) || runs_later {
                 continue;
             }
             let note = format!("`{}` waits for `{}`, whose closure it is in: both lock the context of `{}`", inner.method, outer.method, outer.of);
@@ -116,6 +122,29 @@ fn lock(m: &[u8], at: usize, method: String) -> Option<Lock> {
 /// parameter does.
 fn is_rebound(m: &[u8], name: &[u8], from: usize, to: usize) -> bool {
     words(m, name, from + 1, to).into_iter().any(|at| !m[at + name.len()..].trim_ascii_start().starts_with(b"."))
+}
+
+/// Whether the code at `at` is in a closure or an `async` block that the closure returns, whose parameters end at
+/// `params_end` and which ends at `to`: `|_| || ctx.request_repaint()`. The lock is released before it runs.
+fn is_returned(m: &[u8], params_end: usize, to: usize, at: usize) -> bool {
+    let mut value = closure_body_start(m, params_end, to);
+    if m.get(value) == Some(&b'{')
+        && let Some(close) = matching(&m[..to], value).filter(|&close| m[close + 1..to].trim_ascii().is_empty())
+    {
+        // The value of a block stands after its last `;`.
+        let mut end = value;
+        while end < close {
+            value = end + 1;
+            end = statement_end(&m[..close], value);
+        }
+        value = skip_ws(m, value);
+    }
+    let inner = if is_word(m, value, b"async") { skip_ws(m, value + "async".len()) } else { value };
+    match m.get(inner) {
+        Some(b'|') => inner < at,
+        Some(b'{') if inner > value => inner < at && matching(m, inner).is_some_and(|close| at < close),
+        _ => false,
+    }
 }
 
 /// Whether the code at `at` is in a `move` closure or an `async move` block that starts after `from`.
@@ -160,6 +189,9 @@ mod tests {
             "ctx.data_mut(|d| { let later = move || 0; d.insert_temp(id, later); ctx.request_repaint(); });",
             "ctx.data_mut(|d| d.insert_temp(later(move |a, b| a + b), ctx.content_rect()));",
             "ctx.data_mut(|d| d.insert(move || { f(); }, ctx.content_rect()));",
+            "ctx.data_mut(|d| d.keys().for_each(|_| ctx.request_repaint()));",
+            "ctx.data_mut(|d| { d.keys().for_each(|_| ctx.request_repaint()); || 0 });",
+            "ctx.data_mut(|_| (|| ctx.request_repaint())());",
             "app.ctx.memory_mut(|m| { app.ctx.request_repaint(); });",
             "ui.data_mut(|d| d.insert_temp(id, ui.input(|i| i.time)));",
             "ui.ctx().data_mut(|d| d.insert_temp(id, ui.input(|i| i.time)));",
@@ -187,6 +219,10 @@ mod tests {
             "ctx.data_mut(|d| d.insert_temp(id, later(move || -> Result<(), Error> { ctx.request_repaint(); Ok(()) })));",
             "ctx.data_mut(|d| d.insert_temp(id, later(move |a, b| { f(a, b); ctx.request_repaint(); })));",
             "ctx.data_mut(|d| { let later = move || g(1, ctx.content_rect()); d.insert_temp(id, later); });",
+            "let later = ctx.data_mut(|_| || ctx.request_repaint());\nlater();",
+            "let later = ctx.data_mut(|d| { d.clear(); |n| { g(n); ctx.request_repaint(); } });",
+            "let later = ctx.data_mut(|_| async { ctx.request_repaint(); });",
+            "let later = ctx.data_mut(|d| { d.clear(); async || ctx.request_repaint() });",
             "ui.data_mut(|d| d.insert_temp(id, ui.layer_id()));",
             "ui.data_mut(|d| d.insert_temp(id, ui.available_width()));",
             "table.data_mut(|d| table.input(|i| i.len()));",

@@ -17,17 +17,24 @@
 //! takes the name from another crate. The rule misses imports under another name or inside a `use {…}`
 //! group without a crate before the braces. It also misses a cursor or format passed in from a local or
 //! another function. It skips explicit non-TIFF formats, including one set on a local reader with
-//! `set_format` later in the same block, when no later `set_format` of that reader can make it a TIFF.
+//! `set_format` later in the same block, when no `set_format` of that reader can make it a TIFF and nothing uses
+//! the reader before its format is set, other than to set or ask for its limits or its format.
 
 use super::flow::{arguments, is_declared, path_start, plain_let, receiver};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, enclosing_open, imports, matching, norm, skip_ws, statement_end, statement_start, words};
+use super::{
+    File, Hit, Rule, block_close, calls_at, contains, enclosing_open, imports, is_ident, matching, name_at, norm, skip_ws, statement_end,
+    statement_start, words,
+};
 
 /// What the code has when it can have such a call.
 const NAMES: [&[u8]; 3] = [b"load", b"ImageReader", b"Decoder"];
 
 /// The functions that the rule knows.
 const CALLS: [&str; 5] = ["load_from_memory", "load_from_memory_with_format", "load", "new", "with_format"];
+
+/// The methods of a reader that leave its image unread.
+const SETS: [&str; 4] = ["format", "limits", "no_limits", "set_format"];
 
 /// Whether a `use` of `m` names `name`, and each one that does starts with the crate `krate`.
 fn imported(m: &[u8], krate: &[u8], name: &str) -> bool {
@@ -66,7 +73,8 @@ fn names_another(m: &[u8], reader: &str, from: usize, at: usize) -> bool {
 }
 
 /// Whether the reader made at `start..at` is the value of a `let`, as it is or after `with_guessed_format`, that is
-/// followed in its block by a `set_format` with a format other than TIFF, and by none with another argument.
+/// followed in its block by a `set_format` with a format other than TIFF, and by none with another argument. Nothing
+/// can read the image before such a call in the same block or in one around the use.
 fn sets_other_format(m: &[u8], start: usize, at: usize) -> bool {
     let Some(block) = enclosing_open(m, start).filter(|&open| m[open] == b'{') else { return false };
     let Some(end) = matching(m, block) else { return false };
@@ -96,7 +104,24 @@ fn sets_other_format(m: &[u8], start: usize, at: usize) -> bool {
         let args = arguments(m, call);
         matches!(args.as_slice(), [(from, to)] if names_other_format(&norm(&m[*from..*to])))
     };
-    setters.iter().any(|&call| enclosing_open(m, call) == Some(block)) && setters.iter().all(|&call| other(call))
+    let is_set = |at: usize| setters.iter().any(|&call| call < at && at < block_close(m, call));
+    let used_before = words(m, reader.as_bytes(), to + 1, end)
+        .into_iter()
+        .any(|used| can_read(m, &reader, used) && !is_set(used) && !names_another(m, &reader, to + 1, used));
+    setters.iter().any(|&call| enclosing_open(m, call) == Some(block)) && setters.iter().all(|&call| other(call)) && !used_before
+}
+
+/// Whether the name `reader` at `at` can read the image: it is no field of another value, no name that a `let`
+/// declares again, and no receiver of a method of [`SETS`].
+fn can_read(m: &[u8], reader: &str, at: usize) -> bool {
+    let before = m[..at].trim_ascii_end();
+    let is_field = before.ends_with(b".") && !before.ends_with(b"..");
+    let binding = before.strip_suffix(b"mut").map_or(before, <[u8]>::trim_ascii_end);
+    let is_declared_again = binding.strip_suffix(b"let").is_some_and(|before| !before.last().copied().is_some_and(is_ident));
+    let dot = skip_ws(m, at + reader.len());
+    let (from, to) = name_at(m, dot + 1);
+    let is_setting = m.get(dot) == Some(&b'.') && SETS.iter().any(|name| name.as_bytes() == &m[from..to]);
+    !is_field && !is_declared_again && !is_setting
 }
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
@@ -227,6 +252,27 @@ mod tests {
         );
         assert_ne!(shadowed, png);
         assert_eq!(hits_in(FILE, &shadowed), []);
+        // What stands between the reader and its format.
+        let before = |code: &str| {
+            let src = png.replace("    img.set_format", &format!("{code}    img.set_format"));
+            assert_ne!(src, png);
+            hits_in(FILE, &src).len()
+        };
+        for code in [
+            "    if !png_only {\n        return img.decode();\n    }\n",
+            "    show(&mut img);\n",
+            "    if png_only {\n        img.set_format(ImageFormat::Png);\n    }\n    show(&mut img);\n",
+        ] {
+            assert_eq!(before(code), 1, "{code}");
+        }
+        for code in [
+            "    img.limits(limits);\n",
+            "    if jpeg {\n        img.set_format(ImageFormat::Jpeg);\n        return img.decode();\n    }\n",
+            "    {\n        let mut img = ImageReader::open(path)?;\n        img.decode()?;\n    }\n",
+            "    self.img.decode()?;\n",
+        ] {
+            assert_eq!(before(code), 0, "{code}");
+        }
         let other = png.replace("img.set_format", "other.set_format");
         assert_eq!(hits_in(FILE, &other).iter().map(|h| h.line).collect::<Vec<_>>(), [2]);
         let outside = format!("{src}\nfn another() {{ img.set_format(ImageFormat::Png); }}");
