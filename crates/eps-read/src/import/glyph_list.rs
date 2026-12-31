@@ -6,9 +6,10 @@ use read_fonts::ps::agl;
 
 use super::text::named_char;
 
-/// The character the list gives glyph name `name`, when type can be set in it ([`is_letter`]).
+/// The character the list gives glyph name `name`, or a `uniXXXX` or `uXXXXX` name's own, when type can
+/// be set in it ([`is_letter`]).
 ///
-/// Names that aren't the list's own say none here: those of ITC Zapf Dingbats ([`is_dingbat`]) are
+/// Other names say none here: those of ITC Zapf Dingbats ([`is_dingbat`]) are
 /// read by [`super::symbol::char_named`], and a name with a suffix (`a.sc`) is another form of its
 /// letter.
 pub(super) fn char_named(name: &str) -> Option<char> {
