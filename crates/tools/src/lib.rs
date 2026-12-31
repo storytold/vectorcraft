@@ -1215,6 +1215,8 @@ pub(crate) mod testutil {
             constrain_angle: 0.0,
             keyboard_increment: 1.0,
             freeform_point: None,
+            freeform_point_added: false,
+            freeform_point_removed: false,
             raster_sample: 1,
             preview_bounds: false,
             scale_strokes: false,
