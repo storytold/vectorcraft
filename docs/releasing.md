@@ -81,7 +81,9 @@ the host Flatpak interface, and read-only access to the shared version choices.
 
 For macOS, `<arch>` is `aarch64` for Apple silicon, `x86_64` for Intel, or `universal` during the transition.
 
-`vectorcraft --version` and `vectorcraft-cli --version` print the version from `Cargo.toml`.
+In a stable build, `vectorcraft --version` and `vectorcraft-cli --version` print the version from
+`Cargo.toml`. In a Nightly build both print the Nightly's own version
+([Nightly release preparation](nightly-release-preparation.md)).
 
 **Fonts.** Every build job checks out [craft-fonts](https://github.com/storytold/craft-fonts) at a
 pinned commit (the `ref:` of its craft-fonts checkout step) and builds with `CRAFT_FONTS_DIR` and
