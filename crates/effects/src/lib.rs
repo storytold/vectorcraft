@@ -39,6 +39,7 @@ pub mod addons;
 mod adjust;
 mod bake;
 mod brush_box;
+mod choices;
 mod clip;
 pub mod contour;
 pub mod dataurl;
@@ -118,6 +119,7 @@ pub use bake::{
     open_copied_clips, sized_clip_copies_pass_limit,
 };
 pub use brush_box::{BrushBox, brush_art_box};
+pub use choices::{ChoiceWords, choice_words};
 pub use clip::{
     ElementSeams, PieceAlpha, WarpSeams, blends_with_its_group, clip_has_effects, clip_members, clip_outline, clip_outline_for_output,
     clip_paint_effects, clip_paints, clip_paints_kept, clipped_warp_piece, clips_partly, expand_clipping, expanded_clip, geometric_clip_outline,
@@ -155,7 +157,14 @@ pub use marks::{
     without_carried_marks, without_outer_crop_marks,
 };
 pub use member_images::drawn_container;
+pub use offset::kept::OffsetRoom;
 pub use offset::offset_filled;
+/// Counts the Offset Path results this thread made because the store did not have them, including results it made
+/// again after the store removed them to make room.
+#[cfg(feature = "work-count")]
+pub fn offsets_made() -> usize {
+    offset::kept::OFFSETS_MADE.get()
+}
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, last_pass, paints_silhouette};
 pub use piece_boxes::PieceBoxes;
