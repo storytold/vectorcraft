@@ -5,7 +5,8 @@
 //! back in a file for an earlier app ([`Document::store_legacy_pucker_bloat`]), so the anchors stay
 //! where they were (an amount past 100 is capped in that file and is 100 when it opens here
 //! again). Graphic style library files (`.vcstyles`) before version 3 have their amounts
-//! halved when they are read ([`crate::style_libs::read`]).
+//! halved when they are read ([`crate::style_libs::read`]), and one is written as version 2 with
+//! the amounts doubled unless one is past 100 ([`crate::style_libs::write`]).
 
 use serde_json::{Value, json};
 
@@ -23,13 +24,24 @@ pub(crate) const FULL_AMOUNT_SINCE: u32 = 4;
 
 /// `e`'s amount, kept within the effect's range, times `k`, kept within it again: `true` when that
 /// last limit changes the amount. An effect without a readable amount moves nothing and stays as
-/// it is.
+/// it is. A whole number stays one when the result is whole.
 fn scale(e: &mut Effect, k: f64) -> bool {
     let Some(amount) = number(&e.params, AMOUNT) else { return false };
     let Value::Object(m) = &mut e.params else { return false };
     let scaled = amount.clamp(-LIMIT, LIMIT) * k;
-    m.insert(AMOUNT.into(), json!(scaled.clamp(-LIMIT, LIMIT)));
+    let kept = scaled.clamp(-LIMIT, LIMIT);
+    let whole = kept.fract() == 0.0 && m.get(AMOUNT).is_some_and(Value::is_i64);
+    m.insert(AMOUNT.into(), if whole { json!(kept as i64) } else { json!(kept) });
     scaled.abs() > LIMIT
+}
+
+/// Double every Pucker & Bloat amount of a graphic style library, for an app that moves an anchor
+/// half its amount. Returns `true` when an amount is past 100% either way, which that app can't
+/// hold.
+pub(crate) fn double_library(lib: &mut StyleLibrary) -> bool {
+    let mut capped = false;
+    lib.each_effect(PUCKER_BLOAT, &mut |e| capped |= scale(e, 2.0));
+    capped
 }
 
 /// Halve every Pucker & Bloat amount of a graphic style library.
@@ -64,6 +76,13 @@ impl Document {
         }
         capped
     }
+
+    /// Would [`Document::store_legacy_pucker_bloat`] cap an amount: is any, a hidden effect's too,
+    /// past 100% either way?
+    pub fn has_uncapped_pucker_bloat(&self) -> bool {
+        self.version >= FULL_AMOUNT_SINCE
+            && self.any_effect(PUCKER_BLOAT, &|params| twist::number(params, AMOUNT).is_some_and(|amount| amount.abs() * 2.0 > LIMIT))
+    }
 }
 
 #[cfg(test)]
@@ -83,7 +102,9 @@ mod tests {
 
     #[test]
     fn amounts_are_read_as_the_effect_reads_them() {
-        assert_eq!(scaled(json!({"amount": 50, "x": 1}), 0.5), json!({"amount": 25.0, "x": 1}));
+        assert_eq!(scaled(json!({"amount": 50, "x": 1}), 0.5), json!({"amount": 25, "x": 1}));
+        assert_eq!(scaled(json!({"amount": 25}), 2.0), json!({"amount": 50}), "a whole number stays one");
+        assert_eq!(scaled(json!({"amount": 25}), 0.5), json!({"amount": 12.5}));
         assert_eq!(scaled(json!({"amount": "-40 %"}), 0.5), json!({"amount": -20.0}));
         // An amount past the range drew at its end.
         assert_eq!(scaled(json!({"amount": 900.0}), 0.5), json!({"amount": 100.0}));
@@ -131,6 +152,12 @@ mod tests {
     /// hidden effect too.
     #[test]
     fn amounts_an_earlier_app_cannot_take_are_reported() {
+        // Found before the conversion as the conversion reports it.
+        let capped_in = |d: &mut Document| {
+            let found = d.has_uncapped_pucker_bloat();
+            assert_eq!(d.store_legacy_pucker_bloat(), found);
+            found
+        };
         let look = |amount: f64, visible: bool| {
             let mut a = Appearance::default_art();
             a.effects = vec![Effect { visible, ..effect(json!({"amount": amount})) }];
@@ -146,26 +173,26 @@ mod tests {
         for (amount, capped) in [(0.0, false), (100.0, false), (-100.0, false), (100.5, true), (-150.0, true), (200.0, true)] {
             for visible in [true, false] {
                 let mut d = art(look(amount, visible));
-                assert_eq!(d.store_legacy_pucker_bloat(), capped, "{amount}%, visible: {visible}");
-                assert!(!d.store_legacy_pucker_bloat(), "{amount}%: a document of an earlier version is left as it is");
+                assert_eq!(capped_in(&mut d), capped, "{amount}%, visible: {visible}");
+                assert!(!capped_in(&mut d), "{amount}%: a document of an earlier version is left as it is");
             }
         }
         // One amount past the limit among others that fit, whichever comes last.
         let mut d = art(look(150.0, true));
         let (id, l) = (d.alloc_id(), d.layers[0].id);
         d.insert(Some(l), 1, Node::path(id, square(), look(50.0, true))).unwrap();
-        assert!(d.store_legacy_pucker_bloat(), "beside an amount that fits");
+        assert!(capped_in(&mut d), "beside an amount that fits");
         let mut styled = art(Appearance::default_art());
         styled.graphic_styles.push(GraphicStyle::new("G", look(150.0, true)));
-        assert!(styled.store_legacy_pucker_bloat(), "a graphic style");
+        assert!(capped_in(&mut styled), "a graphic style");
         let mut symbol = art(Appearance::default_art());
         let id = symbol.alloc_id();
         let drawn = std::sync::Arc::new(Node::path(id, square(), look(-150.0, true)));
         symbol.symbols.push(crate::Symbol { name: "S".into(), art: drawn, dynamic: false });
-        assert!(symbol.store_legacy_pucker_bloat(), "a symbol");
+        assert!(capped_in(&mut symbol), "a symbol");
         let mut brush = art(Appearance::default_art());
         brush.unknown.insert("brushes".into(), json!([{"name": "B", "art": {"id": 99, "appearance": look(150.0, true)}}]));
-        assert!(brush.store_legacy_pucker_bloat(), "a brush");
+        assert!(capped_in(&mut brush), "a brush");
     }
 
     /// Area type's frame has fills, strokes and effects of its own.
@@ -185,6 +212,7 @@ mod tests {
             let crate::NodeKind::Text(t) = &d.node(id).unwrap().kind else { panic!("the type") };
             t.type_path_paint.as_ref().unwrap().effects[0].params[AMOUNT].as_f64()
         };
+        assert!(d.any_effect(PUCKER_BLOAT, &|params| params[AMOUNT] == json!(50.0)), "found");
         d.store_legacy_pucker_bloat();
         assert_eq!(amount(&d), Some(100.0), "doubled for an earlier app");
         d.migrate_pucker_bloat();
@@ -211,37 +239,40 @@ mod tests {
             let crate::RepeatKind::Repeater(grid) = &r.kind else { panic!("a Repeater") };
             grid.boundary_distortion.as_ref().unwrap().effects[0].params[AMOUNT].as_f64()
         };
+        assert!(d.any_effect(PUCKER_BLOAT, &|params| params[AMOUNT] == json!(50.0)), "found");
         d.store_legacy_pucker_bloat();
         assert_eq!(amount(&d), Some(100.0), "doubled for an earlier app");
         d.migrate_pucker_bloat();
         assert_eq!(amount(&d), Some(50.0), "halved when it opens here");
     }
 
+    /// A library file holds the amounts doubled in version 2, which earlier apps read, and as they
+    /// are in version 4, which one with an amount past 100% is written in.
     #[test]
     fn style_libraries_before_version_3_have_their_amounts_halved() {
-        let mut look = Appearance::default_art();
-        look.effects = vec![effect(json!({"amount": 50.0}))];
-        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
-        let tile = std::sync::Arc::new(Node::path(crate::NodeId(1), square, look.clone()));
-        let brush = json!({"name": "B", "type": "art", "art": {"appearance": look}});
-        let lib = StyleLibrary {
-            name: "L".into(),
-            styles: vec![GraphicStyle::new("G", look)],
-            patterns: vec![crate::PatternDef::new("P", vec![tile])],
-            brushes: vec![brush],
+        let library = |amount: f64| {
+            let mut look = Appearance::default_art();
+            look.effects = vec![effect(json!({"amount": amount}))];
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let tile = std::sync::Arc::new(Node::path(crate::NodeId(1), square, look.clone()));
+            let brush = json!({"name": "B", "type": "art", "art": {"appearance": look}});
+            StyleLibrary {
+                name: "L".into(),
+                styles: vec![GraphicStyle::new("G", look)],
+                patterns: vec![crate::PatternDef::new("P", vec![tile])],
+                brushes: vec![brush],
+            }
         };
-        let text = crate::style_libs::write(&lib);
-        assert!(text.contains(r#""version": 4"#), "{text}");
-        for version in ["3", "4"] {
-            let since = text.replacen(r#""version": 4"#, &format!(r#""version": {version}"#), 1);
-            assert_eq!(crate::style_libs::read(&since, "x").unwrap(), lib, "a version {version} file reads as written");
-        }
-        for version in ["1", "2"] {
-            let old = text.replacen(r#""version": 4"#, &format!(r#""version": {version}"#), 1);
-            let old = crate::style_libs::read(&old, "x").unwrap();
-            assert_eq!(old.styles[0].appearance.effects[0].params, json!({"amount": 25.0}), "version {version}");
-            assert_eq!(old.patterns[0].art[0].appearance.effects[0].params, json!({"amount": 25.0}), "version {version}");
-            assert_eq!(old.brushes[0]["art"]["appearance"]["effects"][0]["params"], json!({"amount": 25.0}), "version {version}");
+        for (amount, written, stored) in [(50.0, 2, 100.0), (100.0, 2, 200.0), (150.0, 4, 150.0)] {
+            let text = crate::style_libs::write(&library(amount));
+            let mut file: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!((&file["version"], text.matches(&format!(r#""amount": {stored:.1}"#)).count()), (&json!(written), 3), "{amount}%: {text}");
+            assert_eq!(crate::style_libs::read(&text, "x").unwrap(), library(amount), "{amount}% reads as written");
+            for version in 1..=4 {
+                file["version"] = json!(version);
+                let want = if version < 3 { stored / 2.0 } else { stored };
+                assert_eq!(crate::style_libs::read(&file.to_string(), "x").unwrap(), library(want), "{amount}%, version {version}");
+            }
         }
     }
 }
