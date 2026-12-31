@@ -24,8 +24,8 @@ use super::super::links::{LinkBase, LinkPaths};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param, switch_or};
 use super::load::{ResolvedFile, WrittenFile, load_source_with};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, LossySource, export_destination_key, file_stem, format, format_for_name,
-    is_loss_of, read_document_file, same_file, with_compression_pref, write_encoded,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, LossySource, file_stem, format, format_for_name, is_loss_of,
+    read_document_file, same_file, with_compression_pref, write_encoded,
 };
 use crate::{DocState, Prefs};
 
@@ -1377,6 +1377,14 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkB
     Ok(enc)
 }
 
+/// The file that a write to `path`, which is not there, creates, compared without the case and the Unicode normalization of
+/// its name: a file system such as APFS takes `é` and `e` with a combining accent for one name.
+fn created_file_key(path: &str) -> std::path::PathBuf {
+    use unicode_normalization::UnicodeNormalization as _;
+    // Decomposed before the case is folded: a composed letter can lack an upper case that its base letter has.
+    super::export_names::destination_key_by(path, |name| super::screens::fold(&name.nfd().collect::<String>()))
+}
+
 /// Refuse `plan`, a save of the active document, when it would give the document a file that is another open document's own
 /// ([`DocState::path`]) or that a running save is giving one ([`Session::saving_files`]): two documents with one file could
 /// each replace what the other saved. A copy, a template and a save to the document's own file pass, and so does a path that
@@ -1392,10 +1400,10 @@ pub fn check_not_open_elsewhere(s: &Session, plan: &SavePlan) -> Result<()> {
         return Ok(());
     }
     let target = ResolvedFile::new(path);
-    // Two files that are not there are compared by the files their writes create, without the case of their names.
-    let created = target.real().is_none().then(|| export_destination_key(path));
+    // Two files that are not there are compared by the files their writes create.
+    let created = target.real().is_none().then(|| created_file_key(path));
     let is_target = |file: &str| {
-        let is_created = |created: &std::path::PathBuf| ResolvedFile::new(file).real().is_none() && export_destination_key(file) == *created;
+        let is_created = |created: &std::path::PathBuf| ResolvedFile::new(file).real().is_none() && created_file_key(file) == *created;
         target.is(file) || created.as_ref().is_some_and(is_created)
     };
     let open = s.documents().iter().filter_map(|other| Some((other.uid, other.path.as_deref()?)));

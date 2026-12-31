@@ -556,6 +556,11 @@ mod tests {
 /// A destination compared by its resolved parent, including parents not yet created.
 /// File names follow export case folding; resolved parent identities keep their case.
 pub fn export_destination_key(path: &str) -> std::path::PathBuf {
+    destination_key_by(path, super::screens::fold)
+}
+
+/// The destination `path` with its parent resolved as [`export_destination_key`] resolves it, and `key` of its file name.
+pub(super) fn destination_key_by(path: &str, key: impl FnOnce(&str) -> String) -> std::path::PathBuf {
     #[cfg(not(target_arch = "wasm32"))]
     let path = crate::file_access::resolve(path)
         .ok()
@@ -565,7 +570,7 @@ pub fn export_destination_key(path: &str) -> std::path::PathBuf {
     #[cfg(target_arch = "wasm32")]
     let path = std::path::PathBuf::from(path);
     match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-        (Some(dir), Some(name)) => dir.join(super::screens::fold(name)),
+        (Some(dir), Some(name)) => dir.join(key(name)),
         _ => path,
     }
 }

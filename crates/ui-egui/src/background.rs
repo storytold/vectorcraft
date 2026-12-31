@@ -1273,6 +1273,10 @@ pub(crate) fn show_print_failure(app: &mut VectorcraftApp, show: impl FnOnce(&mu
 /// the callback can report a new line with the refusal in its notes. A failure without a new line
 /// goes in the refusal's notes.
 fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
+    // The job is off the list: a file it was saving to is no longer kept for its document.
+    if job.own_file.is_some() {
+        crate::io::save::tell_saving_files(app);
+    }
     // The line an export sets in place of Cancel Export's is replaced by the next export it reached.
     let cancel_line = job.kind == Kind::Export && job.cancelled() && app.background.export_cancel_line == Some(app.ui.status_sets);
     let Job { label, sets, line, failure_note_at, then, .. } = job;

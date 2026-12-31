@@ -96,6 +96,38 @@ fn a_save_does_not_take_the_file_of_another_open_document() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A deleted file of another open document, and a file that a running save has yet to write, are that document's in
+/// another Unicode spelling of the name too, in either case: a file system can take the spellings for one name.
+#[test]
+fn a_save_does_not_take_another_unicode_spelling_of_the_file_of_another_open_document() {
+    let d = dir("open-elsewhere-unicode");
+    let mut s = session();
+    let composed = path(&d, "caf\u{e9} \u{1f0} \u{3b1}\u{345}\u{301}.vectorcraft");
+    s.execute("document.save", &json!({"path": composed})).unwrap();
+    std::fs::remove_file(&composed).unwrap();
+    let owner = s.active().unwrap().uid;
+    s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+    let refused_spellings = |s: &mut Session| {
+        // The last word's two marks also come in the other order.
+        for name in ["cafe\u{301} j\u{30c}", "CAFE\u{301} J\u{30c}", "CAF\u{c9} J\u{30c}"] {
+            let spelling = path(&d, &format!("{name} \u{3b1}\u{301}\u{345}.vectorcraft"));
+            let refused = s.execute("file.saveAs", &json!({"path": spelling})).unwrap_err().to_string();
+            assert!(refused.contains("open in another document"), "{name:?}: {refused}");
+        }
+    };
+    refused_spellings(&mut s);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+    s.saving_files = vec![(owner, composed)];
+    refused_spellings(&mut s);
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing was written");
+    // Another letter is another name.
+    let plain = path(&d, "cafe j \u{3b1}.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": plain})).unwrap();
+    assert_eq!(s.doc().unwrap().path.as_deref(), Some(plain.as_str()));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// A client confined by automation roots: a save without a path writes the document's own file, and
 /// when that file is outside the read roots the reply leaves out its `path` and names the files
 /// written beside it by their file names. A reply without a path leaves out a suggested `folder`

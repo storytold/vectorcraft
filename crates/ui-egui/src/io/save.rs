@@ -3297,7 +3297,8 @@ fn check_not_open_elsewhere(app: &mut VectorcraftApp, plan: &SavePlan) -> vector
 }
 
 /// Gives the session the files that running saves make their documents' own ([`vectorcraft_engine::Session::saving_files`]),
-/// before a command that can save: the steps of a batch or a script save in the engine.
+/// when such a save starts or ends and before a command that can save: the steps of a batch, a script and a script
+/// palette's handler save in the engine.
 pub(crate) fn tell_saving_files(app: &mut VectorcraftApp) {
     app.session.saving_files = app.background.own_files().map(|(uid, file)| (uid, file.to_string())).collect();
 }
@@ -4149,6 +4150,7 @@ fn write_claimed(
         let r = background::run_saving(app, enabled, label, uid, progress, work, then)?;
         if r["background"] == true {
             app.background.note_save(source, own_file, flow);
+            tell_saving_files(app);
         }
         Ok(r)
     };
