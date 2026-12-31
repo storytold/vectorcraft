@@ -1962,7 +1962,7 @@ pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Res
 pub use crate::font_formats::{export_with_warnings, proof_font};
 
 /// Use the same clock as Export for Screens, including its `SOURCE_DATE_EPOCH` override.
-pub(crate) fn export_time(session: &crate::Session) -> Option<i64> {
+pub fn export_time(session: &crate::Session) -> Option<i64> {
     use vectorcraft_doc::metadata::{now_unix, output_time_with_clock};
 
     output_time_with_clock(|| session.recovery.host_time().or_else(now_unix))

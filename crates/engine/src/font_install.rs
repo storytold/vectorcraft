@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::cmd::{CommandSpec, always, bad, cmd, has_doc};
 use crate::font_design::{postscript_name, validate_family};
-use crate::font_export::{FontOptions, KEY, Letters, Style, collect_with_metrics, export, parse_font_options};
+use crate::font_export::{FontOptions, KEY, Letters, Style, collect_with_metrics, export_time, parse_font_options};
 use crate::{EngineError, Session};
 
 pub const INSTALL: &str = "document.installFont";
@@ -48,9 +48,17 @@ pub struct Build {
 
 impl Build {
     /// Builds the font of `letters`: an OTF when the drawing turns TrueType bearings off, otherwise a TTF.
-    pub fn new(letters: &Letters, family: &str, pairs: &str, style: Style, true_type_bearings: Option<bool>) -> Result<Self, String> {
+    /// `timestamp` is its date ([`export_time`]).
+    pub fn new(
+        letters: &Letters,
+        family: &str,
+        pairs: &str,
+        style: Style,
+        true_type_bearings: Option<bool>,
+        timestamp: Option<i64>,
+    ) -> Result<Self, String> {
         let format = format_of(true_type_bearings);
-        let bytes = export(letters, family, pairs, format)?;
+        let bytes = crate::font_formats::export_at(letters, family, pairs, format, timestamp)?;
         Ok(Self { family: family.trim().to_owned(), style, format, bytes })
     }
 
@@ -565,7 +573,7 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
         let mut letters = collect_with_metrics(doc, sequence, baseline, auto_space, margin, &features, format_of(bearings))?;
         features.apply(&mut letters)?;
         let glyphs = letters.len() + letters.named_glyphs.len();
-        Ok((Build::new(&letters, family, pairs, style, bearings)?, glyphs))
+        Ok((Build::new(&letters, family, pairs, style, bearings, export_time(session))?, glyphs))
     })()
     .map_err(|error: String| bad(INSTALL, error))?;
     let before = fonts.generation();
@@ -649,7 +657,7 @@ mod tests {
         features.apply(&mut letters).unwrap();
         let dir = vectorcraft_testkit::TempDir::new("font-install-styles");
         let fonts = OwnFonts::in_dir(dir.to_path_buf());
-        let build = Build::new(&letters, "Instance Proof", "", Style::Regular, None).unwrap();
+        let build = Build::new(&letters, "Instance Proof", "", Style::Regular, None, None).unwrap();
         assert_eq!(fonts.install(Caller::User, &build, &Cancel::new()), Ok(Installed::Changed));
         assert!(fonts.styles("Instance Proof", Style::Regular).contains(&"Black".to_owned()));
         assert_eq!(fonts.styles("Instance Proof", Style::Bold), ["Bold"], "a style that is not installed");
@@ -660,7 +668,7 @@ mod tests {
         let mut letters = Letters::from([('A', (Rect::new(20., 0., width, 650.).to_path(0.1), 600))]);
         // The font names its style, which the store tells the faces of a family apart by.
         Features { style, ..Default::default() }.apply(&mut letters).unwrap();
-        Build::new(&letters, "Store Proof", "", style, None).unwrap()
+        Build::new(&letters, "Store Proof", "", style, None, None).unwrap()
     }
 
     /// Each write comes with the generation it left, so its caller can tell a later write from its own.
