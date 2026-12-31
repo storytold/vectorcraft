@@ -8,8 +8,8 @@ use super::{
 use super::{optical_center, transform::transform_patterns};
 use crate::cmd::edit::outermost;
 use crate::cmd::oncanvas::{holding, stored_move};
-use vectorcraft_doc::hit::{drawn_document, drawn_key_transforms, drawn_transform};
-use vectorcraft_doc::{NodeKind, TextKind, TransformedMasks};
+use vectorcraft_doc::hit::{drawn_document, drawn_key_transforms, drawn_transform, held_by_placing_blend};
+use vectorcraft_doc::{IdMap, IdSet, NodeKind, TextKind, TransformedMasks};
 use vectorcraft_render::effects::preview::BrushBoxes;
 
 impl Session {
@@ -135,9 +135,12 @@ fn with_placed<'a>(d: &'a Document, ids: &[NodeId]) -> Cow<'a, Document> {
 
 /// The objects of `ids` that a blend draws away from where they are stored, each with its
 /// [`drawn_transform`], looked up once for the members of one container and once for all the
-/// keys of one blend ([`drawn_key_transforms`]).
-fn placements(d: &Document, ids: &[NodeId]) -> std::collections::HashMap<NodeId, Affine> {
-    let mut known = std::collections::HashMap::new();
+/// keys of one blend ([`drawn_key_transforms`]). Objects that no such blend holds are not looked up.
+fn placements(d: &Document, ids: &[NodeId]) -> IdMap<Affine> {
+    let mut known = IdMap::default();
+    if !held_by_placing_blend(d, ids.iter().copied()) {
+        return known;
+    }
     for &id in ids {
         let by = placed_by(d, id);
         if known.contains_key(&by) {
@@ -290,7 +293,9 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
     let d = &s.doc()?.doc;
     let moved: Vec<NodeId> = moves.iter().map(|(id, _)| *id).collect();
     let placed = placements(d, &moved);
-    let holders: std::collections::HashSet<NodeId> = moved.iter().map(|id| placed_by(d, *id)).collect();
+    // A blend that turns no key has none to hold in place.
+    let turned = held_by_placing_blend(d, moved.iter().copied());
+    let holders: IdSet = moved.iter().filter(|_| turned).map(|id| placed_by(d, *id)).collect();
     holding(s, holders, |s| {
         s.edit_with_mesh_transforms(label, |d, _, record| {
             let on_area_before = super::on_drawing_area(d, &moved);

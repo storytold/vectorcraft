@@ -3011,6 +3011,42 @@ fn objects_of_a_blend_are_given_where_they_are_drawn() {
     assert!(!HeldKeys::of(&d, [inside]).is_empty());
 }
 
+/// Whether a blend draws objects away from their stored places is worked out once for each container that
+/// holds them. The objects of a turned key are found with their placement, in any company.
+#[test]
+fn objects_are_placed_by_reading_each_container_once() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let bar = |id, y: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(-10.0, y - 5.0, 30.0, y + 5.0)), Appearance::default_art()));
+    let mut plain: Vec<NodeId> = (0..20).map(|_| d.alloc_id()).collect();
+    for id in &plain[..10] {
+        d.insert(Some(l), usize::MAX, (*bar(*id, 100.0)).clone()).unwrap();
+    }
+    let group = d.alloc_id();
+    d.insert(Some(l), usize::MAX, Node::group(group, plain[10..].iter().map(|id| bar(*id, 150.0)).collect())).unwrap();
+    plain.extend([group, l, NodeId(9999)]);
+    let containers_read = |ids: &[NodeId]| {
+        drawn::PLACING_READS.set(0);
+        (held_by_placing_blend(&d, ids.iter().copied()), drawn::PLACING_READS.get())
+    };
+    assert_eq!(containers_read(&plain), (false, 2), "the layer and the group");
+    assert!(HeldKeys::of(&d, plain.iter().copied()).is_empty());
+    assert_eq!(drawn_transforms(&d, plain.iter().copied()), vec![]);
+
+    let (lead, spec) = lead_and_turning_spec(d.alloc_id());
+    let (blend, key, inside) = (d.alloc_id(), d.alloc_id(), [d.alloc_id(), d.alloc_id()]);
+    let keys = vec![lead, Arc::new(Node::group(key, vec![bar(inside[0], 30.0), bar(inside[1], 40.0)])), bar(d.alloc_id(), 230.0)];
+    d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+    assert!(!held_by_placing_blend(&d, [blend]), "the layer holds the blend itself");
+    let mut moved = drawn_transforms(&d, plain.iter().copied().chain([blend, key]).chain(inside));
+    moved.sort_by_key(|(id, _)| *id);
+    assert_eq!(moved, [key, inside[0], inside[1]].map(|id| (id, drawn_transform(&d, id))));
+    for id in [key, inside[0], inside[1]] {
+        assert!(held_by_placing_blend(&d, plain.iter().copied().chain([id])), "{id:?}");
+        assert!(!HeldKeys::of(&d, plain.iter().copied().chain([id])).is_empty(), "{id:?}");
+    }
+}
+
 /// [`walk_drawn`] visits every object where [`drawn_object`] and [`drawn_transform`] put it, also in
 /// a blend inside another blend's turned key and in one an envelope holds, and from an isolated
 /// object inside a key.

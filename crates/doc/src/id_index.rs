@@ -26,7 +26,7 @@
 //! found. The app never makes such a node (paste and duplicate give new ids, undo restores whole
 //! trees); duplicated ids come from damaged files, which are cached afresh when opened.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, RwLock};
 
@@ -47,6 +47,9 @@ impl Hasher for IdHasher {
     fn write_u64(&mut self, v: u64) {
         self.0 = (self.0 ^ v).wrapping_mul(multiplier());
     }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
     fn finish(&self) -> u64 {
         self.0 ^ (self.0 >> 29)
     }
@@ -60,6 +63,8 @@ fn multiplier() -> u64 {
 
 /// A map keyed by node id with [`IdHasher`].
 pub type IdMap<V> = HashMap<NodeId, V, BuildHasherDefault<IdHasher>>;
+/// A set of node ids with [`IdHasher`].
+pub type IdSet = HashSet<NodeId, BuildHasherDefault<IdHasher>>;
 
 /// The children removed from each parent since the table was built: the parent's entry (`u32::MAX`
 /// for the top-level layers) and the removed children's indices in the table, sorted.
@@ -115,6 +120,14 @@ impl Paths {
     /// when the table does not have one place for `id`, its path is deeper than [`NODE_IN_DEPTH`], or the node there
     /// does not have the id (the tree changed). The caller then looks it up as [`crate::Document::index_path`] does.
     pub(crate) fn node_in<'a>(&self, layers: &'a [Arc<Node>], id: NodeId) -> Option<&'a Node> {
+        self.placed_in(layers, id).map(|(_, node)| node)
+    }
+    /// The id of the node that holds the node [`Paths::node_in`] finds, `Some(None)` for a top-level layer.
+    pub(crate) fn parent_in(&self, layers: &[Arc<Node>], id: NodeId) -> Option<Option<NodeId>> {
+        self.placed_in(layers, id).map(|(parent, _)| parent.map(|p| p.id))
+    }
+    /// The node of [`Paths::node_in`] after the node that holds it, `None` for a top-level layer.
+    fn placed_in<'a>(&self, layers: &'a [Arc<Node>], id: NodeId) -> Option<(Option<&'a Node>, &'a Node)> {
         let mut cur = (*self.table.ids.get(&id)?)?;
         let mut steps = [0u32; NODE_IN_DEPTH];
         let mut depth = 0;
@@ -129,10 +142,12 @@ impl Paths {
         }
         let mut path = steps[..depth].iter().rev();
         let mut node: &Node = layers.get(*path.next()? as usize)?;
+        let mut parent = None;
         for &i in path {
+            parent = Some(node);
             node = node.children()?.get(i as usize)?;
         }
-        (node.id == id).then_some(node)
+        (node.id == id).then_some((parent, node))
     }
     /// Where the table has `id` as it was built: its parent's entry and its index among its
     /// siblings then; `None` when the id isn't in the table or appears more than once.

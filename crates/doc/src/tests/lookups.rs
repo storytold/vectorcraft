@@ -607,7 +607,13 @@ fn node_lookups_copy_no_index_path() {
     let copies = path_copies();
     let found = ids[100..].iter().chain(&nested).filter(|id| d.node(**id).is_some_and(|n| n.id == **id)).count();
     assert_eq!(found, ids.len() - 100 + nested.len());
+    let beside: Vec<_> = ids[100..].iter().map(|id| d.parent_of(*id)).collect();
+    assert_eq!(beside, vec![Some(layer); ids.len() - 100]);
+    let nested_in: Vec<_> = nested.iter().map(|id| d.parent_of(*id)).collect();
     assert_eq!(path_copies() - copies, 0, "index paths copied");
+    let stepped: Vec<_> = nested.iter().map(|id| d.ancestry(*id).and_then(|up| up.iter().rev().nth(1).copied())).collect();
+    assert_eq!(nested_in, stepped);
+    assert_eq!((d.parent_of(layer), d.parent_of(ids[0])), (None, None), "a layer and a removed object");
     assert!(ids[..100].iter().all(|id| d.node(*id).is_none()), "removed objects are not found");
     agree(&d, &ids[..200], "after remove_many");
     agree(&d, &nested, "nested");

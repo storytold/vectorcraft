@@ -486,11 +486,12 @@ impl Placed {
     /// the objects still count in it, and once for all of them.
     pub(crate) fn leaving(d: &Document, ids: &[NodeId], to: Option<NodeId>) -> Vec<Self> {
         let mut outlines = HashMap::new();
+        let mut leaving = super::textwrap::Leaving::new(d, to);
         ids.iter()
             .map(|&id| {
-                let from = d.parent_of(id);
-                let wrap = from.and_then(|from| super::textwrap::wrap_to_take_along_among(d, id, from, to, &mut outlines));
-                Self { id, from, wrap, freed: from.is_some_and(|from| super::textwrap::leaves_live_object(d, from, to)) }
+                let live = leaving.live_from(id);
+                let wrap = live.and_then(|from| super::textwrap::wrap_to_take_along_among(d, id, from, to, &mut outlines));
+                Self { id, from: d.parent_of(id), wrap, freed: live.is_some() }
             })
             .collect()
     }
@@ -652,8 +653,8 @@ pub(super) fn fit_freed_wraps_within(before: &Document, d: &mut Document, ids: i
 /// ([`fit_freed_wraps`]), and the joined object is when one of them, such as a group, is gone.
 pub(crate) fn joining_with_wraps_fitted(d: &mut Document, ids: &[NodeId], join: impl FnOnce(&mut Document) -> Result<NodeId>) -> Result<NodeId> {
     let to = ids.last().and_then(|id| d.parent_of(*id));
-    let leaves = |id: &NodeId| d.parent_of(*id).is_some_and(|from| super::textwrap::leaves_live_object(d, from, to));
-    let freed: Vec<NodeId> = ids.iter().copied().filter(leaves).collect();
+    let mut leaving = super::textwrap::Leaving::new(d, to);
+    let freed: Vec<NodeId> = ids.iter().copied().filter(|id| leaving.live_from(*id).is_some()).collect();
     let before = (!freed.is_empty()).then(|| d.clone());
     let joined = join(d)?;
     if let Some(before) = &before {

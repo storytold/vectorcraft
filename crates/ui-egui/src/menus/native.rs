@@ -6,7 +6,8 @@ use craft::menu::{Gate, ItemKind, LayoutOptions, MenuBar, NativeMenu, Node, mac,
 use craft::ui::runtime::commands::{FirePhase, FireSource, Fired, holder};
 
 use crate::VectorcraftApp;
-use crate::menus::model::{APP_NAME, item_title, last_press, recording_shortcut, refresh, state_key, translate_label};
+use crate::menus::model::{APP_NAME, Checks, item_title, last_press, recording_shortcut, refreshed_checks, state_key, translate_label};
+use crate::menus::state::shown_state_with;
 use crate::menus::{command_shortcuts, item_shortcut_in, unbound};
 
 /// The layout options every Mac layout of VectorCraft's menus uses: the app's name and its
@@ -18,8 +19,7 @@ pub(crate) fn options() -> LayoutOptions<'static> {
 /// Install the native menu bar from the app's menus; `None` off macOS or when AppKit refuses it.
 /// The model is built first so the bar exists before the first frame.
 pub fn install(ctx: &egui::Context, app: &mut VectorcraftApp) -> Option<NativeMenu> {
-    refresh(app, ctx);
-    mac::install(ctx, &mac_layout(&stated(app), &options()).bar)
+    mac::install(ctx, &mac_layout(&read(app, ctx), &options()).bar)
 }
 
 /// Once per frame, before the UI: take what the native menu reported and run the clicks.
@@ -61,14 +61,17 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let options = options().keys(&keys);
     // Out of the app while the layout reads it.
     let Some(mut menu) = app.services.native_menu.take() else { return };
-    let read = || {
-        refresh(app, ctx);
-        mac_layout(&stated(app), &options)
-    };
-    for c in menu.sync_with(&state, read) {
+    let build = || mac_layout(&read(app, ctx), &options);
+    for c in menu.sync_with(&state, build) {
         log::info!("menu: {} is {} on macOS and {} in VectorCraft, which keeps it", c.shortcut.portable(), c.system, c.command.id);
     }
     app.services.native_menu = Some(menu);
+}
+
+/// The model brought up to date, and [`stated`] with the answers its rebuild got: each command's check runs once for both.
+fn read(app: &mut VectorcraftApp, ctx: &egui::Context) -> MenuBar {
+    let mut checks = refreshed_checks(app, ctx);
+    stated(app, &mut checks)
 }
 
 /// The menus with each item's title, shortcut, and whether it is on and checked, as they are now: AppKit's items show
@@ -79,15 +82,15 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// (Window rows, Settings' first page) are read again here: the model built before the window's first keymap has none.
 /// While the Type tool types, an item has no shortcut that the user gave to one of the tool's own commands: AppKit would
 /// take the key for the item before the tool reads it.
-fn stated(app: &VectorcraftApp) -> MenuBar {
-    fn walk(app: &VectorcraftApp, lang: crate::i18n::Lang, chord: &dyn Fn(&CommandRef) -> Option<Chord>, nodes: &mut [Node]) {
+fn stated(app: &VectorcraftApp, checks: &mut Checks) -> MenuBar {
+    fn walk(app: &VectorcraftApp, lang: crate::i18n::Lang, chord: &dyn Fn(&CommandRef) -> Option<Chord>, checks: &mut Checks, nodes: &mut [Node]) {
         for node in nodes {
             match node {
                 Node::Item(it) if unbound(&it.command.id) => it.enabled = false,
                 Node::Item(it) => {
                     let (id, params) = (it.command.id.as_str(), &it.command.params);
                     it.shortcut = item_shortcut_in(chord, id, params).or_else(|| chord(&it.command));
-                    if let Some((enabled, checked)) = crate::menus::shown_state(app, id, params) {
+                    if let Some((enabled, checked)) = shown_state_with(app, id, params, &mut |id| checks.why_off(app, id)) {
                         it.enabled = enabled;
                         if let Some(on) = checked {
                             it.kind = if matches!(it.kind, ItemKind::Radio(_)) { ItemKind::Radio(on) } else { ItemKind::Check(on) };
@@ -99,7 +102,7 @@ fn stated(app: &VectorcraftApp) -> MenuBar {
                         it.label = title;
                     }
                 }
-                Node::Submenu { children, .. } => walk(app, lang, chord, children),
+                Node::Submenu { children, .. } => walk(app, lang, chord, checks, children),
                 _ => {}
             }
         }
@@ -114,7 +117,45 @@ fn stated(app: &VectorcraftApp) -> MenuBar {
     let typed: Vec<Chord> = typing.iter().filter_map(|trigger| trigger.chord()).collect();
     let chord = |command: &CommandRef| shortcuts(command).filter(|chord| !typed.contains(&chord.effective(platform)));
     for menu in &mut bar.menus {
-        walk(app, lang, &chord, &mut menu.children);
+        walk(app, lang, &chord, checks, &mut menu.children);
     }
     bar
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// The system menus read the answers that the model's rebuild got: a selection of many objects is not checked again
+    /// for them, and the items show it.
+    #[test]
+    fn the_system_menus_ask_no_command_that_the_model_asked() {
+        fn is_enabled(nodes: &[Node], id: &str) -> bool {
+            nodes.iter().any(|node| match node {
+                Node::Item(it) => it.command.id == id && it.enabled,
+                Node::Submenu { children, .. } => is_enabled(children, id),
+                _ => false,
+            })
+        }
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let ctx = crate::testing::ui_context();
+        read(&mut app, &ctx);
+        for x in [0, 20] {
+            app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        crate::menus::state::WHY_OFF_ASKED.with_borrow_mut(Vec::clear);
+        let bar = read(&mut app, &ctx);
+        let asked = crate::menus::state::WHY_OFF_ASKED.take();
+        for id in ["ui.expandDialog", "object.group", "object.envelope.release"] {
+            assert_eq!(asked.iter().filter(|a| *a == id).count(), 1, "{id}");
+        }
+        let can_group = |bar: &MenuBar| bar.menus.iter().any(|menu| is_enabled(&menu.children, "object.group"));
+        assert!(can_group(&bar), "the selected rectangles can be grouped");
+        app.run("select.none", json!({})).unwrap();
+        assert!(!can_group(&read(&mut app, &ctx)), "nothing is selected to group");
+    }
 }

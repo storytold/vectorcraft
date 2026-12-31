@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms, placed_within};
-use vectorcraft_doc::{AnchorRef, RepeaterExtent, SymbolBoxes, TransformedMasks};
+use vectorcraft_doc::{AnchorRef, IdMap, RepeaterExtent, SymbolBoxes, TransformedMasks};
 
 use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
@@ -467,7 +467,7 @@ fn snapped_anchors(
 }
 
 /// Whether the resized art can snap, and which Global Edit members could snap if reached by the trial.
-fn pixel_aligned_art(st: &crate::DocState, paths: &HashMap<NodeId, Vec<usize>>) -> (bool, HashSet<NodeId>) {
+fn pixel_aligned_art(st: &crate::DocState, paths: &IdMap<Vec<usize>>) -> (bool, HashSet<NodeId>) {
     let d = &st.doc;
     let symbols = aligned_symbols(d);
     let editing = d.symbol_edit.as_ref().filter(|edit| d.symbol_pixel_aligned(&edit.symbol)).and_then(|edit| d.index_path(edit.layer));
@@ -587,7 +587,7 @@ fn snapped_box(
     s: &Session,
     p: &Value,
     ids: &[NodeId],
-    paths: &HashMap<NodeId, Vec<usize>>,
+    paths: &IdMap<Vec<usize>>,
     xf: Affine,
     page: bool,
     required_partners: Option<&HashSet<NodeId>>,
@@ -601,7 +601,7 @@ fn snapped_art(
     s: &Session,
     p: &Value,
     ids: &[NodeId],
-    paths: &HashMap<NodeId, Vec<usize>>,
+    paths: &IdMap<Vec<usize>>,
     xf: Affine,
     required_partners: Option<&HashSet<NodeId>>,
 ) -> Option<(Arc<Document>, Vec<NodeId>)> {

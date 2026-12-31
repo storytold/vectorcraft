@@ -1217,8 +1217,8 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     let rows = if copy { vec![] } else { Placed::leaving(d, &ids, parent) };
     let left = if copy { vec![] } else { super::intertwine::groups_of(d, &ids) };
     // For each copy, whether its original stays in a live object or compound path that it leaves.
-    let freed = |id: &NodeId| d.parent_of(*id).is_some_and(|from| super::textwrap::leaves_live_object(d, from, parent));
-    let copies: Vec<bool> = if copy { ids.iter().map(freed).collect() } else { vec![] };
+    let mut leaving = super::textwrap::Leaving::new(d, parent);
+    let copies: Vec<bool> = if copy { ids.iter().map(|id| leaving.live_from(*id).is_some()).collect() } else { vec![] };
     let before = (Placed::needs_before(&rows, &left) || copies.contains(&true)).then(|| Arc::clone(d));
     let move_rows = |d: &mut Document, sel: &mut Selection| {
         // A copy takes nothing from where it is.

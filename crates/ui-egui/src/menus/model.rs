@@ -90,6 +90,8 @@ pub(crate) struct Menus {
     catalog: Option<AppCatalog>,
     /// The rows `catalog` was made from, kept while what they are made from stays the same.
     rows: Option<CatalogRows>,
+    /// The answers the last rebuild got, for [`refreshed_checks`].
+    checks: Checks,
 }
 
 impl Menus {
@@ -271,6 +273,14 @@ pub(crate) fn refresh_for_frame(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// [`refresh_for_frame`], before the frame's input.
 pub(crate) fn refresh(app: &mut VectorcraftApp, ctx: &egui::Context) {
     refresh_or_hold_back(app, ctx, false);
+}
+
+/// [`refresh`], with the answers of the commands' checks when it rebuilt the model. Without a rebuild there are none, and
+/// the caller asks the commands: the answers of an earlier rebuild can be older than the app.
+pub(super) fn refreshed_checks(app: &mut VectorcraftApp, ctx: &egui::Context) -> Checks {
+    app.menus.checks = Checks::default();
+    refresh(app, ctx);
+    std::mem::take(&mut app.menus.checks)
 }
 
 /// [`refresh`], or with `can_wait` and nothing that reads the states ([`nothing_reads_states`]), leaves states older
@@ -910,6 +920,7 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
     toolbar_item_states(app, &mut states, &mut checks);
     quick_action_item_states(app, &mut states, &mut checks);
 
+    app.menus.checks = checks;
     app.menus.rows = Some(rows);
     app.menus.tree = Some(tree);
     let (tree_built, laid) = match bar {
@@ -1142,13 +1153,14 @@ fn quick_action_item_states(app: &mut VectorcraftApp, states: &mut CommandStates
 /// not on the row's params, so the rows that share an id (Effect's dialogs, Window's panels, the interface languages)
 /// run their command's check once.
 #[derive(Default)]
-struct Checks {
+pub(super) struct Checks {
     by_command: std::collections::HashMap<String, Option<Option<String>>>,
     graph_selection: Option<bool>,
 }
 
 impl Checks {
-    fn why_off(&mut self, app: &VectorcraftApp, id: &str) -> Option<Option<String>> {
+    /// [`why_off`] for `id`, asked once.
+    pub(super) fn why_off(&mut self, app: &VectorcraftApp, id: &str) -> Option<Option<String>> {
         if let Some(why) = self.by_command.get(id) {
             return why.clone();
         }
