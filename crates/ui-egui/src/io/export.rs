@@ -10,7 +10,7 @@ use vectorcraft_engine::cmd::links::LinkPaths;
 use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
-use super::own_file::{OwnTarget, for_export, wait_for_own_write};
+use super::own_file::{OwnTarget, before_export, for_export, wait_for_own_write};
 use super::save::{
     FreeNames, Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, check_source_overwrite, checks_replaced, claim_names,
     digesting_fill, export_path, is_web, loss_allowed, made_file_path, note_picked, notes_of, remember_active_artboard, replacement_window,
@@ -323,6 +323,8 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let export_as_scope = app.export_as_scope;
     let work = move |write: Writer| {
         let _document_fonts = document_fonts;
+        // The writes before this one have ended.
+        let own_file = own_file.reaching(&path);
         progress::scope(&reporting, || {
             cancel::check().map_err(|e| e.to_string())?;
             // The encoder's notes with the ones from before it ran.
@@ -810,6 +812,7 @@ impl Output {
         source: Option<&fileio::LossySource>,
         own: &OwnTarget,
     ) -> Result<Option<Value>, String> {
+        let own = own.reaching(path);
         let may_replace = || {
             check_source_overwrite(source, path)?;
             own.check(path).map_err(|e| e.to_string())
@@ -913,6 +916,7 @@ pub(crate) fn write_output(
         params
     };
     let uid = app.session.active().map(|st| st.uid);
+    let reached = before_export(app, uid, path.as_deref());
     // Of the document the bytes are made from: the replace question can answer after that one has closed.
     let source = app.session.active().and_then(|st| fileio::lossy_source(st, &params));
     let at = app.session.journal.len();
@@ -973,7 +977,7 @@ pub(crate) fn write_output(
                 check(app)?;
             }
             let step = written_step(app, recorded.as_ref(), path)?;
-            let own = for_export(app, uid, path)?;
+            let own = for_export(app, uid, path, reached.as_ref())?;
             let (reply, written) = crate::dialogs::export_as::record_write(export_as_scope, || output.write(app, path, guarded.as_ref(), &own))?;
             Ok((step, reply, written))
         };
@@ -1013,6 +1017,7 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     let view = params.get("viewAfterSaving").and_then(Value::as_bool).unwrap_or(false);
     let given = params.as_object_mut().and_then(|o| o.remove("path")).and_then(|p| p.as_str().map(str::to_string));
     let asked_in = app.session.active().map(|st| (st.uid, st.reverts));
+    let reached = before_export(app, asked_in.map(|(uid, _)| uid), given.as_deref());
     let source = app.session.active().and_then(|st| fileio::lossy_source(st, &params));
     let at = app.session.journal.len();
     // The command gets no path, so it needs no answer about the file, and takes no list of files.
@@ -1039,7 +1044,7 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
                 file_asks::return_to(app, drawing).map_err(|why| tl!(&why).to_owned())?;
             }
             let step = written_step(app, recorded.as_ref(), path)?;
-            let own = for_export(app, asked_in.map(|(uid, _)| uid), path)?;
+            let own = for_export(app, asked_in.map(|(uid, _)| uid), path, reached.as_ref())?;
             let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || {
                 let written = own.replacing(path, || write_reporting(app, path, &bytes));
                 own.written_after(path, written.is_ok(), || Some(content_digest(&bytes)));
