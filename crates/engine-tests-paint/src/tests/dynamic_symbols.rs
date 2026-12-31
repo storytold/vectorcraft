@@ -49,6 +49,22 @@ fn a_dynamic_instance_paints_one_object_its_own_way_and_stays_linked() {
     assert!(svg.to_ascii_lowercase().contains("#ff0000") || svg.contains("rgb(255,0,0)"), "{svg}");
 }
 
+/// A radial gradient given without a vector to an object selected in an instance fits that object with
+/// its aspect ratio and focal point.
+#[test]
+fn a_gradient_without_a_vector_keeps_its_aspect_and_focal_point_on_a_selected_object() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    let gradient = json!({"kind": "radial", "aspect": 50, "focalOffset": [0.4, -0.2]});
+    s.execute("paint.setFill", &json!({ "gradient": gradient })).unwrap();
+    let fill = node(&s, inst).extras().symbol_overrides[0].fill.clone();
+    let Some(Paint::Gradient(g)) = fill else { panic!("a gradient fill: {fill:?}") };
+    let drawn = g.resolve(Rect::new(60.0, 10.0, 100.0, 50.0));
+    assert_eq!(drawn.aspect, 0.5);
+    assert!(drawn.focal.is_some_and(|f| f.distance(craft_geom::Point::new(88.0, 28.0)) < 1e-9), "{drawn:?}");
+}
+
 #[test]
 fn static_symbols_and_bad_targets_are_refused() {
     let mut s = session();
@@ -1328,6 +1344,28 @@ fn select_part_refuses_hidden_and_locked_objects_of_the_art() {
     s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1, 1]})).unwrap();
 }
 
+/// An instance draws the root of its art even when that is hidden, so a Direct Selection click picks
+/// an object in it, and its fill changes for that instance.
+#[test]
+fn a_click_picks_an_object_of_art_whose_root_is_hidden() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    let mut art = (*s.doc().unwrap().doc.symbols[0].art).clone();
+    art.visible = false;
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).symbols[0].art = std::sync::Arc::new(art);
+    let v = ViewInfo { smart_guides: false, ..Default::default() };
+    s.select_tool("directSelection", v).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 80.0, 30.0), v).unwrap();
+    }
+    let picked = s.doc().unwrap().selection.symbol_part.clone().expect("the click picks the object");
+    assert_eq!((picked.instance, picked.path), (inst, vec![1]));
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    assert_eq!([pixel(&s, 30, 30), pixel(&s, 80, 30)], [[0, 0, 255, 255], RED]);
+    assert!(s.doc().unwrap().selection.symbol_part.is_some(), "the object stays picked after the edit");
+}
+
 #[test]
 fn a_cmd_click_with_the_selection_tool_keeps_the_instance_selected_whole() {
     // Cmd lends Direct Selection the Selection tool: the press picks one object of a dynamic
@@ -1455,6 +1493,25 @@ fn the_fill_and_stroke_proxies_show_the_picked_object() {
     // The other object of the same instance shows the symbol's paint.
     s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [0]})).unwrap();
     assert_eq!(proxy_colors(&mut s), (Some("#0000ff".into()), None));
+}
+
+#[test]
+fn a_fitted_gradient_uses_the_picked_symbol_parts_bounds() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    let d = &s.doc().unwrap().doc;
+    let instance = d.node(inst).unwrap();
+    let vectorcraft_doc::NodeKind::SymbolInstance { symbol, .. } = &instance.kind else { panic!("expected a symbol instance") };
+    let art = &d.symbol(symbol).unwrap().art;
+    let center = vectorcraft_doc::symbol_overrides::part(art, &[1]).unwrap().geometric_bounds().unwrap().center();
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    s.execute("paint.setFill", &json!({"fitGradient": true, "gradient": {"kind": "radial", "start": [400, 500], "end": [400, 510], "aspect": 65}}))
+        .unwrap();
+    let picked = node(&s, inst);
+    let Some(Paint::Gradient(g)) = &picked.extras().symbol_overrides[0].fill else { panic!("expected a gradient fill override") };
+    let geom = g.geom.unwrap();
+    assert!(geom.start.distance(center) < 1e-9, "{geom:?}");
+    assert!((geom.aspect - 0.65).abs() < 1e-9 && (geom.angle_deg() + 90.0).abs() < 1e-9, "{geom:?}");
 }
 
 /// With an object of a dynamic symbol instance picked and the Live Paint Bucket active, the stroke
@@ -2380,6 +2437,63 @@ fn a_replacement_in_another_symbols_art_ends_with_its_symbol() {
         }
     });
     assert_eq!(nested, ["Card"]);
+}
+
+/// The symbols that the art of symbol `base` and of its variants shows, with the number of objects in that art.
+fn shown_in_family(s: &Session, base: &str) -> Vec<(Vec<String>, usize)> {
+    let d = &s.doc().unwrap().doc;
+    let family = d.symbol_family(base);
+    let art = d.symbols.iter().filter(|sym| family.contains(&sym.name)).map(|sym| &sym.art);
+    art.map(|art| {
+        let mut shown = vec![];
+        art.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                shown.push(symbol.clone());
+            }
+        });
+        (shown, art.children().unwrap().len())
+    })
+    .collect()
+}
+
+/// A symbol that only an instance of Card shows, in place of Card's nested symbol, is in use, also while Card
+/// is edited. Deleting it then leaves the instance with Card's own nested symbol.
+#[test]
+fn a_symbol_shown_only_as_a_replacement_is_in_use_while_the_symbol_is_edited() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    let used = |s: &Session| ["Star", "Dot"].map(|name| crate::cmd::symbol_in_use(&s.doc().unwrap().doc, name));
+    assert_eq!(used(&s), [Some(false), Some(true)]);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    assert_eq!(used(&s), [Some(true), Some(true)]);
+    s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
+    assert_eq!(used(&s), [Some(true), Some(true)]);
+    s.execute("symbol.delete", &json!({"name": "Star"})).unwrap();
+    assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "Card is still edited");
+    assert_eq!(used(&s), [None, Some(true)]);
+    assert_eq!(shown_in_family(&s, "Card"), [(vec!["Dot".to_string()], 2)]);
+}
+
+/// Delete Symbol of a symbol nested in the one being edited takes it out of that symbol and of its variants,
+/// and the variants keep their replacements.
+#[test]
+fn deleting_a_nested_symbol_while_its_symbol_is_edited_keeps_the_replacements() {
+    for (expand, objects) in [(true, 2), (false, 1)] {
+        let mut s = session();
+        card(&mut s);
+        let dot = id(&s.execute("symbol.place", &json!({"name": "Dot", "x": 30, "y": 30})).unwrap());
+        let ring = square(&mut s, 60.0);
+        let ring = id(&s.execute("symbol.new", &json!({"name": "Ring", "ids": [ring.0]})).unwrap());
+        let board = id(&s.execute("symbol.new", &json!({"name": "Board", "ids": [dot.0, ring.0], "type": "dynamic"})).unwrap());
+        s.execute("symbol.replace", &json!({"name": "Star", "ids": [board.0], "path": [0]})).unwrap();
+        let shown = |names: [&str; 2]| names.map(String::from).to_vec();
+        assert_eq!(shown_in_family(&s, "Board"), [(shown(["Dot", "Ring"]), 2), (shown(["Star", "Ring"]), 2)]);
+        s.execute("symbol.edit", &json!({"name": "Board"})).unwrap();
+        s.execute("symbol.delete", &json!({"name": "Ring", "expandInstances": expand})).unwrap();
+        assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "Board is still edited");
+        let left = |name: &str| (vec![name.to_string()], objects);
+        assert_eq!(shown_in_family(&s, "Board"), [left("Dot"), left("Star")], "expand {expand}");
+    }
 }
 
 /// Break Link leaves the replacement in the plain art, and the page draws as before.

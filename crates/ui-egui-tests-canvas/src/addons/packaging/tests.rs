@@ -78,6 +78,28 @@ fn set_fold_angle_is_listed_after_check_fold_lines() {
     assert_eq!(item.command.as_deref(), Some(SET_FOLD_ANGLE));
 }
 
+/// An angle typed for one crease and not entered is dropped when another crease is selected.
+#[test]
+fn an_unfinished_fold_angle_does_not_reach_another_crease() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, _, _) = app();
+    let [first, second] =
+        ["M20 100 L120 100", "M20 150 L120 150"].map(|d| app.run("path.create", json!({ "d": d })).unwrap()["id"].as_u64().unwrap());
+    app.run("addon.packaging.setRole", json!({"role": "crease", "ids": [first, second]})).unwrap();
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click_role("Fold Angle", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("20+");
+    panel.app().run("select.set", json!({"ids": [second]})).unwrap();
+    panel.frame();
+    panel.type_text("30");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let set = vectorcraft_engine::cmd::selection_fold_angles(&panel.app().session).angle;
+    assert_eq!(set, Some(30.0), "the second crease takes 30, not 20+30");
+}
+
 #[test]
 fn a_fold_angle_field_shows_every_place_the_angle_has() {
     use super::angle_places;

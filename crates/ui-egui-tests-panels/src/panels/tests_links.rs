@@ -727,6 +727,8 @@ fn relink_to_folder_leaves_a_selected_image_that_the_panel_hides() {
     std::fs::rename(dir.0.join("other.png"), moved.join("other.png")).unwrap();
     std::fs::copy(dir.0.join("linked.png"), moved.join("linked.png")).unwrap();
     app.run("ui.links.show", json!({"show": "missing"})).unwrap();
+    // Link Info names the selected image, whether or not it has a row.
+    app.run("ui.links.linkInfo", json!({})).unwrap();
     app.run("select.set", json!({"ids": [linked]})).unwrap();
     let kept = app.run("links.info", json!({"id": linked})).unwrap()["path"].clone();
     let mut h = rig(app);
@@ -744,6 +746,51 @@ fn relink_to_folder_leaves_a_selected_image_that_the_panel_hides() {
     // Nothing is missing now, so no folder is asked for, with that image still selected.
     app.run("ui.links.relinkToFolder", json!({})).unwrap();
     assert_eq!((picker.requests().len(), app.ui.status.as_str()), (1, "No linked file is missing"));
+}
+
+/// Relink to Folder… takes the selected one of two missing links, also before the panel has drawn.
+#[test]
+fn relink_to_folder_takes_the_selected_link_before_the_panel_draws() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("relink-folder-undrawn");
+    let (mut app, linked, _) = app(&dir);
+    let other = app.run("file.place", json!({"path": dir.file("other.png", &png(30, 20)), "at": [50, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+    let picker = scripted(&mut app);
+    let moved = dir.0.join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    for name in ["linked.png", "other.png"] {
+        std::fs::rename(dir.0.join(name), moved.join(name)).unwrap();
+    }
+    app.run("select.set", json!({"ids": [other]})).unwrap();
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+
+    picker.answer(&[&moved.to_string_lossy()]);
+    poll(&mut app, &crate::testing::ui_context());
+
+    assert_ne!(app.run("links.info", json!({"id": other})).unwrap()["status"], "missing", "{}", app.ui.status);
+    assert_eq!(app.run("links.info", json!({"id": linked})).unwrap()["status"], "missing", "{}", app.ui.status);
+}
+
+/// A missing file that comes back while the folder is picked keeps its link.
+#[test]
+fn relink_to_folder_leaves_a_file_that_comes_back_during_the_pick() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("relink-folder-back");
+    let (mut app, linked, _) = app(&dir);
+    let picker = scripted(&mut app);
+    let moved = dir.0.join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    std::fs::rename(dir.0.join("linked.png"), moved.join("linked.png")).unwrap();
+    let path = app.run("links.info", json!({"id": linked})).unwrap()["path"].clone();
+    app.run("select.none", json!({})).unwrap();
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+
+    std::fs::copy(moved.join("linked.png"), dir.0.join("linked.png")).unwrap();
+    picker.answer(&[&moved.to_string_lossy()]);
+    poll(&mut app, &crate::testing::ui_context());
+
+    assert_eq!(app.ui.status, "No linked file is missing");
+    assert_eq!(app.run("links.info", json!({"id": linked})).unwrap()["path"], path);
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! Repeater panel (Window › Repeater): the Grid layout of the selected Repeater. Every control runs
 //! `object.repeater.options`, so a change shows on the canvas at once as one undo step: Extent
 //! (the cell's width and height, linked by the Constrain Width and Height Proportions link),
-//! Hex Grid and its Gap (they set Space and Shift until one of those is edited), Space, Shift,
+//! Hex Grid and its Gap (they set Space and Shift until one of those is edited; Match Shape Angle
+//! also sets Angle from the hexagon it repeats), Space, Shift,
 //! Content, Angle, Fixed Tile Count, Vertical First, Resize Changes Copy Count (a Repeater without this
 //! option shows the `repeaterResizeChangesCount` preference), the four buttons that flip every other row or
 //! column, Copy Rotation (every layout) and Clipped Content. The footer runs Make
@@ -239,10 +240,16 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
     // Sunflower does not read Mode.
     let by_nodes = (mode != "distance" && !sunflower).then(|| tl!("Set Mode to Distance to use this option."));
     let counted = (value("fixedCount") != 0.0).then(|| tl!("Set Fixed Count to 0 to use this option."));
+    // A fixed number of guides sets the distance between them.
+    let fitted = if layout == "offsetPath" && value("fixedStripes") != 0.0 {
+        Some(tl!("Set Fixed Stripes to 0 to use this option."))
+    } else {
+        (wave && value("fixedSegments") != 0.0).then(|| tl!("Set Fixed Segments to 0 to use this option."))
+    };
     let distance_fields = [
         ("shift", tl!("Shift:"), !sunflower, by_nodes, -1e6..=1e6),
         ("spacing", tl!("Spacing:"), true, by_nodes.or(counted), 0.001..=1e6),
-        ("gap", tl!("Gap:"), !along && !radial, None, min_gap..=1e6),
+        ("gap", tl!("Gap:"), !along && !radial, fitted, min_gap..=1e6),
         ("amplitude", tl!("Amplitude:"), wave, None, 0.0..=1e6),
     ];
     // A Gap typed in the same pass as a Fixed Segment Gap click is committed first.
@@ -530,7 +537,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut run: Option<&'static str> = None;
     let template = selected_template(app);
     let (actions, make_reason) = actions_enabled(app, true);
-    FieldGroup::new(tl!("Repeater")).id_salt(r["id"].as_u64()).show(ui, |ui, _| {
+    // The fields belong to this Repeater, so an unfinished value is dropped when the panel shows another one. In another
+    // document, or after File › Revert, Undo, Redo or a rollback, the same id can name another Repeater.
+    let shown = app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks, r["id"].as_u64()));
+    FieldGroup::new(tl!("Repeater")).id_salt(shown).show(ui, |ui, _| {
         let layout = r["geometry"].as_str().unwrap_or("grid");
         let has_template = r["templateAreas"].as_u64().is_some_and(|count| count > 0);
         edits.extend(layout_option(ui, layout, &r["pathOptions"], has_template, template));
@@ -1735,8 +1745,8 @@ mod tests {
                 SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().clear());
                 panel.frame();
                 let expected = match (kind, left_right) {
-                    (None, true) => "flip-vertical-2".to_owned(),
-                    (None, false) => "flip-horizontal-2".to_owned(),
+                    (None, true) => "dc-flip-left-right".to_owned(),
+                    (None, false) => "dc-flip-top-bottom".to_owned(),
                     (Some(band), true) => format!("{band}-left-right"),
                     (Some(band), false) => format!("{band}-top-bottom"),
                 };

@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft::pdf::interpret::font::Glyph;
+use craft::pdf::interpret::font::{Glyph, Type3Glyph};
 use craft::pdf::interpret::{
     BlendMode, CacheKey, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, LumaData, Paint, PathDrawMode,
     SoftMask, StrokeProps,
@@ -26,6 +26,14 @@ use crate::import_scan::{FontNames, Scan};
 const MAX_LETTERS: usize = 64;
 /// The most glyphs read per document. Fonts past it keep the text's size.
 const MAX_READ_IN_ALL: usize = 50_000;
+/// The most times glyphs are read per document to tell whether they are over a stroke. The reader counts a
+/// glyph in a form as one of the 50,000 things it draws at most in a page's forms, so these leave most of
+/// them to the page. Glyphs past it join their line.
+const MAX_INKS_READ: usize = 1024;
+/// How far a level or upright hairline reaches from its centerline, in points: it is a device's pixel wide.
+const HALF_HAIRLINE: f64 = 0.1;
+/// The most elements of the outlines of glyphs kept per document. The boxes tell for the others.
+const MAX_KEPT_IN_ALL: usize = 1 << 20;
 /// The most pixels of a bitmap glyph read to find its ink; a larger one counts whole.
 const MAX_GLYPH_PIXELS: u64 = 1 << 20;
 /// The most elements, and the largest coordinate, of a path whose stroke is outlined. The stroke of
@@ -47,6 +55,11 @@ pub(super) struct Type3Sizes {
     drawn: HashMap<u128, Vec<Letter>>,
     /// Ems of the face per text space unit ([`scale`]).
     scales: HashMap<u128, f64>,
+    /// What the glyphs read one by one draw ([`Self::ink`]), by their cache key.
+    inks: HashMap<u128, Ink>,
+    /// How many times glyphs were read for `inks`, and how many elements their outlines have.
+    inks_read: usize,
+    kept: usize,
     /// How many glyphs were read.
     read: usize,
 }
@@ -100,6 +113,46 @@ impl Type3Sizes {
             drawn.get(&key).zip(face).map_or(1.0, |(drawn, face)| scale(drawn, &face))
         });
         size * *scale
+    }
+
+    /// Read what glyph `t3` draws in `paint` for [`Self::ink`], at most [`MAX_INKS_READ`] times in all. A
+    /// glyph is read once, but one that strokes is each time: its strokes may be as wide as the page's line
+    /// width where it is shown. Its box then holds all of them.
+    pub(super) fn read_ink<'a>(&mut self, t3: &Type3Glyph<'a>, paint: &Paint<'a>) {
+        let key = t3.cache_key();
+        let known = self.inks.get(&key);
+        if known.is_some_and(|ink| !ink.stroked) || self.inks_read >= MAX_INKS_READ {
+            return;
+        }
+        let before = known.and_then(|ink| ink.bounds);
+        self.inks_read += 1;
+        let mut ink = Ink::default();
+        t3.interpret(&mut ink, Affine::IDENTITY, Affine::IDENTITY, paint);
+        let room = MAX_KEPT_IN_ALL.saturating_sub(self.kept);
+        ink.outline = ink.outline.filter(|path| !ink.stroked && path.elements().len() <= room);
+        self.kept += ink.outline.as_ref().map_or(0, |path| path.elements().len());
+        if let Some(before) = before {
+            ink.bounds = Some(ink.bounds.map_or(before, |bounds| bounds.union(before)));
+        }
+        self.inks.insert(key, ink);
+    }
+
+    /// What the glyph with cache key `key` draws, which `on_page` maps to the page: the box round it there,
+    /// and its outline in glyph space if that is one path. `None` for a glyph that draws nothing or wasn't
+    /// [read](Self::read_ink).
+    pub(super) fn ink(&self, key: u128, on_page: Affine) -> Option<(Rect, Option<&BezPath>)> {
+        let ink = self.inks.get(&key)?;
+        let mut bounds = on_page.transform_rect_bbox(ink.bounds?);
+        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+            bounds = bounds.inflate(HALF_HAIRLINE, HALF_HAIRLINE);
+        }
+        bounds.is_finite().then_some((bounds, ink.outline.as_ref()))
+    }
+
+    /// Whether the glyph with cache key `key` may draw something: it does, or it wasn't
+    /// [read](Self::read_ink).
+    pub(super) fn may_draw(&self, key: u128) -> bool {
+        self.inks.get(&key).is_none_or(|ink| ink.bounds.is_some())
     }
 }
 
@@ -192,10 +245,15 @@ impl<'p> Device<'p> for Glyphs {
 struct Ink {
     bounds: Option<Rect>,
     clips: Vec<Rect>,
+    /// What it draws, if that is one path in no clip.
+    outline: Option<BezPath>,
+    /// It strokes something.
+    stroked: bool,
 }
 
 impl Ink {
     fn add(&mut self, mut r: Rect) {
+        self.outline = None;
         if let Some(clip) = self.clips.last() {
             if r.x0 > clip.x1 || r.x1 < clip.x0 || r.y0 > clip.y1 || r.y1 < clip.y0 {
                 return;
@@ -211,6 +269,7 @@ impl Ink {
     /// hairline (width 0) is as wide as a device's pixel, whatever the scale, so it counts as its
     /// centerline, and dashes as the whole line.
     fn add_stroke(&mut self, path: BezPath, transform: Affine, p: &StrokeProps) {
+        self.stroked = true;
         let width = f64::from(p.line_width);
         if width <= 0.0 {
             return self.add_path(path, transform);
@@ -230,7 +289,9 @@ impl Ink {
     fn add_path(&mut self, mut path: BezPath, transform: Affine) {
         if !path.elements().is_empty() {
             path.apply_affine(transform);
+            let alone = self.bounds.is_none() && self.clips.is_empty();
             self.add(path.bounding_box());
+            self.outline = alone.then_some(path);
         }
     }
 }

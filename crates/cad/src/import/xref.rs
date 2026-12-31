@@ -16,7 +16,7 @@ use super::ImportOptions;
 use super::parts::{CANCELED, CHUNK_MEMORY, Parts, Room};
 use super::reader::Drawing;
 use crate::MAX_NEST;
-use crate::dwg::{NO_DISK, NO_MEMORY};
+use crate::dwg::{CANT_READ, NO_DISK, NO_MEMORY};
 
 /// The most referenced drawings one import reads where the free memory isn't known. Elsewhere only the
 /// references of a drawing that was followed before count, and this many are read for each drawing
@@ -413,6 +413,7 @@ impl<'o, 'r> Loader<'o, 'r> {
                 Ok(None) => return,
                 Err(why) if why == NO_MEMORY => format!(" {XREF_MEMORY}"),
                 Err(why) if why == NO_DISK || why == SourceError::Changed.to_string() => format!(": {why}"),
+                Err(why) if why.starts_with(CANT_READ) => format!(": {why}"),
                 Err(_) => format!(" {NOT_A_DRAWING}"),
             },
             XrefFile::Unreadable { why, .. } => format!(": {why}"),
@@ -620,6 +621,24 @@ mod tests {
         assert_eq!([load("A"), load("B")], [(0, 1), (0, 2)]);
         replaced.set(true);
         assert_eq!(load("C"), (1, 2));
+    }
+
+    /// The warning for a file that the system did not read gives the system's error.
+    #[test]
+    fn a_reference_the_system_does_not_read_says_why() {
+        let options = ImportOptions::default();
+        let bytes = Arc::new(b"0\nEOF\n".to_vec());
+        let read = |path: &str, _: Option<&str>, _| XrefFile::Read { path: path.into(), file: XrefData::Memory(bytes.clone()) };
+        let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+        let warning = |why: &str| {
+            let mut loader = Loader::new(&options, &xrefs, Room::default());
+            loader.drawings.insert("plan.dwg".into(), Known { version: ReadVersion::Memory(bytes.clone()), read: Err(why.into()) });
+            loader.load(&[("PLAN".into(), "Plan".into(), Some("plan.dwg".into()), false)], Holder::default());
+            loader.warnings
+        };
+        let why = format!("{CANT_READ}no files");
+        assert_eq!(warning(&why), [format!("the external reference `Plan` (plan.dwg): {why}: it is left out")]);
+        assert_eq!(warning("damaged"), [format!("the external reference `Plan` (plan.dwg) {NOT_A_DRAWING}: it is left out")]);
     }
 
     #[test]

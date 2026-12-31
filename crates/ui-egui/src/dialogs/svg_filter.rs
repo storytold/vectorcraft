@@ -11,12 +11,15 @@
 //! under the default's name, which is listed in the default's place. Delete is off for a default
 //! the document holds no copy of.
 //!
+//! The code of a filter longer than 64 KB names its pictures `picture-1`, `picture-2` and so on in place
+//! of their data URLs, which Save puts back.
+//!
 //! Fields: `selected` (a filter's name), `code` (the code being edited), `editing` (`""`, `"new"`
 //! or the name of the filter being edited), `__action` (the button pressed, run once by [`pump`]),
 //! `__list` (the filters listed, pushed by [`pump`]), and with an applied effect `__index`,
 //! `__item` and `missing` (the name of a deleted filter the effect names).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use craft::behavior::{DisplayOrder, ItemSource, Selection};
 use craft::host::{PickRequest, Picked};
@@ -30,6 +33,7 @@ use craft::ui::runtime::env::Label;
 use craft::ui::text::TextField;
 use serde_json::{Value, json};
 use vectorcraft_effects::svg_filter::defaults::{DEFAULT_FILTERS, Listed, default_filter, listed};
+use vectorcraft_effects::svg_filter::pictures::{with_pictures, without_pictures};
 use vectorcraft_engine::doc::SvgFilter;
 
 use crate::VectorcraftApp;
@@ -52,9 +56,23 @@ const LIST_ROWS: u16 = 7;
 struct Opening {
     document: u64,
     reverts: u64,
+    /// The data URLs of the pictures that the open code names.
+    pictures: Mutex<Vec<String>>,
 }
 
 impl Opening {
+    /// The code to edit for filter `xml`, whose long pictures it names.
+    fn code_of(&self, xml: &str) -> String {
+        let (code, pictures) = without_pictures(xml);
+        *self.pictures.lock().unwrap_or_else(PoisonError::into_inner) = pictures;
+        code
+    }
+
+    /// The filter that the edited `code` stands for.
+    fn filter_of(&self, code: &str) -> Result<String, String> {
+        with_pictures(code, &self.pictures.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     fn check(&self, app: &VectorcraftApp) -> Result<(), String> {
         let Some(doc) = app.session.active().filter(|doc| doc.uid == self.document) else {
             return Err(tl!("Return to the original drawing to edit its SVG filters").into());
@@ -81,7 +99,7 @@ fn heading() -> String {
 }
 
 /// The filters the dialog lists for the active document, and how many come first as the defaults.
-fn filters(app: &VectorcraftApp) -> (Vec<Listed>, usize) {
+fn filters(app: &VectorcraftApp) -> (Vec<Listed<'_>>, usize) {
     listed(app.session.active().map(|st| st.doc.svg_filters.as_slice()).unwrap_or_default())
 }
 
@@ -279,7 +297,7 @@ fn code_row(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut craft::ui::p
 /// the filter was deleted, or else its code open as a new filter.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let doc = app.session.active().ok_or("no document open")?;
-    let source = Arc::new(Opening { document: doc.uid, reverts: doc.reverts });
+    let source = Arc::new(Opening { document: doc.uid, reverts: doc.reverts, pictures: Mutex::default() });
     let mut fields = json!({ "selected": "", "code": "", "editing": "", "__action": "" });
     if let Some(k) = p.get("index").and_then(Value::as_u64) {
         let mut q = json!({});
@@ -301,7 +319,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             fields["missing"] = json!(name);
         } else {
             // A filter the document doesn't hold (from an opened file): its code, to add it.
-            fields["code"] = json!(xml);
+            fields["code"] = json!(source.code_of(&xml));
             fields["editing"] = json!("new");
         }
         fields["__index"] = json!(k);
@@ -340,8 +358,10 @@ fn build(fields: &mut DialogFields) -> ParamDialog<'_> {
 /// document holds no copy of is copied into it in the same undo step.
 fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result<(), String> {
     let name = text(fields, SELECTED);
-    let f = filters(app).0.into_iter().find(|f| f.filter.name == name).ok_or("select an SVG filter")?;
-    let mut p = json!({ "name": f.filter.name });
+    if !filters(app).0.iter().any(|f| f.filter.name == name) {
+        return Err("select an SVG filter".into());
+    }
+    let mut p = json!({ "name": name });
     if let Some(k) = json_field(fields, "__index").and_then(|v| v.as_u64()) {
         p["index"] = json!(k);
         if let Some(item) = json_field(fields, "__item") {
@@ -391,24 +411,25 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some((action, selected, editing, code)) = taken.filter(|(action, ..)| !action.is_empty()) else { return };
     let result: Result<(), String> = match action.as_str() {
         "new" => {
-            set(app, &[(EDITING, json!("new")), (CODE, json!(""))]);
+            let code = source.code_of("");
+            set(app, &[(EDITING, json!("new")), (CODE, json!(code))]);
             Ok(())
         }
         "edit" => {
-            if let Some(f) = filters(app).0.iter().map(|f| &f.filter).find(|f| f.name == selected) {
-                let (name, xml) = (f.name.clone(), f.xml.clone());
-                set(app, &[(SELECTED, json!(name)), (EDITING, json!(name)), (CODE, json!(xml))]);
+            let code = filters(app).0.iter().find(|f| f.filter.name == selected).map(|f| source.code_of(&f.filter.xml));
+            if let Some(code) = code {
+                set(app, &[(SELECTED, json!(selected)), (EDITING, json!(selected)), (CODE, json!(code))]);
             }
             Ok(())
         }
         "delete" => app.run("svgFilter.delete", json!({ "name": selected })).map(|_| set(app, &[(SELECTED, json!(""))])),
-        "save" => {
-            let mut p = json!({ "xml": code });
+        "save" => source.filter_of(&code).and_then(|xml| {
+            let mut p = json!({ "xml": xml });
             if editing != "new" {
                 p["replace"] = json!(editing);
             }
             app.run("svgFilter.define", p).map(|r| set(app, &[(SELECTED, r["name"].clone()), (EDITING, json!("")), (CODE, json!(""))]))
-        }
+        }),
         "discard" => {
             set(app, &[(EDITING, json!("")), (CODE, json!(""))]);
             Ok(())
@@ -554,6 +575,28 @@ mod tests {
         let fx = effects(&app, id);
         assert_eq!((fx.len(), fx[0].params["name"].as_str()), (1, Some("Shift")));
         assert!(open_dialogs(&app).is_empty());
+    }
+
+    /// The code of a filter longer than 64 KB names its picture, and saving an edit of it keeps the picture.
+    #[test]
+    fn editing_a_filter_with_a_long_picture_keeps_the_picture() {
+        let mut app = app();
+        // Bytes after the end of a PNG file, which readers skip.
+        let mut png = vec![];
+        image::RgbaImage::new(2, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        png.resize(SvgFilter::MAX_XML, 0);
+        let url = format!("data:image/png;base64,{}", vectorcraft_format::base64_encode(&png));
+        let filter = |href: &str, dx: u32| format!(r#"<filter id="Photo"><feImage href="{href}"/><feOffset dx="{dx}"/></filter>"#);
+        app.session.execute("svgFilter.define", &json!({"xml": filter(&url, 1)})).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        open(&mut app, &json!({})).unwrap();
+        set(&mut app, &[(SELECTED, json!("Photo")), (ACTION, json!("edit"))]);
+        pump(&mut app, &ctx);
+        assert_eq!(fields(&app)[CODE], filter("picture-1", 1));
+        set(&mut app, &[(CODE, json!(filter("picture-1", 2))), (ACTION, json!("save"))]);
+        pump(&mut app, &ctx);
+        assert_eq!(app.session.active().unwrap().doc.svg_filters[0].xml, filter(&url, 2));
+        assert_eq!(fields(&app)[EDITING], "");
     }
 
     #[test]

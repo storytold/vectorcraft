@@ -172,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Guides",
             ["View", "Guides"],
             Some("Cmd+Alt+5"),
-            "{index?: a ruler guide's index, ids?: [guide path id…]} turn guides into paths: index releases that ruler guide and ids release those guide paths (and the guide paths inside them); otherwise the selected guide paths and ruler guides are released, and with no guide selected every guide path is released; a ruler guide becomes a straight path with no fill or stroke, across its artboard or, for a canvas guide, across the bounds of all the artboards; an angled artboard guide that misses its artboard or touches only one of its corners stays a ruler guide, counted in skipped, and an error says so when nothing else is released; index and ids need guides unlocked; one undo step, the released paths selected, without those that are hidden or locked or that isolation mode leaves out → {count, skipped}",
+            "{index?: a ruler guide's index, ids?: [guide path id…]} turn guides into paths: index releases that ruler guide and ids release those guide paths (and the guide paths inside them); otherwise the selected guide paths and ruler guides are released, and with no guide selected every guide path is released; a ruler guide becomes a straight path with no fill or stroke, across its artboard or, for a canvas guide, across the bounds of all the artboards; an angled artboard guide that misses its artboard or touches only one of its corners stays a ruler guide, counted in skipped, and an error says so when nothing else is released; an error while guides are locked; one undo step, the released paths selected, without those that are hidden or locked or that isolation mode leaves out → {count, skipped}",
             has_doc,
             release_guides
         ),
@@ -235,7 +235,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Guide",
             [],
             None,
-            "{index, pos: pt} | {dx?, dy?: pt, copy?: bool, interpolate?: bool (with art selected too: as object.move's)} put ruler guide `index` at `pos`, or move the selected guides (vertical ones by dx, horizontal ones by dy, angled ones by the part of the move square to their line); copy leaves them and selects the moved copies",
+            "{index, pos: pt} | {dx?, dy?: pt, copy?: bool, interpolate?: bool (with art selected too: as object.move's)} put ruler guide `index` at `pos`, or move the selected guides and art (vertical guides by dx, horizontal guides by dy, angled guides by the part of the move square to their line); copy leaves the originals and selects the moved copies",
             guides_unlocked,
             guide_move
         ),
@@ -696,11 +696,11 @@ fn guide_paths(d: &vectorcraft_doc::Document) -> Vec<NodeId> {
 }
 
 /// Turn guides into paths: ruler guide `index` and the guide paths in `ids`, else the selected
-/// guide paths and ruler guides, else every guide path, in one undo step.
+/// guide paths and ruler guides, else every guide path, in one undo step. Locked guides are refused.
 fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "view.guides.release";
     let (index, ids) = (p.get("index"), p.get("ids"));
-    if (index.is_some() || ids.is_some()) && s.menu.guides_locked {
+    if s.menu.guides_locked {
         return Err(EngineError::Other("guides are locked".into()));
     }
     let (rulers, paths): (Vec<NodeId>, Vec<NodeId>) = if index.is_some() || ids.is_some() {
@@ -727,11 +727,8 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.doc()?;
         let all = guide_paths(&st.doc);
         let sel: Vec<NodeId> = all.iter().copied().filter(|id| st.selection.contains(*id)).collect();
-        let rulers: Vec<NodeId> = if s.menu.guides_locked {
-            vec![]
-        } else {
-            st.selection.guides.iter().copied().filter(|id| st.doc.ruler_guide(*id).is_some_and(|g| st.doc.guide_editable(&g))).collect()
-        };
+        let rulers: Vec<NodeId> =
+            st.selection.guides.iter().copied().filter(|id| st.doc.ruler_guide(*id).is_some_and(|g| st.doc.guide_editable(&g))).collect();
         let editable = st.doc.editable();
         if sel.is_empty() && rulers.is_empty() { (vec![], all.into_iter().filter(|id| editable(*id)).collect()) } else { (rulers, sel) }
     };
@@ -993,7 +990,7 @@ fn guide_set_layer(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "count": moving.len() }))
 }
 
-/// Put ruler guide `index` at `pos`, else move (or copy) the selected guides, in one undo step.
+/// Places a ruler guide by index or moves or copies the selected guides and art.
 pub(crate) fn guide_move(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = p.get("index") {
         let i = editable_guide_index(s, Some(v), "guide.move")?;
@@ -1005,8 +1002,8 @@ pub(crate) fn guide_move(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     let moving = s.doc()?.selection.guides.clone();
-    if moving.is_empty() {
-        return Err(bad("guide.move", "no guide selected (or give an index)"));
+    if moving.is_empty() && s.doc()?.selection.is_empty() {
+        return Err(bad("guide.move", "select a guide or art (or give an index)"));
     }
     let dx = number_or(p, "dx", 0.0, "guide.move")?;
     let dy = number_or(p, "dy", 0.0, "guide.move")?;

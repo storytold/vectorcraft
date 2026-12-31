@@ -106,6 +106,10 @@ pub(crate) const NO_MEMORY: &str = "there is not enough memory to open the drawi
 /// The error of a drawing whose DXF does not fit on the disk of the temporary files.
 pub(crate) const NO_DISK: &str = "there is not enough free disk space to open the drawing: free some on the disk that holds the temporary files";
 
+/// How the error of a drawing starts when the system failed to read it or to start its conversion. The
+/// system's own error follows.
+pub(crate) const CANT_READ: &str = "the drawing can't be read: ";
+
 /// Is `bytes` a DWG drawing (an `AC10nn` or `AD10nn` version code first)?
 pub fn is_dwg(bytes: &[u8]) -> bool {
     craft_dwg::is_dwg(bytes) || craft_dwg::is_dwg(&ac_code(bytes))
@@ -389,8 +393,11 @@ fn convert_within(source: Source<'_>, limits: StreamLimits) -> Result<Converted,
         if cancel::is_cancelled() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     };
     let notes = craft_dwg::decode_to(Reader::new(source), limits, &mut dxf, watch).map_err(|e| refusal(&e))?;
-    Ok(Converted { dxf, notes: notes.iter().map(|n| worded(n)).collect() })
+    Ok(Converted { dxf: dxf.finished(), notes: notes.iter().map(|n| worded(n)).collect() })
 }
+
+/// How craft-dwg's message starts when the system did not start its worker.
+const NO_WORKER: &str = "the DWG worker could not start";
 
 /// What a message of craft-dwg holds when the converter ran out of memory: its own words, and those of its
 /// DWG reader for a part of the drawing.
@@ -402,6 +409,8 @@ fn refusal(e: &StreamError) -> String {
         StreamError::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory => NO_MEMORY.into(),
         StreamError::Failed(why) if WORKER_NO_MEMORY.iter().any(|words| why.contains(words)) => NO_MEMORY.into(),
         StreamError::Io(e) if matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) => NO_DISK.into(),
+        StreamError::Io(e) => format!("{CANT_READ}{e}"),
+        StreamError::Failed(why) if why.starts_with(NO_WORKER) => format!("{CANT_READ}{why}"),
         e => worded(&e.to_string()),
     }
 }
@@ -450,9 +459,13 @@ pub fn left_out_warning(left_out: &craft_dwg::Unwritten, files: usize) -> Option
         return None;
     }
     let kinds: Vec<String> = left_out.iter().map(|(kind, n)| format!("{kind} × {n}")).collect();
-    let of = if files > 1 { format!("these {files} drawings") } else { "this drawing".to_string() };
-    let records = if total == 1 { "record" } else { "records" };
-    Some(format!("DWG: {total} {records} of {of} can't be written in this DWG version and were left out ({})", kinds.join(", ")))
+    let kinds = kinds.join(", ");
+    Some(match (total, files) {
+        (1, 0..=1) => format!("DWG: {total} record of this drawing can't be written in this DWG version and was left out ({kinds})"),
+        (_, 0..=1) => format!("DWG: {total} records of this drawing can't be written in this DWG version and were left out ({kinds})"),
+        (1, _) => format!("DWG: {total} record of these {files} drawings can't be written in this DWG version and was left out ({kinds})"),
+        _ => format!("DWG: {total} records of these {files} drawings can't be written in this DWG version and were left out ({kinds})"),
+    })
 }
 
 /// craft-dwg's message or note on reading a DWG, in VectorCraft's words.
@@ -590,7 +603,28 @@ mod tests {
         let stopped = "the DWG worker stopped while reading this file; nothing else is affected";
         assert_eq!(refusal(&StreamError::Failed(stopped.into())), stopped);
         assert_eq!(refusal(&StreamError::Io(std::io::ErrorKind::StorageFull.into())), NO_DISK);
-        assert!(refusal(&StreamError::Io(std::io::Error::other("no space"))).ends_with("no space"));
+        assert_eq!(refusal(&StreamError::Io(std::io::Error::other("no files"))), format!("{CANT_READ}no files"));
+        let not_started = format!("{NO_WORKER} (no files); nothing else is affected");
+        assert_eq!(refusal(&StreamError::Failed(not_started.clone())), format!("{CANT_READ}{not_started}"));
+        assert_eq!(refusal(&StreamError::Failed("DWG: damaged".into())), "DWG: damaged");
+    }
+
+    /// The conversions of a drawing's many references share temporary files, and each keeps its own DXF.
+    #[cfg(not(any(target_family = "wasm", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn conversions_on_disk_share_their_temporary_files() {
+        allow_in_process();
+        let dxf = b"  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  0\nENDSEC\n  0\nEOF\n";
+        let (dwg, _) = from_dxf(dxf, crate::DxfVersion::R2018).unwrap();
+        let one = dxf_of(&convert(Source::Borrowed(&dwg)).unwrap());
+        let many: Vec<Converted> = crate::rendition::on_disk(|| (0..40).map(|_| convert(Source::Borrowed(&dwg)).unwrap()).collect());
+        let shares = |i: usize| many[..i].iter().any(|before| before.dxf.shares_file_with(&many[i].dxf));
+        let files = (0..many.len()).filter(|i| !shares(*i)).count();
+        // Conversions of other tests can hold some of the files.
+        assert!((1..many.len()).contains(&files), "{files} files");
+        for converted in &many {
+            assert_eq!(dxf_of(converted), one);
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -816,8 +850,12 @@ mod tests {
         assert_eq!(left_out_warning(&craft_dwg::Unwritten::new(), 1), None);
         let one: craft_dwg::Unwritten = [("ACME_WIDGET".to_string(), 1)].into_iter().collect();
         let w = left_out_warning(&one, 1).unwrap();
-        assert!(w.contains("1 record of this drawing") && w.contains("ACME_WIDGET × 1"), "{w}");
+        assert!(w.contains("1 record of this drawing") && w.ends_with("was left out (ACME_WIDGET × 1)"), "{w}");
+        let w = left_out_warning(&one, 3).unwrap();
+        assert!(w.contains("1 record of these 3 drawings") && w.ends_with("was left out (ACME_WIDGET × 1)"), "{w}");
         let some: craft_dwg::Unwritten = [("ACME_WIDGET".to_string(), 2), ("ACME_OBJECT".to_string(), 1)].into_iter().collect();
+        let w = left_out_warning(&some, 1).unwrap();
+        assert!(w.contains("3 records of this drawing") && w.ends_with("were left out (ACME_OBJECT × 1, ACME_WIDGET × 2)"), "{w}");
         let w = left_out_warning(&some, 3).unwrap();
         assert!(w.contains("3 records of these 3 drawings") && w.contains("ACME_OBJECT × 1, ACME_WIDGET × 2"), "{w}");
     }

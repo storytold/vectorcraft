@@ -32,7 +32,7 @@ use crate::import::{
 };
 use crate::ps;
 
-pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes of objects with geometry or Pathfinder effects or a group's own fills and strokes, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes of objects with geometry or Pathfinder effects or a group's own fills and strokes, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp, envelopes past the 2,048 comparisons with artboards they share, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
 
 /// The most rows or columns of an envelope's grid written (Make with Mesh's own limit, and the
 /// reader's).
@@ -51,6 +51,8 @@ pub(super) struct Record {
     keys: String,
     style: u8,
     grid: Option<(usize, usize, Vec<GridPoint>)>,
+    /// How many pages the reader compares the envelope with ([`Writer::page_comparisons_of`]).
+    pages: usize,
 }
 
 /// The `XP` that ends an envelope, after its distorted art.
@@ -87,9 +89,9 @@ fn record(
     frame: Affine,
 ) -> Option<Record> {
     // The reader reads Fidelity as a whole number from 0 to 100, and bounds margins only with
-    // Distort Appearance on.
+    // Distort Appearance on. It has no place for a box that is moved against the contents.
     let whole = (0.0..=100.0).contains(&fidelity) && fidelity.fract() == 0.0;
-    let margin_kept = !options.distort_appearance && options.bounds_margin != [0.0; 4];
+    let margin_kept = !options.distort_appearance && options.bounds_margin != [0.0; 4] || options.bounds_shift != [0.0; 4];
     if content.is_empty() || frame != Affine::IDENTITY || !whole || margin_kept {
         return None;
     }
@@ -154,7 +156,7 @@ fn record(
         real(&mut keys, size.height(), "AIDeformArtHeightKey");
         real(&mut keys, size.width(), "AIDeformArtWidthKey");
     }
-    Some(Record { keys, style, grid })
+    Some(Record { keys, style, grid, pages: 0 })
 }
 
 /// `rows` and `cols` as sizes, when the reader reads a grid of them.
@@ -403,7 +405,8 @@ impl Writer<'_> {
     /// What envelope `n` is written live with, or `None` where it is written as its art: in opacity
     /// masks' art, pattern tiles and art cut to a clipping object (not on the `%_` lines of a group
     /// with an art style, [`Writer::at_group`]), and where the reader would open it
-    /// in another shape, or with its type as drawn art (threaded type, type with text wrap options).
+    /// in another shape, or with its type as drawn art (threaded type, type with text wrap options), or
+    /// makes too few more comparisons with pages for it ([`Writer::page_comparisons`]).
     pub(super) fn envelope_record(&mut self, n: &Node) -> Option<Record> {
         let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return None };
         if (self.hidden > 0 && !self.at_group()) || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
@@ -412,19 +415,23 @@ impl Writer<'_> {
         if !self.contents_read_back(content) {
             return None;
         }
-        record(n, content, kind, *fidelity, *editing, options, **frame)
+        let record = record(n, content, kind, *fidelity, *editing, options, **frame)?;
+        let pages = self.page_comparisons_of(n);
+        self.pages_left(pages).then_some(Record { pages, ..record })
     }
 
     /// Envelope `n` as `record` holds it ([`Self::envelope`]). False, writing nothing, where the art
-    /// written since the record was made took the last of the reader's checks, type in it is written
+    /// written since the record was made took the last of the reader's checks or left it too few
+    /// comparisons with pages ([`Writer::page_comparisons`]), type in it is written
     /// as its outlines, its contents hold a live instance of a symbol painted with gradients it draws
     /// as their average color, or some of it is left out for the object limit
     /// ([`Self::take_objects`]).
     pub(super) fn write_envelope(&mut self, record: &Record, n: &Node, xy: Xy) -> bool {
         let NodeKind::Envelope { content, editing, .. } = &n.kind else { return false };
         // Its check is taken before the definitions its contents need, whose art may take checks too.
-        let Some(checks) = self.checks_left.checked_sub(1) else { return false };
+        let Some(checks) = self.checks_left.checked_sub(1).filter(|_| self.pages_left(record.pages)) else { return false };
         self.checks_left = checks;
+        self.page_comparisons += record.pages;
         // These definitions, those that the envelope's own mask asks for included, outlive a failed
         // envelope write. Write them before taking the marks for the envelope's temporary art so each
         // rollback can restore its own text and warnings.
@@ -494,6 +501,7 @@ impl Writer<'_> {
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
             self.checks_left += 1;
+            self.page_comparisons -= record.pages;
             self.bound.truncate(bound);
             self.assets_back(assets);
             self.replaced_since(charges);

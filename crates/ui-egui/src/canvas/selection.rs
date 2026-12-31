@@ -621,18 +621,26 @@ fn by_key<K: Copy + Eq + Hash, V>(listed: impl IntoIterator<Item = (K, Vec<V>)>)
     out
 }
 
+/// Whether Smart Guides › Object Highlighting outlines anything: not while the view moves (`still` false), under Snap
+/// to Grid or Pixel Preview, or with Smart Guides, Allow Snapping or the option off.
+fn highlights(app: &VectorcraftApp, still: bool) -> bool {
+    let (view, prefs) = (&app.ui.view, &app.session.prefs);
+    still && prefs.allow_snapping && view.smart_guides && prefs.object_highlighting && !view.snap_to_grid && !view.pixel_preview
+}
+
 /// The outline of the object under the pointer at document point `at`, at view `zoom`, for Smart Guides › Object
-/// Highlighting: the object a click of the selection tools would pick, unless the click keeps the selection (the
+/// Highlighting:the object a click of the selection tools would pick, unless the click keeps the selection (the
 /// object, or with the Selection tool selected art inside it, is selected) or the object has too many points.
 /// None while the view moves (`still` false), under Snap to Grid or Pixel Preview, with a tool that is busy or is not
-/// a selection tool, and with the preference off. `tool` is the tool whose marks show ([`super::shown_tool`]): while
+/// a selection tool, and with the preference off. Shared Points, whose click picks no object, marks the edges under the
+/// pointer itself. `tool` is the tool whose marks show ([`super::shown_tool`]): while
 /// Cmd is held, the selection tool a press borrows.
 pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, zoom: f64, still: bool) -> Option<Hovered> {
-    let (view, prefs) = (&app.ui.view, &app.session.prefs);
-    if !still || !prefs.allow_snapping || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
-        return None;
-    }
-    if app.session.tool_busy() || !vectorcraft_tools::catalog::is_selection_tool(tool) {
+    if !highlights(app, still)
+        || app.session.tool_busy()
+        || tool == vectorcraft_tools::shared::ID
+        || !vectorcraft_tools::catalog::is_selection_tool(tool)
+    {
         return None;
     }
     let hit = selection_hit_at(app, at, zoom)?;
@@ -665,8 +673,8 @@ fn outline_of(cache: &HoverOutlineCache, st: &DocState, id: NodeId, hides: ViewH
 /// The hover outline the canvas shows at document point `at` with the keys `held`: none while Space lends the view
 /// tools, since a press then pans the view; with the Eyedropper, the object its click there acts on
 /// ([`eyedropper_hover`]); with a Type tool, the type its click there edits or the path it sets type in or along
-/// ([`type_hover`]); else the selection tools' outline ([`hover`]). With it comes the arrow to the side of the path that
-/// type along it takes. `tool`, `zoom` and `still` are as [`hover`] takes them.
+/// ([`type_hover`]); with a selection tool, the object its click picks ([`hover`]); else the object the tool's click
+/// snaps to ([`snap_hover`]). With it comes the arrow to the side of the path that type along it takes. `tool`, `zoom` and `still` are as [`hover`] takes them.
 pub(super) fn hover_target(
     app: &mut VectorcraftApp,
     tool: &str,
@@ -683,6 +691,9 @@ pub(super) fn hover_target(
     }
     if tool == "eyedropper" {
         return eyedropper_hover(app, at, held, still).map(|h| (h, None));
+    }
+    if !vectorcraft_tools::catalog::is_selection_tool(tool) {
+        return snap_hover(app, at, held, still).map(|h| (h, None));
     }
     let st = app.session.active()?;
     hover(app, st, tool, at, zoom, still).map(|h| (h, None))
@@ -709,19 +720,25 @@ fn type_hover(app: &mut VectorcraftApp, at: Point, mods: Mods) -> Option<(Hovere
 /// selection's attributes, and with Shift the object the color comes from. A selected object is outlined too, since a
 /// click on it still acts on it. None under the conditions [`hover`] names.
 pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, still: bool) -> Option<Hovered> {
-    let (view, prefs) = (&app.ui.view, &app.session.prefs);
-    if !still
-        || !prefs.allow_snapping
-        || !view.smart_guides
-        || !prefs.object_highlighting
-        || view.snap_to_grid
-        || view.pixel_preview
-        || app.session.tool_busy()
-    {
+    if !highlights(app, still) || app.session.tool_busy() {
         return None;
     }
     let info = app.view_info();
     let id = hover_object_at(app, at, mods, info)?.id;
+    outline_of(&app.canvas.hover_outline, app.session.active()?, id, view_hides(app), false)
+}
+
+/// The outline of the object whose anchor, center or path the click of a transform or drawing tool at `at` with `mods`
+/// snaps to ([`vectorcraft_engine::Session::hover_object`]), for Smart Guides › Object Highlighting, also when it is
+/// selected or locked, and while a transform tool's reference point is dragged. The tool answers from its own last snap,
+/// so [`HoverObjectKey`] does not apply. None under the conditions [`highlights`] names.
+fn snap_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, still: bool) -> Option<Hovered> {
+    if !highlights(app, still) {
+        return None;
+    }
+    app.session.active()?;
+    let info = app.view_info();
+    let id = app.session.hover_object(at, mods, info)?.id;
     outline_of(&app.canvas.hover_outline, app.session.active()?, id, view_hides(app), false)
 }
 
@@ -1647,7 +1664,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         if let Some(secs) = wait {
             ui.ctx().request_repaint_after_secs(secs as f32);
         }
-        app.hover_doc.and_then(|at| hover_target(app, tool, at, super::held_mods(ui.ctx()), space.view.zoom, wait.is_none()))
+        app.hover_doc.and_then(|at| hover_target(app, tool, at, super::held_mods_for(app, ui.ctx()), space.view.zoom, wait.is_none()))
     } else {
         None
     };

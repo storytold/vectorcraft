@@ -2,13 +2,16 @@ use std::collections::HashSet;
 
 use vectorcraft_tools::SwatchPlace;
 
+use super::super::edit::outermost_in_paint_order;
 use super::super::gradient::{new_art_paint_on, new_stroke_bounds};
+use super::super::intertwine::fit_freed_wraps;
 use super::super::pathops::Style;
+use super::super::textwrap_results::{warn_then_dropped, with_dropped};
 use super::{
-    Arc, Beside, BuilderMap, Document, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Session, Touched, Value,
-    as_one_key, b, bad, check_numbers, f64_or, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids, number_or,
-    outermost, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, replaced_unit, root_ids, sb_gaps_too_many,
-    shape_node, switch_or,
+    Arc, Beside, BuilderMap, Document, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Selection, Session, Touched, Value,
+    as_one_key, b, bad, builder_root_ids, check_numbers, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids,
+    number_or, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, replaced_unit, sb_gaps_too_many, shape_node,
+    switch_or, without_protected_members,
 };
 
 /// Give `n` the fill (`fill`) or stroke `paint`, fitted to the box it paints when it is a current
@@ -243,13 +246,13 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "points must be a non-empty list of finite [x,y]"));
     }
     let erase = switch_or(p, "erase", false, C)?;
-    check_numbers(p, &["tolerance", "gap"], C)?;
+    check_numbers(p, &["gap"], C)?;
+    let tolerance = crate::cmd::number_in(p, "tolerance", 2.0, (0.0, 1000.0), C)?;
     // Line pieces and edges are only deleted (erase mode), never merged.
-    let piece_tol = erase.then(|| f64_or(p, "tolerance", 2.0).clamp(0.0, 1000.0));
+    let piece_tol = erase.then_some(tolerance);
     // In Merge Mode, Clicking Stroke Splits the Path: a click (one point) on a stroke splits it; a
     // marquee does not.
-    let split_tol = (switch_or(p, "splitStroke", false, C)? && !erase && pts.len() == 1 && marquee.is_none())
-        .then(|| f64_or(p, "tolerance", 2.0).clamp(0.0, 1000.0));
+    let split_tol = (switch_or(p, "splitStroke", false, C)? && !erase && pts.len() == 1 && marquee.is_none()).then_some(tolerance);
     let open_filled_as_closed = switch_or(p, "openFilledAsClosed", true, C)?;
     let swatches = match p.get("pickColorFrom") {
         None | Some(Value::Null) => false,
@@ -264,7 +267,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         None if swatches => (Some(s.paint.shown(true)), matches!(s.paint.swatch_place(true), Some(SwatchPlace::Gradient { .. }))),
         f => (f, false),
     };
-    let roots = root_ids(s, p)?;
+    let roots = builder_root_ids(s, p)?;
     let gap = gap_param(p);
     // The map the Shape Builder tool already has, which a click or drag of it is made over.
     let shared = s.tool.shape_builder_map().filter(|(_, g)| *g == gap).map(|(map, _)| map).zip(s.tool.shape_builder_art());
@@ -273,7 +276,9 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     let ends = marquee.map_or_else(|| [pts.first().copied(), pts.last().copied()], |(a, b)| [Some(a), Some(b)]);
     let how = b::MergeHow { gap, open_filled_as_closed, erase, swatches, painted: fill.is_some(), ends };
     let label = if erase { "Shape Builder Delete" } else { "Shape Builder" };
-    let (ids, merged, touched, split, winding_limited) = s.edit(label, |d, sel| {
+    type Built = (Vec<NodeId>, Option<NodeId>, Touched, Option<NodeId>, bool);
+    let build = |d: &mut Document, sel: &mut Selection| -> Result<Built> {
+        let before = d.clone();
         let (map, leaves) = merge_map(d, &roots, &how, erase || split_tol.is_some(), shared.as_ref());
         let map = &*map;
         let outlines = if split_tol.is_some() { b::drawn_outlines(d, &leaves.iter().collect::<Vec<_>>()) } else { vec![] };
@@ -289,6 +294,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some((ids, split, touched)) =
             split_stroke(d, &roots, (&leaves, &outlines), map, click, open_filled_as_closed, (fill.as_ref(), shaped))?
         {
+            fit_freed_wraps(&before, d, ids.iter().copied())?;
             sel.set(ids.iter().copied());
             return Ok((ids, None, touched, Some(split), false));
         }
@@ -317,9 +323,12 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             Some(leaf) if d.node(m).is_none() => leaf.id,
             _ => m,
         });
+        // What is left of a path has its text wrap options and can have more corners than the path had.
+        fit_freed_wraps(&before, d, new_ids.iter().copied())?;
         sel.set(new_ids.iter().copied());
         Ok((new_ids, merged_id, touched, None, parts.geometry.winding_limited))
-    })?;
+    };
+    let ((ids, merged, touched, split, winding_limited), wrap_dropped) = with_dropped(|| s.edit(label, build))?;
     let mut out = json!({
         "ids": ids_json(&ids),
         "merged": merged.map(|m| m.0),
@@ -330,9 +339,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(e) = split {
         out["split"] = json!(e.0);
     }
-    if winding_limited {
-        out["warning"] = json!(WINDING_WARNING);
-    }
+    warn_then_dropped(&mut out, winding_limited.then_some(WINDING_WARNING), wrap_dropped);
     Ok(out)
 }
 
@@ -369,8 +376,9 @@ fn copy_region(s: &mut Session, p: &Value, c: &str) -> Result<Value> {
                 if let Some(bad_id) = ids.iter().find(|i| d.node(**i).is_none()) {
                     return Err(EngineError::NoNode(*bad_id));
                 }
-                // An object listed with a layer or group that holds it counts once.
-                Some(outermost(d, ids))
+                // An object listed with a layer or group that holds it counts once, and a path of a
+                // compound path stands for the compound path.
+                Some(outermost_in_paint_order(d, &without_protected_members(d, ids)))
             }
             None => None,
         };
@@ -401,10 +409,12 @@ fn copy_region(s: &mut Session, p: &Value, c: &str) -> Result<Value> {
     Ok(json!({ "id": id.0, "above": area.above.0 }))
 }
 
+/// The faces that Shape Builder makes of the objects, with their bounds, areas ([`region_area`]) and sources, and
+/// the open paths and edges between them.
 pub(super) fn sb_regions(s: &mut Session, p: &Value) -> Result<Value> {
     let open_filled_as_closed = switch_or(p, "openFilledAsClosed", true, "shapeBuilder.regions")?;
     check_numbers(p, &["gap"], "shapeBuilder.regions")?;
-    let roots = root_ids(s, p)?;
+    let roots = builder_root_ids(s, p)?;
     let d = &s.doc()?.doc;
     let (shapes, leaves) = b::shape_builder_shapes(d, &roots, open_filled_as_closed);
     let map = BuilderMap::checked(shapes, true, gap_param(p)).without_clip_edges(b::clip_inputs(d, &leaves));
@@ -418,7 +428,7 @@ pub(super) fn sb_regions(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|(r, _, bb)| {
             json!({
                 "bounds": [bb.x0, bb.y0, bb.x1, bb.y1],
-                "area": po::area(&r.path, FillRule::NonZero),
+                "area": region_area(&r.path),
                 "sources": r.sources.iter().filter_map(|&i| id_of(i)).collect::<Vec<_>>(),
             })
         })
@@ -427,4 +437,29 @@ pub(super) fn sb_regions(s: &mut Session, p: &Value) -> Result<Value> {
         list.iter().map(|(l, bb)| json!({ "bounds": [bb.x0, bb.y0, bb.x1, bb.y1], "source": id_of(l.key as usize) })).collect()
     };
     Ok(json!({ "regions": regions, "lines": pieces(&map.lines), "edges": pieces(&map.edges) }))
+}
+
+/// The area of a region's outline for the reply, or `null` when it cannot be measured, as when the outline is
+/// too complex.
+fn region_area(path: &PathData) -> Value {
+    json!(po::try_area(path, FillRule::NonZero).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::shapes::rectangle;
+
+    use super::*;
+
+    #[test]
+    fn the_area_of_a_region_too_complex_to_measure_is_null() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = |i: u32| {
+            let at = f64::from(i) * 0.5;
+            [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)]
+        };
+        let grid = PathData::new((0..1100).flat_map(bars).flat_map(|bar| rectangle(bar).subpaths).collect());
+        assert_eq!(region_area(&grid), Value::Null);
+        assert_eq!(region_area(&rectangle(Rect::new(0.0, 0.0, 10.0, 20.0))), json!(200.0));
+    }
 }

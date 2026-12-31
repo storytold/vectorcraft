@@ -16,7 +16,7 @@ use craft::ui::pickers::Select;
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::text::NumberField;
 use craft_geom::Point;
-use egui::Ui;
+use egui::{IdSalt, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 use vectorcraft_tools::addons::parametric_shape::{
@@ -29,6 +29,7 @@ use crate::canvas::rulers::general_lengths;
 use crate::edits::{EditPath, apply_event};
 use crate::field_grid::halves;
 use crate::panels::empty_state;
+use crate::panels::transform::shape_edit_target;
 use crate::{VectorcraftApp, fields};
 
 /// The panel's id (`window.panel {panel: "parametricShape"}`).
@@ -156,18 +157,25 @@ fn set(app: &mut VectorcraftApp, id: NodeId, gesture: Option<GestureId>, p: &Val
     run(app, "addon.pathtools.shape.set", p);
 }
 
+/// The edit target of the number fields: the [`shape_edit_target`] of the selected shape (none for the tool's next
+/// shape) and the id of the shape's kind, which decides what the own values mean.
+type FieldTarget = (Option<IdSalt>, &'static str);
+
 /// The fields of the values that depend on the kind of `s`, and its rotation; `edits` gets what they edited this pass.
-fn own_values(ui: &mut Ui, s: &ParametricShape, lengths: LengthUnits, edits: &mut Vec<EditEvents<Option<Value>>>) {
+/// A field drops an unfinished value when `target` changes.
+fn own_values(ui: &mut Ui, s: &ParametricShape, lengths: LengthUnits, target: FieldTarget, edits: &mut Vec<EditEvents<Option<Value>>>) {
     if s.kind.counted() {
         let count = |ui: &mut Ui| {
             let field = NumberField::new(tl!("Count"), Bind::given(Some(f64::from(s.count)))).range(f64::from(MIN_COUNT)..=f64::from(MAX_COUNT));
-            Some(number(field.fixed_decimals(0).sizing(Sizing::FillWidth).show(ui).edit.events, |v| json!({ "count": v })))
+            let field = field.fixed_decimals(0).sizing(Sizing::FillWidth).edit_target(target);
+            Some(number(field.show(ui).edit.events, |v| json!({ "count": v })))
         };
         edits.extend(place(ui, "Count", "parametric-shape-count", count));
     }
     let rotation = |ui: &mut Ui| {
         let field = NumberField::new(tl!("Rotation"), Bind::given(Some(s.rotation))).unit_kind(UnitKind::Degrees);
-        Some(number(field.fixed_decimals(1).sizing(Sizing::FillWidth).show(ui).edit.events, |v| json!({ "rotation": v })))
+        let field = field.fixed_decimals(1).sizing(Sizing::FillWidth).edit_target(target);
+        Some(number(field.show(ui).edit.events, |v| json!({ "rotation": v })))
     };
     edits.extend(place(ui, "Rotation", "parametric-shape-rotation", rotation));
     // The kind's own values, as percentages of their fraction.
@@ -175,7 +183,7 @@ fn own_values(ui: &mut Ui, s: &ParametricShape, lengths: LengthUnits, edits: &mu
         let Some(r) = range else { continue };
         let own = |ui: &mut Ui| {
             let field = NumberField::new(tl!(label), Bind::given(Some(v * 100.0))).range(r.min * 100.0..=r.max * 100.0);
-            let field = field.unit_kind(UnitKind::Percent).fixed_decimals(0).sizing(Sizing::FillWidth);
+            let field = field.unit_kind(UnitKind::Percent).fixed_decimals(0).sizing(Sizing::FillWidth).edit_target(target);
             Some(number(field.show(ui).edit.events, |x| json!({ key: x / 100.0 })))
         };
         edits.extend(place(ui, label, key, own));
@@ -183,7 +191,7 @@ fn own_values(ui: &mut Ui, s: &ParametricShape, lengths: LengthUnits, edits: &mu
     if s.kind.rounds() {
         let radius = |ui: &mut Ui| {
             let field = fields::size_field(ui, tl!("Corner Radius"), Some(s.radius), lengths).range(0.0..=MAX_SIZE);
-            Some(number(field.sizing(Sizing::FillWidth).show(ui).edit.events, |v| json!({ "radius": v })))
+            Some(number(field.sizing(Sizing::FillWidth).edit_target(target).show(ui).edit.events, |v| json!({ "radius": v })))
         };
         edits.extend(place(ui, "Corner Radius", "parametric-shape-radius", radius));
     }
@@ -195,6 +203,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     let (id, s) = target(app);
+    let target: FieldTarget = (id.map(|_| shape_edit_target(app)), s.kind.id());
     let plain = plain_selected(app);
     let lengths = general_lengths(app);
     if id.is_none() {
@@ -211,7 +220,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .collect();
     let focus = options_focus::take(app, ui, tool::ID);
     let kind = |ui: &mut Ui| {
-        let select = Select::new(tl!("Shape"), Bind::given(s.kind), &entries);
+        // Not the kind, which this list edits.
+        let select = Select::new(tl!("Shape"), Bind::given(s.kind), &entries).edit_target(target.0);
         let select = match focus {
             Some(focus) => select.request_focus(focus),
             None => select,
@@ -223,18 +233,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         for (label, key, v) in [("W", "width", s.width), ("H", "height", s.height)] {
             let size = |ui: &mut Ui| {
                 let field = fields::size_field(ui, tl!(label), Some(v), lengths).range(MIN_SIZE..=MAX_SIZE);
-                Some(number(field.sizing(Sizing::FillWidth).show(ui).edit.events, |v| json!({ key: v })))
+                Some(number(field.sizing(Sizing::FillWidth).edit_target(target).show(ui).edit.events, |v| json!({ key: v })))
             };
             edits.extend(place(ui, label, key, size));
         }
     });
-    halves(ui, "parametric-shape-values", |ui| own_values(ui, &s, lengths, &mut edits));
+    halves(ui, "parametric-shape-values", |ui| own_values(ui, &s, lengths, target, &mut edits));
     if s.kind.slices() {
         halves(ui, "parametric-shape-slice", |ui| {
             for (label, key, value) in [("Slice Start", "sliceStart", s.slice_start), ("Slice End", "sliceEnd", s.slice_end)] {
                 let angle = |ui: &mut Ui| {
                     let field = NumberField::new(tl!(label), Bind::given(Some(value))).range(0.0..=360.0).unit_kind(UnitKind::Degrees);
-                    Some(number(field.fixed_decimals(1).sizing(Sizing::FillWidth).show(ui).edit.events, |angle| json!({ key: angle })))
+                    let field = field.fixed_decimals(1).sizing(Sizing::FillWidth).edit_target(target);
+                    Some(number(field.show(ui).edit.events, |angle| json!({ key: angle })))
                 };
                 edits.extend(place(ui, label, key, angle));
             }
@@ -265,6 +276,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         // The value each field holds after its events: a cancel's is the opening value. A Shape entry
         // applies once it is chosen, since a new kind resets the kind's own count and values.
         None => {
+            // An edit that began on a shape no longer selected is canceled without a value, and its undo step ends.
+            for event in shape.iter().chain(edits.iter().flatten()).filter(|event| matches!(event, EditEvent::Cancel { .. })) {
+                apply_event(app, event, &EditPath::Scope, &mut |_, _: &Option<Value>, _| {});
+                app.ui.parametric_shape_resize.take_if(|resize| Some(resize.gesture) == event.id());
+            }
             for values in shape.committed().into_iter().chain(edits.iter().filter_map(EditEvents::landed)).flatten() {
                 run(app, "tool.setOption", json!({ "tool": tool::ID, "values": values }));
             }
@@ -416,6 +432,75 @@ mod tests {
             assert!(moved < 1e-6, "{label}: the next edit moved the reference point {moved} pt");
             assert!(next.center.distance(before.center) > 1.0, "{label}: the next edit moves the center: {next:?}");
         }
+    }
+
+    /// A width typed for one shape and not entered stays with that shape: another shape of the same size and the
+    /// tool's next shape keep theirs, and the undo step of the typing has ended.
+    #[test]
+    fn an_unfinished_width_does_not_reach_another_shape_or_the_next_one() {
+        for deselect in [false, true] {
+            let (mut app, first) = app_with_shape("gear");
+            let params = json!({"kind": "gear", "center": [150, 150], "width": 100, "height": 80, "radius": 2});
+            let second = NodeId(app.run("addon.pathtools.shape.create", params).unwrap()["id"].as_u64().unwrap());
+            app.run("select.set", json!({"ids": [first.0]})).unwrap();
+            let mut panel = Panel::new(app, show);
+            let next = next_shape(&panel.app().session.tool_options_of(tool::ID));
+            let before = shape_of(&panel.app(), second);
+            panel.click_role("W", Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("160");
+            panel.frame();
+            assert!((shape_of(&panel.app(), first).width - 160.0).abs() < 1e-9, "W changes the shape while typing");
+            let ids = if deselect { vec![] } else { vec![second.0] };
+            panel.app().run("select.set", json!({ "ids": ids })).unwrap();
+            panel.frame();
+            assert!(panel.app().edit_scopes.is_empty(), "deselect {deselect}: the typing's undo step has ended");
+            assert!(panel.app().ui.parametric_shape_resize.is_none(), "deselect {deselect}: the resize has ended");
+            panel.key(Key::Enter, Modifiers::NONE);
+            panel.frame();
+            let app = panel.app();
+            assert!((shape_of(&app, first).width - 160.0).abs() < 1e-9, "deselect {deselect}: the first shape keeps what was typed for it");
+            assert_eq!(shape_of(&app, second), before, "deselect {deselect}: the other shape stays");
+            assert_eq!(next_shape(&app.session.tool_options_of(tool::ID)), next, "deselect {deselect}: the next shape stays");
+        }
+    }
+
+    /// A width typed for the next shape and not entered is dropped when the next shape gets another kind.
+    #[test]
+    fn an_unfinished_width_of_the_next_shape_does_not_reach_another_kind() {
+        let mut panel = Panel::new(app("gear"), show);
+        panel.click_role("W", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("20+");
+        panel.app().run("tool.setOption", json!({"tool": tool::ID, "values": {"kind": "star"}})).unwrap();
+        panel.frame();
+        panel.type_text("30");
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        let next = next_shape(&panel.app().session.tool_options_of(tool::ID));
+        assert_eq!(next.kind, ShapeKind::Star);
+        assert!((next.width - 30.0).abs() < 1e-6, "the star takes 30, not 20+30: {next:?}");
+    }
+
+    /// The Shape picker drops its highlighted entry when another gear is selected.
+    #[test]
+    fn a_highlighted_shape_kind_does_not_reach_another_shape() {
+        let (mut app, first) = app_with_shape("gear");
+        let params = json!({"kind": "gear", "center": [230, 150], "width": 100, "height": 80, "radius": 2});
+        let second = NodeId(app.run("addon.pathtools.shape.create", params).unwrap()["id"].as_u64().unwrap());
+        app.run("select.set", json!({"ids": [first.0]})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.click_role("Shape", Role::COMBO_BOX);
+        // Hover moves the highlight without applying a live preview to the first gear.
+        panel.hover("Speech Bubble");
+        assert!(panel.shows_role("Speech Bubble", Role::LIST_BOX_OPTION), "the Shape list is open");
+        panel.app().run("select.set", json!({"ids": [second.0]})).unwrap();
+        panel.frame();
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        let app = panel.app();
+        assert_eq!(shape_of(&app, first).kind, ShapeKind::Gear, "the first shape keeps its kind");
+        assert_eq!(shape_of(&app, second).kind, ShapeKind::Gear, "the second shape keeps its kind");
     }
 
     /// With Keep Bounding Box Square to the Page on, W keeps the reference point of the box that the canvas

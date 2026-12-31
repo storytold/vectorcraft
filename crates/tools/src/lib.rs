@@ -47,6 +47,7 @@ pub mod quickpen;
 pub mod repeat_grid;
 pub mod repeat_radial;
 pub mod repeater;
+pub mod rotation_step;
 pub mod rulerguide;
 pub mod select;
 pub mod select_by_path;
@@ -88,7 +89,7 @@ pub use context::{
     DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, RulerTicks, ScreenFrame, ToolContext, anchor_size_delta,
     box_handle_side, in_isolation, nudge_step, ordinary_isolation,
 };
-pub use cursor::{Cursor, TipRing};
+pub use cursor::{BrushCircle, Cursor, TipRing};
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
@@ -169,12 +170,19 @@ pub enum SurroundingUnit {
 /// What a click would act on ([`Tool::hover_object`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverTarget {
-    /// The object: what the Eyedropper reads or changes, or the type a Type tool edits or the path it
-    /// uses.
+    /// The object: what the Eyedropper reads or changes, the type a Type tool edits or the path it
+    /// uses, or the object that a transform or drawing tool's click snaps to.
     pub id: NodeId,
     /// An arrow (document units) from the path to the side of it that new type along it takes; None
     /// when the click sets no type along a path.
     pub arrow: Option<BezPath>,
+}
+
+impl HoverTarget {
+    /// The object `id`, with no arrow.
+    pub(crate) fn object(id: NodeId) -> Self {
+        Self { id, arrow: None }
+    }
 }
 
 /// A tool state machine.
@@ -266,6 +274,10 @@ pub trait Tool: Send {
     fn set_new_type(&mut self, _new_type: bool) {}
 
     fn set_option(&mut self, _key: &str, _value: &Value) {}
+    /// Set an option with the current document and selection.
+    fn set_option_on(&mut self, key: &str, value: &Value, _drawing: Option<(&Document, &Selection)>) {
+        self.set_option(key, value);
+    }
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
     /// option the tool doesn't have, a value of the wrong type or a number out of range
     /// (`tool.setOption` checks every option it is given with this before it sets any). A tool
@@ -280,6 +292,11 @@ pub trait Tool: Send {
     }
     /// Is an interaction in progress (drag, open pen path)?
     fn busy(&self) -> bool {
+        false
+    }
+    /// Is the pointer loaded with text from a port, with no press placing it? The tool is
+    /// [`Self::busy`] then, and commands still run.
+    fn holds_loaded_text(&self) -> bool {
         false
     }
     /// Can releasing the held press edit the document?
@@ -338,6 +355,14 @@ pub trait Tool: Send {
     /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it
     /// as part of the pointer, so the tool does not also draw it in [`Self::overlays`].
     fn pointer_ring(&self, _cx: &ToolContext) -> Option<TipRing> {
+        None
+    }
+    /// The circle of the tool's brush while the tool shows one about the pointer. The canvas shows
+    /// it round the tool's own cursor as part of the pointer, and draws it itself for a finger or
+    /// a window with no painted pointer, so the tool does not also draw it in [`Self::overlays`].
+    /// Only the cursors the canvas knows as those of a tool with a brush take it (`takes_circle` in
+    /// the egui app).
+    fn pointer_circle(&self, _cx: &ToolContext) -> Option<BrushCircle> {
         None
     }
     /// Does the tool want typed text (Type tool editing)? Single-key shortcuts are suppressed.
@@ -419,9 +444,11 @@ pub trait Tool: Send {
         false
     }
     /// The object a click at `p` with `mods` would act on, which the canvas outlines while the
-    /// pointer is there: the Eyedropper's source, as Smart Guides › Object Highlighting says, and
-    /// the type a Type tool would edit or the path it would set type in or along, whatever it says. None when a click there
-    /// acts on no object, or the tool does not name one.
+    /// pointer is there: the Eyedropper's source and the object whose anchor, center or path a
+    /// transform or drawing tool's click snaps to, as Smart Guides › Object Highlighting says, and
+    /// the type a Type tool would edit or the path it would set type in or along, whatever it says.
+    /// A snapping tool answers from its last snap, which can come from a hover, a press, or a
+    /// dragged reference point. None when a click there acts on no object, or the tool does not name one.
     fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<HoverTarget> {
         None
     }
@@ -751,7 +778,7 @@ pub(crate) mod testutil {
 
     /// `c` with the guides hidden (View → Hide Guides).
     pub fn guides_hidden<'a>(c: &ToolContext<'a>) -> ToolContext<'a> {
-        ToolContext { guides: false, guides_visible: false, ..*c }
+        ToolContext { guides_pickable: false, guides_visible: false, ..*c }
     }
 
     /// Puts `key`, centered on (100, 100), in a blend on top of `d`'s first layer, aligned to a
@@ -896,6 +923,30 @@ pub(crate) mod testutil {
             Node::new(g, vectorcraft_doc::NodeKind::Group { children: vec![std::sync::Arc::new(path), std::sync::Arc::new(picture)], clip: true });
         d.insert(Some(l), 1, group).unwrap();
         (d, g, clip, art)
+    }
+
+    /// A clip group whose clipping path is a large letter O, over a filled path. `art` makes that path
+    /// from a point in the middle of the letter's hole and one on its left stroke. Returns the document,
+    /// the group, the path and the two points.
+    pub fn doc_masked_by_a_letter(art: impl Fn(Point, Point) -> craft_geom::PathData) -> (Document, NodeId, NodeId, [Point; 2]) {
+        use craft_geom::Shape as _;
+        use vectorcraft_doc::{CharStyle, NodeKind, TextObject};
+
+        let mut d = Document::new(500.0, 500.0);
+        let style = CharStyle { size: 200.0, ..Default::default() };
+        let letter = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(100.0, 300.0), "O", style))));
+        let (outline, rule) = vectorcraft_effects::clip_outline(&letter).expect("the letter has an outline");
+        let r = outline.bounding_box();
+        let (hole, ink) = (r.center(), Point::new(r.x0 + 0.02 * r.width(), r.center().y));
+        let outline = craft_geom::PathData::from_bezpath(&outline);
+        assert_eq!([hole, ink].map(|p| crate::builder::path_contains(&outline, rule, p)), [false, true], "the letter is a ring in {r:?}");
+        let path = Node::path(d.alloc_id(), art(hole, ink), Appearance::default_art());
+        let id = path.id;
+        let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(letter), std::sync::Arc::new(path)]);
+        let group_id = group.id;
+        group.set_clips(true);
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        (d, group_id, id, [hole, ink])
     }
 
     /// A document with the rectangle of [`doc_with_rect`] and a clip group whose clipping path,
@@ -1121,7 +1172,7 @@ pub(crate) mod testutil {
             smart_guides: true,
             snap_size_reference: None,
             snap_to_slices: false,
-            guides: true,
+            guides_pickable: true,
             guides_visible: true,
             allow_snapping: true,
             hide_templates: false,
@@ -1137,6 +1188,7 @@ pub(crate) mod testutil {
             snap_to_glyph: false,
             glyph_snap: GlyphSnap::default(),
             corner_widgets: true,
+            edges: true,
             shape_widgets: true,
             radial_repeat_center: false,
             fill_active: true,
@@ -1205,6 +1257,9 @@ pub(crate) mod testutil {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_ctrl_axis_lock: false,
+            rotation_tick_step: rotation_step::DEFAULT_TICK,
+            rotation_shift_step: rotation_step::DEFAULT_SHIFT,
             rotation_level_guides: false,
             snap_to_last_location: false,
             snap_moved_nearest: true,
@@ -1216,7 +1271,6 @@ pub(crate) mod testutil {
             screen: None,
             plane_widget: Some(Default::default()),
             plane_targets: distort::perspective::widget::PlaneTargets::ALL,
-            precise_cursors: false,
             global_edit: &[],
             interaction_doc: None,
             interaction_base: None,

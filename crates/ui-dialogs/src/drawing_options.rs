@@ -4,6 +4,7 @@
 //! {format: hpgl}`.
 
 use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::display::Text;
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind};
@@ -18,6 +19,7 @@ use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::cmd::fileio::dxf::preset_options;
 
 use super::form;
+use super::set_rules::set_number_in;
 
 /// The preset field of a drawing (the `dxfPreset` param).
 pub(crate) const DXF_PRESET: &str = "dxfPreset";
@@ -122,19 +124,33 @@ pub fn dxf_rows(selection: bool, has_selection: bool, note: bool, dwg: bool) -> 
     rows
 }
 
+/// The units the Scale row's menu lists.
+pub fn scale_units() -> impl Iterator<Item = Unit> {
+    Unit::ALL.into_iter().filter(|unit| *unit != Unit::FeetInches)
+}
+
+/// Reads a unit by any spelling of a unit in the Scale menu.
+pub fn read_scale_unit(value: &Value) -> Option<Unit> {
+    value.as_str().and_then(Unit::named).filter(|unit| scale_units().any(|listed| listed == *unit))
+}
+
+/// The scales the Scale row takes, as (smallest, largest).
+pub fn scale_range() -> (f64, f64) {
+    (*vectorcraft_cad::SCALE_RANGE.start(), *vectorcraft_cad::SCALE_RANGE.end())
+}
+
 /// Scale: 1 [unit] = [scale] Units (the `unit` and `scale` fields). A field that is absent or `null` shows its
 /// default. One of another type shows blank and keeps its value until its own control or the
 /// preset is changed, for the export to refuse.
 fn scale_param() -> Param {
     Param::custom("scale", tl!("Scale:"), |ui, fields, _| {
-        let units: Vec<Entry<String>> =
-            Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(u.label().to_string(), tl!(u.label()))).collect();
+        let units: Vec<Entry<String>> = scale_units().map(|u| Entry::new(u.label().to_string(), tl!(u.label()))).collect();
         let is_unset = |key: &str| fields.get(key).is_none_or(|value| *value == FieldValue::Json(Value::Null));
         let default_unit = if is_unset("unit") { Unit::Millimeters.label() } else { "" };
         let shown_unit = fields.text("unit").unwrap_or(default_unit).to_string();
         let shown_scale = if is_unset("scale") { Some(1.0) } else { fields.number("scale") };
         let (mut unit, mut scale) = (shown_unit.clone(), shown_scale);
-        let (lo, hi) = (*vectorcraft_cad::SCALE_RANGE.start(), *vectorcraft_cad::SCALE_RANGE.end());
+        let (lo, hi) = scale_range();
         let shown = Row::new()
             .show(ui, |ui, _| {
                 Text::new("1").show(ui);
@@ -153,6 +169,15 @@ fn scale_param() -> Param {
         shown
     })
     .companions(["unit"])
+    .on_set(|fields, key, value| match key {
+        "scale" => set_number_in(fields, key, &value, scale_range()),
+        // The menu holds a unit by its name, which `Unit::named` reads from its other spellings too.
+        _ => {
+            let unit = read_scale_unit(&value);
+            fields.set(key, unit.ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?.label());
+            Ok(())
+        }
+    })
 }
 
 /// The options a plot starts from (the export's defaults), without the pens: one pen per color.

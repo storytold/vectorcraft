@@ -62,7 +62,7 @@ pub fn document_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             button(ui, "dc-artboard-add", tl!("New Artboard"), Action::NewArtboard);
             Divider::vertical().show(ui);
             button(ui, "dc-fit-all", tl!("Fit All in Window"), Action::View("view.fitAll"));
-            button(ui, "maximize-2", tl!("Fit Artboard in Window"), Action::View("view.fitArtboard"));
+            button(ui, "dc-fit-artboard", tl!("Fit Artboard in Window"), Action::View("view.fitArtboard"));
             button(ui, "dc-actual-size", tl!("Actual Size"), Action::View("view.actualSize"));
             Divider::vertical().show(ui);
             button(ui, "zoom_out", tl!("Zoom Out"), Action::View("view.zoomOut"));

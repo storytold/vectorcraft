@@ -1,0 +1,1 @@
+Plaster now reads all the inks in a CMYK document before drawing its gray relief. The finished picture is separated into inks once, including in Separations Preview. Tests compare the result with the same art drawn in RGB and then separated.

@@ -77,7 +77,7 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Click", true),
             (" a point or edge to select it in every shape that shares it  |  ", false),
             ("Drag", true),
-            (" to move or bend them together, or a fill to move the shape with its neighbors' points  |  ", false),
+            (" to move or bend them together, with the points on their edges, or from a fill to move what is selected  |  ", false),
             ("Shift+Click", true),
             (" to add or remove  |  ", false),
             ("Alt+Click", true),
@@ -929,7 +929,7 @@ fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, 
         None => {
             // While Cmd is held, the hints of the selection tool it lends. A Repeater's handles take no press with
             // Cmd, Ctrl or Alt held, so the Selection tool then keeps its own hint.
-            let held = crate::canvas::held_mods(ctx);
+            let held = crate::canvas::held_mods_for(app, ctx);
             let tool = app.session.shown_tool_id(&held);
             let modified = held.cmd || held.ctrl || held.alt;
             let hint = match tool {

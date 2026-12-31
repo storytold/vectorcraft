@@ -897,7 +897,7 @@ fn one_point(app: &VectorcraftApp, id: u64, index: Option<usize>, p: &Value) -> 
         }
         None => None,
     };
-    Ok(Target::One { index, t, at, sides: Sides::of(l, r), out, single: Single::None })
+    Ok(Target::One { index, t: t.clamp(0.0, 1.0), at, sides: Sides::of(l, r), out, single: Single::None })
 }
 
 /// Whether the document the dialog opened in is active and has not been reloaded by Revert.

@@ -1122,6 +1122,17 @@ fn transparency_edits_the_type_path_row_and_preserves_the_type() {
     assert_eq!(s.proxy_opacity(false), Some(0.4));
     s.execute("transparency.set", &json!({"opacity": 40, "blend": "Multiply"})).unwrap();
     assert_eq!(undo_len(&s), n + 1, "the active row is the same target");
+    // A step recorded on a gradient mesh lists its points, which a type path has none of.
+    for listed in [json!([]), json!([{"id": id.0, "points": [1]}])] {
+        s.replay("transparency.set", &json!({"item": 0, "opacity": 60, "meshPoints": listed})).unwrap();
+        assert_eq!(type_path(&s, id).fill().unwrap().opacity, 0.6, "{listed}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    for command in ["transparency.set", "paint.setFill"] {
+        let points = json!({"item": 0, "opacity": 60, "meshPoints": [{"id": id.0, "points": [1]}]});
+        assert!(matches!(s.execute(command, &points), Err(EngineError::BadParams { .. })), "{command}");
+    }
+    assert_eq!(type_path(&s, id).fill().unwrap().opacity, 0.4);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(type_path(&s, id), before);
 }

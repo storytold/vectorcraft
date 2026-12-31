@@ -49,6 +49,68 @@ fn copy_and_export_go_through_the_ui_commands() {
     assert!(log[1].1.starts_with(b"\x89PNG"));
 }
 
+#[test]
+fn invalid_copy_scopes_and_export_paths_are_refused_before_output() {
+    let (mut app, log) = app();
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.clipboard_out = Some("previous clipboard text".into());
+    for (scope, expected) in [
+        (json!(null), "`scope` must be a string"),
+        (json!(5), "`scope` must be a string"),
+        (json!("page"), "scope must be selection or all (got page)"),
+    ] {
+        let err = app.run("css.copy", json!({ "scope": scope })).unwrap_err();
+        assert!(err.ends_with(expected), "{err}");
+        assert_eq!(app.clipboard_out.as_deref(), Some("previous clipboard text"));
+    }
+    for path in [json!(null), json!(5)] {
+        let err = app.run("css.exportFile", json!({ "path": path })).unwrap_err();
+        assert!(err.ends_with("`path` must be a string"), "{err}");
+        assert!(picker.requests().is_empty() && crate::tests::picks::open_dialogs(&app).is_empty());
+        assert!(log.lock().unwrap().is_empty());
+    }
+}
+
+/// Copied CSS reports what `css.selection` and `css.generate` warn about and the objects they leave
+/// out: in the reply, and the warnings also in the status bar.
+#[test]
+fn copy_reports_the_warnings_of_the_css() {
+    let (mut app, _) = app();
+    let r = app.run("css.copy", json!({})).unwrap();
+    assert_eq!((&r["warnings"], &r["skipped"]), (&json!([]), &json!(0)));
+    assert_eq!(app.ui.status, "Copied the CSS of 1 object");
+    // CSS has no star: its rule is only its box.
+    let star = app.run("shape.star", json!({"cx": 100, "cy": 50, "radius1": 30, "radius2": 15})).unwrap()["id"].clone();
+    app.run("layer.setProps", json!({"id": star, "name": "Badge"})).unwrap();
+    for p in [json!({"unnamed": false}), json!({"scope": "all", "unnamed": false})] {
+        let id = if p["scope"] == "all" { "css.generate" } else { "css.selection" };
+        let made = app.session.execute(id, &p).unwrap();
+        let r = app.run("css.copy", p.clone()).unwrap();
+        assert_eq!((&r["warnings"], &r["skipped"]), (&made["warnings"], &made["skipped"]), "{p}");
+        let notes = crate::io::notes_of(&r);
+        assert_eq!(notes.len(), 1, "{r}");
+        assert_eq!(app.ui.status, format!("Copied with 1 note: {}", notes[0]));
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes)));
+    }
+    assert_eq!(app.run("css.copy", json!({"scope": "all", "unnamed": false})).unwrap()["skipped"], json!(1), "the rectangle has no name");
+    // Rasterized, its rule refers to a picture that the clipboard doesn't hold.
+    let r = app.run("css.copy", json!({"rasterize": true})).unwrap();
+    assert!(r["css"].as_str().unwrap().contains("url(Badge.png)"), "{r}");
+    assert_eq!(r["warnings"], json!([super::css_properties::PICTURES_NOT_COPIED]));
+}
+
+#[test]
+fn rasterized_copy_keeps_both_notes_for_the_hover() {
+    let (mut app, _) = app();
+    app.run("paint.setFill", json!({"gradient": {"kind": "diamond"}})).unwrap();
+    app.run("shape.star", json!({"cx": 100, "cy": 50, "radius1": 30, "radius2": 15})).unwrap();
+    let r = app.run("css.copy", json!({"scope": "all", "rasterize": true})).unwrap();
+    let notes = ["diamond gradients are written as radial gradients through their corners", super::css_properties::PICTURES_NOT_COPIED];
+    assert_eq!(r["warnings"], json!(notes));
+    assert_eq!(app.ui.status, format!("Copied with 2 notes: {}", notes[0]));
+    assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes.map(str::to_owned).to_vec())));
+}
+
 /// A CSS export with several notes: the status bar names the first, counts them, and keeps every
 /// one of them for its hover.
 #[test]

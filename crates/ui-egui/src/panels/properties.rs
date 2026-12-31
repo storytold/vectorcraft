@@ -47,6 +47,8 @@ pub struct PropertiesUi {
     pub(super) stroke_popover_open: bool,
     /// The Tool Options value being typed or scrubbed, not committed yet.
     tool_draft: Option<tool_section::ToolDraft>,
+    /// The Control bar option being edited for the active tool.
+    pub(crate) bar_tool_draft: Option<tool_section::ToolDraft>,
     /// The values of the tool's option rows during an edit that has not ended.
     rows_draft: Option<tool_rows::RowsDraft>,
     /// The row edit saved on a canvas press while the field may still commit it.
@@ -410,7 +412,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
 pub(crate) fn pathfinder_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     section(tl!("Pathfinder")).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
-            super::pathfinder::shape_mode_buttons(app, ui, ["squares-unite", "squares-subtract", "squares-intersect", "squares-exclude"]);
+            super::pathfinder::shape_mode_buttons(app, ui, ["dc-pf-unite", "dc-pf-minus-front", "dc-pf-intersect", "dc-pf-exclude"]);
             more_options(ui, "pathfinder", tl!("More Pathfinder options"));
         });
     });
@@ -633,7 +635,8 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     // (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/properties-panel-overview.html>).
     // Retype also accepts outlined paths and placed images through its registered command's selection check.
     let retype = crate::menus::enabled(app, "type.retype") || (has_type && crate::menus::enabled(app, "ui.retype"));
-    add(has_type && crate::menus::enabled(app, "type.createOutlines"), tl!("Create Outlines"), "type.createOutlines");
+    // As in the Type menu, a group that holds type offers it too.
+    add(crate::menus::enabled(app, "type.createOutlines"), tl!("Create Outlines"), "type.createOutlines");
     add(retype, tl!("Retype"), "ui.retype");
     add(has_type, tl!("Find and Replace…"), "ui.findAndReplace");
     add(n_sel > 0, tl!("Offset Path"), "object.path.offsetPath");
@@ -672,7 +675,8 @@ fn can_merge_live_paint(app: &VectorcraftApp) -> bool {
 }
 
 /// Whether one of `roots`, the outermost selected objects, has an outline for Live Paint that its own clipping masks
-/// do not hide; memoised per document revision, which a change of the selection raises too, and per state of the
+/// do not hide. The first Live Paint group among them, which the others are merged into, does not count.
+/// Memoised per document revision, which a change of the selection raises too, and per state of the
 /// plug-ins and of type layout, which an effect on a mask and a mask made of type read.
 fn shows_live_paint_outline(app: &VectorcraftApp, roots: &[NodeId]) -> bool {
     let Some(st) = app.session.active() else { return false };
@@ -680,7 +684,9 @@ fn shows_live_paint_outline(app: &VectorcraftApp, roots: &[NodeId]) -> bool {
     if let Some((_, shows)) = app.canvas.live_paint_outline.get().filter(|(k, _)| *k == key) {
         return shows;
     }
-    let shows = roots.iter().filter_map(|id| st.doc.node(*id)).any(vectorcraft_tools::builder::has_live_paint_outline);
+    let nodes = || roots.iter().filter_map(|id| st.doc.node(*id));
+    let target = nodes().find(|n| vectorcraft_tools::builder::is_live_paint(n)).map(|n| n.id);
+    let shows = nodes().any(|n| Some(n.id) != target && vectorcraft_tools::builder::has_live_paint_outline(&st.doc, n));
     app.canvas.live_paint_outline.set(Some((key, shows)));
     shows
 }
@@ -746,7 +752,7 @@ pub(crate) use tool_section::commit_tool_draft;
 pub use tool_section::install_tool_draft_input;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use tool_section::note_routed_text_input;
-pub(crate) use tool_section::{commit_tool_draft_on_press, drop_unshown_tool_draft};
+pub(crate) use tool_section::{EditTarget, ToolDraft, commit_tool_draft_on_press, drop_unshown_tool_draft, show_number, track_number_draft};
 pub use transform_section::transform_section;
 pub(crate) use type_sections::focus_off_canvas;
 pub use type_sections::type_sections;

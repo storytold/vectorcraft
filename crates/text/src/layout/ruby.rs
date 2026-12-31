@@ -40,6 +40,8 @@ pub(super) fn ruby_layout(cx: &mut Ctx<'_>, t: &TextObject, work_limit: usize) {
     // Phase A: shape each reading, place it relative to the (unshifted) baseline, and note how
     // far above/below the baseline its ink reaches.
     let placed = place_ruby_pieces(cx, &pieces, &base_baselines, &old_descent);
+    cx.out.ruby_readings =
+        pieces.into_iter().map(|piece| crate::RubyReading { base: piece.base, run: piece.run, byte: piece.byte, text: piece.reading }).collect();
     if !placed.is_empty() {
         grow_ruby_lines(cx, t, placed, &old_ascent, &old_descent);
     }
@@ -52,6 +54,7 @@ struct RubyPiece {
     x1: f64,
     run: usize,
     byte: usize,
+    base: std::ops::Range<usize>,
     reading: String,
     style: CharStyle,
     position: RubyPosition,
@@ -327,6 +330,7 @@ fn ruby_piece_for_line(
         x1,
         run,
         byte,
+        base: span.start..span.end,
         reading: reading.to_string(),
         style,
         position: span.position,
@@ -543,6 +547,7 @@ fn ruby_glyph(g: &PositionedGlyph, m: Affine, run: usize, byte: usize, line: usi
         bend: None,
         unturned: Affine::IDENTITY,
         pivot: m * g.origin,
+        pair_rise: 0.0,
         turn_center: m * g.origin,
         carets: Vec::new(),
         width: 0.0,

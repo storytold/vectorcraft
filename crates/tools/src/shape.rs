@@ -438,9 +438,10 @@ impl ShapeTool {
                 let copy = cx.drag_copies(ev.mods.alt, last.is_some_and(|(_, copied)| copied));
                 *last = Some((ev.pos, copy));
                 let level = level.as_deref();
-                let (a, deg) = rotate_for_drag_ticked(*center, *start, ev.pos, ev.mods.shift, TickSnap::rotation(cx), level.and_then(|l| l.at(cx)));
+                let step = cx.shift_turn(ev.mods.shift);
+                let (a, deg) = rotate_for_drag_ticked(*center, *start, ev.pos, step, TickSnap::rotation(cx), level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (ev.pos, format!("{:.1}°", -deg)));
-                self.guides = rotation_ticks(cx, *center, *start, ev.pos);
+                self.guides = rotation_ticks(cx, *center, *start, ev.pos, cx.rotation_tick_step);
                 self.guides.extend(level.map(|l| l.overlays(cx, *center, deg)).unwrap_or_default());
                 // Alt rotates a copy and leaves the original, as the Selection tool's rotation does.
                 let mut params = json!({"matrix": matrix_json(a), "copy": copy});
@@ -1157,6 +1158,15 @@ impl Tool for ShapeTool {
     /// Points placed by Shift-clicks for a circle, or a path end held by a click: Escape drops them.
     fn ends_on_escape(&self, _cx: &ToolContext) -> bool {
         !self.through.is_empty() || self.join.held().is_some()
+    }
+    /// None during a press, and with a path end held: the point that ends the line can lie away from the
+    /// snapped one.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<crate::HoverTarget> {
+        if self.busy() {
+            return None;
+        }
+        let end = if self.can_join(cx) && !mods.alt { self.join.continues(cx, p, &self.snap) } else { None };
+        end.map(crate::HoverTarget::object).or_else(|| self.snap.hover_object(cx, p))
     }
     /// The pointer left the canvas: the circle's preview through it, the line from a held path end and
     /// the Smart Guide of the hover go.

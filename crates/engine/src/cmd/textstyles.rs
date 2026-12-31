@@ -12,22 +12,23 @@
 //! and under those of the character's own style and its overrides ([`TypeStyles`]), so applying a
 //! paragraph style changes only the characters that follow the paragraph's old style.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-#[cfg(test)]
-use vectorcraft_doc::Node;
+use vectorcraft_color::{Color, Paint};
 pub use vectorcraft_doc::text::{NORMAL_CHAR, NORMAL_PARA};
 use vectorcraft_doc::text::{TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
-use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextStyleDef};
+use vectorcraft_doc::{
+    CharStyle, Document, LabelStyles, Node, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextRun, TextStyleDef, TypeFragment,
+};
 pub(crate) use vectorcraft_flatten::families::{each_node_with_text_mut, each_text_mut};
 use vectorcraft_text::edit::restyle_paragraphs;
 
 use super::clipboard::resources::{Imported, import_text_styles};
 use super::typecmd::{refresh_bounds, text_targets};
-use super::{CommandSpec, Result, Run, Session, bad, bool_or, has_doc, index, object_param, ok, str_param};
+use super::{CommandSpec, Result, Run, Session, bad, has_doc, object_param, ok, recorded_index, recorded_switch_or, str_param};
 
 /// What a style sets: a character style's character attributes or a paragraph style's paragraph
 /// attributes in `attrs`, and the character attributes a paragraph style gives its characters in
@@ -51,7 +52,7 @@ impl StyleAttrs {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Char,
     Para,
 }
@@ -164,7 +165,7 @@ macro_rules! style_cmds {
                 concat!($p, ".new"),
                 concat!("New ", $what, " Style"),
                 &["Window", "Type", $menu],
-                concat!("{name? (trimmed, as rename trims `to`), attrs?: {…} (default: selected text), id?, start?: byte, end?: byte", $new, "} → {name}; a nonempty character range samples its first selected character; start alone keeps insertion affinity; paragraph styles sample start", $bounds),
+                concat!("{name? (trimmed, as rename trims `to`), attrs?: {…} (default: selected text), id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)", $new, "} → {name}; a nonempty character range samples its first selected character; start alone keeps insertion affinity; paragraph styles sample start", $bounds),
                 |s, p| new(s, p, $kind),
                 true,
             ),
@@ -172,7 +173,7 @@ macro_rules! style_cmds {
                 concat!($p, ".apply"),
                 concat!("Apply ", $what, " Style"),
                 &[],
-                concat!("{name, clearOverrides?, ids?|id?, start?, end? (id with start and end: a Type tool range; character styles style it, paragraph styles apply to the paragraphs it touches)} → {count}", $apply),
+                concat!("{name, clearOverrides?, ids?|id?, start?, end? (id with start and end: a Type tool range; character styles style it, paragraph styles apply to the paragraphs it touches), typeSelection?: bool = false (as text.setFormat)} → {count}", $apply),
                 |s, p| apply(s, p, $kind),
                 true,
             ),
@@ -180,7 +181,7 @@ macro_rules! style_cmds {
                 concat!($p, ".redefine"),
                 concat!("Redefine ", $what, " Style"),
                 &["Window", "Type", $menu],
-                concat!("{name, id?, start?: byte, end?: byte", $redefine, "} from selected text; nonempty character ranges sample their first selected character, start alone keeps insertion affinity, paragraph styles sample start, with the character attributes of the text there ([Normal Paragraph Style] takes only those that differ from what [Normal Character Style] gives new type; charAlign, for a paragraph style, as text.create takes it: the alignment new type has where no style sets one, default the interface's); users keep their overrides", $fonts),
+                concat!("{name, id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)", $redefine, "} from selected text; nonempty character ranges sample their first selected character, start alone keeps insertion affinity, paragraph styles sample start, with the character attributes of the text there ([Normal Paragraph Style] takes only those that differ from what [Normal Character Style] gives new type; charAlign, for a paragraph style, as text.create takes it: the alignment new type has where no style sets one, default the interface's); users keep their overrides", $fonts),
                 |s, p| redefine(s, p, $kind),
                 true,
             ),
@@ -607,14 +608,26 @@ fn follow_unstyled(next: &mut CharStyle, cur: &CharStyle, para: Option<&str>, [w
 
 /// Give `st`, which applying a character style made of `cur`, the language and Character Alignment
 /// `cur` was made with, or the document's language ([`TypeStyles::unstyled`]), where that changed the
-/// attribute (`replaced`) and no style sets it.
+/// attribute (`replaced`) and no style sets it. Text in the default language that no style of `cur`
+/// gave it stays in it: it follows its styles as text in the document's language does.
 fn restore_unstyled(st: &mut CharStyle, cur: &CharStyle, styles: &TypeStyles, para: Option<&str>, replaced: impl Fn(&str) -> bool) {
     st.new_type = cur.new_type;
     for key in UNSTYLED.into_iter().filter(|k| replaced(k)) {
         if let Some(v) = styles.unstyled(para, st.style_name.as_deref(), key, &cur.new_type) {
             st.set_unstyled_attr(key, &v);
+            if key == UNSTYLED[0] && in_unstyled_default_language(cur, styles, para) {
+                st.language = None;
+            }
         }
     }
+}
+
+/// Is `cur`, in a paragraph in style `para`, in the default language with no style that gives a
+/// language, though it was not made with another one?
+fn in_unstyled_default_language(cur: &CharStyle, styles: &TypeStyles, para: Option<&str>) -> bool {
+    cur.language.is_none()
+        && cur.new_type.language.is_none()
+        && styles.unstyled(para, cur.style_name.as_deref(), UNSTYLED[0], &cur.new_type).is_some()
 }
 
 /// A paragraph's old style and its new one (`None`: `[Normal Paragraph Style]`).
@@ -654,19 +667,23 @@ fn restyle_chars(t: &mut TextObject, changes: &mut TypeChanges, clear: bool, mov
 
 /// Give the characters of the paragraphs `paras` of `t` what paragraph style `to` sets where they
 /// follow the style they are in ([`TypeChanges::follow`]), before those paragraphs are put in `to`.
+/// For a graph label, `label` supplies the document styles used to temporarily place its gradients
+/// as each paragraph's style places them.
 /// Returns the first character that got another leading.
 pub(crate) fn follow_paragraph_style(
     t: &mut TextObject,
     changes: &mut TypeChanges,
     paras: std::ops::Range<usize>,
     to: &Option<String>,
+    label: Option<&TypeStyles>,
 ) -> Option<usize> {
     if !changes.holds_chars() {
         return None;
     }
     let moves: Vec<Option<StyleMove>> =
         para_names(t).into_iter().enumerate().map(|(i, from)| paras.contains(&i).then(|| (from, to.clone()))).collect();
-    restyle_chars(t, changes, false, &moves).1
+    let mut follow = |t: &mut TextObject| restyle_chars(t, changes, false, &moves).1;
+    if let Some(styles) = label { with_label_gradients_placed(styles, &para_names(t), t, follow) } else { follow(t) }
 }
 
 /// The style name of each paragraph of `t`.
@@ -856,6 +873,8 @@ fn left_to_normal_para(d: &Document, defs: [&Map<String, Value>; 2]) -> HashMap<
 /// holds `new`, under `name` or a new name.
 fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new: &StyleAttrs) -> Result<()> {
     let styles = TypeStyles::of(d);
+    let painted = |style: &StyleAttrs| ["fill", "stroke"].into_iter().any(|k| style.attrs.contains_key(k) || style.chars.contains_key(k));
+    let paints = painted(old) || painted(new);
     let (was, now) = match kind {
         Kind::Char => (styles.with_char(name, &old.attrs), styles.with_char(name, &new.attrs)),
         Kind::Para => (styles.with_para(name, &old.chars), styles.with_para(name, &new.chars)),
@@ -957,23 +976,67 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new:
         (changed, leading_at)
     };
     let mode = d.color_mode;
+    // The labels of the graphs passed so far, which come after their graph, and the pies whose legend labels take black
+    // or white by the wedge after the edit.
+    let (mut labels, mut picking) = (HashSet::new(), HashSet::new());
     each_node_with_text_mut(d, &mut |n| {
-        // The labels of a graph follow when it is drawn again too.
-        if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
-            super::graph::update_kept_labels(g, mode, &mut |t| {
-                update(t);
-            });
+        if n.extras().graph.is_some() {
+            if paints {
+                labels.extend(super::graph::labels_of(n));
+            }
+            if update_graph_labels(n, [&was, &now], mode, paints, &mut update) {
+                picking.insert(n.id);
+            }
         }
         if let NodeKind::Text(t) = &mut n.kind {
+            let updated = if labels.contains(&n.id) { with_label_gradients_placed(&was, &para_names(t), t, &mut update) } else { update(t) };
             // With Block on, a leading the new definition gives goes to the frame's line gap.
-            match update(t) {
+            match updated {
                 (true, Some(at)) => super::typecmd::refresh_with_given_leading(t, at),
                 (true, None) => refresh_bounds(t),
                 (false, _) => {}
             }
         }
         Ok(())
-    })
+    })?;
+    if !picking.is_empty() {
+        each_node_with_text_mut(d, &mut |n| {
+            if picking.contains(&n.id) {
+                super::graph::set_label_contrast(n, mode);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Run `update`, an edit of a style that takes the styles from `was` to `now`, on what graph `n` keeps for its labels, so
+/// that they follow when the graph is drawn again too. `paints`: the style sets a fill or stroke before or after the
+/// edit. The white legend labels of a pie that picks their fill turn black first where the edit changes the fill the
+/// styles give them, so that they follow it. Returns whether the pie then draws them in black or white by the wedge
+/// ([`super::graph::set_label_contrast`]).
+fn update_graph_labels<R>(
+    n: &mut Node,
+    [was, now]: [&TypeStyles; 2],
+    mode: vectorcraft_doc::ColorMode,
+    paints: bool,
+    update: &mut impl FnMut(&mut TextObject) -> R,
+) -> bool {
+    let Some(before) = n.extras().graph.as_deref().map(|g| LegendFill::of(&g.label_styles)) else { return false };
+    let [old, new] = [was, now].map(|styles| if paints { LegendFill::given(styles, before.para.as_deref(), before.name.as_deref()) } else { None });
+    let given = new.as_ref().filter(|_| old != new);
+    let picked = n.extras().graph.as_deref().is_some_and(vectorcraft_doc::GraphSpec::picks_legend_fill);
+    if picked && old != new {
+        super::graph::drop_label_contrast(n, mode);
+    }
+    let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) else { return false };
+    super::graph::update_kept_labels(g, mode, given, &mut |t| {
+        with_label_gradients_placed(was, &para_names(t), t, &mut *update);
+    });
+    if paints && !picked {
+        before.settle(&mut g.label_styles, was, now, None);
+    }
+    paints && g.picks_legend_fill() && (!picked || old != new)
 }
 
 /// Change the style name of every run (char) or paragraph (para) in the document's type, and those
@@ -1028,15 +1091,14 @@ fn selection_attrs_as(
     align: Option<vectorcraft_doc::CharAlign>,
 ) -> Result<Option<StyleAttrs>> {
     let d = &s.doc()?.doc;
-    let id = match object_param(p, "id", &kind.cmd(verb))? {
-        Some(id) => Some(id),
-        None => text_targets(s, &json!({}), "").ok().and_then(|v| v.first().copied()),
-    };
+    let cmd = kind.cmd(verb);
+    let at = recorded_index(p, "start", &cmd)?.unwrap_or(0);
+    let end = recorded_index(p, "end", &cmd)?;
+    let id = object_param(p, "id", &cmd)?.or_else(|| selected_sample(s));
     let Some(NodeKind::Text(t)) = id.and_then(|i| d.node(i)).map(|n| &n.kind) else { return Ok(None) };
-    let at = p.get("start").and_then(Value::as_u64).map_or(0, index);
     Ok(Some(match kind {
         Kind::Char => {
-            let style = match p.get("end").and_then(Value::as_u64).map(index) {
+            let style = match end {
                 Some(end) => vectorcraft_text::edit::insertion_style(&t.runs, at.min(end), at.max(end)),
                 None => vectorcraft_text::edit::insertion_style(&t.runs, at, at),
             };
@@ -1048,7 +1110,6 @@ fn selection_attrs_as(
             if let Some(l) = para.list.as_mut() {
                 l.start = None;
             }
-            let end = p.get("end").and_then(Value::as_u64).map(index);
             let (styles, name) = (TypeStyles::of(d), para.style_name.as_deref());
             // As `super::create::new_type_style` and `new_type_alignment` give new type them.
             let without = || {
@@ -1065,6 +1126,11 @@ fn selection_attrs_as(
             StyleAttrs { attrs: para_attrs(&para), chars }
         }
     }))
+}
+
+/// The first selected text object that style capture samples when no `id` is given.
+pub(super) fn selected_sample(s: &Session) -> Option<NodeId> {
+    text_targets(s, &json!({}), "").ok().and_then(|ids| ids.first().copied())
 }
 
 /// The character attributes that a paragraph style made from the text of `t` at `at` gives its
@@ -1154,6 +1220,56 @@ pub(crate) fn normal_char_style(d: &Document) -> CharStyle {
         return base;
     }
     with_attrs(&base, &normal, "text.create").unwrap_or(base)
+}
+
+/// The attributes that type put into a document without its formatting has: those of the document's
+/// `[Normal Character Style]` and `[Normal Paragraph Style]`, in the document's language.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlainType {
+    style: CharStyle,
+    pub(crate) para: ParaStyle,
+    /// The type keeps the attributes at their size in the document, whatever the scale of its object
+    /// ([`Self::at_document_size`]).
+    document_size: bool,
+}
+
+impl PlainType {
+    /// This type for objects that show it at its own size, also when they are scaled.
+    pub(crate) fn at_document_size(self) -> Self {
+        Self { document_size: true, ..self }
+    }
+
+    /// The plain type of `d`. Attributes of `[Normal Paragraph Style]` that do not read leave the
+    /// defaults.
+    pub(crate) fn of(d: &Document) -> Self {
+        let para = style_attrs(d, true, NORMAL_PARA).and_then(|attrs| with_attrs(&ParaStyle::default(), &attrs, "edit.paste").ok());
+        Self { style: TypeStyles::of(d).new_type_in(None), para: para.unwrap_or_default(), document_size: false }
+    }
+
+    pub(crate) fn font_family(&self) -> &str {
+        &self.style.font_family
+    }
+
+    /// The character attributes with black for the paints, which are colors of the document. A paste
+    /// converts and relinks the colors of what it adds, so [`Self::paint`] sets them afterward.
+    pub(crate) fn unpainted(&self) -> CharStyle {
+        let black = |p: &Paint| if p.is_none() { Paint::None } else { Paint::solid(Color::BLACK) };
+        CharStyle { fill: black(&self.style.fill), stroke: black(&self.style.stroke), ..self.style.clone() }
+    }
+
+    /// Give the characters of `t`, which are in [`Self::unpainted`], the document's paints. The patterns and
+    /// gradients of [`Self::at_document_size`] are stored so that they show at that size in a scaled object.
+    pub(crate) fn paint(&self, t: &mut TextObject) {
+        let stored = self.document_size.then(|| {
+            let run = TextRun { text: "x".into(), style: self.style.clone(), inline: None };
+            t.fragment_from_document(TypeFragment { runs: vec![run], paras: vec![], ruby: vec![] })
+        });
+        let style = stored.as_ref().and_then(|f| f.runs.first()).map_or(&self.style, |r| &r.style);
+        for r in &mut t.runs {
+            r.style.fill.clone_from(&style.fill);
+            r.style.stroke.clone_from(&style.stroke);
+        }
+    }
 }
 
 /// Does `[Normal Character Style]`, or a character attribute of `[Normal Paragraph Style]`, give new
@@ -1380,6 +1496,7 @@ fn sort_tabs(st: &mut ParaStyle, attrs: &Map<String, Value>, kept: Option<&Map<S
 
 /// Check a character style's `fill` or `stroke` (`key`): each solid color and gradient stop has a
 /// tint from 0 to 1, and a link to a global swatch of `d`, whose color at that tint it takes. A
+/// stop that prints a spot ink with process plates keeps its color, which is how they look together. A
 /// gradient equal to the one its gradient swatch in `d` holds keeps the links and colors of that
 /// swatch's stops, as the gradient of a text range does.
 fn style_paint(d: &Document, paint: &mut vectorcraft_color::Paint, key: &str, c: &str) -> Result<()> {
@@ -1392,7 +1509,16 @@ fn style_paint(d: &Document, paint: &mut vectorcraft_color::Paint, key: &str, c:
             if tints_fit && swatch.is_some_and(|w| same(&w.paint) || same(&super::gradient::unplaced(&w.paint))) {
                 return Ok(());
             }
-            g.gradient.stops.iter_mut().try_for_each(|stop| style_color(d, &mut stop.color, stop.swatch.as_deref(), stop.tint, key, c))?;
+            for stop in &mut g.gradient.stops {
+                let given = stop.color;
+                style_color(d, &mut stop.color, stop.swatch.as_deref(), stop.tint, key, c)?;
+                if stop.swatch.as_deref().and_then(|name| d.swatch(name)).is_none_or(|w| !w.spot) {
+                    // Plates beside a color that is no spot ink don't print.
+                    stop.plates = None;
+                } else if stop.plates.is_some() {
+                    stop.color = given;
+                }
+            }
             d.source_stops(&mut g.gradient);
             Ok(())
         }
@@ -1497,7 +1623,7 @@ fn new_from(s: &mut Session, p: &Value, kind: Kind, copied: Option<&StyleAttrs>)
         },
     };
     let d = &s.doc()?.doc;
-    let name = match super::text_param(p, "name", &c)? {
+    let name = match super::recorded_text(p, "name", &c)? {
         Some(n) => n.trim().to_string(),
         None => new_style_name(d, kind == Kind::Para),
     };
@@ -1521,7 +1647,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let d = &s.doc()?.doc;
     let attrs = kind.attrs(d, &name).ok_or_else(|| bad(&c, format!("no style `{name}`")))?;
     let normal = kind.attrs(d, kind.normal()).unwrap_or_default();
-    let clear = bool_or(p, "clearOverrides", false);
+    let clear = recorded_switch_or(p, "clearOverrides", false, &c)?;
     // The style sets a leading, or clearing overrides gives the text Normal's.
     let sets_leading = kind == Kind::Char && (attrs.contains_key("leading") || (clear && normal.contains_key("leading")));
     let style_name = (name != kind.normal()).then(|| name.clone());
@@ -1529,9 +1655,10 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let text_range = super::typecmd::TextRange::parse(p, &c)?;
     let given = object_param(p, "id", &c)?;
     let range = given.filter(|_| text_range.is_some());
-    let ids = match given {
-        Some(id) => vec![id],
-        None => text_targets(s, p, &c)?,
+    let ids = match (range, given) {
+        (Some(id), _) => vec![id],
+        (None, Some(id)) => text_targets(s, &json!({ "ids": [id.0] }), &c)?,
+        (None, None) => text_targets(s, p, &c)?,
     };
     // Characters: Normal and the character attributes of the paragraph's style, then the style, over
     // the defaults (clear) or over the current attributes.
@@ -1622,7 +1749,12 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
         Ok(st)
     };
     let count = ids.len();
+    // Like `text.setFormat`, only a style given to whole text objects changes what a graph keeps.
+    let whole = range.map_or(&ids[..], |_| &ids[..0]);
     s.edit_named("Apply {name}", &name, name == kind.normal(), |d, _| {
+        let legends = LegendFills::before(d, whole);
+        // The graph labels among the text, by the paragraph style their graph keeps for their kind.
+        let labels = super::graph::kept_label_para_styles(d, ids.iter().copied());
         // By the paragraph's style.
         let mut layers: HashMap<Option<String>, Layer> = HashMap::new();
         let mut changes = TypeChanges::new(styles.clone(), styles.clone());
@@ -1630,6 +1762,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
         let mut ends: HashMap<NodeId, (bool, bool)> = HashMap::new();
         for id in &ids {
             let Some(t) = text_mut(d, *id) else { continue };
+            let label_runs = labels.contains_key(id).then(|| t.runs.clone());
             // The first character given the style's leading.
             let mut leading_at = None;
             match kind {
@@ -1678,6 +1811,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                         _ => 0..v.len(),
                     };
                     ends.insert(*id, (span.start == 0, span.end >= v.len()));
+                    let names = para_names(t);
                     let mut moves: Vec<Option<StyleMove>> = vec![None; v.len()];
                     for (st, to) in v.iter_mut().zip(&mut moves).take(span.end).skip(span.start) {
                         *to = Some((st.style_name.clone(), style_name.clone()));
@@ -1686,8 +1820,12 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                     t.set_paragraph_styles(v);
                     // The characters follow, keeping their own styles and, without
                     // `clearOverrides`, their overrides.
-                    (_, leading_at) = restyle_chars(t, &mut changes, clear, &moves);
+                    let mut follow = |t: &mut TextObject| restyle_chars(t, &mut changes, clear, &moves).1;
+                    leading_at = if labels.contains_key(id) { with_label_gradients_placed(&styles, &names, t, follow) } else { follow(t) };
                 }
+            }
+            if let Some(before) = label_runs {
+                fit_new_gradients(t, &before);
             }
             // With Block on, a leading the style sets goes to the frame's line gap.
             match leading_at {
@@ -1711,9 +1849,219 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                 }
             }
         }
-        Ok(())
+        if range.is_some() {
+            return Ok(());
+        }
+        let kept = match kind {
+            Kind::Char => keep_label_characters(d, &labels, &|para, cur| char_fn(cur, &layer(para)?).map(Some)),
+            Kind::Para => {
+                let changes = std::cell::RefCell::new(changes);
+                let to = style_name.as_deref();
+                keep_label_characters(d, &labels, &|from, cur| {
+                    let (mut changes, cur) = (changes.borrow_mut(), with_style_placement(&styles, from, cur));
+                    Ok(if clear { changes.clear(from, to, &cur) } else { changes.follow(from, to, &cur) })
+                })?;
+                let labels: Vec<NodeId> = labels.into_keys().collect();
+                super::graph::capture_label_paragraphs(d, &labels, &|para| {
+                    *para = para_fn(para)?;
+                    Ok(())
+                })?;
+                Ok(())
+            }
+        };
+        legends.settle(d, &styles, clear.then_some(kind));
+        kept
     })?;
     Ok(json!({ "count": count }))
+}
+
+/// What a graph keeps of the look of its legend labels: their paragraph style, character style and fill, and whether the
+/// fill is their own ([`LabelStyles::legend_fill_is_own`]).
+struct LegendFill {
+    para: Option<String>,
+    name: Option<String>,
+    fill: Option<vectorcraft_color::Paint>,
+    own: bool,
+}
+
+impl LegendFill {
+    fn of(l: &LabelStyles) -> Self {
+        Self {
+            para: l.legend_para.as_ref().and_then(|para| para.style_name.clone()),
+            name: l.legend.as_ref().and_then(|st| st.style_name.clone()),
+            fill: l.legend.as_ref().map(|st| st.fill.clone()),
+            own: l.legend_fill_is_own(),
+        }
+    }
+
+    /// The fill that the styles over `[Normal Character Style]` give labels in paragraph style `para` and character style
+    /// `name`, as a graph keeps it.
+    fn given(styles: &TypeStyles, para: Option<&str>, name: Option<&str>) -> Option<vectorcraft_color::Paint> {
+        let sets = styles.attrs_over_normal(para, name).contains_key("fill");
+        sets.then(|| super::gradient::unplaced_in_shape(&styles.layered(para, name).fill))
+    }
+
+    /// After an edit of the styles of legend labels that kept `self` and now keep `l`, from the styles `was` to `now`,
+    /// say in `l` whether their fill is their own. A fill that a style over `[Normal Character Style]` gives is, black
+    /// included. The default black that is left where the style that gave the fill no longer does, or where the edit
+    /// cleared the fill as an override (`cleared`, by the kind of style applied), is not: a pie then picks black or white
+    /// by the wedge. A fill the edit left alone stays what it was.
+    fn settle(&self, l: &mut LabelStyles, was: &TypeStyles, now: &TypeStyles, cleared: Option<Kind>) {
+        let after = Self::of(l);
+        let name = after.name.as_deref();
+        let (old, new) = (Self::given(was, self.para.as_deref(), name), Self::given(now, after.para.as_deref(), name));
+        let left = match cleared {
+            Some(Kind::Char) => true,
+            // Applying a paragraph style clears the overrides of the attributes that the styles set.
+            Some(Kind::Para) => old.is_some(),
+            None => false,
+        };
+        let same =
+            |given: &Option<vectorcraft_color::Paint>| given.as_ref().zip(after.fill.as_ref()).is_some_and(|(given, fill)| fits_alike(given, fill));
+        let own = if new.is_some() { self.own || same(&new) } else { self.own && !left && self.fill == after.fill && !same(&old) };
+        if own {
+            l.legend_fill_set |= !l.legend_fill_is_own();
+        } else if l.legend_fill_set {
+            l.legend_fill_set = false;
+            // A fill that is not the default black stays marked as the labels' own.
+            l.mark_own_legend_fill();
+        }
+    }
+}
+
+/// The [`LegendFill`] of each graph that generates some legend labels, with one of those labels, read before their styles
+/// change.
+pub(crate) struct LegendFills(Vec<(NodeId, NodeId, LegendFill)>);
+
+impl LegendFills {
+    /// Read the graphs of `d` that generate the legend labels among `ids`. The labels that a pie draws white on its dark
+    /// wedges take the black it keeps, so that they follow a style as the kept fill does.
+    pub(crate) fn before(d: &mut Document, ids: &[NodeId]) -> Self {
+        let fills = super::graph::legend_label_graphs(d, ids)
+            .into_iter()
+            .filter_map(|(id, label)| Some((id, label, LegendFill::of(&d.node(id)?.extras().graph.as_deref()?.label_styles))))
+            .collect();
+        super::graph::drop_wedge_contrast(d, ids);
+        Self(fills)
+    }
+
+    /// Settle whether the legend fill of each graph is its labels' own ([`LegendFill::settle`]), after an edit put the
+    /// labels in other styles of `styles`, and draw the labels of the pies that pick their fill in black or white by
+    /// their wedges.
+    pub(crate) fn settle(self, d: &mut Document, styles: &TypeStyles, cleared: Option<Kind>) {
+        for (id, label, before) in &self.0 {
+            // A graph keeps no character style for labels in a paragraph style that gives them the default black. It needs
+            // one to keep that fill as theirs.
+            let unkept = d.node(*id).and_then(|n| n.extras().graph.as_deref()).is_some_and(|g| {
+                let now = LegendFill::of(&g.label_styles);
+                now.fill.is_none() && LegendFill::given(styles, now.para.as_deref(), None).is_some()
+            });
+            if unkept {
+                super::graph::capture_label_styles_given(d, &[*label], &|_| {});
+            }
+            if let Some(g) = d.node_mut(*id).and_then(|n| n.extras_if_any()).and_then(|e| e.graph.as_deref_mut()) {
+                before.settle(&mut g.label_styles, styles, styles, cleared);
+            }
+        }
+        let graphs: Vec<NodeId> = self.0.into_iter().map(|(id, ..)| id).collect();
+        super::graph::set_wedge_contrast(d, &graphs);
+    }
+}
+
+/// What a graph's kept character style becomes in the paragraph style of that name (`None`: no change).
+type CharStyleChange<'a> = dyn Fn(Option<&str>, &CharStyle) -> Result<Option<CharStyle>> + 'a;
+
+/// Give the character style each graph keeps for the kinds of the labels `labels` (by label, the paragraph style kept
+/// for its kind) what `change` makes of it in that paragraph style (`None`: no change), so that the labels keep an
+/// applied style when the graph is drawn again.
+fn keep_label_characters(d: &mut Document, labels: &HashMap<NodeId, Option<String>>, change: &CharStyleChange<'_>) -> Result<()> {
+    let ids: Vec<NodeId> = labels.keys().copied().collect();
+    let failed = std::cell::RefCell::new(None);
+    let kept = |id: NodeId, st: &mut CharStyle| match change(labels.get(&id).and_then(Option::as_deref), st) {
+        Ok(Some(mut next)) => {
+            without_new_placement(&mut next, st);
+            *st = next;
+        }
+        Ok(None) => {}
+        Err(e) => *failed.borrow_mut() = Some(e),
+    };
+    super::graph::capture_label_text(d, &ids, Some(&kept), None)?;
+    failed.into_inner().map_or(Ok(()), Err)
+}
+
+/// `kept`, the character style a graph keeps for labels in paragraph style `para`, with each gradient that `styles` give
+/// such characters placed as the style places it. The graph keeps gradients without their placement
+/// ([`without_new_placement`]), and a gradient that differs from the style's counts as set on the characters.
+pub(crate) fn with_style_placement(styles: &TypeStyles, para: Option<&str>, kept: &CharStyle) -> CharStyle {
+    let mut st = kept.clone();
+    if [&st.fill, &st.stroke].into_iter().any(|paint| matches!(paint, vectorcraft_color::Paint::Gradient(_))) {
+        let look = styles.layered(para, st.style_name.as_deref());
+        for (own, given) in [(&mut st.fill, &look.fill), (&mut st.stroke, &look.stroke)] {
+            // A graph of an older file kept the gradient without its aspect ratio and focal point.
+            if fits_alike(given, own) || super::gradient::unplaced(given) == *own {
+                own.clone_from(given);
+            }
+        }
+    }
+    st
+}
+
+/// Run `change`, which gives the characters of `t` another style, on graph label `t` with its gradients placed as
+/// `styles` place them in the paragraph styles `paras`, by paragraph ([`with_style_placement`]): a graph draws its labels
+/// with gradients that have no placement. The gradients that `change` sets lose their placement ([`fit_new_gradients`]).
+fn with_label_gradients_placed<R>(styles: &TypeStyles, paras: &[Option<String>], t: &mut TextObject, change: impl FnOnce(&mut TextObject) -> R) -> R {
+    let before = t.runs.clone();
+    restyle_paragraphs(
+        &mut t.runs,
+        0,
+        usize::MAX,
+        |i| paras.get(i).and_then(Option::as_deref),
+        |_, para, cur| Some(with_style_placement(styles, *para, cur)),
+    );
+    let out = change(t);
+    fit_new_gradients(t, &before);
+    out
+}
+
+/// Take the placement off the fill and stroke gradients on the characters of graph label `t` that differ from those the
+/// same characters have in `before`, its runs before an edit of their styles, so that they fit the label as they do when
+/// the graph is drawn again.
+fn fit_new_gradients(t: &mut TextObject, before: &[vectorcraft_doc::TextRun]) {
+    let mut at = 0;
+    for run in before {
+        let end = at + run.text.len();
+        vectorcraft_text::edit::restyle_range(&mut t.runs, at, end, |st| without_new_placement(st, &run.style));
+        at = end;
+    }
+}
+
+/// Take the placement off the gradients of `st` that differ from those of `kept`, the style a graph keeps for its
+/// labels, so that they fit each label with the aspect ratio and focal point they have.
+pub(crate) fn without_new_placement(st: &mut CharStyle, kept: &CharStyle) {
+    for (own, was) in [(&mut st.fill, &kept.fill), (&mut st.stroke, &kept.stroke)] {
+        if own != was {
+            *own = if fits_alike(own, was) { was.clone() } else { super::gradient::fitted_to_labels(own) };
+        }
+    }
+}
+
+/// Whether paints `a` and `b` look the same on each label they fit: the same paint, or gradients that differ only in
+/// where they are placed, with the same aspect ratio and focal point.
+fn fits_alike(a: &vectorcraft_color::Paint, b: &vectorcraft_color::Paint) -> bool {
+    use super::gradient::unplaced_in_shape;
+    use vectorcraft_color::Paint;
+
+    let (Paint::Gradient(mut a), Paint::Gradient(mut b)) = (unplaced_in_shape(a), unplaced_in_shape(b)) else { return a == b };
+    // The aspect ratio, and the focal point in the circle that the gradient's ellipse is made from. Without a shape it is
+    // round, with the focal point in the center.
+    let shape = |shape: Option<vectorcraft_color::GradientGeom>| {
+        shape.map_or([1.0, 0.0, 0.0], |shape| {
+            let focal = shape.focal.zip(shape.unit_frame()).map_or(craft_geom::Point::ZERO, |(at, frame)| frame.inverse() * at);
+            [shape.aspect, focal.x, focal.y]
+        })
+    };
+    let (shape_a, shape_b) = (shape(a.shape.take()), shape(b.shape.take()));
+    a == b && shape_a.iter().zip(shape_b).all(|(a, b)| (a - b).abs() < 1e-9)
 }
 
 fn redefine_to(s: &mut Session, kind: Kind, name: &str, new_attrs: StyleAttrs, verb: &str) -> Result<Value> {

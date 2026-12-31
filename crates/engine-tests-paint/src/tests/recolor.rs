@@ -1059,6 +1059,30 @@ fn an_untouched_gradient_stop_keeps_its_swatch() {
     }
 }
 
+/// A gradient stop that a row links to another swatch does not keep the process plates printed beside
+/// its old ink. A stop that no row changes keeps its own.
+#[test]
+fn a_recolored_gradient_stop_drops_its_process_plates() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    let mut s = session();
+    let inks = [("Ink", Color::cmyk(0.0, 0.7, 0.2, 0.0)), ("Sea", Color::cmyk(0.9, 0.1, 0.0, 0.0)), ("Moss", Color::cmyk(0.5, 0.0, 0.8, 0.2))];
+    for (name, color) in inks {
+        run(&mut s, "swatch.new", json!({"name": name, "color": color, "spot": true}));
+    }
+    let shape = rect(&mut s, json!("#000000"));
+    let plates = Some([0.0, 0.0, 0.3, 0.0]);
+    let stop = |(name, color): (&str, Color), at| GradientStop { swatch: Some(name.into()), plates, ..GradientStop::new(at, color) };
+    let g = Gradient::new(GradientKind::Linear, vec![stop(inks[0], 0.0), stop(inks[1], 1.0)]);
+    let st = s.doc_mut().unwrap();
+    std::sync::Arc::make_mut(&mut st.doc).node_mut(shape).unwrap().appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(g))));
+    select_all(&mut s);
+    let key = |c: Color| vectorcraft_color::recolor::ColorKey::of(&c).to_string();
+    run(&mut s, "recolor.apply", json!({"map": [{"from": [key(inks[0].1)], "to": key(inks[2].1), "swatch": {"name": "Moss"}}]}));
+    let Paint::Gradient(g) = s.doc().unwrap().doc.node(shape).unwrap().appearance.fill_paint().clone() else { panic!("no gradient") };
+    let looks: Vec<_> = g.gradient.stops.iter().map(|s| (s.swatch.as_deref(), s.plates)).collect();
+    assert_eq!(looks, [(Some("Moss"), None), (Some("Sea"), plates)]);
+}
+
 /// Art linked to the swatch its row names or Limit to Library finds keeps its stored color and tint
 /// when that is the color it has. Unlinked art of that color still takes the link.
 #[test]
@@ -2301,6 +2325,49 @@ fn theme_picker_leaves_out_hidden_fills_and_clipped_art() {
     run(&mut s, "select.set", json!({"ids": [red.0, green.0, clip.0]}));
     run(&mut s, "object.clippingMask.make", json!({}));
     assert_eq!(pick_theme(&mut s, json!({"picks": [{"rect": [30, 12, 55, 20]}]})), ["rgb 255 0 0"]);
+}
+
+/// Art in nested clip groups whose clipping paths cross too often to combine gives no color, and the
+/// reply says that the palette is incomplete.
+#[test]
+fn theme_picker_reports_clipping_paths_it_cannot_combine() {
+    use craft_geom::{PathData, Rect, shapes::rectangle};
+
+    let mut s = session();
+    let red = rect(&mut s, json!("#ff0000"));
+    // Each side of it runs inside one of the bars below.
+    let square = rectangle(Rect::new(5.1, 5.1, 90.1, 90.1));
+    let mut inside = red;
+    let mut clip = red;
+    for _ in 0..2 {
+        clip = rect(&mut s, json!("#0000ff"));
+        set_path(&mut s, clip, square.clone());
+        run(&mut s, "select.set", json!({"ids": [inside.0, clip.0]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        inside = s.doc().unwrap().doc.parent_of(clip).unwrap();
+    }
+    let pick = json!({"picks": [{"rect": [0, 0, 100, 100]}]});
+    let r = run(&mut s, "recolor.pickTheme", pick.clone());
+    assert_eq!((keys(&r["colors"]), &r["clipWorkLimited"]), (vec!["rgb 255 0 0".to_string()], &json!(false)));
+
+    // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+    let bar = |i: u32| {
+        let at = f64::from(i) * 0.5;
+        let across = rectangle(Rect::new(0.0, at, 550.0, at + 0.25));
+        across.subpaths.into_iter().chain(rectangle(Rect::new(at, 0.0, at + 0.25, 550.0)).subpaths)
+    };
+    set_path(&mut s, clip, PathData::new((0..1100).flat_map(bar).collect()));
+    let r = run(&mut s, "recolor.pickTheme", pick);
+    assert_eq!((keys(&r["colors"]), &r["clipWorkLimited"]), (vec![], &json!(true)));
+}
+
+/// Give path `id` the outline `path`.
+fn set_path(s: &mut Session, id: NodeId, path: craft_geom::PathData) {
+    s.edit("path", |d, _| {
+        *d.node_mut(id).unwrap().path_data_mut().unwrap() = path;
+        Ok(())
+    })
+    .unwrap();
 }
 
 /// An image in a clip group gives only the pixels inside its clipping path, by a click or a

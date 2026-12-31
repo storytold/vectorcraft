@@ -58,6 +58,7 @@ mod library_notes;
 mod library_text;
 mod library_type;
 mod link_paths;
+mod link_size_limit;
 mod linkfiles;
 pub(super) mod links;
 pub(super) mod linkspanel;
@@ -109,6 +110,7 @@ mod script_dom_paths;
 mod script_dom_prefs;
 mod script_dom_resources;
 mod script_dom_tracing;
+mod script_engine_names;
 mod script_engines;
 mod script_folder;
 mod script_include;
@@ -504,6 +506,41 @@ fn a_discarding_batch_keeps_the_clipboard_and_puts_the_document_back() {
     s.execute("command.batch", &previewed).unwrap();
     let (_, entry) = s.journal.since(0).last().unwrap();
     assert!(entry["preview"]["params"].get("easeEnds").is_some(), "{entry}");
+}
+
+/// Canceling a preview puts back the Caps Lock state from before it, also when the journal plays, unless a
+/// call outside the preview set it since.
+#[test]
+fn a_canceled_preview_puts_back_the_caps_lock_state() {
+    let caps = |on: bool| json!({"commands": [{"command": "view.capsLock", "params": {"on": on}}]});
+    for start in [false, true] {
+        for ending in ["cancel", "commit", "call", "scope"] {
+            let mut s = session();
+            s.execute("view.capsLock", &json!({"on": start})).unwrap();
+            let group = ending == "scope";
+            if group {
+                s.begin_undo_group();
+                rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            }
+            s.begin_interaction("Caps Lock").unwrap();
+            s.preview("command.batch", &caps(!start)).unwrap();
+            s.preview("command.batch", &caps(!start)).unwrap();
+            assert_eq!(s.caps_lock, !start, "the preview shows its state");
+            match ending {
+                "cancel" => s.cancel_interaction().unwrap(),
+                "commit" => s.commit_interaction().unwrap(),
+                "call" => {
+                    s.execute("view.capsLock", &json!({"on": !start})).unwrap();
+                    s.cancel_interaction().unwrap();
+                }
+                _ => {
+                    s.end_undo_group(true);
+                }
+            }
+            let back = matches!(ending, "cancel" | "scope");
+            assert_eq!(s.caps_lock, if back { start } else { !start }, "{ending} from {start}");
+        }
+    }
 }
 
 /// Scope rollback restores tentative defaults without bringing back the preview's obsolete document.

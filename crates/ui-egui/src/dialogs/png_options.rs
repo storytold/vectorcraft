@@ -10,14 +10,18 @@ use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, Format};
+use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::jpeg;
 use vectorcraft_render::encode::jpeg::ColorModel;
 use vectorcraft_render::encode::quantize::PaletteOptions;
 pub(crate) use vectorcraft_ui_dialogs::png_options::raster_params;
 use vectorcraft_ui_dialogs::png_options::{IMAGE_MAPS, WEBP_QUALITY};
-pub(super) use vectorcraft_ui_dialogs::png_options::{MATTES, RESOLUTION_LABELS, RESOLUTIONS, check, choice, color_choice, raster_rows};
+pub(super) use vectorcraft_ui_dialogs::png_options::{
+    MATTES, RESOLUTION_LABELS, RESOLUTIONS, check, choice, color_choice, raster_rows, set_color_choice,
+};
 
 use super::export_host::{self, After, Export, Open};
 use super::form::{fields_of, json_of};
@@ -43,7 +47,7 @@ pub fn open(app: &mut VectorcraftApp, f: &Format, params: Value) {
 pub(crate) fn open_with(app: &mut VectorcraftApp, f: &Format, mut params: Value, selection: bool) {
     let size = app.session.active().and_then(|st| match selection {
         true => vectorcraft_engine::cmd::fileio::selection_doc(st, "document.exportSelection", f.id).ok().map(|(_, r)| (r.width(), r.height())),
-        false => export_size(&st.doc, &params),
+        false => export_size(st, &params),
     });
     if let Some(o) = params.as_object_mut() {
         let mut initial = defaults(app, f);
@@ -117,13 +121,14 @@ pub(super) fn defaults(app: &VectorcraftApp, f: &Format) -> Map<String, Value> {
     o
 }
 
-/// The size in points of the one region an export covers (`None` when it writes several
+/// The size in points of the one region an export of `st` covers (`None` when it writes several
 /// artboards): the chosen artboard, or the bounds of the visible art.
-fn export_size(doc: &vectorcraft_doc::Document, p: &Value) -> Option<(f64, f64)> {
+fn export_size(st: &DocState, p: &Value) -> Option<(f64, f64)> {
+    let doc = &st.doc;
     let pick = ArtboardPick::deserialize(p).ok()?;
     let n = doc.artboards.len();
     let r = match p["useArtboards"].as_bool() {
-        Some(false) => vectorcraft_engine::cmd::fileio::output_art_bounds(doc, "png")?,
+        Some(false) => fileio::output_art_bounds(doc, "png", LinkBase::of(st))?,
         Some(true) => match pick.resolve(n).ok()?.as_deref() {
             Some([i]) => doc.artboards.get(*i)?.rect,
             None if n == 1 => doc.artboards.first()?.rect,

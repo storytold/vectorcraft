@@ -53,16 +53,47 @@ try {
   $rootNames = @('README.md', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'ATTRIBUTION.md', 'ASSETS.md')
   foreach ($name in $rootNames) { Set-Content -LiteralPath (Join-Path $repo $name) -Value "root-notice-$name" }
   Set-Content -LiteralPath (Join-Path $family 'OFL.txt') -Value 'font-notice-example'
+  # A face of the repository and a craft-fonts family with the same name.
+  $assets = Join-Path $repo 'assets\fonts'
+  New-Item -ItemType Directory -Force -Path $assets | Out-Null
+  Set-Content -LiteralPath (Join-Path $assets 'ExampleFamily-Regular.ttf') -Value 'face'
+  Set-Content -LiteralPath (Join-Path $assets 'OFL-ExampleFamily.txt') -Value 'bundled-notice-example'
   Copy-NightlyNotices $repo $fontRepo $stage
-  foreach ($name in @($rootNames) + @('OFL-ExampleFamily.txt')) {
+  foreach ($name in @($rootNames) + @('OFL-ExampleFamily.txt', 'OFL-bundled-ExampleFamily.txt')) {
     Assert (Test-Path -LiteralPath (Join-Path $stage $name)) "missing staged notice $name"
   }
+  Assert ((Get-Content -LiteralPath (Join-Path $stage 'OFL-bundled-ExampleFamily.txt')) -ceq 'bundled-notice-example') 'wrong license of the repository face'
+  # Both font sources require a nonempty license.
+  $refusedStage = Join-Path $testRoot 'refused'
+  New-Item -ItemType Directory -Force -Path $refusedStage | Out-Null
+  $unlicensedFamily = Join-Path $fontRepo 'fonts\Unlicensed'
+  foreach ($pair in @(
+    @((Join-Path $assets 'Unlicensed-Regular.ttf'), (Join-Path $assets 'OFL-Unlicensed.txt')),
+    @((Join-Path $unlicensedFamily 'Unlicensed-Regular.otf'), (Join-Path $unlicensedFamily 'OFL.txt')),
+    @((Join-Path $unlicensedFamily 'static\Unlicensed-Regular.otf'), (Join-Path $unlicensedFamily 'OFL.txt'))
+  )) {
+    $font, $license = $pair
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $font) | Out-Null
+    Set-Content -LiteralPath $font -Value 'face'
+    $message = ''
+    try { Copy-NightlyNotices $repo $fontRepo $refusedStage } catch { $message = "$_" }
+    Assert ($message.Contains('has no license')) "a font without a license was accepted: $font"
+    [IO.File]::WriteAllBytes($license, [byte[]]@())
+    $message = ''
+    try { Copy-NightlyNotices $repo $fontRepo $refusedStage } catch { $message = "$_" }
+    Assert ($message.Contains('has no license')) "a font with an empty license was accepted: $font"
+    Remove-Item -LiteralPath $font, $license
+  }
+  Remove-Item -LiteralPath $unlicensedFamily -Recurse
+  $message = ''
+  try { Copy-NightlyNotices $repo $testRoot $refusedStage } catch { $message = "$_" }
+  Assert ($message.Contains('CRAFT_FONTS_DIR has no fonts directory')) 'a font repository without a fonts directory was accepted'
   $zip = Join-Path $testRoot 'notices.zip'
   Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
   $archive = [IO.Compression.ZipFile]::OpenRead($zip)
   try {
     $names = @($archive.Entries | ForEach-Object { $_.FullName })
-    foreach ($name in @($rootNames) + @('OFL-ExampleFamily.txt')) { Assert ($name -in $names) "missing archived notice $name" }
+    foreach ($name in @($rootNames) + @('OFL-ExampleFamily.txt', 'OFL-bundled-ExampleFamily.txt')) { Assert ($name -in $names) "missing archived notice $name" }
     foreach ($forbidden in @('portable.txt', 'vectorcraft-cli.exe')) { Assert ($forbidden -notin $names) "unexpected payload $forbidden" }
     $entry = $archive.GetEntry('OFL-ExampleFamily.txt')
     $reader = [IO.StreamReader]::new($entry.Open())

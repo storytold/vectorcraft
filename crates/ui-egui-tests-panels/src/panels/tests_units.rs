@@ -237,14 +237,11 @@ fn preferences_type_increments_follow_q_in_the_live_draft() {
     panel.frame();
     assert!(reads(panel.value("Size/Leading"), Unit::Q, size));
     assert!(reads(panel.value("Baseline Shift"), Unit::Q, baseline));
-    crate::prefs_dialog::set_field(&mut panel.app(), "unitsType", json!("ha")).unwrap();
+    assert!(crate::prefs_dialog::set_field(&mut panel.app(), "unitsType", json!("ha")).is_err());
     panel.frame();
-    assert!(reads(panel.value("Size/Leading"), Unit::Points, size));
-    assert!(crate::prefs_dialog::confirm(&mut panel.app()).is_err());
+    assert!(reads(panel.value("Size/Leading"), Unit::Q, size));
     assert_eq!(panel.app().session.prefs.units_type, "points");
     assert_eq!(panel.app().session.prefs.type_size_increment, size);
-    crate::prefs_dialog::set_field(&mut panel.app(), "unitsType", json!("q")).unwrap();
-    panel.frame();
     panel.type_into("Size/Leading", "8");
     assert!((panel.app().session.prefs.type_size_increment - Unit::Q.to_pt(8.0)).abs() < 0.0001);
     assert_eq!(panel.app().session.prefs.baseline_shift_increment, baseline);

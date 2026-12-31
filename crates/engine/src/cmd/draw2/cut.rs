@@ -1,7 +1,7 @@
 use super::common::{
     PenRecord, SIZES, Sample, center_strokes, clipping_targets, contours_near, dist_to_polyline, fill_targets, fills_part_of, has_fill,
     has_painted_ancestor_stroke, has_painted_stroke, ids_json, keeps_pieces_in_one_path, path_mut, path_of, points_param, poly_bounds, pressure_disk,
-    pressure_region, ranged, refused, replace_cut_pieces, samples_param, sibling_with, size_profile, target_paths, usize_opt,
+    pressure_region, ranged, refused, replace_cut_pieces, samples_param, sibling_with, size_profile, target_paths, tip_precision, usize_opt,
 };
 use super::freehand::fit_freehand;
 use super::tip::{Variations, tip_variations};
@@ -9,11 +9,10 @@ use super::{
     Anchor, AnchorKind, Beside, BezPath, BoolOp, Cap, Document, EngineError, FillRule, Join, NodeId, NodeKind, Paint, ParamCurve, PathData, Point,
     Rect, Result, Session, SubPath, Value, Vec2, bad, eraser_area, eraser_tip, f64_or, fill_contains, json, number_or, object_param, po, switch_or,
 };
-use crate::cmd::pathops::is_blend_key;
 use kurbo::{CubicBez, Line, ParamCurveExtrema, PathSeg};
 use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::StrokeLayer;
-use vectorcraft_tools::draw2::{MAX_FIT_TOLERANCE, MIN_BRUSH_SIZE, MIN_FIT_TOLERANCE};
+use vectorcraft_tools::draw2::{MAX_FIT_TOLERANCE, MIN_FIT_TOLERANCE};
 
 /// Longer sweeps keep the sampled cutter and avoid doing an additional whole-gesture fit.
 const MAX_ERASER_FIT_SAMPLES: usize = 1024;
@@ -351,7 +350,7 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cut_vsw = switch_or(p, "cutWidthProfile", false, C)?;
     let edit_fn = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| {
-        let blend_key = is_blend_key(d, id);
+        let one_path = keeps_pieces_in_one_path(d, id);
         let single_owner = owns_stroke(d, id);
         let path = path_mut(d, id)?;
         let mut sp = path.subpaths.get(si).cloned().ok_or_else(|| EngineError::Other("no such subpath".into()))?;
@@ -394,7 +393,7 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(vec![id]);
         }
         let [left, right] = <[SubPath; 2]>::try_from(pieces).map_err(|_| EngineError::Other("cannot split an open path at its end point".into()))?;
-        if single_subpath && !blend_key {
+        if single_subpath && !one_path {
             path.subpaths[0] = left;
             center_strokes(d, id);
             let node = sibling_with(d, id, PathData::single(right))?;
@@ -539,7 +538,7 @@ fn joined_in_sibling_holes(
     if !doc.parent_of(id).and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. })) {
         return Ok(pieces);
     }
-    let holes = scoped_cutter(doc, id, area)
+    let holes = scoped_cutter(doc, id, area, po::DEFAULT_PRECISION)
         .and_then(|painted| po::try_boolean(area, FillRule::NonZero, &painted, FillRule::NonZero, BoolOp::Difference, po::DEFAULT_PRECISION))
         .map_err(|e| e.to_string())?;
     for hole in components(&holes) {
@@ -780,6 +779,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     // The tip's short axis (its narrowest with Pressure) sets the desired open-path sample spacing.
     let narrowest = pressure.as_ref().map_or(size, |(_, v)| vectorcraft_tools::draw2::pressure_size(size, *v, 0.0));
     let short = narrowest * roundness / 100.0;
+    let precision = tip_precision(short);
     let st = s.doc()?;
     // A point is under the tip when, with the tip squashed back into a circle, it is within the
     // circle's radius of the squashed drag.
@@ -827,7 +827,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     let edges = outline_edges(&outline.clone().unwrap_or_else(|| region.to_bezpath()), edge_tolerance(short / 2.0));
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, pd, rule) in fill_targets(st, target_area, true)? {
-        if let Some(pieces) = erase_target(&st.doc, id, &pd, rule, &region, &|pd| erase_outline_within(pd, short / 2.0, &under, &edges))? {
+        if let Some(pieces) = erase_target(&st.doc, id, &pd, rule, &region, precision, &|pd| erase_outline_within(pd, short / 2.0, &under, &edges))? {
             plan.push((id, pieces));
         }
     }
@@ -973,16 +973,16 @@ fn paints_area(doc: &Document, id: NodeId) -> bool {
 /// The part of the Eraser's `region` that target `id` (geometry `pd`, fill rule `rule`) can lose area
 /// in ([`scoped_cutter`]). A refusal is an error when `region` reaches the fill of `pd`, and `None`
 /// when it does not.
-fn painted_cutter(doc: &Document, id: NodeId, pd: &PathData, rule: FillRule, region: &PathData) -> Result<Option<PathData>> {
-    let scoped = scoped_cutter(doc, id, region).or_else(|e| {
+fn painted_cutter(doc: &Document, id: NodeId, pd: &PathData, rule: FillRule, region: &PathData, precision: f64) -> Result<Option<PathData>> {
+    let scoped = scoped_cutter(doc, id, region, precision).or_else(|e| {
         // Contours of the compound path away from this member do not affect the fill inside it.
         let Some(bounds) = pd.bounds().map(craft_geom::shapes::rectangle) else { return Err(e) };
-        let within = po::try_boolean(region, FillRule::NonZero, &bounds, FillRule::NonZero, BoolOp::Intersect, po::DEFAULT_PRECISION)?;
-        scoped_cutter(doc, id, &within)
+        let within = po::try_boolean(region, FillRule::NonZero, &bounds, FillRule::NonZero, BoolOp::Intersect, precision)?;
+        scoped_cutter(doc, id, &within, precision)
     });
     match scoped {
         Ok(painted) => Ok(Some(painted)),
-        Err(e) if fills_part_of(&eraser_fill_operand(pd.clone()), rule, region)? => Err(refused(e)),
+        Err(e) if fills_part_of(&eraser_fill_operand(pd.clone()), rule, region, precision)? => Err(refused(e)),
         Err(_) => Ok(None),
     }
 }
@@ -996,6 +996,7 @@ fn erase_lines(
     pd: &PathData,
     rule: FillRule,
     region: &PathData,
+    precision: f64,
     outline: &dyn Fn(&PathData) -> Option<Vec<PathData>>,
 ) -> Result<Option<Vec<PathData>>> {
     // Under a painted stroke of a compound path, group or layer the whole path is cut as an outline.
@@ -1023,8 +1024,8 @@ fn erase_lines(
         return Ok(outline(pd));
     }
     let closed = PathData::new(pd.subpaths.iter().zip(&areas).filter(|(_, area)| **area).map(|(sp, _)| sp.clone()).collect());
-    let mut left = match painted_cutter(doc, id, &closed, rule, region)? {
-        Some(region) => erase_filled_area(&closed, rule, &region, Vec::new)?,
+    let mut left = match painted_cutter(doc, id, &closed, rule, region, precision)? {
+        Some(region) => erase_filled_area(&closed, rule, &region, precision, Vec::new)?,
         None => None,
     };
     let took_area = left.is_some();
@@ -1061,21 +1062,22 @@ fn erase_target(
     pd: &PathData,
     rule: FillRule,
     region: &PathData,
+    precision: f64,
     outline: &dyn Fn(&PathData) -> Option<Vec<PathData>>,
 ) -> Result<Option<Vec<PathData>>> {
     let unresolved = match erase_as_area(doc, id, pd, rule) {
         Ok(true) => None,
-        Ok(false) => return erase_lines(doc, id, pd, rule, region, outline),
+        Ok(false) => return erase_lines(doc, id, pd, rule, region, precision, outline),
         Err(e) => Some(e),
     };
-    let Some(region) = &painted_cutter(doc, id, pd, rule, region)? else { return Ok(None) };
+    let Some(region) = &painted_cutter(doc, id, pd, rule, region, precision)? else { return Ok(None) };
     // The pieces of an earlier Knife cut share an edge, and stay separate when they are in one path.
     if pd.is_closed()
         && keeps_pieces_in_one_path(doc, id)
         && let Ok(areas) = filled_areas(pd, rule, true)
         && areas.len() > 1
     {
-        let erased = areas.iter().map(|area| erase_filled_area(area, FillRule::NonZero, region, Vec::new)).collect::<Result<Vec<_>>>()?;
+        let erased = areas.iter().map(|area| erase_filled_area(area, FillRule::NonZero, region, precision, Vec::new)).collect::<Result<Vec<_>>>()?;
         // All of them keep running one way, which tells a hole from a piece with the same outline at the next cut.
         let kept = |(left, area): (Option<Vec<PathData>>, PathData)| match left {
             Some(left) => left.into_iter().map(|piece| running_like(piece, &area)).collect(),
@@ -1084,7 +1086,7 @@ fn erase_target(
         return Ok(erased.iter().any(Option::is_some).then(|| erased.into_iter().zip(areas).flat_map(kept).collect()));
     }
     let chords = || if doc.node(id).is_some_and(has_painted_stroke) { closing_chords(pd) } else { vec![] };
-    let pieces = erase_filled_area(pd, rule, region, chords)?;
+    let pieces = erase_filled_area(pd, rule, region, precision, chords)?;
     match unresolved {
         // The region reaches only the stroke, and whether that is cut on its own depends on the unresolved area.
         Some(e) if pieces.is_none() && outline(pd).is_some() => Err(refused(e)),
@@ -1093,13 +1095,19 @@ fn erase_target(
 }
 
 /// Defer the closing-edge scan until the cutter actually removes fill.
-fn erase_filled_area(pd: &PathData, rule: FillRule, region: &PathData, chords: impl FnOnce() -> Vec<Line>) -> Result<Option<Vec<PathData>>> {
+fn erase_filled_area(
+    pd: &PathData,
+    rule: FillRule,
+    region: &PathData,
+    precision: f64,
+    chords: impl FnOnce() -> Vec<Line>,
+) -> Result<Option<Vec<PathData>>> {
     let operand = eraser_fill_operand(pd.clone());
     // As on closed paths, a region that takes no fill erases nothing, even where it reaches the stroke.
-    if !fills_part_of(&operand, rule, region)? {
+    if !fills_part_of(&operand, rule, region, precision)? {
         return Ok(None);
     }
-    let left = po::try_boolean(&operand, rule, region, FillRule::NonZero, BoolOp::Difference, po::DEFAULT_PRECISION).map_err(refused)?;
+    let left = po::try_boolean(&operand, rule, region, FillRule::NonZero, BoolOp::Difference, precision).map_err(refused)?;
     let chords = chords();
     let mut pieces = components(&left);
     if !chords.is_empty() {
@@ -1123,37 +1131,54 @@ fn on_chord(point: Point, chord: &Line, tolerance: f64, clamp_to_ends: bool) -> 
     (point - chord.p0.lerp(chord.p1, t)).hypot() <= tolerance
 }
 
-/// The straight edges that close the fill of `pd`'s open subpaths, leaving out any edge that an
-/// explicit segment of `pd` overlaps by more than the chord tolerance (that segment is stroked).
+/// The straight edges that close the fill of `pd`'s open subpaths, less the parts that explicit
+/// segments of `pd` overlap by more than the chord tolerance (those segments are stroked).
 fn closing_chords(pd: &PathData) -> Vec<Line> {
     pd.subpaths
         .iter()
         .filter(|sp| !sp.closed)
         .filter_map(|sp| Some(Line::new(sp.anchors.last()?.p, sp.anchors.first()?.p)))
         .filter(|chord| chord.p0 != chord.p1)
-        .filter(|chord| {
-            let tolerance = chord_tolerance(chord);
-            let along = chord.p1 - chord.p0;
-            let length = along.hypot();
-            let project = |point: Point| Point::new((point - chord.p0).dot(along) / length, 0.0);
-            !pd.subpaths.iter().any(|sp| {
-                (0..sp.segment_count()).any(|i| {
-                    let segment = sp.segment(i);
-                    let points = [segment.p0, segment.p1, segment.p2, segment.p3];
-                    if !points.into_iter().all(|q| on_chord(q, chord, tolerance, false)) {
-                        return false;
-                    }
-                    let [a, b, c, d] = points.map(project);
-                    let bounds = CubicBez::new(a, b, c, d).bounding_box();
-                    bounds.x1.min(length) - bounds.x0.max(0.0) > tolerance
-                })
-            })
-        })
+        .flat_map(|chord| uncovered_parts(pd, chord))
         .collect()
 }
 
+/// The parts of `chord` that no explicit segment of `pd` overlaps, each longer than the chord tolerance.
+fn uncovered_parts(pd: &PathData, chord: Line) -> Vec<Line> {
+    let tolerance = chord_tolerance(&chord);
+    let along = chord.p1 - chord.p0;
+    let length = along.hypot();
+    let project = |point: Point| Point::new((point - chord.p0).dot(along) / length, 0.0);
+    let mut covered: Vec<(f64, f64)> = vec![];
+    for segment in pd.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i))) {
+        let points = [segment.p0, segment.p1, segment.p2, segment.p3];
+        if points.into_iter().all(|q| on_chord(q, &chord, tolerance, false)) {
+            let [a, b, c, d] = points.map(project);
+            let bounds = CubicBez::new(a, b, c, d).bounding_box();
+            let (from, to) = (bounds.x0.max(0.0), bounds.x1.min(length));
+            if to - from > tolerance {
+                covered.push((from, to));
+            }
+        }
+    }
+    if covered.is_empty() {
+        return vec![chord];
+    }
+    covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    covered.push((length, length));
+    let mut parts = vec![];
+    let mut end = 0.0_f64;
+    for (from, to) in covered {
+        if from - end > tolerance {
+            parts.push(Line::new(chord.p0.lerp(chord.p1, end / length), chord.p0.lerp(chord.p1, from / length)));
+        }
+        end = end.max(to);
+    }
+    parts
+}
+
 /// Open `sp` along its longest run of segments on a single implicit closing chord in `chords`.
-/// The fill closes along that run. `closing_chords` excludes chords that overlap explicit segments.
+/// The fill closes along that run. `closing_chords` leaves out what explicit segments overlap.
 fn open_along_chords(sp: &mut SubPath, chords: &[Line]) {
     let n = sp.anchors.len();
     if !sp.closed || n < 2 {
@@ -1207,7 +1232,7 @@ fn open_along_chords(sp: &mut SubPath, chords: &[Line]) {
 /// If the full compound is refused, intersect only the contours that meet the cutter's bounds,
 /// using the compound's fill rule. An empty result means that the compound paints none of `cutter`.
 /// An error means that the contours near the cutter were refused.
-fn scoped_cutter(doc: &Document, id: NodeId, cutter: &PathData) -> std::result::Result<PathData, po::PathOpsError> {
+fn scoped_cutter(doc: &Document, id: NodeId, cutter: &PathData, precision: f64) -> std::result::Result<PathData, po::PathOpsError> {
     let parent = doc.parent_of(id).and_then(|p| doc.node(p));
     let Some(NodeKind::Compound { children, rule }) = parent.map(|p| &p.kind) else { return Ok(cutter.clone()) };
     let mut whole = PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.clone()).collect());
@@ -1215,7 +1240,7 @@ fn scoped_cutter(doc: &Document, id: NodeId, cutter: &PathData) -> std::result::
         whole.subpaths.retain(|sp| sp.closed);
     }
     let whole = eraser_fill_operand(whole);
-    let intersect = |pd: &PathData| po::try_boolean(pd, *rule, cutter, FillRule::NonZero, BoolOp::Intersect, po::DEFAULT_PRECISION);
+    let intersect = |pd: &PathData| po::try_boolean(pd, *rule, cutter, FillRule::NonZero, BoolOp::Intersect, precision);
     intersect(&whole).or_else(|e| contours_near(&whole, cutter).map_or(Err(e), |near| intersect(&near)))
 }
 
@@ -1266,7 +1291,9 @@ fn erase_rect(s: &mut Session, r: Rect) -> Result<Value> {
     let st = s.doc()?;
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, pd, rule) in fill_targets(st, r, true)? {
-        if let Some(pieces) = erase_target(&st.doc, id, &pd, rule, &region, &|pd| erase_outline_at(pd, step, &inside, &|c| crossings(c, &edges)))? {
+        if let Some(pieces) = erase_target(&st.doc, id, &pd, rule, &region, po::DEFAULT_PRECISION, &|pd| {
+            erase_outline_at(pd, step, &inside, &|c| crossings(c, &edges))
+        })? {
             plan.push((id, pieces));
         }
     }
@@ -1312,21 +1339,22 @@ fn erase_varied(s: &mut Session, samples: &[Sample], tip: [f64; 3], vary: Variat
     if areas.is_empty() {
         return Ok(json!({ "ids": [] }));
     }
-    let region =
-        po::try_unite_all(&areas.iter().map(|a| (a, FillRule::NonZero)).collect::<Vec<_>>()).map_err(|e| EngineError::Other(e.to_string()))?;
-    let bp = region.to_bezpath();
     // The narrowest tip width sets the desired open-path sample spacing.
     let low = |i: usize| match vary[i] {
         (Variation::Fixed, _) => tip[i],
         (_, v) => tip[i] - v,
     };
-    let short = low(2).max(MIN_BRUSH_SIZE) * low(1).clamp(1.0, 100.0) / 100.0;
+    let short = low(2).max(Calligraphic::MIN_NIB_SIZE * scale) * low(1).clamp(1.0, 100.0) / 100.0;
+    let precision = tip_precision(short);
+    let region = po::try_unite_all_with(&areas.iter().map(|a| (a, FillRule::NonZero)).collect::<Vec<_>>(), precision)
+        .map_err(|e| EngineError::Other(e.to_string()))?;
+    let bp = region.to_bezpath();
     let edges = outline_edges(&bp, edge_tolerance(short / 2.0));
     let reach = (size + sv) / 2.0;
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, pd, rule) in fill_targets(st, poly_bounds(&pts, reach), true)? {
         let under = |q| fill_contains(&bp, FillRule::NonZero, q);
-        if let Some(pieces) = erase_target(&st.doc, id, &pd, rule, &region, &|pd| erase_outline_within(pd, short / 2.0, &under, &edges))? {
+        if let Some(pieces) = erase_target(&st.doc, id, &pd, rule, &region, precision, &|pd| erase_outline_within(pd, short / 2.0, &under, &edges))? {
             plan.push((id, pieces));
         }
     }
@@ -1421,10 +1449,12 @@ mod eraser_area_tests {
         let mut pd = rectangle(100.0, false);
         pd.subpaths.extend(rectangle(300.0, false).subpaths);
         // The cutter is within the overall bounds but in the gap between contours.
-        let miss = erase_filled_area(&pd, FillRule::NonZero, &rectangle(200.0, true), || panic!("a miss must skip the chord scan")).unwrap();
+        let miss =
+            erase_filled_area(&pd, FillRule::NonZero, &rectangle(200.0, true), po::DEFAULT_PRECISION, || panic!("a miss must skip the chord scan"))
+                .unwrap();
         assert!(miss.is_none());
         let calls = std::cell::Cell::new(0);
-        let hit = erase_filled_area(&pd, FillRule::NonZero, &rectangle(150.0, true), || {
+        let hit = erase_filled_area(&pd, FillRule::NonZero, &rectangle(150.0, true), po::DEFAULT_PRECISION, || {
             calls.set(calls.get() + 1);
             closing_chords(&pd)
         })
@@ -1436,8 +1466,32 @@ mod eraser_area_tests {
             &[Point::new(50.0, 50.0), Point::new(450.0, 50.0), Point::new(450.0, 250.0), Point::new(50.0, 250.0)],
             true,
         ));
-        let nothing_left = erase_filled_area(&pd, FillRule::NonZero, &all, Vec::new).unwrap().unwrap();
+        let nothing_left = erase_filled_area(&pd, FillRule::NonZero, &all, po::DEFAULT_PRECISION, Vec::new).unwrap().unwrap();
         assert!(nothing_left.is_empty(), "full coverage removes every piece");
+    }
+
+    /// An explicit segment over part of the closing edge keeps its stroke. The rest of the edge takes none, so the piece
+    /// opens there.
+    #[test]
+    fn a_partly_covered_closing_edge_opens_along_the_rest() {
+        // Along the closing edge from (0, 0) to (40, 0), then down and round to (100, 0).
+        let points = [(0.0, 0.0), (40.0, 0.0), (40.0, 50.0), (100.0, 50.0), (100.0, 0.0)].map(|(x, y)| Point::new(x, y));
+        let pd = PathData::single(SubPath::polyline(&points, false));
+        let chords = closing_chords(&pd);
+        assert_eq!(chords.len(), 1, "{chords:?}");
+        for (at, want) in [(chords[0].p0, Point::new(100.0, 0.0)), (chords[0].p1, Point::new(40.0, 0.0))] {
+            assert!((at - want).hypot() < 1e-9, "{chords:?}");
+        }
+        let cutter = rectangle(Rect::new(30.0, 40.0, 110.0, 60.0));
+        let pieces = erase_filled_area(&pd, FillRule::NonZero, &cutter, po::DEFAULT_PRECISION, || chords).unwrap().unwrap();
+        let [piece] = &pieces[..] else { panic!("{pieces:?}") };
+        let [left] = &piece.subpaths[..] else { panic!("{piece:?}") };
+        assert!(!left.closed, "the piece opens along the closing edge: {left:?}");
+        let mut ends = [left.anchors.first().unwrap().p, left.anchors.last().unwrap().p];
+        ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+        for (end, x) in ends.into_iter().zip([40.0, 100.0]) {
+            assert!((end - Point::new(x, 0.0)).hypot() < 1e-3, "an end of the closing edge: {ends:?}");
+        }
     }
 
     #[test]
@@ -1463,8 +1517,9 @@ mod eraser_area_tests {
         let compound = Node::new(doc.alloc_id(), NodeKind::Compound { children, rule });
         let layer = doc.layers[0].id;
         doc.insert(Some(layer), 0, compound).unwrap();
-        let erase =
-            |id, path: &PathData, bounds| erase_target(&doc, id, path, rule, &rectangle(bounds), &|_| panic!("a closed path is cut as an area"));
+        let erase = |id, path: &PathData, bounds| {
+            erase_target(&doc, id, path, rule, &rectangle(bounds), po::DEFAULT_PRECISION, &|_| panic!("a closed path is cut as an area"))
+        };
         let pieces = erase(square_id, &square, Rect::new(640.0, 90.0, 660.0, 210.0)).unwrap().unwrap();
         assert_eq!(pieces.len(), 2);
         assert!(pieces.iter().all(|p| (po::area(p, FillRule::NonZero) - 4000.0).abs() < 1e-6));

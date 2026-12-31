@@ -1057,8 +1057,15 @@ fn path_parameter_type(ty: &[u8]) -> bool {
 pub(super) fn grouping_paren(m: &[u8], open: usize) -> bool {
     let head = m[..open].trim_ascii_end();
     let word = head.len() - head.iter().rev().take_while(|&&c| is_ident(c) || c >= 0x80).count();
-    matches!(&head[word..], b"return" | b"break" | b"if" | b"while" | b"match" | b"yield")
+    matches!(&head[word..], b"return" | b"break" | b"if" | b"in" | b"while" | b"match" | b"yield")
         || !head.last().is_some_and(|&c| is_ident(c) || c >= 0x80 || matches!(c, b')' | b']' | b'!' | b'>'))
+}
+
+/// Whether the bracket at `open` only groups a condition, also a negated one. The `!` of a macro follows its name.
+pub(super) fn is_group(m: &[u8], open: usize) -> bool {
+    let negated = m[..open].trim_ascii_end().strip_suffix(b"!").map(|before| (before, before.trim_ascii_end()));
+    let is_macro = |(before, name): (&[u8], &[u8])| before.len() == name.len() && name.last().is_some_and(|&c| is_ident(c));
+    m[open] == b'(' && negated.map_or_else(|| grouping_paren(m, open), |head| !is_macro(head))
 }
 
 /// Extend a chain through balanced grouping parentheses, without entering call arguments.

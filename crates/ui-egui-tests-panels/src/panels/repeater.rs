@@ -14,6 +14,55 @@ mod tests {
 
     include!("../../../ui-egui/src/tests/support/panels/repeater/tests.rs");
 
+    /// A value typed for a Repeater and not entered is dropped when another document shows a Repeater with the same id.
+    #[test]
+    fn an_unfinished_value_does_not_reach_a_repeater_of_another_document() {
+        use egui::{Key, Modifiers};
+        let mut panel = panel();
+        let first = option(&panel, "id");
+        for (command, params) in [
+            ("file.new", json!({"width": 200, "height": 200})),
+            ("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})),
+            ("shape.rectangle", json!({"x": 150, "y": 0, "width": 20, "height": 10})),
+            ("select.all", json!({})),
+            ("object.repeater.make", json!({})),
+        ] {
+            panel.app().run(command, params).unwrap();
+        }
+        assert_eq!(option(&panel, "id"), first, "both documents' Repeaters have the same id");
+        panel.click_role("Space X", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("40");
+        panel.app().run("document.activate", json!({"index": 0})).unwrap();
+        let before = option(&panel, "spaceX");
+        panel.frame();
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert_ne!(before, json!(40.0));
+        assert_eq!(option(&panel, "spaceX"), before, "the first document's Repeater keeps its spacing");
+    }
+
+    /// Undo and Make give another Repeater the same id, and it does not get a value typed for the one before.
+    #[test]
+    fn an_unfinished_value_does_not_reach_a_repeater_that_reuses_the_id() {
+        use egui::{Key, Modifiers};
+        let mut panel = panel();
+        let (id, before) = (option(&panel, "id"), option(&panel, "spaceX"));
+        panel.click_role("Space X", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("40+");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert!(selected(&mut panel.app()).is_none(), "the typing is no undo step, so Undo takes Make back");
+        panel.app().run("select.all", json!({})).unwrap();
+        panel.app().run("object.repeater.make", json!({})).unwrap();
+        assert_eq!(option(&panel, "id"), id, "the new Repeater has the id of the one undone");
+        panel.frame();
+        panel.type_text("2");
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(option(&panel, "spaceX"), before, "the new Repeater keeps its spacing");
+    }
+
     #[test]
     fn ring_spacing_edits_only_the_shape_options() {
         let mut panel = panel();
@@ -107,6 +156,24 @@ mod tests {
         assert_eq!((option(&panel, "hexGrid"), option(&panel, "spaceX")), (json!("none"), json!(4.0)));
         assert_eq!(option(&panel, "shiftY"), json!(50.0), "the rest of the spacing stays");
         assert!(!panel.shows("Gap"));
+    }
+
+    /// Match Shape Angle turns the grid to the hexagon it repeats, until an Angle is typed.
+    #[test]
+    fn the_hex_grid_can_match_the_angle_of_its_hexagon() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.polygon", json!({"cx": 150, "cy": 50, "radius": 10, "rotation": 15})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.click("Hex Grid");
+        panel.click("Match Shape Angle");
+        assert_eq!((option(&panel, "hexGrid"), option(&panel, "angle")), (json!("matchShape"), json!(45.0)));
+        panel.type_into("Angle", "20");
+        assert_eq!((option(&panel, "hexGrid"), option(&panel, "angle")), (json!("auto"), json!(20.0)));
     }
 
     /// Artwork edited after the hex grid was set has other proportions than the cell, and the typed extent holds.
@@ -450,6 +517,15 @@ mod tests {
                 vec![],
             ),
             (json!({"geometry": "offsetPath"}), json!({"pathOptions": {"fixedCount": 5}}), vec![], vec![("Spacing", field)], vec![]),
+            (json!({"geometry": "offsetPath"}), json!({"pathOptions": {"fixedStripes": 5}}), vec![], vec![("Gap", field)], vec![]),
+            (json!({"geometry": "waves"}), json!({"pathOptions": {"fixedSegments": 5}}), vec![], vec![("Gap", field)], vec![]),
+            (
+                json!({"geometry": "waves", "pathOptions": {"fixedSegments": 5}}),
+                json!({"pathOptions": {"fixedSegments": 0}}),
+                vec![("Gap", field)],
+                vec![],
+                vec![],
+            ),
             (
                 json!({"geometry": "alongPath"}),
                 json!({"pathOptions": {"shape": "ellipse"}}),

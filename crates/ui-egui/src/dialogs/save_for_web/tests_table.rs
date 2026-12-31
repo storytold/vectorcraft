@@ -342,6 +342,99 @@ fn restore_brings_back_a_preview_that_failed() {
     assert!(app.session.execute("document.exportForWeb.preview", &params(&table)).is_ok(), "the preview is back");
 }
 
+/// A picked preset replaces the edited table with its own: when the dialog's next pass takes the pick, when Done comes
+/// before that pass, and while another document is active, where the pick refuses nothing.
+#[test]
+fn a_picked_preset_brings_its_own_color_table() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-preset-table");
+    let (mut app, _) = app(&dir, false);
+    app.run("webExport.presets.save", json!({"name": "Red kept", "format": "gif", "colorTable": {"locked": ["#cc3300"]}})).unwrap();
+    let edited = json!({"locked": ["#0000ff"], "transparent": ["#00ff00"]});
+    let lists = |table: &Value| (table["locked"].clone(), table["transparent"].clone());
+    let ctx = app.ui_ctx().clone().expect("the app has a window");
+    for taken_by_a_pass in [true, false] {
+        app.run("file.saveForWeb", json!({})).unwrap();
+        app.web_export.table = edited.clone();
+        app.web_export.optimized = Some(json!({"art": super::art_key(&app)}));
+        set(&mut app, "preset", json!("Red kept"));
+        if taken_by_a_pass {
+            frame(&mut app);
+            assert_eq!(lists(&app.web_export.table), (json!(["#cc3300"]), json!([])));
+            assert!(app.web_export.optimized.is_none(), "the size measured with the other table is dropped");
+        }
+        set(&mut app, "choice", json!("done"));
+        let dialog = id(&app);
+        host(&app).with(|h| h.confirm_by_id(&ctx, dialog));
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        let remembered = app.session.last_web_settings().color_table;
+        assert_eq!((remembered.locked, remembered.transparent), (vec!["#cc3300".to_owned()], vec![]), "taken by a pass: {taken_by_a_pass}");
+    }
+
+    // The dialog's list has the preset as it was when the dialog opened, so the table is the one of that time too.
+    app.run("file.saveForWeb", json!({})).unwrap();
+    app.run("webExport.presets.save", json!({"name": "Red kept", "format": "gif", "colorTable": {"locked": ["#00ff00"]}})).unwrap();
+    app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+    app.web_export.table = edited;
+    app.status("");
+    set(&mut app, "preset", json!("Red kept"));
+    frame(&mut app);
+    assert_eq!(lists(&app.web_export.table), (json!(["#cc3300"]), json!([])));
+    assert_eq!(app.ui.status, "", "nothing was refused");
+}
+
+/// Edits applied together: a preset with another table moves the cells, and the reason a later edit is refused is kept
+/// for the status line, with the preset's table in place.
+#[test]
+fn a_refused_edit_after_a_preset_gives_its_reason() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-refused-edit");
+    let (mut app, _) = app(&dir, false);
+    let preset = json!({"name": "Red kept", "format": "gif", "antiAlias": "none", "dither": "none", "colorTable": {"locked": ["#cc3300"]}});
+    app.run("webExport.presets.save", preset).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "preset", json!("Red kept"));
+    let (options, mut events) = host(&app).with(|h| {
+        let dialog = h.get_mut::<super::HostedSaveForWeb>().expect("Save for Web is open");
+        (dialog.current().clone(), dialog.take_table_events())
+    });
+    let mut delete_all = events.last().expect("the pick is a table event").clone();
+    delete_all.edit = ColorTableEdit::Delete;
+    delete_all.colors = super::shown_colors(&mut app, &options).unwrap();
+    events.push(delete_all);
+    let applied = super::apply_table_events(&mut app, &options, &events);
+    assert_eq!((applied.moves_cells, applied.refused.as_deref()), (true, Some(webexport::KEEP_ONE)));
+    assert_eq!((&app.web_export.table["locked"], &app.web_export.table["deleted"]), (&json!(["#cc3300"]), &json!([])));
+}
+
+/// Save with an edit that no pass took, and that is refused: the reason shows, and nothing is remembered or written.
+#[test]
+fn a_refused_edit_left_at_save_writes_nothing() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-refused-at-save");
+    let (mut app, _) = app(&dir, false);
+    let preset = json!({"name": "Red kept", "format": "gif", "antiAlias": "none", "dither": "none", "colorTable": {"locked": ["#cc3300"]}});
+    app.run("webExport.presets.save", preset).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    let path = dir.join("refused.gif");
+    set(&mut app, "path", json!(path.to_str().expect("a Unicode path")));
+    set(&mut app, "preset", json!("Red kept"));
+    let (ctx, dialog) = (app.ui_ctx().clone().expect("the app has a window"), id(&app));
+    let windows = host(&app);
+    windows.with(|h| h.confirm_by_id(&ctx, dialog));
+    ctx.run_ui(Default::default(), |ui| windows.with(|h| h.run(ui))).textures_delta.clear();
+    let Some(craft::ui::dialog::DialogResult::Ok(mut result)) = windows.with(|h| h.take::<super::HostedSaveForWeb>()) else {
+        panic!("Save closes the dialog");
+    };
+    let mut delete_all = result.table_events.last().expect("the pick is left for the result").clone();
+    delete_all.edit = ColorTableEdit::Delete;
+    delete_all.colors = super::shown_colors(&mut app, &result.options).unwrap();
+    result.table_events.push(delete_all);
+    super::finish(&mut app, result);
+    assert_eq!(app.ui.status, webexport::KEEP_ONE);
+    assert_eq!(app.session.last_web_settings().color_table.locked, Vec::<String>::new());
+    assert!(!path.exists());
+}
+
 /// The saved file lacks the deleted colour, whose pixels take the colour left; the edit is
 /// remembered and reopens with the dialog.
 #[test]

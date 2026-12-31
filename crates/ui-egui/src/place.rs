@@ -1581,11 +1581,7 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
                 LinkAction::EditOriginal.run(app, id, &name);
             }
             if MenuItem::new(tl!("Update Link").to_string()).enabled(linked).show(ui).ran {
-                let msg = match app.run("links.update", json!({ "ids": [id] })) {
-                    Ok(v) => crate::panels::links::update_reply_status(&v),
-                    Err(e) => e,
-                };
-                app.status(msg);
+                crate::panels::links::update(app, vec![id]);
             }
             if MenuItem::new(tl!("Placement Options…").to_string()).show(ui).ran {
                 crate::menus::invoke(app, "ui.placementOptionsDialog", json!({ "ids": [id] }));

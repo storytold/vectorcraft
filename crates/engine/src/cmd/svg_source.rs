@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_svg::source::{
-    DECIMALS, MAX_BYTES, Projection, SourceChanges, SourceEdit, SourcePatch, changes_with_ids, check_opacity_projection, project, replay_changes,
-    retain_ids, source_path_data,
+    DECIMALS, MAX_BYTES, Projection, SourceChanges, SourceEdit, SourcePatch, changes_with_ids, check_opacity_projection, project_within,
+    replay_changes, retain_ids, source_path_data,
 };
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit SVG Source",
             [],
             None,
-            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes, opacity and ordinary path data as one undo step. Opacity can be edited from 0 to 1 or 0% to 100% on an object that shows its native opacity; removing the attribute restores full opacity. The opacity is on the object's own element, marked data-vc-source-node with its node ID, or, when shadows, glows, blurs, feathers or an SVG filter applied to the object itself are written as filters, on the filter group marked data-vc-source-opacity with its node ID. Effects applied to a single fill or stroke do not move it.Only drafts require identity. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG. The vectorcraft-id- prefix is reserved. ID edits that would break a link within the drawing are rejected. Layer Names exports preserve explicit IDs that look like Unique export IDs when reopened. A draft can assign up to 128 classes per object, each up to 256 bytes. SVG import keeps up to 128 distinct classes per element. Synthetic text outlines have no editable path marker. A d value that changes only whitespace, separators or number spelling leaves the native path unchanged. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision or an explicit opacity edit. It checks drafts before pixel alignment and checks drafts and Actions after geometry updates, including pixel alignment, Objects on Path placement, and connector routing. Actions record SVG Source edits only when the document changes. Actions reapply submitted path geometry even when pixel alignment restored the edited path but a matching object changed. Replay returns an error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs from the recorded result at SVG Source precision, if Global Edit was on in the recording and changes or removes a path that it left unchanged there, such as a connector route, or if the recorded opacity edits and their Global Edit results differ. The recorded form plays the edits kept by Actions on their original open drawing → {changed}. The command returns an error when the system gives no random numbers.",
+            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes, opacity and ordinary path data as one undo step. Opacity can be edited from 0 to 1 or 0% to 100% on an object that shows its native opacity; removing the attribute restores full opacity. The opacity is on the object's own element, marked data-vc-source-node with its node ID, or, when shadows, glows, blurs, feathers or an SVG filter applied to the object itself are written as filters, on the filter group marked data-vc-source-opacity with its node ID. Effects applied to a single fill or stroke do not move it.Only drafts require identity. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG; it must be text whenever it is given (null is none). The vectorcraft-id- prefix is reserved. ID edits that would break a link within the drawing are rejected. Layer Names exports preserve explicit IDs that look like Unique export IDs when reopened. A draft can assign up to 128 classes per object, each up to 256 bytes. SVG import keeps up to 128 distinct classes per element. Synthetic text outlines have no editable path marker. A d value that changes only whitespace, separators or number spelling leaves the native path unchanged. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision or an explicit opacity edit. It checks drafts before pixel alignment and checks drafts and Actions after geometry updates, including pixel alignment, Objects on Path placement, and connector routing. Actions record SVG Source edits only when the document changes. Actions reapply submitted path geometry even when pixel alignment restored the edited path but a matching object changed. Replay returns an error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs from the recorded result at SVG Source precision, if Global Edit was on in the recording and changes or removes a path that it left unchanged there, such as a connector route, or if the recorded opacity edits and their Global Edit results differ. The recorded form plays the edits kept by Actions on their original open drawing → {changed}. The command returns an error when the system gives no random numbers.",
             has_doc,
             edit
         ),
@@ -71,11 +71,7 @@ fn encode(st: &crate::DocState, cmd: &str) -> Result<Projection> {
 }
 
 fn checked_projection(doc: &Document, cmd: &str) -> Result<Projection> {
-    let projection = project(doc);
-    if projection.source.len() > MAX_BYTES {
-        return Err(bad(cmd, "SVG Source is limited to 1 MiB"));
-    }
-    Ok(projection)
+    project_within(doc, MAX_BYTES).map_err(|_| bad(cmd, "SVG Source is limited to 1 MiB"))
 }
 
 fn query(s: &mut Session, _: &Value) -> Result<Value> {
@@ -118,6 +114,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(stale());
     }
     let source = p.get("source").and_then(Value::as_str).ok_or_else(|| bad(EDIT, "SVG Source must be text"))?;
+    if p.get("baseSource").is_some_and(|base| !base.is_string() && !base.is_null()) {
+        return Err(bad(EDIT, "`baseSource` must be text"));
+    }
     let old = encode(st, EDIT)?;
     if rebasing && p.get("baseSource").and_then(Value::as_str) != Some(old.source.as_str()) {
         return Err(stale());
@@ -768,6 +767,13 @@ mod tests {
             assert_eq!(session.execute(QUERY, &json!({})).unwrap(), original);
         }
         request["identity"] = original["identity"].clone();
+        // `baseSource` is not needed at the current revision, but it must be text when it is given.
+        for base in [json!(1), json!(["M10 10"])] {
+            request["baseSource"] = base;
+            assert!(session.execute(EDIT, &request).unwrap_err().to_string().contains("`baseSource` must be text"));
+            assert_eq!(session.execute(QUERY, &json!({})).unwrap(), original);
+        }
+        request["baseSource"] = Value::Null;
         assert_eq!(session.execute(EDIT, &request).unwrap()["changed"], 1);
     }
 
@@ -1048,7 +1054,8 @@ mod tests {
         use vectorcraft_color::{BlendMode, Color, Paint};
         use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
 
-        for stroke_only in [false, true] {
+        // A translucent object too keeps the blend mode on its fill here, and not on the group.
+        for (stroke_only, opacity) in [(false, 1.0), (true, 1.0), (false, 0.5)] {
             let mut session = editing_session();
             let id = add_named_path(&mut session, "Grouped", None);
             session
@@ -1063,14 +1070,17 @@ mod tests {
                         fill.blend = BlendMode::Multiply;
                         AppearanceItem::Fill(fill)
                     };
-                    doc.node_mut(id).unwrap().appearance.items = vec![item];
+                    let node = doc.node_mut(id).unwrap();
+                    node.appearance.items = vec![item];
+                    node.opacity = opacity;
                     Ok(())
                 })
                 .unwrap();
             let original = session.execute(QUERY, &json!({})).unwrap();
             let source = original["source"].as_str().unwrap();
-            assert!(marked_element(source, id).starts_with("<g "));
-            assert_eq!(source.matches("data-vc-source-path=").count(), 1, "stroke only: {stroke_only}");
+            let element = marked_element(source, id);
+            assert!(element.starts_with("<g ") && !element.contains("mix-blend-mode"), "opacity {opacity}: {element}");
+            assert_eq!(source.matches("data-vc-source-path=").count(), 1, "stroke only: {stroke_only}, opacity {opacity}");
             let draft = source.replace("C20 10 30 50 50 10", "C20 10 30 70 50 10");
             assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
             let current = session.execute(QUERY, &json!({})).unwrap();

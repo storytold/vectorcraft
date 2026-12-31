@@ -63,6 +63,9 @@ pub(crate) const MEASURED_BUDGET: usize = FX_ART_BUDGET;
 pub(crate) const PLACED_ART_BUDGET: usize = 64 << 20;
 /// Prepared documents for composite Overprint Preview, per renderer.
 pub(crate) const PLACED_COMPOSITE_PROOF_BUDGET: usize = 64 << 20;
+/// What the prepared documents kept for the frame being drawn add to the files they were made from
+/// (`placed_document::FrameProofs`), per renderer.
+pub(crate) const FRAME_COMPOSITE_PROOF_BUDGET: usize = 64 << 20;
 /// Brush art per brushed stroke (`Renderer::draw_brush`).
 pub(crate) const BRUSH_BUDGET: usize = 64 << 20;
 /// Bounds and outlines of brush art, with the paths it is made along (`Renderer::brush_area`).
@@ -142,6 +145,15 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         let s = self.map.get_mut(k)?;
         (s.stamp, s.used) = (stamp, self.clock);
         Some(&s.value)
+    }
+
+    /// Read an entry without changing when it was last used.
+    pub(crate) fn peek<Q>(&self, k: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.get(k).map(|s| &s.value)
     }
 
     /// Mutate an entry without changing when it was last used.

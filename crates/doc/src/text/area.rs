@@ -248,6 +248,16 @@ impl AreaOptions {
         self.inset = near(self.inset * between);
         self.first_baseline_min = near(self.first_baseline_min * between);
     }
+    /// Multiplies by `k` the gutters that a frame of one cell doesn't use, which
+    /// [`Self::scale_lengths`] keeps. The gutter that new area type has stays as it is.
+    pub(super) fn scale_unused_gutters(&mut self, k: f64) {
+        let new = Self::default();
+        if self.rows > 1 || self.columns > 1 || (self.gutter, self.row_gutter) == (new.gutter, new.row_gutter) {
+            return;
+        }
+        self.gutter = super::round_drawn_length(self.gutter * k);
+        self.row_gutter = self.row_gutter.map(|rows| super::round_drawn_length(rows * k));
+    }
     fn is_default_word_gap(v: &f64) -> bool {
         *v == Self::DEFAULT_WORD_GAP
     }

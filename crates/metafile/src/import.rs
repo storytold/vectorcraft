@@ -112,10 +112,11 @@ pub(crate) fn import_pict(source: Source<'_>) -> Result<crate::Picture, ReadErro
     let near = std::mem::take(&mut pic.picture.unplayed_raster_ops);
     let mut p = picture::convert(pic.picture, pic.blends, chunks(source))?;
     if near > 0 {
-        p.warnings.push(format!(
-            "{near} drawing{} in a transfer mode that VectorCraft can only approximate may look different",
-            if near == 1 { "" } else { "s" }
-        ));
+        p.warnings.push(if near == 1 {
+            format!("{near} drawing in a transfer mode that VectorCraft can only approximate may look different")
+        } else {
+            format!("{near} drawings in a transfer mode that VectorCraft can only approximate may look different")
+        });
     }
     Ok(p)
 }
@@ -145,11 +146,11 @@ pub(crate) fn import_cgm(source: Source<'_>) -> Result<crate::Picture, ReadError
     p.warnings.extend(notes.iter().filter(|(on, _)| *on).map(|(_, w)| (*w).to_string()));
     if n.damaged_elements > 0 {
         let k = n.damaged_elements;
-        p.warnings.push(format!(
-            "{k} drawing element{} cut short or describing no shape {} left out",
-            if k == 1 { "" } else { "s" },
-            if k == 1 { "was" } else { "were" }
-        ));
+        p.warnings.push(if k == 1 {
+            format!("{k} drawing element cut short or describing no shape was left out")
+        } else {
+            format!("{k} drawing elements cut short or describing no shape were left out")
+        });
     }
     Ok(p)
 }

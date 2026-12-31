@@ -208,7 +208,7 @@ impl Entry {
         if self.gradient.points.len() >= MAX_POINTS || !near(x) || !near(y) {
             return None;
         }
-        self.gradient.points.push(FreeformPoint { at: Point::new(x, y), color, opacity: part(opacity)?, spread: part(spread)? });
+        self.gradient.points.push(FreeformPoint { at: Point::new(x, y), color, opacity: part(opacity)?, spread: part(spread)?, selection_tag: 0 });
         Some(())
     }
 

@@ -1,3 +1,5 @@
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
+
 use super::state::{SUBJECT_COMMANDS, has_subject, waits_for_ime};
 use super::{Value, VectorcraftApp, json};
 use crate::panels::run_or_report;
@@ -166,11 +168,13 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
             // changes, in thread order (#8521).
             Ok(Some(_)) if let Some(frames) = crate::panels::character::text_story(app) => {
                 p["ids"] = json!(frames.iter().map(|f| f.0).collect::<Vec<_>>());
+                p[TYPE_SELECTION] = json!(true);
             }
             Ok(Some((text, a, b))) if a != b => {
                 p["id"] = json!(text.0);
                 p["start"] = json!(a.min(b));
                 p["end"] = json!(a.max(b));
+                p[TYPE_SELECTION] = json!(true);
                 let before = app.session.active().map_or(0, |st| story_start(crate::panels::character::command_text_doc(st), text));
                 case_selection = Some((text, a.min(b), before));
             }
@@ -211,9 +215,8 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
         crate::addons::packaging::check(app, p);
         return;
     }
-    // Embed Image converts the images Color Settings' policies change off the UI thread.
-    if id == "links.embed" {
-        crate::panels::links::embed_from_menu(app, p);
+    // Embed Image, Update Link and Update Changed Links read the files they need off the UI thread first.
+    if crate::panels::links::run_menu_item(app, id, &p) {
         return;
     }
     // A Paste the user gives decodes a bitmap off the UI thread ([`crate::placing::adopt_for_paste`]).
@@ -349,22 +352,22 @@ pub(crate) fn snapping_options_opener(id: &str) -> Option<SnappingOptionsOpener>
     }
 }
 
-/// Reports why a set of construction guide angles cannot be chosen, and asks for the set when none is given. Returns
-/// whether it handled the command.
+/// Reports why a set of construction guide angles or a step of the angle ticks cannot be chosen, and asks for the set or
+/// the rotation step when none is given. Returns whether it handled the command.
 fn open_guide_angles(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
-    // A shortcut also runs a dimmed row: a set of angles says why it can't be chosen and stays as it is.
+    // A shortcut also runs a dimmed row: it says why its angles can't be chosen, and they stay as they are.
     if let Some(why) = super::smart_guides::off_reason(&app.session.prefs, id) {
         app.status(why);
         return true;
     }
-    // Construction Guide Angles with no set, as the command palette and a toolbar button run it, asks for the set the
-    // same way.
-    if id == super::smart_guides::ANGLES && p.as_object().is_none_or(|o| o.is_empty()) {
-        let set = super::smart_guides::ANGLE_SETS[super::smart_guides::angle_set(&app.session.prefs)].0;
-        run_or_report(app, "ui.paramDialog", json!({"command": id, "label": super::smart_guides::ANGLES_LABEL, "params": {"angles": set}}));
-        return true;
+    if !p.as_object().is_none_or(|o| o.is_empty()) {
+        return false;
     }
-    false
+    // Construction Guide Angles with no set, as the command palette and a toolbar button run it, asks for the set the
+    // same way, and so do the rotation steps, whose submenus have a row for it.
+    let Some(dialog) = super::smart_guides::dialog(&app.session.prefs, id) else { return false };
+    run_or_report(app, "ui.paramDialog", dialog);
+    true
 }
 
 /// Opens the dialogs for Envelope, Variables, Pathfinder, snapping options, type, graph and View commands, Playback
@@ -416,7 +419,15 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
                         o.insert("__rowGutterLinked".into(), g);
                     }
                 }
-                run_or_report(app, "ui.paramDialog", json!({"command": id, "label": label, "params": fields}));
+                if id == "type.pathOptions"
+                    && let Value::Object(fields) = fields
+                {
+                    if let Err(e) = crate::dialogs::command::open_path_options(app, label, fields) {
+                        app.status(e);
+                    }
+                } else {
+                    run_or_report(app, "ui.paramDialog", json!({"command": id, "label": label, "params": fields}));
+                }
             }
             Err(e) => app.status(e.to_string()),
         }

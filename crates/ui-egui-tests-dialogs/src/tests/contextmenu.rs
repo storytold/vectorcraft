@@ -512,6 +512,30 @@ fn simplify_and_smooth_follow_the_selections_paths() {
     assert!(has(&app, "Remove Anchor Points"), "the anchor entries stay");
 }
 
+/// Simplify… and Smooth… in the menu that a right click on a path opens show the slider that the item of
+/// Object › Path opens.
+#[test]
+fn simplify_and_smooth_from_the_canvas_menu_open_their_sliders() {
+    use vectorcraft_ui_egui::testing::steps::dialogs::{simplify_slider, smooth_slider};
+
+    for (label, simplify) in [("Simplify…", true), ("Smooth…", false)] {
+        let mut app = app();
+        rect(&mut app, 100.0, 100.0);
+        let mut canvas = CanvasMenu::new(app);
+        canvas.right_click(110.0, 110.0);
+        let shown = |canvas: &CanvasMenu| {
+            let app = canvas.app.borrow();
+            (simplify_slider::showing(&*app), smooth_slider::showing(&*app))
+        };
+        assert_eq!(shown(&canvas), (false, false), "{label}");
+        let row = canvas.fixture.by_label(label).expect("the canvas menu lists the item");
+        canvas.fixture.click(&row);
+        crate::testing::fixture_input(&mut canvas.app.borrow_mut(), &mut canvas.fixture);
+        canvas.frame(vec![]);
+        assert_eq!(shown(&canvas), (simplify, !simplify), "{label}");
+    }
+}
+
 /// Selected type has Bullets and Numbering › Apply Bullets in the context menu and the Type menu,
 /// which makes its paragraphs a bulleted list; other art has no such item.
 #[test]

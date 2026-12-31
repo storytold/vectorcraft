@@ -47,7 +47,7 @@ pub struct Journal {
     dropped: usize,
     entries: Vec<JournalEntry>,
     /// Per-entry Action Studio take-back info, aligned with `entries` (only kept for the
-    /// most recent [`Journal::MIN_ENTRIES`] slots so `pre_image` snapshots stay bounded).
+    /// most recent [`Journal::MIN_ENTRIES`] slots and those of open undo groups).
     live: Vec<Option<LiveTakeBack>>,
     /// What each entry made while an action recorded, aligned with `entries`.
     art: Vec<Option<EntryArt>>,
@@ -132,15 +132,14 @@ impl Journal {
         self.bytes += size;
         if !self.trim_deferred {
             self.trim();
-            self.trim_live();
         }
     }
-    /// Defer trimming entries and take-back info on push, or resume and trim both now.
+    /// Defer trimming entries on push and take-back info ([`Journal::trim_live`]), or resume and trim
+    /// the entries now.
     pub(crate) fn defer_trim(&mut self, defer: bool) {
         self.trim_deferred = defer;
         if !defer {
             self.trim();
-            self.trim_live();
         }
     }
     /// Attach Action Studio take-back info to entry number `i`, if kept.
@@ -314,10 +313,15 @@ impl Journal {
         }
     }
 
-    /// Clear Action Studio take-back snapshots older than the tail window so `pre_image`
-    /// clones never accumulate over a long session.
-    fn trim_live(&mut self) {
-        let drop_before = self.live.len().saturating_sub(Self::MIN_ENTRIES);
+    /// Clear Action Studio take-back info older than the last [`Journal::MIN_ENTRIES`] entries, so it
+    /// does not accumulate over a long session. Entries from number `open` on, the first one an open
+    /// undo group can still cancel, keep theirs.
+    pub(crate) fn trim_live(&mut self, open: Option<usize>) {
+        if self.trim_deferred {
+            return;
+        }
+        let tail = self.live.len().saturating_sub(Self::MIN_ENTRIES);
+        let drop_before = open.map_or(tail, |n| tail.min(n.saturating_sub(self.dropped)));
         for slot in &mut self.live[..drop_before] {
             *slot = None;
         }

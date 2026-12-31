@@ -65,6 +65,20 @@ impl InkPixels {
         &self.alpha
     }
 
+    /// Take out of the C, M, Y and K amounts what an image of `plates` multiplied over these pixels
+    /// prints there. `overprinting` holds how much of each plate overprints: of that part and the
+    /// pixel's own amount the larger prints, and the rest of the plate adds to it. An empty one has no
+    /// such part.
+    pub fn leave_room(&mut self, plates: &[Vec<u8>; 4], overprinting: &[Vec<u8>; 4]) {
+        for (channel, (plate, overprinting)) in plates.iter().zip(overprinting).enumerate() {
+            let amounts = self.inks.iter_mut().skip(channel).step_by(4);
+            let parts = overprinting.iter().copied().chain(std::iter::repeat(0));
+            for ((v, over), part) in amounts.zip(plate).zip(parts) {
+                *v = divided(v.saturating_sub(part.min(*over)), 255 - over);
+            }
+        }
+    }
+
     /// Does the art hold no ink, but for a rounding error?
     pub fn is_blank(&self) -> bool {
         self.inks.as_chunks::<4>().0.iter().zip(&self.alpha).all(|(px, a)| px.iter().all(|v| u32::from(*v) * u32::from(*a) / 255 <= 2))
@@ -183,6 +197,25 @@ mod tests {
         let mask = other.mask(PngCompression::default()).unwrap().unwrap();
         assert!(InkPixels::read(&px.image().unwrap(), Some(&mask)).is_none());
         assert!(InkPixels::read(&ImageBlob::png(mask), None).is_none(), "not a CMYK image");
+    }
+
+    /// Cyan that an image multiplies over the pixels adds to theirs, up to solid ink, but for the part
+    /// that overprints, which replaces a smaller amount.
+    #[test]
+    fn plates_multiplied_over_the_pixels_print_the_sum_or_the_larger_amount() {
+        let over = [vec![51, 128, 204, 255], vec![], vec![51, 128, 204, 255], vec![]];
+        let mut px = InkPixels::new(4, 1, [[102, 9, 102, 0]; 4].concat(), vec![255; 4]);
+        px.leave_room(&over, &[vec![0, 78, 204, 0], vec![], over[2].clone(), vec![]]);
+        let printed = |channel: usize| -> Vec<u8> {
+            let under = px.inks.iter().skip(channel).step_by(4);
+            under.zip(&over[channel]).map(|(v, o)| 255 - ((255 - u32::from(*v)) * (255 - u32::from(*o)) + 127).div_euclid(255) as u8).collect()
+        };
+        for (channel, expected) in [(0, [153, 152, 204, 255]), (2, [102, 128, 204, 255])] {
+            let got = printed(channel);
+            let close: Vec<bool> = got.iter().zip(expected).map(|(a, b)| a.abs_diff(b) <= 1).collect();
+            assert_eq!(close, [true; 4], "{channel}: {got:?}, not {expected:?}");
+        }
+        assert_eq!(px.inks.iter().skip(1).step_by(4).copied().collect::<Vec<_>>(), [9; 4], "an empty plate changes no amount");
     }
 
     #[test]

@@ -14,7 +14,7 @@ use craft::ui::patterns::preferences::{PreferencesDraft as _, PreferencesState, 
 use craft::ui::runtime::memory::SaveKey;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::Prefs;
-use vectorcraft_engine::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PrefControl, PrefKind, PrefSpec, spec};
+use vectorcraft_engine::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PrefControl, PrefKind, PrefSpec, spec, validate};
 
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
@@ -63,7 +63,7 @@ pub(crate) fn page_search_words(app: &VectorcraftApp, lang: crate::i18n::Lang, e
                 words.push(crate::i18n::tr(lang, section.title));
             }
             let listed = section.keys.iter().filter(|key| drawing(id) || model::shown_here(app, key));
-            for label in listed.filter_map(|key| model::label_of(key)) {
+            for label in listed.flat_map(|key| model::labels_of(key)) {
                 words.push(label);
                 words.push(crate::i18n::tr(lang, label));
             }
@@ -161,9 +161,10 @@ pub(crate) fn settings_host(app: &VectorcraftApp) -> SettingsHost {
     }
 }
 
-/// Whether User Interface shows VectorCraft Title Bar on Every Desktop (`appTitleBar`): Linux and the
-/// BSDs, where the desktop may draw the window's frame. macOS and Windows never read it.
-const APP_TITLE_BAR_SHOWN: bool = cfg!(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")));
+/// Whether User Interface shows Title Bar, the one choice over `systemTitleBar` and `appTitleBar`: Linux and the BSDs,
+/// where the desktop may draw the window's frame. Windows shows the System Title Bar box; it and macOS never read
+/// `appTitleBar`.
+pub(crate) const TITLE_BAR_CHOICE: bool = cfg!(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")));
 
 /// The open Preferences window: the framework's page state, the draft being edited and the dialogs it opened.
 pub struct PrefsWindow {
@@ -444,6 +445,7 @@ pub(crate) fn switches() -> impl Iterator<Item = (&'static PrefSpec, &'static st
         matches!(spec.kind, PrefKind::Bool)
             && !matches!(spec.control, PrefControl::Always(_))
             && model::on_this_platform(spec.key)
+            && !(TITLE_BAR_CHOICE && matches!(spec.key, "systemTitleBar" | "appTitleBar"))
             // Only a page that hosts the web version hands files over.
             && (spec.key != "hostSaveInPlace" || cfg!(target_arch = "wasm32"))
     };
@@ -522,6 +524,19 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     app.prefs = Some(Box::new(w));
 }
 
+/// Opens the window on the page of the setting `key` and picks the setting there as a search result is picked.
+/// A window that is open keeps its edits. The key must name a setting visible in this window.
+pub(crate) fn open_at(app: &mut VectorcraftApp, key: &str) -> Result<(), String> {
+    let (page, _) = placement::place(key).filter(|_| model::shown_here(app, key)).ok_or_else(|| format!("Preferences has no setting {key}"))?;
+    if app.prefs.is_none() {
+        open(app, Some(page.id));
+    }
+    if let Some(w) = app.prefs.as_deref_mut() {
+        w.state.pick_result(page.id, key);
+    }
+    Ok(())
+}
+
 /// One pass of the window, while it is open. The window leaves `app` for the pass so its model can use the app.
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let Some(mut w) = app.prefs.take() else { return };
@@ -541,11 +556,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let mut state = std::mem::take(&mut w.state);
     let out = {
         let mut live = Live { app: &mut *app, w: &mut w };
-        PreferencesWindow::new(Bind::bound(&mut state))
-            .size(egui::vec2(800.0, 600.0))
-            .page_steps()
-            .remember(SaveKey::new("vectorcraft.preferences"))
-            .show(ui, &mut live)
+        // Without an id scope of its own, the window would start afresh when the dialog drawn before it closes.
+        ui.push_id("preferences", |ui| {
+            PreferencesWindow::new(Bind::bound(&mut state))
+                .size(egui::vec2(800.0, 600.0))
+                .page_steps()
+                .remember(SaveKey::new("vectorcraft.preferences"))
+                .show(ui, &mut live)
+        })
+        .inner
     };
     w.remember_folder_edits();
     w.typed.end_pass(ui.ctx(), automated);
@@ -608,6 +627,21 @@ pub(crate) fn show_saved(app: &mut VectorcraftApp, key: &str, value: &Value) {
         w.read_external(key, value);
         w.sync_strings();
     }
+}
+
+/// Sets the preferences in `values` together, which a tool's settings dialog changed, has the host write the preferences
+/// file now and shows them in the open window. A refused value sets none of them.
+pub(crate) fn save(app: &mut VectorcraftApp, values: Map<String, Value>) -> Result<(), String> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    app.run("prefs.set", json!({ "values": values }))?;
+    snapshot(app);
+    for (key, value) in &values {
+        show_saved(app, key, value);
+    }
+    app.prefs_changed = true;
+    Ok(())
 }
 
 /// Whether the window is open.
@@ -675,8 +709,9 @@ pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Re
     set_fields(app, &[(key.to_string(), value)])
 }
 
-/// Checks every field before changing the window, including its navigation state. `invertTextSelection` also takes
-/// `"true"` and `"false"`, and cannot be turned on in a window that cannot invert colors.
+/// Checks every field before changing the window, including its navigation state. A preference takes the values that
+/// `prefs.set` takes ([`validate`]): a menu's choice by its id or its label, and a number within its range.
+/// `invertTextSelection` cannot be turned on in a window that cannot invert colors.
 pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -> Result<(), String> {
     if fields.is_empty() {
         return Ok(());
@@ -693,12 +728,12 @@ pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -
             }
             "__search" => Some(value.as_str().ok_or("`__search` takes text")?),
             _ => {
-                if key == "invertTextSelection" {
-                    let on = vectorcraft_engine::cmd::prefscmds::validate(key, value)?;
-                    if on == Value::Bool(true) && app.services.invert_triangles.is_none() {
+                if spec(key).is_some() {
+                    let checked = validate(key, value)?;
+                    if key == "invertTextSelection" && checked == Value::Bool(true) && app.services.invert_triangles.is_none() {
                         return Err(tl!("This window cannot invert the colors under selected text.").to_string());
                     }
-                    parsed = Some(on);
+                    parsed = Some(checked);
                 }
                 let value = parsed.as_ref().unwrap_or(value);
                 PrefsWindow::validate_put(&draft, key, value)?;
@@ -955,6 +990,7 @@ fn apply_prefs_resets_to(app: &mut VectorcraftApp, mut w: Option<&mut PrefsWindo
             w.read_external(key, &json!(value));
         }
     }
+    let window_open = w.is_some();
     // And the reset preferences, the groups with a reset of every category; Units ▸ General then leaves the open
     // document's units alone on OK.
     if let Some(w) = w {
@@ -975,7 +1011,7 @@ fn apply_prefs_resets_to(app: &mut VectorcraftApp, mut w: Option<&mut PrefsWindo
     // The Edit Original row shows the app's Edit Original choice.
     if spec("editOriginalSystemDefaults").is_some_and(|s| in_reset(s.category)) {
         let before = app.ui.original_editor.clone();
-        crate::original_editor::reset_saved(app);
+        crate::original_editor::reset_saved(app, window_open);
         app.prefs_changed |= before != app.ui.original_editor;
     }
     true
