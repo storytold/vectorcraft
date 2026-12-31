@@ -2319,7 +2319,8 @@ each have a hue of their own (not `monochromatic`, `shades`, `complementary2`, `
 `highContrast2`). For black, white and grays the markers show the harmony of their hue at full
 saturation and brightness.
 A hue picked on the ring or on the hue box's strip keeps the color's saturation and brightness; for black, white,
-a gray and None it is at full saturation and brightness. A tint too faint for an 8-bit color counts as gray.
+a gray and None it is at full saturation and brightness. A tint too faint for an 8-bit color counts as gray. With Alt
+the color shown, not the one Alt sets, decides this.
 `"opacity": true` checks Show Opacity, as the panel menu does: a row under the wheel or the box with a slider and a
 percent field sets the opacity of the fill row (`paint.setFill {opacity}`), the stroke row (`paint.setStroke {opacity}`),
 the selected gradient stop or the selected freeform point (the first stop or point when none is selected), and

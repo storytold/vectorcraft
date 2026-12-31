@@ -299,6 +299,42 @@ fn a_ring_click_on_a_cmyk_gray_gives_a_full_cmyk_color() {
     }
 }
 
+/// The event of a primary button press or release at `pos`.
+fn primary(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+/// A second press in the frame after the release starts from the full color the first one gave.
+#[test]
+fn a_hue_strip_press_right_after_another_keeps_the_full_color() {
+    let mut a = app("#000000");
+    a.run("ui.colorWheel", json!({"view": "box", "channel": "hue"})).unwrap();
+    let mut p = Panel::new(a);
+    let strip = p.node("Hue").rect;
+    let next = strip.center() - vec2(0.0, strip.height() / 4.0);
+    p.fx.drag_hold_at(strip.center(), vec2(0.0, 0.0));
+    p.fx.frame(vec![primary(strip.center(), false)]);
+    p.fx.frame(vec![egui::Event::PointerMoved(next), primary(next, true)]);
+    p.fx.release_at(next).idle(2);
+    let [hue, s, b] = fill_hsb(&p);
+    assert!((hue - 270.0).abs() < 6.0, "hue {hue}");
+    assert_eq!((s, b), (1.0, 1.0));
+}
+
+/// A press in the square whose first frame already ends on the ring picks from the square: white keeps its hue.
+#[test]
+fn a_press_in_the_square_that_reaches_the_ring_in_one_frame_is_the_squares() {
+    let mut p = Panel::new(app("#ffffff"));
+    p.run("ui.colorWheel", json!({"view": "wheel"}));
+    let (up, _) = on_ring(&p, UP);
+    let from = p.node("Saturation and brightness").rect.center();
+    p.fx.frame(vec![egui::Event::PointerMoved(from)]);
+    p.fx.frame(vec![primary(from, true), egui::Event::PointerMoved(up)]);
+    p.fx.release_at(up).idle(2);
+    let [hue, s, _] = fill_hsb(&p);
+    assert!(hue.abs() < 1.0 && (s - 0.5).abs() < 0.05, "the square's column at its top, not the ring's hue: {hue} {s}");
+}
+
 /// A press on the black corner of the square keeps black, also when the pointer then crosses the ring.
 #[test]
 fn a_drag_from_the_black_corner_of_the_square_stays_black() {

@@ -79,6 +79,7 @@ use std::sync::Arc;
 // PLAN: assumed `craft-color-ui`, `craft-theme`, `craft-behavior` and `craft-keymap` are dependencies of
 // vectorcraft-ui-egui (Cargo.toml is not in this set's table); `craft_ui` does not re-export them at the base.
 use craft::behavior::ColumnWidth;
+use craft::behavior::EditEvent;
 use craft::behavior::GestureId;
 use craft::behavior::Mixed;
 use craft::behavior::Selection;
@@ -749,8 +750,8 @@ pub struct WheelUi {
     hue_gesture: Option<HueGesture>,
     /// The wheel as last drawn.
     wheel: Option<Id>,
-    /// The HSB of the harmony marker a press holds, as the press began.
-    held_marker: Option<[f32; 3]>,
+    /// The harmony marker a press holds, with its HSB as the press began.
+    held_marker: Option<(usize, [f32; 3])>,
     /// The OKLCH the slider rows asked for last, with the [`Owner`] and display sRGB of the color they stored.
     oklch: Option<(Owner, [f32; 3], [f64; 3])>,
     /// The HSL the slider rows asked for last, with the [`Owner`] and display sRGB of the color they stored.
@@ -777,9 +778,9 @@ pub struct WheelUi {
 
 impl WheelUi {
     /// The values `widget` began with while it picks hues at full saturation and brightness.
-    /// The widget ends a gesture whose value the panel changes to
-    /// another than the one it picked. None without such a gesture, for one that began without values, and
-    /// after another change of the color, which ends it.
+    /// The widget ends a gesture whose value the panel changes to another than the one it picked. None
+    /// without such a gesture, for one that began without values, and after another change of the color,
+    /// which ends it.
     fn held_values(&mut self, ui: &Ui, widget: PickWidget) -> Option<ModelValues> {
         if !pointer_picks(ui) {
             self.hue_gesture = None;
@@ -790,7 +791,9 @@ impl WheelUi {
     /// Whether the pointer goes down in this frame on the ring, where the last frame drew it.
     fn ring_pressed(&self, ui: &Ui) -> bool {
         let Some(wheel) = self.wheel else { return false };
-        let Some(at) = ui.input(|i| if i.pointer.primary_pressed() { i.pointer.interact_pos() } else { None }) else { return false };
+        let Some(at) = ui.input(|i| if i.pointer.primary_pressed() { i.pointer.press_origin().or(i.pointer.interact_pos()) } else { None }) else {
+            return false;
+        };
         let rect = |id| ui.ctx().read_response(id).map(|r| r.rect);
         rect(square_id(wheel)).is_some_and(|square| outside_square(square, at))
             && rect(wheel).is_some_and(|wheel| wheel.center().distance(at) <= wheel.size().min_elem() / 2.0)
@@ -1900,6 +1903,10 @@ impl Pick<'_> {
             let [h, s, b] = picked_hsb(&v, self.shown);
             self.hsb(app, panel, if full { [h, 1.0, 1.0] } else { [h, s, b] }, phase);
         });
+        // The next press can come in the next frame, and it starts from the color this gesture left.
+        if edit.events.iter().any(|e| matches!(e, EditEvent::Commit { .. } | EditEvent::Cancel { .. })) {
+            panel.hue_gesture = None;
+        }
     }
 
     /// Whether the picks of an edit take their hue at full saturation and brightness: a hue picked for a
@@ -2289,7 +2296,8 @@ fn show_wheel(app: &VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cx: &Pick,
     let id = out.edit.response.id;
     panel.wheel = Some(id);
     let square = ui.ctx().read_response(square_id(id)).map(|r| r.rect);
-    let at = ui.input(|i| i.pointer.latest_pos());
+    // Where the press began, also when the pointer has moved on in the same frame.
+    let at = ui.input(|i| i.pointer.press_origin().or(i.pointer.latest_pos()));
     let in_square = square.zip(at).is_some_and(|(square, at)| square.contains(at));
     let pointed = pointer_picks(ui);
     let hues = match square.zip(at).filter(|_| pointed) {
@@ -2305,10 +2313,10 @@ fn show_wheel(app: &VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cx: &Pick,
     // A press on a marker also turns the ring there, which moves the markers: the click applies the color
     // the marker had when the press began.
     let held = panel.held_marker;
-    let marker = |i: usize| others.get(i).map(|&hsb| held.unwrap_or(hsb));
+    let marker = |i: usize| others.get(i).map(|&hsb| held.filter(|(at, _)| *at == i).unwrap_or((i, hsb)));
     panel.held_marker = out.held.and_then(marker);
     let picked = match out.picked.and_then(marker) {
-        Some(hsb) => Picked { marker: Some(hsb), edits: Vec::new() },
+        Some((_, hsb)) => Picked { marker: Some(hsb), edits: Vec::new() },
         None => Picked { marker: None, edits: vec![WidgetEdit { edit: out.edit, widget: PickWidget::Wheel, sets, hues, drawn, given }] },
     };
     (picked, square)

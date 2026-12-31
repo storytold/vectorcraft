@@ -131,6 +131,8 @@ fn a_color_without_a_hue_is_told_by_its_model_and_its_display() {
         ("CMYK dark red", Color::cmyk(0.3, 1.0, 1.0, 0.5), [0.0, 1.0, 0.3], false),
         ("Gray", Color::Gray { k: 0.4 }, tinted, true),
         ("Lab gray", Color::lab(50.0, 0.0, 0.0), tinted, true),
+        ("Lab tint that displays as a gray", Color::lab(50.0, 0.6, 0.0), [340.0, 0.018, 0.47], true),
+        ("Lab tint that displays with a hue", Color::lab(50.0, 0.6, 0.0), [340.0, 0.022, 0.47], false),
         ("Lab blue", Color::lab(50.0, 0.0, -40.0), [220.0, 0.6, 0.7], false),
     ];
     for (name, color, shown, want) in cases {
