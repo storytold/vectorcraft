@@ -1,6 +1,7 @@
 //! Colour bitmap glyphs (`sbix`, as in Apple Color Emoji, and `CBDT`/`CBLC`, as in Noto Color
 //! Emoji): the PNG of a glyph's largest strike, placed in font units. An `sbix` record can name the
 //! glyph whose picture it draws instead of holding one (`dupe`), or draw it mirrored (`flip`).
+//! It is followed once, to a PNG in the same strike, and only for a glyph without a PNG of its own.
 //! Other graphic types (`sbix` `jpg `, `tiff`; `CBDT` BGRA and mask data) and `EBDT` (hinting
 //! bitmaps of outline fonts) draw nothing.
 
