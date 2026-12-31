@@ -3,8 +3,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 
+use craft::automation::ControlRequest;
 use craft::automation::agents::{AgentSettings, AgentSwitch, CONNECTION_FILE, read_connection};
 use craft::automation::client::ControlClient;
 use serde_json::{Value, json};
@@ -59,7 +61,6 @@ fn app_with_agents(base: &Path, switch: AgentSwitch) -> (VectorcraftApp, Arc<Mut
 /// thread hands its reply back over a channel, and the app runs passes until that reply arrives. The
 /// client's own call timeout ends a call the app never answers with an error, so the reply always comes.
 fn agent_request(app: &mut VectorcraftApp, client: &mut Option<ControlClient>, method: &str, params: Value) -> Result<Value, String> {
-    use std::sync::mpsc::TryRecvError;
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let mut c = client.take().expect("a connected client");
     let sent = method.to_owned();
@@ -248,6 +249,15 @@ fn refused(answer: &Result<Value, String>, why: &str) -> bool {
     answer.as_ref().is_err_and(|e| e.contains(why))
 }
 
+fn app_with_control_queue(base: &Path) -> (VectorcraftApp, egui::Context, Sender<ControlRequest>) {
+    let (mut app, _) = app_with_agents(base, AgentSwitch::fixed(true, false));
+    let ctx = app.ui_ctx.clone().unwrap();
+    super::sync(&mut app, &ctx);
+    let roots = AutomationRoots::new(&[&base.join("in")], &[&base.join("out")]).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    (app.with_control(rx).with_automation_roots(roots), ctx, tx)
+}
+
 // While “Let agents use files outside their folders” is on, a session without folders opens and saves any file and one
 // with folders stays in the agent folders. Turning it off ends the wider access at once; a batch still ends.
 #[test]
@@ -292,6 +302,37 @@ fn turning_the_setting_off_ends_the_access_of_running_work() {
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     super::sync(&mut app, &ctx);
     assert!(app.automation_roots.as_ref().is_some_and(|roots| roots.check(&s(base.join("in/a.svg")), file_access::Access::Read).is_ok()));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn turning_the_setting_off_keeps_files_blocked_until_preferences_close() {
+    let base = folders("any-file-open-prefs");
+    let (mut app, ctx, tx) = app_with_control_queue(&base);
+    super::set_files_outside_folders(&mut app, true).unwrap();
+    let (request, reply) = ControlRequest::new(file_access::ANY_FILE_METHOD, json!({"method": "agent.folders", "params": {}}));
+    tx.send(request).unwrap();
+    app.run_control(&ctx);
+    assert_eq!(reply.try_recv().unwrap()["result"]["unrestricted"], true);
+    crate::prefs_dialog::open(&mut app, None);
+    assert!(app.prefs.is_some());
+
+    super::set_files_outside_folders(&mut app, false).unwrap();
+    super::sync(&mut app, &ctx);
+    let (request, reply) = ControlRequest::new(
+        file_access::ANY_FILE_METHOD,
+        json!({"method": "engine.execute", "params": {"command": "edit.undoGroup.end", "params": {}}}),
+    );
+    tx.send(request).unwrap();
+    app.run_control(&ctx);
+    let end = reply.try_recv().unwrap();
+    assert_ne!(end["error"], file_access::ANY_FILE_OFF, "{end}");
+    let path = s(base.join("in/a.svg"));
+    assert_eq!(app.automation_roots.as_ref().unwrap().check(&path, file_access::Access::Read), Err(file_access::ANY_FILE_TURNED_OFF.into()));
+
+    crate::prefs_dialog::cancel(&mut app);
+    super::sync(&mut app, &ctx);
+    assert_eq!(app.automation_roots.as_ref().unwrap().check(&path, file_access::Access::Read), Ok(()));
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -357,6 +398,53 @@ fn a_dialog_from_an_agent_with_folders_keeps_any_file_out() {
     assert!(refused(&held, crate::control::ANY_FILE_HELD), "{held:?}");
     crate::prefs_dialog::cancel(&mut app);
     assert!(any_file(&mut app, &mut client, "agent.folders", json!({})).is_ok());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn folder_access_used_before_preferences_open_keeps_any_file_out() {
+    let base = folders("folder-access-open-prefs");
+    let (mut app, ctx, tx) = app_with_control_queue(&base);
+    super::set_files_outside_folders(&mut app, true).unwrap();
+    app.run_control(&ctx);
+    app.use_agent_folders();
+    crate::prefs_dialog::open(&mut app, None);
+    assert!(app.prefs.is_some());
+
+    let (request, reply) = ControlRequest::new(file_access::ANY_FILE_METHOD, json!({"method": "agent.folders", "params": {}}));
+    tx.send(request).unwrap();
+    app.run_control(&ctx);
+    assert_eq!(reply.try_recv().unwrap()["error"], crate::control::ANY_FILE_HELD);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn switching_file_access_waits_for_queued_input() {
+    use crate::testing::synthetic::key_frame;
+
+    let base = folders("access-switch-queued-input");
+    let (mut app, ctx, tx) = app_with_control_queue(&base);
+    super::set_files_outside_folders(&mut app, true).unwrap();
+    key_frame(&mut app, &ctx, vec![]);
+    let path = s(base.join("outside/b.svg"));
+    let (key, key_reply) = ControlRequest::new("ui.key", json!({"key": "c"}));
+    let (request, reply) = ControlRequest::new(file_access::ANY_FILE_METHOD, json!({"method": "agent.folders", "params": {}}));
+    tx.send(key).unwrap();
+    tx.send(request).unwrap();
+    app.run_control(&ctx);
+
+    assert_eq!(app.deferred_control.as_ref().map(|req| req.method.as_str()), Some("agent.folders"));
+    assert!(matches!(key_reply.try_recv(), Err(TryRecvError::Empty)));
+    assert!(matches!(reply.try_recv(), Err(TryRecvError::Empty)));
+    assert!(app.automation_roots.as_ref().unwrap().check(&path, file_access::Access::Read).is_err());
+
+    let answer = (0..8).find_map(|_| {
+        key_frame(&mut app, &ctx, vec![]);
+        reply.try_recv().ok()
+    });
+    assert_eq!(key_reply.try_recv().unwrap()["ok"], true);
+    assert_eq!(answer.expect("the second request ran")["result"]["unrestricted"], true);
+    assert_eq!(app.automation_roots.as_ref().unwrap().check(&path, file_access::Access::Read), Ok(()));
     let _ = std::fs::remove_dir_all(&base);
 }
 

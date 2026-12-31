@@ -52,7 +52,7 @@ impl Page {
         let ctx = self.app.ui_ctx.clone().expect("a window context");
         let raw = RawInput {
             events,
-            time: Some(ctx.input(|i| i.time) + 0.1),
+            time: Some(ctx.input(|i| i.time) + 0.05),
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 1200.0))),
             focused: true,
             ..Default::default()
@@ -114,12 +114,15 @@ fn a_person_turns_it_on_after_the_question_and_off_at_once() {
     let mut page = Page::new();
     page.click(NAME, Role::CheckBox);
     assert!(page.asked() && !page.on(), "the question comes first");
+    page.click("Allow", Role::Button);
+    assert!(page.asked() && !page.on(), "Allow waits for the approval delay");
+    assert!(page.saved.lock().unwrap().is_empty());
     page.click("Cancel", Role::Button);
     assert!(!page.asked() && !page.on());
     assert!(page.saved.lock().unwrap().is_empty(), "nothing is saved for Cancel");
 
     page.click(NAME, Role::CheckBox);
-    page.passes(8);
+    page.passes(16);
     page.pass(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
     page.passes(2);
     assert!(!page.on(), "Enter doesn't answer Allow");
@@ -145,7 +148,7 @@ fn an_agent_turns_it_on_nowhere() {
     page.open();
 
     page.click(NAME, Role::CheckBox);
-    page.passes(8);
+    page.passes(16);
     page.agent_click("Allow", "Button");
     assert!(page.asked() && !page.on(), "an agent's Allow leaves the question open");
     page.click("Allow", Role::Button);
@@ -177,13 +180,19 @@ fn the_window_shows_that_agents_can_use_all_files() {
     assert!(page.find(INDICATOR, Role::Button).is_none());
 }
 
-// A preferences file and a reset leave the setting alone: it is no preference of theirs.
 #[test]
 fn importing_and_resetting_preferences_leave_it_alone() {
     let mut page = Page::new();
     crate::prefs_dialog::cancel(&mut page.app);
-    let file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"filesOutsideFolders": true}, "filesOutsideFolders": true});
-    let _ = page.app.run("prefs.import", json!({"data": file.to_string()}));
+    let file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"uiAccent": "green"}, "filesOutsideFolders": true});
+    assert_eq!(page.app.run("prefs.import", json!({"data": file.to_string()})), Ok(json!({"imported": 1})));
+    assert_eq!(page.app.session.prefs.to_json()["uiAccent"], "green");
+    assert!(!page.on());
+
+    let file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"uiAccent": "blue", "filesOutsideFolders": true}});
+    let result = page.app.run("prefs.import", json!({"data": file.to_string()}));
+    assert!(result.is_err_and(|e| e.contains("unknown preference `filesOutsideFolders`")));
+    assert_eq!(page.app.session.prefs.to_json()["uiAccent"], "green");
     assert!(!page.on());
     set_files_outside_folders(&mut page.app, true).unwrap();
     page.app.run("prefs.reset", json!({})).unwrap();

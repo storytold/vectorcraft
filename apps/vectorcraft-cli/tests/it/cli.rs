@@ -482,7 +482,7 @@ fn automation_roots(base: &std::path::Path) {
     }
     let dir = |d: &str| base.join(d).to_string_lossy().into_owned();
     let fails = |args: &[&str], why: &str| {
-        let out = Command::new(crate::bin()).args(args).stdin(Stdio::null()).output().unwrap();
+        let out = Command::new(crate::bin()).args(args).env("VECTORCRAFT_NO_PREFS", "1").stdin(Stdio::null()).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && err.contains(why), "{args:?}: {err}");
     };

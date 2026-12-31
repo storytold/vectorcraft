@@ -1004,7 +1004,6 @@ fn live_without_folders(dir: &TempFolder, on: &Arc<AtomicBool>) -> AnyFileSessio
     cfg.allowed = switched;
     cfg.default_folder = Some(dir.file("Agents"));
     cfg.roots = Some(Arc::clone(&roots));
-    cfg.any_file = true;
     AnyFileSession::new(Box::new(LiveBackend::new(cfg)), roots)
 }
 
@@ -1023,6 +1022,9 @@ fn a_session_without_folders_uses_any_file_until_the_setting_is_off() {
     b.call("app.export", json!({"path": saved, "format": "svg"})).unwrap();
     assert!(saved.exists() && !dir.file("Agents").exists());
     on.store(false, Ordering::SeqCst);
+    let description = b.describe();
+    assert!(description.contains(ANY_FILE_OFF), "{description}");
+    assert!(!description.contains(ANY_FILE_NOTE), "{description}");
     for (method, params) in [("app.open", json!({"path": saved})), ("document.inspect", json!({}))] {
         assert_eq!(b.call(method, params), Err(ANY_FILE_OFF.into()), "{method}");
     }
@@ -1049,6 +1051,10 @@ fn a_session_without_folders_asks_the_window_for_any_file() {
     let mut b = live_without_folders(&dir, &on);
     assert_eq!(b.call("document.inspect", json!({})).unwrap()["window"], true);
     assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap()["unrestricted"], true);
+    assert!(b.has_ui());
+    on.store(false, Ordering::SeqCst);
+    assert!(!b.has_ui());
+    on.store(true, Ordering::SeqCst);
 
     let (port, _served) = fake_window_answering(TOKEN, |method, _| Err(format!("unknown method `{method}`")));
     publish(&dir, port);
@@ -1065,6 +1071,10 @@ fn the_instructions_name_the_wider_access() {
     };
     let roots = AutomationRoots::any_file(|| true);
     assert!(instructions(Box::new(AnyFileSession::new(Box::new(Headless::new()), roots))).contains(ANY_FILE_NOTE));
+    let roots = AutomationRoots::any_file(|| false);
+    let off = instructions(Box::new(AnyFileSession::new(Box::new(Headless::new()), roots)));
+    assert!(off.contains(ANY_FILE_OFF), "{off}");
+    assert!(!off.contains(ANY_FILE_NOTE), "{off}");
     assert!(!instructions(Box::new(Headless::new())).contains(ANY_FILE_NOTE));
 }
 

@@ -388,12 +388,12 @@ impl VectorcraftApp {
         let launch_folders = self.started_with_control();
         let mut any_file = self.outside.asked;
         if any_file && !self.grants_any_file() {
-            // An atomic batch that the setting's end stopped still closes its undo group.
+            // A batch can still close its undo group after the setting is turned off.
             if !control::closes_undo_group(&req) {
                 return refuse(req, control::ANY_FILE_OFF);
             }
-            // The roots for any file grant none now; the launch options may grant every file.
-            any_file = launch_folders;
+            // Keep the window's roots while a dialog or Preferences may still hold session paths.
+            any_file = launch_folders || self.outside.active;
         }
         if any_file != self.outside.active {
             let host = WindowHost::of(ctx);
@@ -494,16 +494,21 @@ impl VectorcraftApp {
         if std::mem::take(&mut self.outside.active) {
             let folders = self.outside.folders.take();
             self.automation_roots = if self.started_with_control() { folders } else { Some(folders.unwrap_or_else(AutomationRoots::none)) };
-            self.outside.folder_agent_asked = true;
         }
+        self.outside.folder_agent_asked = true;
     }
 
-    /// Once the setting is off, automation keeps to the agent folders again. What a session without folders left to later
-    /// passes runs first, with the roots that grant no file now. An app started with `--control` may grant every file to
-    /// other requests, so it keeps those roots until the next request.
+    /// Restore the agent folders after pending work finishes and UI that may hold work closes.
+    /// Until then, the roots grant no file while the setting is off.
+    /// An app started with `--control` keeps those roots until the next request.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn end_any_file(&mut self, ctx: &egui::Context) {
-        if self.outside.active && !self.started_with_control() && !self.grants_any_file() && !self.automation_work_waits(&WindowHost::of(ctx)) {
+        if self.outside.active
+            && !self.started_with_control()
+            && !self.grants_any_file()
+            && !self.automation_work_waits(&WindowHost::of(ctx))
+            && !self.holds_automations_work()
+        {
             self.use_agent_folders();
         }
     }
@@ -526,7 +531,8 @@ impl VectorcraftApp {
             self.outside.folders = folders;
             return;
         }
-        self.use_agent_folders();
+        self.outside.active = false;
+        self.outside.folders = None;
         self.automation_roots = Some(folders.unwrap_or_else(AutomationRoots::none));
     }
 

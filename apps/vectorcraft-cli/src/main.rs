@@ -448,9 +448,7 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
                         "vectorcraft-cli: calls that run in the open VectorCraft window use the agent folders set in its Preferences › AI Integrations instead"
                     );
                 }
-                let mut cfg = live_config(dir, when_closed, roots);
-                cfg.any_file = any_file;
-                Box::new(LiveBackend::new(cfg))
+                Box::new(LiveBackend::new(live_config(dir, when_closed, roots)))
             }
             // No settings folder (no home folder): no window can be found either, so `--when-closed error`
             // refuses rather than answering from a session the agent didn't ask for.

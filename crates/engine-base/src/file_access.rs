@@ -207,6 +207,11 @@ impl AutomationRoots {
         Arc::new(Self { read: RootSet::default(), write: RootSet::default(), any_file: true, while_on: vec![StaysOn(Arc::new(on))] })
     }
 
+    /// Whether these are [`Self::any_file`] roots, even when the setting is off.
+    pub fn is_any_file(&self) -> bool {
+        self.any_file
+    }
+
     /// Whether these roots grant every file now ([`AutomationRoots::any_file`]).
     pub fn grants_any_file(&self) -> bool {
         self.any_file && self.is_on()
@@ -1820,6 +1825,9 @@ mod tests {
         let secret = s(base.join("outside/secret.svg"));
         let new = s(base.join("outside/new.svg"));
         let both = any.intersect(&folders);
+        assert!(any.is_any_file());
+        assert!(!folders.is_any_file());
+        assert!(!both.is_any_file());
         let captured = confine(Some(&any), || {
             assert_eq!((check_read(&secret), check_write(&new)), (Ok(()), Ok(())));
             assert!(current().is_some_and(|roots| roots.grants_any_file()));
@@ -1833,6 +1841,7 @@ mod tests {
         let refused = || Err(ANY_FILE_TURNED_OFF.to_string());
         assert_eq!(captured.run(|| (check_read(&secret), check_write(&new))), (refused(), refused()));
         assert_eq!(both.check(&s(base.join("in/a.svg")), Access::Read), refused());
+        assert!(any.is_any_file());
         assert_eq!((any.grants_any_file(), any.contains(&folders), folders.contains(&any)), (false, false, true));
         assert_eq!(any.locate_saved(Path::new(&secret), Access::Read), None);
         let _ = std::fs::remove_dir_all(base);

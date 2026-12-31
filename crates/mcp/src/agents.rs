@@ -144,7 +144,7 @@ impl Backend for AnyFileSession {
     }
 
     fn has_ui(&self) -> bool {
-        self.inner.has_ui()
+        self.roots.grants_any_file() && self.inner.has_ui()
     }
 
     /// `Err` once the setting is off, before the answer could start the app.
@@ -153,7 +153,8 @@ impl Backend for AnyFileSession {
     }
 
     fn describe(&self) -> String {
-        format!("{}; {ANY_FILE_NOTE}", self.inner.describe())
+        let note = if self.roots.grants_any_file() { ANY_FILE_NOTE } else { ANY_FILE_OFF };
+        format!("{}; {note}", self.inner.describe())
     }
 }
 
@@ -460,13 +461,9 @@ pub struct LiveConfig {
     pub read_settings: fn(&Path) -> AgentSettings,
     /// Overrides the app's closed-app choice (`--when-closed`).
     pub when_closed: Option<WhenAppClosed>,
-    /// The command's folders (`--automation-read-root`, `--automation-write-root`): all that a headless
-    /// session may use. `None`: such a session has the app's agent folders while agents may use the
-    /// app, and no file access while they may not.
+    /// The command's file access. Any-file roots also ask the window for any file.
+    /// With `None`, a headless session uses the app's agent folders while agents may use the app.
     pub roots: Option<Arc<AutomationRoots>>,
-    /// The command was started without folders, by “Let agents use files outside their folders”: `roots` are
-    /// [`AutomationRoots::any_file`], and the window is asked for any file ([`ANY_FILE_METHOD`]).
-    pub any_file: bool,
     /// Starts the app; `None` when this install can't.
     pub launch: Option<shared::LaunchFn>,
     pub launch_timeout: Duration,
@@ -494,7 +491,6 @@ impl LiveConfig {
             read_settings,
             when_closed: None,
             roots: None,
-            any_file: false,
             launch: None,
             launch_timeout: shared::LAUNCH_TIMEOUT,
             read_agents: None,
@@ -527,7 +523,6 @@ impl LiveBackend {
             read_settings,
             when_closed,
             roots,
-            any_file,
             launch,
             launch_timeout,
             read_agents,
@@ -536,6 +531,7 @@ impl LiveBackend {
             headless,
             sign_in_timeout,
         } = cfg;
+        let any_file = roots.as_deref().is_some_and(AutomationRoots::is_any_file);
         let consent = move |dir: &Path| {
             let (settings, connect_agents) = match read_agents {
                 Some(read) => read(dir),
