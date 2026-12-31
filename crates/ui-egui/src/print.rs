@@ -21,6 +21,9 @@ use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
 
 use crate::{VectorcraftApp, io};
 
+/// What [`PrintService::setup`] answers: the size of the paper chosen, in micrometers, and the orientation chosen;
+/// `None` for one that did not change.
+pub use craft::print::DriverSheet;
 pub use craft::print::PrinterOption;
 pub use craft::print::ui::Printer;
 
@@ -254,8 +257,9 @@ pub trait PrintService {
     fn scripts_may_print(&self) -> bool {
         false
     }
-    /// Setup…: open the system's settings of `printer` (`None`: the printers).
-    fn setup(&mut self, _printer: Option<&str>) -> Result<(), String> {
+    /// Setup…: open the system's settings of `printer` (`None`: the printers) → the paper and orientation changed there,
+    /// where the system tells them (a Windows driver's own dialog); empty elsewhere and when nothing changed.
+    fn setup(&mut self, _printer: Option<&str>) -> Result<DriverSheet, String> {
         Err("there are no printer settings to open here".into())
     }
     /// The driver's paper sizes, in its order, without waiting for a program. The dialog polls
@@ -276,6 +280,21 @@ pub enum PrinterLookup<T> {
     Ready(T),
     /// Poll again on a later frame.
     Pending,
+}
+
+/// `print.printerSetup`'s answer for the paper and orientation changed in the printer's settings: `width` and `height`
+/// in points for another paper, `landscape` for another orientation. Null when neither changed.
+pub(crate) fn sheet_json(sheet: &DriverSheet) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some((width, height)) = sheet.size {
+        let points = |um: u32| json!(f64::from(um) * 72.0 / 25_400.0);
+        out.insert("width".into(), points(width));
+        out.insert("height".into(), points(height));
+    }
+    if let Some(landscape) = sheet.landscape {
+        out.insert("landscape".into(), landscape.into());
+    }
+    if out.is_empty() { Value::Null } else { Value::Object(out) }
 }
 
 /// A paper size a printer's driver offers, or one the user saved in macOS ([`add_saved_papers`]).
@@ -1041,12 +1060,17 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
     if paper.is_some() && (to_file || direct_pdf || !app.services.print.as_ref().is_some_and(|s| s.applies_paper())) {
         return Err("The print service cannot apply a paper keyword for this job.".into());
     }
+    io::export::check_loss_answer(app, p, "file.print", false)?;
     let mut q = json!({});
     for k in ["preset", "settings", "format", "level", "dataFormat", "flattenerPreset", "documentColors", "maxPages"] {
         // An explicit null `maxPages` goes on, so the engine rejects it instead of printing every page.
         if let Some(v) = p.get(k).filter(|v| !v.is_null() || k == "maxPages") {
             q[k] = v.clone();
         }
+    }
+    // A list of files in a saved step accepts nothing here, as in any print job.
+    if let Some(v) = p.get("acknowledgeLoss").filter(|v| v.is_boolean()) {
+        q["acknowledgeLoss"] = v.clone();
     }
     // The app decides `forPrinter` itself. The engine refuses a value that is not true or false.
     if !app.session.replaying()

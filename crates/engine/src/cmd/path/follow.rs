@@ -2,14 +2,75 @@
 //! places take the handle ends that changed (`follow` of `path.setHandle`, `path.moveHandles` and
 //! `path.reshapeSegment`).
 
-use super::{AnchorAt, COINCIDENCE, anchor_in, canvas_anchor, listed_anchors, listed_in, placed_by, write_handle_anchor};
+use super::edges::keeping_places;
+use super::{AnchorAt, COINCIDENCE, anchor_in, canvas_anchor, listed_followers, listed_in, placed_by, write_handle_anchor};
+use crate::EngineError;
 use crate::cmd::oncanvas::holding;
 use crate::cmd::{Result, Session, ok, switch_or};
-use craft_geom::{Affine, Anchor, AnchorKind, Point, Vec2};
+use craft_geom::{Affine, Anchor, AnchorKind, CubicBez, Point, SubPath, Vec2};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use vectorcraft_doc::Node;
 use vectorcraft_doc::hit::drawn_transform;
-use vectorcraft_tools::shared::PointIndex;
+use vectorcraft_tools::shared::{Spot, backward, handle_groups, lies_along};
+
+/// The change to a segment in the coordinates used to compare shared edges.
+#[derive(Clone, Copy)]
+pub(in crate::cmd) struct SegmentMotion {
+    /// The segment before the edit.
+    pub before: CubicBez,
+    /// The segment after the edit.
+    pub after: CubicBez,
+}
+
+impl SegmentMotion {
+    /// The same motion with both curves running in the opposite direction.
+    pub(in crate::cmd) fn reversed(self) -> Self {
+        Self { before: backward(&self.before), after: backward(&self.after) }
+    }
+
+    /// The motion on a nearby edge, closing any gap that exceeds the new tolerance.
+    pub(super) fn on(self, own: CubicBez) -> Self {
+        if self.before == self.after {
+            return Self { before: own, after: own };
+        }
+        let shifted = CubicBez::new(own.p0, self.after.p1 + (own.p1 - self.before.p1), self.after.p2 + (own.p2 - self.before.p2), own.p3);
+        let after = if lies_along(&shifted, &self.after) { shifted } else { CubicBez::new(own.p0, self.after.p1, self.after.p2, own.p3) };
+        Self { before: own, after }
+    }
+
+    /// Apply the handle offsets to a nearby edge, including exact matches when requested.
+    pub(in crate::cmd) fn apply(self, sp: &mut SubPath, seg: usize, frame: Affine, include_exact: bool) -> bool {
+        if seg >= sp.segment_count() {
+            return false;
+        }
+        let own = frame * sp.segment(seg);
+        if (!include_exact && own == self.before) || !lies_along(&own, &self.before) {
+            return false;
+        }
+        if self.before == self.after {
+            return true;
+        }
+        let CubicBez { p1: out, p2: incoming, .. } = self.on(own).after;
+        let back = frame.inverse();
+        let move_handle = |a: &mut Anchor, outgoing, to| {
+            let from = end(a, outgoing);
+            if frame * from != to {
+                let to = back * to;
+                let independent = (from - a.p).dot(to - a.p) <= 0.0;
+                a.set_handle(outgoing, to, independent);
+            }
+        };
+        let next = (seg + 1) % sp.anchors.len();
+        if let Some(a) = sp.anchors.get_mut(seg) {
+            move_handle(a, true, out);
+        }
+        if let Some(a) = sp.anchors.get_mut(next) {
+            move_handle(a, false, incoming);
+        }
+        true
+    }
+}
 
 /// An edit of handles or of curves that the anchors at the same places follow.
 pub(in crate::cmd) struct Followed {
@@ -28,10 +89,17 @@ pub(in crate::cmd) struct Followed {
 }
 
 /// Run `edit` with the params `p`, and then let the anchors listed in `follow` take the ends of the handles
-/// that it moved or turned, all in one undo step.
+/// that it moved or turned, all in one undo step. The anchors that it lists on edges keep their places on those
+/// ([`keeping_places`]).
 pub(in crate::cmd) fn keeping_shared(s: &mut Session, p: &Value, by: Followed, edit: impl Fn(&mut Session) -> Result<Value>) -> Result<Value> {
-    let Followed { cmd, edited, mirrored, between_edited, turns, in_steps } = by;
-    let listed = listed_in(s, p, "follow", cmd, |w, path, i| listed_anchors(w, path, ("follow", i), cmd))?;
+    keeping_places(s, p, by.cmd, |s, p| keeping_ends(s, p, &by, &edit))
+}
+
+/// [`keeping_shared`] for the ends of the handles.
+fn keeping_ends(s: &mut Session, p: &Value, by: &Followed, edit: impl Fn(&mut Session) -> Result<Value>) -> Result<Value> {
+    let (cmd, edited, mirrored) = (by.cmd, &by.edited, &by.mirrored);
+    let (between_edited, turns, in_steps) = (by.between_edited, by.turns, by.in_steps);
+    let listed = listed_in(s, p, "follow", cmd, |w, path, i| listed_followers(w, path, i, cmd))?;
     if listed.is_empty() && !between_edited {
         return if in_steps { crate::cmd::paint::edits_as_one(s, edit) } else { edit(s) };
     }
@@ -39,7 +107,7 @@ pub(in crate::cmd) fn keeping_shared(s: &mut Session, p: &Value, by: Followed, e
     // Each anchor once, in the order the edit lists them, with the sides (incoming, outgoing) it places.
     let mut sides: BTreeMap<AnchorAt, (bool, bool)> = BTreeMap::new();
     let mut order = vec![];
-    for (at, out) in edited {
+    for &(at, out) in edited {
         let side = sides.entry(at).or_insert_with(|| {
             order.push(at);
             (false, false)
@@ -50,27 +118,40 @@ pub(in crate::cmd) fn keeping_shared(s: &mut Session, p: &Value, by: Followed, e
     let mut seen = BTreeSet::new();
     for (id, set) in listed {
         for at in set.into_iter().map(|(si, ai)| (id, si, ai)).filter(|at| !sides.contains_key(at) && seen.insert(*at)) {
-            followers.extend(canvas_anchor(s, at, drawn)?.map(|a| (at, a)));
+            followers.extend(canvas_spot(s, at, drawn)?.map(|a| (at, a)));
         }
     }
     crate::cmd::paint::edits_as_one(s, |s| {
-        let before = order.iter().map(|at| canvas_anchor(s, *at, drawn)).collect::<Result<Vec<_>>>()?;
+        let before = order.iter().map(|at| canvas_spot(s, *at, drawn)).collect::<Result<Vec<_>>>()?;
         edit(s)?;
         let mut changed = vec![];
         for (at, before) in order.iter().zip(before) {
-            if let Some((before, after)) = before.zip(canvas_anchor(s, *at, drawn)?) {
+            if let Some((Spot { anchor: before, edges, .. }, after)) = before.zip(canvas_anchor(s, *at, drawn)?) {
                 let sides = sides.get(at).copied().unwrap_or_default();
-                changed.push((*at, Change { before, after, sides, mirrored: mirrored.contains(at) }));
+                changed.push((*at, Change { before, edges, after, sides, mirrored: mirrored.contains(at) }));
             }
         }
         write_followers(s, places(changed, &followers), between_edited, turns, drawn)
     })
 }
 
+/// [`canvas_anchor`] with the segments beside the anchor.
+fn canvas_spot(s: &Session, (id, si, ai): AnchorAt, drawn: bool) -> Result<Option<Spot>> {
+    if s.script_running() {
+        return Err(EngineError::Busy);
+    }
+    let doc = &s.doc()?.doc;
+    let path = doc.node(id).and_then(Node::anchor_path);
+    let spot = path.and_then(|path| Spot::of(path.subpaths.get(si)?, ai));
+    Ok(spot.map(|spot| if drawn { spot.placed_by(drawn_transform(doc, id)) } else { spot }))
+}
+
 /// An anchor that the edit changed.
 #[derive(Clone, Copy)]
 struct Change {
     before: Anchor,
+    /// The segments beside it before the edit ([`Spot::edges`]).
+    edges: [Option<CubicBez>; 2],
     after: Anchor,
     /// The handles the edit placed, incoming and outgoing. The other one can have turned with one of them.
     sides: (bool, bool),
@@ -93,11 +174,11 @@ impl Change {
 /// The anchors at one place.
 struct Place {
     edited: Vec<(AnchorAt, Change)>,
-    followers: Vec<(AnchorAt, Anchor)>,
+    followers: Vec<(AnchorAt, Spot)>,
 }
 
 /// The `edited` anchors by their places before the edit, each place's in their order, with the `followers` there.
-fn places(edited: Vec<(AnchorAt, Change)>, followers: &[(AnchorAt, Anchor)]) -> Vec<Place> {
+fn places(edited: Vec<(AnchorAt, Change)>, followers: &[(AnchorAt, Spot)]) -> Vec<Place> {
     let mut edited: Vec<_> = edited.into_iter().enumerate().collect();
     // Sorted by place, so that each is compared with the ones near it only.
     edited.sort_by(|a, b| a.1.1.before.p.x.total_cmp(&b.1.1.before.p.x));
@@ -121,12 +202,13 @@ fn places(edited: Vec<(AnchorAt, Change)>, followers: &[(AnchorAt, Anchor)]) -> 
             Place { edited: edited.into_iter().map(|(_, item)| item).collect(), followers: vec![] }
         })
         .collect();
-    for (id, a) in followers {
-        let from = at.partition_point(|(q, _)| q.x < a.p.x - COINCIDENCE);
-        let near = at.iter().skip(from).take_while(|(q, _)| q.x <= a.p.x + COINCIDENCE);
-        let here = near.map(|(q, i)| (a.p.distance(*q), *i)).filter(|(d, _)| *d <= COINCIDENCE);
+    for (id, spot) in followers {
+        let p = spot.anchor.p;
+        let from = at.partition_point(|(q, _)| q.x < p.x - COINCIDENCE);
+        let near = at.iter().skip(from).take_while(|(q, _)| q.x <= p.x + COINCIDENCE);
+        let here = near.map(|(q, i)| (p.distance(*q), *i)).filter(|(d, _)| *d <= COINCIDENCE);
         if let Some(place) = here.min_by(|(d, _), (e, _)| d.total_cmp(e)).and_then(|(_, i)| places.get_mut(i)) {
-            place.followers.push((*id, *a));
+            place.followers.push((*id, *spot));
         }
     }
     places
@@ -137,8 +219,8 @@ fn write_followers(s: &mut Session, places: Vec<Place>, between_edited: bool, tu
     let mut changes: Vec<(AnchorAt, Anchor, Anchor)> = vec![];
     for place in places {
         let edited: Vec<Change> = place.edited.iter().map(|(_, change)| *change).collect();
-        let followers: Vec<Anchor> = place.followers.iter().map(|(_, a)| *a).collect();
-        let was = place.edited.iter().map(|(at, change)| (*at, change.after)).chain(place.followers.iter().copied());
+        let followers: Vec<Spot> = place.followers.iter().map(|(_, spot)| *spot).collect();
+        let was = place.edited.iter().map(|(at, change)| (*at, change.after)).chain(place.followers.iter().map(|(at, spot)| (*at, spot.anchor)));
         let settled = settle(&edited, &followers, between_edited, turns);
         changes.extend(was.zip(settled).filter(|((_, was), now)| was != now).map(|((at, was), now)| (at, was, now)));
     }
@@ -181,8 +263,6 @@ fn write_followers(s: &mut Session, places: Vec<Place>, between_edited: bool, tu
 struct End {
     from: Point,
     to: Point,
-    /// The handle it was found on is its anchor's outgoing one.
-    out: bool,
     /// It moved by more than its anchor did.
     moved: bool,
 }
@@ -198,23 +278,30 @@ fn extended(a: &Anchor, out: bool) -> bool {
 }
 
 /// Where the handles of the anchors of one place go.
-struct Handles<'a> {
+struct Handles {
     /// The anchors before the edit.
-    anchors: Vec<&'a Anchor>,
-    /// The handles that have a length, by where they end: the number of the anchor, and whether it is the outgoing one.
-    index: PointIndex<(usize, bool)>,
+    spots: Vec<Spot>,
+    /// The group of handles that move as one that each anchor's incoming and outgoing handle is in ([`handle_groups`]).
+    groups: Vec<[usize; 2]>,
+    /// The handles of each group that have a length: the number of the anchor, and whether it is the outgoing one.
+    members: Vec<Vec<(usize, bool)>>,
     /// The ends that the handles of each anchor take, incoming and outgoing.
     ends: Vec<[Option<End>; 2]>,
-    /// The ends given so far: the coordinates they came from, the side, and whether they moved.
-    given: HashSet<([u64; 2], bool, bool)>,
+    /// The ends given so far: the group, and whether they moved.
+    given: HashSet<(usize, bool)>,
 }
 
-impl<'a> Handles<'a> {
-    fn new(anchors: Vec<&'a Anchor>) -> Self {
-        let sides = |(i, a): (usize, &&'a Anchor)| [false, true].map(|out| extended(a, out).then(|| (end(a, out), (i, out))));
-        let index = PointIndex::new(anchors.iter().enumerate().flat_map(sides).flatten().collect());
-        let ends = vec![[None; 2]; anchors.len()];
-        Self { anchors, index, ends, given: HashSet::new() }
+impl Handles {
+    fn new(spots: Vec<Spot>) -> Self {
+        let groups = handle_groups(&spots);
+        let mut members = vec![vec![]; 2 * spots.len()];
+        for (i, (spot, groups)) in spots.iter().zip(&groups).enumerate() {
+            for out in [false, true].into_iter().filter(|out| spot.takes[usize::from(*out)]) {
+                members[groups[usize::from(out)]].push((i, out));
+            }
+        }
+        let ends = vec![[None; 2]; spots.len()];
+        Self { spots, groups, members, ends, given: HashSet::new() }
     }
 
     /// Where the handle `out` of anchor `i` goes.
@@ -222,18 +309,18 @@ impl<'a> Handles<'a> {
         *self.ends.get(i)?.get(usize::from(out))?
     }
 
-    /// Gives `new` to the handles that ended there and have no end yet, or one that did not move when `new` did. An
-    /// anchor with both its handles at one place takes it on the same side only. Returns the anchors that took it.
-    fn give(&mut self, new: End) -> Vec<usize> {
+    /// Gives `new`, the end of the handle `out` of anchor `i`, to the handles that move as one with it and have no end
+    /// yet, or one that did not move when `new` did. Returns the anchors that took it.
+    fn give(&mut self, (i, out): (usize, bool), new: End) -> Vec<usize> {
         let mut took = vec![];
-        // The handles of many anchors can end at one point, and only the first end from there changes any.
-        if !self.given.insert(([new.from.x.to_bits(), new.from.y.to_bits()], new.out, new.moved)) {
+        let Some(group) = self.groups.get(i).map(|groups| groups[usize::from(out)]) else { return took };
+        // A group can have many handles, and only the first end for it changes any.
+        if !self.given.insert((group, new.moved)) {
             return took;
         }
-        for &(i, out) in self.index.all_within(new.from, COINCIDENCE) {
-            let both = self.anchors.get(i).is_some_and(|a| a.h_in.distance(a.h_out) <= COINCIDENCE);
+        for &(i, out) in self.members.get(group).into_iter().flatten() {
             let Some(known) = self.ends.get_mut(i).and_then(|ends| ends.get_mut(usize::from(out))) else { continue };
-            if (!both || new.out == out) && known.is_none_or(|e| new.moved && !e.moved) {
+            if known.is_none_or(|e| new.moved && !e.moved) {
                 *known = Some(new);
                 took.push(i);
             }
@@ -242,26 +329,26 @@ impl<'a> Handles<'a> {
     }
 
     /// The end of the handle of the smooth anchor `i` that turns with its other one, whose end moved, when nothing
-    /// gives it one yet. `placed` is the anchor moved with the edit.
-    fn turned_end(&self, i: usize, mut placed: Anchor) -> Option<End> {
-        let a = self.anchors.get(i).filter(|a| a.kind == AnchorKind::Smooth)?;
+    /// gives it one yet, and whether that is the outgoing one. `placed` is the anchor moved with the edit.
+    fn turned_end(&self, i: usize, mut placed: Anchor) -> Option<(bool, End)> {
+        let a = self.spots.get(i).map(|spot| &spot.anchor).filter(|a| a.kind == AnchorKind::Smooth)?;
         [true, false].into_iter().find_map(|out| {
             let to = self.known(i, out).filter(|e| e.moved)?.to;
             if !extended(a, !out) || self.known(i, !out).is_some() {
                 return None;
             }
             placed.set_handle(out, to, false);
-            Some(End { from: end(a, !out), to: end(&placed, !out), out: !out, moved: true })
+            Some((!out, End { from: end(a, !out), to: end(&placed, !out), moved: true }))
         })
     }
 
     /// `now` with the ends that the handles of anchor `i` take, on the sides that `takes` allows. A handle that did
-    /// not move and is still shared keeps its coordinates.
+    /// not move and is as near the shared one as before keeps its coordinates.
     fn with_ends(&self, i: usize, now: Anchor, takes: impl Fn(bool) -> bool) -> Anchor {
         let mut a = now;
         for out in [true, false].into_iter().filter(|out| takes(*out)) {
-            let Some(e) = self.known(i, out) else { continue };
-            let keep = if e.moved { 0.0 } else { COINCIDENCE };
+            let Some((e, spot)) = self.known(i, out).zip(self.spots.get(i)) else { continue };
+            let keep = if e.moved { 0.0 } else { end(&spot.anchor, out).distance(e.from) + COINCIDENCE };
             if end(&now, out).distance(e.to) > keep {
                 if out { a.h_out = e.to } else { a.h_in = e.to }
             }
@@ -274,13 +361,14 @@ impl<'a> Handles<'a> {
 }
 
 /// The anchors of one place after the edit that made the changes `edited`: those, then `followers`. Two handles that
-/// ended at one place before still do, with the end that the edit placed or, for one it did not place, the end that the
+/// were one before ([`handle_groups`]) still are, with the end that the edit placed or, for one it did not place, the end that the
 /// first edited anchor gives them. A handle that the edit placed or mirrored stays there. A smooth anchor that takes the
 /// end of one handle turns its other one when `turns`, and the handles of others that ended with that one follow. An
 /// anchor whose handles are no longer in line becomes a corner.
-fn settle(edited: &[Change], followers: &[Anchor], between_edited: bool, turns: bool) -> Vec<Anchor> {
-    let Some(first) = edited.first() else { return followers.to_vec() };
-    let mut handles = Handles::new(edited.iter().map(|change| &change.before).chain(followers).collect());
+fn settle(edited: &[Change], followers: &[Spot], between_edited: bool, turns: bool) -> Vec<Anchor> {
+    let Some(first) = edited.first() else { return followers.iter().map(|spot| spot.anchor).collect() };
+    let before = edited.iter().map(|change| Spot { edges: change.edges, ..Spot::alone(change.before) });
+    let mut handles = Handles::new(before.chain(followers.iter().copied()).collect());
     for placed in [true, false] {
         for (i, change) in edited.iter().enumerate() {
             let Change { before, after, .. } = change;
@@ -290,7 +378,7 @@ fn settle(edited: &[Change], followers: &[Anchor], between_edited: bool, turns: 
                 let moved = (to - from - by).hypot() > craft_geom::EPS;
                 // The other handles of the first anchor stay, and hold those that end with them.
                 if placed || i == 0 || moved && handles.known(i, out).is_none() {
-                    handles.give(End { from, to, out, moved });
+                    handles.give((i, out), End { from, to, moved });
                 }
             }
         }
@@ -301,7 +389,7 @@ fn settle(edited: &[Change], followers: &[Anchor], between_edited: bool, turns: 
     };
     let followers: Vec<_> = followers
         .iter()
-        .map(|a| {
+        .map(|Spot { anchor: a, .. }| {
             let distance = |change: &Change| a.p.distance(change.before.p);
             let nearest = edited.iter().min_by(|a, b| distance(a).total_cmp(&distance(b))).unwrap_or(first);
             placed(a, nearest)
@@ -318,8 +406,8 @@ fn settle(edited: &[Change], followers: &[Anchor], between_edited: bool, turns: 
     // take its end are looked at again.
     let mut ready: BTreeSet<usize> = (0..turning.len()).filter(|_| turns).collect();
     while let Some(i) = ready.pop_first() {
-        if let Some(turned) = turning.get(i).copied().flatten().and_then(|now| handles.turned_end(i, now)) {
-            ready.extend(handles.give(turned));
+        if let Some((out, turned)) = turning.get(i).copied().flatten().and_then(|now| handles.turned_end(i, now)) {
+            ready.extend(handles.give((i, out), turned));
         }
     }
     let mut settled = vec![first.after];
@@ -335,7 +423,7 @@ fn settle(edited: &[Change], followers: &[Anchor], between_edited: bool, turns: 
 }
 
 /// Whether the handles of `a` point opposite ways along one line, or one has no length.
-fn in_line(a: &Anchor) -> bool {
+pub(super) fn in_line(a: &Anchor) -> bool {
     let (u, v) = (a.h_in - a.p, a.h_out - a.p);
     let longer = u.hypot().max(v.hypot());
     u.hypot().min(v.hypot()) <= COINCIDENCE || u.cross(v).abs() <= 2.0 * COINCIDENCE * longer && u.dot(v) < 0.0
@@ -356,7 +444,13 @@ mod tests {
 
     /// The change of `before` to `after` by an edit that placed the outgoing handle, or with `out` false the incoming one.
     fn change(before: Anchor, after: Anchor, out: bool) -> Change {
-        Change { before, after, sides: (!out, out), mirrored: false }
+        Change { before, edges: [None; 2], after, sides: (!out, out), mirrored: false }
+    }
+
+    /// [`super::settle`] for followers without segments.
+    fn settle(edited: &[Change], followers: &[Anchor], between_edited: bool, turns: bool) -> Vec<Anchor> {
+        let followers: Vec<_> = followers.iter().map(|a| Spot::alone(*a)).collect();
+        super::settle(edited, &followers, between_edited, turns)
     }
 
     /// Four shapes around the origin, whose edges leave it to the left, down, right and up.
@@ -454,10 +548,10 @@ mod tests {
         let id = |n| (vectorcraft_doc::NodeId(n), 0, 0);
         let at = |x, y| Anchor::corner(Point::new(x, y));
         let edited = [(1, 0.0, 1.0), (2, 0.0015, 2.0), (3, 0.003, 3.0)].map(|(n, x, y)| (id(n), change(at(x, 0.0), at(x, y), true)));
-        let found = places(edited.to_vec(), &[(id(4), at(0.003, 0.0))]);
+        let found = places(edited.to_vec(), &[(id(4), Spot::alone(at(0.003, 0.0)))]);
         let [place] = found.as_slice() else { panic!("expected one place") };
         let edited: Vec<_> = place.edited.iter().map(|(_, change)| *change).collect();
-        let followers: Vec<_> = place.followers.iter().map(|(_, a)| *a).collect();
+        let followers: Vec<_> = place.followers.iter().map(|(_, spot)| spot.anchor).collect();
         assert_eq!(settle(&edited, &followers, false, false), [at(0.0, 1.0), at(0.0015, 2.0), at(0.003, 3.0), at(0.003, 3.0)]);
     }
 
@@ -511,13 +605,44 @@ mod tests {
         assert_eq!(settled[1], after);
     }
 
+    /// The follower has both its handles at one place, and its incoming curve is the one that changes.
+    #[test]
+    fn a_shared_curve_decides_which_of_two_handles_at_one_place_follows() {
+        let curve = |x: f64, y: f64| CubicBez::new(Point::ORIGIN, Point::new(RIGHT[0], RIGHT[1]), Point::new(70.0, y), Point::new(x, y));
+        let (shared, other) = (curve(100.0, 0.0), curve(80.0, 60.0));
+        let a = anchor(O, LEFT, RIGHT, AnchorKind::Corner);
+        let mut after = a;
+        after.h_out = Point::new(0.0, 20.0);
+        let edited = Change { edges: [None, Some(shared)], ..change(a, after, true) };
+        let follower = Spot { edges: [Some(shared), Some(other)], ..Spot::alone(anchor(O, RIGHT, RIGHT, AnchorKind::Corner)) };
+        let settled = super::settle(&[edited], &[follower], true, true);
+        assert!(near(settled[1].h_in, [0.0, 20.0]) && near(settled[1].h_out, RIGHT), "{settled:?}");
+    }
+
+    /// A handle of the same curve that ended a little away takes the new end. One whose curve did not change stays there.
+    #[test]
+    fn a_handle_a_little_away_on_a_shared_curve_follows() {
+        let curve = |x: f64, y: f64| {
+            let side = x.signum();
+            CubicBez::new(Point::ORIGIN, Point::new(x, y), Point::new(70.0 * side, 20.0), Point::new(100.0 * side, 0.0))
+        };
+        let a = anchor(O, LEFT, RIGHT, AnchorKind::Corner);
+        let mut after = a;
+        after.h_out = Point::new(0.0, 20.0);
+        let edited = Change { edges: [Some(curve(-10.0, 0.0)), Some(curve(20.0, 0.0))], ..change(a, after, true) };
+        let b = anchor(O, [20.0, 1.0], [-10.0, 1.0], AnchorKind::Corner);
+        let follower = Spot { edges: [Some(curve(20.0, 1.0)), Some(curve(-10.0, 1.0))], ..Spot::alone(b) };
+        let settled = super::settle(&[edited], &[follower], true, true);
+        assert!(near(settled[1].h_in, [0.0, 20.0]) && near(settled[1].h_out, [-10.0, 1.0]), "{settled:?}");
+    }
+
     #[test]
     fn anchors_are_grouped_by_place_with_the_first_edited_one_leading() {
         let id = |n: u64| (vectorcraft_doc::NodeId(n), 0, 0);
         let at = |x: f64| Anchor::corner(Point::new(x, 0.0));
         let edited = [(1, 5.0), (2, 0.0), (3, 4.999)].map(|(n, x)| (id(n), change(at(x), at(x), true))).to_vec();
         // The follower at 5.0015 is within the tolerance of the first edited anchor only.
-        let found = places(edited, &[(id(4), at(5.0015)), (id(5), at(0.0)), (id(6), at(2.0))]);
+        let found = places(edited, &[(4, 5.0015), (5, 0.0), (6, 2.0)].map(|(n, x)| (id(n), Spot::alone(at(x)))));
         let ids: Vec<(Vec<u64>, Vec<u64>)> = found
             .iter()
             .map(|p| (p.edited.iter().map(|((id, ..), ..)| id.0).collect(), p.followers.iter().map(|((id, ..), _)| id.0).collect()))

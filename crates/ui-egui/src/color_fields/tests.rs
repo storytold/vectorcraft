@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use craft::behavior::{Mixed, PointerButton};
 use craft::keymap::Mods;
+use craft::theme::variant::Tone;
 use craft::ui::contract::Role;
 use craft::ui::runtime::windows::{Released, WindowHost};
 use egui::{Key, Modifiers, UiBuilder, pos2, vec2};
@@ -9,6 +10,7 @@ use vectorcraft_doc::{CharStyle, FillLayer, NodeId, StrokeLayer, TextRun};
 use vectorcraft_engine::Session;
 
 use super::*;
+use crate::panels::find_replace_art::ConditionKind;
 use crate::panels::swatch_strip;
 use crate::tests::panel_harness::Panel;
 
@@ -385,7 +387,7 @@ fn a_dropped_swatch_sets_the_color_it_lands_on() {
     assert_eq!(active(&panel.app()), None);
 
     panel.click("Pick Find Color");
-    let replace = panel.rect_role("Replace:", Role::TEXT_INPUT).center();
+    let replace = panel.rect("Pick Replace Color").center();
     let ink = swatch_at(&panel, SWATCHES, "Ink");
     panel.drag_between(ink, replace, Modifiers::NONE);
     assert_eq!(texts(&panel), ("cmyk 0 40 80 0".to_owned(), "Ink".to_owned()));
@@ -533,7 +535,7 @@ fn without_an_active_field_the_strip_paints() {
 fn a_focused_chip_fills_the_active_field() {
     let mut panel = window(app());
     let before = art(&panel);
-    panel.click_role("Replace:", Role::TEXT_INPUT);
+    panel.click("Pick Replace Color");
     assert_eq!(active(&panel.app()), Some(REPLACE));
     // The strip comes before the Swatches panel, so this is its chip.
     panel.focus("Ink");
@@ -574,6 +576,66 @@ fn swap_exchanges_the_colors() {
     assert_eq!(texts(&panel), (String::new(), "Ink".to_owned()));
     assert_eq!(params(&panel)["replaceColor"], json!({"swatch": "Ink"}));
     assert_eq!(params(&panel)["anyColor"], Value::Null);
+}
+
+/// The notice of a color that was set names the color of that side as it is now, and goes when the side is empty or its
+/// condition is gone or of another kind.
+#[test]
+fn the_notice_of_a_color_follows_the_color() {
+    let mut panel = window(app());
+    panel.click("Pick Replace Color");
+    click_swatch(&mut panel, STRIP, "Warm");
+    panel.click("Pick Find Color");
+    click_swatch(&mut panel, STRIP, "Ink");
+    panel.frame();
+    assert!(panel.is_live("Find: Ink"));
+
+    panel.click("Swap Find and Replace Colors");
+    panel.frame();
+    assert!(!panel.is_live("Find: Ink"));
+    assert!(panel.is_live("Find: cmyk 0 40 80 0"));
+    panel.click("Clear Find Color");
+    panel.frame();
+    assert!(!panel.is_live("Find: cmyk 0 40 80 0"));
+
+    panel.click("Pick Replace Color");
+    click_swatch(&mut panel, STRIP, "Ink");
+    panel.app().run("swatch.edit", json!({"name": "Ink", "newName": "Deep"})).unwrap();
+    panel.frame();
+    assert!(panel.is_live("Replace: Deep"));
+    for (kind, shown) in [(ConditionKind::Name, false), (ConditionKind::Color, true)] {
+        panel.app().ui.find_replace_art_panel.conditions[0].kind = kind;
+        panel.frame();
+        assert_eq!(panel.is_live("Replace: Deep"), shown, "{kind:?}");
+    }
+    panel.click("Remove Condition");
+    panel.frame();
+    assert!(!panel.is_live("Replace: Deep"));
+}
+
+/// The notice of a color names a swatch exactly, with the spaces around its name.
+#[test]
+fn the_notice_of_a_color_keeps_the_spaces_of_a_swatch_name() {
+    let mut app = app();
+    let document = app.session.active().unwrap().uid;
+    let picked = PickedSwatch { document, name: " Ink ".to_owned(), tint: None };
+    let paint = Paint::Solid { color: Color::rgb(0.0, 1.0, 0.0), swatch: Some(" Ink ".to_owned()), tint: 1.0 };
+    find_replace_art::set_color(&mut app, 1, false, ColorPick { paint, swatch: Some(picked) });
+    assert_eq!(app.ui.find_replace_art_panel.notice().map(|(_, text)| text).as_deref(), Some("Find:  Ink "));
+}
+
+/// The error of a Replace that fails takes the place of the notice of a color.
+#[test]
+fn a_failed_replace_takes_the_place_of_the_color_notice() {
+    let mut panel = window(app());
+    panel.click("Pick Find Color");
+    click_swatch(&mut panel, STRIP, "Ink");
+    panel.app().ui.find_replace_art_panel.conditions[0].replace_color = "no color".into();
+    panel.click_role("Replace", Role::BUTTON);
+    panel.frame();
+    assert!(!panel.is_live("Find: Ink"));
+    let notice = panel.app().ui.find_replace_art_panel.notice();
+    assert_eq!(notice.map(|(tone, _)| tone), Some(Tone::Bad));
 }
 
 /// A renamed swatch keeps its pick, a deleted one leaves its color, and typing replaces the pick.
@@ -716,23 +778,66 @@ fn from_selection_keeps_a_swatch_link_and_tint() {
 }
 
 /// Find and Replace stand beside each other at the width of a docked panel and one under the other in a narrow one. Each
-/// chip stays on the line of its text field.
+/// chip stays on the line of its eyedropper, and no hex/text input fields are shown.
 #[test]
 fn the_colors_stand_beside_each_other_where_there_is_room() {
-    for (width, beside) in [(300.0, true), (200.0, false)] {
+    for (width, beside) in [(300.0, true), (120.0, false)] {
         let mut panel = Panel::showing(app(), find_replace_art::show);
         panel.room(vec2(width, 600.0));
         (0..4).for_each(|_| panel.frame());
+        assert!(!panel.shows_role("Find:", Role::TEXT_INPUT));
+        assert!(!panel.shows_role("Replace:", Role::TEXT_INPUT));
         let chip = |name: &str| panel.rects(name)[0];
         let (find, replace) = (chip("Pick Find Color"), chip("Pick Replace Color"));
         assert_eq!((find.center().y - replace.center().y).abs() < 1.0, beside, "{width}: {find} {replace}");
-        for (chip, field) in [(find, "Find:"), (replace, "Replace:")] {
-            let rects = panel.rects(field);
-            assert!(!rects.is_empty(), "{field}");
-            let on_line = rects.into_iter().any(|text| (text.center().y - chip.center().y).abs() < 1.0);
-            assert!(on_line, "{width}: {field}");
+        for (chip, dropper) in [(find, "Take the Find color from the art"), (replace, "Take the Replace color from the art")] {
+            let rects = panel.rects(dropper);
+            assert!(!rects.is_empty(), "{dropper}");
+            let on_line = rects.into_iter().any(|r| (r.center().y - chip.center().y).abs() < 1.0);
+            assert!(on_line, "{width}: {dropper}");
         }
     }
+}
+
+#[test]
+fn clear_removes_only_the_cleared_sides_color_param() {
+    let mut a = app();
+    let st = a.session.doc().unwrap();
+    let ink = ColorPick::swatch(st.uid, &st.doc, "Ink", None).unwrap();
+    let other = ColorPick::color(vectorcraft_color::Color::rgb(0.0, 1.0, 0.0));
+    find_replace_art::set_color(&mut a, 1, false, ink);
+    find_replace_art::set_color(&mut a, 1, true, other);
+    let mut panel = window(a);
+    assert!(params(&panel).get("anyColor").is_some());
+    assert!(params(&panel).get("replaceColor").is_some());
+
+    panel.click("Clear Find Color");
+    assert_eq!(texts(&panel).0, "");
+    assert_eq!(texts(&panel).1, "#00ff00");
+    assert!(params(&panel).get("anyColor").is_none(), "clearing Find omits its color param");
+    assert!(params(&panel).get("replaceColor").is_some(), "Replace color stays");
+
+    panel.click("Clear Replace Color");
+    assert_eq!(texts(&panel), (String::new(), String::new()));
+    assert!(params(&panel).get("replaceColor").is_none(), "clearing Replace omits its color param");
+    assert!(params(&panel).get("colorTarget").is_none(), "clearing Replace omits colorTarget");
+}
+
+#[test]
+fn chip_exposes_empty_none_and_linked_swatch_values() {
+    let empty = window(app());
+    assert_eq!(empty.value("Pick Find Color").as_deref(), Some("Empty"));
+    assert_eq!(empty.value("Pick Replace Color").as_deref(), Some("Empty"));
+
+    let mut a = app();
+    let st = a.session.doc().unwrap();
+    let ink = ColorPick::swatch(st.uid, &st.doc, "Ink", None).unwrap();
+    find_replace_art::set_color(&mut a, 1, false, ColorPick::none());
+    find_replace_art::set_color(&mut a, 1, true, ink);
+    let panel = window(a);
+    assert_eq!(panel.value("Pick Find Color").as_deref(), Some("None"));
+    assert_eq!(panel.description("Pick Find Color").as_deref(), Some("none"));
+    assert_eq!(panel.description("Pick Replace Color").as_deref(), Some("Ink"));
 }
 
 #[test]

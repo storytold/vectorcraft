@@ -38,7 +38,8 @@ pub(super) struct CharSheets {
 
 impl Default for CharSheets {
     fn default() -> Self {
-        Self { sheets: normal(normal_attributes(), false), own_normal: false, normal: CharStyle::default(), given: vec![], weights: vec![] }
+        let (sheets, normal) = (normal(normal_attributes(), false), CharStyle::default());
+        Self { sheets, own_normal: false, normal, given: vec![], weights: vec![] }
     }
 }
 
@@ -54,6 +55,20 @@ impl CharSheets {
         !self.given.is_empty()
     }
 
+    fn given(&self, paragraph: usize, key: u32) -> Option<&V> {
+        value(self.given.get(paragraph)?, key)
+    }
+
+    fn inherited(&self, place: Option<usize>, paragraph: usize, key: u32) -> Option<&V> {
+        place.and_then(|at| self.sheets.own(at, key)).or_else(|| self.given(paragraph, key)).or_else(|| self.sheets.normal_value(key))
+    }
+
+    /// A run inherits a stroke when its character style, paragraph style, or Normal turns it on.
+    /// The first sheet that sets the attribute determines whether the stroke is on.
+    pub(super) fn inherits_stroke(&self, place: Option<usize>, paragraph: usize) -> bool {
+        matches!(self.inherited(place, paragraph, 57), Some(V::Bool(true)))
+    }
+
     /// The sheet a run in the style named `style` names in a paragraph whose sheet is at `paragraph`,
     /// and those of its attributes `features` the run keeps. The run has the attributes its style
     /// sets, then those its paragraph's style gives, then Normal's, and it keeps the ones that differ.
@@ -65,8 +80,8 @@ impl CharSheets {
         let place = self.sheets.place(style);
         let at = place.unwrap_or(0);
         let V::Dict(mut d) = features else { return (features, at) };
-        let given = |key: u32| value(self.given.get(paragraph)?, key);
-        let has = |key: u32| place.and_then(|at| self.sheets.own(at, key)).or_else(|| given(key)).or_else(|| self.sheets.normal_value(key));
+        let given = |key: u32| self.given(paragraph, key);
+        let has = |key: u32| self.inherited(place, paragraph, key);
         d.extend(unset(&d).into_iter().filter(|(k, v)| has(*k).is_some_and(|h| !same(h, v))));
         let mut own_weight = None;
         if !matches!(value(&d, 57), Some(V::Bool(true))) {
@@ -122,8 +137,14 @@ impl TextDoc {
         let given = normals.next();
         let base = CharStyle::default();
         let fonts = self.fonts.len();
-        let (mut style, mut own, mut held) =
-            given.map_or((base.clone(), vec![], true), |d| self.char_defined(&base, &d.attrs, scales.scale(&d.name)));
+        let (mut style, mut own, mut held) = given.map_or((base.clone(), vec![], true), |d| {
+            let mut attrs = d.attrs.clone();
+            // Normal's sheet always has a weight, so a stroke without one takes the weight type has.
+            if attrs.contains_key("stroke") {
+                attrs.entry("stroke_width").or_insert_with(|| json!(base.stroke_width));
+            }
+            self.char_defined(&base, &attrs, scales.scale(&d.name))
+        });
         // Every Normal sheet has Standard Vertical Roman Alignment, where new type starts
         // ([`TextDoc::normal_char`]): the reader doesn't take it as the style's own.
         held &= !style.standard_vertical_roman;
@@ -178,9 +199,7 @@ impl TextDoc {
                 let room = self.style_room(&dict(vec![characters()]), fonts);
                 // A font record sets both the family and the style, so one given alone also sets the inherited other.
                 let fixes_font = d.char_attrs.contains_key("font_style") != d.char_attrs.contains_key("font_family");
-                // A stroke is written with its weight, so one given without a weight also sets the inherited weight.
-                let fixes_weight = value(&set, 63).is_some() && !d.char_attrs.contains_key("stroke_width");
-                lost |= !held || !room || fixes_font || fixes_weight;
+                lost |= !held || !room || fixes_font;
                 if room && !set.is_empty() {
                     self.para_sheets.0.give(at, characters());
                     own = set;
@@ -254,7 +273,8 @@ impl TextDoc {
         };
         let paints = [color(&style.fill), color(&style.stroke)];
         // Without a stroke, its attributes draw nothing, but the style gives them to type it doesn't
-        // take the stroke from. A weight beside a stroke turned off says nothing: files give 0.
+        // take the stroke from. Beside a stroke turned off only the weight 0 is written: the reader
+        // takes any other for 0.
         let beside_none = style.stroke.is_none() && attrs.contains_key("stroke");
         if style.stroke.is_none() && !beside_none && !(0.0..MAX_WEIGHT).contains(&(style.stroke_width / scale)) {
             // One the reader takes for another weight.
@@ -302,7 +322,7 @@ impl TextDoc {
         kept.font_axes = style.font_axes.clone();
         let V::Dict(mut own) = self.char_features(&kept, false, scale) else { return (kept, vec![], false) };
         own.extend(unset(&own));
-        own.retain(|(k, _)| sets(&attrs, *k) && (*k != 63 || !beside_none));
+        own.retain(|(k, _)| sets(&attrs, *k) && (*k != 63 || !beside_none || style.stroke_width == 0.0));
         own.sort_by_key(|(k, _)| *k);
         (kept, own, held)
     }
@@ -392,8 +412,9 @@ fn normal_attributes() -> Attributes {
 /// The attributes that make up a style's font.
 const FONT: [&str; 5] = ["font_family", "font_style", "font_version", "font_postscript", "fontAxes"];
 
-/// The reader takes a stroke weight this wide, or wider, in units of the text document as 1.
-const MAX_WEIGHT: f64 = 1e4;
+/// The reader takes a stroke weight of 10,000 or more, in units of the text document, as 1. One this
+/// wide is written as that, to eight decimals.
+pub(super) const MAX_WEIGHT: f64 = 1e4 - 5e-9;
 
 /// Does a style that sets the attributes `attrs` write the text document's attribute `key`? Only
 /// those the reader's catalog takes from a sheet are written: type in the style writes the others
@@ -423,7 +444,7 @@ fn sets(attrs: &Map<String, Value>, key: u32) -> bool {
         60 => &["overprint_stroke"],
         61 => &["stroke_cap"],
         62 => &["stroke_join"],
-        63 => &["stroke", "stroke_width"],
+        63 => &["stroke_width"],
         64 => &["stroke_miter_limit"],
         _ => return false,
     };

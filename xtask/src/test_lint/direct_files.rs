@@ -81,8 +81,7 @@ type Direct<'a> = (&'a str, &'a [(&'a str, usize)], &'a str);
 /// The calls that need no check. Lower a number when a call goes, and take a function off when its last
 /// call does.
 const DIRECT: &[Direct<'_>] = &[
-    ("crates/engine/src/cmd/arrowheads.rs", &[("edit", 1), ("read", 1), ("same_file", 1)], "the arrowheads file in the app's own folder"),
-    ("crates/engine/src/cmd/bevels.rs", &[("edit", 1)], "makes the app's own folder of the bevels file"),
+    ("crates/engine/src/cmd/arrowheads.rs", &[("read", 1), ("same_file", 1)], "the arrowheads file in the app's own folder"),
     (
         "crates/engine/src/cmd/fileinfo.rs",
         &[("save_template", 1), ("template_bytes", 2), ("template_files", 1)],
@@ -101,11 +100,12 @@ const DIRECT: &[Direct<'_>] = &[
         &[
             ("check", 3),
             ("file_identity", 2),
-            ("listed_entry", 1),
             ("listed_name", 2),
             ("name_in_folder", 2),
+            ("named_entry", 1),
             ("of", 1),
             ("open_font_source", 1),
+            ("same_entry", 1),
             ("same_file", 6),
             ("same_folder", 1),
         ],
@@ -128,7 +128,7 @@ const DIRECT: &[Direct<'_>] = &[
     ("crates/engine/src/cmd/fontfiles.rs", &[("worth_reading", 1)], "a file that a search found in a folder it checked"),
     (
         "crates/engine/src/cmd/library.rs",
-        &[("changed_in_file", 1), ("file_exists", 1), ("library_entries", 1), ("library_paths", 1), ("links_to", 2), ("remove_file", 1)],
+        &[("file_exists", 1), ("library_entries", 1), ("library_paths", 1), ("links_to", 2), ("remove_file", 1)],
         "the libraries in the app's own folder",
     ),
     ("crates/engine/src/cmd/linkfiles.rs", &[("items_until", 2)], "a file that a search found in a folder it checked"),
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn the_lists_apply_only_to_the_repository_that_has_them() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let root = crate::root();
         assert!(root.join(LIST).is_file(), "the check does nothing when {LIST} is another file");
         assert_eq!(check(&root, &[]), Ok(()));
         assert!(check(&root, &[LIST.to_owned()]).is_err_and(|told| told.contains("`OWN_FILES`")), "no listed file is among the files");

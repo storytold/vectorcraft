@@ -2944,6 +2944,12 @@ digits	Malayalam	Malajálamské
 	Stroke When Editable	Tah, je-li upravitelný
 	The document has no colour swatches.	Dokument nemá ve vzorníku žádné barvy.
 	Style Name:	Název stylu:
+page-box	Art	Kresba
+page-box	Bleed	Spadávka
+page-box	Bounding Box	Ohraničovací rámeček
+page-box	Crop	Oříznutí
+page-box	Media	Médium
+page-box	Trim	Čistý formát
 	Crop To	Oříznout na
 	e.g. 1-3, 5	např. 1-3, 5
 	First Page	První stránka
@@ -10018,7 +10024,7 @@ breakText	Glyphs	Glyfy
 @msg	give a pattern name or select an object painted with a pattern	zadejte název vzorku nebo vyberte objekt vybarvený vzorkem
 @msg	give at least one of clip, invert, disabled, linked	zadejte alespoň jedno z clip, invert, disabled, linked
 @msg	give color, none, swatch or gradient	zadejte color, none, swatch nebo gradient
-@msg	give color, none, swatch, gradient or opacity	zadejte color, none, swatch, gradient nebo opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	zadejte color, none, swatch, gradient, pattern nebo opacity
 @msg	give dataBase64	zadejte dataBase64
 @msg	give either at (a click) or area (a path drawn around the overlaps)	zadejte buď at (kliknutí), nebo area (cestu nakreslenou kolem překryvů)
 @msg	give exactly one of `at`, `rect` and `points`	zadejte právě jedno z `at`, `rect` a `points`

@@ -85,7 +85,7 @@ pub(crate) use invoke::{graph_dialog, snapping_options_opener, story_start};
 #[cfg(test)]
 pub(crate) use labels::effect_item_label;
 pub use labels::{CONTEXT_LABELS, DYNAMIC_LABELS, display_label, dynamic_label, item_shortcut, menu_strings};
-pub(crate) use labels::{action_state, actions, flip_state, shows_a_name};
+pub(crate) use labels::{action_state, actions, all_item_shortcuts, flip_state, shows_a_name};
 pub(crate) use labels::{holds_plugin_commands, item_shortcut_in, listed_shortcut_in, lists_plugin};
 pub(crate) use model::{MAC_LABELS, home_key, home_showing};
 pub(crate) use run::{check_call, check_request_path, normalize_panel, only_params, opt_bool, opt_index, opt_number, opt_text};
@@ -94,11 +94,11 @@ pub use run::{check_params, run_ui_command};
 use slots::RECENT_FONT_IDS;
 #[cfg(test)]
 pub(crate) use state::WHY_OFF_ASKED;
-pub use state::{checked, enabled, plugin_revision, shortcut_of, shown_state};
 pub(crate) use state::{
-    command_shortcuts, control_enabled, covered_document, hidden_by_home, home_covers_document, reveal_changed, reveal_covered_changes,
-    shown_document, shown_state_with, toggle_on, why_off,
+    all_shortcuts_of, command_chords, command_shortcuts, control_enabled, covered_document, hidden_by_home, home_covers_document, reveal_changed,
+    reveal_covered_changes, shown_document, shown_state_with, toggle_on, why_off,
 };
+pub use state::{checked, enabled, plugin_revision, shortcut_of, shown_state};
 pub(crate) use submenus::PATH_EFFECTS;
 pub(crate) use tree::menu_tree_with_panels;
 pub use tree::{Listed, menu_tree, menu_tree_named};

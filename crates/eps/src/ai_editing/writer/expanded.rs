@@ -11,11 +11,12 @@ use std::sync::Arc;
 use craft_geom::{Affine, Vec2};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, NineSliceMap, Node, NodeId, NodeKind, Symbol, charge_symbol_art};
-use vectorcraft_effects::{BakedCopies, with_copied_anchor_limit};
+use vectorcraft_effects::{BakedCopies, noting_incomplete_effects_as_drawn, with_copied_anchor_limit};
 
+use super::blends::symbols_shown;
 use super::copies::copied_anchor_limit;
 use super::styles::{StyledMap, bakes_members, candidate, change_id, inline_type, is_type, members, styled_in, with_live_type, with_objects};
-use super::{MAX_NEST, OBJECT_LIMIT, SYMBOL_LIMIT, SYMBOL_SIZE_EFFECTS, SYMBOL_SLICE_EFFECTS, Writer, symbols};
+use super::{INCOMPLETE_EFFECTS, MAX_NEST, SYMBOL_LIMIT, SYMBOL_SIZE_EFFECTS, SYMBOL_SLICE_EFFECTS, Writer, symbols};
 use crate::ai_editing::bake_art_keeping_hidden;
 
 /// The type that [`type_back`] put back that may be written with an art style, as it is before baking:
@@ -27,16 +28,17 @@ pub(in crate::ai_editing) type ExpandedType = HashMap<NodeId, StyledMap>;
 /// as the instance places it, in its adjusted colors, and as baking leaves it there. It gets an id
 /// of its own. Threaded type, type in perspective, type with inline graphics and clipping paths stay
 /// outlines, and so does type whose Transforms' copies don't fit in the room that `copies`, those of
-/// `baked`, leave.
-pub(in crate::ai_editing) fn type_back(doc: &Document, baked: &mut Document, copies: BakedCopies) -> ExpandedType {
+/// `baked`, leave. Returns the type that may be written with an art style and whether baking the
+/// type put back left an effect incomplete.
+pub(in crate::ai_editing) fn type_back(doc: &Document, baked: &mut Document, copies: BakedCopies) -> (ExpandedType, bool) {
     let mut out = ExpandedType::new();
     let mut found = HashMap::new();
     doc.layers.iter().for_each(|l| find_moved(l, &mut found));
     if found.values().all(Option::is_none) {
-        return out;
+        return (out, false);
     }
     let threaded = doc.text_threads.iter().flatten().copied().collect();
-    let mut placing = Placing { doc, threaded, room: copied_anchor_limit().saturating_sub(copies.anchors) };
+    let mut placing = Placing { doc, threaded, room: copied_anchor_limit().saturating_sub(copies.anchors), incomplete: false };
     let mut layers = std::mem::take(&mut baked.layers);
     for layer in &mut layers {
         let changed = with_objects(layer, &mut |n| {
@@ -50,22 +52,34 @@ pub(in crate::ai_editing) fn type_back(doc: &Document, baked: &mut Document, cop
         }
     }
     baked.layers = layers;
-    out
+    (out, placing.incomplete)
 }
 
 /// Does baking `doc` make outlines of type in the art of a symbol instance that it expands for the
-/// instance's own effects or perspective? `baked` includes the type that [`type_back`] restores,
-/// and `put_back` tracks that type.
+/// instance's own effects or perspective, or for the effects of an object around it? `baked` includes the
+/// type that [`type_back`] restores, and `put_back` tracks that type.
 pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Document, put_back: &ExpandedType) -> bool {
     let mut types = ShownType::new(doc);
     let mut loses_type = |before: &[Arc<Node>], after: &[Arc<Node>], put_back: Option<&ExpandedType>| {
         // Instances with one id in this tree show at least the least of their counts.
         let mut shown: HashMap<NodeId, usize> = HashMap::new();
+        // The instances inside an object with a color adjustment, which each of them takes.
+        let mut adjusted: HashSet<NodeId> = HashSet::new();
+        // The shown instances inside a group or layer whose geometry effects reshape their art.
+        let mut reshaped: HashSet<NodeId> = HashSet::new();
         for root in before {
+            if root.visible {
+                note_reshaped_instances(root, false, &mut reshaped);
+            }
             vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                if n.children().is_some() && !adjusted.contains(&n.id) && vectorcraft_effects::has_adjustment(n) {
+                    n.walk(&mut |c| {
+                        adjusted.insert(c.id);
+                    });
+                }
                 if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                     && n.id != NodeId(0)
-                    && vectorcraft_effects::needs_bake(n)
+                    && (adjusted.contains(&n.id) || reshaped.contains(&n.id) || vectorcraft_effects::needs_bake(n))
                 {
                     let count = types.in_symbol(symbol, 0);
                     shown.entry(n.id).and_modify(|c| *c = count.min(*c)).or_insert(count);
@@ -77,13 +91,17 @@ pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Docu
         let mut retained: HashMap<NodeId, usize> = HashMap::new();
         for root in after.iter().take_while(|_| !shown.is_empty()) {
             vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
-                if !matches!(n.kind, NodeKind::SymbolInstance { .. }) && shown.contains_key(&n.id) {
+                if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                    reshaped.remove(&n.id);
+                } else if shown.contains_key(&n.id) {
                     let count = types.of(n, put_back.and_then(|types| types.get(&n.id)), 0, false);
                     retained.entry(n.id).and_modify(|c| *c = count.max(*c)).or_insert(count);
                 }
             });
         }
-        shown.into_iter().any(|(id, count)| retained.get(&id).is_some_and(|&kept| kept < count))
+        // The art of a reshaped instance can have ids of its own: without its id in the baked art, its type
+        // is outlines.
+        shown.into_iter().any(|(id, count)| retained.get(&id).map_or(reshaped.contains(&id), |&kept| kept < count))
     };
     loses_type(&doc.layers, &baked.layers, Some(put_back))
         || doc
@@ -92,6 +110,17 @@ pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Docu
             .zip(&baked.symbols)
             .any(|(before, after)| before.name == after.name && loses_type(std::slice::from_ref(&before.art), std::slice::from_ref(&after.art), None))
         || doc.patterns.iter().zip(&baked.patterns).any(|(before, after)| before.name == after.name && loses_type(&before.art, &after.art, None))
+}
+
+/// Add to `out` the symbol instances that `n`, a shown object, shows inside a group or layer whose geometry
+/// effects reshape their art ([`vectorcraft_effects::reaches_instances`]). `inside`: `n` is in such a one.
+fn note_reshaped_instances(n: &Node, inside: bool, out: &mut HashSet<NodeId>) {
+    if inside && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        out.insert(n.id);
+    }
+    let inside = inside || vectorcraft_effects::reaches_instances(&n.appearance.effects);
+    let members = n.children_over_clipping_path().skip(usize::from(n.clips())).filter(|c| c.visible);
+    members.for_each(|c| note_reshaped_instances(c, inside, out));
 }
 
 /// Counts the objects of type with visible characters that art shows.
@@ -215,11 +244,12 @@ fn bakes_more_than_type(n: &Node) -> bool {
 /// has placed the art, by how the instance changes what they give.
 #[derive(Default)]
 pub(in crate::ai_editing) struct ShapedSymbols {
-    /// Those with an effect that has a length of its own, such as Offset Path: only an instance that
-    /// moves the art leaves its result as it is.
+    /// Those with an effect that has a length of its own, such as Offset Path, and those that show one of
+    /// them at any depth, but for those only in [`Self::kept`]: only an instance that moves the art leaves
+    /// its result as it is.
     pub(super) sized: HashSet<String>,
     /// Those with another one, such as a Warp, which follows the art's box but not a turn, a mirror or
-    /// a stretch of it, and those that show one of these or of [`Self::sized`] at any depth.
+    /// a stretch of it, and those that show one of these at any depth and none of [`Self::sized`].
     pub(super) upright: HashSet<String>,
     /// Those with one of either kind in an opacity mask, or whose art can't be baked on its own
     /// ([`bakes_apart`]), and those that show one of them at any depth.
@@ -234,7 +264,7 @@ impl ShapedSymbols {
         let mut shown_by: HashMap<&str, Vec<&str>> = HashMap::new();
         for s in &doc.symbols {
             walk_drawn(&s.art, true, false, true, &mut |n, _| {
-                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                for symbol in symbols_shown(n) {
                     shown_by.entry(symbol).or_default().push(&s.name);
                 }
             });
@@ -259,33 +289,27 @@ impl ShapedSymbols {
             };
             into.insert(s.name.clone());
         }
-        let mut todo: Vec<&str> =
-            doc.symbols.iter().map(|s| s.name.as_str()).filter(|s| found.sized.contains(*s) || found.upright.contains(*s)).collect();
-        let mut seen = HashSet::new();
-        while let Some(name) = todo.pop() {
-            for holder in shown_by.get(name).into_iter().flatten() {
-                if !seen.insert(*holder) {
-                    continue;
-                }
-                // Those that show one that is kept show the shaped art in it as well.
-                todo.push(holder);
-                if found.sized.contains(*holder) || found.kept.contains(*holder) || found.upright.contains(*holder) {
-                    continue;
-                }
-                let apart = doc.symbols.iter().find(|s| s.name == *holder).is_some_and(|s| bakes_apart(&s.art, doc));
-                let into = if apart { &mut found.upright } else { &mut found.kept };
-                into.insert((*holder).to_string());
+        // Baking can make art of an instance in a symbol, as for a Warp or a Pathfinder effect on or around it,
+        // with the lengths of its symbol's effects in it, so a symbol that shows one with lengths has them too.
+        // Those that show one that is kept show the shaped art in it as well.
+        let (with_lengths, shaped) = (showing(&shown_by, &found.sized), showing(&shown_by, &found.upright));
+        for s in doc.symbols.iter().filter(|s| with_lengths.contains(s.name.as_str()) || shaped.contains(s.name.as_str())) {
+            let known = found.sized.contains(&s.name) || found.upright.contains(&s.name);
+            if found.kept.contains(&s.name) {
+                continue;
+            }
+            if !known && !bakes_apart(&s.art, doc) {
+                found.kept.insert(s.name.clone());
+            } else if with_lengths.contains(s.name.as_str()) {
+                found.upright.remove(&s.name);
+                found.sized.insert(s.name.clone());
+            } else if !known {
+                found.upright.insert(s.name.clone());
             }
         }
         // An instance of a symbol that shows one of those kept as they are scales it as well.
-        let mut todo: Vec<String> = found.kept.iter().cloned().collect();
-        while let Some(name) = todo.pop() {
-            for holder in shown_by.get(name.as_str()).into_iter().flatten() {
-                if found.kept.insert((*holder).to_string()) {
-                    todo.push((*holder).to_string());
-                }
-            }
-        }
+        let holders = showing(&shown_by, &found.kept);
+        found.kept.extend(holders.into_iter().map(str::to_owned));
         found
     }
 
@@ -298,6 +322,18 @@ impl ShapedSymbols {
     pub(in crate::ai_editing) fn bakeable(&self) -> impl Iterator<Item = &String> {
         self.sized.iter().chain(&self.upright)
     }
+}
+
+/// The symbols that show one of `shown` at any depth. `shown_by` holds the symbols whose art shows each
+/// symbol ([`symbols_shown`]).
+fn showing<'a>(shown_by: &HashMap<&'a str, Vec<&'a str>>, shown: &HashSet<String>) -> HashSet<&'a str> {
+    let holders = |name: &str| shown_by.get(name).into_iter().flatten().copied();
+    let mut found: HashSet<&'a str> = shown.iter().flat_map(|name| holders(name)).collect();
+    let mut todo: Vec<&'a str> = found.iter().copied().collect();
+    while let Some(name) = todo.pop() {
+        todo.extend(holders(name).filter(|holder| found.insert(*holder)));
+    }
+    found
 }
 
 /// Does `xf` scale evenly, without a turn or a mirror?
@@ -353,7 +389,10 @@ fn shaping_effects(n: &Node) -> (bool, bool) {
     // A Transform's bounds take in what a shadow or another raster effect before it paints.
     let moves = |e: &Effect| e.id == "distort.transform";
     let past_art = effects().any(moves) && effects().any(|e| vectorcraft_effects::is_raster(&e.id) || !e.params["_rasterEffects"].is_null());
-    let sized = own_size || solid || past_art || effects().filter(geometry).any(has_length);
+    // Trap adds strips of its own thickness to the members of a group or layer. The other Pathfinder effects
+    // give the same shapes at any size and direction, but for their precision.
+    let traps = vectorcraft_effects::has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && e.id == vectorcraft_effects::TRAP);
+    let sized = own_size || solid || past_art || traps || effects().filter(geometry).any(has_length);
     (sized || effects().any(|e| geometry(&e)), sized)
 }
 
@@ -626,20 +665,26 @@ impl<'a> Writer<'a> {
 
     /// `art` baked with live and mounted symbols, keeping hidden members.
     /// Returns `None` when baking doesn't change the art. If baking leaves out copies at the anchor
-    /// limit, the whole room counts as made and the writer warns.
+    /// limit, the whole room counts as made and the writer warns. Blend steps that were made and then
+    /// dropped for the copies in their keys count as made too ([`BakedCopies::steps_refused`]). It warns too
+    /// when an effect could not be applied in full.
     fn baked_with_symbols(&mut self, art: &Arc<Node>) -> Option<Arc<Node>> {
         let room = self.copied_anchor_room().min(self.made_room());
         let mut live_symbols = self.live_symbols.take().unwrap_or_else(|| self.symbols_for_baking());
         let doc = self.scratch_doc();
         let group = Arc::new(Node::group(NodeId(0), vec![art.clone()]));
         std::mem::swap(&mut doc.symbols, &mut live_symbols);
-        let (baked, copies) = with_copied_anchor_limit(room, || bake_art_keeping_hidden(doc, &group, MAX_NEST));
+        let bake = || with_copied_anchor_limit(room, || bake_art_keeping_hidden(doc, &group, MAX_NEST));
+        let ((baked, copies), incomplete) = noting_incomplete_effects_as_drawn(bake);
         std::mem::swap(&mut doc.symbols, &mut live_symbols);
         self.live_symbols = Some(live_symbols);
+        if incomplete {
+            self.warn(INCOMPLETE_EFFECTS);
+        }
         let made = if copies.left_out { room.max(copies.anchors) } else { copies.anchors };
-        self.made_anchors = self.made_anchors.saturating_add(made);
+        self.made_anchors = self.made_anchors.saturating_add(made).saturating_add(copies.steps_refused);
         if copies.left_out {
-            self.warn(OBJECT_LIMIT);
+            self.warn_of_limit();
         }
         baked?.children()?.first().cloned()
     }
@@ -653,6 +698,8 @@ struct Placing<'a> {
     threaded: HashSet<NodeId>,
     /// How many anchors the copies that the type's Transforms make may still hold.
     room: usize,
+    /// Whether baking the type put back left an effect incomplete.
+    incomplete: bool,
 }
 
 impl Placing<'_> {
@@ -696,10 +743,16 @@ impl Placing<'_> {
         let own = Arc::new(own);
         let as_baked = if vectorcraft_effects::needs_bake(&own) {
             // Random effects draw by the id that the type has in the symbol.
-            let (made, copies) = with_copied_anchor_limit(self.room, || vectorcraft_effects::bake_art(baked, &own));
+            let first_id = baked.peek_next_id();
+            let ((made, copies), incomplete) = noting_incomplete_effects_as_drawn(|| {
+                baked.take_back_ids(first_id);
+                with_copied_anchor_limit(self.room, || vectorcraft_effects::bake_art(baked, &own))
+            });
             let used = if copies.left_out { self.room.max(copies.anchors) } else { copies.anchors };
             self.room = self.room.saturating_sub(used);
-            made.filter(|_| !copies.left_out)?
+            let made = made.filter(|_| !copies.left_out)?;
+            self.incomplete |= incomplete;
+            made
         } else {
             (*own).clone()
         };
@@ -717,9 +770,11 @@ impl Placing<'_> {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{Rect, shapes};
+    use craft_geom::{Point, Rect, shapes};
     use vectorcraft_color::Color;
-    use vectorcraft_doc::{Appearance, LayerColor, MAX_SYMBOL_NODES, OpacityMask, SymbolNineSlice, SymbolOverride};
+    use vectorcraft_doc::{
+        Appearance, CharStyle, InlineArt, LayerColor, MAX_SYMBOL_NODES, OpacityMask, SymbolNineSlice, SymbolOverride, TextObject, TextRun,
+    };
 
     use super::*;
 
@@ -777,6 +832,37 @@ mod tests {
         assert_eq!(w.live_symbols.as_ref().unwrap().as_ptr(), buffer);
     }
 
+    /// Art and type that are baked where an instance places them give one warning when an effect in them
+    /// could not be applied in full, and none when it could.
+    #[test]
+    fn placed_art_warns_of_an_effect_left_incomplete() {
+        use vectorcraft_doc::{CharStyle, TextObject};
+
+        let absent = || Effect { id: "plugin.test.eps.absent".into(), params: serde_json::json!({}), visible: true };
+        let offset = || fx("path.offsetPath", serde_json::json!({"offset": 1.0}));
+        for (effect, count) in [(absent(), 1), (offset(), 0)] {
+            let mut doc = Document::new(300.0, 300.0);
+            let mut path = square(&mut doc, Rect::new(0.0, 0.0, 60.0, 60.0));
+            path.appearance.effects = vec![effect.clone()];
+            let style = CharStyle { size: 8.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+            let text = TextObject::point(craft_geom::Point::new(4.0, 15.0), "Il", style);
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            text.appearance.effects = vec![effect];
+            let warned = |w: &Writer| w.warnings.iter().filter(|w| *w == INCOMPLETE_EFFECTS).count();
+
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            for _ in 0..2 {
+                w.baked_where_placed(path.clone(), false);
+            }
+            assert_eq!(warned(&w), count, "a path: {:?}", w.warnings);
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            for _ in 0..2 {
+                w.baked_type(&text);
+            }
+            assert_eq!(warned(&w), count, "type: {:?}", w.warnings);
+        }
+    }
+
     /// Each instance whose art a Pathfinder effect joins into fewer objects counts as all the objects that
     /// were placed.
     #[test]
@@ -813,9 +899,84 @@ mod tests {
             doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
         }
         let found = ShapedSymbols::of(&doc);
-        assert_eq!(["Shaped", "Masked", "Outer"].map(|s| found.sized.contains(s)), [true, false, false]);
+        assert_eq!(["Shaped", "Masked", "Outer"].map(|s| found.sized.contains(s)), [true, false, true]);
         assert_eq!(["Shaped", "Masked", "Outer"].map(|s| found.kept.contains(s)), [false, true, true]);
-        assert!(found.upright.contains("Outer"));
+        assert!(found.upright.is_empty());
+    }
+
+    /// A symbol that shows another one, in an instance or as an inline graphic, is of the same kind, at any
+    /// depth: with lengths under a Warp of its own too, and without when what it shows has none.
+    #[test]
+    fn a_symbol_has_lengths_when_one_it_shows_has() {
+        let mut doc = Document::new(300.0, 300.0);
+        let warp = || fx("warp.arc", serde_json::json!({"bend": 50}));
+        let mut grown = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+        grown.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": 3}))];
+        let mut bent = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+        bent.appearance.effects = vec![warp()];
+        let shows =
+            |doc: &mut Document, symbol: &str| Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let mut bends_grown = shows(&mut doc, "Grown");
+        bends_grown.appearance.effects = vec![warp()];
+        let mut text = TextObject::point(Point::new(10.0, 70.0), "A", CharStyle::default());
+        text.runs.push(TextRun::inline(InlineArt::new("Grown"), CharStyle::default()));
+        let line = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let (holds_line, holds_bent) = (shows(&mut doc, "Line"), shows(&mut doc, "Bent"));
+        let holds_that = shows(&mut doc, "Holds bent");
+        for (name, art) in [
+            ("Holds line", holds_line),
+            ("Line", line),
+            ("Bends grown", bends_grown),
+            ("Grown", grown),
+            ("Holds that", holds_that),
+            ("Holds bent", holds_bent),
+            ("Bent", bent),
+        ] {
+            doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let found = ShapedSymbols::of(&doc);
+        let names = |all: &[&str]| all.iter().map(|s| (*s).to_string()).collect::<HashSet<_>>();
+        assert_eq!(found.sized, names(&["Holds line", "Line", "Bends grown", "Grown"]));
+        assert_eq!(found.upright, names(&["Holds that", "Holds bent", "Bent"]));
+        assert_eq!(found.kept, HashSet::new());
+    }
+
+    /// Trap has a length where it draws: not when it is hidden, on a clipping group or on a path.
+    #[test]
+    fn a_trap_that_does_not_draw_has_no_length() {
+        let mut doc = Document::new(100.0, 100.0);
+        let members = [Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(10.0, 0.0, 20.0, 10.0)].map(|r| Arc::new(square(&mut doc, r)));
+        let trap = |mut n: Node, visible: bool| {
+            n.appearance.effects = vec![Effect { visible, ..fx("pathfinder.trap", serde_json::json!({})) }];
+            shaping_effects(&n)
+        };
+        let group = Node::group(doc.alloc_id(), members.to_vec());
+        let clips = Node::new(doc.alloc_id(), NodeKind::Group { children: members.to_vec(), clip: true });
+        assert_eq!(trap(group.clone(), true), (true, true));
+        assert_eq!(trap(group, false), (false, false), "hidden");
+        assert_eq!(trap(clips, true), (false, false), "a clipping group");
+        assert_eq!(trap((*members[0]).clone(), true), (false, false), "a path");
+    }
+
+    /// A vector effect of the catalog with a length is known to have one, whatever kind it is of. The
+    /// Pathfinder effects have only the precision they fit their shapes with.
+    #[test]
+    fn vector_effects_with_a_length_are_known_to_have_one() {
+        let mut doc = Document::new(100.0, 100.0);
+        let members = [Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(10.0, 0.0, 20.0, 10.0)].map(|r| Arc::new(square(&mut doc, r)));
+        let mut on = Node::group(doc.alloc_id(), members.to_vec());
+        let mut with_lengths = vec![];
+        for info in vectorcraft_effects::effect_catalog() {
+            let effect = Effect { id: info.id.into(), params: info.defaults, visible: true };
+            if vectorcraft_effects::is_raster(info.id) || vectorcraft_effects::takes_pathfinder_options(info.id) || !has_length(&effect) {
+                continue;
+            }
+            on.appearance.effects = vec![effect];
+            with_lengths.push((info.id, shaping_effects(&on).1));
+        }
+        assert!(with_lengths.iter().any(|(id, _)| *id == vectorcraft_effects::TRAP), "{with_lengths:?}");
+        let missed: Vec<&str> = with_lengths.iter().filter(|(_, known)| !known).map(|(id, _)| *id).collect();
+        assert_eq!(missed, Vec::<&str>::new());
     }
 
     /// When a Pathfinder effect joins placed objects, the instance fits with room for exactly the
@@ -943,6 +1104,33 @@ mod tests {
         assert!(art.count() > placed.count());
         assert_eq!(art.count_with_masks(), art.count() + 1);
         assert_eq!(w.symbol_nodes, placed.count().max(art.count()) as u64);
+    }
+
+    /// Blend steps that are made and then dropped for the copy in a key count as made, so art placed over
+    /// and over makes them a bounded number of times. The limit is twice the copy, and four times the
+    /// limit may be made. Each blend takes the copy and the room its steps had, three times the copy, so
+    /// the first three keep theirs.
+    #[test]
+    fn dropped_blend_steps_in_placed_art_count_as_made() {
+        use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+        let mut doc = Document::new(400.0, 400.0);
+        let mut copied = square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0));
+        copied.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveV": 60, "copies": 1}))];
+        let copy = vectorcraft_doc::live::own_anchors(&copied);
+        let other = square(&mut doc, Rect::new(250.0, 10.0, 270.0, 30.0));
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+        let children = vec![Arc::new(copied), Arc::new(other)];
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        w.max_copied_anchors = 2 * copy;
+        let kept: Vec<bool> = (0..6)
+            .map(|_| {
+                let baked = w.baked_where_placed(blend.clone(), false);
+                baked.children().unwrap()[0].geometric_bounds().unwrap().height() > 60.0
+            })
+            .collect();
+        assert_eq!(kept, [true, true, true, false, false, false]);
     }
 
     /// The hidden member that a Pathfinder effect leaves out of the art it makes is kept beside it in an

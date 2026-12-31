@@ -410,6 +410,172 @@ fn a_library_symbol_past_the_wrap_limit_is_added_with_a_warning() {
     assert_eq!(widths, [STORED; 100]);
 }
 
+/// [`art_past_the_wrap_limit`] with an inline graphic of symbol "Bar" in the type of its wrap object.
+fn art_past_the_wrap_limit_showing_a_bar() -> Vec<Arc<Node>> {
+    let mut art = art_past_the_wrap_limit();
+    let object = Arc::make_mut(art.last_mut().unwrap());
+    object.children_mut().unwrap()[1] = node(1301, showing(type_object(NARROW), "Bar"));
+    art
+}
+
+/// The type in `art`, [`art_past_the_wrap_limit_showing_a_bar`] added to `d`, has the wrap shapes it was
+/// stored with, and its inline graphic has the size of the symbol of `d`.
+fn assert_keeps_shapes_and_sizes_the_bar(d: &Document, art: &[Arc<Node>]) {
+    let widths: Vec<f64> = art[..100].iter().map(|n| text_of(n).wrap[0].path.bounds().unwrap().width()).collect();
+    assert_eq!(widths, [STORED; 100]);
+    let label = text_of(&art[100].children().unwrap()[1]);
+    let sizes: Vec<Option<Rect>> = label.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.bounds).collect();
+    assert_eq!(sizes, [Some(d.inline_art_bounds("Bar").unwrap())]);
+    assert_eq!(label.cached_bounds, Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), label).bounds));
+}
+
+/// A group `id` of [`wrapped_art`], which fits in the wrap limit, with an inline graphic of symbol "Bar" in
+/// its label.
+fn light_art_showing_a_bar(id: u64) -> Node {
+    let mut art = wrapped_art(id + 1);
+    if let NodeKind::Text(label) = &mut Arc::make_mut(&mut art[1]).kind {
+        **label = showing(type_object("a"), "Bar");
+    }
+    Node::group(NodeId(id), art)
+}
+
+/// The area type in `art`, [`light_art_showing_a_bar`] added to a document, wraps around the label as it is
+/// laid out, not in the shape stored.
+fn assert_wraps_around_the_bar(art: &[Arc<Node>]) {
+    let mut expected = Document::new(200.0, 200.0);
+    expected.layers = vec![Arc::new(Node::group(NodeId(9999), art.to_vec()))];
+    vectorcraft_doc::text::resolve_wrap(None, &mut expected);
+    let wrap = &text_of(&art[0]).wrap;
+    assert!((wrap[0].path.bounds().unwrap().width() - STORED).abs() > 1.0, "the type follows the label");
+    assert_eq!(wrap, &text_of(&expected.layers[0].children().unwrap()[0]).wrap);
+}
+
+/// Sizing the inline graphic in the wrap object does not wrap the type around it past the limit. A
+/// symbol added with it that fits is wrapped around its own inline graphic.
+#[test]
+fn a_library_symbol_past_the_wrap_limit_with_an_inline_graphic_is_added_with_a_warning() {
+    let mut s = session();
+    let art = Arc::new(Node::group(NodeId(1000), art_past_the_wrap_limit_showing_a_bar()));
+    let light = Symbol { name: "Light".into(), art: Arc::new(light_art_showing_a_bar(3000)), dynamic: false };
+    let lib = load_symbols(&mut s, "Heavy", vec![bar(2000), Symbol { name: "Heavy".into(), art, dynamic: false }, light]);
+    let steps = undo_len(&s);
+    let r = run(&mut s, "symbol.addFromLibrary", json!({"library": lib}));
+    assert_eq!(r["added"], json!(["Bar", "Heavy", "Light"]), "{r}");
+    assert!(r["warning"].as_str().unwrap().contains("Text Wrap"), "{r}");
+    assert_eq!(undo_len(&s), steps + 1, "one undo step");
+    let d = doc(&s);
+    let heavy = d.symbols.iter().find(|x| x.name == "Heavy").unwrap();
+    assert_keeps_shapes_and_sizes_the_bar(d, heavy.art.children().unwrap());
+    assert_wraps_around_the_bar(d.symbols.iter().find(|x| x.name == "Light").unwrap().art.children().unwrap());
+}
+
+/// The inline graphic has its final size when the symbol is added also when its symbol holds a stretched
+/// instance of a symbol with 9-slice guides, so the end of the edit does not wrap the art again.
+#[test]
+fn a_library_symbol_past_the_wrap_limit_shows_art_with_nine_slice_guides_inline() {
+    let mut s = session();
+    let bytes = file(|d| {
+        let round = Node::path(NodeId(2000), shapes::ellipse(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        let xf = craft_geom::rotate_deg(45.0) * Affine::scale_non_uniform(3.0, 1.0);
+        let turned = Node::new(NodeId(2001), NodeKind::SymbolInstance { symbol: "Button".into(), xf });
+        let heavy = Node::group(NodeId(1000), art_past_the_wrap_limit_showing_a_bar());
+        for (name, art) in [("Button", round), ("Bar", turned), ("Heavy", heavy)] {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        // Both vertical guides lie past the right edge of the art, which then keeps its width.
+        d.set_symbol_nine_slice("Button", vectorcraft_doc::SymbolNineSlice::new(1.5, 0.25, -1.0, 0.25));
+    });
+    let p = json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "name": "Heavy.vectorcraft"});
+    let lib = run(&mut s, "symbol.loadLibrary", p)["library"].clone();
+    let r = run(&mut s, "symbol.addFromLibrary", json!({"library": lib}));
+    assert_eq!(r["added"], json!(["Button", "Bar", "Heavy"]), "{r}");
+    assert!(r["warning"].as_str().unwrap().contains("Text Wrap"), "{r}");
+    let d = doc(&s);
+    let mut unsliced = d.clone();
+    unsliced.set_symbol_nine_slice("Button", None);
+    assert_ne!(d.inline_art_bounds("Bar"), unsliced.inline_art_bounds("Bar"), "the guides change the size");
+    assert_keeps_shapes_and_sizes_the_bar(d, d.symbols.iter().find(|x| x.name == "Heavy").unwrap().art.children().unwrap());
+}
+
+/// A graph design past the limit keeps its saved shapes. The designs added with it that fit are wrapped
+/// around their inline graphics, in an opacity mask too, and the graphs that use them are drawn again.
+#[test]
+fn a_files_graph_design_past_the_wrap_limit_leaves_the_others_wrapped_around_their_inline_graphics() {
+    let bytes = file(|d| {
+        d.symbols.push(bar(2000));
+        let mut masked = Node::path(NodeId(5000), shapes::rectangle(Rect::new(0.0, 0.0, 180.0, 150.0)), Appearance::default_art());
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(light_art_showing_a_bar(4000), true)));
+        let heavy = Node::group(NodeId(1000), art_past_the_wrap_limit_showing_a_bar());
+        for (name, art) in [("Heavy", heavy), ("Light", light_art_showing_a_bar(3000)), ("Masked", masked)] {
+            d.graph_designs.push(GraphDesign { name: name.into(), art: Arc::new(art) });
+        }
+    });
+    let src = vectorcraft_format::load(&bytes).unwrap();
+    let mut d = Document::new(200.0, 200.0);
+    let names = ["Heavy", "Light", "Masked"].map(String::from);
+    let imported = cmd::clipboard::resources::import_graph_designs(&src, &mut d, &names).unwrap();
+    assert_eq!(imported.warnings, [cmd::textwrap::KEPT_SHAPES]);
+    let rewrapped: Vec<&str> = imported.kept_designs.iter().map(String::as_str).collect();
+    assert_eq!(rewrapped, ["Light", "Masked"]);
+    let art = |name: &str| &d.graph_designs.iter().find(|g| g.name == name).unwrap().art;
+    assert_keeps_shapes_and_sizes_the_bar(&d, art("Heavy").children().unwrap());
+    assert_wraps_around_the_bar(art("Light").children().unwrap());
+    assert_wraps_around_the_bar(art("Masked").extras().mask.as_ref().unwrap().art.children().unwrap());
+}
+
+/// Past the limit too, a design is measured once, around symbols at the sizes their wrap leaves them.
+#[test]
+fn a_files_graph_design_is_measured_after_a_symbol_added_past_the_wrap_limit_is_wrapped() {
+    let bytes = file(|d| {
+        // The area frame shrinks as the wrap shape gets shorter.
+        let mut light = light_art_showing_a_bar(3000);
+        let NodeKind::Text(area) = &mut Arc::make_mut(&mut light.children_mut().unwrap()[0]).kind else { panic!("expected text") };
+        area.area.fit = AreaFit::AutoHeight;
+        area.wrap[0].path = shapes::rectangle(Rect::new(0.0, -16.0, 180.0, 90.0));
+        let heavy = Node::group(NodeId(1000), art_past_the_wrap_limit());
+        d.symbols.push(bar(2000));
+        for (name, art) in [("Heavy", heavy), ("Light", light)] {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let coin = showing(showing(type_object("coin"), "Heavy"), "Light");
+        d.graph_designs.push(GraphDesign { name: "Coin".into(), art: node(5000, coin) });
+    });
+    let src = vectorcraft_format::load(&bytes).unwrap();
+    let mut d = Document::new(200.0, 200.0);
+    MEASURED.with_borrow_mut(Vec::clear);
+    let imported = cmd::clipboard::resources::import_graph_designs(&src, &mut d, &["Coin".to_string()]).unwrap();
+    let laid = MEASURED.take();
+    assert_eq!(imported.warnings, [cmd::textwrap::KEPT_SHAPES]);
+    assert_eq!(laid.iter().filter(|text| text.starts_with("coin")).count(), 1, "the design is measured once");
+    let light = d.symbols.iter().find(|x| x.name == "Light").unwrap().art.children().unwrap();
+    assert!(text_of(&light[0]).wrap[0].path.bounds().unwrap().height() < 80.0, "the type follows the label");
+    let graphics: Vec<_> = text_of(&d.graph_designs[0].art).runs.iter().filter_map(|r| r.inline.as_ref()).collect();
+    assert_eq!(graphics.len(), 2);
+    for graphic in graphics {
+        assert_eq!(graphic.bounds, Some(d.inline_art_bounds(&graphic.symbol).unwrap()), "{}", graphic.symbol);
+    }
+}
+
+#[test]
+fn a_library_pattern_past_the_wrap_limit_with_an_inline_graphic_is_added_with_its_swatch() {
+    let mut s = session();
+    let bytes = file(|d| {
+        d.symbols.push(bar(3000));
+        push_pattern(d, "Heavy");
+        d.patterns[0].art = art_past_the_wrap_limit_showing_a_bar();
+    });
+    let p = json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "name": "Heavy.vectorcraft"});
+    let lib = run(&mut s, "swatch.library.load", p)["library"].clone();
+    let steps = undo_len(&s);
+    let r = run(&mut s, "swatch.library.add", json!({"library": lib, "names": ["Heavy"]}));
+    assert!(r["warning"].as_str().unwrap().contains("Text Wrap"), "{r}");
+    assert_eq!(undo_len(&s), steps + 1, "one undo step");
+    let d = doc(&s);
+    assert_eq!(d.patterns.len(), 1);
+    assert_eq!(d.swatches.iter().filter(|w| w.name == "Heavy").count(), 1);
+    assert_keeps_shapes_and_sizes_the_bar(d, &d.patterns[0].art);
+}
+
 #[test]
 fn library_use_reports_a_pattern_past_the_wrap_limit() {
     let bytes = file(|d| {
@@ -1034,6 +1200,57 @@ fn a_tile_with_a_graph_is_reused_when_its_design_is_the_same_here() {
     }
 }
 
+/// A tile sized to its art that came in before is found again after the document made its design anew, which
+/// drew the tile's graph again and fitted the tile to it.
+#[test]
+fn a_tile_fitted_to_its_redrawn_graph_is_reused() {
+    let mut source = chart_tile_document();
+    let mut tile = source.patterns[0].clone();
+    tile.size_tile_to_art = true;
+    tile.fit_tile_to_art(&source);
+    source.patterns[0] = tile;
+    for route in ["paste", "library"] {
+        let mut s = session();
+        bring_chart_tile(&mut s, &source, route);
+        run(&mut s, "graph.design", json!({"delete": "Bar"}));
+        // The rectangle at the back takes the size of a column, and the ellipse is 40 times as wide.
+        let r = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 10, "height": 10}))["id"].clone();
+        let e = run(&mut s, "shape.ellipse", json!({"x": -95, "y": 100, "width": 400, "height": 10}))["id"].clone();
+        run(&mut s, "select.set", json!({"ids": [r, e]}));
+        // The document's fill is the tile now, and a design painted with the tile that draws it is refused.
+        run(&mut s, "paint.setFill", json!({"color": "#000000"}));
+        run(&mut s, "graph.design", json!({"new": "Bar"}));
+        let own = doc(&s).patterns[0].clone();
+        assert!(own.tile.width() > source.patterns[0].tile.width() * 2.0, "{route}: {:?}", own.tile);
+        bring_chart_tile(&mut s, &source, route);
+        assert_eq!(doc(&s).patterns, [own], "{route}");
+    }
+}
+
+/// A tile sized to its art that came in keeps the rectangle it was copied with, so the same art with another
+/// rectangle comes in as a tile of its own.
+#[test]
+fn a_tile_that_does_not_fit_its_redrawn_graph_is_reused_only_with_its_rectangle() {
+    let [near, wide] = [5.0, 10.0].map(|margin| {
+        let mut source = chart_tile_document();
+        let mut tile = source.patterns[0].clone();
+        tile.size_tile_to_art = true;
+        tile.fit_tile_to_art(&source);
+        tile.tile = tile.tile.inflate(margin, margin);
+        source.patterns[0] = tile;
+        source
+    });
+    for route in ["paste", "library"] {
+        let mut s = session();
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(bar_design(2));
+        for source in [&near, &wide, &near, &wide] {
+            bring_chart_tile(&mut s, source, route);
+        }
+        let tiles: Vec<_> = doc(&s).patterns.iter().map(|p| (p.name.as_str(), p.tile)).collect();
+        assert_eq!(tiles, [("Chart tile", near.patterns[0].tile), ("Chart tile 2", wide.patterns[0].tile)], "{route}");
+    }
+}
+
 /// A paste within one document paints with its tile, also after the design of the tile's graph changed.
 #[test]
 fn a_paste_within_one_document_reuses_a_tile_with_a_graph() {
@@ -1102,6 +1319,38 @@ fn an_added_symbols_type_wraps_around_its_graph_drawn_with_the_documents_design(
         vectorcraft_doc::text::resolve_wrap(None, &mut expected);
         assert!(!text_of(&art[0]).wrap.is_empty(), "{route}");
         assert_eq!(text_of(&art[0]).wrap, text_of(&expected.layers[0].children().unwrap()[0]).wrap, "{route}");
+    }
+}
+
+/// Type in the art of the document's own symbols and pattern tiles wraps around a graph there as a new design draws it.
+#[test]
+fn stored_type_wraps_around_a_graph_that_a_new_design_draws_again() {
+    let mut s = session();
+    let (mut source, mut graph) = bar_graph();
+    Arc::make_mut(&mut graph).extras_mut().wrap = Some(TextWrap::default());
+    let art = Arc::new(Node::group(NodeId(9300), vec![wrapped_art(9200).remove(0), graph]));
+    let art = vectorcraft_doc::text::resolve_symbol_wrap(&art, true, |_| {}).unwrap();
+    source.graph_designs.clear();
+    source.patterns.push(PatternDef::new("Chart tile", art.children().unwrap().clone()));
+    source.symbols.push(Symbol { name: "Chart".into(), art, dynamic: false });
+    *Arc::make_mut(&mut s.doc_mut().unwrap().doc) = source;
+    let stored = |s: &Session| [doc(s).symbols[0].art.children().unwrap().clone(), doc(s).patterns[0].art.clone()];
+    let was = stored(&s);
+
+    // The second rectangle reaches past the column to its right.
+    let mut ids = vec![];
+    for x in [0, 6] {
+        ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 0, "width": 4, "height": 20}))["id"].clone());
+    }
+    run(&mut s, "select.set", json!({"ids": ids}));
+    run(&mut s, "graph.design", json!({"new": "Bar"}));
+    for (was, art) in was.iter().zip(&stored(&s)) {
+        assert_eq!(column_parts(&art[1]), 2);
+        let mut expected = Document::new(200.0, 200.0);
+        expected.layers = vec![Arc::new(Node::group(NodeId(9999), art.clone()))];
+        vectorcraft_doc::text::resolve_wrap(None, &mut expected);
+        assert_ne!(text_of(&art[0]).wrap, text_of(&was[0]).wrap);
+        assert_eq!(text_of(&art[0]).wrap, text_of(&expected.layers[0].children().unwrap()[0]).wrap);
     }
 }
 
@@ -1231,6 +1480,90 @@ fn clipboard_font_refresh_keeps_the_warning_for_layers_past_the_wrap_limit() {
         assert_eq!(s.clipboard.read_warnings.iter().filter(|w| w.as_str() == cmd::textwrap::KEPT_SHAPES).count(), 1);
     }
     assert_new_copy_clears_wrap_warning(&mut s);
+}
+
+/// Area type in the layers that keeps its stored wrap shapes when the fonts change, because wrapping it again
+/// takes too much work, gives a warning once: in the reply of Refresh Font List, or for the status bar when
+/// the document is laid out by itself. Type that is wrapped again gives none.
+#[test]
+fn layers_past_the_wrap_limit_warn_when_the_fonts_change() {
+    if !crate::tests::in_own_process("tests::library_type::layers_past_the_wrap_limit_warn_when_the_fonts_change") {
+        return;
+    }
+    for (art, warning) in [(art_past_the_wrap_limit(), Some(cmd::textwrap::KEPT_SHAPES)), (wrapped_art(1000), None)] {
+        for by_command in [true, false] {
+            let mut s = session();
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().clone_from(&art);
+            d.drop_lookup_cache();
+            d.type_measured.set(0);
+            let mut given = || {
+                if by_command {
+                    let reply = run(&mut s, "text.rescanFonts", json!({}));
+                    assert!(reply.get("warningDetails").is_none(), "{reply}");
+                    reply["warning"].as_str().map(String::from)
+                } else {
+                    assert_eq!(s.poll_fonts_with_warning().1, None, "no selection was lost");
+                    s.take_type_wrap_warning().map(String::from)
+                }
+            };
+            assert_eq!([given(), given()], [warning.map(String::from), None], "by command: {by_command}");
+            let shown = text_of(&doc(&s).layers[0].children().unwrap()[0]).wrap[0].path.bounds().unwrap().width();
+            assert_eq!(shown < STORED - 1.0, warning.is_none(), "by command: {by_command}");
+        }
+    }
+}
+
+/// A warning about kept wrap shapes waits while other type changes. It goes once the type is wrapped again,
+/// and with the art when a Revert replaces the document, unless the batch of the Revert fails.
+#[test]
+fn a_wrap_warning_waits_until_its_shapes_or_its_document_change() {
+    if !crate::tests::in_own_process("tests::library_type::a_wrap_warning_waits_until_its_shapes_or_its_document_change") {
+        return;
+    }
+    let pending = || {
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().clone_from(&art_past_the_wrap_limit());
+        d.drop_lookup_cache();
+        d.type_measured.set(0);
+        assert_eq!(s.poll_fonts_with_warning().1, None, "no selection was lost");
+        s
+    };
+    // Measures the document again with `art` on a second layer or, with `replace`, on the first.
+    let measure_with = |s: &mut Session, art: Vec<Arc<Node>>, replace: bool| {
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        if !replace {
+            d.layers.push(Arc::new(Node::layer(NodeId(5000), "Label", vectorcraft_doc::LayerColor::Preset(1))));
+        }
+        Arc::make_mut(&mut d.layers[usize::from(!replace)]).children_mut().unwrap().clone_from(&art);
+        d.drop_lookup_cache();
+        d.type_measured.set(0);
+        let before = s.doc().unwrap().doc.clone();
+        s.poll_fonts_with_warning();
+        assert!(!Arc::ptr_eq(&before.layers[usize::from(!replace)], &s.doc().unwrap().doc.layers[usize::from(!replace)]), "CONTROL: measured");
+    };
+    let kept = Some(cmd::textwrap::KEPT_SHAPES);
+    let mut s = pending();
+    measure_with(&mut s, vec![node(5001, type_object(NARROW))], false);
+    assert_eq!([s.take_type_wrap_warning(), s.take_type_wrap_warning()], [kept, None], "other type changed");
+
+    let mut s = pending();
+    measure_with(&mut s, wrapped_art(1000), true);
+    assert_eq!(s.take_type_wrap_warning(), None, "the type is wrapped again");
+
+    let folder = vectorcraft_testkit::TempDir::new("wrap-warning-revert");
+    let path = folder.join("saved.vectorcraft").to_string_lossy().into_owned();
+    run(&mut session(), "document.save", json!({"path": path}));
+    for (fails, warning) in [(false, None), (true, kept)] {
+        let mut s = pending();
+        s.doc_mut().unwrap().path = Some(path.clone());
+        let last = if fails { json!({"command": "shape.rectangle", "params": {"width": "wide"}}) } else { json!({"command": "select.none"}) };
+        let batch = s.execute("command.batch", &json!({"commands": [{"command": "file.revert"}, last]}));
+        assert_eq!(batch.is_err(), fails, "{batch:?}");
+        assert_eq!(batch.unwrap_or_default()["warning"], Value::Null, "fails: {fails}");
+        assert_eq!(s.take_type_wrap_warning(), warning, "fails: {fails}");
+    }
 }
 
 #[test]

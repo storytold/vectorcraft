@@ -1114,7 +1114,7 @@ fn elements_with_brushed_strokes_knock_out_a_clipping_path_fill_when_they_paint_
 
 /// The two pieces of a mesh-warped image of `pixels`, one point a pixel. The triangles clip the pieces,
 /// or mask them when `masked`.
-fn warped_pieces(d: &mut Document, pixels: &image::RgbaImage, masked: bool) -> Vec<Node> {
+pub(super) fn warped_pieces(d: &mut Document, pixels: &image::RgbaImage, masked: bool) -> Vec<Node> {
     use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
 
     let (width, height) = pixels.dimensions();
@@ -1562,6 +1562,90 @@ fn blending_warp_pieces_knock_out_the_pieces_below() {
     }
 }
 
+/// Pieces that all have one blend mode blend with the art below the warped image and not with each other,
+/// on the canvas and in the PDF opened again. When the warped image is isolated, they do not blend with that
+/// art either, nor when it is over a green square in a knockout group that is isolated. The file has them in
+/// one group with that blend mode, and no PDF knockout group for a warped image that is alone.
+#[test]
+fn warp_pieces_with_one_blend_mode_are_one_blending_group() {
+    for (isolated, over_square, alpha, upper_want, lower_want) in [
+        (false, false, 255, [200, 0, 0], [0, 200, 0]),
+        (false, false, 128, [227, 127, 0], [127, 227, 0]),
+        (true, false, 255, [200, 0, 200], [0, 200, 200]),
+        (true, false, 128, [227, 127, 100], [127, 227, 100]),
+        (true, true, 255, [200, 0, 200], [0, 200, 200]),
+    ] {
+        for masked in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            add(&mut d, rect(Rect::new(0.0, 0.0, 100.0, 100.0), (1.0, 1.0, 0.0)));
+            let mut lower = half_piece(&mut d, "lower", [0, 200, 200, alpha], masked, false);
+            let mut upper = half_piece(&mut d, "upper", [200, 0, 200, alpha], masked, true);
+            (lower.blend, upper.blend) = (BlendMode::Multiply, BlendMode::Multiply);
+            let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into()]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            if over_square {
+                let mut square = rect(Rect::new(0.0, 0.0, 100.0, 100.0), (0.0, 0.6, 0.0));
+                (square.id, group.id) = (d.alloc_id(), d.alloc_id());
+                group = Node::group(NodeId(0), vec![square.into(), group.into()]);
+                group.knockout = vectorcraft_doc::Knockout::On;
+            }
+            group.isolate = isolated;
+            add(&mut d, group);
+            let case = format!("isolated {isolated}, over a square {over_square}, alpha {alpha}, masked {masked}");
+            assert!(over_square || !text(&d).contains("/Ktrue"), "{case}");
+            let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+            for (what, drawn) in [("canvas", &d), ("file", &back)] {
+                let image = vectorcraft_testkit::raster::render_artboard(drawn);
+                // Where the pieces overlap, and the lower piece alone.
+                for (x, y, want) in [(15, 50, upper_want), (50, 85, lower_want)] {
+                    let got = image.over_white(x, y);
+                    let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();
+                    assert!(off <= Some(4), "{case}, {what} at {x},{y}: {got:?}, want {want:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Beside another object, a piece over another is in the lower one's soft mask only when the image is
+/// partly transparent where they overlap: a mask over opaque pixels leaves a light line along the edge.
+#[test]
+fn opaque_warp_pieces_beside_another_object_take_no_soft_masks() {
+    for alpha in [255, 128] {
+        let mut d = Document::new(20.0, 20.0);
+        let mut members = warped_pieces(&mut d, &image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 200, alpha])), false);
+        let mut square = rect(Rect::new(12.0, 6.0, 16.0, 14.0), (0.0, 0.6, 0.0));
+        square.id = d.alloc_id();
+        members.push(square);
+        let mut group = Node::group(NodeId(0), members.into_iter().map(std::sync::Arc::new).collect());
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        assert_eq!(text(&d).contains("/Luminosity"), alpha < 255, "alpha {alpha}");
+    }
+}
+
+/// With downsampling on, a piece of an image with a half-transparent pixel away from the overlap stays in the
+/// soft mask of the piece below it: resampling can move that transparency.
+#[test]
+fn downsampling_keeps_soft_masks_for_warp_pieces_of_a_partly_transparent_image() {
+    let mut d = Document::new(20.0, 20.0);
+    let pixels = image::RgbaImage::from_fn(20, 20, |x, y| image::Rgba([0, 0, 200, if (x, y) == (19, 0) { 128 } else { 255 }]));
+    let mut members = warped_pieces(&mut d, &pixels, false);
+    let mut square = rect(Rect::new(12.0, 6.0, 16.0, 14.0), (0.0, 0.6, 0.0));
+    square.id = d.alloc_id();
+    members.push(square);
+    let mut group = Node::group(NodeId(0), members.into_iter().map(std::sync::Arc::new).collect());
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    for (method, masked) in [(Downsample::None, false), (Downsample::Bicubic, true)] {
+        let mut options = PdfOptions::uncompressed();
+        let c = &mut options.settings.compression;
+        (c.color.downsample, c.gray.downsample, c.mono.downsample) = (method, method, method);
+        let file = String::from_utf8_lossy(&export(&d, &options).unwrap()).replace(' ', "");
+        assert_eq!(file.contains("/Luminosity"), masked, "resampled {masked}");
+    }
+}
+
 /// Beside a piece that blends, a half-transparent piece whose opacity and mask define its knockout
 /// shape still knocks out by its own alpha.
 #[test]
@@ -1877,17 +1961,17 @@ fn a_masked_opaque_element_keeps_the_art_below_along_its_edge() {
 
 /// Under an element that blends with or overprints what is below it, the masks hide all that its
 /// knockout shape covers, and the export warns, as it does for a brushed stroke in the element's
-/// opacity mask. Blending that an isolated group keeps to itself does not count, nor does blending
-/// in opacity-mask art or of what is clear or has no paint, or overprinting inside an element below
-/// full opacity, which is written as an isolated group, or of a white under Discard White Overprint.
+/// opacity mask. Blending and overprinting that an isolated group keeps to itself do not count, nor does
+/// blending in opacity-mask art or of what is clear or has no paint, or overprinting of a white under
+/// Discard White Overprint. An element below full opacity does not isolate its overprinting.
 #[test]
 fn elements_under_one_that_mixes_with_them_are_hidden_by_its_whole_shape() {
-    let hidden = ["blend", "member", "fill", "overprint", "brushed mask", "white overprint in a stained symbol"];
+    let hidden = ["blend", "member", "fill", "overprint", "translucent overprint", "brushed mask", "white overprint in a stained symbol"];
     let shown = [
         "plain",
         "isolated",
         "mask art",
-        "translucent overprint",
+        "isolated overprint",
         "fill without a paint",
         "clear fill",
         "clear member",
@@ -1924,7 +2008,10 @@ fn elements_under_one_that_mixes_with_them_are_hidden_by_its_whole_shape() {
                 (over.opacity, std::sync::Arc::make_mut(&mut over.children_mut().unwrap()[0]).opacity) = (1.0, 1.0);
                 fill(&mut over, &|f| (f.overprint, f.opacity) = (true, 0.5));
             }
-            "translucent overprint" => fill(&mut over, &|f| f.overprint = true),
+            "translucent overprint" | "isolated overprint" => {
+                over.isolate = case == "isolated overprint";
+                fill(&mut over, &|f| f.overprint = true);
+            }
             "white overprint"
             | "white overprint in a symbol"
             | "white overprint in a stained symbol"

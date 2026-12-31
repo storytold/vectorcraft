@@ -443,9 +443,9 @@
 	Black and White Logo	Svart-hvitt-logo
 	Black and white stay as they are. Dark colors become shades of the stroke color and light colors become tints of it.	Svart og hvitt forblir som de er. Mørke farger blir nyanser av strekfargen, og lyse farger blir toner av den.
 	Black becomes the stroke color and white stays white. Other colors become tints of the stroke color by their lightness.	Svart blir strekfargen, og hvitt forblir hvitt. Andre farger blir toner av strekfargen etter lysheten sin.
-	Bleed	Beskjæringstillegg
-	Bleed:	Beskjæringstillegg:
-	Bleeds	Beskjæringstillegg
+	Bleed	Utfall
+	Bleed:	Utfall:
+	Bleeds	Utfall
 	Blend	Bland
 	Blend Front to Back	Bland forfra og bakover
 	Blend Horizontally	Bland horisontalt
@@ -957,6 +957,12 @@
 	Crop	Beskjær
 	Crop Image	Beskjær bilde
 	Crop Marks	Beskjæringsmerker
+page-box	Art	Grafikk
+page-box	Bleed	Utfall
+page-box	Bounding Box	Avgrensningsboks
+page-box	Crop	Beskjæring
+page-box	Media	Medium
+page-box	Trim	Ferdig format
 	Crop To	Beskjær til
 	Cross	Kryss
 	Crosshatch	Krysskravering
@@ -2227,7 +2233,7 @@
 	Include All Subdirectories	Ta med alle underkataloger
 	Include Artboard Fill	Ta med monteringsflate-fyll
 	Include Blacks with CMY:	Ta med svart med CMY:
-	Include Bleed	Ta med beskjæringstillegg
+	Include Bleed	Ta med utfall
 	Include CMYK PostScript in RGB Files	Ta med CMYK-PostScript i RGB-filer
 	Include Clip Groups	Ta med klippegrupper
 	Include Cmy Blacks	Ta med CMY-svart
@@ -2589,9 +2595,9 @@
 	Make Visibility Dynamic	Gjør synligheten dynamisk
 	Make Visible	Gjør synlig
 	Make a theme on Create and save it.	Lag et tema under Opprett og lagre det.
-	Make all bleed settings the same	Gjør alle beskjæringstillegg like
+	Make all bleed settings the same	Gjør alle utfallsinnstillinger like
 	Make and Expand	Lag og utvid
-	Make the bleed values differ	Gjør beskjæringstilleggene forskjellige
+	Make the bleed values differ	Gjør utfallsverdiene forskjellige
 	Make with Mesh…	Lag med nett…
 	Make with Top Object	Lag med øverste objekt
 	Make with Warp…	Lag med forvrengning…
@@ -2606,8 +2612,8 @@
 	Mark as trapped	Merk som trappingbehandlet
 	Marker…	Markør…
 	Marks	Merker
-	Marks and Bleed	Merker og beskjæringstillegg
-	Marks and Bleeds	Merker og beskjæringstillegg
+	Marks and Bleed	Merker og utfall
+	Marks and Bleeds	Merker og utfall
 	Mask	Maske
 	Match	Tilpass
 	Match User Interface Brightness	Tilpass lysstyrken til brukergrensesnittet
@@ -4568,7 +4574,7 @@ theme	Appearance	Utseende
 	Fully Enclosed	Helt omsluttet
 	Drag Direction	Drageretning
 	Start Lists From Typed Markers	Start lister fra innskrevne listemarkører
-@msg	the document sets a bleed that this PDF/X file leaves out: turn on Use document bleed settings	dokumentet angir et beskjæringstillegg som denne PDF/X-filen utelater: slå på «Bruk dokumentets innstillinger for beskjæringstillegg»
+@msg	the document sets a bleed that this PDF/X file leaves out: turn on Use document bleed settings	dokumentet angir et utfall som denne PDF/X-filen utelater: slå på «Bruk dokumentets innstillinger for utfall»
 @msg	save the document first: Package collects a saved document	lagre dokumentet først: Pakk samler et lagret dokument
 @msg	choose a location for the package	velg et sted for pakken
 @msg	the package came back damaged	pakken kom tilbake skadet
@@ -5092,7 +5098,7 @@ theme	Appearance	Utseende
 	Use Square for Previews	Bruk kvadrat i forhåndsvisningene
 	Use Text for Previews	Bruk tekst i forhåndsvisningene
 	Use Typographer's Quotes	Bruk typografiske anførselstegn
-	Use document bleed settings	Bruk dokumentets innstillinger for beskjæringstillegg
+	Use document bleed settings	Bruk dokumentets innstillinger for utfall
 	Use the Selected Text's Font	Bruk den valgte tekstens skrifttype
 	User Defined Libraries	Brukerdefinerte biblioteker
 	Uses every data set of the open document.	Bruker alle datasettene i det åpne dokumentet.
@@ -5676,7 +5682,7 @@ swatch	[Registration]	[Passmerke]
 @msg	copyrightUrl must be a URL (no spaces, at most 2048 characters)	copyrightUrl må være en URL (ingen mellomrom, maksimalt 2048 tegn)
 @msg	corners must be 4 [x, y] points (TL, TR, BR, BL)	corners må være 4 [x, y]-punkter (TL, TR, BR, BL)
 @msg	counterPer `{c}`: item or file	counterPer `{c}`: item eller file
-@msg	crop `{_1}`: only PDF pages have art, trim, bleed and media boxes; use "crop" or "bounding"	crop `{_1}`: bare PDF-sider har grafikk-, trim-, beskjæringstilleggs- og medieboks; bruk "crop" eller "bounding"
+@msg	crop `{_1}`: only PDF pages have art, trim, bleed and media boxes; use "crop" or "bounding"	crop `{_1}`: bare PDF-sider har grafikk-, trim-, utfalls- og medieboks; bruk "crop" eller "bounding"
 @msg	crop rectangle doesn't overlap the image	beskjæringsrektanglet overlapper ikke bildet
 @msg	cross-reference and object streams aren't supported	kryssreferanse- og objektstrømmer støttes ikke
 @msg	damaged compressed data: {e}	skadede komprimerte data: {e}
@@ -6603,7 +6609,7 @@ swatch	[Registration]	[Passmerke]
 @msg	{ty} brushes need selected art (or params.{k})	{ty}-pensler trenger valgt grafikk (eller params.{k})
 @msg	{v} is not an asset id	{v} er ikke en ressurs-ID
 @msg	{what} can't be intertwined	{what} kan ikke flettes sammen
-@msg	{what} doesn't fit the paper with its bleed and marks	{what} får ikke plass på arket med beskjæringstillegg og merker
+@msg	{what} doesn't fit the paper with its bleed and marks	{what} får ikke plass på arket med utfall og merker
 @msg	{what} points outside memory	{what} peker utenfor minnet
 @msg	{what} would print on more than {MAX_TILES} tiles: scale it down	{what} ville blitt skrevet ut på flere enn {MAX_TILES} fliser: skaler det ned
 @msg	PCX files with {bits}-bit pixels in {planes} planes can't be read	PCX-filer med {bits}-bits piksler i {planes} plan kan ikke leses

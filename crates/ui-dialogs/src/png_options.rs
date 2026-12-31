@@ -1,10 +1,12 @@
 //! What the dialogs and panels of this crate use of the app's `dialogs::png_options`.
 
+use super::set_rules::{SetRule, set_flag, set_number_in};
 use super::{psd_options, tiff_bmp_tga};
 use crate::VectorcraftApp;
 use craft::theme::{Rgba, Srgba};
 use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::display::Text;
 use craft::ui::form::SliderField;
 use craft::ui::layout_components::Row;
@@ -13,6 +15,7 @@ use craft::ui::pickers::Select;
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::text::NumberField;
 use craft::ui::value_drag::SliderScale;
+use serde_json::Value;
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::jpeg;
 use vectorcraft_render::encode::jpeg::{ColorModel, Method};
@@ -23,6 +26,9 @@ pub const RESOLUTIONS: [f64; 3] = [72.0, 150.0, 300.0];
 
 /// Their labels, then `Other` (any resolution).
 pub const RESOLUTION_LABELS: [&str; 4] = ["Screen (72 ppi)", "Medium (150 ppi)", "High (300 ppi)", "Other"];
+
+/// The resolutions Other takes.
+const PPI_RANGE: (f64, f64) = (1.0, 4608.0);
 
 /// Background param values.
 pub(crate) const BACKGROUNDS: [&str; 3] = ["transparent", "white", "black"];
@@ -75,8 +81,9 @@ pub fn raster_rows(id: &str, screens: bool, size: Option<[f64; 2]>, fields: &Dia
     // JPEG has no transparency, nor have some TIFF, BMP and Targa options: their list starts at
     // White, which is what transparent becomes.
     let format = id.to_string();
-    rows.push(color_choice("background", tl!("Background Color:"), &BACKGROUNDS, &BACKGROUND_LABELS, move |f| {
-        usize::from(!tiff_bmp_tga::keeps_alpha(&format, f))
+    let first = move |f: &DialogFields| usize::from(!tiff_bmp_tga::keeps_alpha(&format, f));
+    rows.push(color_choice("background", tl!("Background Color:"), &BACKGROUNDS, &BACKGROUND_LABELS, first, |f, key, value| {
+        set_color_choice(f, key, &value, &BACKGROUNDS)
     }));
     rows.push(choice("antiAlias", tl!("Anti-aliasing:"), &AntiAlias::ALL.map(AntiAlias::id), &AntiAlias::ALL.map(AntiAlias::label)));
     match id {
@@ -104,7 +111,7 @@ pub fn check(key: &str, label: &'static str, default: bool) -> Param {
 /// Resolution: a preset, or Other with a field of its own (`__otherPpi` marks Other, so a typed
 /// 72 stays Other).
 fn resolution_row() -> Param {
-    Param::custom("ppi", tl!("Resolution:"), |ui, fields, _| {
+    Param::custom("ppi", tl!("Resolution:"), |ui, fields, cx| {
         let ppi = fields.number("ppi").unwrap_or(72.0);
         let preset = RESOLUTIONS.iter().position(|p| *p == ppi).filter(|_| fields.bool("__otherPpi") != Some(true));
         let other = RESOLUTION_LABELS.len() - 1;
@@ -114,10 +121,11 @@ fn resolution_row() -> Param {
             picked = Select::new(tl!("Resolution:"), Bind::given(preset.unwrap_or(other)), &entries).show(ui).events.committed().copied();
             if preset.is_none() {
                 let field = NumberField::new(tl!("Resolution:"), Bind::given(Some(ppi)))
-                    .range(1.0..=4608.0)
+                    .range(PPI_RANGE.0..=PPI_RANGE.1)
                     .step(1.0)
                     .unit_kind(UnitKind::PixelsPerInch)
                     .show(ui);
+                cx.unparsed(field.edit.unparsed);
                 typed = field.edit.events.landed().copied().flatten();
             }
         });
@@ -133,6 +141,7 @@ fn resolution_row() -> Param {
         shown.output
     })
     .companions(["__otherPpi"])
+    .on_set(|fields, key, value| if key == "ppi" { set_number_in(fields, key, &value, PPI_RANGE) } else { set_flag(fields, key, &value) })
     .opens_with(72.0)
 }
 
@@ -146,13 +155,14 @@ fn size_row(w: f64, h: f64) -> Param {
 
 /// A colour row: one of `ids` shown by its label, or Other (the last label) with a swatch that
 /// asks the host's colour picker. The value is an id or `"#rrggbb"`. `first` is where the list
-/// starts for the current values.
+/// starts for the current values, and `rule` sets the row from outside, with [`set_color_choice`] over `ids`.
 pub fn color_choice(
     key: &'static str,
     label: &'static str,
     ids: &'static [&'static str],
     labels: &'static [&'static str],
     first: impl Fn(&DialogFields) -> usize + Send + Sync + 'static,
+    rule: SetRule,
 ) -> Param {
     Param::custom(key, tl!(label), move |ui, fields, cx| {
         let current = fields.text(key).unwrap_or_default().to_string();
@@ -175,6 +185,26 @@ pub fn color_choice(
         }
         shown.output
     })
+    .on_set(rule)
+}
+
+/// Sets the color row `key` of [`color_choice`] from outside it: one of `ids`, in any case, the other word for no color
+/// (`none`, `transparent` or `null`) where `ids` has one, or a color as the export commands read it
+/// ([`color_value`](vectorcraft_color::value::color_value)), which the row keeps as `"#rrggbb"`.
+pub fn set_color_choice(fields: &mut DialogFields, key: &str, value: &Value, ids: &'static [&'static str]) -> Result<(), String> {
+    const NO_COLOR: [&str; 2] = ["none", "transparent"];
+    let text = if value.is_null() { "none" } else { value.as_str().unwrap_or_default() };
+    let is_no_color = NO_COLOR.iter().any(|word| text.eq_ignore_ascii_case(word));
+    if let Some(id) = ids.iter().find(|id| text.eq_ignore_ascii_case(id) || (is_no_color && NO_COLOR.contains(*id))) {
+        fields.set(key, *id);
+        return Ok(());
+    }
+    let Some(color) = vectorcraft_color::value::color_value(value) else {
+        return Err(format!("{}: it takes {} or a color as #rrggbb", FieldRefusal::Rejects(value).message(key), ids.join(", ")));
+    };
+    let [r, g, b, _] = color.to_rgba8(1.0);
+    fields.set(key, format!("#{r:02x}{g:02x}{b:02x}"));
+    Ok(())
 }
 
 /// The JPEG Options rows: colour model, quality, method and scans, profile and image map (not
@@ -210,6 +240,7 @@ fn quality_row() -> Param {
         }
         shown.output
     })
+    .on_set(|fields, key, value| set_number_in(fields, key, &value, (0.0, 100.0)))
     .opens_with(90.0)
 }
 
@@ -236,7 +267,7 @@ fn palette_rows() -> Vec<Param> {
         Param::new("colors", tl!("Colors:"), ParamKind::int(Some(2), Some(256), 256)),
         choice("dither", tl!("Dither:"), &Dither::ALL.map(Dither::id), &Dither::ALL.map(Dither::label)),
         Param::new("ditherAmount", tl!("Dither Amount:"), ParamKind::int(Some(0), Some(100), 100)).enabled_when_in("dither", dithering),
-        color_choice("matte", tl!("Matte:"), &MATTES, &MATTE_LABELS, |_| 0),
+        color_choice("matte", tl!("Matte:"), &MATTES, &MATTE_LABELS, |_| 0, |f, key, value| set_color_choice(f, key, &value, &MATTES)),
         check("transparency", tl!("Transparency"), true),
         choice("transparencyDither", tl!("Transparency Dither:"), &Dither::ALL.map(Dither::id), &TRANSPARENCY_DITHER_LABELS)
             .enabled_when("transparency", true),

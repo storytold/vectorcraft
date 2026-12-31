@@ -6,6 +6,7 @@
 //! (select all or cycle to a single match without recording an undo step).
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use craft_geom::PathData;
 use regex::RegexBuilder;
@@ -13,19 +14,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{ColorMode, Document, LockedArtboards, Node, NodeId, NodeKind, TextKind, TextObject};
+use vectorcraft_doc::{ColorMode, Document, LockedArtboards, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
 
+use crate::inspect::char_stroke_scale;
+
+use super::colorcmds::keeping_series_paint;
+use super::gradient::run_stroke_weight;
 use super::select::{on_artboard, walk_selectable};
-use super::typecmd::{change_font, refresh_bounds};
-use super::typemenu::{find_in_run, is_word, replace_match};
+use super::stroke::STROKE_WEIGHTS;
+use super::typecmd::{TYPE_SIZES, change_font, local_type_value, refresh_bounds};
+use super::typemenu::{is_word, replace_match};
 use super::wand::{fill_of, similar_paint, stroke_of};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 
 /// Hard cap on conditions in a [`SearchQuery`].
-pub const MAX_CONDITIONS: usize = 3;
+pub const MAX_CONDITIONS: usize = 5;
 
 const NUM_EPS: f64 = 1e-6;
 const OPACITY_EPS: f64 = 1e-4;
+const OPACITY_RANGE: (f64, f64) = (0.0, 100.0);
+
+const LEGACY_FIND_REPLACE_KEYS: &[&str] = &["find", "matchCase", "wholeWord", "hiddenLayers", "lockedLayers", "ids"];
 
 /// Registers `edit.search` and `edit.searchSelect`.
 pub fn specs() -> Vec<CommandSpec> {
@@ -35,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Search Art and Text",
             [],
             None,
-            "{query: SearchQuery} → {matched, ids}",
+            "{query: {scope?: {kind: \"document\"|\"selection\"}|{kind: \"artboard\", index}, conditions: [{field, op, value}], joiners?: [\"and\"|\"or\"], includeLockedHidden?: bool, roots?: [id]}} (1..=5 conditions, joiners.len() == conditions.len()-1; value is {kind: \"text\", pattern, matchCase?, wholeWord?} | {kind: \"color\", color: color|null, tolerance?} | {kind: \"number\"|\"font\"|\"name\"|\"objectType\"|\"path\", value}) → {matched, ids}",
             has_doc,
             cmd_search
         ),
@@ -208,14 +217,17 @@ pub enum PathSubFilter {
 }
 
 /// Typed value payload for a [`SearchCondition`].
+///
+/// Uses struct variants for primitive/newtype payloads so JSON serialization works cleanly with
+/// internal tagging (`"kind": ...`) while keeping `Text` and `Color` flat.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ConditionValue {
     Text {
         pattern: String,
-        #[serde(default)]
+        #[serde(default, rename = "matchCase")]
         match_case: bool,
-        #[serde(default)]
+        #[serde(default, rename = "wholeWord")]
         whole_word: bool,
     },
     Color {
@@ -223,11 +235,21 @@ pub enum ConditionValue {
         #[serde(default = "default_color_tolerance")]
         tolerance: f64,
     },
-    Number(f64),
-    Font(String),
-    ObjectType(ObjectKind),
-    Path(PathSubFilter),
-    Name(String),
+    Number {
+        value: f64,
+    },
+    Font {
+        value: String,
+    },
+    ObjectType {
+        value: ObjectKind,
+    },
+    Path {
+        value: PathSubFilter,
+    },
+    Name {
+        value: String,
+    },
 }
 
 fn default_color_tolerance() -> f64 {
@@ -273,12 +295,12 @@ impl ConditionField {
             Self::Text => ConditionValue::Text { pattern: String::new(), match_case: false, whole_word: false },
             Self::FillColor => ConditionValue::Color { color: Some(Color::rgb(0.0, 0.0, 0.0)), tolerance: default_color_tolerance() },
             Self::StrokeColor => ConditionValue::Color { color: Some(Color::rgb(0.0, 0.0, 0.0)), tolerance: default_color_tolerance() },
-            Self::StrokeWeight => ConditionValue::Number(1.0),
-            Self::Opacity => ConditionValue::Number(100.0),
-            Self::Font => ConditionValue::Font(String::new()),
-            Self::FontSize => ConditionValue::Number(12.0),
-            Self::Type => ConditionValue::ObjectType(ObjectKind::Path),
-            Self::Name => ConditionValue::Name(String::new()),
+            Self::StrokeWeight => ConditionValue::Number { value: 1.0 },
+            Self::Opacity => ConditionValue::Number { value: 100.0 },
+            Self::Font => ConditionValue::Font { value: String::new() },
+            Self::FontSize => ConditionValue::Number { value: 12.0 },
+            Self::Type => ConditionValue::ObjectType { value: ObjectKind::Path },
+            Self::Name => ConditionValue::Name { value: String::new() },
         }
     }
 
@@ -350,27 +372,41 @@ impl SearchCondition {
         }
     }
 
-    /// Ensures `op` and `value` match `field` (for deserialized JSON queries).
-    pub fn normalize(&mut self) {
+    fn validate(&self, cmd: &str) -> Result<()> {
         if !self.field.operators().contains(&self.op) {
-            self.op = self.field.default_op();
+            return Err(bad(cmd, format!("operator `{}` is not valid for field `{}`", self.op.label(), self.field.label())));
         }
         let valid_value = matches!(
             (&self.field, &self.value),
             (ConditionField::Text, ConditionValue::Text { .. })
                 | (ConditionField::FillColor | ConditionField::StrokeColor, ConditionValue::Color { .. })
-                | (ConditionField::StrokeWeight | ConditionField::Opacity | ConditionField::FontSize, ConditionValue::Number(_))
-                | (ConditionField::Font, ConditionValue::Font(_))
-                | (ConditionField::Type, ConditionValue::ObjectType(_) | ConditionValue::Path(_))
-                | (ConditionField::Name, ConditionValue::Name(_))
+                | (ConditionField::StrokeWeight | ConditionField::Opacity | ConditionField::FontSize, ConditionValue::Number { .. })
+                | (ConditionField::Font, ConditionValue::Font { .. })
+                | (ConditionField::Type, ConditionValue::ObjectType { .. } | ConditionValue::Path { .. })
+                | (ConditionField::Name, ConditionValue::Name { .. })
         );
         if !valid_value {
-            self.value = self.field.default_value();
+            return Err(bad(cmd, format!("condition value does not match field `{}`", self.field.label())));
         }
+        match &self.value {
+            ConditionValue::Color { tolerance, .. } if !tolerance.is_finite() || *tolerance < 0.0 => {
+                return Err(bad(cmd, "color tolerance must be a finite non-negative number"));
+            }
+            ConditionValue::Number { value } if !value.is_finite() => {
+                return Err(bad(cmd, "condition number must be finite"));
+            }
+            ConditionValue::Path { value: PathSubFilter::Length { min, max } }
+                if min.is_some_and(|v| !v.is_finite()) || max.is_some_and(|v| !v.is_finite()) =>
+            {
+                return Err(bad(cmd, "path length bounds must be finite"));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
-/// Complete multi-condition search query (`1..=3` conditions, `AND` binds tighter than `OR`).
+/// Complete multi-condition search query (`1..=5` conditions, `AND` binds tighter than `OR`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchQuery {
     #[serde(default)]
@@ -378,33 +414,42 @@ pub struct SearchQuery {
     pub conditions: Vec<SearchCondition>,
     #[serde(default)]
     pub joiners: Vec<LogicOp>,
-    #[serde(default)]
+    #[serde(default, rename = "includeLockedHidden")]
     pub include_locked_hidden: bool,
+    /// Optional explicit root IDs for [`SearchScope::Selection`] so navigation does not shrink
+    /// the original selected scope when selecting individual matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roots: Option<Vec<u64>>,
 }
 
 impl Default for SearchQuery {
     fn default() -> Self {
-        Self { scope: SearchScope::Document, conditions: vec![SearchCondition::default()], joiners: vec![], include_locked_hidden: false }
+        Self {
+            scope: SearchScope::Document,
+            conditions: vec![SearchCondition::default()],
+            joiners: vec![],
+            include_locked_hidden: false,
+            roots: None,
+        }
     }
 }
 
 impl SearchQuery {
-    /// Clamps `conditions` to `1..=MAX_CONDITIONS` and aligns `joiners.len() == conditions.len() - 1`.
-    pub fn normalized(&self) -> Self {
-        let mut q = self.clone();
-        if q.conditions.is_empty() {
-            q.conditions.push(SearchCondition::default());
+    fn validate(&self, cmd: &str) -> Result<()> {
+        if self.conditions.is_empty() || self.conditions.len() > MAX_CONDITIONS {
+            return Err(bad(cmd, format!("`conditions` must contain 1 to {MAX_CONDITIONS} items, got {}", self.conditions.len())));
         }
-        q.conditions.truncate(MAX_CONDITIONS);
-        for c in &mut q.conditions {
-            c.normalize();
+        let expected_joiners = self.conditions.len() - 1;
+        if self.joiners.len() != expected_joiners {
+            return Err(bad(
+                cmd,
+                format!("`joiners` must contain {expected_joiners} items for {} conditions, got {}", self.conditions.len(), self.joiners.len()),
+            ));
         }
-        let needed = q.conditions.len().saturating_sub(1);
-        q.joiners.truncate(needed);
-        while q.joiners.len() < needed {
-            q.joiners.push(LogicOp::And);
+        for cond in &self.conditions {
+            cond.validate(cmd)?;
         }
-        q
+        Ok(())
     }
 }
 
@@ -427,6 +472,21 @@ pub enum ReplaceAction {
 impl ReplaceAction {
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
+    }
+
+    fn validate(&self, cmd: &str) -> Result<()> {
+        match self {
+            Self::StrokeWeight(w) if !w.is_finite() || !(STROKE_WEIGHTS.0..=STROKE_WEIGHTS.1).contains(w) => {
+                Err(bad(cmd, format!("stroke weight must be from {} to {}", STROKE_WEIGHTS.0, STROKE_WEIGHTS.1)))
+            }
+            Self::Opacity(p) if !p.is_finite() || !(OPACITY_RANGE.0..=OPACITY_RANGE.1).contains(p) => {
+                Err(bad(cmd, format!("opacity must be from {} to {}", OPACITY_RANGE.0, OPACITY_RANGE.1)))
+            }
+            Self::FontSize(sz) if !sz.is_finite() || !(TYPE_SIZES.0..=TYPE_SIZES.1).contains(sz) => {
+                Err(bad(cmd, format!("font size must be from {} to {}", TYPE_SIZES.0, TYPE_SIZES.1)))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -461,6 +521,7 @@ pub fn validate_text_regex(pattern: &str, match_case: bool, whole_word: bool) ->
 }
 
 fn compile_condition(cond: &SearchCondition, cmd: &str) -> Result<CompiledCond> {
+    cond.validate(cmd)?;
     match (&cond.field, &cond.value) {
         (ConditionField::Text, ConditionValue::Text { pattern, match_case, whole_word }) => {
             let regex = if cond.op == ConditionOp::Regex && !pattern.is_empty() {
@@ -475,19 +536,19 @@ fn compile_condition(cond: &SearchCondition, cmd: &str) -> Result<CompiledCond> 
         }
         (ConditionField::FillColor, ConditionValue::Color { color, tolerance }) => {
             let paint = color.map(Paint::solid).unwrap_or(Paint::None);
-            Ok(CompiledCond::FillColor { op: cond.op, paint, tolerance: tolerance.max(0.0) })
+            Ok(CompiledCond::FillColor { op: cond.op, paint, tolerance: *tolerance })
         }
         (ConditionField::StrokeColor, ConditionValue::Color { color, tolerance }) => {
             let paint = color.map(Paint::solid).unwrap_or(Paint::None);
-            Ok(CompiledCond::StrokeColor { op: cond.op, paint, tolerance: tolerance.max(0.0) })
+            Ok(CompiledCond::StrokeColor { op: cond.op, paint, tolerance: *tolerance })
         }
-        (ConditionField::StrokeWeight, ConditionValue::Number(n)) => Ok(CompiledCond::StrokeWeight { op: cond.op, target: *n }),
-        (ConditionField::Opacity, ConditionValue::Number(n)) => Ok(CompiledCond::Opacity { op: cond.op, target: *n }),
-        (ConditionField::Font, ConditionValue::Font(family)) => Ok(CompiledCond::Font { op: cond.op, family: family.trim().to_string() }),
-        (ConditionField::FontSize, ConditionValue::Number(n)) => Ok(CompiledCond::FontSize { op: cond.op, target: *n }),
-        (ConditionField::Type, ConditionValue::ObjectType(kind)) => Ok(CompiledCond::Type { op: cond.op, kind: *kind }),
-        (ConditionField::Type, ConditionValue::Path(filter)) => Ok(CompiledCond::Path { op: cond.op, filter: filter.clone() }),
-        (ConditionField::Name, ConditionValue::Name(pattern)) => Ok(CompiledCond::Name { op: cond.op, pattern: pattern.clone() }),
+        (ConditionField::StrokeWeight, ConditionValue::Number { value }) => Ok(CompiledCond::StrokeWeight { op: cond.op, target: *value }),
+        (ConditionField::Opacity, ConditionValue::Number { value }) => Ok(CompiledCond::Opacity { op: cond.op, target: *value }),
+        (ConditionField::Font, ConditionValue::Font { value }) => Ok(CompiledCond::Font { op: cond.op, family: value.trim().to_string() }),
+        (ConditionField::FontSize, ConditionValue::Number { value }) => Ok(CompiledCond::FontSize { op: cond.op, target: *value }),
+        (ConditionField::Type, ConditionValue::ObjectType { value }) => Ok(CompiledCond::Type { op: cond.op, kind: *value }),
+        (ConditionField::Type, ConditionValue::Path { value }) => Ok(CompiledCond::Path { op: cond.op, filter: value.clone() }),
+        (ConditionField::Name, ConditionValue::Name { value }) => Ok(CompiledCond::Name { op: cond.op, pattern: value.clone() }),
         _ => Err(bad(cmd, "mismatched condition field and value")),
     }
 }
@@ -533,58 +594,49 @@ fn text_starts_with(hay: &str, needle: &str, match_case: bool, whole_word: bool)
     Some(hc.get(nc.len()).map_or(hay.len(), |(idx, _)| *idx))
 }
 
-/// Byte ranges in `t.plain_text()` matched by a `CompiledCond::Text` (staying within runs for
-/// `Contains` / `StartsWith` / `Regex` when possible so per-run formatting is preserved).
+/// Byte ranges in `t.plain_text()` matched by a `CompiledCond::Text`.
+///
+/// Scans the full plain text once in reading order so run-contained and run-spanning occurrences
+/// are both found cleanly without duplicates.
 fn text_hit_ranges(t: &TextObject, cond: &CompiledCond) -> Vec<(usize, usize)> {
     let CompiledCond::Text { op, pattern, match_case, whole_word, regex } = cond else { return vec![] };
     if pattern.is_empty() {
         return vec![];
     }
+    let plain = t.plain_text();
     match op {
         ConditionOp::Contains => {
             let mut hits = vec![];
-            let mut base = 0;
-            for (ri, r) in t.runs.iter().enumerate() {
-                if r.inline.is_none() {
-                    hits.extend(find_in_run(&t.runs, ri, pattern, *match_case, *whole_word).into_iter().map(|(a, b)| (base + a, base + b)));
-                }
-                base += r.text.len();
-            }
-            // Fallback across plain text if a match spans across a run boundary.
-            if hits.is_empty() {
-                let plain = t.plain_text();
-                let nc: Vec<char> = pattern.chars().collect();
-                let hc: Vec<(usize, char)> = plain.char_indices().collect();
-                let eq = |a: char, b: char| if *match_case { a == b } else { a == b || a.to_lowercase().eq(b.to_lowercase()) };
-                let mut i = 0;
-                while i + nc.len() <= hc.len() {
-                    if (0..nc.len()).all(|k| eq(hc[i + k].1, nc[k])) {
-                        let prev = i.checked_sub(1).and_then(|j| hc.get(j).map(|x| x.1));
-                        let next = hc.get(i + nc.len()).map(|x| x.1);
-                        if !*whole_word || (!prev.is_some_and(is_word) && !next.is_some_and(is_word)) {
-                            let start = hc[i].0;
-                            let end = hc.get(i + nc.len()).map_or(plain.len(), |x| x.0);
-                            hits.push((start, end));
-                            i += nc.len();
-                            continue;
-                        }
+            let nc: Vec<char> = pattern.chars().collect();
+            let hc: Vec<(usize, char)> = plain.char_indices().collect();
+            let eq = |a: char, b: char| if *match_case { a == b } else { a == b || a.to_lowercase().eq(b.to_lowercase()) };
+            let mut i = 0;
+            while i + nc.len() <= hc.len() {
+                if (0..nc.len()).all(|k| eq(hc[i + k].1, nc[k])) {
+                    let prev = i.checked_sub(1).and_then(|j| hc.get(j).map(|x| x.1));
+                    let next = hc.get(i + nc.len()).map(|x| x.1);
+                    if !*whole_word || (!prev.is_some_and(is_word) && !next.is_some_and(is_word)) {
+                        let start = hc[i].0;
+                        let end = hc.get(i + nc.len()).map_or(plain.len(), |x| x.0);
+                        hits.push((start, end));
+                        i += nc.len();
+                        continue;
                     }
-                    i += 1;
                 }
+                i += 1;
             }
             hits
         }
         ConditionOp::Equals => {
-            let plain = t.plain_text();
-            if text_matches_eq(&plain, pattern, *match_case) { vec![(0, plain.len())] } else { vec![] }
+            if text_matches_eq(&plain, pattern, *match_case) {
+                vec![(0, plain.len())]
+            } else {
+                vec![]
+            }
         }
-        ConditionOp::StartsWith => {
-            let plain = t.plain_text();
-            text_starts_with(&plain, pattern, *match_case, *whole_word).map(|end| vec![(0, end)]).unwrap_or_default()
-        }
+        ConditionOp::StartsWith => text_starts_with(&plain, pattern, *match_case, *whole_word).map(|end| vec![(0, end)]).unwrap_or_default(),
         ConditionOp::Regex => {
             let Some(re) = regex else { return vec![] };
-            let plain = t.plain_text();
             re.find_iter(&plain).filter(|m| m.start() < m.end()).map(|m| (m.start(), m.end())).collect()
         }
         _ => vec![],
@@ -625,66 +677,154 @@ fn node_matches_path_filter(n: &Node, filter: &PathSubFilter, in_compound: bool)
     }
 }
 
+fn text_point_scale(t: &TextObject) -> f64 {
+    t.style_scale().map_or(1.0, |sc| sc.points)
+}
+
+fn shown_run_stroke_weight(t: &TextObject, run: &TextRun) -> f64 {
+    if run.style.stroke.is_none() { 0.0 } else { run.style.stroke_width * char_stroke_scale(t) }
+}
+
+fn local_stroke_width(t: &TextObject, width: f64, cmd: &str) -> Result<f64> {
+    let k = char_stroke_scale(t);
+    if !k.is_finite() || k <= 0.0 {
+        return Err(bad(cmd, "text transform is collapsed or unrepresentable"));
+    }
+    let local = width / k;
+    if !local.is_finite() || local.abs() > crate::MAX_COORD || (width != 0.0 && local == 0.0) {
+        return Err(bad(cmd, "stroke weight cannot be represented with this text transform"));
+    }
+    Ok(local)
+}
+
 impl CompiledCond {
-    fn matches(&self, n: &Node, mode: ColorMode, in_compound: bool) -> bool {
+    fn is_per_run_style(&self) -> bool {
+        matches!(self, Self::FillColor { .. } | Self::StrokeColor { .. } | Self::StrokeWeight { .. } | Self::Font { .. } | Self::FontSize { .. })
+    }
+
+    fn matches_run(&self, t: &TextObject, run: &TextRun, mode: ColorMode) -> bool {
         match self {
-            Self::Text { .. } => {
-                let NodeKind::Text(t) = &n.kind else { return false };
-                !text_hit_ranges(t, self).is_empty()
-            }
-            Self::FillColor { op, paint, tolerance } => {
-                if !supports_paint(n) {
-                    return false;
-                }
-                let actual = fill_of(n);
-                match op {
-                    ConditionOp::Is => similar_paint(&actual, paint, 0.0, mode),
-                    ConditionOp::IsNot => !similar_paint(&actual, paint, 0.0, mode),
-                    ConditionOp::Near => similar_paint(&actual, paint, *tolerance, mode),
-                    _ => false,
-                }
-            }
-            Self::StrokeColor { op, paint, tolerance } => {
-                if !supports_paint(n) {
-                    return false;
-                }
-                let (actual, _) = stroke_of(n);
-                match op {
-                    ConditionOp::Is => similar_paint(&actual, paint, 0.0, mode),
-                    ConditionOp::IsNot => !similar_paint(&actual, paint, 0.0, mode),
-                    ConditionOp::Near => similar_paint(&actual, paint, *tolerance, mode),
-                    _ => false,
-                }
-            }
-            Self::StrokeWeight { op, target } => {
-                if !supports_paint(n) {
-                    return false;
-                }
-                let (paint, w) = stroke_of(n);
-                let actual = if paint.is_none() { 0.0 } else { w };
-                compare_num(actual, *op, *target, NUM_EPS)
-            }
-            Self::Opacity { op, target } => compare_num(f64::from(n.opacity) * 100.0, *op, *target, OPACITY_EPS),
+            Self::FillColor { op, paint, tolerance } => match op {
+                ConditionOp::Is => similar_paint(&run.style.fill, paint, 0.0, mode),
+                ConditionOp::IsNot => !similar_paint(&run.style.fill, paint, 0.0, mode),
+                ConditionOp::Near => similar_paint(&run.style.fill, paint, *tolerance, mode),
+                _ => false,
+            },
+            Self::StrokeColor { op, paint, tolerance } => match op {
+                ConditionOp::Is => similar_paint(&run.style.stroke, paint, 0.0, mode),
+                ConditionOp::IsNot => !similar_paint(&run.style.stroke, paint, 0.0, mode),
+                ConditionOp::Near => similar_paint(&run.style.stroke, paint, *tolerance, mode),
+                _ => false,
+            },
+            Self::StrokeWeight { op, target } => compare_num(shown_run_stroke_weight(t, run), *op, *target, NUM_EPS),
             Self::Font { op, family } => {
                 if family.is_empty() {
                     return false;
                 }
-                let NodeKind::Text(t) = &n.kind else { return false };
-                let has = t.runs.iter().any(|r| r.style.font_family.eq_ignore_ascii_case(family));
+                let has = run.style.font_family.eq_ignore_ascii_case(family);
                 match op {
                     ConditionOp::Is => has,
                     ConditionOp::IsNot => !has,
                     _ => false,
                 }
             }
-            Self::FontSize { op, target } => {
+            Self::FontSize { op, target } => compare_num(run.style.size * text_point_scale(t), *op, *target, NUM_EPS),
+            _ => true,
+        }
+    }
+
+    fn matches(&self, n: &Node, mode: ColorMode, in_compound: bool) -> bool {
+        match self {
+            Self::Text { .. } => {
+                let NodeKind::Text(t) = &n.kind else { return false };
+                !text_hit_ranges(t, self).is_empty()
+            }
+            Self::FillColor { op, paint, tolerance } => match &n.kind {
+                NodeKind::Text(t) => {
+                    if t.runs.is_empty() {
+                        return false;
+                    }
+                    if *op == ConditionOp::IsNot {
+                        t.runs.iter().all(|r| self.matches_run(t, r, mode))
+                    } else {
+                        t.runs.iter().any(|r| self.matches_run(t, r, mode))
+                    }
+                }
+                _ if supports_paint(n) => {
+                    let actual = fill_of(n);
+                    match op {
+                        ConditionOp::Is => similar_paint(&actual, paint, 0.0, mode),
+                        ConditionOp::IsNot => !similar_paint(&actual, paint, 0.0, mode),
+                        ConditionOp::Near => similar_paint(&actual, paint, *tolerance, mode),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            },
+            Self::StrokeColor { op, paint, tolerance } => match &n.kind {
+                NodeKind::Text(t) => {
+                    if t.runs.is_empty() {
+                        return false;
+                    }
+                    if *op == ConditionOp::IsNot {
+                        t.runs.iter().all(|r| self.matches_run(t, r, mode))
+                    } else {
+                        t.runs.iter().any(|r| self.matches_run(t, r, mode))
+                    }
+                }
+                _ if supports_paint(n) => {
+                    let (actual, _) = stroke_of(n);
+                    match op {
+                        ConditionOp::Is => similar_paint(&actual, paint, 0.0, mode),
+                        ConditionOp::IsNot => !similar_paint(&actual, paint, 0.0, mode),
+                        ConditionOp::Near => similar_paint(&actual, paint, *tolerance, mode),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            },
+            Self::StrokeWeight { op, target } => match &n.kind {
+                NodeKind::Text(t) => {
+                    if t.runs.is_empty() {
+                        return false;
+                    }
+                    if *op == ConditionOp::Ne {
+                        t.runs.iter().all(|r| self.matches_run(t, r, mode))
+                    } else {
+                        t.runs.iter().any(|r| self.matches_run(t, r, mode))
+                    }
+                }
+                _ if supports_paint(n) => {
+                    let (paint, w) = stroke_of(n);
+                    let actual = if paint.is_none() { 0.0 } else { w };
+                    compare_num(actual, *op, *target, NUM_EPS)
+                }
+                _ => false,
+            },
+            Self::Opacity { op, target } => compare_num(f64::from(n.opacity) * 100.0, *op, *target, OPACITY_EPS),
+            Self::Font { op, family } => {
+                if family.is_empty() {
+                    return false;
+                }
                 let NodeKind::Text(t) = &n.kind else { return false };
                 if t.runs.is_empty() {
                     return false;
                 }
-                match op {
-                    ConditionOp::Ne => t.runs.iter().all(|r| compare_num(r.style.size, *op, *target, NUM_EPS)),
-                    _ => t.runs.iter().any(|r| compare_num(r.style.size, *op, *target, NUM_EPS)),
+                if *op == ConditionOp::IsNot {
+                    t.runs.iter().all(|r| self.matches_run(t, r, mode))
+                } else {
+                    t.runs.iter().any(|r| self.matches_run(t, r, mode))
+                }
+            }
+            Self::FontSize { op, .. } => {
+                let NodeKind::Text(t) = &n.kind else { return false };
+                if t.runs.is_empty() {
+                    return false;
+                }
+                if *op == ConditionOp::Ne {
+                    t.runs.iter().all(|r| self.matches_run(t, r, mode))
+                } else {
+                    t.runs.iter().any(|r| self.matches_run(t, r, mode))
                 }
             }
             Self::Type { op, kind } => {
@@ -719,26 +859,50 @@ impl CompiledCond {
     }
 }
 
+/// Splits `0..count` into consecutive `AND`-linked ranges separated by [`LogicOp::Or`].
+fn or_slices(count: usize, joiners: &[LogicOp]) -> Vec<Range<usize>> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut slices = Vec::new();
+    let mut start = 0;
+    for (i, op) in joiners.iter().enumerate().take(count.saturating_sub(1)) {
+        if *op == LogicOp::Or {
+            slices.push(start..i + 1);
+            start = i + 1;
+        }
+    }
+    slices.push(start..count);
+    slices
+}
+
 /// Evaluates `AND`-before-`OR` precedence by splitting on [`LogicOp::Or`] boundaries:
 /// returns `true` iff any `OR`-separated slice has all of its conditions match.
 pub fn eval_precedence(results: &[bool], joiners: &[LogicOp]) -> bool {
-    if results.is_empty() {
-        return false;
-    }
-    let mut slice_ok = results[0];
-    for (i, &res) in results.iter().enumerate().skip(1) {
-        let op = joiners.get(i - 1).copied().unwrap_or(LogicOp::And);
-        match op {
-            LogicOp::And => slice_ok = slice_ok && res,
-            LogicOp::Or => {
-                if slice_ok {
-                    return true;
-                }
-                slice_ok = res;
+    or_slices(results.len(), joiners).into_iter().any(|r| results[r].iter().all(|&b| b))
+}
+
+fn matching_slices(results: &[bool], joiners: &[LogicOp]) -> Vec<Range<usize>> {
+    or_slices(results.len(), joiners).into_iter().filter(|r| results[r.clone()].iter().all(|&b| b)).collect()
+}
+
+/// Computes which runs of `t` match the query's matching `OR`-slices.
+fn matching_runs_for_text(t: &TextObject, compiled: &[CompiledCond], slices: &[Range<usize>], mode: ColorMode) -> Vec<bool> {
+    let n = t.runs.len();
+    let mut mask = vec![false; n];
+    for slice in slices {
+        let style_conds: Vec<&CompiledCond> = compiled[slice.clone()].iter().filter(|c| c.is_per_run_style()).collect();
+        if style_conds.is_empty() {
+            mask.fill(true);
+            return mask;
+        }
+        for (ri, run) in t.runs.iter().enumerate() {
+            if !mask[ri] && style_conds.iter().all(|c| c.matches_run(t, run, mode)) {
+                mask[ri] = true;
             }
         }
     }
-    slice_ok
+    mask
 }
 
 /// Collects candidate node IDs for `query.scope`, skipping locked/hidden objects and descendants
@@ -791,7 +955,10 @@ fn collect_candidates(s: &Session, query: &SearchQuery, cmd: &str) -> Result<Vec
                     }
                 }
             }
-            let sel: HashSet<NodeId> = st.selection.objects.iter().copied().collect();
+            let sel: HashSet<NodeId> = match &query.roots {
+                Some(roots) => roots.iter().copied().map(NodeId).collect(),
+                None => st.selection.objects.iter().copied().collect(),
+            };
             let open: HashSet<NodeId> = iso.and_then(|id| doc.ancestry(id)).into_iter().flatten().collect();
             let walker = SelWalk { sel: &sel, open: &open, include_lh: query.include_locked_hidden, is_locked: |n: &Node| is_locked(n, &locks) };
             for layer in &doc.layers {
@@ -836,9 +1003,9 @@ pub fn evaluate_query(s: &Session, query: &SearchQuery) -> Result<Vec<NodeId>> {
 }
 
 fn evaluate_query_for(s: &Session, query: &SearchQuery, cmd: &str) -> Result<Vec<NodeId>> {
-    let q = query.normalized();
-    let compiled: Vec<CompiledCond> = q.conditions.iter().map(|c| compile_condition(c, cmd)).collect::<Result<Vec<_>>>()?;
-    let candidates = collect_candidates(s, &q, cmd)?;
+    query.validate(cmd)?;
+    let compiled: Vec<CompiledCond> = query.conditions.iter().map(|c| compile_condition(c, cmd)).collect::<Result<Vec<_>>>()?;
+    let candidates = collect_candidates(s, query, cmd)?;
     let st = s.doc()?;
     let mode = st.doc.color_mode;
     let mut matches = Vec::new();
@@ -855,7 +1022,7 @@ fn evaluate_query_for(s: &Session, query: &SearchQuery, cmd: &str) -> Result<Vec
         for cond in &compiled {
             flags.push(cond.matches(node, mode, in_compound));
         }
-        if eval_precedence(&flags, &q.joiners) {
+        if eval_precedence(&flags, &query.joiners) {
             matches.push(id);
         }
     }
@@ -878,18 +1045,38 @@ fn stored_paint(opt: Option<Color>, mode: ColorMode) -> Paint {
     }
 }
 
-fn replace_text_node(t: &mut TextObject, rep: &str, text_cond: Option<&CompiledCond>, styles: &TypeStyles) -> bool {
-    let plain = t.plain_text();
-    let ranges: Vec<(usize, usize)> = match text_cond {
-        Some(cond) => text_hit_ranges(t, cond),
-        None => {
-            if plain == rep {
-                return false;
-            }
-            vec![(0, plain.len())]
+fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_by_key(|&(a, b)| (a, b));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        if let Some(last) = merged.last_mut()
+            && a <= last.1
+        {
+            last.1 = last.1.max(b);
+            continue;
         }
+        merged.push((a, b));
+    }
+    merged
+}
+
+fn replace_text_node(t: &mut TextObject, rep: &str, text_ranges: Option<Vec<(usize, usize)>>, styles: &TypeStyles) -> bool {
+    let plain = t.plain_text();
+    let Some(ranges) = text_ranges else {
+        if plain == rep {
+            return false;
+        }
+        vectorcraft_text::edit::replace_plain(t, 0, plain.len(), rep, styles);
+        if t.plain_text() == plain {
+            return false;
+        }
+        refresh_bounds(t);
+        return true;
     };
-    let hits: Vec<(usize, usize)> = ranges.into_iter().filter(|(a, b)| plain.get(*a..*b) != Some(rep)).collect();
+    let hits: Vec<(usize, usize)> = merge_ranges(ranges).into_iter().filter(|(a, b)| plain.get(*a..*b) != Some(rep)).collect();
     if hits.is_empty() {
         return false;
     }
@@ -905,13 +1092,16 @@ fn replace_text_node(t: &mut TextObject, rep: &str, text_cond: Option<&CompiledC
         true
     };
     let multi_run = hits.iter().any(|(a, b)| spans_runs(*a, *b));
-    if multi_run || (text_cond.is_some() && hits.iter().any(|(a, b)| plain.get(*a..*b).is_some_and(|s| s.contains('\n'))) && !rep.contains('\n')) {
+    if multi_run || hits.iter().any(|(a, b)| plain.get(*a..*b).is_some_and(|s| s.contains('\n'))) && !rep.contains('\n') {
         let edits: Vec<_> = hits.into_iter().map(|(a, b)| (a, b, rep)).collect();
         vectorcraft_text::edit::replace_plain_each(t, &edits, styles);
     } else {
         for (a, b) in hits.into_iter().rev() {
             replace_match(t, a, b, rep, styles);
         }
+    }
+    if t.plain_text() == plain {
+        return false;
     }
     refresh_bounds(t);
     true
@@ -928,21 +1118,43 @@ enum NodeReplaceOutcome {
     Skipped,
 }
 
-fn replace_paint_on_node(n: &mut Node, paint: Paint, is_fill: bool) -> NodeReplaceOutcome {
+fn replace_paint_on_node(n: &mut Node, paint: Paint, is_fill: bool, run_mask: Option<&[bool]>) -> NodeReplaceOutcome {
     if !supports_paint(n) {
         return NodeReplaceOutcome::Skipped;
     }
     match &mut n.kind {
         NodeKind::Text(t) => {
             let mut changed = false;
-            for r in &mut t.runs {
-                let slot = if is_fill { &mut r.style.fill } else { &mut r.style.stroke };
-                if *slot != paint {
-                    *slot = paint.clone();
+            let mut stroke_grown = false;
+            for (ri, r) in t.runs.iter_mut().enumerate() {
+                if run_mask.is_some_and(|m| !m.get(ri).copied().unwrap_or(false)) {
+                    continue;
+                }
+                if is_fill {
+                    if r.style.fill != paint {
+                        r.style.fill = paint.clone();
+                        changed = true;
+                    }
+                } else if r.style.stroke != paint {
+                    let was_none = r.style.stroke.is_none();
+                    r.style.stroke = paint.clone();
+                    if was_none && !paint.is_none() {
+                        let before_w = r.style.stroke_width;
+                        run_stroke_weight(&mut r.style);
+                        stroke_grown |= (r.style.stroke_width - before_w).abs() > NUM_EPS;
+                    }
                     changed = true;
                 }
             }
-            if changed { NodeReplaceOutcome::Updated } else { NodeReplaceOutcome::Unchanged }
+            if changed {
+                vectorcraft_text::edit::normalize(&mut t.runs);
+                if stroke_grown {
+                    refresh_bounds(t);
+                }
+                NodeReplaceOutcome::Updated
+            } else {
+                NodeReplaceOutcome::Unchanged
+            }
         }
         _ => {
             let current = if is_fill { n.appearance.fill_paint() } else { n.appearance.stroke_paint() };
@@ -959,87 +1171,101 @@ fn replace_paint_on_node(n: &mut Node, paint: Paint, is_fill: bool) -> NodeRepla
     }
 }
 
-fn replace_stroke_weight_on_node(n: &mut Node, w: f64) -> NodeReplaceOutcome {
+fn replace_stroke_weight_on_node(n: &mut Node, w: f64, run_mask: Option<&[bool]>, cmd: &str) -> Result<NodeReplaceOutcome> {
     if !supports_paint(n) {
-        return NodeReplaceOutcome::Skipped;
+        return Ok(NodeReplaceOutcome::Skipped);
     }
-    let width = w.clamp(0.0, 1000.0);
     match &mut n.kind {
         NodeKind::Text(t) => {
-            let mut any_stroked = false;
+            let any_target =
+                t.runs.iter().enumerate().any(|(ri, r)| !r.style.stroke.is_none() && run_mask.is_none_or(|m| m.get(ri).copied().unwrap_or(false)));
+            if !any_target {
+                return Ok(NodeReplaceOutcome::Skipped);
+            }
+            let local = local_stroke_width(t, w, cmd)?;
             let mut changed = false;
-            for r in &mut t.runs {
-                if !r.style.stroke.is_none() {
-                    any_stroked = true;
-                    if (r.style.stroke_width - width).abs() > NUM_EPS {
-                        r.style.stroke_width = width;
-                        changed = true;
-                    }
+            for (ri, r) in t.runs.iter_mut().enumerate() {
+                if run_mask.is_some_and(|m| !m.get(ri).copied().unwrap_or(false)) || r.style.stroke.is_none() {
+                    continue;
+                }
+                if (r.style.stroke_width - local).abs() > NUM_EPS {
+                    r.style.stroke_width = local;
+                    changed = true;
                 }
             }
-            if !any_stroked {
-                NodeReplaceOutcome::Skipped
-            } else if changed {
+            if changed {
+                vectorcraft_text::edit::normalize(&mut t.runs);
                 refresh_bounds(t);
-                NodeReplaceOutcome::Updated
+                Ok(NodeReplaceOutcome::Updated)
             } else {
-                NodeReplaceOutcome::Unchanged
+                Ok(NodeReplaceOutcome::Unchanged)
             }
         }
         _ => {
             if let Some(stroke) = n.appearance.stroke_mut().filter(|s| !s.paint.is_none()) {
-                if (stroke.width - width).abs() > NUM_EPS {
-                    stroke.width = width;
-                    NodeReplaceOutcome::Updated
+                if (stroke.width - w).abs() > NUM_EPS {
+                    stroke.width = w;
+                    Ok(NodeReplaceOutcome::Updated)
                 } else {
-                    NodeReplaceOutcome::Unchanged
+                    Ok(NodeReplaceOutcome::Unchanged)
                 }
             } else {
-                NodeReplaceOutcome::Skipped
+                Ok(NodeReplaceOutcome::Skipped)
             }
         }
     }
 }
 
+struct NodeMatchInfo {
+    id: NodeId,
+    run_mask: Vec<bool>,
+    text_ranges: Option<Vec<(usize, usize)>>,
+}
+
 fn apply_replace_to_node(
     n: &mut Node,
     replace: &ReplaceAction,
-    first_text_cond: Option<&CompiledCond>,
+    info: &NodeMatchInfo,
     mode: ColorMode,
     styles: &TypeStyles,
-) -> NodeReplaceOutcome {
+    cmd: &str,
+) -> Result<NodeReplaceOutcome> {
+    let run_mask = (!info.run_mask.is_empty()).then_some(info.run_mask.as_slice());
     match replace {
-        ReplaceAction::None => NodeReplaceOutcome::Unchanged,
+        ReplaceAction::None => Ok(NodeReplaceOutcome::Unchanged),
         ReplaceAction::Text(rep) => match &mut n.kind {
             NodeKind::Text(t) => {
-                if replace_text_node(t, rep, first_text_cond, styles) {
-                    NodeReplaceOutcome::Updated
+                if replace_text_node(t, rep, info.text_ranges.clone(), styles) {
+                    Ok(NodeReplaceOutcome::Updated)
                 } else {
-                    NodeReplaceOutcome::Unchanged
+                    Ok(NodeReplaceOutcome::Unchanged)
                 }
             }
-            _ => NodeReplaceOutcome::Skipped,
+            _ => Ok(NodeReplaceOutcome::Skipped),
         },
-        ReplaceAction::FillColor(opt_color) => replace_paint_on_node(n, stored_paint(*opt_color, mode), true),
-        ReplaceAction::StrokeColor(opt_color) => replace_paint_on_node(n, stored_paint(*opt_color, mode), false),
-        ReplaceAction::StrokeWeight(w) => replace_stroke_weight_on_node(n, *w),
+        ReplaceAction::FillColor(opt_color) => Ok(replace_paint_on_node(n, stored_paint(*opt_color, mode), true, run_mask)),
+        ReplaceAction::StrokeColor(opt_color) => Ok(replace_paint_on_node(n, stored_paint(*opt_color, mode), false, run_mask)),
+        ReplaceAction::StrokeWeight(w) => replace_stroke_weight_on_node(n, *w, run_mask, cmd),
         ReplaceAction::Opacity(pct) => {
-            let target = (pct.clamp(0.0, 100.0) / 100.0) as f32;
+            let target = (pct / 100.0) as f32;
             if (n.opacity - target).abs() > 1e-6 {
                 n.opacity = target;
-                NodeReplaceOutcome::Updated
+                Ok(NodeReplaceOutcome::Updated)
             } else {
-                NodeReplaceOutcome::Unchanged
+                Ok(NodeReplaceOutcome::Unchanged)
             }
         }
         ReplaceAction::Font(family) => {
             let family = family.trim();
             if family.is_empty() {
-                return NodeReplaceOutcome::Skipped;
+                return Ok(NodeReplaceOutcome::Skipped);
             }
-            let NodeKind::Text(t) = &mut n.kind else { return NodeReplaceOutcome::Skipped };
+            let NodeKind::Text(t) = &mut n.kind else { return Ok(NodeReplaceOutcome::Skipped) };
             let mut changed = false;
-            for r in &mut t.runs {
+            for (ri, r) in t.runs.iter_mut().enumerate() {
+                if run_mask.is_some_and(|m| !m.get(ri).copied().unwrap_or(false)) {
+                    continue;
+                }
                 if !r.style.font_family.eq_ignore_ascii_case(family) {
                     change_font(&mut r.style, Some(family), None);
                     changed = true;
@@ -1048,65 +1274,118 @@ fn apply_replace_to_node(
             if changed {
                 vectorcraft_text::edit::normalize(&mut t.runs);
                 refresh_bounds(t);
-                NodeReplaceOutcome::Updated
+                Ok(NodeReplaceOutcome::Updated)
             } else {
-                NodeReplaceOutcome::Unchanged
+                Ok(NodeReplaceOutcome::Unchanged)
             }
         }
         ReplaceAction::FontSize(sz) => {
-            let size = sz.clamp(0.1, 1296.0);
-            let NodeKind::Text(t) = &mut n.kind else { return NodeReplaceOutcome::Skipped };
+            let NodeKind::Text(t) = &mut n.kind else { return Ok(NodeReplaceOutcome::Skipped) };
+            let any_target = t.runs.iter().enumerate().any(|(ri, _)| run_mask.is_none_or(|m| m.get(ri).copied().unwrap_or(false)));
+            if !any_target {
+                return Ok(NodeReplaceOutcome::Unchanged);
+            }
+            let local = local_type_value(t, *sz, TYPE_SIZES, false, cmd)?;
             let mut changed = false;
-            for r in &mut t.runs {
-                if (r.style.size - size).abs() > NUM_EPS {
-                    r.style.size = size;
+            for (ri, r) in t.runs.iter_mut().enumerate() {
+                if run_mask.is_some_and(|m| !m.get(ri).copied().unwrap_or(false)) {
+                    continue;
+                }
+                if (r.style.size - local).abs() > NUM_EPS {
+                    r.style.size = local;
                     changed = true;
                 }
             }
             if changed {
+                vectorcraft_text::edit::normalize(&mut t.runs);
                 refresh_bounds(t);
-                NodeReplaceOutcome::Updated
+                Ok(NodeReplaceOutcome::Updated)
             } else {
-                NodeReplaceOutcome::Unchanged
+                Ok(NodeReplaceOutcome::Unchanged)
             }
         }
         ReplaceAction::Name(name) => {
             let next = (!name.is_empty()).then(|| name.clone());
             if n.name != next {
                 n.name = next;
-                NodeReplaceOutcome::Updated
+                Ok(NodeReplaceOutcome::Updated)
             } else {
-                NodeReplaceOutcome::Unchanged
+                Ok(NodeReplaceOutcome::Unchanged)
             }
         }
     }
 }
 
 fn execute_search_replace_for(s: &mut Session, query: &SearchQuery, replace: &ReplaceAction, cmd: &str) -> Result<SearchReplaceResult> {
-    let q = query.normalized();
-    let compiled: Vec<CompiledCond> = q.conditions.iter().map(|c| compile_condition(c, cmd)).collect::<Result<Vec<_>>>()?;
-    let ids = evaluate_query_for(s, &q, cmd)?;
-    let matched = ids.len();
+    query.validate(cmd)?;
+    replace.validate(cmd)?;
+    let compiled: Vec<CompiledCond> = query.conditions.iter().map(|c| compile_condition(c, cmd)).collect::<Result<Vec<_>>>()?;
+    let candidates = collect_candidates(s, query, cmd)?;
+    let mut matches: Vec<NodeMatchInfo> = Vec::new();
+    {
+        let st = s.doc()?;
+        let mode = st.doc.color_mode;
+        let mut flags = Vec::with_capacity(compiled.len());
+        for id in candidates {
+            let Some(node) = st.doc.node(id) else { continue };
+            let in_compound = st
+                .doc
+                .ancestry(id)
+                .into_iter()
+                .flatten()
+                .any(|aid| aid != id && st.doc.node(aid).is_some_and(|a| matches!(a.kind, NodeKind::Compound { .. })));
+            flags.clear();
+            for cond in &compiled {
+                flags.push(cond.matches(node, mode, in_compound));
+            }
+            let slices = matching_slices(&flags, &query.joiners);
+            if slices.is_empty() {
+                continue;
+            }
+            let (run_mask, text_ranges) = match &node.kind {
+                NodeKind::Text(t) => {
+                    let mask = matching_runs_for_text(t, &compiled, &slices, mode);
+                    let mut ranges = Vec::new();
+                    let mut saw_text_cond = false;
+                    for slice in &slices {
+                        for cond in &compiled[slice.clone()] {
+                            if matches!(cond, CompiledCond::Text { .. }) {
+                                saw_text_cond = true;
+                                ranges.extend(text_hit_ranges(t, cond));
+                            }
+                        }
+                    }
+                    (mask, saw_text_cond.then_some(ranges))
+                }
+                _ => (Vec::new(), None),
+            };
+            matches.push(NodeMatchInfo { id, run_mask, text_ranges });
+        }
+    }
+
+    let matched = matches.len();
     if matched == 0 || replace.is_none() {
         return Ok(SearchReplaceResult { matched, updated: 0, skipped: 0 });
     }
 
-    let first_text_cond = compiled.iter().find(|c| matches!(c, CompiledCond::Text { .. }));
+    let ids: Vec<NodeId> = matches.iter().map(|m| m.id).collect();
     let mut updated = 0usize;
     let mut skipped = 0usize;
 
     super::overprint::edit_counted(s, "Search & Replace", |d: &mut Document| {
         let mode = d.color_mode;
         let styles = TypeStyles::of(d);
-        for &id in &ids {
-            let Some(n) = d.node_mut(id) else { continue };
-            match apply_replace_to_node(n, replace, first_text_cond, mode, &styles) {
-                NodeReplaceOutcome::Updated => updated += 1,
-                NodeReplaceOutcome::Skipped => skipped += 1,
-                NodeReplaceOutcome::Unchanged => {}
+        keeping_series_paint(d, &ids, |d| {
+            for info in &matches {
+                let Some(n) = d.node_mut(info.id) else { continue };
+                match apply_replace_to_node(n, replace, info, mode, &styles, cmd)? {
+                    NodeReplaceOutcome::Updated => updated += 1,
+                    NodeReplaceOutcome::Skipped => skipped += 1,
+                    NodeReplaceOutcome::Unchanged => {}
+                }
             }
-        }
-        Ok(updated)
+            Ok(updated)
+        })
     })?;
 
     Ok(SearchReplaceResult { matched, updated, skipped })
@@ -1114,7 +1393,9 @@ fn execute_search_replace_for(s: &mut Session, query: &SearchQuery, replace: &Re
 
 fn parse_query_param(p: &Value, cmd: &str) -> Result<SearchQuery> {
     let raw = p.get("query").unwrap_or(p);
-    serde_json::from_value::<SearchQuery>(raw.clone()).map_err(|e| bad(cmd, format!("invalid `query`: {e}")))
+    let query: SearchQuery = serde_json::from_value(raw.clone()).map_err(|e| bad(cmd, format!("invalid `query`: {e}")))?;
+    query.validate(cmd)?;
+    Ok(query)
 }
 
 fn cmd_search(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1134,13 +1415,13 @@ fn cmd_search_select(s: &mut Session, p: &Value) -> Result<Value> {
     let matched = ids.len();
     let index = match p.get("index") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, "`index` must be a non-negative integer"))? as usize),
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, "`index` must be a non-negative integer"))?),
     };
     if matched == 0 {
         return Ok(json!({ "matched": 0, "ids": [], "selectedId": Value::Null }));
     }
     if let Some(i) = index {
-        let target = ids[i % matched];
+        let target = ids[(i % matched as u64) as usize];
         s.select(|_, sel| sel.set([target]))?;
         let bounds = s.doc()?.doc.node(target).and_then(|n| n.geometric_bounds()).map(|r| json!([r.x0, r.y0, r.x1, r.y1]));
         Ok(json!({
@@ -1161,11 +1442,19 @@ fn cmd_search_select(s: &mut Session, p: &Value) -> Result<Value> {
 /// Handles structured `{ query, replace? }` calls sent through `edit.findReplace`.
 pub(crate) fn run_structured_find_replace(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.findReplace";
+    if let Some(obj) = p.as_object() {
+        for &legacy in LEGACY_FIND_REPLACE_KEYS {
+            if obj.contains_key(legacy) {
+                return Err(bad(C, format!("cannot combine `query` with legacy parameter `{legacy}`")));
+            }
+        }
+    }
     let query = parse_query_param(p, C)?;
     let replace = match p.get("replace") {
         None | Some(Value::Null) => ReplaceAction::None,
         Some(v) => serde_json::from_value::<ReplaceAction>(v.clone()).map_err(|e| bad(C, format!("invalid `replace`: {e}")))?,
     };
+    replace.validate(C)?;
     let res = execute_search_replace_for(s, &query, &replace, C)?;
     Ok(json!({
         "matched": res.matched,
@@ -1198,7 +1487,7 @@ mod tests {
         s.execute("stroke.set", &json!({"ids": [r2.0], "weight": 1.0})).unwrap();
         s.execute("object.setProps", &json!({"ids": [r2.0], "opacity": 0.4, "name": "Subtle Box"})).unwrap();
 
-        // Blue point text with red fill (#e53935) and "Hello World 42"
+        // Point text with red fill (#e53935) and "Hello World 42"
         let t1 =
             NodeId(s.execute("text.create", &json!({"x": 10, "y": 120, "text": "Hello World 42", "size": 18.0})).unwrap()["id"].as_u64().unwrap());
         s.execute("paint.setFill", &json!({"ids": [t1.0], "color": "#e53935"})).unwrap();
@@ -1219,7 +1508,6 @@ mod tests {
 
     #[test]
     fn precedence_all_four_3_condition_permutations_and_shorter_queries() {
-        // Pure boolean truth-table verification for AND binding tighter than OR.
         for a in [false, true] {
             for b in [false, true] {
                 for c in [false, true] {
@@ -1233,8 +1521,10 @@ mod tests {
                 }
             }
         }
+        // 5-condition AND-before-OR: (T && F) || (T && T && T) == true
+        assert!(eval_precedence(&[true, false, true, true, true], &[LogicOp::And, LogicOp::Or, LogicOp::And, LogicOp::And]));
+        assert!(!eval_precedence(&[true, false, true, false, true], &[LogicOp::And, LogicOp::Or, LogicOp::And, LogicOp::And]));
 
-        // Document-level verification of all 4 joiner permutations on 3 conditions.
         let (s, r1, r2, t1, t2) = setup_doc();
         let red = Color::from_hex("#e53935").unwrap();
         let c_red_fill = SearchCondition {
@@ -1242,11 +1532,11 @@ mod tests {
             op: ConditionOp::Is,
             value: ConditionValue::Color { color: Some(red), tolerance: 0.0 },
         };
-        let c_thick_stroke = SearchCondition { field: ConditionField::StrokeWeight, op: ConditionOp::Gt, value: ConditionValue::Number(2.0) };
+        let c_thick_stroke =
+            SearchCondition { field: ConditionField::StrokeWeight, op: ConditionOp::Gt, value: ConditionValue::Number { value: 2.0 } };
         let c_point_text =
-            SearchCondition { field: ConditionField::Type, op: ConditionOp::Is, value: ConditionValue::ObjectType(ObjectKind::PointText) };
+            SearchCondition { field: ConditionField::Type, op: ConditionOp::Is, value: ConditionValue::ObjectType { value: ObjectKind::PointText } };
 
-        // AND / AND: red fill AND stroke > 2 AND point text => none
         let q_and_and = SearchQuery {
             conditions: vec![c_red_fill.clone(), c_thick_stroke.clone(), c_point_text.clone()],
             joiners: vec![LogicOp::And, LogicOp::And],
@@ -1254,7 +1544,6 @@ mod tests {
         };
         assert_eq!(evaluate_query(&s, &q_and_and).unwrap(), vec![]);
 
-        // OR / OR: red fill (r1, t1) OR stroke > 2 (r1) OR point text (t1) => [r1, t1]
         let q_or_or = SearchQuery {
             conditions: vec![c_red_fill.clone(), c_thick_stroke.clone(), c_point_text.clone()],
             joiners: vec![LogicOp::Or, LogicOp::Or],
@@ -1262,7 +1551,6 @@ mod tests {
         };
         assert_eq!(evaluate_query(&s, &q_or_or).unwrap(), vec![r1, t1]);
 
-        // AND / OR: (red fill AND stroke > 2) OR point text => [r1, t1]
         let q_and_or = SearchQuery {
             conditions: vec![c_red_fill.clone(), c_thick_stroke.clone(), c_point_text.clone()],
             joiners: vec![LogicOp::And, LogicOp::Or],
@@ -1270,9 +1558,8 @@ mod tests {
         };
         assert_eq!(evaluate_query(&s, &q_and_or).unwrap(), vec![r1, t1]);
 
-        // OR / AND: area text OR (red fill AND stroke > 2) => [r1, t2] (NOT t1!)
         let c_area_text =
-            SearchCondition { field: ConditionField::Type, op: ConditionOp::Is, value: ConditionValue::ObjectType(ObjectKind::AreaText) };
+            SearchCondition { field: ConditionField::Type, op: ConditionOp::Is, value: ConditionValue::ObjectType { value: ObjectKind::AreaText } };
         let q_or_and =
             SearchQuery { conditions: vec![c_area_text, c_red_fill, c_thick_stroke], joiners: vec![LogicOp::Or, LogicOp::And], ..Default::default() };
         assert_eq!(evaluate_query(&s, &q_or_and).unwrap(), vec![r1, t2]);
@@ -1284,7 +1571,6 @@ mod tests {
         let (s, r1, r2, t1, _t2) = setup_doc();
         let red = Color::from_hex("#e53935").unwrap();
 
-        // Fill Color `is` matches BOTH path r1 and text t1 identically.
         let q_fill = SearchQuery {
             conditions: vec![SearchCondition {
                 field: ConditionField::FillColor,
@@ -1295,7 +1581,6 @@ mod tests {
         };
         assert_eq!(evaluate_query(&s, &q_fill).unwrap(), vec![r1, t1]);
 
-        // Fill Color `near` with tolerance 20 also catches r2 (#e8403c).
         let q_near = SearchQuery {
             conditions: vec![SearchCondition {
                 field: ConditionField::FillColor,
@@ -1306,24 +1591,25 @@ mod tests {
         };
         assert_eq!(evaluate_query(&s, &q_near).unwrap(), vec![r1, r2, t1]);
 
-        // Numeric comparisons: Stroke Weight > 2pt => r1; Opacity < 50% => r2.
         let q_weight = SearchQuery {
-            conditions: vec![SearchCondition { field: ConditionField::StrokeWeight, op: ConditionOp::Gt, value: ConditionValue::Number(2.0) }],
+            conditions: vec![SearchCondition {
+                field: ConditionField::StrokeWeight,
+                op: ConditionOp::Gt,
+                value: ConditionValue::Number { value: 2.0 },
+            }],
             ..Default::default()
         };
         assert_eq!(evaluate_query(&s, &q_weight).unwrap(), vec![r1]);
 
         let q_opacity = SearchQuery {
-            conditions: vec![SearchCondition { field: ConditionField::Opacity, op: ConditionOp::Lt, value: ConditionValue::Number(50.0) }],
+            conditions: vec![SearchCondition { field: ConditionField::Opacity, op: ConditionOp::Lt, value: ConditionValue::Number { value: 50.0 } }],
             ..Default::default()
         };
         assert_eq!(evaluate_query(&s, &q_opacity).unwrap(), vec![r2]);
 
-        // Empty text query does not match anything.
         let q_empty = SearchQuery::default();
         assert_eq!(evaluate_query(&s, &q_empty).unwrap(), vec![]);
 
-        // Invalid regex returns an Err instead of panicking.
         let q_bad_re = SearchQuery {
             conditions: vec![SearchCondition {
                 field: ConditionField::Text,
@@ -1333,6 +1619,326 @@ mod tests {
             ..Default::default()
         };
         assert!(evaluate_query(&s, &q_bad_re).is_err());
+    }
+
+    #[test]
+    fn every_condition_value_variant_roundtrips_json_through_all_three_commands() {
+        let (mut s, _r1, _r2, _t1, _t2) = setup_doc();
+        let red = Color::from_hex("#e53935").unwrap();
+        let cases = vec![
+            SearchCondition {
+                field: ConditionField::Text,
+                op: ConditionOp::Contains,
+                value: ConditionValue::Text { pattern: "Hello".into(), match_case: true, whole_word: true },
+            },
+            SearchCondition {
+                field: ConditionField::FillColor,
+                op: ConditionOp::Is,
+                value: ConditionValue::Color { color: Some(red), tolerance: 10.0 },
+            },
+            SearchCondition { field: ConditionField::StrokeWeight, op: ConditionOp::Gt, value: ConditionValue::Number { value: 2.0 } },
+            SearchCondition { field: ConditionField::Font, op: ConditionOp::Is, value: ConditionValue::Font { value: "Arial".into() } },
+            SearchCondition { field: ConditionField::Type, op: ConditionOp::Is, value: ConditionValue::ObjectType { value: ObjectKind::Path } },
+            SearchCondition {
+                field: ConditionField::Type,
+                op: ConditionOp::Is,
+                value: ConditionValue::Path { value: PathSubFilter::OpenClosed { closed: true } },
+            },
+            SearchCondition { field: ConditionField::Name, op: ConditionOp::Contains, value: ConditionValue::Name { value: "Hero".into() } },
+        ];
+        for cond in cases {
+            let query = SearchQuery { conditions: vec![cond.clone()], ..Default::default() };
+            let encoded = serde_json::to_value(&query).unwrap();
+            let decoded: SearchQuery = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(decoded, query);
+            if matches!(cond.value, ConditionValue::Text { .. }) {
+                assert!(encoded["conditions"][0]["value"].get("matchCase").is_some());
+                assert!(encoded["conditions"][0]["value"].get("wholeWord").is_some());
+            }
+            s.execute("edit.search", &json!({ "query": encoded })).unwrap();
+            s.execute("edit.searchSelect", &json!({ "query": encoded })).unwrap();
+            s.execute("edit.findReplace", &json!({ "query": encoded, "replace": { "kind": "none" } })).unwrap();
+        }
+    }
+
+    #[test]
+    fn invalid_queries_and_replacements_error_without_mutating_document() {
+        let (mut s, r1, _r2, _t1, _t2) = setup_doc();
+        let before_undo = s.doc().unwrap().history.undo.len();
+        let before_name = s.doc().unwrap().doc.node(r1).unwrap().name.clone();
+
+        let bad_queries = vec![
+            json!({ "conditions": [], "joiners": [] }),
+            json!({
+                "conditions": vec![json!({"field": "name", "op": "contains", "value": {"kind": "name", "value": "a"}}); MAX_CONDITIONS + 1],
+                "joiners": vec!["and"; MAX_CONDITIONS]
+            }),
+            json!({
+                "conditions": [
+                    {"field": "name", "op": "contains", "value": {"kind": "name", "value": "a"}},
+                    {"field": "name", "op": "contains", "value": {"kind": "name", "value": "b"}}
+                ],
+                "joiners": []
+            }),
+            json!({
+                "conditions": [{"field": "strokeWeight", "op": "contains", "value": {"kind": "number", "value": 1.0}}],
+                "joiners": []
+            }),
+            json!({
+                "conditions": [{"field": "strokeWeight", "op": "eq", "value": {"kind": "name", "value": "bad"}}],
+                "joiners": []
+            }),
+        ];
+        for q in bad_queries {
+            assert!(s.execute("edit.search", &json!({ "query": q })).is_err(), "expected error for {q}");
+            assert!(s.execute("edit.findReplace", &json!({ "query": q, "replace": {"kind": "name", "value": "X"} })).is_err());
+        }
+
+        let valid_q = json!({
+            "conditions": [{"field": "name", "op": "equals", "value": {"kind": "name", "value": "Hero Rect"}}],
+            "joiners": []
+        });
+        for rep in
+            [json!({"kind": "strokeWeight", "value": 5000.0}), json!({"kind": "opacity", "value": 150.0}), json!({"kind": "fontSize", "value": 0.01})]
+        {
+            assert!(s.execute("edit.findReplace", &json!({ "query": valid_q, "replace": rep })).is_err(), "expected error for {rep}");
+        }
+        assert!(s.execute("edit.findReplace", &json!({ "query": valid_q, "find": "legacy" })).is_err());
+        assert_eq!(s.doc().unwrap().history.undo.len(), before_undo);
+        assert_eq!(s.doc().unwrap().doc.node(r1).unwrap().name, before_name);
+    }
+
+    #[test]
+    fn mixed_style_text_replaces_only_matching_runs_and_stroke_color_adds_weight() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let tid = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "foo bar", "size": 12.0})).unwrap()["id"].as_u64().unwrap());
+        let red = Color::from_hex("#ff0000").unwrap();
+        let blue = Color::from_hex("#0000ff").unwrap();
+        let green = Color::from_hex("#00ff00").unwrap();
+        s.edit("Split style", |d, _| {
+            let Some(NodeKind::Text(t)) = d.node_mut(tid).map(|n| &mut n.kind) else { panic!() };
+            let mut r0 = t.runs[0].clone();
+            let mut r1 = t.runs[0].clone();
+            r0.text = "foo ".into();
+            r0.style.fill = Paint::solid(red);
+            r0.style.size = 20.0;
+            r1.text = "bar".into();
+            r1.style.fill = Paint::solid(blue);
+            r1.style.size = 12.0;
+            t.runs = vec![r0, r1];
+            refresh_bounds(t);
+            Ok(())
+        })
+        .unwrap();
+        let q_red = SearchQuery {
+            conditions: vec![SearchCondition {
+                field: ConditionField::FillColor,
+                op: ConditionOp::Is,
+                value: ConditionValue::Color { color: Some(red), tolerance: 0.0 },
+            }],
+            ..Default::default()
+        };
+        execute_search_replace(&mut s, &q_red, &ReplaceAction::FillColor(Some(green))).unwrap();
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(tid).unwrap().kind else { panic!() };
+        assert_eq!(t.runs.first().unwrap().style.fill, Paint::solid(green));
+        assert_eq!(t.runs.last().unwrap().style.fill, Paint::solid(blue), "non-matching run stays blue");
+
+        // Replacing FontSize on 20pt run leaves 12pt run untouched.
+        let q_sz = SearchQuery {
+            conditions: vec![SearchCondition { field: ConditionField::FontSize, op: ConditionOp::Eq, value: ConditionValue::Number { value: 20.0 } }],
+            ..Default::default()
+        };
+        execute_search_replace(&mut s, &q_sz, &ReplaceAction::FontSize(30.0)).unwrap();
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(tid).unwrap().kind else { panic!() };
+        assert!((t.runs.first().unwrap().style.size - 30.0).abs() < 1e-6);
+        assert!((t.runs.last().unwrap().style.size - 12.0).abs() < 1e-6);
+
+        // Replacing StrokeColor on unstroked text gives it weight 1.0 so it actually draws.
+        execute_search_replace(&mut s, &q_sz.clone().with_cond_num(30.0), &ReplaceAction::StrokeColor(Some(red))).unwrap();
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(tid).unwrap().kind else { panic!() };
+        assert_eq!(t.runs.first().unwrap().style.stroke, Paint::solid(red));
+        assert!((t.runs.first().unwrap().style.stroke_width - 1.0).abs() < 1e-6);
+    }
+
+    trait WithCondNum {
+        fn with_cond_num(self, value: f64) -> Self;
+    }
+    impl WithCondNum for SearchQuery {
+        fn with_cond_num(mut self, value: f64) -> Self {
+            self.conditions[0].value = ConditionValue::Number { value };
+            self
+        }
+    }
+
+    #[test]
+    fn replace_text_handles_or_branches_run_spanning_and_empty_text() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let t_foo = NodeId(s.execute("text.create", &json!({"x": 10, "y": 40, "text": "foo"})).unwrap()["id"].as_u64().unwrap());
+        let t_bar = NodeId(s.execute("text.create", &json!({"x": 10, "y": 80, "text": "bar"})).unwrap()["id"].as_u64().unwrap());
+        let t_span = NodeId(s.execute("text.create", &json!({"x": 10, "y": 120, "text": "foo foo"})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Split spanning runs", |d, _| {
+            let Some(NodeKind::Text(t)) = d.node_mut(t_span).map(|n| &mut n.kind) else { panic!() };
+            let mut r0 = t.runs[0].clone();
+            let mut r1 = t.runs[0].clone();
+            r0.text = "foo fo".into();
+            r1.text = "o".into();
+            r1.style.fill = Paint::solid(Color::from_hex("#ff0000").unwrap());
+            t.runs = vec![r0, r1];
+            refresh_bounds(t);
+            Ok(())
+        })
+        .unwrap();
+        let t_empty = NodeId(s.execute("text.create", &json!({"x": 10, "y": 160, "text": ""})).unwrap()["id"].as_u64().unwrap());
+        s.execute("paint.setFill", &json!({"ids": [t_empty.0], "color": "#123456"})).unwrap();
+
+        let q_or = SearchQuery {
+            conditions: vec![
+                SearchCondition {
+                    field: ConditionField::Text,
+                    op: ConditionOp::Contains,
+                    value: ConditionValue::Text { pattern: "foo".into(), match_case: false, whole_word: false },
+                },
+                SearchCondition {
+                    field: ConditionField::Text,
+                    op: ConditionOp::Contains,
+                    value: ConditionValue::Text { pattern: "bar".into(), match_case: false, whole_word: false },
+                },
+            ],
+            joiners: vec![LogicOp::Or],
+            ..Default::default()
+        };
+        let res = execute_search_replace(&mut s, &q_or, &ReplaceAction::Text("X".into())).unwrap();
+        assert_eq!(res, SearchReplaceResult { matched: 3, updated: 3, skipped: 0 });
+        let text_of = |s: &Session, id: NodeId| {
+            let NodeKind::Text(t) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!() };
+            t.plain_text()
+        };
+        assert_eq!(text_of(&s, t_foo), "X");
+        assert_eq!(text_of(&s, t_bar), "X");
+        assert_eq!(text_of(&s, t_span), "X X", "both run-contained and run-spanning foo replaced");
+
+        // Replacing text on an empty text object matched by Fill Color inserts the text.
+        let q_empty = SearchQuery {
+            conditions: vec![SearchCondition {
+                field: ConditionField::FillColor,
+                op: ConditionOp::Is,
+                value: ConditionValue::Color { color: Some(Color::from_hex("#123456").unwrap()), tolerance: 0.0 },
+            }],
+            ..Default::default()
+        };
+        let r_empty = execute_search_replace(&mut s, &q_empty, &ReplaceAction::Text("New".into())).unwrap();
+        assert_eq!(r_empty, SearchReplaceResult { matched: 1, updated: 1, skipped: 0 });
+        assert_eq!(text_of(&s, t_empty), "New");
+    }
+
+    #[test]
+    fn scaled_text_matches_and_replaces_shown_size_and_stroke_weight() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let tid = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Scaled", "size": 12.0})).unwrap()["id"].as_u64().unwrap());
+        s.execute("paint.setStroke", &json!({"ids": [tid.0], "color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [tid.0], "weight": 1.0})).unwrap();
+        s.execute("object.scale", &json!({"ids": [tid.0], "sx": 200, "sy": 200, "strokes": true})).unwrap();
+
+        let q_24 = SearchQuery {
+            conditions: vec![SearchCondition { field: ConditionField::FontSize, op: ConditionOp::Eq, value: ConditionValue::Number { value: 24.0 } }],
+            ..Default::default()
+        };
+        assert_eq!(evaluate_query(&s, &q_24).unwrap(), vec![tid], "12pt text scaled 200% matches at 24pt");
+
+        execute_search_replace(&mut s, &q_24, &ReplaceAction::FontSize(30.0)).unwrap();
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(tid).unwrap().kind else { panic!() };
+        let shown_sz = t.runs[0].style.size * text_point_scale(t);
+        assert!((shown_sz - 30.0).abs() < 1e-4, "shown size should be 30pt, got {shown_sz}");
+
+        let q_sw = SearchQuery {
+            conditions: vec![SearchCondition {
+                field: ConditionField::StrokeWeight,
+                op: ConditionOp::Eq,
+                value: ConditionValue::Number { value: 2.0 },
+            }],
+            ..Default::default()
+        };
+        assert_eq!(evaluate_query(&s, &q_sw).unwrap(), vec![tid], "1pt stroke scaled 200% matches at 2pt");
+        execute_search_replace(&mut s, &q_sw, &ReplaceAction::StrokeWeight(6.0)).unwrap();
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(tid).unwrap().kind else { panic!() };
+        let shown_sw = shown_run_stroke_weight(t, &t.runs[0]);
+        assert!((shown_sw - 6.0).abs() < 1e-4, "shown stroke weight should be 6pt, got {shown_sw}");
+    }
+
+    #[test]
+    fn graph_series_fill_replacement_survives_data_change() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let gid = NodeId(
+            s.execute("graph.create", &json!({"type": "column", "x": 20, "y": 20, "width": 200, "height": 140})).unwrap()["id"].as_u64().unwrap(),
+        );
+        s.execute("graph.setData", &json!({"id": gid.0, "rows": [[10], [20]]})).unwrap();
+        let original_fill = {
+            let doc = &s.doc().unwrap().doc;
+            let g = doc.node(gid).unwrap();
+            let mut found = None;
+            fn first_bar(n: &Node, found: &mut Option<Color>) {
+                if found.is_some() {
+                    return;
+                }
+                if matches!(n.kind, NodeKind::Path { guide: false, .. })
+                    && let Some(c) = n.appearance.fill_paint().color()
+                {
+                    *found = Some(c);
+                    return;
+                }
+                for c in n.children().into_iter().flatten() {
+                    first_bar(c, found);
+                }
+            }
+            first_bar(g, &mut found);
+            found.unwrap()
+        };
+        let green = Color::from_hex("#00aa44").unwrap();
+        let q = SearchQuery {
+            conditions: vec![SearchCondition {
+                field: ConditionField::FillColor,
+                op: ConditionOp::Is,
+                value: ConditionValue::Color { color: Some(original_fill), tolerance: 0.0 },
+            }],
+            ..Default::default()
+        };
+        execute_search_replace(&mut s, &q, &ReplaceAction::FillColor(Some(green))).unwrap();
+        s.execute("graph.setData", &json!({"id": gid.0, "rows": [[30], [15]]})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let g = doc.node(gid).unwrap();
+        let mut bar_fills = Vec::new();
+        fn collect_fills(n: &Node, out: &mut Vec<Color>) {
+            if matches!(n.kind, NodeKind::Path { guide: false, .. })
+                && let Some(c) = n.appearance.fill_paint().color()
+            {
+                out.push(c);
+            }
+            for c in n.children().into_iter().flatten() {
+                collect_fills(c, out);
+            }
+        }
+        collect_fills(g, &mut bar_fills);
+        assert!(bar_fills.contains(&green), "replaced series fill must survive graph.setData: {bar_fills:?}");
+    }
+
+    #[test]
+    fn large_u64_search_select_index_uses_modulo_before_narrowing() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let t1 = NodeId(s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Hit 1"})).unwrap()["id"].as_u64().unwrap());
+        let t2 = NodeId(s.execute("text.create", &json!({"x": 10, "y": 80, "text": "Hit 2"})).unwrap()["id"].as_u64().unwrap());
+        let t3 = NodeId(s.execute("text.create", &json!({"x": 10, "y": 120, "text": "Hit 3"})).unwrap()["id"].as_u64().unwrap());
+        let q = json!({
+            "conditions": [{"field": "text", "op": "contains", "value": {"kind": "text", "pattern": "Hit"}}],
+            "joiners": []
+        });
+        let idx = (u32::MAX as u64) + 1; // 4294967296 % 3 == 1
+        let out = s.execute("edit.searchSelect", &json!({ "query": q, "index": idx })).unwrap();
+        assert_eq!(out["selectedId"].as_u64(), Some(t2.0), "expected index 1 (t2), got {out:?} (t1={}, t3={})", t1.0, t3.0);
     }
 
     #[test]
@@ -1365,17 +1971,14 @@ mod tests {
             value: ConditionValue::Color { color: Some(green), tolerance: 0.0 },
         };
 
-        // Document scope skips hidden_rect and in_locked_group.
         let doc_hits =
             evaluate_query(&s, &SearchQuery { scope: SearchScope::Document, conditions: vec![cond.clone()], ..Default::default() }).unwrap();
         assert_eq!(doc_hits, vec![on_ab0, on_ab1, in_sel_group]);
 
-        // Artboard 1 scope finds only on_ab1.
         let ab1_hits =
             evaluate_query(&s, &SearchQuery { scope: SearchScope::Artboard(1), conditions: vec![cond.clone()], ..Default::default() }).unwrap();
         assert_eq!(ab1_hits, vec![on_ab1]);
 
-        // Selection scope on sel_grp finds its unlocked visible child in_sel_group.
         s.select(|_, sel| sel.set([sel_grp])).unwrap();
         let sel_hits = evaluate_query(&s, &SearchQuery { scope: SearchScope::Selection, conditions: vec![cond], ..Default::default() }).unwrap();
         assert_eq!(sel_hits, vec![in_sel_group]);
@@ -1386,7 +1989,6 @@ mod tests {
         let (mut s, r1, _r2, t1, t2) = setup_doc();
         let base_undo = s.doc().unwrap().history.undo.len();
 
-        // Regex text replace across t1 ("Hello World 42" -> "Hello World 99").
         let q_re = SearchQuery {
             conditions: vec![SearchCondition {
                 field: ConditionField::Text,
@@ -1402,12 +2004,10 @@ mod tests {
         let NodeKind::Text(t) = &s.doc().unwrap().doc.node(t1).unwrap().kind else { panic!("expected text") };
         assert_eq!(t.plain_text(), "Hello World 99");
 
-        // Undo restores original text cleanly.
         s.execute("edit.undo", &json!({})).unwrap();
         let NodeKind::Text(t) = &s.doc().unwrap().doc.node(t1).unwrap().kind else { panic!("expected text") };
         assert_eq!(t.plain_text(), "Hello World 42");
 
-        // Attribute replace across mixed matches: red fill (r1 + t1) -> replace Font Size skips r1 (path) and updates t1 (text) in 1 undo step.
         let red = Color::from_hex("#e53935").unwrap();
         let q_red = SearchQuery {
             conditions: vec![SearchCondition {
@@ -1423,12 +2023,10 @@ mod tests {
         let NodeKind::Text(t) = &s.doc().unwrap().doc.node(t1).unwrap().kind else { panic!("expected text") };
         assert!((t.runs[0].style.size - 24.0).abs() < 1e-6);
 
-        // Structured edit.findReplace JSON round-trip + undo restores everything.
         s.execute("edit.undo", &json!({})).unwrap();
         let NodeKind::Text(t) = &s.doc().unwrap().doc.node(t1).unwrap().kind else { panic!("expected text") };
         assert!((t.runs[0].style.size - 18.0).abs() < 1e-6);
 
-        // Whole-word case-sensitive replace via structured edit.findReplace command.
         let out = s
             .execute(
                 "edit.findReplace",
@@ -1438,7 +2036,7 @@ mod tests {
                         "conditions": [{
                             "field": "text",
                             "op": "contains",
-                            "value": { "kind": "text", "pattern": "Hello", "match_case": true, "whole_word": true }
+                            "value": { "kind": "text", "pattern": "Hello", "matchCase": true, "wholeWord": true }
                         }],
                         "joiners": []
                     },
@@ -1459,17 +2057,14 @@ mod tests {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
 
-        // Open 2-point line, length 50 pt.
         let line = NodeId(s.execute("shape.line", &json!({"x1": 10, "y1": 10, "x2": 60, "y2": 10})).unwrap()["id"].as_u64().unwrap());
-        // Closed 4-point rectangle, perimeter 2*(80+40) = 240 pt.
         let rect = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 40, "width": 80, "height": 40})).unwrap()["id"].as_u64().unwrap());
-        // Compound path made of two small rectangles.
         let c1 = NodeId(s.execute("shape.rectangle", &json!({"x": 120, "y": 40, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
         let c2 = NodeId(s.execute("shape.rectangle", &json!({"x": 160, "y": 40, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
         let compound = NodeId(s.execute("object.compoundPath.make", &json!({"ids": [c1.0, c2.0]})).unwrap()["id"].as_u64().unwrap());
 
         let q = |op: ConditionOp, filter: PathSubFilter| SearchQuery {
-            conditions: vec![SearchCondition { field: ConditionField::Type, op, value: ConditionValue::Path(filter) }],
+            conditions: vec![SearchCondition { field: ConditionField::Type, op, value: ConditionValue::Path { value: filter } }],
             ..Default::default()
         };
 

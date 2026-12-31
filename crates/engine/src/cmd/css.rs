@@ -48,8 +48,10 @@ fn options(p: &Value, cmd: &str) -> Result<CssOptions> {
 /// The CSS of objects `ids` (back to front) with the options of `p`, and with `rasterize` what
 /// measured its pictures, which cuts them out.
 fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssSheet, Option<OutputCrops>)> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let opts = options(p, cmd)?;
-    let doc = &s.doc()?.doc;
+    let st = s.doc()?;
+    let doc = &st.doc;
     vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(doc), || {
         let ids = doc.paint_order(ids);
         // Only pictures are measured, and only the files they show are opened.
@@ -62,15 +64,19 @@ fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssShee
         if pictures.is_empty() {
             return Ok((sheet, None));
         }
-        let output = OutputCrops::of(doc, &pictures);
-        let sheet = output.measure(&pictures, |full| {
-            with_crops(full, |crops| {
-                css_rules_with(doc, &ids, &opts, &|n| match output.own(&[n.id]) {
-                    Some(own) => own.measure(&[n.id], |full| with_crops(full, |crops| crops.get(n.id, opts.position))),
-                    None => crops.get(n.id, opts.position),
+        let output = OutputCrops::of(doc, &pictures, super::links::LinkBase::of(st));
+        let rules = || {
+            output.measure(&pictures, |full| {
+                with_crops(full, |crops| {
+                    css_rules_with(doc, &ids, &opts, &|n| match output.own(&[n.id]) {
+                        Some(own) => own.measure(&[n.id], |full| with_crops(full, |crops| crops.get(n.id, opts.position))),
+                        None => crops.get(n.id, opts.position),
+                    })
                 })
             })
-        });
+        };
+        let (mut sheet, opened_clips) = super::rasterfx::with_opened_clip_warning(rules);
+        sheet.warnings.extend(opened_clips.map(str::to_owned));
         Ok((sheet, Some(output)))
     })
 }
@@ -131,6 +137,7 @@ fn given_text<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>>
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "css.export";
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let scope = given_text(p, "scope", C)?;
     let path = given_text(p, "path", C)?;
     switch_or(p, "acknowledgeLoss", false, C)?;

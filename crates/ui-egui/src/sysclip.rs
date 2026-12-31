@@ -109,6 +109,18 @@ impl CopyNotes {
         Self { notes, ..Self::default() }
     }
 
+    /// Adds `note` unless it is there already.
+    fn add(&mut self, note: String) {
+        if !self.notes.contains(&note) {
+            self.notes.push(note);
+        }
+    }
+
+    /// The bytes of `made`, or none with its note added to `notes`.
+    fn bytes_or_noted(made: Result<Vec<u8>, String>, notes: &Mutex<Self>) -> Option<Vec<u8>> {
+        made.map_err(|note| notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(note)).ok()
+    }
+
     /// The notes so far, which leave `notes` empty.
     pub(crate) fn take(notes: &Mutex<Self>) -> Vec<String> {
         std::mem::take(&mut notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).notes)
@@ -123,12 +135,12 @@ impl CopyNotes {
 /// except for an EMF that changes how the art looks, which [`rendered`] puts after the PNG. What
 /// the encoders say goes to `notes`.
 pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, emf: bool, notes: &Arc<Mutex<CopyNotes>>) -> Vec<CopyPart> {
-    let (private, objects) = (Arc::clone(clip), Arc::clone(clip));
+    let (private, objects) = ((Arc::clone(clip), Arc::clone(notes)), (Arc::clone(clip), Arc::clone(notes)));
     // The limit is a `u64`; where it does not fit a `usize`, no copy can reach it.
     let app_max = usize::try_from(CLIPBOARD_LIMITS.app_bytes).unwrap_or(usize::MAX);
     let mut parts = vec![
-        CopyPart::later(VECTORCRAFT_CLIP.mime, move || private.to_private_bounded(app_max)),
-        CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle_bounded(app_max)),
+        CopyPart::later(VECTORCRAFT_CLIP.mime, move || CopyNotes::bytes_or_noted(private.0.private_or_note(app_max), &private.1)),
+        CopyPart::later(CRAFT_OBJECTS.mime, move || CopyNotes::bytes_or_noted(objects.0.objects_bundle_or_note(app_max), &objects.1)),
     ];
     // The worker must render with the same stroke geometry used to decide
     // which formats this Copy can offer, even after a preference change.
@@ -148,9 +160,7 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
             let mut said = notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             said.metafile_changes_look |= made.changes_look;
             for note in made.notes {
-                if !said.notes.contains(&note) {
-                    said.notes.push(note);
-                }
+                said.add(note);
             }
             made.data
         }));
@@ -1683,8 +1693,8 @@ impl VectorcraftApp {
                 Err(e) => app.status(format!("Couldn't copy to the system clipboard: {e}")),
                 // Input injected by automation never replaces what the user copied: nothing was copied.
                 Ok(Written::Fenced) => {}
-                // The SVG's, PNG's, PDF's and EMF's notes (an image that couldn't be decoded, type in the
-                // fallback font or as outlines), unless another message has replaced the Copy or Cut's since.
+                // The formats' notes (an image that couldn't be decoded, type in the fallback font or as
+                // outlines, a format left out), unless another message has replaced the Copy or Cut's since.
                 Ok(Written::Written) => {
                     if app.clipboard_publishing.shows_status(&app.ui) {
                         show_copy_notes(app, cut, warnings);

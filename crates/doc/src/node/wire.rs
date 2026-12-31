@@ -82,6 +82,7 @@ impl Serialize for Node {
             is_default(&e.pixel_aligned),
             e.color_mask.is_none(),
             is_default(&e.warp_piece),
+            e.warp_outline.is_none(),
             is_default(&e.clip_pieces),
             is_default(&e.clip_intersect),
             is_default(&e.clip_wrapper),
@@ -90,6 +91,7 @@ impl Serialize for Node {
             is_default(&e.embedded_profile),
             is_default(&e.raised_copy),
             is_default(&e.instance_art),
+            e.placed_around.is_none() || !matches!(self.kind, NodeKind::PlacedDocument(_)),
             generated.is_none(),
         ];
         let mut st = s.serialize_struct("Node", skips.iter().filter(|s| !**s).count())?;
@@ -161,6 +163,7 @@ impl Serialize for Node {
         field!("pixel_aligned", &e.pixel_aligned);
         field!("color_mask", &e.color_mask);
         field!("warp_piece", &e.warp_piece);
+        field!("warp_outline", &e.warp_outline);
         field!("clip_pieces", &e.clip_pieces);
         field!("clip_intersect", &e.clip_intersect);
         field!("clip_wrapper", &e.clip_wrapper);
@@ -169,6 +172,7 @@ impl Serialize for Node {
         field!("embedded_profile", &e.embedded_profile);
         field!("raised_copy", &e.raised_copy);
         field!("instance_art", &e.instance_art);
+        field!("placed_around", &e.placed_around);
         field!("generated", &generated.map(|g| crate::generated::Wire::of(g, self)));
         st.end()
     }
@@ -405,6 +409,8 @@ pub(super) struct NodeWire {
     #[serde(default)]
     warp_piece: bool,
     #[serde(default)]
+    warp_outline: Option<[[f32; 2]; 3]>,
+    #[serde(default)]
     clip_pieces: bool,
     #[serde(default)]
     clip_intersect: bool,
@@ -423,6 +429,9 @@ pub(super) struct NodeWire {
     /// Kept for groups only.
     #[serde(default)]
     instance_art: bool,
+    /// Kept for placed documents only.
+    #[serde(default)]
+    placed_around: Option<Box<[craft_geom::Affine; 3]>>,
     /// Read as it is and checked against the node's kind and art ([`crate::generated`]).
     #[serde(default, deserialize_with = "present_value")]
     generated: Option<serde_json::Value>,
@@ -671,8 +680,15 @@ impl From<NodeWire> for Node {
             mask_copied_whole: None,
             drawn_object: false,
             drawn_instance: false,
+            effect_copy: false,
             image_marks: None,
             measured_by_last: false,
+            carries_marks: false,
+            marks_around: None,
+            measured_as: None,
+            told_pieces: false,
+            clip_apart: false,
+            solid_art: false,
             inside_symbols: None,
             kept_shape: false,
             flat_of: None,
@@ -680,6 +696,7 @@ impl From<NodeWire> for Node {
             expanded_mesh_session: None,
             mask: w.mask,
             compact_unlinked_mask: false,
+            blend_box: None,
             placed_image: None,
             trace: w.trace,
             wrap: w.wrap,
@@ -693,11 +710,16 @@ impl From<NodeWire> for Node {
             type_rows_below: 0..0,
             inline_art: false,
             operand_instance: false,
+            measured_piece: false,
+            unpainted_letters: false,
             outlined_text_stroke: false,
             clip_type_paint: false,
             shape_source: None,
+            paint_row_of: None,
+            open_outline: false,
             woven: vec![],
             hidden_text_strokes: false,
+            hidden_text_paints: vec![],
             converted_type: false,
             repeater_copies: false,
             symbol_art: false,
@@ -706,7 +728,8 @@ impl From<NodeWire> for Node {
             pattern_tiles: false,
             mesh_one_color: [false; 3],
             instance_art: w.instance_art,
-            placed_around: None,
+            placed_around: w.placed_around,
+            laid_out_in: None,
             slicing_box: None,
             layout_box: None,
             gradient_box: None,
@@ -744,10 +767,11 @@ impl From<NodeWire> for Node {
             mounted_stroke_path: None,
             mounted_source_xf: None,
             mounted_live_source: None,
-            envelope_edit_margin: w.envelope_edit_margin,
+            envelope_edit_margin: w.envelope_edit_margin.filter(|m| !m.iter().any(|v| !v.is_finite())),
             pixel_aligned: w.pixel_aligned,
             color_mask: w.color_mask,
             warp_piece: w.warp_piece,
+            warp_outline: w.warp_outline.filter(|t| !t.as_flattened().iter().any(|v| !v.is_finite())),
             clip_pieces: w.clip_pieces,
             // Marks another kind of node holds are cleared below ([`Node::drop_marks_of_other_kinds`]).
             clip_intersect: w.clip_intersect,
@@ -761,6 +785,7 @@ impl From<NodeWire> for Node {
             clipping: false,
         };
         if let NodeKind::Group { clip: true, children } | NodeKind::Layer { clip: true, children, .. } = &mut w.kind
+            // test-lint: allow clip-by-place a file keeps the clipping path first, and this sets its mark
             && let Some(mask) = children.first_mut()
             && !matches!(mask.kind, NodeKind::Path { .. } | NodeKind::RulerGuide { .. })
         {

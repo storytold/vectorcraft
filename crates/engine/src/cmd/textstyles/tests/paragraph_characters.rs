@@ -681,6 +681,28 @@ fn clearing_character_overrides_keeps_the_documents_language() {
     assert_eq!((style.language.as_deref(), style.tracking), (Some("de"), 0.0));
 }
 
+/// Clear Overrides leaves type in English: USA in a German document as it is, for a character style
+/// as for a paragraph style. Type that a style put in English: USA takes the document's language.
+#[test]
+fn clearing_overrides_keeps_the_default_language() {
+    for (command, name) in [("charStyle.apply", NORMAL_CHAR), ("charStyle.apply", "Emphasis"), ("paraStyle.apply", NORMAL_PARA)] {
+        let (mut s, id) = session_with_text("One two");
+        s.execute("document.setup", &json!({"language": "German"})).unwrap();
+        s.execute("charStyle.new", &json!({"name": "Emphasis", "attrs": {"tracking": 50.0}})).unwrap();
+        s.execute("text.setFormat", &json!({"ids": [id], "language": "en-US"})).unwrap();
+        s.execute("text.setStyle", &json!({"ids": [id], "tracking": 70.0})).unwrap();
+        s.execute(command, &json!({"name": name, "id": id, "clearOverrides": true})).unwrap();
+        assert_eq!(language_and_align(&s, id).0, None, "{command} {name}");
+    }
+    let (mut s, id) = session_with_text("One two");
+    s.execute("document.setup", &json!({"language": "German"})).unwrap();
+    s.execute("charStyle.new", &json!({"name": "American", "attrs": {"language": null}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "American", "id": id})).unwrap();
+    assert_eq!(language_and_align(&s, id).0, None);
+    s.execute("charStyle.apply", &json!({"name": NORMAL_CHAR, "id": id, "clearOverrides": true})).unwrap();
+    assert_eq!(language_and_align(&s, id).0.as_deref(), Some("de"));
+}
+
 /// The alignment that a journal notes for new type is still the interface's in a replay, whatever
 /// the interface there; one that the command gave is the type's own. No style sets the record itself.
 #[test]

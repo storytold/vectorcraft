@@ -40,6 +40,8 @@ craft-font-cmap = { workspace = true }
 craft-font-metrics = { workspace = true }
 craft-proof = { workspace = true }
 craft-geom = { workspace = true }
+# The region a first print takes its paper from (`Session::use_print_region`).
+craft-i18n = { workspace = true }
 craft-texture = { workspace = true }
 craft-materialx = { workspace = true }
 craft-mesh = { workspace = true }

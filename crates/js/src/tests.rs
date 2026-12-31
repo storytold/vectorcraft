@@ -889,6 +889,7 @@ fn sources_over_the_length_limit_are_refused() {
 /// Fragments of the language, put together at random so the parser reaches its deeper states.
 pub(crate) const FRAGMENTS: &[&str] = &[
     "var ",
+    "const ",
     "function ",
     "f",
     "(",

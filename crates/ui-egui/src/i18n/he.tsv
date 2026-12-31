@@ -3349,6 +3349,12 @@ swatch	Copper	נחושת
 	Crop Image	חיתוך תמונה
 	Crop Marks	סימני חיתוך
 @msg	crop rectangle doesn't overlap the image	מלבן החיתוך אינו חופף לתמונה
+page-box	Art	גרפיקה
+page-box	Bleed	גלישת דפוס
+page-box	Bounding Box	תיבה תוחמת
+page-box	Crop	חיתוך
+page-box	Media	מדיה
+page-box	Trim	גודל סופי
 	Crop To	חיתוך אל
 @msg	cropTo is not a crop box	cropTo אינו תיבת חיתוך
 	Cross	צלב
@@ -5151,7 +5157,7 @@ file-filter	Flattener presets	הגדרות קבועות מראש למשטח שק
 @msg	give base: "none", "hard", "soft" or a set's name	יש לציין base: "none", "hard", "soft" או שם של ערכה
 @msg	give both `start` and `end` [x, y] (or neither)	יש לציין גם `start` וגם `end` [x, y] (או אף אחד מהם)
 @msg	give color, none, swatch or gradient	יש לציין color, none, swatch או gradient
-@msg	give color, none, swatch, gradient or opacity	יש לציין color, none, swatch, gradient או opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	יש לציין color, none, swatch, gradient, pattern או opacity
 @msg	give corners of the path: anchors between two straight sides	יש לציין פינות של הנתיב: נקודות עוגן בין שתי צלעות ישרות
 @msg	give corners of the path: anchors where its sides meet at an angle	יש לציין פינות של הנתיב: נקודות עוגן שבהן הצלעות נפגשות בזווית
 @msg	give dataBase64	יש לציין dataBase64

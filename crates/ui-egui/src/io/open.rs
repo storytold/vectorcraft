@@ -98,7 +98,7 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, pa
     // drawing (DXF Import Options), a text file (Text Import Options, unless `p` gives `text`) and
     // a PSD file with several layers or with slices (PSD Import Options), unless `p` says how its
     // layers come in.
-    if dialogs::import_opens::offer(app, name, file, path.as_deref(), p) {
+    if dialogs::import_opens::offer(app, name, file, path.as_deref(), p)? {
         return Ok(Value::Null);
     }
     open_document(app, name, file, path, p)
@@ -1316,7 +1316,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with
         // several layers or with slices asks first, as at once. It goes on the recent files once
         // its options are confirmed and it opens.
-        if dialogs::import_opens::offer(app, path, &bytes, Some(path), p) {
+        if dialogs::import_opens::offer(app, path, &bytes, Some(path), p)? {
             return Ok(Value::Null);
         }
         let params = crate::dialogs::import_pdf::with_preferred_text_as(app, Value::Null);

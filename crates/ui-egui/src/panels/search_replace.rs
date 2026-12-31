@@ -1,5 +1,5 @@
 //! Minimalist **Advanced Search & Replace** panel: progressive-disclosure floating/dockable
-//! panel supporting 1–3 conditions with `AND` / `OR` precedence (`AND` binds tighter than `OR`)
+//! panel supporting 1–5 conditions with `AND` / `OR` precedence (`AND` binds tighter than `OR`)
 //! across both text and vector object attributes.
 //!
 //! Backed by `edit.search`, `edit.searchSelect`, and structured `edit.findReplace` in
@@ -9,12 +9,12 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use craft::behavior::{ColumnWidth, IconId, NavShape};
+use craft::behavior::{ColumnWidth, IconId, Mixed, NavShape};
 use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
 use craft::theme::{ControlSize, Variant};
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
-use craft::ui::choice::{Radio, RadioGroup};
+use craft::ui::choice::{Radio, RadioGroup, Swatch, SwatchFill};
 use craft::ui::contract::{Bind, Entry, Props as _, Scroll, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Badge, Divider, Shade, Text};
 use craft::ui::form::Field;
@@ -42,6 +42,8 @@ use vectorcraft_engine::cmd::wand::color_tolerance_max;
 use crate::VectorcraftApp;
 use crate::canvas::stroke_lengths;
 use crate::color_fields::{self, AreaOf, ColorField, ColorPick};
+use crate::i18n::{fmt as i18n_fmt, tn};
+use crate::paint_preview;
 
 /// The panel's id (`window.panel {panel: "advancedSearchReplace"}`).
 pub const ID: &str = "advancedSearchReplace";
@@ -51,13 +53,9 @@ const TOGGLE_HIGHLIGHT_CMD: &str = "ui.advancedSearchReplace.highlightOption";
 
 /// Fixed width reserved for the compact left `and ▾` bracket gutter on every condition group when
 /// 2+ conditions exist, so standalone `OR` rows stay pixel-aligned with `AND`-linked groups.
-const GUTTER_W: f32 = 48.0;
+const GUTTER_W: f32 = 58.0;
 const GROUP_COLS: [ColumnWidth; 2] = [ColumnWidth::Fixed(GUTTER_W), ColumnWidth::fill(1.0).giving_way()];
 const HEADER_COLS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0).giving_way(), ColumnWidth::Content, ColumnWidth::Content];
-
-/// Dimensions of the rectangular 1×2 color well.
-const COLOR_WELL_H: f32 = 20.0;
-const COLOR_WELL_W: f32 = COLOR_WELL_H * 2.0;
 
 /// Search scope shown in the panel header.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -249,17 +247,17 @@ impl ConditionRow {
                 ConditionValue::Color { color: self.color, tolerance: self.tolerance.max(0.0) }
             }
             ConditionField::StrokeWeight | ConditionField::Opacity | ConditionField::FontSize => {
-                ConditionValue::Number(self.number.unwrap_or_else(|| default_number_for(self.field)))
+                ConditionValue::Number { value: self.number.unwrap_or_else(|| default_number_for(self.field)) }
             }
-            ConditionField::Font => ConditionValue::Font(self.font.clone()),
+            ConditionField::Font => ConditionValue::Font { value: self.font.clone() },
             ConditionField::Type => {
                 if self.object_type == ObjectKind::Path && self.path_filter != PathFilter::All {
-                    ConditionValue::Path(self.path_sub_filter())
+                    ConditionValue::Path { value: self.path_sub_filter() }
                 } else {
-                    ConditionValue::ObjectType(self.object_type)
+                    ConditionValue::ObjectType { value: self.object_type }
                 }
             }
-            ConditionField::Name => ConditionValue::Name(self.name.clone()),
+            ConditionField::Name => ConditionValue::Name { value: self.name.clone() },
         };
         Ok(SearchCondition { field: self.field, op: self.op, value })
     }
@@ -270,75 +268,88 @@ impl ConditionRow {
             ConditionField::Text => {
                 let pat = if self.text.is_empty() { "…" } else { self.text.as_str() };
                 match self.op {
-                    ConditionOp::Contains => format!("Text contains \"{pat}\""),
-                    ConditionOp::Equals => format!("Text = \"{pat}\""),
-                    ConditionOp::StartsWith => format!("Text starts with \"{pat}\""),
-                    ConditionOp::Regex => format!("Text /{pat}/"),
-                    _ => format!("Text \"{pat}\""),
+                    ConditionOp::Contains => i18n_fmt(tl!("Text contains \"{pattern}\""), &[("pattern", pat)]),
+                    ConditionOp::Equals => i18n_fmt(tl!("Text = \"{pattern}\""), &[("pattern", pat)]),
+                    ConditionOp::StartsWith => i18n_fmt(tl!("Text starts with \"{pattern}\""), &[("pattern", pat)]),
+                    ConditionOp::Regex => i18n_fmt(tl!("Text /{pattern}/"), &[("pattern", pat)]),
+                    _ => i18n_fmt(tl!("Text \"{pattern}\""), &[("pattern", pat)]),
                 }
             }
             ConditionField::FillColor | ConditionField::StrokeColor => {
-                let prefix = if self.field == ConditionField::FillColor { "Fill" } else { "Stroke" };
-                let color_label = self.color.map_or_else(|| "none".to_string(), format_color_hex);
-                match self.op {
-                    ConditionOp::Is => format!("{prefix} {color_label}"),
-                    ConditionOp::IsNot => format!("{prefix} != {color_label}"),
-                    ConditionOp::Near => format!("{prefix} ~ {color_label}"),
-                    _ => format!("{prefix} {color_label}"),
+                let color_label = self.color.map_or_else(|| tl!("none").to_string(), format_color_hex);
+                let is_fill = self.field == ConditionField::FillColor;
+                match (is_fill, self.op) {
+                    (true, ConditionOp::Is) => i18n_fmt(tl!("Fill {color}"), &[("color", &color_label)]),
+                    (true, ConditionOp::IsNot) => i18n_fmt(tl!("Fill != {color}"), &[("color", &color_label)]),
+                    (true, ConditionOp::Near) => i18n_fmt(tl!("Fill ~ {color}"), &[("color", &color_label)]),
+                    (false, ConditionOp::Is) => i18n_fmt(tl!("Stroke {color}"), &[("color", &color_label)]),
+                    (false, ConditionOp::IsNot) => i18n_fmt(tl!("Stroke != {color}"), &[("color", &color_label)]),
+                    (false, ConditionOp::Near) => i18n_fmt(tl!("Stroke ~ {color}"), &[("color", &color_label)]),
+                    (true, _) => i18n_fmt(tl!("Fill {color}"), &[("color", &color_label)]),
+                    (false, _) => i18n_fmt(tl!("Stroke {color}"), &[("color", &color_label)]),
                 }
             }
             ConditionField::StrokeWeight => {
-                format!("Stroke {} {} pt", self.op.label(), fmt_num(self.number.unwrap_or(1.0)))
+                let v = fmt_num(self.number.unwrap_or(1.0));
+                i18n_fmt(tl!("Stroke {op} {value} pt"), &[("op", tl!(self.op.label())), ("value", &v)])
             }
             ConditionField::Opacity => {
-                format!("Opacity {} {}%", self.op.label(), fmt_num(self.number.unwrap_or(100.0)))
+                let v = fmt_num(self.number.unwrap_or(100.0));
+                i18n_fmt(tl!("Opacity {op} {value}%"), &[("op", tl!(self.op.label())), ("value", &v)])
             }
             ConditionField::Font => {
-                let fam = if self.font.trim().is_empty() { "any" } else { self.font.trim() };
-                format!("Font {} {fam}", self.op.label())
+                let fam = if self.font.trim().is_empty() { tl!("any") } else { self.font.trim() };
+                i18n_fmt(tl!("Font {op} {font}"), &[("op", tl!(self.op.label())), ("font", fam)])
             }
             ConditionField::FontSize => {
-                format!("Font Size {} {} pt", self.op.label(), fmt_num(self.number.unwrap_or(12.0)))
+                let v = fmt_num(self.number.unwrap_or(12.0));
+                i18n_fmt(tl!("Font Size {op} {value} pt"), &[("op", tl!(self.op.label())), ("value", &v)])
             }
             ConditionField::Type => {
                 let base = if self.object_type == ObjectKind::Path {
                     match self.path_filter {
-                        PathFilter::All => "Path".to_string(),
-                        PathFilter::OpenClosed => format!("Path ({})", if self.path_closed { "Closed" } else { "Open" }),
-                        PathFilter::Compound => format!("Path ({})", if self.path_compound { "Compound" } else { "Non Compound" }),
+                        PathFilter::All => tl!("Path").to_string(),
+                        PathFilter::OpenClosed => {
+                            let state = if self.path_closed { tl!("Closed") } else { tl!("Open") };
+                            i18n_fmt(tl!("Path ({state})"), &[("state", state)])
+                        }
+                        PathFilter::Compound => {
+                            let state = if self.path_compound { tl!("Compound") } else { tl!("Non Compound") };
+                            i18n_fmt(tl!("Path ({state})"), &[("state", state)])
+                        }
                         PathFilter::PointCount => {
                             let lo = self.path_points_min.map(fmt_num);
                             let hi = self.path_points_max.map(fmt_num);
                             match (lo, hi) {
-                                (Some(a), Some(b)) => format!("Path ({a}-{b} pts)"),
-                                (Some(a), None) => format!("Path (>= {a} pts)"),
-                                (None, Some(b)) => format!("Path (<= {b} pts)"),
-                                (None, None) => "Path (Points)".to_string(),
+                                (Some(a), Some(b)) => i18n_fmt(tl!("Path ({min}-{max} pts)"), &[("min", &a), ("max", &b)]),
+                                (Some(a), None) => i18n_fmt(tl!("Path (>= {min} pts)"), &[("min", &a)]),
+                                (None, Some(b)) => i18n_fmt(tl!("Path (<= {max} pts)"), &[("max", &b)]),
+                                (None, None) => tl!("Path (Points)").to_string(),
                             }
                         }
                         PathFilter::Length => {
                             let lo = self.path_len_min.map(fmt_num);
                             let hi = self.path_len_max.map(fmt_num);
                             match (lo, hi) {
-                                (Some(a), Some(b)) => format!("Path ({a}-{b} pt)"),
-                                (Some(a), None) => format!("Path (>= {a} pt)"),
-                                (None, Some(b)) => format!("Path (<= {b} pt)"),
-                                (None, None) => "Path (Length)".to_string(),
+                                (Some(a), Some(b)) => i18n_fmt(tl!("Path ({min}-{max} pt)"), &[("min", &a), ("max", &b)]),
+                                (Some(a), None) => i18n_fmt(tl!("Path (>= {min} pt)"), &[("min", &a)]),
+                                (None, Some(b)) => i18n_fmt(tl!("Path (<= {max} pt)"), &[("max", &b)]),
+                                (None, None) => tl!("Path (Length)").to_string(),
                             }
                         }
                     }
                 } else {
-                    self.object_type.label().to_string()
+                    tl!(self.object_type.label()).to_string()
                 };
                 match self.op {
                     ConditionOp::Is => base,
-                    ConditionOp::IsNot => format!("not {base}"),
+                    ConditionOp::IsNot => i18n_fmt(tl!("not {type}"), &[("type", &base)]),
                     _ => base,
                 }
             }
             ConditionField::Name => {
                 let pat = if self.name.is_empty() { "…" } else { self.name.as_str() };
-                format!("Name {} \"{pat}\"", self.op.label())
+                i18n_fmt(tl!("Name {op} \"{pattern}\""), &[("op", tl!(self.op.label())), ("pattern", pat)])
             }
         }
     }
@@ -392,6 +403,10 @@ pub struct SearchReplaceUi {
     pub replace_name: String,
     pub find_cursor: usize,
     pub last_found_id: Option<u64>,
+    /// Selection captured when entering Selection scope (or when the user changes selection),
+    /// kept separate from matches selected by Find Next / Select All.
+    selection_roots: Option<Vec<u64>>,
+    last_panel_selection: Option<Vec<u64>>,
     /// Whether the panel menu item `Add <Highlight> option` is checked.
     pub show_highlight: bool,
     /// Whether canvas highlight outlines are currently shown.
@@ -423,6 +438,8 @@ impl Default for SearchReplaceUi {
             replace_name: String::new(),
             find_cursor: 0,
             last_found_id: None,
+            selection_roots: None,
+            last_panel_selection: None,
             show_highlight: false,
             highlight_active: false,
             highlighted_doc: None,
@@ -440,7 +457,7 @@ impl SearchReplaceUi {
         self.conditions.len() < MAX_CONDITIONS
     }
 
-    /// Appends a new condition row (up to `MAX_CONDITIONS = 3`) linked with `AND`.
+    /// Appends a new condition row (up to `MAX_CONDITIONS = 5`) linked with `AND`.
     pub fn add_condition(&mut self) {
         if !self.can_add_condition() {
             return;
@@ -608,17 +625,19 @@ impl SearchReplaceUi {
 
     /// Single-line muted summary showing explicit `AND`-before-`OR` precedence when 2+ conditions exist.
     pub fn live_summary(&self) -> String {
+        let and_sep = format!(" {} ", tl!("and"));
+        let or_sep = format!(" {} ", tl!("or"));
         let groups = self.and_groups();
         let multi_groups = groups.len() > 1;
         groups
             .into_iter()
             .map(|range| {
                 let parts: Vec<String> = self.conditions[range.clone()].iter().map(ConditionRow::summary).collect();
-                let joined = parts.join(" and ");
+                let joined = parts.join(&and_sep);
                 if multi_groups && parts.len() > 1 { format!("({joined})") } else { joined }
             })
             .collect::<Vec<_>>()
-            .join(" or ")
+            .join(&or_sep)
     }
 
     pub fn build_query(&self, active_artboard: usize) -> Result<SearchQuery, String> {
@@ -626,7 +645,14 @@ impl SearchReplaceUi {
         for row in &self.conditions {
             conditions.push(row.to_condition()?);
         }
-        Ok(SearchQuery { scope: self.scope.to_engine(active_artboard), conditions, joiners: self.joiners.clone(), include_locked_hidden: false })
+        let roots = (self.scope == ScopeChoice::Selection).then(|| self.selection_roots.clone()).flatten();
+        Ok(SearchQuery {
+            scope: self.scope.to_engine(active_artboard),
+            conditions,
+            joiners: self.joiners.clone(),
+            include_locked_hidden: false,
+            roots,
+        })
     }
 
     pub fn build_replace(&self) -> Result<ReplaceAction, String> {
@@ -671,17 +697,43 @@ fn document_and_system_fonts(app: &VectorcraftApp, current: &str) -> Vec<Entry<S
     entries
 }
 
+fn sync_selection_roots(app: &mut VectorcraftApp) {
+    let Some(st) = app.session.active() else {
+        app.ui.search_replace_panel.selection_roots = None;
+        app.ui.search_replace_panel.last_panel_selection = None;
+        return;
+    };
+    let doc_uid = st.uid;
+    let current_sel: Vec<u64> = st.selection.objects.iter().map(|id| id.0).collect();
+    let panel = &mut app.ui.search_replace_panel;
+    if panel.last_doc_uid != Some(doc_uid) {
+        panel.last_doc_uid = Some(doc_uid);
+        panel.find_cursor = 0;
+        panel.last_found_id = None;
+        panel.selection_roots = None;
+        panel.last_panel_selection = None;
+        panel.cache = None;
+    }
+    if panel.scope != ScopeChoice::Selection {
+        panel.selection_roots = None;
+        panel.last_panel_selection = None;
+        return;
+    }
+    if panel.selection_roots.is_none() || panel.last_panel_selection.as_deref() != Some(current_sel.as_slice()) {
+        panel.selection_roots = Some(current_sel);
+        panel.last_panel_selection = None;
+        panel.find_cursor = 0;
+        panel.last_found_id = None;
+        panel.cache = None;
+    }
+}
+
 fn cached_matches(app: &mut VectorcraftApp, active_artboard: usize) -> Result<Arc<[u64]>, String> {
     let Some(st) = app.session.active() else {
         return Ok(Arc::default());
     };
     let doc_key: DocStateKey = (st.uid, st.revision, st.isolation, app.session.guides_locked(), active_artboard);
-    if app.ui.search_replace_panel.last_doc_uid != Some(st.uid) {
-        app.ui.search_replace_panel.last_doc_uid = Some(st.uid);
-        app.ui.search_replace_panel.find_cursor = 0;
-        app.ui.search_replace_panel.last_found_id = None;
-        app.ui.search_replace_panel.cache = None;
-    }
+    sync_selection_roots(app);
 
     let query = app.ui.search_replace_panel.build_query(active_artboard)?;
     if let Some(cached) = app.ui.search_replace_panel.cache.as_ref()
@@ -697,7 +749,7 @@ fn cached_matches(app: &mut VectorcraftApp, active_artboard: usize) -> Result<Ar
         let panel = &mut app.ui.search_replace_panel;
         if let Some(last) = panel.last_found_id {
             if let Some(pos) = ids.iter().position(|&id| id == last) {
-                panel.find_cursor = pos;
+                panel.find_cursor = (pos + 1) % ids.len();
             } else {
                 panel.find_cursor = 0;
                 panel.last_found_id = None;
@@ -757,7 +809,6 @@ struct ColorWellAction {
 #[derive(Default)]
 struct BodyClicks {
     from_selection: bool,
-    close: bool,
     add_condition: bool,
     remove_idx: Option<usize>,
     find_next: bool,
@@ -772,8 +823,8 @@ struct FooterClicks {
     replace_all: bool,
 }
 
-/// Rectangular 1×2 color-well-only control (no hex text input). Clicking opens the Color Picker
-/// directly and activates the field so Swatches clicks also populate it.
+/// Color swatch control using craft `Swatch` (no hex text input). Clicking opens the Color
+/// Picker directly and activates the field so Swatches clicks also populate it.
 fn show_color_well(
     ui: &mut Ui,
     field: ColorField,
@@ -784,61 +835,21 @@ fn show_color_well(
 ) {
     let paint = color.map_or(Paint::None, Paint::solid);
     let active = active_field == Some(field);
-    let (_, rect) = ui.allocate_space(egui::vec2(COLOR_WELL_W, COLOR_WELL_H));
-    // `Grid` runs a sizing pass before the paint pass: only register interactive widget IDs
-    // outside the sizing pass so egui never sees the same ID twice in one frame.
+    let fill = match paint.color() {
+        None => SwatchFill::None,
+        Some(c) => SwatchFill::Color(Mixed::Same(crate::panels::srgba(&c))),
+    };
+    let mut chip =
+        Swatch::with_fill(tl!("Color"), fill).size(ControlSize::Sm).selected(active).tooltip(tl!("Click to choose a color")).id_salt(id_salt);
+    if paint.color().is_some() {
+        chip = chip.face(paint_preview::rect_face(&paint));
+    }
+    let out = chip.show(ui);
     if ui.is_sizing_pass() {
         return;
     }
-    let id = ui.make_persistent_id(id_salt);
-    let response = ui.interact(rect, id, egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Color"));
-
-    let env = Env::of(ui);
-    let painter = ui.painter();
-    let radius = 3.0;
-    if let Some(c) = paint.color() {
-        let s = crate::panels::srgba(&c);
-        let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let (r, g, b, a) = (to_u8(s.r), to_u8(s.g), to_u8(s.b), to_u8(s.a));
-        let fill = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
-        if a < 255 {
-            painter.rect_filled(rect, radius, egui::Color32::WHITE);
-            let cell = 5.0;
-            let cols = (rect.width() / cell).ceil() as usize;
-            let rows = (rect.height() / cell).ceil() as usize;
-            let grey = egui::Color32::from_gray(205);
-            for ry in 0..rows {
-                for rx in 0..cols {
-                    if (rx + ry) % 2 == 1 {
-                        let x0 = rect.min.x + rx as f32 * cell;
-                        let y0 = rect.min.y + ry as f32 * cell;
-                        let sq = egui::Rect::from_min_max(pos2(x0, y0), pos2((x0 + cell).min(rect.max.x), (y0 + cell).min(rect.max.y)));
-                        painter.rect_filled(sq, 0.0, grey);
-                    }
-                }
-            }
-        }
-        painter.rect_filled(rect, radius, fill);
-    } else {
-        painter.rect_filled(rect, radius, egui::Color32::WHITE);
-        let inner = rect.shrink(2.0);
-        painter.line_segment([inner.left_bottom(), inner.right_top()], Stroke::new(1.5, egui::Color32::from_rgb(220, 38, 38)));
-    }
-
-    let border_color = if active || response.hovered() {
-        let c = env.tokens.tokens().color.line.focus;
-        egui::Color32::from_rgba_unmultiplied(c.0[0], c.0[1], c.0[2], c.0[3])
-    } else {
-        let c = env.tokens.tokens().color.line.border;
-        egui::Color32::from_rgba_unmultiplied(c.0[0], c.0[1], c.0[2], c.0[3])
-    };
-    let border_w = if active { 1.5 } else { 1.0 };
-    painter.rect_stroke(rect, radius, Stroke::new(border_w, border_color), egui::StrokeKind::Inside);
-
-    actions.shown.push((field, rect.intersect(ui.clip_rect())));
-
-    if response.on_hover_text(tl!("Click to choose a color")).clicked() {
+    actions.shown.push((field, out.response.rect.intersect(ui.clip_rect())));
+    if out.clicked {
         actions.activate = Some(field);
         actions.open_picker = Some((field, color));
     }
@@ -1095,62 +1106,13 @@ fn show_condition_row(
     changed_field
 }
 
-/// Compact `and ▾` / `or ▾` pill dropdown sized tightly to its text (no extra blank space,
-/// smaller height matching the mockup).
+/// Compact theme-aware `and` / `or` selector using craft `Select`.
 fn show_logic_pill(ui: &mut Ui, idx: usize, op: &mut LogicOp) -> egui::Rect {
-    let label = if *op == LogicOp::And { tl!("and") } else { tl!("or") };
-    let font_id = egui::FontId::proportional(10.5);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, egui::Color32::WHITE);
-    let pad_x = 5.5;
-    let chev_gap = 3.5;
-    let chev_w = 6.0;
-    let w = (galley.size().x + pad_x * 2.0 + chev_gap + chev_w).ceil();
-    let h = 17.0;
-
-    let (_, rect) = ui.allocate_space(egui::vec2(w, h));
-    // Only interact and emit popup IDs outside `Grid`'s sizing pass to avoid duplicate-ID clashes.
-    if ui.is_sizing_pass() {
-        return rect;
-    }
-    let id = ui.make_persistent_id(("sr-join-pill", idx));
-    let resp = ui.interact(rect, id, egui::Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, label));
-
-    let (fill, border, text_color) = if *op == LogicOp::And {
-        (
-            egui::Color32::from_rgba_unmultiplied(46, 160, 67, if resp.hovered() { 72 } else { 42 }),
-            egui::Color32::from_rgba_unmultiplied(63, 185, 80, 170),
-            egui::Color32::from_rgb(126, 231, 135),
-        )
-    } else {
-        (
-            egui::Color32::from_rgba_unmultiplied(230, 145, 56, if resp.hovered() { 70 } else { 42 }),
-            egui::Color32::from_rgba_unmultiplied(230, 145, 56, 165),
-            egui::Color32::from_rgb(245, 180, 100),
-        )
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, 3.5, fill);
-    painter.rect_stroke(rect, 3.5, Stroke::new(1.0, border), egui::StrokeKind::Inside);
-
-    let text_pos = pos2(rect.min.x + pad_x, rect.center().y - galley.size().y * 0.5);
-    painter.galley(text_pos, galley, text_color);
-
-    let cx = rect.max.x - pad_x - chev_w * 0.5;
-    let cy = rect.center().y;
-    painter.add(egui::Shape::convex_polygon(vec![pos2(cx - 2.6, cy - 1.3), pos2(cx + 2.6, cy - 1.3), pos2(cx, cy + 1.8)], text_color, Stroke::NONE));
-
-    egui::Popup::menu(&resp).id(id.with("menu")).show(|ui| {
-        ui.set_min_width(48.0);
-        if ui.selectable_label(*op == LogicOp::And, tl!("and")).clicked() {
-            *op = LogicOp::And;
-        }
-        if ui.selectable_label(*op == LogicOp::Or, tl!("or")).clicked() {
-            *op = LogicOp::Or;
-        }
+    let entries = [Entry::new(LogicOp::And, tl!("and")), Entry::new(LogicOp::Or, tl!("or"))];
+    let out = Row::new().align(RowAlign::Center).id_salt(("sr-join-wrap", idx)).show(ui, |ui, _| {
+        Select::new(tl!("Logic"), Bind::bound(op), &entries).look(SelectLook::Caption).id_salt(("sr-join-pill", idx)).show(ui);
     });
-
-    rect
+    out.output.rect
 }
 
 /// Renders an `OR` boundary divider line with the centered `or ▾` pill sitting on it.
@@ -1183,7 +1145,8 @@ fn paint_and_bracket(ui: &Ui, row_rects: &[egui::Rect], pill_rects: &[egui::Rect
     if ui.is_sizing_pass() || row_rects.len() < 2 || pill_rects.is_empty() {
         return;
     }
-    let color = egui::Color32::from_rgba_unmultiplied(63, 185, 80, 195);
+    let c = Env::of(ui).tokens.tokens().color.status.good.border;
+    let color = egui::Color32::from_rgba_unmultiplied(c.0[0], c.0[1], c.0[2], c.0[3]);
     let stroke = Stroke::new(1.5, color);
     let painter = ui.painter();
 
@@ -1256,10 +1219,7 @@ fn show_footer(
         Notice::new(*tone, msg.clone()).layout(NoticeLayout::Inline).show(ui);
     }
 
-    let badge_label = match match_count {
-        1 => tl!("1 match").to_string(),
-        n => format!("{n} matches"),
-    };
+    let badge_label = tn(match_count as u64, "{n} match", "{n} matches");
     Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).show(ui, |ui, _| {
         Badge::new(badge_label.clone()).show(ui);
         Row::new().wrap(false).show(ui, |ui, _| {
@@ -1405,6 +1365,7 @@ fn show_replace_section(
 }
 
 fn run_find_next(app: &mut VectorcraftApp, active_artboard: usize) {
+    sync_selection_roots(app);
     match app.ui.search_replace_panel.build_query(active_artboard) {
         Ok(query) => {
             let idx = app.ui.search_replace_panel.find_cursor;
@@ -1414,13 +1375,18 @@ fn run_find_next(app: &mut VectorcraftApp, active_artboard: usize) {
                     if matched > 0 {
                         let selected_id = v["selectedId"].as_u64();
                         app.ui.search_replace_panel.last_found_id = selected_id;
+                        if app.ui.search_replace_panel.scope == ScopeChoice::Selection {
+                            app.ui.search_replace_panel.last_panel_selection = selected_id.map(|id| vec![id]);
+                        }
                         app.ui.search_replace_panel.find_cursor = (idx + 1) % matched;
                         let b: Vec<f64> = v["bounds"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
                         if let [x0, y0, x1, y1] = b.as_slice() {
                             pan_into_view_if_offscreen(app, [*x0, *y0, *x1, *y1]);
                         }
-                        let display_idx = (idx % matched) + 1;
-                        app.ui.search_replace_panel.status = Some((Tone::Neutral, format!("Match {display_idx} of {matched}")));
+                        let display_idx = ((idx % matched) + 1).to_string();
+                        let total = matched.to_string();
+                        app.ui.search_replace_panel.status =
+                            Some((Tone::Neutral, i18n_fmt(tl!("Match {index} of {total}"), &[("index", &display_idx), ("total", &total)])));
                     } else {
                         app.ui.search_replace_panel.status = Some((Tone::Neutral, tl!("No matches").to_string()));
                     }
@@ -1433,11 +1399,16 @@ fn run_find_next(app: &mut VectorcraftApp, active_artboard: usize) {
 }
 
 fn run_select_all(app: &mut VectorcraftApp, active_artboard: usize) {
+    sync_selection_roots(app);
     match app.ui.search_replace_panel.build_query(active_artboard) {
         Ok(query) => match app.run("edit.searchSelect", json!({ "query": query })) {
             Ok(v) => {
                 let n = v["matched"].as_u64().unwrap_or(0);
-                let msg = if n == 1 { "Selected 1 object.".to_string() } else { format!("Selected {n} objects.") };
+                if app.ui.search_replace_panel.scope == ScopeChoice::Selection {
+                    let ids: Vec<u64> = v["ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                    app.ui.search_replace_panel.last_panel_selection = Some(ids);
+                }
+                let msg = tn(n, "Selected {n} object.", "Selected {n} objects.");
                 app.ui.search_replace_panel.status = Some((Tone::Neutral, msg));
             }
             Err(e) => app.ui.search_replace_panel.status = Some((Tone::Bad, e)),
@@ -1447,12 +1418,18 @@ fn run_select_all(app: &mut VectorcraftApp, active_artboard: usize) {
 }
 
 fn run_replace_all(app: &mut VectorcraftApp, active_artboard: usize) {
+    sync_selection_roots(app);
     match (app.ui.search_replace_panel.build_query(active_artboard), app.ui.search_replace_panel.build_replace()) {
         (Ok(query), Ok(replace)) => match app.run("edit.findReplace", json!({ "query": query, "replace": replace })) {
             Ok(v) => {
-                let updated = v["updated"].as_u64().unwrap_or(0);
-                let skipped = v["skipped"].as_u64().unwrap_or(0);
-                let msg = if skipped > 0 { format!("{updated} updated · {skipped} skipped") } else { format!("{updated} updated") };
+                let updated = v["updated"].as_u64().unwrap_or(0).to_string();
+                let skipped_n = v["skipped"].as_u64().unwrap_or(0);
+                let msg = if skipped_n > 0 {
+                    let skipped = skipped_n.to_string();
+                    i18n_fmt(tl!("{updated} updated · {skipped} skipped"), &[("updated", &updated), ("skipped", &skipped)])
+                } else {
+                    i18n_fmt(tl!("{updated} updated"), &[("updated", &updated)])
+                };
                 app.ui.search_replace_panel.status = Some((Tone::Neutral, msg));
                 app.ui.search_replace_panel.invalidate_cache();
             }
@@ -1493,11 +1470,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut footer_clicks = FooterClicks::default();
     let mut field_changes: Vec<(usize, ConditionField)> = Vec::new();
     let mut new_replace_field: Option<ReplaceField> = None;
-
-    // Esc inside the panel closes it.
-    if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) && ui.rect_contains_pointer(ui.max_rect()) {
-        body_clicks.close = true;
-    }
 
     let scope_entries: Vec<Entry<ScopeChoice>> = ScopeChoice::ALL.into_iter().map(|s| Entry::new(s, tl!(s.label()))).collect();
     let status = app.ui.search_replace_panel.status.clone();
@@ -1604,16 +1576,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     }
                 }
 
-                // Footer metadata row under conditions: `+ Add condition (N/3)` or `Max 3 conditions`,
+                // Footer metadata row under conditions: `+ Add condition (N/5)` or `Max 5 conditions`,
                 // plus muted live precedence summary on the right when 2+ conditions exist.
                 Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).id_salt("sr-meta-row").show(ui, |ui, _| {
                     if panel.can_add_condition() {
-                        let add_label = format!("+ Add condition ({}/{})", panel.conditions.len(), MAX_CONDITIONS);
+                        let count = panel.conditions.len().to_string();
+                        let max = MAX_CONDITIONS.to_string();
+                        let add_label = i18n_fmt(tl!("+ Add condition ({count}/{max})"), &[("count", &count), ("max", &max)]);
                         if Button::new(add_label).variant(Variant::GHOST).text_role(TypeRole::Caption).id_salt("sr-add-cond").show(ui).clicked() {
                             body_clicks.add_condition = true;
                         }
                     } else {
-                        Text::new(tl!("Max 3 conditions")).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+                        let max = MAX_CONDITIONS.to_string();
+                        Text::new(i18n_fmt(tl!("Max {max} conditions"), &[("max", &max)])).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
                     }
                     if panel.conditions.len() >= 2 {
                         Text::new(panel.live_summary()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
@@ -1669,10 +1644,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             repaint = true;
         }
     }
-    if body_clicks.close {
-        let _ = app.run("window.panel.close", json!({ "panel": ID }));
-        return;
-    }
 
     // Keep live canvas highlights synced with document revision and query matches.
     let matched_ids: Arc<[u64]> = preview.as_ref().cloned().unwrap_or_default();
@@ -1688,11 +1659,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             panel.highlighted_revision = doc_revision;
             panel.highlighted_ids = matched_ids;
             let msg = if n > crate::panels::find_replace_art::HIGHLIGHT_LIMIT {
-                format!("Highlighted the first {} of {n} objects.", crate::panels::find_replace_art::HIGHLIGHT_LIMIT)
-            } else if n == 1 {
-                "1 object highlighted".to_string()
+                let limit = crate::panels::find_replace_art::HIGHLIGHT_LIMIT.to_string();
+                let total = n.to_string();
+                i18n_fmt(tl!("Highlighted the first {limit} of {total} objects."), &[("limit", &limit), ("total", &total)])
             } else {
-                format!("{n} objects highlighted")
+                tn(n as u64, "{n} object highlighted", "{n} objects highlighted")
             };
             panel.status = Some((Tone::Neutral, msg));
         }
@@ -1730,41 +1701,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adding_and_removing_conditions_caps_at_3_and_trims_joiners() {
+    fn adding_and_removing_conditions_caps_at_5_and_trims_joiners() {
         let mut ui = SearchReplaceUi::default();
         assert_eq!(ui.conditions.len(), 1);
         assert!(ui.joiners.is_empty());
         assert!(ui.can_add_condition());
 
-        ui.add_condition();
-        assert_eq!(ui.conditions.len(), 2);
-        assert_eq!(ui.joiners, vec![LogicOp::And]);
-
-        ui.add_condition();
-        assert_eq!(ui.conditions.len(), 3);
-        assert_eq!(ui.joiners, vec![LogicOp::And, LogicOp::And]);
+        for expected_len in 2..=5 {
+            ui.add_condition();
+            assert_eq!(ui.conditions.len(), expected_len);
+            assert_eq!(ui.joiners.len(), expected_len - 1);
+        }
         assert!(!ui.can_add_condition());
 
-        // Hard cap = 3.
+        // Hard cap = 5.
         ui.add_condition();
-        assert_eq!(ui.conditions.len(), 3);
-        assert_eq!(ui.joiners.len(), 2);
+        assert_eq!(ui.conditions.len(), 5);
+        assert_eq!(ui.joiners.len(), 4);
 
-        // Removing Row 1 shifts Row 2 into Row 1 and trims joiner 0, keeping Replace as None by default.
-        ui.joiners = vec![LogicOp::Or, LogicOp::And];
+        // Removing Row 0 shifts Row 1 into Row 0 and trims joiner 0, keeping Replace as None by default.
+        ui.joiners = vec![LogicOp::Or, LogicOp::And, LogicOp::Or, LogicOp::And];
         let second_field = ui.conditions[1].field;
         ui.remove_condition(0);
-        assert_eq!(ui.conditions.len(), 2);
+        assert_eq!(ui.conditions.len(), 4);
         assert_eq!(ui.conditions[0].field, second_field);
-        assert_eq!(ui.joiners, vec![LogicOp::And]);
+        assert_eq!(ui.joiners, vec![LogicOp::And, LogicOp::Or, LogicOp::And]);
         assert_eq!(ui.replace_field, ReplaceField::None);
 
         // Removing down to 1 keeps the last row intact.
-        ui.remove_condition(1);
+        for _ in 0..5 {
+            ui.remove_condition(0);
+        }
         assert_eq!(ui.conditions.len(), 1);
         assert!(ui.joiners.is_empty());
-        ui.remove_condition(0);
-        assert_eq!(ui.conditions.len(), 1);
     }
 
     #[test]
@@ -1872,9 +1841,9 @@ mod tests {
 
         let app = VectorcraftApp::new(s, Default::default());
         let mut panel = Panel::showing(app, show);
-        // Header text is removed; options remain. Default state shows "+ Add condition (1/3)" and no Highlight button.
+        // Header text is removed; options remain. Default state shows "+ Add condition (1/5)" and no Highlight button.
         let names = panel.names();
-        assert!(names.iter().any(|n| n == "+ Add condition (1/3)"), "missing add link in {names:?}");
+        assert!(names.iter().any(|n| n == "+ Add condition (1/5)"), "missing add link in {names:?}");
         assert!(names.iter().any(|n| n == "0 matches"), "missing match badge in {names:?}");
         assert!(!names.iter().any(|n| n == "Highlight"), "Highlight should be hidden until enabled via panel menu");
 
@@ -1897,10 +1866,11 @@ mod tests {
         let names = panel.names();
         assert!(names.iter().any(|n| n == "2 matches"), "expected '2 matches' in {names:?}");
 
-        // Find Next cycles through t1 then t2 with zero undo entries.
+        // Find Next cycles through t1 then t2 even with a frame drawn between clicks (zero undo entries).
         let base_undo = panel.app().session.doc().unwrap().history.undo.len();
         run_find_next(&mut panel.app(), 0);
         assert_eq!(panel.app().session.doc().unwrap().selection.objects, vec![t1]);
+        panel.frame();
         run_find_next(&mut panel.app(), 0);
         assert_eq!(panel.app().session.doc().unwrap().selection.objects, vec![t2]);
         assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), base_undo);
@@ -1932,29 +1902,69 @@ mod tests {
 
         let mut row = ConditionRow::new(1, ConditionField::Type);
         row.object_type = ObjectKind::Path;
-        assert_eq!(row.to_condition().unwrap().value, ConditionValue::ObjectType(ObjectKind::Path));
+        assert_eq!(row.to_condition().unwrap().value, ConditionValue::ObjectType { value: ObjectKind::Path });
         assert_eq!(row.summary(), "Path");
 
         row.path_filter = PathFilter::OpenClosed;
         row.path_closed = true;
-        assert_eq!(row.to_condition().unwrap().value, ConditionValue::Path(PathSubFilter::OpenClosed { closed: true }));
+        assert_eq!(row.to_condition().unwrap().value, ConditionValue::Path { value: PathSubFilter::OpenClosed { closed: true } });
         assert_eq!(row.summary(), "Path (Closed)");
 
         row.path_filter = PathFilter::Compound;
         row.path_compound = false;
-        assert_eq!(row.to_condition().unwrap().value, ConditionValue::Path(PathSubFilter::Compound { compound: false }));
+        assert_eq!(row.to_condition().unwrap().value, ConditionValue::Path { value: PathSubFilter::Compound { compound: false } });
         assert_eq!(row.summary(), "Path (Non Compound)");
 
         row.path_filter = PathFilter::PointCount;
         row.path_points_min = Some(2.0);
         row.path_points_max = Some(8.0);
-        assert_eq!(row.to_condition().unwrap().value, ConditionValue::Path(PathSubFilter::PointCount { min: Some(2), max: Some(8) }));
+        assert_eq!(row.to_condition().unwrap().value, ConditionValue::Path { value: PathSubFilter::PointCount { min: Some(2), max: Some(8) } });
         assert_eq!(row.summary(), "Path (2-8 pts)");
 
         row.path_filter = PathFilter::Length;
         row.path_len_min = Some(50.0);
         row.path_len_max = None;
-        assert_eq!(row.to_condition().unwrap().value, ConditionValue::Path(PathSubFilter::Length { min: Some(50.0), max: None }));
+        assert_eq!(row.to_condition().unwrap().value, ConditionValue::Path { value: PathSubFilter::Length { min: Some(50.0), max: None } });
         assert_eq!(row.summary(), "Path (>= 50 pt)");
+    }
+
+    #[test]
+    fn find_next_with_stroke_weight_and_selection_scope_preserves_roots() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let r1 = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        let r2 = NodeId(s.execute("shape.rectangle", &json!({"x": 70, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        for id in [r1, r2] {
+            s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+            s.execute("stroke.set", &json!({"ids": [id.0], "weight": 2.0})).unwrap();
+        }
+        s.select(|_, sel| sel.set([r1, r2])).unwrap();
+
+        let app = VectorcraftApp::new(s, Default::default());
+        let mut panel = Panel::showing(app, show);
+        {
+            let p = &mut panel.app().ui.search_replace_panel;
+            p.scope = ScopeChoice::Selection;
+            p.set_row_field(0, ConditionField::StrokeWeight);
+            p.conditions[0].op = ConditionOp::Eq;
+            p.conditions[0].number = Some(2.0);
+            p.set_replace_field(ReplaceField::StrokeWeight);
+            p.replace_number = Some(5.0);
+        }
+        panel.frame();
+
+        // Find Next twice with frames in between visits both selected objects without shrinking scope.
+        run_find_next(&mut panel.app(), 0);
+        assert_eq!(panel.app().session.doc().unwrap().selection.objects, vec![r1]);
+        panel.frame();
+        run_find_next(&mut panel.app(), 0);
+        assert_eq!(panel.app().session.doc().unwrap().selection.objects, vec![r2]);
+        panel.frame();
+
+        // Replace All still updates both originally selected objects.
+        run_replace_all(&mut panel.app(), 0);
+        assert_eq!(panel.app().ui.search_replace_panel.status, Some((Tone::Neutral, "2 updated".into())));
     }
 }

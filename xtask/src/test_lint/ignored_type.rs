@@ -1,13 +1,13 @@
 //! The `ignored-type` rule: a command param of another type that counts as left out.
 //!
-//! `str_param(p, "axis").unwrap_or("vertical")`, `p.get("size").and_then(Value::as_f64).unwrap_or(12.0)` and
-//! `bool_or(p, "copy", false)` give the default for `{"axis": 5}`, `{"size": "12 pt"}` and `{"copy": "true"}`
-//! as they do for `{}`, so the command does something other than it was asked and answers that all went
-//! well. `text_param`, `number_or`, `switch_or`, `index_opt` and `choice` give an error for a value of
-//! another type.
+//! `str_param(p, "axis").unwrap_or("vertical")`, `p.get("size").and_then(Value::as_f64).unwrap_or(12.0)`,
+//! `f64_or(p, "size", 12.0)` and `bool_or(p, "copy", false)` give the default for `{"axis": 5}`,
+//! `{"size": "12 pt"}` and `{"copy": "true"}` as they do for `{}`, so the command does something other than
+//! it was asked and answers that all went well. `text_param`, `number_or`, `switch_or`, `index_opt` and
+//! `choice` give an error for a value of another type.
 //!
-//! In the code of the commands that ships, the rule reports a `bool_or` with a literal key on `p` or
-//! `params`. It also reports a `str_param` with a literal key, and a `get` with a literal key on `p` or
+//! In the code of the commands that ships, the rule reports a `bool_or` or an `f64_or` with a literal key on
+//! `p` or `params`. It also reports a `str_param` with a literal key, and a `get` with a literal key on `p` or
 //! `params` that an `and_then(Value::as_…)` reads, when the result goes to a fallback (`unwrap_or`,
 //! `map_or`, `is_some`, `== Some(…)`) or to a `match` that accepts `None` without an error. It
 //! reads the arms in order and checks the first one whose pattern has `None` or `_`, including as an
@@ -18,7 +18,7 @@
 //! such as `check_numbers(p, &["size"], C)`, also when a loop or an iterator over a list of keys makes the
 //! call. These do not count as such a call: `p.get("size").is_some()`, a call in a function declared inside
 //! that function or in a closure that is not called, a call whose error the code drops
-//! (`let _ = switch_or(…);`), and another `bool_or`, `str_param` or `and_then(Value::as_…)` read that does
+//! (`let _ = switch_or(…);`), and another `bool_or`, `f64_or`, `str_param` or `and_then(Value::as_…)` read that does
 //! not lead to an error.
 
 use std::collections::BTreeSet;
@@ -97,7 +97,7 @@ fn read(file: &File, m: &[u8], at: usize, name: &str, method: bool) -> Option<Re
     let (from, object, key, typed) = match (name, method, arguments.as_slice()) {
         ("str_param", false, [params, key]) => (at, *params, *key, true),
         // The default is an argument, so the call itself is the fallback.
-        ("bool_or", false, [params, key, _]) if is_params(m, *params) => {
+        ("bool_or" | "f64_or", false, [params, key, _]) if is_params(m, *params) => {
             let param = Param { object: object_name(file, m, *params), key: literal(m, *key)? };
             let end = matching(m, skip_ws(m, at + name.len()))?;
             return Some(Read { at, param, outcome: Outcome::Default(end) });
@@ -380,7 +380,7 @@ fn refuses(file: &File, m: &[u8], at: usize, param: &Param) -> bool {
     }
     let after = &m[skip_ws(m, close + 1)..];
     match name {
-        b"bool_or" => false,
+        b"bool_or" | b"f64_or" => false,
         // It gives a `None` for another type too, so an error for the `None` refuses the value ([`none_returns_error`]).
         b"str_param" => outcome(file, m, (at, close + 1), param, true) == Outcome::Kept,
         _ if after.starts_with(b".is_some()") || after.starts_with(b".is_none()") => false,
@@ -519,6 +519,8 @@ mod tests {
             "    let copy = !super::bool_or(&params, \"copy\", s.prefs.copies(&[1, 2]));",
             "    let given = p.get(\"copy\").is_some();\n    let copy = bool_or(p, \"copy\", false);",
             "    let keeps = bool_or(source, \"keepModel\", bool_or(p, \"keepModel\", false));",
+            "    let gap = super::f64_or(p, \"gap\", 0.0);",
+            "    let _ = check_numbers(p, &[\"gap\"], C);\n    let gap = f64_or(p, \"gap\", 0.0);",
             "    let name = str_param(p, \"name\")\n        .map(str::trim)\n        .filter(|n| !n.is_empty())\n        .unwrap_or(\"New Symbol\");",
             "    let size = p.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
             "    let size = p.get(\"size\").filter(|v| !v.is_null()).and_then(serde_json::Value::as_f64).map_or(12.0, f64::abs);",
@@ -598,6 +600,7 @@ mod tests {
         // Neither read refuses the value for the other.
         assert_eq!(in_command("    if str_param(p, \"name\").is_none() {}\n    str_param(p, \"name\").unwrap_or(\"A\");"), 2);
         assert_eq!(in_command("    if bool_or(p, \"copy\", false) {}\n    bool_or(p, \"copy\", false);"), 2);
+        assert_eq!(in_command("    let gap = f64_or(p, \"gap\", 0.0);\n    let gap_x = f64_or(p, \"gap\", gap);"), 2);
     }
 
     #[test]
@@ -665,6 +668,8 @@ mod tests {
             "    check_switches(p, &[\"copy\"], C)?;\n    let copy = bool_or(&((p)), \"copy\", false);",
             "    match (p).get(\"axis\").and_then(Value::as_str) { None if (p).get(\"axis\").is_none() => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
             "    match str_param(p, \"axis\") { None if a && ((p).get(\"axis\").is_none()) => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
+            "    let gap = number_or(p, \"gap\", 0.0, C)?;",
+            "    check_numbers(p, &[\"gap\", \"margin\"], C)?;\n    let gap = f64_or(p, \"gap\", 0.0);",
             "    let copy = bool_or(p, key, false);",
             "    let copy = bool_or(entry, \"copy\", false);",
             "    let first = p.get(\"names\").and_then(first_name).unwrap_or(\"A\");",

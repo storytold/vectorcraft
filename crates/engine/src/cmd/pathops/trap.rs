@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Document, Effect, Knockout, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Effect, Knockout, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_render::effects;
 use vectorcraft_render::effects::trap::{Cover, TrapFailure, TrapOptions, TrapPiece, TrapSource, can_trap, trap_appearance, try_traps_between};
 
 use super::{
-    Clip, EngineError, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, leaves, node_path,
-    offsets_stay_outside, operated_leaves, shape_node, style_of, takes_offsets,
+    Clip, EngineError, Operands, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, has_points,
+    holds_uncombined, leaves, node_path, offsets_stay_outside, operated_leaves, shape_node, style_of, takes_offsets, too_complex,
 };
 
 /// An object on the way from a top-level layer down to a selected shape, the shape included.
@@ -39,6 +39,9 @@ struct Step {
     clip_paint: bool,
     /// Whether a live Pathfinder effect of it, or of an object around it, combines its members.
     combined: bool,
+    /// Whether it is a group or layer with visible geometry effects, which show its members elsewhere or
+    /// in another shape.
+    shifts: bool,
 }
 
 impl Step {
@@ -55,6 +58,7 @@ impl Step {
             clip: n.clipping_path().cloned(),
             clip_paint: n.clip_paint_bounds().is_some(),
             combined: false,
+            shifts: group && n.visible && effects::has_geometry(&n.appearance.effects),
         }
     }
 }
@@ -64,7 +68,7 @@ impl Step {
 /// and strokes paint the traps too (those of a clip group paint its clipping path only), and an
 /// effect that reshapes its members one by one reshapes the traps. A Transform effect moves them
 /// with the members.
-fn stay_outside(n: &Node) -> bool {
+pub(super) fn stay_outside(n: &Node) -> bool {
     let reshapes = |e: &Effect| e.visible && e.id != "distort.transform" && (effects::is_geometry(&e.id) || effects::is_three_d(&e.id));
     offsets_stay_outside(n)
         || n.locked
@@ -79,11 +83,7 @@ fn stay_outside(n: &Node) -> bool {
 fn trap_source(d: &Document, n: &Node, (path, rule): (&PathData, FillRule)) -> TrapSource {
     let mut source = TrapSource::of(PathData::default(), rule, n, &style_of(n).appearance, Some(d));
     match (&n.kind, &mut source.fill) {
-        (NodeKind::Text(t), Paint::Gradient(g)) => {
-            g.pin(t.local_bounds());
-            g.transform(t.xf);
-        }
-        (NodeKind::Text(t), Paint::Pattern { xf, .. }) => *xf = vectorcraft_doc::pattern::moved_placement(t.xf, *xf),
+        (NodeKind::Text(t), fill) => place_type_paint(t, fill),
         (_, Paint::Gradient(g)) => {
             if let Some(bounds) = path.bounds() {
                 g.pin(bounds);
@@ -94,6 +94,18 @@ fn trap_source(d: &Document, n: &Node, (path, rule): (&PathData, FillRule)) -> T
     source
 }
 
+/// Places the gradient or pattern of `paint`, which type `t` has, in document space.
+pub(super) fn place_type_paint(t: &TextObject, paint: &mut Paint) {
+    match paint {
+        Paint::Gradient(g) => {
+            g.pin(t.local_bounds());
+            g.transform(t.xf);
+        }
+        Paint::Pattern { xf, .. } => *xf = vectorcraft_doc::pattern::moved_placement(t.xf, *xf),
+        _ => {}
+    }
+}
+
 /// An object that gives shapes to trap, or that lies among those that do.
 struct Object {
     /// Its [`Step`]s, from its top-level layer to the object itself.
@@ -102,21 +114,34 @@ struct Object {
     root: usize,
 }
 
+/// A shape to make traps from.
+struct Shape {
+    node: Node,
+    /// The place in [`TrapArt::objects`] of the object it is of.
+    object: usize,
+    /// The step, one that [`Step::shifts`], whose geometry effects `node` has, with those of the groups
+    /// inside it. `None` for the shape as it is without them.
+    moved: Option<usize>,
+    /// With `moved`: the region where the clip groups from that step inward show it.
+    clip: Option<Arc<Clip>>,
+}
+
 /// The shapes of the selected objects, back to front, with their places in the document.
 #[derive(Default)]
 pub(super) struct TrapArt {
     steps: Vec<Step>,
     objects: Vec<Object>,
-    /// Each shape with its place in `objects`.
-    shapes: Vec<(Node, usize)>,
+    /// Those in a group that [`Step::shifts`] are there again as its effects show them
+    /// ([`TrapArt::add_moved`]).
+    shapes: Vec<Shape>,
     /// The topmost of `objects` in each step, and in the document (`None`).
     topmost: HashMap<Option<usize>, usize>,
 }
 
 /// The shapes to make some of the traps from.
 pub(super) struct Scope {
-    /// The clip group or clipping layer that the traps go inside, if any.
-    clip: Option<usize>,
+    /// The group or layer that the traps go inside ([`TrapArt::frame`]), if any.
+    frame: Option<usize>,
     pub(super) sources: Vec<TrapSource>,
     /// The place of each source in [`TrapArt::shapes`].
     shapes: Vec<usize>,
@@ -162,7 +187,71 @@ impl TrapArt {
                 }
             }
         }
+        art.add_moved(d)?;
         Ok(art)
+    }
+
+    /// Adds the shapes in each group that [`Step::shifts`] once more, as its geometry effects show them:
+    /// each of its copies too, after the last shape in the group. The top-level layer always holds the
+    /// traps, so its effects move them, and its shapes stay as they are.
+    fn add_moved(&mut self, d: &Document) -> Result<()> {
+        // The first and the last shape in each such step, the innermost step first.
+        let mut held: BTreeMap<(Reverse<usize>, usize), (usize, usize)> = BTreeMap::new();
+        for i in 0..self.shapes.len() {
+            let place = self.place(i);
+            for depth in (0..place.len()).filter(|depth| self.shifts_at(place, *depth)) {
+                let Some(step) = place.get(depth) else { continue };
+                held.entry((Reverse(depth), *step)).or_insert((i, i)).1 = i;
+            }
+        }
+        let mut moved: BTreeMap<usize, Vec<Shape>> = BTreeMap::new();
+        let frames: BTreeSet<Option<usize>> = (0..self.shapes.len()).flat_map(|i| [self.frame(i, i), self.frame(i.saturating_sub(1), i)]).collect();
+        for ((Reverse(depth), step), (first, last)) in held {
+            let place = self.place(first).get(..=depth).unwrap_or_default();
+            // A scope takes the shapes of the outermost shifting step inside its frame.
+            let outer = (1..depth).rfind(|&at| self.shifts_at(place, at)).unwrap_or(0);
+            let used =
+                (outer == 0 && frames.contains(&None)) || place.get(outer..depth).unwrap_or_default().iter().any(|&s| frames.contains(&Some(s)));
+            if !used {
+                continue;
+            }
+            let Some(n) = self.steps.get(step).and_then(|s| d.node(s.id)) else { continue };
+            let inside = self.shapes.get(first..=last).unwrap_or_default();
+            let around = (first..=last).flat_map(|i| self.place(i).get(depth..).unwrap_or_default());
+            if around.copied().collect::<BTreeSet<usize>>().into_iter().any(|s| self.clips_uncombined(d, s)) {
+                return Err(too_complex(effects::trap::TRAP_LABEL));
+            }
+            // The pieces of letters that a Pathfinder effect combines have the id of the type.
+            let own = |s: &Shape| Some((self.steps.get(*self.objects.get(s.object)?.place.last()?)?.id, s.object));
+            let mut objects: HashMap<NodeId, usize> = inside.iter().filter_map(own).collect();
+            objects.extend(inside.iter().map(|s| (s.node.id, s.object)));
+            let mut operands = Operands::of_trap(d);
+            operands.take(n, None)?;
+            // The area of a compound shape or a Pathfinder effect can be missing the art left out.
+            if operands.symbols_left_out && inside.iter().any(|s| self.is_combined(d, s)) {
+                return Err(super::operands::symbols_past_limit());
+            }
+            let shown = operands.leaves.into_iter().filter(|(leaf, _)| has_points(leaf));
+            let made = shown.filter_map(|(node, clip)| {
+                // The art of a symbol instance, blend or envelope has none: Trap does not take those.
+                let object = *objects.get(&node.id)?;
+                Some(Shape { node, object, moved: Some(step), clip })
+            });
+            moved.entry(last).or_default().extend(made);
+        }
+        if !moved.is_empty() {
+            for (i, shape) in std::mem::take(&mut self.shapes).into_iter().enumerate() {
+                self.shapes.push(shape);
+                self.shapes.extend(moved.remove(&i).unwrap_or_default());
+            }
+        }
+        Ok(())
+    }
+
+    /// Is `shape` of a compound shape, or of an object that a live Pathfinder effect combines?
+    fn is_combined(&self, d: &Document, shape: &Shape) -> bool {
+        let Some(own) = self.objects.get(shape.object).and_then(|o| o.place.last()).and_then(|s| self.steps.get(*s)) else { return false };
+        own.combined || d.node(own.id).is_some_and(|n| n.is_compound_shape() || super::last_operation(n).is_some())
     }
 
     /// Does a live Pathfinder effect of `step`, or of an object around it, combine its members?
@@ -191,7 +280,7 @@ impl TrapArt {
     fn object_at(&mut self, place: &[usize], root: usize, shapes: Vec<Node>) {
         let object = self.objects.len();
         self.topmost.extend(place.iter().map(|s| Some(*s)).chain([None]).map(|s| (s, object)));
-        self.shapes.extend(shapes.into_iter().map(|s| (s, object)));
+        self.shapes.extend(shapes.into_iter().map(|node| Shape { node, object, moved: None, clip: None }));
         self.objects.push(Object { place: place.to_vec(), root });
     }
 
@@ -238,6 +327,13 @@ impl TrapArt {
         place.get(i).and_then(|s| self.steps.get(*s))
     }
 
+    /// The steps around both the shapes at `a` and `b`, places of objects. The copies of one path are of the
+    /// same object, which does not hold them as a group does.
+    fn common<'a>(&self, a: &'a [usize], b: &[usize]) -> &'a [usize] {
+        let own = a == b && self.step_at(a, a.len().saturating_sub(1)).is_some_and(|s| s.fixed);
+        a.get(..shared(a, b) - usize::from(own)).unwrap_or_default()
+    }
+
     /// How many of the steps of `common`, which hold each of some shapes, traps between those shapes
     /// can go inside. The first, a top-level layer, always holds them: nothing goes beside one.
     fn open(&self, common: &[usize]) -> usize {
@@ -250,29 +346,40 @@ impl TrapArt {
         self.steps.get(step).is_some_and(|s| s.clip.is_some())
     }
 
+    /// Does `step` clip its members by a path that is too complex to combine, or that clips by only some of
+    /// its own members ([`holds_uncombined`])?
+    fn clips_uncombined(&self, d: &Document, step: usize) -> bool {
+        let clip = self.steps.get(step).and_then(|s| s.clip.as_ref());
+        clip.is_some_and(|first| effects::clips_partly(first) || holds_uncombined(d, first, true))
+    }
+
+    /// Does the step at `i` in `place` shift its members, and is it not the top-level layer?
+    fn shifts_at(&self, place: &[usize], i: usize) -> bool {
+        i > 0 && self.step_at(place, i).is_some_and(|s| s.shifts)
+    }
+
     /// The object that the shape at `shape` in `shapes` is of.
     fn object(&self, shape: usize) -> Option<&Object> {
-        self.shapes.get(shape).and_then(|(_, o)| self.objects.get(*o))
+        self.shapes.get(shape).and_then(|s| self.objects.get(s.object))
     }
 
     fn place(&self, shape: usize) -> &[usize] {
         self.object(shape).map(|o| o.place.as_slice()).unwrap_or_default()
     }
 
-    /// The innermost clip group or clipping layer that traps between the shapes at `a` and `b` in
-    /// `shapes` can go inside, which clips them.
-    fn clip_around(&self, a: usize, b: usize) -> Option<usize> {
-        let (a, b) = (self.place(a), self.place(b));
-        let common = a.get(..shared(a, b)).unwrap_or_default();
-        common.get(..self.open(common))?.iter().rev().copied().find(|s| self.clips(*s))
+    /// The innermost group or layer that traps between the shapes at `a` and `b` in `shapes` can go
+    /// inside and that clips them or shows them elsewhere ([`Self::shifts_at`]).
+    fn frame(&self, a: usize, b: usize) -> Option<usize> {
+        let common = self.common(self.place(a), self.place(b));
+        let changes = |(i, s): &(usize, &usize)| self.clips(**s) || self.shifts_at(common, *i);
+        common.get(..self.open(common))?.iter().enumerate().rev().find(changes).map(|(_, s)| *s)
     }
 
     /// How the objects around the shape at `shape` in `shapes` show the art below them, without those that also
     /// hold the traps between the shapes at `a` and `b`, which change these with the shapes, and without those
     /// that also hold the shape at `below`.
     fn cover_around(&self, shape: usize, (a, b): (usize, usize), below: Option<usize>) -> Cover {
-        let (a, b) = (self.place(a), self.place(b));
-        let common = a.get(..shared(a, b)).unwrap_or_default();
+        let common = self.common(self.place(a), self.place(b));
         let inside = common.get(..self.open(common)).unwrap_or_default();
         let place = self.place(shape);
         // Two shapes of one object keep the cover of that object.
@@ -281,29 +388,41 @@ impl TrapArt {
         steps.map(|s| s.cover).max().unwrap_or_default()
     }
 
-    /// The shapes to make the traps from: one [`Scope`] for each [`Self::clip_around`] a pair of them.
+    /// The shapes to make the traps from: one [`Scope`] for each [`Self::frame`] of a pair of them.
     /// A clip group shows only what is inside its clipping path, but it clips the traps inside it as
-    /// well, so those are made from the whole shapes in it, whatever else is selected. Shapes that
-    /// don't show at all are left out.
+    /// well, so those are made from the whole shapes in it, whatever else is selected. A Transform
+    /// effect of a group moves the traps inside it as well, so those are made from its shapes without the
+    /// effect, and those outside it from the shapes as the effect shows them. Shapes that don't show at
+    /// all are left out.
     pub(super) fn scopes(&self, d: &Document) -> Result<Vec<Scope>> {
-        let new = |clip| (clip, Scope { clip, sources: vec![], shapes: vec![] });
-        // In paint order, what any two shapes share is what two neighbors between them share.
-        let mut scopes: BTreeMap<Option<usize>, Scope> = (1..self.shapes.len()).map(|i| new(self.clip_around(i - 1, i))).collect();
+        let new = |frame| (frame, Scope { frame, sources: vec![], shapes: vec![] });
+        // In paint order, what any two shapes share is what two neighbors between them share. The copies
+        // of a group's shapes are in turn, but no traps between them go inside the group.
+        let mut scopes: BTreeMap<Option<usize>, Scope> = (1..self.shapes.len()).map(|i| new(self.frame(i - 1, i))).collect();
         if scopes.is_empty() {
-            scopes.extend([new(self.clip_around(0, 0))]);
+            scopes.extend([new(self.frame(0, 0))]);
         }
         let mut regions = Regions::new();
-        for (i, (shape, _)) in self.shapes.iter().enumerate() {
-            let Some(whole) = node_path(shape) else { continue };
+        for (i, shape) in self.shapes.iter().enumerate() {
+            let Some(mut whole) = node_path(&shape.node) else { continue };
             let place = self.place(i);
-            let mut source = trap_source(d, shape, (&whole.0, whole.1));
+            let mut source = trap_source(d, &shape.node, (&whole.0, whole.1));
             if place.iter().filter_map(|s| self.steps.get(*s)).any(|s| s.clear) {
                 source.fill = Paint::None;
             }
-            let clips = place.iter().enumerate().map(|(depth, s)| (Some(*s), depth + 1));
-            for (clip, below) in [(None, 0)].into_iter().chain(clips) {
-                let Some(scope) = scopes.get_mut(&clip) else { continue };
-                let (path, rule) = self.cut(whole.clone(), place.get(below..).unwrap_or_default(), &mut regions)?;
+            if let Some(clip) = &shape.clip {
+                whole = clipped(whole.0, whole.1, clip, false, UNITE_RUN_PRECISION)?;
+            }
+            let frames = place.iter().enumerate().map(|(depth, s)| (Some(*s), depth + 1));
+            for (frame, below) in [(None, 0)].into_iter().chain(frames) {
+                let Some(scope) = scopes.get_mut(&frame) else { continue };
+                // The outermost group between the frame and the shape that shifts it has moved the shape.
+                let shift = (below..place.len()).find(|at| self.shifts_at(place, *at));
+                if shift.and_then(|at| place.get(at)) != shape.moved.as_ref() {
+                    continue;
+                }
+                let steps = place.get(below..shift.unwrap_or(place.len())).unwrap_or_default();
+                let (path, rule) = self.cut(d, whole.clone(), steps, &mut regions)?;
                 if !path.is_empty() {
                     scope.sources.push(TrapSource { path, rule, ..source.clone() });
                     scope.shapes.push(i);
@@ -314,7 +433,7 @@ impl TrapArt {
     }
 
     /// `path` where the clip groups among `steps`, which hold it, show it.
-    fn cut(&self, (path, rule): (PathData, FillRule), steps: &[usize], regions: &mut Regions) -> Result<(PathData, FillRule)> {
+    fn cut(&self, d: &Document, (path, rule): (PathData, FillRule), steps: &[usize], regions: &mut Regions) -> Result<(PathData, FillRule)> {
         let mut clips = steps.iter().copied().filter(|s| self.clips(*s)).peekable();
         let Some(outermost) = clips.peek().copied() else { return Ok((path, rule)) };
         let mut region: Option<Arc<Clip>> = None;
@@ -322,6 +441,7 @@ impl TrapArt {
             let Some(first) = self.steps.get(s).and_then(|s| s.clip.as_ref()) else { continue };
             let inner = match regions.get(&(s, outermost)) {
                 Some(known) => known.clone(),
+                None if self.clips_uncombined(d, s) => return Err(too_complex(effects::trap::TRAP_LABEL)),
                 None => Arc::new(clip_region(first, region.as_deref(), UNITE_RUN_PRECISION)?),
             };
             regions.insert((s, outermost), inner.clone());
@@ -333,19 +453,18 @@ impl TrapArt {
         }
     }
 
-    /// How many of the shapes in `scopes` have a fill that [`can_trap`].
+    /// The most shapes in one of `scopes` that have a fill that [`can_trap`].
     pub(super) fn able(scopes: &[Scope]) -> usize {
-        let able = |s: &Scope| s.shapes.iter().zip(&s.sources).filter(|(_, s)| can_trap(&s.fill)).map(|(i, _)| *i).collect::<Vec<_>>();
-        scopes.iter().flat_map(able).collect::<BTreeSet<_>>().len()
+        scopes.iter().map(|scope| scope.sources.iter().filter(|s| can_trap(&s.fill)).count()).max().unwrap_or_default()
     }
 
     /// The traps between the shapes in `scopes`, `from` and `into` being places in `shapes`. One
     /// failure of [`try_traps_between`] fails them all.
     pub(super) fn traps(&self, scopes: &[Scope], options: &TrapOptions) -> std::result::Result<Vec<TrapPiece>, TrapFailure> {
         let mut out = vec![];
-        for Scope { clip, sources, shapes } in scopes {
+        for Scope { frame, sources, shapes } in scopes {
             let shape = |source: usize| shapes.get(source).copied();
-            let here = |a, b| shape(a).zip(shape(b)).is_some_and(|(a, b)| self.clip_around(a, b) == *clip);
+            let here = |a, b| shape(a).zip(shape(b)).is_some_and(|(a, b)| self.frame(a, b) == *frame);
             let around = |source, (a, b), below: Option<usize>| match (shape(source), shape(a), shape(b)) {
                 (Some(source), Some(a), Some(b)) => self.cover_around(source, (a, b), below.and_then(shape)),
                 _ => Cover::Opaque,
@@ -364,7 +483,7 @@ impl TrapArt {
     /// changes how it draws its members and doesn't hold `into`, and a group can't go beside a
     /// top-level layer: the trap, which lies in the area of `into`, then goes in the layer of `into`.
     fn anchor(&self, from: &Object, into: &Object) -> Option<(NodeId, &[usize])> {
-        let common = from.place.get(..shared(&from.place, &into.place))?;
+        let common = self.common(&from.place, &into.place);
         let inside = (0..self.open(common)).rev().find(|i| self.step_at(common, *i).is_some_and(|s| s.look || s.fixed));
         let topmost = |step: Option<usize>| self.objects.get(*self.topmost.get(&step)?);
         let mut top = topmost(inside.and_then(|i| common.get(i)).copied())?;

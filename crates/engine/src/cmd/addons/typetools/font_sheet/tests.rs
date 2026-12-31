@@ -422,6 +422,8 @@ fn fonts_left_out_are_named_in_a_warning() {
         super::skipped_warning(&names(7)).as_deref(),
         Some("7 font(s) could not be loaded and were left out: Font 1, Font 2, Font 3, Font 4, Font 5 and 2 more")
     );
+    let fallback = super::fallback_warning(&names(7)).unwrap();
+    assert!(fallback.starts_with("7 font(s) ") && fallback.ends_with(": Font 1, Font 2, Font 3, Font 4, Font 5 and 2 more"), "{fallback}");
     let mut s = session();
     let r = s.execute(COMMAND, &json!({"families": ["Inter"]})).unwrap();
     assert!(r.get("warning").is_none(), "nothing left out: no warning");
@@ -458,6 +460,25 @@ fn fonts_that_do_not_load_are_left_out_and_named() {
     let before = steps(&s);
     assert!(super::font_sheet_in(&mut s, &json!({"families": ["Sheet Gone"]}), &db).is_err());
     assert_eq!(steps(&s), before);
+}
+
+/// A sheet that leaves a font out and keeps one without glyphs for the sample gives each warning by itself beside the
+/// two joined.
+#[test]
+fn a_sheet_lists_each_of_its_warnings() {
+    use vectorcraft_text::test_fonts::named_copy;
+    let dir = vectorcraft_testkit::temp_dir("font-sheet-warnings");
+    let file = dir.join("SheetLost-Regular.ttf");
+    std::fs::write(&file, named_copy(false, ("Sheet Lost", "Regular", "Version 1.000", "SheetLost-Regular")).unwrap()).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    assert!(db.menu_family_list().iter().any(|f| f == "Sheet Lost"));
+    std::fs::write(&file, b"not a font").unwrap();
+    let mut s = session();
+    let r = super::font_sheet_in(&mut s, &json!({"families": ["Sheet Lost", "Inter"], "text": "\u{5d0}\u{5d1}"}), &db).unwrap();
+    assert_eq!((&r["skipped"], &r["fallback"]), (&json!(["Sheet Lost"]), &json!(["Inter"])), "{r}");
+    let details = [super::skipped_warning(&["Sheet Lost".into()]).unwrap(), super::fallback_warning(&["Inter".into()]).unwrap()];
+    assert_eq!(r["warningDetails"], json!(details), "{r}");
+    assert_eq!(r["warning"], details.join("; "));
 }
 
 /// Where the ink of `t` starts and ends down the page.

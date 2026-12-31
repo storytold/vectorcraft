@@ -528,9 +528,9 @@ arrowhead	Target	Diana
 	Black Intensity	Intensitat del negre
 	Black Outline	Contorn negre
 	BLANK DOCUMENT PRESETS	PREAJUSTOS DE DOCUMENT EN BLANC
-	Bleed	Sangrat
-	Bleed:	Sangrat:
-	Bleeds	Sangrats
+	Bleed	Sang
+	Bleed:	Sang:
+	Bleeds	Sangs
 	Blend	Fusió
 	Blend Front to Back	Fusiona de davant a darrere
 	Blend Horizontally	Fusiona horitzontalment
@@ -1135,6 +1135,12 @@ arrowhead	Target	Diana
 	Remove Color Mask	Elimina la màscara de color
 	Apply Color Mask	Aplica la màscara de color
 	Crop Marks	Marques de retall
+page-box	Art	Il·lustració
+page-box	Bleed	Sang
+page-box	Bounding Box	Quadre delimitador
+page-box	Crop	Escapçament
+page-box	Media	Suport
+page-box	Trim	Format final
 	Crop To	Retalla fins a
 	Cross	Creu
 	Crosshatch	Tramat creuat
@@ -2565,7 +2571,7 @@ digits	Malayalam	Malaiàlam
 	Include all profiles	Inclou tots els perfils
 	Include All Subdirectories	Inclou tots els subdirectoris
 	Include Blacks with CMY:	Inclou negres amb CMY:
-	Include Bleed	Inclou el sangrat
+	Include Bleed	Inclou la sang
 	Include Cmy Blacks	Inclou negres CMY
 	Include CMYK PostScript in RGB Files	Inclou PostScript CMYK als fitxers RGB
 	Include destination profile	Inclou el perfil de destinació
@@ -2960,7 +2966,7 @@ digits	Malayalam	Malaiàlam
 	Maintain Envelope Shape	Mantén la forma de l’embolcall
 	Make	Crea
 	Make a theme on Create and save it.	Crea un tema a Create i desa’l.
-	Make all bleed settings the same	Fes que tots els ajustos de sangrat siguin iguals
+	Make all bleed settings the same	Fes que tots els ajustos de sang siguin iguals
 	Make and Expand	Crea i expandeix
 	Make Blend	Crea una fusió
 	Make Clipping Mask	Crea una màscara de retall
@@ -2981,7 +2987,7 @@ digits	Malayalam	Malaiàlam
 	Make Slice	Crea un tall
 	Make Text Dynamic	Fes dinàmic el text
 	Make Text Wrap	Crea un ajustament de text
-	Make the bleed values differ	Fes que els valors de sangrat siguin diferents
+	Make the bleed values differ	Fes que els valors de sang siguin diferents
 	Make Visibility Dynamic	Fes dinàmica la visibilitat
 	Make Visible	Fes visible
 	Make with Mesh…	Crea amb malla…
@@ -2997,8 +3003,8 @@ digits	Malayalam	Malaiàlam
 	Use System Defaults for Edit Original	Utilitza els valors per defecte del sistema per a Edita l’original
 	Marker…	Marcador…
 	Marks	Marques
-	Marks and Bleed	Marques i sangrat
-	Marks and Bleeds	Marques i sangrats
+	Marks and Bleed	Marques i sang
+	Marks and Bleeds	Marques i sangs
 	Mask	Màscara
 	Match	Coincideix
 	Match User Interface Brightness	Iguala la brillantor de la interfície d’usuari
@@ -6072,7 +6078,7 @@ digits	Malayalam	Malaiàlam
 	Use Compression	Utilitza la compressió
 	Include Editing Data for Other Apps	Inclou les dades d’edició per a altres aplicacions
 	Use Default	Utilitza el valor per defecte
-	Use document bleed settings	Utilitza la configuració de sangrat del document
+	Use document bleed settings	Utilitza la configuració de sang del document
 	Use Document Raster Effects Resolution	Utilitza la resolució dels efectes de ràster del document
 	Use Even-Odd Fill Rule	Utilitza la regla de farciment parell-imparell
 	Use Japanese Crop Marks	Utilitza les marques de retall japoneses
@@ -7358,8 +7364,8 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @msgplural	{n} image couldn't be decoded and shows as a crossed box|{n} images couldn't be decoded and show as crossed boxes	no s’ha pogut descodificar {n} imatge i es mostra com a caixa creuada|no s’han pogut descodificar {n} imatges i es mostren com a caixes creuades
 @msgplural	{n} linked image changed on disk: Update Links shows the new version|{n} linked images changed on disk: Update Links shows the new versions	{n} imatge enllaçada ha canviat al disc: Actualitza els enllaços mostra la versió nova|{n} imatges enllaçades han canviat al disc: Actualitza els enllaços mostra les versions noves
 @msgplural	Updated {n} linked file changed on disk|Updated {n} linked files changed on disk	S’ha actualitzat {n} fitxer enllaçat que ha canviat al disc|S’han actualitzat {n} fitxers enllaçats que han canviat al disc
-@msg	the document sets a bleed that this PDF/X file leaves out: turn on Use document bleed settings	el document defineix un sangrat que aquest fitxer PDF/X omet: activeu «Utilitza la configuració de sangrat del document»
-@msgplural	{n} object reaches the trim edge but stops short of the bleed|{n} objects reach the trim edge but stop short of the bleed	{n} objecte arriba a la vora de tall però no arriba al sangrat|{n} objectes arriben a la vora de tall però no arriben al sangrat
+@msg	the document sets a bleed that this PDF/X file leaves out: turn on Use document bleed settings	el document defineix una sang que aquest fitxer PDF/X omet: activeu «Utilitza la configuració de sang del document»
+@msgplural	{n} object reaches the trim edge but stops short of the bleed|{n} objects reach the trim edge but stop short of the bleed	{n} objecte arriba a la vora de tall però no arriba a la sang|{n} objectes arriben a la vora de tall però no arriben a la sang
 @msgplural	Exported {what} with {n} note: {first}|Exported {what} with {n} notes: {first}	S’ha exportat {what} amb {n} nota: {first}|S’ha exportat {what} amb {n} notes: {first}
 @msgplural	{n} font file is now in {folder}|{n} font files are now in {folder}	{n} fitxer de tipus de lletra ja és a {folder}|{n} fitxers de tipus de lletra ja són a {folder}
 @msgplural	{n} font file is now in {folder}; {failed} couldn't be added: {reason}|{n} font files are now in {folder}; {failed} couldn't be added: {reason}	{n} fitxer de tipus de lletra ja és a {folder}; {failed} no s’han pogut afegir: {reason}|{n} fitxers de tipus de lletra ja són a {folder}; {failed} no s’han pogut afegir: {reason}

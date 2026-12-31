@@ -662,6 +662,59 @@ fn a_deletion_with_explicit_targets_updates_only_the_saved_points_paint() {
 }
 
 #[test]
+fn an_implicit_edit_follows_each_new_point_on_mixed_freeform_gradients() {
+    let (mut s, square) = freeform_rect();
+    let wide = shape(&mut s, "shape.rectangle", 300.0, 100.0, 150.0, 50.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    assert_ne!(points(&s, square).points.len(), points(&s, wide).points.len());
+    run(&mut s, "select.set", json!({"ids": [square.0, wide.0]}));
+    let ramps = |s: &Session| [square, wide].map(|id| points(s, id));
+    let original = ramps(&s);
+    run(&mut s, "paint.freeform.addPoint", json!({"at": [170, 150], "color": "#800080"}));
+    let mut added = ramps(&s);
+    run(&mut s, "paint.freeform.setPoint", json!({"color": "#00ff00"}));
+    for ramp in &mut added {
+        ramp.points.last_mut().unwrap().color = Color::rgb8(0, 255, 0);
+    }
+    assert_eq!(ramps(&s), added, "each ramp keeps every earlier point and recolors the new one");
+
+    let mut explicit = added.clone();
+    run(&mut s, "paint.freeform.setPoint", json!({"index": 0, "opacity": 0.5}));
+    for ramp in &mut explicit {
+        ramp.points.first_mut().unwrap().opacity = 0.5;
+    }
+    assert_eq!(ramps(&s), explicit, "an explicit index still names the same numbered point in both ramps");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(ramps(&s), added);
+    run(&mut s, "paint.freeform.deletePoint", json!({}));
+    assert_eq!(ramps(&s), original, "deleting the selection removes the new point from each ramp");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "paint.freeform.setPoint", json!({"spread": 0.5}));
+    for ramp in &mut added {
+        ramp.points.last_mut().unwrap().spread = 0.5;
+    }
+    assert_eq!(ramps(&s), added, "Undo restores the new point marks for both ramps");
+}
+
+/// The color of a point added to several gradients is compared at that point's place in each of them.
+#[test]
+fn an_added_points_color_is_compared_at_its_place_in_each_gradient() {
+    let (mut s, square) = freeform_rect();
+    let wide = shape(&mut s, "shape.rectangle", 300.0, 100.0, 150.0, 50.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    run(&mut s, "select.set", json!({"ids": [square.0, wide.0]}));
+    run(&mut s, "paint.freeform.addPoint", json!({"at": [170, 150], "color": "#800080"}));
+    assert_ne!(points(&s, square).points.len(), points(&s, wide).points.len(), "the point has another index in each");
+
+    let index = s.selected_freeform_point().unwrap();
+    let tag = s.added_freeform_point_tag(index);
+    assert!(tag.is_some());
+    let paints = s.gradient_edit_paints(false).unwrap();
+    assert!(paints.all_freeform_point_colors_match(index, tag, Color::rgb8(128, 0, 128)));
+    assert!(!paints.all_freeform_point_colors_match(index, tag, Color::rgb8(0, 255, 0)));
+}
+
+#[test]
 fn lines_join_split_and_follow_the_selection() {
     let (mut s, id) = freeform_rect();
     assert_eq!(run(&mut s, "paint.freeform.addLine", json!({"points": [0, 1]}))["line"], json!(0));

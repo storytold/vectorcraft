@@ -4,6 +4,8 @@ use egui::{Color32, Ui};
 use egui::{Key, Modifiers};
 use serde_json::Value;
 use std::{cell::RefCell, rc::Rc};
+use vectorcraft_effects::CURVE_POINT_LIMIT;
+use vectorcraft_effects::addons::duotone::MAX_CURVE_POINTS;
 
 #[test]
 fn display_rails_keep_their_srgb_colors_in_wide_working_spaces() {
@@ -23,14 +25,14 @@ fn display_rails_keep_their_srgb_colors_in_wide_working_spaces() {
 
 #[test]
 fn graph_escape_restores_the_curve_during_a_held_drag() {
-    for levels in [255, 100] {
+    for (levels, limit) in [(255, CURVE_POINT_LIMIT), (100, MAX_CURVE_POINTS)] {
         let original = format!("0,0 {},{} {levels},{levels}", levels / 2, levels / 2);
         let stored = Rc::new(RefCell::new(original.clone()));
         let shown = Rc::clone(&stored);
         let mut fixture = Fixture::new(move |ui| {
             let value = Value::String(shown.borrow().clone());
             let pts = curve_points_of(levels, Some(&value));
-            if let Some(text) = curve_body(ui, levels, &pts).1 {
+            if let Some(text) = curve_body(ui, levels, limit, &pts).1 {
                 *shown.borrow_mut() = text;
             }
         });
@@ -119,7 +121,7 @@ fn hue_saturation_ok_applies_without_leaked_effect_key() {
 #[test]
 fn points_escape_restores_the_curve_after_live_typing() {
     // The same body edits Curves in 255 levels and each Duotone tone in 100 levels.
-    for levels in [255, 100] {
+    for (levels, limit) in [(255, CURVE_POINT_LIMIT), (100, MAX_CURVE_POINTS)] {
         let original = format!("0,0 {levels},{levels}");
         let changed = format!("0,0 {},{levels} {levels},{levels}", levels / 2);
         let stored = Rc::new(RefCell::new(original.clone()));
@@ -127,7 +129,7 @@ fn points_escape_restores_the_curve_after_live_typing() {
         let mut fixture = Fixture::new(move |ui| {
             let value = Value::String(shown.borrow().clone());
             let pts = curve_points_of(levels, Some(&value));
-            if let Some(text) = curve_body(ui, levels, &pts).1 {
+            if let Some(text) = curve_body(ui, levels, limit, &pts).1 {
                 *shown.borrow_mut() = text;
             }
         });
@@ -143,5 +145,10 @@ fn points_escape_restores_the_curve_after_live_typing() {
         assert_eq!(*stored.borrow(), changed, "a committed edit keeps the new curve");
         fixture.key(Key::Escape, Modifiers::NONE).settle();
         assert_eq!(*stored.borrow(), changed, "Escape after commit cannot undo the accepted curve");
+
+        let invalid = format!("0,0 {levels},{}", levels + 1);
+        let points = fixture.by_label("Points").unwrap();
+        fixture.click(&points).key(Key::A, Modifiers::COMMAND).type_text(&invalid).key(Key::Enter, Modifiers::NONE).settle();
+        assert_eq!(*stored.borrow(), changed, "committing an out-of-range point preserves the curve at {levels} levels");
     }
 }

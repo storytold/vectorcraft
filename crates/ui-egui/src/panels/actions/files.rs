@@ -1,6 +1,6 @@
 //! Action set files: the Actions panel menu's Save Actions…, Load Actions… and Replace Actions….
 //!
-//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 13, "name",
+//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 14, "name",
 //! "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "key"?, "color"?, "automaticAlignTo"?}]}`. Each step is a
 //! command id and its params, as `command.batch` takes them, or a stop: the command `action.stop`
 //! with `{"message", "allowContinue"}`. A Select Object step is the command `select.byNote` with
@@ -25,7 +25,10 @@
 //! 12, also in excluded steps and recorded batches, since older builds would ignore the choice. So does
 //! a Window menu step ([`crate::menus::plays_from_window_menu`]), whose params are an object, null or
 //! left out. An `object.repeater.make` step with non-null `createMode` uses version 13, also in excluded
-//! steps and recorded batches, since older builds would fill another object.
+//! steps and recorded batches, since older builds would fill another object. A paint or transparency
+//! step with `meshPoints` ([`names_painted_points`]) uses version 14 in the same places, since older
+//! builds don't read that list. So does an effect step with an SVG filter's origin from Action Studio
+//! ([`names_a_filter_origin`]), which older builds would leave out.
 //! The file holds a new Scribble's angle clockwise, as earlier builds play it, and says which way the
 //! angle of an effect edit turns ([`super::scribble`]).
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
@@ -56,6 +59,9 @@ pub const ACTIONS_EXT: &str = "vcactions";
 
 /// The largest action set file [`read_set`] reads.
 pub(super) const MAX_SET_FILE: usize = 8 << 20;
+
+/// The newest version of an action set file that [`read_set`] reads.
+pub(super) const MAX_SET_VERSION: u32 = 14;
 
 /// The most actions [`read_set`] reads from one file.
 pub(super) const MAX_SET_ACTIONS: usize = 1000;
@@ -247,9 +253,22 @@ fn names_a_resize_choice(command: &str, params: &Value) -> bool {
             || ["/resizeChangesCount", "/resizeChangesCountDefault", "/data/geometry/resizeChangesCount"].into_iter().any(holds))
 }
 
+/// Whether a step that paints or fades art says which gradient mesh points take it (`meshPoints`), an empty list for
+/// none included.
+fn names_painted_points(command: &str, params: &Value) -> bool {
+    vectorcraft_engine::action_art::PAINTS_MESH_POINTS.contains(&command) && params.get("meshPoints").is_some_and(|points| !points.is_null())
+}
+
+/// Whether an effect step gives an SVG filter's origin in the four numbers that Action Studio records. Earlier builds
+/// read two and leave the origin out otherwise.
+fn names_a_filter_origin(params: &Value) -> bool {
+    params.pointer("/params/originRel").and_then(Value::as_array).is_some_and(|numbers| numbers.len() == 4)
+}
+
 /// The version a step requires, including steps in recorded batches and recorded Batch runs (`action.batch`).
 fn step_version(command: &str, params: &Value) -> u32 {
     match command {
+        _ if names_painted_points(command, params) || names_a_filter_origin(params) => 14,
         "object.repeater.make" if params.get("createMode").is_some_and(|mode| !mode.is_null()) => 13,
         _ if names_a_resize_choice(command, params) => 12,
         "object.align" if params.get("to").and_then(Value::as_str) == Some("auto") => 7,
@@ -338,7 +357,7 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
     if f.format != ACTIONS_EXT {
         return Err("not an action set file".into());
     }
-    if !matches!(f.version, 1..=13) {
+    if !matches!(f.version, 1..=MAX_SET_VERSION) {
         return Err("the action set file needs a later version of VectorCraft".into());
     }
     if f.actions.len() > MAX_SET_ACTIONS {

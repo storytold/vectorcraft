@@ -52,6 +52,161 @@ fn place_art(doc: &mut Document, key: &str, source: Document, art: Vec<Arc<Node>
     doc.insert(doc.default_layer(), usize::MAX, node).unwrap();
 }
 
+/// The art of the level line from (10, 10) to (90, 10) in a file placed by `xf`, whose Calligraphic
+/// brush `nib` draws it, and how far the brush is taken to reach past the line's visual box.
+fn placed_pieces(key: &str, nib: &Brush, xf: Affine) -> (Rect, Rect) {
+    let _owners = vectorcraft_doc::placed_document::BrushOwners::name();
+    let mut doc = Document::new(100.0, 100.0);
+    place(&mut doc, key, std::slice::from_ref(nib), &[nib.name.as_str()]);
+    let mut object = Node::clone(&doc.layers[0].children().unwrap()[0]);
+    let NodeKind::PlacedDocument(p) = &mut object.kind else { panic!("a placed file") };
+    p.xf = xf;
+    let placed = p.clone();
+    let art = placed.art_in(&object, Some(&doc));
+    let [group] = art.as_slice() else { panic!("one group: {art:#?}") };
+    let line = &group.children().unwrap()[0];
+    let left = reach(&doc.symbol_boxes(), line);
+    (bounds(&node_pieces(&doc, line).unwrap()), line.visual_bounds().unwrap().inflate(left, left))
+}
+
+/// The nib of a placed file turns and stretches with the file, and the room for its art holds it: a
+/// flat nib is as thin across a line turned upright as across the level line in the file, and a round
+/// nib becomes an ellipse in a file stretched down the page.
+#[test]
+fn the_nib_of_a_placed_file_turns_and_stretches_with_it() {
+    let flat = Brush { name: "Flat".into(), ..calli(0.0, 20.0, 10.0) };
+    let (drawn, _) = placed_pieces("nib-turned", &flat, craft_geom::rotate_deg(90.0));
+    for (got, want) in [(drawn.x0, -11.0), (drawn.x1, -9.0), (drawn.y0, 5.0), (drawn.y1, 95.0)] {
+        assert!(near(got, want, 0.05), "{drawn:?}");
+    }
+    let (drawn, room) = placed_pieces("nib-stretched", &nib("Round", 60.0), Affine::scale_non_uniform(1.0, 4.0));
+    for (got, want) in [(drawn.x0, -20.0), (drawn.x1, 120.0), (drawn.y0, -80.0), (drawn.y1, 160.0)] {
+        assert!(near(got, want, 0.5), "{drawn:?}");
+    }
+    assert_eq!(room.union(drawn), room, "the room holds the art {drawn:?}");
+}
+
+/// `object` as a file with the brush `brush` shows it, placed in `doc` by `xf`. The caller keeps
+/// [`vectorcraft_doc::placed_document::BrushOwners`] alive.
+fn placed_object(doc: &mut Document, key: &str, brush: &Brush, object: &Node, xf: Affine) -> Node {
+    let mut source = Document::new(100.0, 20.0);
+    store(&mut source, std::slice::from_ref(brush));
+    place_art(doc, key, source, vec![Arc::new(object.clone())]);
+    let mut shown = Node::clone(&doc.layers[0].children().unwrap()[0]);
+    let NodeKind::PlacedDocument(p) = &mut shown.kind else { panic!("a placed file") };
+    p.xf = xf;
+    let placed = p.clone();
+    let art = placed.art_in(&shown, Some(&*doc));
+    let [group] = art.as_slice() else { panic!("one group: {art:#?}") };
+    Node::clone(&group.children().unwrap()[0])
+}
+
+/// The box of the brush art of each copy that `n`, a Repeat or a blend of brushed lines, draws.
+fn copies_drawn(doc: &Document, n: &Node) -> Vec<Rect> {
+    let lines: Vec<Node> = match &n.kind {
+        NodeKind::Repeat(r) => r.expand(Some(doc)).iter().map(|copy| Node::clone(&copy.children().unwrap()[0])).collect(),
+        NodeKind::Blend { children, spec } => vectorcraft_doc::blend::blend_expand(children, spec),
+        other => panic!("not a Repeat or a blend: {other:?}"),
+    };
+    lines.iter().map(|line| bounds(&node_pieces(doc, line).unwrap())).collect()
+}
+
+/// Check that each box in `got` is the one in `want` transformed by `xf`.
+fn assert_placed(got: &[Rect], want: &[Rect], xf: Affine, what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    for (got, want) in got.iter().zip(want) {
+        let want = xf.transform_rect_bbox(*want);
+        for (got, want) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+            assert!(near(got, want, 0.05), "{what}: {got}, not {want}");
+        }
+    }
+}
+
+/// A file draws the brush art along the paths that its Repeats and blends copy, and its placement then
+/// transforms all of it. A Repeat of the document around the placed file turns the file as a whole.
+#[test]
+fn copies_that_a_placed_file_makes_take_its_nib_as_they_do_in_the_file() {
+    use vectorcraft_doc::{BlendOrientation, BlendSpacing, BlendSpec, RepeatSpec};
+
+    let _owners = vectorcraft_doc::placed_document::BrushOwners::name();
+    let flat = Brush { name: "Flat".into(), ..calli(0.0, 20.0, 10.0) };
+    let mut file = Document::new(100.0, 20.0);
+    store(&mut file, std::slice::from_ref(&flat));
+    let look = brushed(&mut file, "Flat").appearance;
+    let level = |x: f64, y: f64, long: f64| {
+        let mut line = Node::path(NodeId(0), shapes::line((x, y).into(), (x + long, y).into()), Appearance::default());
+        line.appearance = look.clone();
+        Arc::new(line)
+    };
+    let repeat = Node::new(NodeId(20), NodeKind::Repeat(RepeatSpec::radial(vec![level(10.0, 10.0, 80.0)], 4, Some(60.0))));
+    let spine = BezPath::from_svg("M20 100 C20 45 55 10 110 10").unwrap();
+    let spec = BlendSpec {
+        spacing: BlendSpacing::Steps(1),
+        orientation: BlendOrientation::AlignToPath,
+        spine: Some(craft_geom::PathData::from_bezpath(&spine)),
+        ..Default::default()
+    };
+    let blend = Node::new(NodeId(30), NodeKind::Blend { children: vec![level(0.0, 100.0, 40.0), level(90.0, 10.0, 40.0)], spec: Box::new(spec) });
+    let thickness = |b: &Rect| b.width().min(b.height()).round();
+    let own = copies_drawn(&file, &repeat);
+    assert_eq!(own.iter().map(thickness).collect::<Vec<_>>(), [2.0, 10.0, 2.0, 10.0], "upright copies are as wide as the nib");
+    let steps = copies_drawn(&file, &blend);
+    assert_eq!([thickness(&steps[0]), thickness(&steps[2])], [2.0, 10.0], "the last key is turned upright");
+
+    let turned = Affine::translate((300.0, 20.0)) * craft_geom::rotate_deg(90.0) * Affine::scale(2.0);
+    for (i, xf) in [Affine::IDENTITY, turned].into_iter().enumerate() {
+        let mut doc = Document::new(100.0, 100.0);
+        let shown = placed_object(&mut doc, &format!("copies-blend-{i}"), &flat, &blend, xf);
+        assert_placed(&copies_drawn(&doc, &shown), &steps, xf, "blend");
+
+        let mut doc = Document::new(100.0, 100.0);
+        let shown = placed_object(&mut doc, &format!("copies-repeat-{i}"), &flat, &repeat, xf);
+        assert_placed(&copies_drawn(&doc, &shown), &own, xf, "Repeat");
+        let around = RepeatSpec::radial(vec![Arc::new(shown)], 4, Some(200.0));
+        let (copies, places) = (around.expand(Some(&doc)), around.transforms(Some(&doc)));
+        assert_eq!((copies.len(), places.len()), (4, 4));
+        for (copy, place) in copies.iter().zip(places) {
+            assert_placed(&copies_drawn(&doc, &copy.children().unwrap()[0]), &own, place * xf, "Repeat around the file");
+        }
+    }
+}
+
+/// The corner tiles of a Pattern brush are those of the turns that the path has in its file, also in a
+/// placed file that is reflected, where the path turns the other way.
+#[test]
+fn the_tiles_along_a_path_of_a_reflected_file_are_those_of_the_file() {
+    let _owners = vectorcraft_doc::placed_document::BrushOwners::name();
+    let tile = |gray: u8| {
+        let look = Appearance::basic(Paint::solid(Color::rgb8(gray, gray, gray)), Paint::None, 0.0);
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, -2.0, 4.0, 2.0)), look)
+    };
+    let tiles = PatternBrush {
+        side: tile(10),
+        outer_corner: Some(tile(60)),
+        inner_corner: Some(tile(110)),
+        colorization: Colorization::None,
+        ..Default::default()
+    };
+    let brush = Brush { name: "Tiles".into(), kind: BrushKind::Pattern(tiles) };
+    let mut file = Document::new(100.0, 20.0);
+    store(&mut file, std::slice::from_ref(&brush));
+    let mut square = brushed(&mut file, "Tiles");
+    let outline = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    square.kind = NodeKind::Path { path: outline.clone(), rule: Default::default(), live: None, clipping: false, guide: false };
+    let hexes = |doc: &Document, n: &Node, path: &BezPath| -> Vec<String> {
+        let tiles = BrushLookup::default().tiles_along(doc, path, n.appearance.stroke().unwrap()).unwrap();
+        art_colors(&tiles).into_iter().map(|c| c.to_hex()).collect()
+    };
+    let flip = Affine::scale_non_uniform(-1.0, 1.0);
+    let path = outline.to_bezpath();
+    let own = hexes(&file, &square, &path);
+    assert_eq!(own.len(), 2, "the side and one corner: {own:?}");
+    assert_ne!(own, hexes(&file, &square, &(flip * &path)), "the other corner without a placement");
+    let mut doc = Document::new(100.0, 100.0);
+    let shown = placed_object(&mut doc, "tiles-reflected", &brush, &square, flip);
+    assert_eq!(hexes(&doc, &shown, &shown.path_data().unwrap().to_bezpath()), own);
+}
+
 /// The brush each stroke of `doc` names, in paint order.
 fn names(doc: &Document) -> Vec<String> {
     let mut names = vec![];

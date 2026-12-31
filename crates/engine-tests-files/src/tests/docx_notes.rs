@@ -69,6 +69,31 @@ fn notes_follow_the_text_in_the_order_of_their_references() {
     assert_eq!(opened, [text]);
 }
 
+/// A list starts again in each footnote, endnote and text box of a note, and neither goes on from the main
+/// text nor from the note before.
+#[test]
+fn lists_start_again_in_each_note() {
+    let numbering = format!(
+        concat!(
+            r#"<w:numbering xmlns:w="{}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/>"#,
+            r#"<w:suff w:val="space"/><w:lvlText w:val="%1)"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>"#,
+            r#"</w:numbering>"#
+        ),
+        TRANSITIONAL[0]
+    );
+    let item = |inside: &str| format!(r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>{inside}</w:p>"#);
+    let listed = |kind: &str, id: i64, items: &[String]| format!(r#"<w:{kind} w:id="{id}">{}</w:{kind}>"#, items.concat());
+    let side = [words("b"), run(&boxed(&item(&words("side"))))].concat();
+    let foot = [listed("footnote", 1, &[item(&words("a")), item(&side)]), listed("footnote", 2, &[item(&words("c"))])].concat();
+    let (foot, end) = (notes_part("footnotes", &foot), notes_part("endnotes", &listed("endnote", 1, &[item(&words("d"))])));
+    let body =
+        [item(&[words("One"), reference("footnote", 1), reference("footnote", 2)].concat()), item(&[words("Two"), reference("endnote", 1)].concat())]
+            .concat();
+    let parts = [("word/numbering.xml", numbering.as_bytes()), ("word/footnotes.xml", foot.as_bytes()), ("word/endnotes.xml", end.as_bytes())];
+    let (t, _) = place(&mut session(), &package(&main_part(&body), &[], &parts));
+    assert_eq!(t.plain_text(), "1) One12\n2) Twoi\n1) a\n2) b\n1) side\n1) c\n1) d");
+}
+
 /// The marks have the formatting of their runs.
 #[test]
 fn note_marks_take_the_formatting_of_their_runs() {

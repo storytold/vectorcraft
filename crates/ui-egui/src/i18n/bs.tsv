@@ -2853,6 +2853,12 @@ digits	Malayalam	Malajalam
 	Stroke When Editable	Potez kad se može uređivati
 	The document has no colour swatches.	Dokument nema uzoraka boja.
 	Style Name:	Naziv stila:
+page-box	Art	Crtež
+page-box	Bleed	Napust
+page-box	Bounding Box	Granični okvir
+page-box	Crop	Izrezivanje
+page-box	Media	Medij
+page-box	Trim	Završni format
 	Crop To	Izreži na
 	e.g. 1-3, 5	npr. 1-3, 5
 	First Page	Prva stranica

@@ -598,6 +598,47 @@ fn edit_color_group_numbers_extra_colors_after_the_names_it_keeps() {
     assert_eq!(*doc(&s), before);
 }
 
+/// The gradient swatch that fill `p` names.
+fn gradient_swatch(p: &Paint) -> Option<&str> {
+    match p {
+        Paint::Gradient(g) => g.swatch.as_deref(),
+        p => panic!("not a gradient: {p:?}"),
+    }
+}
+
+/// Art and new-art paint given a gradient swatch of a color group keep the gradient and drop the swatch's name when the
+/// group's edit removes the swatch or turns it into a color.
+#[test]
+fn edit_color_group_unlinks_paints_from_a_gradient_swatch_it_replaces() {
+    for color in [json!(null), json!("#336699")] {
+        let mut s = session();
+        run(&mut s, "swatch.newGroup", json!({"name": "Mine", "colors": ["#123456"]}));
+        s.edit("Group", |d, _| {
+            let at = d.swatches.iter().position(|w| w.name == "Sunset").unwrap();
+            let sunset = d.swatches.remove(at);
+            d.swatch_groups.iter_mut().find(|g| g.name == "Mine").unwrap().swatches.push(sunset);
+            Ok(())
+        })
+        .unwrap();
+        let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].as_u64().unwrap());
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "paint.setFill", json!({"swatch": "Sunset"}));
+        let art = |s: &Session| doc(s).node(id).unwrap().appearance.fill_paint();
+        let Paint::Gradient(before) = art(&s) else { panic!("a gradient fill") };
+        assert_eq!((before.swatch.as_deref(), gradient_swatch(&s.paint.fill)), (Some("Sunset"), Some("Sunset")), "{color}: named at first");
+
+        let r = run(&mut s, "swatch.editGroup", json!({"group": "Mine", "colors": ["#123456", color]}));
+        assert_eq!(r["relinked"], 1, "{color}");
+        let mut unnamed = before.clone();
+        unnamed.swatch = None;
+        assert_eq!(art(&s), Paint::Gradient(unnamed), "{color}: the art keeps its gradient");
+        assert_eq!(gradient_swatch(&s.paint.fill), None, "{color}: new art too");
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(art(&s), Paint::Gradient(before), "{color}: undone");
+    }
+}
+
 /// `swatch.editGroup` with the group's own colors, in order, and its own name (or a blank one)
 /// records no undo step; a new order, a new color or a new name records one.
 #[test]

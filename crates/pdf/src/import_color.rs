@@ -19,12 +19,14 @@ use craft::pdf::syntax::object::array::FlexArrayIter;
 use craft::pdf::syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream};
 use craft::pdf::syntax::reader::{Reader, ReaderExt};
 use smallvec::SmallVec;
+use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientStop, Paint, Swatch};
-use vectorcraft_doc::Node;
 use vectorcraft_doc::inks::map_node_colors;
 use vectorcraft_doc::separated::{InkPlate, MAX_NAME, mixes_inks};
-use vectorcraft_doc::swatches::map_node_paints;
+use vectorcraft_doc::source_icc::{cmyk_source, watch_inks};
+use vectorcraft_doc::swatches::{map_node_paints, node_colors};
+use vectorcraft_doc::{ImageBlob, Node, NodeKind};
 
 use crate::import_image::DeviceNSamples;
 use crate::import_profile::IccDigest;
@@ -596,6 +598,13 @@ pub(crate) struct Colors<'p> {
     /// Some colour was painted in an `ICCBased` CMYK space (the document may take its profile,
     /// [`crate::import_profile`]).
     pub icc_cmyk: bool,
+    /// The 0-based pages that are imported (`None`: all of them), which decide whether the document
+    /// takes that profile.
+    pub picked: Option<Vec<usize>>,
+    /// The art of layers that are off is imported too.
+    pub all_layers: bool,
+    /// The color settings with that profile ([`crate::import_profile::cmyk_settings`]; read once).
+    cmyk_settings: Option<Option<Arc<Cms>>>,
 }
 
 /// `v`'s `Debug` text, or `None` past [`DEBUG_LIMIT`] (formatting stops there).
@@ -663,6 +672,16 @@ pub(crate) fn is_icc_cmyk(cs: &ColorSpace) -> bool {
     cs.components() == 4 && debug_text(cs).is_some_and(|t| space_kind(&t).0 == "ICCBased")
 }
 
+/// Runs `weigh`, which reads the luminance of the colors of soft mask art, with the color settings
+/// `inks` that [`Colors::mask_inks`] gives for the art.
+pub(crate) fn weighing<R>(inks: Option<Arc<Cms>>, weigh: impl FnOnce() -> R) -> R {
+    match inks {
+        // The settings noted for the inks are the ones in force, not these made from them.
+        Some(inks) => watch_inks(|| cms::with_active(inks, weigh)).0,
+        None => weigh(),
+    }
+}
+
 impl<'p> Colors<'p> {
     pub fn new(pdf: &'p Pdf, taken: Vec<String>) -> Self {
         Self {
@@ -682,7 +701,32 @@ impl<'p> Colors<'p> {
             srgb: false,
             rgb_numbers: RgbNumbers::default(),
             icc_cmyk: false,
+            picked: None,
+            all_layers: false,
+            cmyk_settings: None,
         }
+    }
+
+    /// The color settings that weigh the inks of the soft mask art `art` ([`weighing`]), whose images are
+    /// among `images`: those with the profile of the file that the document takes. `None` when the
+    /// settings in force weigh them, which are noted ([`watch_inks`]), and when `art` holds no inks.
+    pub fn mask_inks(&mut self, art: &Node, images: &HashMap<String, ImageBlob>) -> Option<Arc<Cms>> {
+        let mut inks = false;
+        node_colors(art, &mut |c, _| inks |= matches!(c, Color::Cmyk { .. }));
+        art.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                inks = inks || images.get(&im.key).is_some_and(ImageBlob::is_cmyk);
+            }
+        });
+        if !inks {
+            return None;
+        }
+        let (pdf, pages, all_layers, painted) = (self.pdf, self.picked.as_deref(), self.all_layers, self.icc_cmyk);
+        let own = self.cmyk_settings.get_or_insert_with(|| crate::import_profile::cmyk_settings(pdf, pages, all_layers, painted)).clone();
+        if own.is_none() {
+            cmyk_source(None);
+        }
+        own
     }
 
     fn swatch_name_taken(&self, name: &str) -> bool {

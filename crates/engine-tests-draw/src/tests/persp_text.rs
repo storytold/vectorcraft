@@ -755,6 +755,43 @@ fn outlining_warped_type_in_perspective_bends_its_inline_graphic() {
     assert_eq!(instances, 1, "a hidden Warp keeps the instance");
 }
 
+/// The stroke of a group around warped type in perspective goes around the letters and not around the
+/// paths that the inline graphic becomes, so Create Outlines and Expand make paths of it first.
+#[test]
+fn outlining_warped_type_in_perspective_keeps_the_look_of_a_painted_group() {
+    use vectorcraft_color::{Color, Paint};
+
+    let picture = |s: &Session| {
+        let region = Rect::new(0.0, 0.0, 800.0, 600.0);
+        vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, true).pixels
+    };
+    for (command, params) in [("type.createOutlines", json!({})), ("object.expand", json!({"fill": false, "stroke": false}))] {
+        let (mut s, id) = type_with_graphic(&[("Box", &red_square)]);
+        s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "warp.arc", "params": {"bend": 60}})).unwrap();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let (parent, at, _) = d.position(id).unwrap();
+        let text = d.remove(id).unwrap();
+        let mut group = vectorcraft_doc::Node::group(d.alloc_id(), vec![text]);
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        group.appearance = vectorcraft_doc::Appearance::basic(Paint::None, blue, 3.0).into();
+        let group_id = group.id;
+        d.insert(parent, at, group).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let before = picture(&s);
+
+        s.execute(command, &params).unwrap();
+
+        let group = node(&s, group_id);
+        group.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Text(_)), "{command}: the type is outlined"));
+        assert!(group.appearance.items.is_empty(), "{command}: the group's stroke is a path");
+        let after = picture(&s);
+        let changed = before.as_chunks::<4>().0.iter().zip(after.as_chunks::<4>().0);
+        let changed = changed.filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 64)).count();
+        assert!(changed < 100, "{command}: {changed} pixels changed");
+    }
+}
+
 /// Create Outlines and Expand of warped type in perspective give an inline graphic's member in
 /// Rendered mode as the image the canvas draws, beside the letters' paths, in one undo step. The
 /// document holds the pixels, saved and opened again too. Without Rendered mode, and where Offset
@@ -811,7 +848,7 @@ fn outlining_type_in_perspective_keeps_the_image_of_a_rendered_member() {
             let steps = undo_len(&s);
             s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
 
-            s.execute(command, &json!({})).unwrap();
+            s.execute(command, &json!({})).unwrap_or_else(|e| panic!("{command}, {what}: {e}"));
 
             assert_eq!(undo_len(&s), steps + 1, "{command}, {what}: one undo step");
             let out = node(&s, s.doc().unwrap().selection.objects[0]);
@@ -2070,6 +2107,68 @@ fn a_clip_group_that_clips_to_nothing_still_moves_on_its_plane() {
     assert_ne!(node(&s, id), before);
 }
 
+/// What a clip group draws ends where its clipping type and a path overlap, also when their group is a
+/// member of another group.
+#[test]
+fn clipping_type_in_a_nested_overlap_group_is_measured_by_the_overlap() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Node;
+
+    let (mut s, _) = persp_session();
+    let id = persp_text(&mut s);
+    let (text, letters) = (node(&s, id), drawn_bounds(&s, id));
+    let half = Rect::new(letters.x0 - 5.0, letters.y0 - 5.0, letters.center().x, letters.y1 + 5.0);
+    let [direct, nested] = [false, true].map(|nested| {
+        let id = insert(&mut s, |d| {
+            let mut member = text.clone();
+            member.id = d.alloc_id();
+            let members = vec![Arc::new(member), Arc::new(box_path(d, half))];
+            let mut clip = Node::group(d.alloc_id(), members);
+            clip.extras_mut().clip_intersect = true;
+            if nested {
+                clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+            }
+            let children = vec![Arc::new(clip), Arc::new(box_path(d, half))];
+            Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
+        });
+        let doc = &s.doc().unwrap().doc;
+        vectorcraft_render::drawn_bounds(doc, doc.node(id).unwrap()).unwrap()
+    });
+    assert!(direct.x1 < half.x1 + 0.01, "{direct:?} ends in {half:?}");
+    assert_same_box(nested, direct, "in another group");
+}
+
+/// Clipping type beside an overlap group is measured with its letters when a member of the overlap has a
+/// shadow.
+#[test]
+fn clipping_type_beside_an_overlap_with_a_shadow_is_measured_with_its_letters() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Node;
+
+    let (mut s, _) = persp_session();
+    let id = persp_text(&mut s);
+    let (text, letters) = (node(&s, id), drawn_bounds(&s, id));
+    let corner = Rect::new(letters.x0, letters.y0, letters.x0 + 2.0, letters.y0 + 2.0);
+    let id = insert(&mut s, |d| {
+        let mut shadowed = box_path(d, corner);
+        shadowed.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "stylize.dropShadow".into(),
+            params: json!({"x": 1, "y": 0, "blur": 0}),
+            visible: true,
+        });
+        let mut overlap = Node::group(d.alloc_id(), vec![Arc::new(shadowed), Arc::new(box_path(d, corner))]);
+        overlap.extras_mut().clip_intersect = true;
+        let mut member = text.clone();
+        member.id = d.alloc_id();
+        let clip = Node::group(d.alloc_id(), vec![Arc::new(overlap), Arc::new(member)]);
+        let children = vec![Arc::new(clip), Arc::new(box_path(d, letters.inflate(20.0, 20.0)))];
+        Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
+    });
+    let doc = &s.doc().unwrap().doc;
+    let drawn = vectorcraft_render::drawn_bounds(doc, doc.node(id).unwrap()).unwrap();
+    assert_same_box(drawn.inflate(0.01, 0.01).union(letters), drawn.inflate(0.01, 0.01), "the letters are in the box");
+}
+
 /// The art of an instance that reaches past the plane's horizon is refused, and the instance and the
 /// undo history stay as they are.
 #[test]
@@ -2299,6 +2398,43 @@ fn the_corners_of_a_sliced_instance_end_at_the_overlap_its_mask_clips_to() {
         let [a, _, c, _] = doc.node(id).unwrap().drawn_corners(&symbols).unwrap();
         // The rectangle is cut from x 5 to 85, where the triangle is 6.25 pt high.
         let (got, want) = (Rect::from_points(a, c), Rect::new(5.0, 0.0, 85.0, 6.25));
+        for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+            assert!((a - b).abs() < 0.01, "{got:?}, not {want:?}");
+        }
+    }
+}
+
+/// The guides lie at x 10 and 30, and the 20 pt between them grow to 100. In a group of a clipping path,
+/// two members that lie apart clip to their overlap, which is empty in the symbol's art. The guides place
+/// the live one whole, from x 0 to 30, where it covers the path that stays from 2 to 6. The path beside
+/// that group is cut from 60 to 115.
+#[test]
+fn the_corners_of_a_sliced_instance_hold_members_that_overlap_once_the_guides_place_them() {
+    use craft_geom::Affine;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Node, Symbol, SymbolNineSlice};
+
+    let mut s = art_session();
+    let id = insert(&mut s, |d| {
+        let mut path = |x0: f64, x1: f64| Arc::new(box_path(d, Rect::new(x0, 0.0, x1, 10.0)));
+        let (left, woven, beside) = (path(2.0, 6.0), vec![path(8.0, 14.0), path(9.0, 13.0)], path(20.0, 35.0));
+        let content = path(0.0, 40.0);
+        let live = Node::new(d.alloc_id(), NodeKind::Intertwine { children: woven });
+        let mut apart = Node::group(d.alloc_id(), vec![left, Arc::new(live)]);
+        apart.extras_mut().clip_intersect = true;
+        let mask = Node::group(d.alloc_id(), vec![Arc::new(apart), beside]);
+        let mut frame = Node::clone(&content);
+        frame.visible = false;
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), content], clip: true });
+        let art = Node::group(d.alloc_id(), vec![Arc::new(clipped), Arc::new(frame)]);
+        d.symbols.push(Symbol { dynamic: false, name: "Apart".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("Apart", Some(SymbolNineSlice::default()));
+        instance(d, "Apart", Affine::scale_non_uniform(3.0, 1.0))
+    });
+    let doc = s.doc().unwrap().doc.clone();
+    for symbols in [doc.symbol_boxes(), doc.symbol_boxes().with_exact_geometry()] {
+        let [a, _, c, _] = doc.node(id).unwrap().drawn_corners(&symbols).unwrap();
+        let (got, want) = (Rect::from_points(a, c), Rect::new(2.0, 0.0, 115.0, 10.0));
         for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
             assert!((a - b).abs() < 0.01, "{got:?}, not {want:?}");
         }

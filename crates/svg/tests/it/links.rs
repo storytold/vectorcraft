@@ -1,5 +1,5 @@
 //! Links (`<a xlink:href>`, <https://www.w3.org/TR/SVG2/linking.html#Links>) in exported SVG: none is
-//! inside another, and each object leads to the innermost link around it.
+//! inside another, and each object leads to the innermost link around it. Import reads them back.
 
 use std::sync::Arc;
 
@@ -310,22 +310,44 @@ fn a_plain_group_in_a_knockout_group_keeps_its_link() {
 /// The link of a clipping path without a fill or stroke is not written, so the group keeps one link.
 #[test]
 fn an_unpainted_clipping_path_does_not_split_the_link_of_its_group() {
-    for painted in [false, true] {
+    for (painted, on_top) in [(false, false), (false, true), (true, false)] {
         let mut d = Document::new(100.0, 40.0);
         let mut clip = square(&mut d, 5.0, INNER);
+        Arc::make_mut(&mut clip).set_clipping_path(true);
         if !painted {
             Arc::make_mut(&mut clip).appearance = Appearance::default().into();
         }
-        let members = vec![clip, square(&mut d, 5.0, ""), square(&mut d, 15.0, "")];
+        let mut members = vec![clip, square(&mut d, 5.0, ""), square(&mut d, 15.0, "")];
+        if on_top {
+            members.rotate_left(1);
+        }
         let mut g = Node::group(d.alloc_id(), members);
         g.set_clips(true);
         link(&mut g, OUTER);
         add(&mut d, g);
         let svg = export(&d, &ExportOptions::default());
         let want: &[&[&str]] = if painted { &[&[INNER], &[OUTER], &[OUTER]] } else { &[&[OUTER], &[OUTER]] };
-        assert_eq!(leads(&svg), want, "painted {painted}: {svg}");
-        assert_eq!(svg.matches("<a ").count(), if painted { 3 } else { 1 }, "painted {painted}: {svg}");
+        assert_eq!(leads(&svg), want, "painted {painted}, on top {on_top}: {svg}");
+        assert_eq!(svg.matches("<a ").count(), if painted { 3 } else { 1 }, "painted {painted}, on top {on_top}: {svg}");
     }
+}
+
+/// The lowest object that a clipping path on top of it clips keeps a link of its own.
+#[test]
+fn a_linked_group_under_its_clipping_path_keeps_its_link() {
+    let mut d = Document::new(100.0, 40.0);
+    let mut linked = Node::group(d.alloc_id(), vec![square(&mut d, 5.0, "")]);
+    link(&mut linked, INNER);
+    let mut clip = square(&mut d, 5.0, "");
+    let shape = Arc::make_mut(&mut clip);
+    shape.set_clipping_path(true);
+    shape.appearance = Appearance::default().into();
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(linked), square(&mut d, 15.0, ""), clip]);
+    g.set_clips(true);
+    link(&mut g, OUTER);
+    add(&mut d, g);
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(leads(&svg), [[INNER], [OUTER]], "{svg}");
 }
 
 /// The copies that a linked repeat makes of a linked object lead where the object does, and those of
@@ -393,6 +415,29 @@ fn a_linked_instance_warns_only_about_flattened_group_links_its_elements_inherit
         let Output { svg, warnings, .. } = export_full(&d, &ExportOptions::default(), None);
         assert_eq!(leads(&svg), [[OUTER]], "{svg}");
         assert_eq!(warnings.iter().any(|w| w.starts_with(NESTED_LINKS)), own.is_empty(), "{own:?}: {warnings:?}");
+    }
+}
+
+/// Import takes the plain `href` of an element before its `xlink:href`, in either order, and no `href` of
+/// another namespace (<https://www.w3.org/TR/SVG2/linking.html#XLinkRefAttrs>).
+#[test]
+fn import_takes_the_plain_href_in_any_order() {
+    let (plain, xlink) = (format!(r#"href="{INNER}""#), format!(r#"xlink:href="{OUTER}""#));
+    let other = r#"my:href="https://example.com/other""#;
+    for (links, url) in [
+        (format!("{xlink} {plain}"), Some(INNER)),
+        (format!("{plain} {xlink}"), Some(INNER)),
+        (xlink.clone(), Some(OUTER)),
+        (format!("{other} {xlink}"), Some(OUTER)),
+        (format!("{other} {plain}"), Some(INNER)),
+        (other.to_string(), None),
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:my="https://example.com/my" width="100" height="40"><script {links}/><a {links}><rect width="20" height="20"/></a></svg>"#
+        );
+        let d = import(&svg).unwrap();
+        assert_eq!(urls(&d), Vec::from_iter(url), "{links}");
+        assert_eq!(d.svg_scripts, Vec::from_iter(url), "{links}");
     }
 }
 

@@ -277,11 +277,11 @@ pub(crate) fn saved_id(id: &str) -> String {
         .unwrap_or_else(|| current_id(id))
 }
 
-/// The shortcut the menu bar's row of the button `id` shows, or the one of a command with no row.
-pub(crate) fn shortcut(app: &VectorcraftApp, id: &str) -> Option<Chord> {
+/// Every shortcut of the menu bar's row of the button `id`, or those of a command with no row.
+pub(crate) fn shortcuts(app: &VectorcraftApp, id: &str) -> Arc<[Chord]> {
     match menu_bar_items().find(id) {
-        Some(item) => menus::item_shortcut(app, &item.command.id, &item.command.params),
-        None => menus::shortcut_of(app, id),
+        Some(item) => menus::all_item_shortcuts(app, &item.command.id, &item.command.params),
+        None => menus::all_shortcuts_of(app, id),
     }
 }
 

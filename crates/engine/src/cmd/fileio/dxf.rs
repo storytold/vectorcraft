@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export DXF",
         [],
         None,
-        "{path?, format?: dxf (default)|dwg (a DWG file of the same drawing, version 2000 to 2018; records the DWG writer can't write in that version are left out with a warning), dxfPreset?: custom (default)|cnc (CNC / CAM: version 2000, the oldest version that has both lightweight polylines and lineweights; unit mm, scale 1; colors 256, all 2000 holds; preserve editability and alterPaths false, so strokes stay center lines; outlineText true, so type is paths; includeImages and includeHatches false, so fills are their outlines and no image files are written; rasterFormat png; the options given override it), version?: R12|R13|R14|2000|2004|2007|2010|2013|2018 (default), unit?: mm (default; any unit name: pt, in, cm…; R12 to R14 record no unit, so a scale 1 export in a unit other than pt, pc, px or q warns; pt, pc and px have no unit code in any version, so a scale 1 export in one warns, and VectorCraft opens it in inches, or in millimeters for R12 to R14), scale?: 1 (drawing units per unit), scaleLineweights?: false, colors?: 8|16|256|true (default; true colour needs 2004+, else 256), rasterFormat?: png (default)|jpeg (placed images, written next to the file), includeImages?: true (false: placed images and their files are left out), includeHatches?: true (false: fills are their outlines, without solid hatches), preserve?: appearance (default: type as outlines; strokes a CAD line can't draw as filled outlines; the brush art of strokes that have a paint)|editability (type as text; every stroke a line with its lineweight and dashes), alterPaths?: false (strokes a CAD line can't draw as their filled outlines, with editability too; also strokes wider than 2.11 mm, and every stroke in R13 and R14), outlineText?: false, groupBlocks?: false (Always Export Group as Block Reference: each group a block of its contents, nested groups blocks inside it, placed by an INSERT on the group's layer), binary?: false (true: a binary DXF of the chosen version instead of ASCII; no preset sets it, and a DWG export doesn't use it), selectedOnly?: false (the selected objects, in their layers), artboard?: 0 (the origin is its bottom-left corner), useArtboards?: true (one drawing per chosen artboard, artboards?/range?, holding the art over it: {stem}-{artboard}.dxf) | false (the origin at the art's bounds)} → {path, bytes, warnings, files?, linked?: [image files]}; no path → {dataBase64, …, linked?: [{name, dataBase64}]}. Layers become DXF layers (hidden: off; locked; non-printing: not plotted); paths become polylines and splines, fills their outlines (which laser and cutter software reads) and solid hatches. Same as document.export {format: dxf} (or dwg). A key DXF doesn't take is refused",
+        "{path?, format?: dxf (default)|dwg (a DWG file of the same drawing, version 2000 to 2018; records the DWG writer can't write in that version are left out with a warning), dxfPreset?: custom (default)|cnc (CNC / CAM: version 2000, the oldest version that has both lightweight polylines and lineweights; unit mm, scale 1; colors 256, all 2000 holds; preserve editability and alterPaths false, so strokes stay center lines; outlineText true, so type is paths; includeImages and includeHatches false, so fills are their outlines and no image files are written; rasterFormat png; the options given override it), version?: R12|R13|R14|2000|2004|2007|2010|2013|2018 (default), unit?: mm (default; any unit name: pt, in, cm…; R12 to R14 record no unit, so a scale 1 export in a unit other than pt, pc, px or q warns; pt, pc and px have no unit code in any version, so a scale 1 export in one warns, and VectorCraft opens it in inches, or in millimeters for R12 to R14), scale?: 1 (drawing units per unit), scaleLineweights?: false, colors?: 8|16|256|true (default; true colour needs 2004+, else 256), rasterFormat?: png (default)|jpeg (placed images, written next to the file), includeImages?: true (false: placed images and their files are left out), includeHatches?: true (false: fills are their outlines, without solid hatches), preserve?: appearance (default: type as outlines; strokes a CAD line can't draw as filled outlines; the brush art of strokes that have a paint)|editability (type as text; every stroke a line with its lineweight and dashes), alterPaths?: false (strokes a CAD line can't draw as their filled outlines, with editability too; also strokes wider than 2.11 mm, and every stroke in R13 and R14), outlineText?: false, groupBlocks?: false (Always Export Group as Block Reference: each group a block of its contents, nested groups blocks inside it, placed by an INSERT on the group's layer), binary?: false (true: a binary DXF of the chosen version instead of ASCII; no preset sets it, and a DWG export doesn't use it), selectedOnly?: false (the selected objects, in their layers), artboard?: 0 (the origin is its bottom-left corner), useArtboards?: true (one drawing per chosen artboard, artboards?/range?, holding the art over it: {stem}-{artboard}.dxf) | false (the origin at the art's bounds)} → {path, bytes, warnings, files?, linked?: [image files]}; no path → {dataBase64, …, linked?: [{name, dataBase64}]}. Layers become DXF layers (hidden: off; locked; non-printing: not plotted); paths become polylines and splines, fills their outlines (which laser and cutter software reads) and solid hatches. Same as document.export {format: dxf} (or dwg). A format other than dxf or dwg, and a key DXF doesn't take, are refused",
         has_doc,
         export_dxf
     )]
@@ -318,7 +318,12 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, dwg
     let outs = vectorcraft_cad::export_drawings(doc, &opts, &regions).map_err(|e| bad(C, e))?;
     // A drawing that isn't cropped holds all the art.
     let areas = regions.iter().map(|&(region, crop)| crop.then_some(region)).collect();
-    let mut enc = Encoded { areas, ..Encoded::default() };
+    // Hidden layers are written, switched off, also those in symbols.
+    let mut enc = Encoded {
+        areas,
+        held: super::HeldArt { hidden: super::HiddenArtwork::Layers, masks: false, tiles: false, non_printing: true },
+        ..Encoded::default()
+    };
     let mut left_out = vectorcraft_cad::dwg::Unwritten::new();
     for ((board, _, _), out) in drawings.into_iter().zip(outs) {
         let mut warnings = out.warnings;
@@ -350,12 +355,13 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, dwg
     if enc.files.is_empty() {
         return Err(bad(C, "the document has no artboard"));
     }
+    enc.warnings.extend(crate::cmd::fonts::members_apart_warning(doc, enc.areas.as_deref(), super::HiddenArtwork::Layers));
     enc.warnings.extend(vectorcraft_cad::dwg::left_out_warning(&left_out, enc.files.len()));
     Ok(enc)
 }
 
 fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
     let mut q = if p.is_object() { p.clone() } else { json!({}) };
-    q["format"] = json!(if is_dwg(p) { "dwg" } else { "dxf" });
+    q["format"] = json!(super::export::own_format("document.exportDxf", p, "dxf", &["dwg"])?);
     super::export::export(s, &q)
 }

@@ -227,6 +227,122 @@ fn crossed_type_that_an_effect_moves_fills_as_on_the_canvas() {
     assert_crossed(d, filled, open, "outlined");
 }
 
+/// Put the selected type of `s` in a group with `items` and `effects` of its own, and select the group.
+fn group_type(s: &mut Session, items: Vec<AppearanceItem>, effects: Vec<Effect>) {
+    let open = s.doc_mut().unwrap();
+    let d = Arc::make_mut(&mut open.doc);
+    let group = d.alloc_id();
+    let text = d.node_mut(open.selection.objects[0]).unwrap();
+    let mut holder = Node::group(group, vec![Arc::new(text.clone())]);
+    holder.appearance.items = items;
+    holder.appearance.effects = effects;
+    *text = holder;
+    open.selection.objects = vec![group];
+}
+
+/// Crossed type in a group that a Transform effect moves fills as it does without the effect, in its
+/// new place.
+#[test]
+fn crossed_type_in_a_moved_group_fills_as_on_the_canvas() {
+    let _adding = adding_fonts();
+    let (filled, open) = (83, 93);
+    for stroke_of in [StrokeOf::Characters, StrokeOf::Object] {
+        let moved = || {
+            let mut s = crossed(stroke_of, 1.0);
+            group_type(&mut s, vec![], vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 20.0}), visible: true }]);
+            s
+        };
+        let live = moved().doc().unwrap().doc.clone();
+        assert_crossed(&live, filled, open, &format!("{stroke_of:?}, the canvas"));
+        for (format, read) in files(&live) {
+            assert_crossed(&read, filled, open, &format!("{stroke_of:?}, {format}"));
+        }
+        let mut commands = vec!["effect.expandAppearance"];
+        // Create Outlines makes a path for each letter of type whose characters are painted, and each
+        // of those fills alone.
+        if stroke_of == StrokeOf::Object {
+            commands.push("type.createOutlines");
+        }
+        for command in commands {
+            let mut s = moved();
+            s.execute(command, &json!({})).unwrap();
+            assert_crossed(&s.doc().unwrap().doc, filled, open, &format!("{stroke_of:?}, {command}"));
+        }
+    }
+}
+
+/// Crossed type with a stroke in a moved group that has a fill, a stroke or both of its own fills as it
+/// does without the Transform effect.
+#[test]
+fn crossed_type_in_a_moved_group_with_own_paint_fills_as_on_the_canvas() {
+    let _adding = adding_fonts();
+    let own_fill = AppearanceItem::Fill(FillLayer::new(fill()));
+    let own_stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 3.0));
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 20.0}), visible: true };
+    for (what, items) in [("fill", vec![own_fill.clone()]), ("stroke", vec![own_stroke.clone()]), ("fill and stroke", vec![own_fill, own_stroke])] {
+        for (effects, filled, open) in [(vec![], 63, 73), (vec![moved.clone()], 83, 93)] {
+            let mut s = crossed(StrokeOf::Characters, 1.0);
+            group_type(&mut s, items.clone(), effects);
+            let live = s.doc().unwrap().doc.clone();
+            assert_crossed(&live, filled, open, &format!("{what}, the canvas, {filled}"));
+            if filled == 63 {
+                continue;
+            }
+            for (format, read) in files(&live) {
+                assert_crossed(&read, filled, open, &format!("{what}, {format}"));
+            }
+            s.execute("effect.expandAppearance", &json!({})).unwrap();
+            assert_crossed(&s.doc().unwrap().doc, filled, open, &format!("{what}, expanded"));
+        }
+    }
+}
+
+/// Crossed type with a stroke in a group that has a fill and a stroke of its own fills as on the canvas when a
+/// Transform effect moves a group around that one.
+#[test]
+fn crossed_type_in_a_painted_group_in_a_moved_group_fills_as_on_the_canvas() {
+    let _adding = adding_fonts();
+    let mut s = crossed(StrokeOf::Characters, 1.0);
+    let own_stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 3.0);
+    group_type(&mut s, vec![AppearanceItem::Fill(FillLayer::new(fill())), AppearanceItem::Stroke(own_stroke)], vec![]);
+    assert_crossed(&s.doc().unwrap().doc, 63, 73, "the canvas, in place");
+    group_type(&mut s, vec![], vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 20.0}), visible: true }]);
+    let live = s.doc().unwrap().doc.clone();
+    assert_crossed(&live, 83, 93, "the canvas, moved");
+    for (format, read) in files(&live) {
+        assert_crossed(&read, 83, 93, format);
+    }
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    assert_crossed(&s.doc().unwrap().doc, 83, 93, "expanded");
+}
+
+/// The own stroke of a group goes around the outside of a letter in it: the end of the crossbar, which
+/// lies in the left stem, shows the fill of the group.
+#[test]
+fn the_stroke_of_a_group_goes_around_the_outside_of_its_letters() {
+    let _adding = adding_fonts();
+    let stroked = |effects: Vec<Effect>| {
+        let bare = CharStyle { stroke: Paint::None, ..style(StrokeOf::Characters) };
+        let mut s = placed(vectorcraft_text::test_fonts::overlap_type(ORIGIN, "H", bare).unwrap(), StrokeOf::Characters, 1.0);
+        let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 3.0);
+        group_type(&mut s, vec![AppearanceItem::Fill(FillLayer::new(fill())), AppearanceItem::Stroke(stroke)], effects);
+        s
+    };
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 20.0}), visible: true };
+    for (effects, inside, edge) in [(vec![], [60, 65], 49), (vec![moved], [80, 85], 69)] {
+        let live = stroked(effects.clone()).doc().unwrap().doc.clone();
+        assert_shows(&live, inside, edge, &format!("the canvas, {edge}"));
+        for (format, read) in files(&live) {
+            assert_shows(&read, inside, edge, &format!("{format}, {edge}"));
+        }
+        for command in ["effect.expandAppearance", "type.createOutlines"] {
+            let mut s = stroked(effects.clone());
+            s.execute(command, &json!({})).unwrap();
+            assert_shows(&s.doc().unwrap().doc, inside, edge, &format!("{command}, {edge}"));
+        }
+    }
+}
+
 /// Stroked clipping type that a Transform effect moves shows the art where its fonts' contours fill
 /// and hides it where they do not.
 #[test]
@@ -393,7 +509,8 @@ fn moved_crossed_type_clips_by_its_stroke_under_a_group_outline_stroke() {
 /// Type in a group that clips by the overlap of its members clips the same live and outlined, with
 /// Outline Stroke on that group, on the clip group and on a group around it. The effect of the overlap
 /// group follows the edges of the overlap, which has the contours of the fonts. The other two follow
-/// the outside of the letters, unless the overlap group has effects of its own.
+/// the outside of the letters, unless the overlap group has effects of its own. Each shows the same
+/// region as the clipping path of another clip group (`nested`).
 #[test]
 fn crossed_type_in_an_overlap_group_clips_the_same_under_each_outline_stroke() {
     /// Outline Stroke on the overlap group, the clip group and the group around it, whether the type is
@@ -413,7 +530,7 @@ fn crossed_type_in_an_overlap_group_clips_the_same_under_each_outline_stroke() {
         ([false, false, true], true, (85, 80), (80, 108)),
     ];
     let orange = || Appearance::basic(fill(), fill(), 200.0);
-    for (on, moved, shown, open) in cases {
+    for ((on, moved, shown, open), nested) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
         let stroked = CharStyle { stroke_width: 6.0, ..style(StrokeOf::Characters) };
         let text = vectorcraft_text::test_fonts::crossed_type(ORIGIN, false, stroked).unwrap();
         let mut s = placed(text, StrokeOf::Characters, 1.0);
@@ -422,7 +539,7 @@ fn crossed_type_in_an_overlap_group_clips_the_same_under_each_outline_stroke() {
         }
         let file = s.doc_mut().unwrap();
         let d = Arc::make_mut(&mut file.doc);
-        let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id()];
+        let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id()];
         let outline = |params| Effect { id: "path.outlineStroke".into(), params, visible: true };
         // The outline of the stroke of this line covers the page.
         let mut line = craft_geom::BezPath::new();
@@ -444,13 +561,18 @@ fn crossed_type_in_an_overlap_group_clips_the_same_under_each_outline_stroke() {
         around.appearance.effects.extend(on[2].then(|| outline(json!({}))));
         *text = around;
         file.selection.objects = vec![ids[4]];
+        if nested {
+            let page = Node::path(ids[5], shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), orange());
+            *text = Node::new(ids[6], NodeKind::Group { children: vec![Arc::new(text.clone()), Arc::new(page)], clip: true });
+            file.selection.objects = vec![ids[6]];
+        }
 
         let check = |d: &Document, what: &str| {
             let image = render_artboard(d);
             let [red, _, blue] = image.over_white(shown.0, shown.1);
-            assert!(red > 200 && blue < 150, "{on:?}, moved {moved}, {what}: the art shows at {shown:?}: red {red}, blue {blue}");
+            assert!(red > 200 && blue < 150, "{on:?}, moved {moved}, nested {nested}, {what}: the art shows at {shown:?}: red {red}, blue {blue}");
             let blue = image.over_white(open.0, open.1)[2];
-            assert!(blue > 200, "{on:?}, moved {moved}, {what}: the page shows at {open:?}: blue {blue}");
+            assert!(blue > 200, "{on:?}, moved {moved}, nested {nested}, {what}: the page shows at {open:?}: blue {blue}");
         };
         check(&s.doc().unwrap().doc, "live");
         s.execute("type.createOutlines", &json!({})).unwrap();

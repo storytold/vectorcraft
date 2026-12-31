@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::files::{LINKED_FROM_FILTER, MAX_FILTER_FILES};
+use super::files::{LINKED_FROM_FILTER, MAX_FILTER_FILES, TOO_MANY_PICTURES};
 use crate::chunks;
 
 /// Most bytes of XML copied into the objects' effects, once for each filter of each object. An object that
@@ -20,26 +20,33 @@ const MAX_COMPARED_XML: u64 = 4 << 30;
 pub(super) struct Held {
     /// The XML of the filters, with the data URLs in it.
     pub(super) xml: usize,
-    /// The part of it that is data URLs of files the filters link to.
-    pub(super) files: usize,
+    /// The part of it that is data URLs of files the filters link to and, in the filters longer than
+    /// [`vectorcraft_doc::SvgFilter::MAX_XML`], of all pictures.
+    pub(super) pictures: usize,
+    /// Does a filter link to a file?
+    pub(super) has_files: bool,
 }
 
 impl Held {
     pub(super) fn and(self, more: Held) -> Held {
-        Held { xml: self.xml.saturating_add(more.xml), files: self.files.saturating_add(more.files) }
+        Held {
+            xml: self.xml.saturating_add(more.xml),
+            pictures: self.pictures.saturating_add(more.pictures),
+            has_files: self.has_files || more.has_files,
+        }
     }
 
     /// Adds `more` when that stays within the limits and, past those of one chunk, there is the memory for it.
     fn add(&mut self, more: Held) -> Result<(), Past> {
         let all = self.and(more);
-        if all.files > chunks::count(MAX_FILTER_FILES) {
-            return Err(Past::Files);
+        if all.pictures > chunks::count(MAX_FILTER_FILES) {
+            return Err(if more.has_files { Past::Files } else { Past::Pictures });
         }
         if all.xml > chunks::count(MAX_KEPT_XML) {
             return Err(Past::Xml);
         }
         let has_memory = |total: usize, limit: usize, more: usize| more == 0 || chunks::has_memory(total as u64, limit as u64, more as u64);
-        if !has_memory(all.files, MAX_FILTER_FILES, more.files) || !has_memory(all.xml, MAX_KEPT_XML, more.xml) {
+        if !has_memory(all.pictures, MAX_FILTER_FILES, more.pictures) || !has_memory(all.xml, MAX_KEPT_XML, more.xml) {
             return Err(Past::Memory);
         }
         *self = all;
@@ -50,8 +57,10 @@ impl Held {
 /// The limit that the filters of an object would pass.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Past {
-    /// [`MAX_FILTER_FILES`].
+    /// [`MAX_FILTER_FILES`], by filters that link to files.
     Files,
+    /// [`MAX_FILTER_FILES`], by filters that link to no file.
+    Pictures,
     /// [`MAX_KEPT_XML`] or [`MAX_COMPARED_XML`].
     Xml,
     /// A limit of one chunk, where there isn't the memory for more.
@@ -63,6 +72,7 @@ impl Past {
     pub(super) fn warning(self) -> String {
         match self {
             Past::Files => LINKED_FROM_FILTER.into(),
+            Past::Pictures => TOO_MANY_PICTURES.into(),
             Past::Xml => {
                 format!("filters were left out: the objects' copies of them would take more than {} MB", chunks::count(MAX_KEPT_XML) >> 20)
             }
@@ -153,17 +163,20 @@ mod tests {
     use super::*;
 
     const fn xml(xml: usize) -> Held {
-        Held { xml, files: 0 }
+        Held { xml, pictures: 0, has_files: false }
     }
 
-    /// The data URLs of files have a limit of their own within that of all XML. What doesn't fit isn't
-    /// counted, so a shorter filter after it still fits.
+    /// The data URLs of files and of other pictures have a limit together, within that of all XML. What
+    /// doesn't fit isn't counted, so a shorter filter after it still fits.
     #[test]
-    fn files_and_xml_have_a_limit_each() {
+    fn pictures_and_xml_have_a_limit_each() {
         let mut budget = FilterBudget::default();
-        let files = |files: usize| Held { xml: files, files };
-        assert_eq!(budget.take(files(MAX_FILTER_FILES - 1)), Ok(()));
-        assert_eq!(budget.take(files(2)), Err(Past::Files));
+        let files = |length: usize| Held { xml: length, pictures: length, has_files: true };
+        let pictures = |length: usize| Held { has_files: false, ..files(length) };
+        assert_eq!(budget.take(files(MAX_FILTER_FILES - 2)), Ok(()));
+        assert_eq!(budget.take(files(3)), Err(Past::Files));
+        assert_eq!(budget.take(pictures(3)), Err(Past::Pictures));
+        assert_eq!(budget.take(pictures(1)), Ok(()));
         assert_eq!(budget.take(files(1)), Ok(()));
         assert_eq!(budget.take(xml(MAX_KEPT_XML - MAX_FILTER_FILES + 1)), Err(Past::Xml));
         assert_eq!(budget.take(xml(MAX_KEPT_XML - MAX_FILTER_FILES)), Ok(()));
@@ -179,13 +192,13 @@ mod tests {
             chunks::with_at_least(2, || chunks::reading("<svg/>", || vectorcraft_doc::source::with_free(Some(free), None, take)))
         };
         let holding = |held: Held| FilterBudget { held, ..FilterBudget::default() };
-        let one_file = || holding(Held { xml: MAX_FILTER_FILES, files: MAX_FILTER_FILES });
-        let file = |bytes: usize| Held { xml: bytes, files: bytes };
+        let file = |bytes: usize| Held { xml: bytes, pictures: bytes, has_files: true };
+        let one_file = || holding(file(MAX_FILTER_FILES));
         let files = [file(MAX_FILTER_FILES), file(1)];
         assert_eq!(taken(u64::MAX, one_file(), files), [Ok(()), Err(Past::Files)]);
         assert_eq!(taken(0, one_file(), files), [Err(Past::Memory); 2]);
         // A filter without files needs no memory for the files held already.
-        let two_files = holding(Held { xml: 0, files: 2 * MAX_FILTER_FILES });
+        let two_files = holding(Held { xml: 0, pictures: 2 * MAX_FILTER_FILES, has_files: true });
         assert_eq!(taken(0, two_files, [xml(1), file(1)]), [Ok(()), Err(Past::Files)]);
         let all_xml = [xml(MAX_KEPT_XML), xml(1)];
         assert_eq!(taken(u64::MAX, holding(xml(MAX_KEPT_XML)), all_xml), [Ok(()), Err(Past::Xml)]);

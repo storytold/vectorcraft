@@ -163,6 +163,8 @@ pub struct Prefs {
     /// Artboards panel also chooses the Artboard tool. Off (the default), the click makes the artboard active and
     /// keeps the tool in use.
     pub artboards_panel_selects_tool: bool,
+    /// Show the transparency grid in documents without their own visibility choice.
+    pub transparency_grid_by_default: bool,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -232,6 +234,9 @@ pub struct Prefs {
     pub show_selection_count_in_control_bar: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
+    /// Show a screen-aligned red cross (+) guide centered on the viewport while rotating the view
+    /// (off by default).
+    pub rotated_view_cross_guide: bool,
     /// Space pans with pointer motion alone instead of requiring a drag, off by default.
     pub pan_with_space_without_click: bool,
     /// A single-key tool shortcut held down chooses its tool until the key is let go, and then the
@@ -551,7 +556,7 @@ pub struct Prefs {
     /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu beside Add Command and Add Menu Item.
     /// The menu lists the tools directly by default.
     pub add_tool_submenus: bool,
-    /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
+    /// User Interface › Tool Icons: "classic" (the default), pictures based on the tools' icons in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
     /// User Interface › Tool Icon Size: "regular" (the default), "large" or "extraLarge". The tool buttons of every
@@ -588,7 +593,8 @@ pub struct Prefs {
     pub system_title_bar: bool,
     /// Linux and the BSDs: draw the app bar as the title bar in sessions where the desktop draws
     /// the frame (X11, Wayland compositors with server-side decorations, XWayland), as on GNOME.
-    /// Read when the app starts; System Title Bar and `VECTORCRAFT_TITLEBAR` set to `app`, `system` or `desktop` take precedence over it.
+    /// Read when the app starts; `system_title_bar` and `VECTORCRAFT_TITLEBAR` set to `app`, `system` or `desktop` take
+    /// precedence over it. The Preferences window shows both preferences as one choice, Title Bar.
     pub app_title_bar: bool,
     // Performance
     pub gpu_performance: bool,
@@ -756,7 +762,7 @@ pub struct Prefs {
     pub recent_new_docs: Vec<cmd::newdoc::DocSettings>,
     /// Edit → PDF Presets: the user's presets (the built-in ones aren't stored). A local library,
     /// not a Preferences dialog field: resetting the preferences keeps it; `pdf.preset.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::cmd::pdfcmds::untagged_presets")]
     pub pdf_presets: Vec<vectorcraft_pdf::PdfPreset>,
     /// File → Export for Screens: the user's batch export presets (`document.exportPresets.*`;
     /// the built-in ones aren't stored). A local library, not a Preferences dialog field.
@@ -804,8 +810,8 @@ pub struct Prefs {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub repeater_presets: std::collections::BTreeMap<String, vectorcraft_doc::repeater::RepeaterGrid>,
     /// The paper (`media`, `width`, `height`) that `print.setup` kept last, from the Print dialog's
-    /// Print or Done or a script: a document with no print settings of its own opens Print on it.
-    /// Not a Preferences dialog field.
+    /// Print or Done or a script: a document with no print settings of its own prints on it
+    /// ([`crate::Session::first_print_settings`]). Not a Preferences dialog field.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub last_print_paper: serde_json::Map<String, serde_json::Value>,
     /// The choices the Export for Screens window was last accepted with
@@ -1271,6 +1277,7 @@ impl Default for Prefs {
             artboard_update_while_dragging: true,
             convert_to_artboards_offset: 0.0,
             artboards_panel_selects_tool: false,
+            transparency_grid_by_default: false,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
@@ -1294,6 +1301,7 @@ impl Default for Prefs {
             whole_ink_percents: false,
             show_selection_count_in_control_bar: false,
             trackpad_rotate_view: true,
+            rotated_view_cross_guide: false,
             pan_with_space_without_click: false,
             hold_tool_keys: true,
             hold_shortcuts: false,

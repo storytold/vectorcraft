@@ -536,6 +536,58 @@ fn random_edits_of_a_long_path_keep_what_making_its_path_again_makes() {
     }
 }
 
+/// Closing or opening the last subpath changes how far an outside stroke's miters reach along the other
+/// subpaths too, and closing or opening another one does not.
+#[test]
+fn closing_the_last_subpath_of_a_long_path_measures_an_outside_strokes_tips_again() {
+    let mut st = stroke(6.0, LineJoin::Miter, LineCap::Butt);
+    st.align = vectorcraft_doc::StrokeAlign::Outside;
+    let path = PathData::new(vec![zigzag(40, 11_800.0), zigzag(2000, 0.0), zigzag(3, 12_000.0)]);
+    let mut n = Arc::new(Node::path(NodeId(1), path, look(vec![st.clone()])));
+    let mut k = crate::kept_paths::KeptPath::new(&n, 0).unwrap();
+    let mut top = k.tips(&st).unwrap().y0;
+    for (i, closed, grows) in [(0, true, false), (2, true, true), (0, false, false), (2, false, false)] {
+        let mut next = (*n).clone();
+        next.path_data_mut().unwrap().subpaths[i].closed = closed;
+        n = Arc::new(next);
+        same_as_made_again(&mut k, &n, &st, &format!("subpath {i}, closed: {closed}"));
+        let now = k.tips(&st).unwrap().y0;
+        assert_eq!(now < top - 1.0, grows, "subpath {i}, closed: {closed}: from {top} to {now}");
+        top = now;
+    }
+}
+
+#[test]
+fn closing_a_long_subpath_measures_a_brushed_outside_strokes_tips_again() {
+    let mut st = stroke(6.0, LineJoin::Miter, LineCap::Butt);
+    st.align = vectorcraft_doc::StrokeAlign::Outside;
+    st.brush = Some("3 pt. Round".into());
+    let path = PathData::new(vec![zigzag(2000, 0.0), zigzag(3, 20_000.0)]);
+    let n = Arc::new(Node::path(NodeId(1), path, look(vec![st.clone()])));
+    let mut k = crate::kept_paths::KeptPath::new(&n, 0).unwrap();
+    let before = k.tips(&st).unwrap();
+    let mut next = (*n).clone();
+    next.path_data_mut().unwrap().subpaths[0].closed = true;
+    same_as_made_again(&mut k, &Arc::new(next), &st, "the first subpath closed");
+    assert!(k.tips(&st).unwrap().y0 < before.y0);
+}
+
+#[test]
+fn removing_a_brush_measures_an_outside_strokes_tips_again() {
+    let mut st = stroke(6.0, LineJoin::Miter, LineCap::Butt);
+    st.align = vectorcraft_doc::StrokeAlign::Outside;
+    st.brush = Some("3 pt. Round".into());
+    let path = PathData::new(vec![zigzag(2000, 0.0), ring(4, Point::new(20_000.0, 200.0), 30.0)]);
+    let n = Arc::new(Node::path(NodeId(1), path, look(vec![st.clone()])));
+    let mut k = crate::kept_paths::KeptPath::new(&n, 0).unwrap();
+    let brushed = k.tips(&st).unwrap();
+    st.brush = None;
+    let plain = k.tips(&st).unwrap();
+    let mut fresh = crate::kept_paths::KeptPath::new(&n, 0).unwrap();
+    assert_eq!(Some(plain), fresh.tips(&st));
+    assert!(plain.y0 < brushed.y0);
+}
+
 #[test]
 fn random_edits_of_a_long_compound_path_keep_what_making_its_path_again_makes() {
     let st = stroke(4.0, LineJoin::Miter, LineCap::Square);

@@ -453,6 +453,7 @@ impl Interp<'_> {
             }
             FlattenPath | ReversePath => {}
             PathBBox => {
+                self.path_measured();
                 if self.g.path.elements().is_empty() {
                     return ps_err("nocurrentpoint", "");
                 }

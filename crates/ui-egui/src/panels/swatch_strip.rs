@@ -45,7 +45,7 @@ use crate::panel_drag::PanelDrag;
 pub const ID: &str = "swatchStrip";
 
 /// The panel's icon: in the icon column, and in its message while no document is open.
-pub const ICON: &str = "swatch-book";
+pub const ICON: &str = "dc-swatches-panel";
 
 /// The least size of the panel's body: one chip with the panel's padding around it, and beside the chip the scroll bar.
 /// A chip is as high and wide as a control, which grows with the line height of the interface font.
@@ -218,29 +218,25 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A container's measuring run shows the strip in an invisible sizing pass with the same id and input before the
     // frame's real run; it leaves the remembered press alone, so the real run's release still finds it.
     if !ui.is_sizing_pass() {
-        let mut pressed_on = ui.ctx().data(|d| d.get_temp::<Option<String>>(press_id)).flatten();
-        let secondary_events: Vec<_> = ui.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|event| match event {
-                    Event::PointerButton { pos, button: PointerButton::Secondary, pressed, .. } => Some((*pos, *pressed)),
-                    _ => None,
-                })
-                .collect()
-        });
-        for (pos, pressed) in secondary_events {
-            // A chip under another layer (a popup, a floating panel) does not take the event.
-            let on_layer = ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
-            let key = if on_layer { hits.iter().zip(keys).find_map(|(rect, key)| rect.filter(|r| r.contains(pos)).map(|_| key)) } else { None };
-            if pressed {
-                pressed_on = key.cloned();
-            } else if let Some(k) = pressed_on.take()
-                && key == Some(&k)
-            {
-                picked = keys.iter().position(|x| *x == k).map(|at| (at, true));
+        let mut pressed_on = super::secondary_press::<String>(ui.ctx(), press_id);
+        for event in ui.input(|i| i.events.clone()) {
+            match event {
+                Event::PointerButton { pos, button: PointerButton::Secondary, pressed, .. } => {
+                    // A chip under another layer (a popup, a floating panel) does not take the event.
+                    let on_layer = ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
+                    let chip = hits.iter().position(|rect| on_layer && rect.is_some_and(|r| r.contains(pos)));
+                    let key = chip.and_then(|at| keys.get(at));
+                    if pressed {
+                        pressed_on = key.cloned();
+                    } else if pressed_on.take().as_ref().is_some_and(|k| key == Some(k)) {
+                        picked = chip.map(|at| (at, true));
+                    }
+                }
+                Event::PointerGone | Event::WindowFocused(false) => pressed_on = None,
+                _ => {}
             }
         }
-        ui.ctx().data_mut(|d| d.insert_temp(press_id, pressed_on));
+        super::keep_secondary_press(ui.ctx(), press_id, pressed_on);
     }
     if let Some((at, stroke)) = picked
         && let Some(chip) = chips.get(at)

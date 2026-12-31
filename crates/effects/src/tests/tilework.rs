@@ -6,7 +6,7 @@ use craft_geom::{Affine, BezPath, PathData, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{
     Appearance, CharStyle, Dash, Document, InlineArt, Node, NodeId, NodeKind, OpacityMask, PatternDef, RepeatKind, RepeatSpec, StrokeAlign,
-    StrokeGradientMode, StrokeLayer, Symbol, TextObject, TextRun, pattern::MAX_TILE_WORK,
+    StrokeGradientMode, StrokeLayer, Symbol, TextObject, TextRun, TileType, pattern::MAX_TILE_WORK,
 };
 
 use crate::*;
@@ -32,6 +32,32 @@ fn size(doc: &Document, art: Node, writer: TileWriter) -> usize {
     };
     assert!(work.reserve(doc, &tile("p", art), 1, writer, &mut brush));
     100_000 - work.left()
+}
+
+/// The copies that one period holds count when there are more than art reaching into the next tiles
+/// takes, in a grid or a brick tiling, and always in a pattern inside other tiles.
+#[test]
+fn a_period_counts_when_its_art_repeats_across_many_tiles() {
+    let of = |reach: f64, tile_type: TileType| {
+        let area = Rect::new(0.0, 0.0, 10.0, 10.0).inflate(reach - 1.0, reach - 1.0);
+        let art = Node::path(NodeId(1), shapes::rectangle(area), Appearance::basic(red(), Paint::None, 0.0));
+        PatternDef { tile_type, ..tile("p", art) }
+    };
+    let brick = TileType::BrickByRow { offset: 0.5 };
+    // Art inside its tile, and art that reaches 1, 2, 3 and 10 tiles farther on every side.
+    for (reach, copies) in [(0.0, 1), (10.0, 9), (20.0, 25), (30.0, 49), (100.0, 441)] {
+        let (def, periods) = (of(reach, TileType::Grid), PeriodCopies::default());
+        assert!(!periods.refused(&def), "{reach}");
+        assert_eq!(periods.counted(&def, 0), (copies > FREE_PERIOD_COPIES).then_some(copies), "{reach}");
+        assert_eq!(periods.counted(&def, 1), Some(copies), "{reach}, inside a tile");
+    }
+    assert_eq!(PeriodCopies::default().counted(&of(10.0, brick), 0), None);
+    assert!(PeriodCopies::default().counted(&of(100.0, brick), 0).is_some_and(|copies| copies > 441), "its period is two tiles");
+
+    let (def, periods) = (of(3_000.0, TileType::Grid), PeriodCopies::default());
+    let empty = PatternDef { art: vec![], ..def.clone() };
+    assert_eq!([periods.counted(&def, 0), periods.counted(&def, 1)], [None, None]);
+    assert_eq!([periods.refused(&def), periods.refused(&empty)], [true, false]);
 }
 
 /// Type that is one inline graphic showing `symbol`.

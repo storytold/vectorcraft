@@ -120,8 +120,8 @@ pub const PIXEL_EFFECTS: [&str; 56] = [
 pub enum PixelFx {
     /// Artistic › Colored Pencil: crossed pencil lines over the object's edges, in bands that widen
     /// with `width` (1..24), and its busy areas, hiding as much of the gray paper as `pressure`
-    /// (0..15) says; `paper` (0..50) is the paper's brightness.
-    ColoredPencil { width: f64, pressure: f64, paper: f64 },
+    /// (0..15) says; `paper` (0..50) is the paper's brightness, and `basis` turns the lines.
+    ColoredPencil { width: f64, pressure: f64, paper: f64, basis: Affine },
     /// Artistic › Cutout: a flat piece for each area of one of `levels` (2..8) tones, with outlines
     /// as simple as `simplicity` (0..10) and as faithful as `fidelity` (1..3) say.
     Cutout { levels: f64, simplicity: f64, fidelity: f64 },
@@ -138,8 +138,8 @@ pub enum PixelFx {
     Fresco { brush_size: f64, brush_detail: f64, texture: f64 },
     /// Artistic › Smudge Stick: the darker tones smudged into the lighter ones along short
     /// diagonal strokes `stroke` (0..10) long, the object's lightest tones lightened by `intensity`
-    /// (0..10) over a range that `highlight` (0..20) widens.
-    SmudgeStick { stroke: f64, highlight: f64, intensity: f64 },
+    /// (0..10) over a range that `highlight` (0..20) widens, with the strokes turned by `basis`.
+    SmudgeStick { stroke: f64, highlight: f64, intensity: f64, basis: Affine },
     /// Artistic › Sponge: flat blobs of a lighter and a darker tone, contrasting as `definition`
     /// (0..25) says, larger and darker with `brush` (0..10) and simpler with `smoothness` (1..15).
     Sponge { brush: f64, definition: f64, smoothness: f64 },
@@ -172,8 +172,8 @@ pub enum PixelFx {
     /// Artistic › Rough Pastels: colors dragged in diagonal strokes `length` (0..40) long, contrasting
     /// as `detail` (1..20) says, into the hollows of a [`Texture`] surface (a loaded one included)
     /// scaled by `scaling` (0.5..2), in relief as strong as `relief` (0..50) and lit from `light`;
-    /// `invert` turns the surface's heights over.
-    RoughPastels { length: f64, detail: f64, texture: Texture, scaling: f64, relief: f64, light: Light, invert: bool },
+    /// `invert` turns the surface's heights over, and `basis` turns the strokes.
+    RoughPastels { length: f64, detail: f64, texture: Texture, scaling: f64, relief: f64, light: Light, invert: bool, basis: Affine },
     /// Blur › Radial Blur around its Blur Center, `center` (0..1 across and down the object's
     /// bounds; (0.5, 0.5) the object's centre): along arcs (spin, an arc of `amount`°) or along
     /// rays (zoom, the content scaled by up to about ±`amount`/2 %), averaging 4, 16 or 32 samples
@@ -199,11 +199,12 @@ pub enum PixelFx {
     Crosshatch { length: f64, sharpness: f64, strength: u32, basis: Affine },
     /// Brush Strokes › Dark Strokes: short strokes towards black in the dark areas, long ones
     /// towards white in the light areas, split by `balance` (0..10), as dark as `black` (0..10)
-    /// and as light as `white` (0..10).
-    DarkStrokes { balance: f64, black: f64, white: f64 },
+    /// and as light as `white` (0..10), with the diagonals they run along carried by `basis`.
+    DarkStrokes { balance: f64, black: f64, white: f64, basis: Affine },
     /// Brush Strokes › Ink Outlines: pen-and-ink outlines and strokes `length` long, the shadows
-    /// darkened by `dark` (0..50) and the highlights lightened by `light` (0..50).
-    InkOutlines { length: f64, dark: f64, light: f64 },
+    /// darkened by `dark` (0..50) and the highlights lightened by `light` (0..50), with the
+    /// diagonals the strokes run along carried by `basis`.
+    InkOutlines { length: f64, dark: f64, light: f64, basis: Affine },
     /// Brush Strokes › Spatter: a spatter airbrush spraying within `radius` (0..25), its grains as
     /// smooth as `smoothness` (1..15).
     Spatter { radius: f64, smoothness: f64 },
@@ -211,8 +212,9 @@ pub enum PixelFx {
     /// as `radius` (0..25) says.
     SprayedStrokes { length: f64, radius: f64, direction: StrokeDirection },
     /// Brush Strokes › Sumi-e: wet black brush strokes `width` (3..15) across on rice paper, as
-    /// loaded as `pressure` (0..15) says, with `contrast` (0..40).
-    SumiE { width: f64, pressure: f64, contrast: f64 },
+    /// loaded as `pressure` (0..15) says, with `contrast` (0..40) and the diagonal they run along
+    /// carried by `basis`.
+    SumiE { width: f64, pressure: f64, contrast: f64, basis: Affine },
     /// Distort › Diffuse Glow: a wide glow turns the light areas white, from a brightness that
     /// `glow` (0..20) lowers and `clear` (0..20) raises, roughened by grain as strong as
     /// `graininess` (0..10).
@@ -229,8 +231,8 @@ pub enum PixelFx {
     UnsharpMask { amount: f64, radius: f64, threshold: f64 },
     /// Sketch › Chalk & Charcoal: white chalk in light areas and black charcoal in dark ones, in
     /// diagonal strokes on mid-gray paper; `chalk` and `charcoal` (0..20) set how much, `pressure`
-    /// (0..5) the stroke weight.
-    ChalkCharcoal { chalk: f64, charcoal: f64, pressure: f64 },
+    /// (0..5) the stroke weight and `basis` turns the strokes.
+    ChalkCharcoal { chalk: f64, charcoal: f64, pressure: f64, basis: Affine },
     /// Sketch › Chrome: the tones as a polished surface that mirrors the object, with finer relief
     /// the higher `detail` (0..10) is, evened by `smoothness` (0..10).
     Chrome { detail: f64, smoothness: f64 },
@@ -257,7 +259,8 @@ pub enum PixelFx {
     /// Sketch › Charcoal: dark detailed areas hatched along both diagonals, as fine as `detail`
     /// (0..5) says, and lines along edges that rise to the right. Above 1, `thickness` (1..7) adds
     /// outlines inside dark flat areas, broader the higher it is; `balance` (0..100) sets how far into the lights the charcoal reaches.
-    Charcoal { thickness: f64, detail: f64, balance: f64 },
+    /// `basis` turns the hatching and the edges that get lines.
+    Charcoal { thickness: f64, detail: f64, balance: f64, basis: Affine },
     /// Sketch › Photocopy: ink where a pixel is darker than its surroundings, which `detail`
     /// (1..24) widens, as dense as `darkness` (1..50) says.
     Photocopy { detail: f64, darkness: f64 },
@@ -276,8 +279,8 @@ pub enum PixelFx {
     TornEdges { image_balance: f64, smoothness: f64, contrast: f64 },
     /// Sketch › Water Paper: colors blend on damp paper and the dark ones creep along its
     /// horizontal and vertical fibers, as far as `fiber_length` (3..50) says; `brightness` and
-    /// `contrast` (0..100; 50 leaves them) adjust the result.
-    WaterPaper { fiber_length: f64, brightness: f64, contrast: f64 },
+    /// `contrast` (0..100; 50 leaves them) adjust the result, and `basis` turns the fibers.
+    WaterPaper { fiber_length: f64, brightness: f64, contrast: f64, basis: Affine },
     /// Stylize › Glowing Edges: lines `width` (1..14) wide where a color channel changes, as bright
     /// as the change times `brightness` / 2, on black, with details smaller than `smoothness`
     /// smoothed away first.
@@ -362,6 +365,16 @@ pub struct PixelSpace {
     pub extent: f64,
 }
 
+/// The part of a raster that art covers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArtBounds {
+    /// The bounds of the art (document units).
+    pub rect: Rect,
+    /// Whether a pixel that the edge of the art cuts holds the share of the paint that it covers. Art
+    /// drawn without anti-aliasing paints all of such a pixel or none of it.
+    pub soft: bool,
+}
+
 impl PixelSpace {
     /// This space with the document turned back by `basis` ([`pattern_turn`]) about the object's
     /// centre, so that a pattern laid out in it lies in the document as `basis` carries it. The
@@ -405,6 +418,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             width: num(p, "pencilWidth", 4.0).clamp(1.0, 24.0),
             pressure: num(p, "strokePressure", 8.0).clamp(0.0, 15.0),
             paper: num(p, "paperBrightness", 25.0).clamp(0.0, 50.0),
+            basis: pattern_turn(p),
         },
         "artistic.cutout" => PixelFx::Cutout {
             levels: num(p, "levels", 4.0).round().clamp(2.0, 8.0),
@@ -453,6 +467,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             relief: num(p, "relief", 20.0).clamp(0.0, 50.0),
             light: Light::parse(text(p, "lightDirection", "bottom")),
             invert: flag(p, "invert", false),
+            basis: pattern_turn(p),
         },
         "artistic.fresco" => PixelFx::Fresco {
             brush_size: num(p, "brushSize", 2.0).clamp(1.0, 10.0),
@@ -463,6 +478,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             stroke: num(p, "strokeLength", 2.0).clamp(0.0, 10.0),
             highlight: num(p, "highlightArea", 0.0).clamp(0.0, 20.0),
             intensity: num(p, "intensity", 10.0).clamp(0.0, 10.0),
+            basis: pattern_turn(p),
         },
         "artistic.sponge" => PixelFx::Sponge {
             brush: num(p, "brushSize", 2.0).clamp(0.0, 10.0),
@@ -517,11 +533,13 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             balance: num(p, "balance", 5.0).clamp(0.0, 10.0),
             black: num(p, "blackIntensity", 6.0).clamp(0.0, 10.0),
             white: num(p, "whiteIntensity", 2.0).clamp(0.0, 10.0),
+            basis: texture_basis(p),
         },
         "brushStrokes.inkOutlines" => PixelFx::InkOutlines {
             length: num(p, "strokeLength", 4.0).clamp(1.0, 50.0),
             dark: num(p, "darkIntensity", 20.0).clamp(0.0, 50.0),
             light: num(p, "lightIntensity", 10.0).clamp(0.0, 50.0),
+            basis: texture_basis(p),
         },
         "brushStrokes.spatter" => {
             PixelFx::Spatter { radius: num(p, "sprayRadius", 10.0).clamp(0.0, 25.0), smoothness: num(p, "smoothness", 5.0).clamp(1.0, 15.0) }
@@ -535,6 +553,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             width: num(p, "strokeWidth", 10.0).clamp(3.0, 15.0),
             pressure: num(p, "strokePressure", 2.0).clamp(0.0, 15.0),
             contrast: num(p, "contrast", 16.0).clamp(0.0, 40.0),
+            basis: texture_basis(p),
         },
         "distort.diffuseGlow" => PixelFx::DiffuseGlow {
             graininess: num(p, "graininess", 6.0).clamp(0.0, 10.0),
@@ -560,6 +579,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             chalk: num(p, "chalkArea", 6.0).clamp(0.0, 20.0),
             charcoal: num(p, "charcoalArea", 6.0).clamp(0.0, 20.0),
             pressure: num(p, "strokePressure", 1.0).clamp(0.0, 5.0),
+            basis: pattern_turn(p),
         },
         "sketch.chrome" => PixelFx::Chrome { detail: num(p, "detail", 4.0).clamp(0.0, 10.0), smoothness: num(p, "smoothness", 7.0).clamp(0.0, 10.0) },
         "sketch.conteCrayon" => PixelFx::ConteCrayon {
@@ -596,6 +616,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             thickness: num(p, "thickness", 1.0).clamp(1.0, 7.0),
             detail: num(p, "detail", 5.0).clamp(0.0, 5.0),
             balance: num(p, "lightDarkBalance", 50.0).clamp(0.0, 100.0),
+            basis: pattern_turn(p),
         },
         "sketch.photocopy" => {
             PixelFx::Photocopy { detail: num(p, "detail", 7.0).clamp(1.0, 24.0), darkness: num(p, "darkness", 8.0).clamp(1.0, 50.0) }
@@ -622,6 +643,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             fiber_length: num(p, "fiberLength", 15.0).clamp(3.0, 50.0),
             brightness: num(p, "brightness", 60.0).clamp(0.0, 100.0),
             contrast: num(p, "contrast", 80.0).clamp(0.0, 100.0),
+            basis: pattern_turn(p),
         },
         "stylize.glowingEdges" => PixelFx::GlowingEdges {
             width: num(p, "edgeWidth", 2.0).clamp(1.0, 14.0),
@@ -943,20 +965,28 @@ impl PixelFx {
     }
 
     /// Run the effect on `data`, `w` × `h` premultiplied RGBA8 pixels lying in the document as
-    /// `space` says. Does nothing when the sizes don't match.
+    /// `space` says, of art that fills them. Does nothing when the sizes don't match.
     pub fn apply(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace) {
+        self.apply_to(data, (w, h), space, None);
+    }
+
+    /// [`Self::apply`] for art that covers `bounds` (document units) of the pixels, where a border of
+    /// empty ones can lie around it: De-Interlace takes no line from outside them.
+    pub fn apply_to(&self, data: &mut [u8], (w, h): (usize, usize), space: &PixelSpace, bounds: Option<ArtBounds>) {
         if let PixelFx::Svg(f) = self {
             return f.apply(data, w, h, space);
         }
         let Some(px) = pixels(data, w, h) else { return };
         let to_px = |len: f64| len / space.px.max(1e-9);
         match *self {
-            PixelFx::ColoredPencil { width, pressure, paper } => drawn::colored_pencil(px, w, h, space, width, pressure, paper),
+            PixelFx::ColoredPencil { width, pressure, paper, basis } => drawn::colored_pencil(px, w, h, space, (width, pressure, paper), basis),
             PixelFx::Cutout { levels, simplicity, fidelity } => cutout::cutout(px, w, h, space, levels, simplicity, fidelity),
             PixelFx::DryBrush { size, detail, texture } => artistic::dry_brush(px, w, h, space, size, detail, texture),
             PixelFx::FilmGrain { grain, highlight, intensity } => artistic::film_grain(px, w, h, space, grain, highlight, intensity),
             PixelFx::Fresco { brush_size, brush_detail, texture } => artistic::fresco(px, w, h, space, brush_size, brush_detail, texture),
-            PixelFx::SmudgeStick { stroke, highlight, intensity } => paint::smudge_stick(px, w, h, space, stroke, highlight, intensity),
+            PixelFx::SmudgeStick { stroke, highlight, intensity, basis } => {
+                paint::smudge_stick(px, w, h, space, (stroke, highlight, intensity), basis);
+            }
             PixelFx::Sponge { brush, definition, smoothness } => paint::sponge(px, w, h, space, brush, definition, smoothness),
             PixelFx::Watercolor { detail, shadow, texture } => paint::watercolor(px, w, h, space, detail, shadow, texture),
             PixelFx::PaintDaubs { size, sharpness, kind } => artistic::paint_daubs(px, w, h, space, size, sharpness, kind),
@@ -969,8 +999,8 @@ impl PixelFx {
             PixelFx::Underpainting { brush_size, texture_coverage, ref texture, scaling, relief, light, invert } => {
                 drawn::underpainting(px, w, h, space, brush_size, texture_coverage, &drawn::Surface { texture, scaling, relief, light, invert })
             }
-            PixelFx::RoughPastels { length, detail, ref texture, scaling, relief, light, invert } => {
-                drawn::rough_pastels(px, w, h, space, length, detail, &drawn::Surface { texture, scaling, relief, light, invert })
+            PixelFx::RoughPastels { length, detail, ref texture, scaling, relief, light, invert, basis } => {
+                drawn::rough_pastels(px, w, h, space, (length, detail), basis, &drawn::Surface { texture, scaling, relief, light, invert });
             }
             PixelFx::RadialBlur { amount, zoom, passes, center } => blur::radial(px, w, h, space, amount, zoom, passes, center),
             PixelFx::SmartBlur { radius, threshold, samples, mode: SmartBlurMode::Normal } => {
@@ -986,18 +1016,27 @@ impl PixelFx {
             PixelFx::Crosshatch { length, sharpness, strength, basis } => {
                 brushstrokes::crosshatch(px, w, h, space, (length, sharpness, strength), diagonals(basis));
             }
-            PixelFx::DarkStrokes { balance, black, white } => brushstrokes::dark_strokes(px, w, h, space, balance, black, white),
-            PixelFx::InkOutlines { length, dark, light } => brushstrokes::ink_outlines(px, w, h, space, length, dark, light),
+            PixelFx::DarkStrokes { balance, black, white, basis } => {
+                brushstrokes::dark_strokes(px, w, h, space, (balance, black, white), diagonals(basis));
+            }
+            PixelFx::InkOutlines { length, dark, light, basis } => {
+                brushstrokes::ink_outlines(px, w, h, space, (length, dark, light), diagonals(basis));
+            }
             PixelFx::Spatter { radius, smoothness } => brushstrokes::spatter(px, w, h, space, radius, smoothness),
             PixelFx::SprayedStrokes { length, radius, direction } => brushstrokes::sprayed_strokes(px, w, h, space, length, radius, direction),
-            PixelFx::SumiE { width, pressure, contrast } => brushstrokes::sumi_e(px, w, h, space, width, pressure, contrast),
+            PixelFx::SumiE { width, pressure, contrast, basis } => {
+                let [right, _] = diagonals(basis);
+                brushstrokes::sumi_e(px, w, h, space, (width, pressure, contrast), right);
+            }
             PixelFx::DiffuseGlow { graininess, glow, clear } => distort::diffuse_glow(px, w, h, space, graininess, glow, clear),
             PixelFx::Glass { distortion, smoothness, ref texture, scaling, invert } => {
                 distort::glass(px, w, h, space, distortion, smoothness, texture, scaling, invert)
             }
             PixelFx::OceanRipple { size, magnitude } => distort::ocean_ripple(px, w, h, space, size, magnitude),
             PixelFx::UnsharpMask { amount, radius, threshold } => sharpen::unsharp(px, w, h, amount, to_px(radius), threshold),
-            PixelFx::ChalkCharcoal { chalk, charcoal, pressure } => sketch::chalk_charcoal(px, w, h, space, chalk, charcoal, pressure),
+            PixelFx::ChalkCharcoal { chalk, charcoal, pressure, basis } => {
+                sketch::chalk_charcoal(px, w, h, &space.carried(basis), chalk, charcoal, pressure);
+            }
             PixelFx::Chrome { detail, smoothness } => sketch_relief::chrome(px, w, h, space, detail, smoothness),
             PixelFx::ConteCrayon { foreground, background, ref texture, scaling, relief, light, invert } => {
                 sketch::conte_crayon(px, w, h, space, foreground, background, texture, scaling, relief, light, invert)
@@ -1008,7 +1047,9 @@ impl PixelFx {
             }
             PixelFx::NotePaper { balance, graininess, relief } => sketch_relief::note_paper(px, w, h, space, balance, graininess, relief),
             PixelFx::BasRelief { detail, smoothness, light } => sketch_relief::bas_relief(px, w, h, space, detail, smoothness, light),
-            PixelFx::Charcoal { thickness, detail, balance } => sketch_ink::charcoal(px, w, h, space, thickness, detail, balance),
+            PixelFx::Charcoal { thickness, detail, balance, basis } => {
+                sketch_ink::charcoal(px, w, h, &space.carried(basis), thickness, detail, balance);
+            }
             PixelFx::Photocopy { detail, darkness } => sketch_ink::photocopy(px, w, h, space, detail, darkness),
             PixelFx::Stamp { balance, smoothness } => sketch_ink::stamp(px, w, h, space, balance, smoothness),
             PixelFx::Plaster { image_balance, smoothness, light } => sketch_relief::plaster(px, w, h, space, image_balance, smoothness, light),
@@ -1016,7 +1057,9 @@ impl PixelFx {
             PixelFx::TornEdges { image_balance, smoothness, contrast } => {
                 sketch_relief::torn_edges(px, w, h, space, image_balance, smoothness, contrast)
             }
-            PixelFx::WaterPaper { fiber_length, brightness, contrast } => sketch::water_paper(px, w, h, space, fiber_length, brightness, contrast),
+            PixelFx::WaterPaper { fiber_length, brightness, contrast, basis } => {
+                sketch::water_paper(px, w, h, &space.carried(basis), fiber_length, brightness, contrast);
+            }
             PixelFx::GlowingEdges { width, brightness, smoothness } => edges::glow(px, w, h, space, width, brightness, smoothness),
             PixelFx::ColorHalftone { max_radius, angles } => pixelate::color_halftone(px, w, h, space, max_radius, angles),
             PixelFx::Crystallize { cell } => pixelate::crystallize(px, w, h, space, cell),
@@ -1030,7 +1073,10 @@ impl PixelFx {
             PixelFx::Texturizer { ref texture, scaling, relief, light, invert, basis } => {
                 texture::texturizer_with_basis(px, w, h, space, texture, (scaling, relief, light, invert), basis)
             }
-            PixelFx::DeInterlace { even, interpolate, basis } => video::deinterlace(px, w, h, &space.carried_lines(basis), even, interpolate),
+            PixelFx::DeInterlace { even, interpolate, basis } => {
+                let object = bounds.map(|b| (space.to_doc, b));
+                video::deinterlace(px, (w, h), &space.carried_lines(basis), object, even, interpolate);
+            }
             PixelFx::NtscColors => video::ntsc(px),
             PixelFx::Svg(_) => {}
         }
@@ -1054,13 +1100,22 @@ const TIE: f64 = 1e-9;
 /// The intrinsic texture frame kept when geometry effects are expanded.
 pub(crate) const TEXTURE_BASIS: &str = "_textureBasis";
 
-/// The filters whose pattern a Transform effect listed after them carries, in the texture frame
-/// they keep ([`TEXTURE_BASIS`]).
-pub const TEXTURE_BASIS_EFFECTS: [&str; 7] = [
+/// The filters whose pattern or strokes a Transform effect listed after them carries, in the texture
+/// frame they keep ([`TEXTURE_BASIS`]).
+pub const TEXTURE_BASIS_EFFECTS: [&str; 16] = [
+    "artistic.coloredPencil",
+    "artistic.roughPastels",
+    "artistic.smudgeStick",
     "brushStrokes.angledStrokes",
     "brushStrokes.crosshatch",
+    "brushStrokes.darkStrokes",
+    "brushStrokes.inkOutlines",
+    "brushStrokes.sumiE",
     "pixelate.mezzotint",
+    "sketch.chalkCharcoal",
+    "sketch.charcoal",
     "sketch.halftonePattern",
+    "sketch.waterPaper",
     "texture.grain",
     "texture.texturizer",
     "video.deinterlace",
@@ -1196,7 +1251,7 @@ fn pattern_turn(p: &Value) -> Affine {
     if turn.is_finite() { turn } else { Affine::IDENTITY }
 }
 
-/// The diagonals of Angled Strokes and Crosshatch, right and left, as `basis` carries them.
+/// The diagonals of the Brush Strokes filters, right and left, as `basis` carries them.
 fn diagonals(basis: Affine) -> [Vec2; 2] {
     let axes = [brushstrokes::RIGHT, brushstrokes::LEFT];
     if basis == Affine::IDENTITY { axes } else { axes.map(|v| texture_axis(basis, v)) }
