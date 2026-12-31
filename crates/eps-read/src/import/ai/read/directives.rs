@@ -1498,6 +1498,7 @@ impl<'a> Reader<'a> {
         sub.type_cut_work = self.type_cut_work;
         (sub.member_looks.left, sub.member_looks.paint_left) = (self.member_looks.left, self.member_looks.paint_left);
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
+        std::mem::swap(&mut sub.placed_images, &mut self.placed_images);
         std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
         sub.straight_previews = self.straight_previews;
     }
@@ -1552,6 +1553,7 @@ impl<'a> Reader<'a> {
         self.type_cut_work = sub.type_cut_work;
         (self.member_looks.left, self.member_looks.paint_left) = (sub.member_looks.left, sub.member_looks.paint_left);
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
+        std::mem::swap(&mut sub.placed_images, &mut self.placed_images);
         std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
     }
 
@@ -2404,6 +2406,26 @@ mod tests {
             let kept: &[&str] = if content == squares { &["One", "Plain"] } else { &["Plain"] };
             assert_eq!(names[2..], *kept);
             assert!(!reader.symbol_pdfs.has_room());
+        }
+    }
+
+    /// A placed PDF outside symbols whose images there is no memory for is left out with a warning. Its
+    /// images count in the reader of the whole file, also when a pattern's definition holds it.
+    #[test]
+    fn a_placed_pdf_without_memory_for_its_images_is_left_out() {
+        use crate::import::ai::tests::{placed_pdf, tiny_pdf};
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+        let pdf = tiny_pdf(10.0, "q 4 0 0 6 1 2 cm BI /W 2 /H 1 /BPC 8 /CS /RGB /F /AHx ID FF000000FF00> EI Q");
+        let section = format!("(P) 0 0 20 20\n0 A\n0 Xw\n0 Ae\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n{}E\n", placed_pdf(&pdf, 0.0, 30.0));
+        for kept in [true, false] {
+            let mut reader = Reader::new(b"");
+            if !kept {
+                reader.placed_images.free_of_checks = 0;
+            }
+            with_free(Some(SPARE_MEMORY - 1), None, || reader.define_pattern(section.as_bytes()));
+            let warned = reader.warnings.iter().any(|w| w.starts_with(super::super::types::NON_NATIVE_ART_UNREAD));
+            assert_eq!(warned, !kept, "{:?}", reader.warnings);
+            assert_eq!(reader.placed_images.bytes > 0, kept);
         }
     }
 

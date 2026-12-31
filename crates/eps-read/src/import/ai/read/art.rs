@@ -11,14 +11,16 @@ use super::types::{
     PlacedEps, PlacedPage, PlacedTail, UNSET_BLACK,
 };
 use super::{
-    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
-    Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
+    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeMap, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob,
+    ImageObject, Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect,
+    StrokeLayer, V, ps,
 };
 use crate::import::ai::mesh::{name_bytes, settle_links, show_tints};
+use crate::import::ai::no_memory;
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
-use vectorcraft_doc::source::{Chunks, Room};
+use vectorcraft_doc::source::{Chunks, Room, SPARE_MEMORY, free_memory};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{PlacedDocument, Scaling, cancel};
 use vectorcraft_pdf::is_postscript;
@@ -166,6 +168,40 @@ impl SymbolPdfs {
         }
         (self.objects, self.bytes) = (objects, bytes);
         !typed
+    }
+}
+
+/// The images of the placed PDFs outside symbols that the document keeps so far. There is no limit on
+/// them where the free memory isn't known. Where it is, those past `free_of_checks` bytes are kept only
+/// while [`SPARE_MEMORY`] is free.
+#[derive(Debug)]
+pub(super) struct PlacedPdfImages {
+    pub(super) bytes: usize,
+    /// The bytes that are kept without a look at the free memory.
+    pub(super) free_of_checks: usize,
+    /// The keys of the images counted, which the document has once.
+    images: BTreeSet<String>,
+}
+
+impl Default for PlacedPdfImages {
+    fn default() -> Self {
+        Self { bytes: 0, free_of_checks: MAX_SYMBOL_PDF_BYTES, images: BTreeSet::new() }
+    }
+}
+
+impl PlacedPdfImages {
+    /// Counts the images `read` from a placed PDF that are neither counted yet nor among the document's
+    /// images `kept`. Returns whether the document can keep them; it counts none of them when it can't.
+    /// They are in memory already, so only the memory to spare must be free.
+    fn takes(&mut self, read: &BTreeMap<String, ImageBlob>, kept: &BTreeMap<String, ImageBlob>) -> bool {
+        let new: Vec<_> = read.iter().filter(|(key, _)| !self.images.contains(key.as_str()) && !kept.contains_key(key.as_str())).collect();
+        let bytes = new.iter().fold(self.bytes, |sum, (_, b)| sum.saturating_add(b.bytes.len()));
+        if bytes > self.bytes && bytes > self.free_of_checks && free_memory().is_some_and(|free| free < SPARE_MEMORY) {
+            return false;
+        }
+        self.images.extend(new.into_iter().map(|(key, _)| key.clone()));
+        self.bytes = bytes;
+        true
     }
 }
 
@@ -387,8 +423,9 @@ impl<'a> Reader<'a> {
     /// around it). The PDF importer reads the PDF, and its art is fitted to the box, as one
     /// group, with the patterns and spot inks it paints with ([`super::placed_pdf`]). Art that the
     /// PDF's page clips is measured without the page where the box is its size ([`placed_box`]). Without data,
-    /// or with a PDF that can't be read or that takes the objects read past their room, nothing is
-    /// drawn. What a pattern past [`MAX_PATTERNS`] paints isn't drawn either.
+    /// or with a PDF that can't be read, that takes the objects read past their room or whose images
+    /// there is no memory for ([`PlacedPdfImages`]), nothing is drawn. What a pattern past
+    /// [`MAX_PATTERNS`] paints isn't drawn either.
     ///
     /// In a symbol's art `/RTransform` is taken as an image's matrix is ([`Self::image_space`]).
     /// The symbol is left out when its PDF can't be read whole or placed, has more than one page,
@@ -519,6 +556,10 @@ impl<'a> Reader<'a> {
         if let Err(why) = room.check(with_group) {
             self.refused_nodes = self.refused_nodes.min(with_group.saturating_sub(self.design_objects));
             self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} ({why} with the placed PDF)"));
+            return Ok(());
+        }
+        if !in_symbol && !self.placed_images.takes(&read.document.images, &self.doc.images) {
+            self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} ({})", no_memory()));
             return Ok(());
         }
         self.node_room = room;
@@ -2132,6 +2173,30 @@ mod tests {
             assert_eq!(with_free(Some(SPARE_MEMORY + free), None, || pdfs.takes(&pdf)), kept);
             assert_eq!(pdfs.has_room(), kept);
         }
+    }
+
+    /// The images of placed PDFs outside symbols are kept past the bytes that need no look at the free
+    /// memory only while there is memory to spare, or where the free memory isn't known. An image counts
+    /// once, one that the document has already does not count, and neither does one that is refused.
+    #[test]
+    fn placed_pdfs_need_memory_for_more_images() {
+        use vectorcraft_doc::source::with_free;
+
+        let pdf = |name: &str, bytes: usize| BTreeMap::from([(name.to_owned(), ImageBlob::new("image/png", vec![0; bytes]))]);
+        let (first, second, third) = (pdf("first", 2), pdf("second", 1), pdf("third", 1));
+        let none = BTreeMap::new();
+        let mut images = PlacedPdfImages { free_of_checks: 2, ..PlacedPdfImages::default() };
+        let low = Some(SPARE_MEMORY - 1);
+        let mut takes = |read, kept, free| with_free(free, None, || images.takes(read, kept));
+        assert!(takes(&first, &none, low), "the first bytes need no check");
+        assert!(takes(&first, &none, low), "an image counts once");
+        assert!(!takes(&second, &none, low), "no memory to spare");
+        assert!(takes(&first, &none, low), "a refused image does not count");
+        assert!(takes(&second, &second, low), "the document has the image already");
+        assert!(takes(&second, &none, Some(SPARE_MEMORY)), "memory to spare");
+        assert!(takes(&second, &none, low), "an image counts once past the first bytes");
+        assert!(!takes(&third, &none, low), "no memory to spare for another");
+        assert!(takes(&third, &none, None), "the free memory isn't known");
     }
 
     /// The objects in the tiles of a placed PDF's patterns count as the art's do, and a symbol keeps
