@@ -34,8 +34,9 @@ fn language_tag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<S
     Ok(tag.or_else(|| vectorcraft_doc::setup::LANGUAGES.first().map(|(_, t, _)| *t)).unwrap_or_default().to_string())
 }
 
-/// Application preferences (Edit → Preferences). Every field is reachable through `prefs.get` /
-/// `prefs.set {key, value}` (camelCase keys, validated against [`cmd::prefscmds::PREF_SPECS`]).
+/// Application preferences (Edit → Preferences). Fields exposed through `prefs.get` and
+/// `prefs.set {key, value}` use camelCase keys validated against [`cmd::prefscmds::PREF_SPECS`].
+/// Tool settings such as `transform_key_object_each` have their own commands.
 /// Deserializing `Prefs` fails on a single value of the wrong type: [`Prefs::from_saved`] reads saved
 /// preferences.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -130,6 +131,11 @@ pub struct Prefs {
     /// and marks the cards smaller than that art. The clipboard is read when the dialog opens.
     pub new_document_clipboard_preset: bool,
     pub use_preview_bounds: bool,
+    /// The Control bar's Transform Each switch (`object.transformEachByKey`, off by default): with a
+    /// key object set, a drag of the bounding box or with a transform tool transforms each selected
+    /// object about its own center. A tool setting, not a Preferences dialog field: it has no
+    /// [`cmd::prefscmds::PREF_SPECS`] row and resetting the preferences keeps it.
+    pub transform_key_object_each: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,
     /// The Align panel, the Control bar and the Properties panel show the outside-edge align
@@ -1274,6 +1280,7 @@ impl Default for Prefs {
             action_studio_auto_record: false,
             new_document_clipboard_preset: false,
             use_preview_bounds: false,
+            transform_key_object_each: false,
             align_optical_centers: false,
             align_outside_edges: false,
             align_push_together: false,
