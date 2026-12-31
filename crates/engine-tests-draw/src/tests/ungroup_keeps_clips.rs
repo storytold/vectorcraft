@@ -77,6 +77,21 @@ fn catalog_offers_ungroup_and_release_only_for_their_selection_targets() {
     assert!(enabled(&s, "object.ungroup"));
 }
 
+/// A path marked as a clipping path outside a clip group is offered Release Clipping Mask, which takes the mark off.
+#[test]
+fn catalog_offers_release_for_a_stray_clipping_path() {
+    let mut s = session();
+    let path = rect(&mut s, 0.0);
+    s.execute("select.set", &json!({"ids": [path.0]})).unwrap();
+    let release = find_command("object.clippingMask.release").unwrap();
+    assert!(release.offered(&s).is_err());
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(path).unwrap().set_clipping_path(true);
+    assert_eq!(release.offered(&s), Ok(()));
+    s.execute("object.clippingMask.release", &json!({})).unwrap();
+    assert!(!s.doc().unwrap().doc.node(path).unwrap().is_clipping_path());
+    assert!(release.offered(&s).is_err());
+}
+
 /// Ungroup and Release Clipping Mask run with `ids` or `includeClipGroups` while the catalogue does not offer them for
 /// the selection, and Ungroup's reason for a kept clip group is the warning that running it gives.
 #[test]

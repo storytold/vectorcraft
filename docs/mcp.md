@@ -89,7 +89,7 @@ the window serves that channel for the whole run instead, and the page says so.
   The catalogue is mirrored in `crates/mcp/src/ui_catalog.rs` (mcp does not depend on ui-egui). Regenerate with `cargo xtask ui-commands`; `cargo xtask ci` runs `ui-commands --check` so the mirror cannot drift.
 - **Remote:** the same lists, with each UI entry's `enabled` taken from the live app. Run UI commands with `command_run` / `run_command` or `invoke_menu`.
 
-`enabled` describes a run with default parameters on the current selection. `object.ungroup` and `object.clippingMask.release` are listed as disabled while the selection holds no group or clipping mask that they act on, and they still run with `ids`, as `object.ungroup` does with `includeClipGroups`.
+`object.ungroup` and `object.clippingMask.release` have `enabled: false` while the selection holds no group or clipping mask that they act on. They still run then: `ids` names other objects, `includeClipGroups: true` makes `object.ungroup` take clip groups apart, and a run with nothing to act on leaves the artwork as it is.
 
 Effect ids from `effect.list` / `apply_effect` / `vectorcraft://effect/{id}` (for example `warp.arc`, `blur.gaussian`, `threeD.revolve`, `adjust.hueSaturation`, `addon.path.dashes`, `addon.color.halftone`) are not command ids. Apply one with `effect.apply` or the `apply_effect` tool; do not pass an effect id to `command_run`. Path Effects keep the `addon.path.*` effect ids; the Path Tools add-on's *commands* are `addon.pathtools.*`.
 
