@@ -24446,9 +24446,11 @@ mod tests {
         };
         // The sides of the second bar lean a little.
         let leaning = polygon(&[(-0.1, 0.0), (39.9, 0.0), (40.1, 10.0), (0.1, 10.0)], Color::BLACK);
-        // Both images are 40 pt wide and 10 pt high. The step between them shows the second one, 60 pt wide.
-        let images = [image_at(10, Affine::scale_non_uniform(4.0, 1.0)), image_at(20, Affine::scale_non_uniform(2.0, 0.5))];
-        // The keys lie on each other, and the steps between the second and the third stand on the upright part.
+        // Both files are 40 pt wide and 10 pt high. The step between them shows the second one, 60 pt wide. (An image is
+        // measured by its frame, without its strokes.)
+        let files = [placed_file_at(10.0, Affine::scale_non_uniform(4.0, 1.0)), placed_file_at(20.0, Affine::scale_non_uniform(2.0, 0.5))];
+        // Each key lies on its anchor, because the spine moves that anchor to the key. The steps between the second
+        // and the third key stand on the upright part.
         let spine = [(20.0, 5.0), (120.0, 5.0), (120.0, 55.0), (120.0, 205.0)];
         let spec = BlendSpec { orientation: BlendOrientation::AlignToPath, key_anchors: vec![0, 2, 3], ..along(&spine, 1) };
         let d = crate::Document::new(100.0, 100.0);
@@ -24456,10 +24458,13 @@ mod tests {
         let frame = Affine::new([0.1, 0.0, 0.0, 1.0, 0.0, 0.0]);
         let measure = |n: &Node, visual: bool| n.bounds_in_frame(&symbols, frame, visual);
         let inner = paint_outset(Some(&symbols));
-        for (what, keys, placed) in [("paths", [bar(0.0), leaning], false), ("images", images, true)] {
-            let [a, b] = keys.map(&stroked);
-            let pair = Lerp::new(&a, &b, (None, None));
-            let rail = Rail::new(&[a.clone(), a, b].map(Arc::new), &spec).expect("the blend has a spine");
+        for (what, keys, placed) in [("paths", [bar(0.0), leaning], false), ("files", files, true)] {
+            let [first, mut last] = keys.map(&stroked);
+            let mut middle = first.clone();
+            middle.transform(Affine::translate((100.0, 50.0)), false);
+            last.transform(Affine::translate((100.0, 200.0)), false);
+            let pair = Lerp::new(&middle, &last, (None, None));
+            let rail = Rail::new(&[first, middle, last].map(Arc::new), &spec).expect("the blend has a spine");
             let curve_lengths = rail.spine.curve_lengths();
             let mut step = pair.at(0.5);
             let (_, base) = rail.spot(1, 0.5).expect("the spine has a place for the step");

@@ -3190,13 +3190,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 
     /// Unites the region and painted parts under their individual fill rules. If the union fails,
-    /// appends the contours under the region's rule, or non-zero when there is no region, and notes that the
-    /// measure is not exact ([`Self::refuse`]).
+    /// appends the contours, closed as a fill closes them, under the region's rule, or non-zero when there
+    /// is no region, and notes that the measure is not exact ([`Self::refuse`]).
     fn painted_outline(&self, art: &Node) -> Option<(BezPath, FillRule)> {
         let (region, parts) = self.region_and_parts(art)?;
         let has_region = region.is_some();
         let mut parts = parts.into_iter();
-        let (mut region, rule) = region.or_else(|| parts.next())?;
+        let (region, rule) = region.or_else(|| parts.next())?;
         if parts.as_slice().is_empty() {
             return Some((region, rule));
         }
@@ -3218,10 +3218,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
             }
         }
         self.refuse();
-        for (part, _) in parts {
-            region.extend(part.iter());
+        let mut contours = BezPath::new();
+        for (path, _) in &paths {
+            contours.extend(path.to_bezpath().iter());
         }
-        Some((region, if has_region { rule } else { FillRule::NonZero }))
+        Some((contours, if has_region { rule } else { FillRule::NonZero }))
     }
 
     /// Adds the outlines and fill rules of symbol art and of type with its bars, frame, and inline
