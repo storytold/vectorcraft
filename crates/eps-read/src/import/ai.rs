@@ -95,7 +95,6 @@ pub use paint::{MAX_STOPS as MAX_GRADIENT_STOPS, STOP_MIDPOINTS};
 #[cfg(test)]
 pub(crate) use read::LOOKS_LIMIT;
 pub use read::MAX_AI_ART_COORD;
-#[cfg(any(test, feature = "work-count"))]
 pub use read::MAX_OUTLINE_LINES;
 #[cfg(any(test, feature = "work-count"))]
 pub use read::objects_read;

@@ -228,7 +228,6 @@ pub(crate) use masks::PER_LAYER;
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
 pub(crate) use ops::LOOKS_LIMIT;
-#[cfg(any(test, feature = "work-count"))]
 pub use ops::MAX_OUTLINE_LINES;
 #[cfg(test)]
 pub(crate) use ops::array_slots;

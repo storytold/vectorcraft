@@ -157,10 +157,10 @@ pub use ai::{
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
 pub use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
-pub use ai::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
-#[cfg(any(test, feature = "work-count"))]
-pub use ai::{MAX_OUTLINE_LINES, OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
+pub use ai::{MAX_FILE_LOOK_PAIRS, MAX_OUTLINE_LINES, measure_with_strokes};
 pub use ai::{MAX_PAGE_COMPARISONS, compared_in_mask, compared_pages, page_comparisons, shown_in_masks};
+#[cfg(any(test, feature = "work-count"))]
+pub use ai::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
 pub use ai::{PathShares, bends_path, blurs_follow, image_checks, path_row_takes, stores_too_many, without_raster_effects};
 pub use ate::mojikumi as mojikumi_file;
 pub use ate::{

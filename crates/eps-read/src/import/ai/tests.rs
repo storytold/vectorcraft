@@ -32390,7 +32390,8 @@ fn an_art_brush_in_tints_and_shades_opens_with_effects_where_its_look_has_its_co
 
 /// A drawn look that holds the shadow as an image is compared with the path drawn with its shadow: the
 /// path opens with its Art brush and the shadow where the image is where the shadow falls, and keeps
-/// the look where the image is elsewhere, or the brush's colors are others than the look's.
+/// the look where the image is elsewhere, the shadow's blend mode draws otherwise than the image over
+/// colored art, or the brush's colors are others than the look's.
 #[test]
 fn an_art_brushed_path_whose_look_has_an_image_of_its_shadow_opens_where_they_match() {
     // The ribbon is 24 pt high around the line at y 40, so its shadow fills 23 to 103 across and 16
@@ -32409,17 +32410,23 @@ fn an_art_brushed_path_whose_look_has_an_image_of_its_shadow_opens_where_they_ma
     assert_ne!(linked, shaded);
     let (there, elsewhere) = (shadow_at(40.0), shadow_at(90.0));
     let clear = format!("0 0 0 0 0 Xy\n{elsewhere}0 1 0 0 0 Xy\n");
+    // Blend modes: 0 Normal, 1 Multiply, 2 Screen. The image is in Normal, which draws black as Multiply
+    // does and not as Screen does.
     let cases = [
-        ("tints", &tints, &tints_style, &there, &tinted, shadow.clone()),
-        ("tints, the shadow elsewhere", &tints, &tints_style, &elsewhere, &tinted, None),
-        ("tints, an image with an opacity of 0 elsewhere", &tints, &tints_style, &clear, &tinted, shadow.clone()),
-        ("tints and shades", &shades, &shades_style, &there, &shaded, shadow),
-        ("tints and shades, the look in tints", &shades, &shades_style, &there, &tinted, None),
-        ("tints and shades, a color of the look in a swatch", &shades, &shades_style, &there, &linked, None),
+        ("tints", &tints, &tints_style, 1, &there, &tinted, shadow.clone()),
+        ("tints, the shadow in Normal", &tints, &tints_style, 0, &there, &tinted, shadow.clone()),
+        ("tints, the shadow in Screen", &tints, &tints_style, 2, &there, &tinted, None),
+        ("tints, the shadow elsewhere", &tints, &tints_style, 1, &elsewhere, &tinted, None),
+        ("tints, an image with an opacity of 0 elsewhere", &tints, &tints_style, 2, &clear, &tinted, shadow.clone()),
+        ("tints and shades", &shades, &shades_style, 1, &there, &shaded, shadow),
+        ("tints and shades, the shadow in Screen", &shades, &shades_style, 2, &there, &shaded, None),
+        ("tints and shades, the look in tints", &shades, &shades_style, 1, &there, &tinted, None),
+        ("tints and shades, a color of the look in a swatch", &shades, &shades_style, 1, &there, &linked, None),
     ];
-    for (what, def, style, image, ribbon, want) in cases {
+    for (what, def, style, blend, image, ribbon, want) in cases {
         let look = format!("{image}{ribbon}");
-        assert_eq!(ribbon_line_effects(def, &with_effects(style, SHARP_SHADOW), &look), want, "{what}");
+        let effect = SHARP_SHADOW.replace("2 /Int (blnd)", &format!("{blend} /Int (blnd)"));
+        assert_eq!(ribbon_line_effects(def, &with_effects(style, &effect), &look), want, "{what}");
     }
 }
 

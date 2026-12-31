@@ -6654,12 +6654,13 @@ fn a_symbol_in_a_nested_tile_is_reported() {
     assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((60, 119)));
 }
 
-/// A symbol in the tile of a pattern that paints only the art of a brush is reported as written as its art,
-/// also where another brush's art draws with that brush. A stroke at 0% opacity draws no brush art.
+/// A symbol in the tile of a pattern that paints only the art of a brush is reported as written as its art.
+/// It is not where another brush's art is stroked with that brush or painted with a tile that is, as a brush
+/// draws the first as a plain stroke and leaves the second out. A stroke at 0% opacity draws no brush art.
 #[test]
 fn a_symbol_in_a_tile_of_brush_art_is_reported() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter};
-    for (brush, opacity, reported) in [("Inner", 1.0, true), ("Outer", 1.0, true), ("Inner", 0.0, false)] {
+    for (brush, opacity, reported) in [("Inner", 1.0, true), ("Outer", 1.0, false), ("Papered", 1.0, false), ("Inner", 0.0, false)] {
         let mut doc = Document::new(200.0, 100.0);
         let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
         let mut moved = shape(&mut doc, square.clone(), red(), Paint::None);
@@ -6672,10 +6673,11 @@ fn a_symbol_in_a_tile_of_brush_art_is_reported() {
             line.appearance.stroke_mut().unwrap().brush = Some(brush.into());
             line
         };
-        let (within, mut stroked) = (drawn("Inner"), drawn(brush));
+        let (within, lined, mut stroked) = (drawn("Inner"), drawn("Inner"), drawn(brush));
         stroked.appearance.stroke_mut().unwrap().opacity = opacity;
+        let papered = tiled(&mut doc, "Lined", lined);
         let stamp = |name: &str, art: Node| Brush { name: name.into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
-        vectorcraft_brush::store(&mut doc, &[stamp("Inner", inked), stamp("Outer", within)]);
+        vectorcraft_brush::store(&mut doc, &[stamp("Inner", inked), stamp("Outer", within), stamp("Papered", papered)]);
         doc.insert(doc.default_layer(), 0, stroked).unwrap();
         assert_eq!(writes_live_objects(&doc, HiddenObjects::Layer), reported, "{brush} at {opacity}");
         let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
@@ -6914,13 +6916,14 @@ fn the_group_fills_of_blend_steps_in_type_are_written() {
     assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::GROUP_PAINT_LEFT_OUT), "{:?}", out.warnings);
 }
 
-/// The patterns that only the art of a brush or of an inline graphic paints with count as shown, those in
-/// the art of a brush that another brush's art draws with too. A graphic's symbols count also when the root
-/// of its art is hidden. Nothing counts through type or a stroke that is hidden or at 0% opacity.
+/// The patterns that only the art of a brush or of an inline graphic paints with count as shown. Those in
+/// the art of a brush that only another brush's art is stroked with do not, as that stroke is drawn plain. A
+/// graphic's symbols count also when the root of its art is hidden. Nothing counts through type or a stroke
+/// that is hidden or at 0% opacity.
 #[test]
 fn art_in_brushes_and_inline_graphics_counts_as_shown() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter};
-    for case in ["shown", "hidden", "at 0% opacity"] {
+    for (case, brush) in [("shown", "Inner"), ("shown", "Outer"), ("hidden", "Inner"), ("at 0% opacity", "Inner")] {
         let mut doc = Document::new(200.0, 100.0);
         let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
         let [first, second] = [(); 2].map(|()| shape(&mut doc, square.clone(), red(), Paint::None));
@@ -6934,7 +6937,7 @@ fn art_in_brushes_and_inline_graphics_counts_as_shown() {
             line.appearance.stroke_mut().unwrap().brush = Some(brush.into());
             line
         };
-        let (within, mut stroked) = (drawn("Inner"), drawn("Outer"));
+        let (within, mut stroked) = (drawn("Inner"), drawn(brush));
         vectorcraft_brush::store(&mut doc, &[stamp("Inner", inked), stamp("Outer", within)]);
         let mut text = marked(&mut doc, "Mark");
         for n in [&mut stroked, &mut text] {
@@ -6943,10 +6946,9 @@ fn art_in_brushes_and_inline_graphics_counts_as_shown() {
         }
         let root = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(stroked), Arc::new(text)]));
         let shown = Shown::by(&doc, vec![&root], true);
-        for tile in ["Inked", "Set"] {
-            assert_eq!(shown.patterns.contains(tile), case == "shown", "{tile}, {case}");
-        }
-        assert_eq!(shown.symbols.contains("Mark"), case == "shown", "{case}");
+        assert_eq!(shown.patterns.contains("Inked"), case == "shown" && brush == "Inner", "{brush}, {case}");
+        assert_eq!(shown.patterns.contains("Set"), case == "shown", "{brush}, {case}");
+        assert_eq!(shown.symbols.contains("Mark"), case == "shown", "{brush}, {case}");
     }
 }
 

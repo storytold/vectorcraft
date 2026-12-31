@@ -736,8 +736,8 @@ struct Shown {
 
 impl Shown {
     /// Those that `roots` show in `doc`, in its type as inline graphics too. `omit`: hidden objects are left
-    /// out there. The patterns in the art of the brushes that strokes there draw with count, as their tiles
-    /// are baked. The symbols in that art do not: they are drawn as the document has them.
+    /// out there. The patterns in the art that the brushes on strokes there draw ([`brush_art`]) count, as
+    /// their tiles are baked. The symbols in that art do not: they are drawn as the document has them.
     fn by(doc: &Document, roots: Vec<&Arc<Node>>, omit: bool) -> Self {
         use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
         let (mut symbols, mut patterns) = (HashSet::<String>::new(), HashSet::<String>::new());
@@ -761,7 +761,7 @@ impl Shown {
                 }
                 let library = library.get_or_insert_with(|| vectorcraft_brush::library(doc));
                 let named = library.iter().filter(|b| brushes.contains(&b.name));
-                let art = named.flat_map(vectorcraft_brush::Brush::art).map(|n| Arc::new(n.clone())).collect();
+                let art = named.flat_map(|b| brush_art(doc, b)).map(Arc::new).collect();
                 brushes.clear();
                 add_shown(doc, art, omit, &mut in_brushes, &mut painted, &mut brushes);
             }
@@ -2071,8 +2071,7 @@ impl<'a> LiveArt<'a> {
         if doc.patterns.is_empty() {
             return live;
         }
-        let library = vectorcraft_brush::library(doc);
-        let library = by_use(&library);
+        let library: Vec<(String, Vec<Node>)> = vectorcraft_brush::library(doc).iter().map(|b| (b.name.clone(), brush_art(doc, b))).collect();
         live.find_brushes(&library, hidden, in_hidden);
         // Tiles nested deeper are written as one color.
         for _ in 0..vectorcraft_doc::pattern::MAX_TILE_DEPTH {
@@ -2087,45 +2086,24 @@ impl<'a> LiveArt<'a> {
         live
     }
 
-    /// Find the brushes of `library` ([`by_use`]) whose art holds one, with the tiles known so far. Only
-    /// brushes that draw with each other in a circle take more than one look to find.
-    fn find_brushes(&mut self, library: &[&vectorcraft_brush::Brush], hidden: HiddenObjects, in_hidden: bool) {
-        loop {
-            let before = self.brushes.len();
-            for brush in library {
-                if !self.brushes.contains(&brush.name) && brush.art().into_iter().any(|n| writes_live_object(n, hidden, in_hidden, self)) {
-                    self.brushes.insert(brush.name.clone());
-                }
-            }
-            if self.brushes.len() == before {
-                break;
-            }
-        }
+    /// Find the brushes of `library`, given by name with the art they draw ([`brush_art`]), whose art holds
+    /// one, with the tiles known so far.
+    fn find_brushes(&mut self, library: &[(String, Vec<Node>)], hidden: HiddenObjects, in_hidden: bool) {
+        let holds = |art: &[Node]| art.iter().any(|n| writes_live_object(n, hidden, in_hidden, self));
+        let found = library.iter().filter(|(_, art)| holds(art)).map(|(name, _)| name.clone()).collect();
+        self.brushes = found;
     }
 }
 
-/// The brushes of `library`, each after those that its art draws with.
-fn by_use(library: &[vectorcraft_brush::Brush]) -> Vec<&vectorcraft_brush::Brush> {
-    let named: HashMap<&str, &vectorcraft_brush::Brush> = library.iter().rev().map(|b| (b.name.as_str(), b)).collect();
-    let (mut seen, mut ordered) = (HashSet::new(), vec![]);
-    for brush in library {
-        // Each brush comes back once those it draws with are done.
-        let mut left = vec![(brush, false)];
-        while let Some((brush, done)) = left.pop() {
-            if done {
-                ordered.push(brush);
-                continue;
-            }
-            if !seen.insert(brush.name.as_str()) {
-                continue;
-            }
-            left.push((brush, true));
-            for art in brush.art() {
-                art.walk(&mut |n| left.extend(brushed_strokes(n).filter_map(|(_, name)| named.get(name)).map(|b| (*b, false))));
-            }
-        }
-    }
-    ordered
+/// The art of `brush` as a stroke of `doc` draws it: with plain strokes in place of brushed ones, and without
+/// the symbol instances and pattern paints whose own art has a brushed stroke.
+fn brush_art(doc: &Document, brush: &vectorcraft_brush::Brush) -> Vec<Node> {
+    let drawn = |art: &Node| {
+        let mut art = vectorcraft_brush::drawn_tile(doc, art)?;
+        vectorcraft_brush::colorize(&mut art, vectorcraft_brush::Colorization::None, &Paint::None);
+        Some(art)
+    };
+    brush.art().into_iter().filter_map(drawn).collect()
 }
 
 /// Does the file hold the art of a symbol instance or live object in `n`, outside other such objects?

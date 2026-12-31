@@ -1428,10 +1428,12 @@ impl<'a> Reader<'a> {
                 alike.then_some(ap)
             }
             Some(ap) if brushes_apart(object, &ap, |name| paints.brush(name), &self.brushes_kept.art) => {
+                // The pieces that the brush draws take the ids after the layer's.
+                let backdrop = [self.doc.alloc_id(), self.doc.alloc_id()];
                 let layer = self.doc.alloc_id();
                 let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
                 let left = (&mut self.brush_checks, &mut self.envelope_spent.work);
-                let alike = brushed_as_look((object, look, hidden), &ap, &paints, (ids, states), (layer, &shared), left);
+                let alike = brushed_as_look((object, look, hidden), &ap, &paints, (ids, states), ((layer, backdrop), &shared), left);
                 alike.then_some(ap)
             }
             other => other,
@@ -3443,15 +3445,17 @@ fn draws_image(n: &Node, drawn: &dyn Fn(&Node) -> bool) -> bool {
 /// `look`, its drawn look, with the pieces the brush draws ([`drawn_with_brushes`]), on a layer id no
 /// other node has? The look is `hidden` when it is on `%_` lines itself, with `ids` and `states` as
 /// [`look_alike`] takes them. Where Transforms make copies, the look has to hold each of them
-/// ([`crate::import::ai::envelope::copies_shown`]). What the effects make of the outline that the
-/// brush draws along, and what the brush draws, are taken from `left`; what other geometry effects make
-/// for the comparison, those in pattern tiles and in the look, is taken from `work`.
+/// ([`crate::import::ai::envelope::copies_shown`]). Where the look has images and `appearance` shadows,
+/// glows, feathers or blurs, both are also compared over filled areas on the ids `backdrop`, which show
+/// their blend modes ([`crate::import::ai::envelope::alike_over_backdrop`]). What the effects make of
+/// the outline that the brush draws along, and what the brush draws, are taken from `left`; what other
+/// geometry effects make for the comparison, those in pattern tiles and in the look, is taken from `work`.
 fn brushed_as_look(
     (object, look, hidden): (&Node, &Node, bool),
     appearance: &Appearance,
     paints: &StylePaints<'_>,
     (ids, states): (LookIds<'_>, LookStates<'_>),
-    (layer, shared): (NodeId, &Shared<'_>),
+    ((layer, backdrop), shared): ((NodeId, [NodeId; 2]), &Shared<'_>),
     (left, work): (&mut super::super::brush::ChecksLeft, &mut EffectWork),
 ) -> bool {
     // The look is compared opaque, so its own opacity hides none of its images.
@@ -3485,6 +3489,10 @@ fn brushed_as_look(
         && live.copies.as_ref().is_none_or(|parts| {
             let (whole, plain) = to_compare(group, &group.appearance, &look, ids, states, hidden);
             crate::import::ai::envelope::copies_shown(&whole, &plain, parts, weighed.as_ref(), layer, shared, &mut spent).is_some()
+        })
+        && (!imaged || {
+            let (whole, plain) = to_compare(group, &group.appearance, &look, ids, states, hidden);
+            crate::import::ai::envelope::alike_over_backdrop(&whole, &plain, (layer, backdrop), shared, &mut spent)
         });
     *work = spent.work;
     alike
