@@ -280,6 +280,7 @@ fn clear_explicit_ids_leaves_what_removing_each_id_leaves() {
             expected.prune(&st.doc);
             assert_eq!(st.selection, expected, "key anchor {key_anchor}, removed {removed:?}");
             assert_eq!(st.selection.guides, vec![guide]);
+            assert_eq!(ids.len(), 4);
             assert!(ids.iter().all(|id| st.doc.node(*id).is_none()));
             let doc_after = st.doc.clone();
             s.execute("edit.undo", &json!({})).unwrap();

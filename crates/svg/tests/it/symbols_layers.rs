@@ -12,7 +12,7 @@ use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, Grad
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PatternDef, Symbol};
 use vectorcraft_svg::{ExportOptions, editing, export, export_full, import};
-use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
+use vectorcraft_testkit::raster::{Image, assert_similar, perceptual_diff, render_artboard};
 
 /// The exported SVG rendered by resvg on white at 1 px/pt.
 fn resvg_render(svg: &str, w: u32, h: u32) -> Image {
@@ -47,12 +47,38 @@ fn instance(d: &mut Document, symbol: &str, xf: Affine) -> Node {
     n
 }
 
+/// A symbol whose art's root is hidden is written shown, as the canvas draws its instances: in the
+/// shared definition of a plain instance and in the art of a stained one, with hidden layers left
+/// out or kept.
+#[test]
+fn a_symbol_whose_root_is_hidden_is_written_shown() {
+    let mut d = symbol_doc(0.0, &[Affine::translate((60.0, 60.0))]);
+    let mut stained = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::translate((140.0, 60.0)) });
+    stained.appearance.set_fill(Paint::solid(Color::rgb8(220, 30, 30)));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, stained).unwrap();
+    Arc::make_mut(&mut d.symbols[0].art).visible = false;
+    let canvas = render_artboard(&d);
+    for hidden_layers in [false, true] {
+        let svg = export(&d, &ExportOptions { hidden_layers, ..Default::default() });
+        assert!(!svg.contains("display"), "{svg}");
+        let readback = resvg_render(&svg, 200, 120);
+        for x in [60, 140] {
+            let (got, want) = (readback.over_white(x, 60), canvas.over_white(x, 60));
+            assert!(want[1] < 128, "the canvas draws the instance at {x}: {want:?}");
+            for (a, b) in got.iter().zip(&want) {
+                assert!(a.abs_diff(*b) <= 2, "{x}: {got:?} vs {want:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn scaling_a_symbol_does_not_scale_its_contour_gradient_distance_in_svg() {
     let transform = Affine::translate((60.0, 60.0)) * Affine::scale(2.0);
     let mut d = symbol_doc(0.0, &[transform]);
     let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)]);
-    let settings = ContourGradient { direction: ContourDirection::Outward, distance: 12.0 };
+    let settings = ContourGradient { direction: ContourDirection::Outward, distance: 12.0, ..Default::default() };
     let paint = GradientPaint { contour: Some(settings), ..GradientPaint::new(gradient) };
     *Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
     let svg = export(&d, &ExportOptions::default());
@@ -64,13 +90,36 @@ fn scaling_a_symbol_does_not_scale_its_contour_gradient_distance_in_svg() {
     }
 }
 
+/// A pattern stays on the page when an instance enlarges the art it paints, and so does the distance
+/// of a contour gradient in its tile.
+#[test]
+fn a_contour_gradient_in_a_tile_keeps_its_distance_in_a_scaled_symbol() {
+    let mut d = symbol_doc(0.0, &[]);
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)]);
+    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0, ..Default::default() });
+    let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }));
+    *Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(paint, Paint::None, 0.0);
+    let xf = Affine::translate((60.0, 60.0)) * Affine::scale(2.0);
+    let mark = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf });
+    let page = Rect::new(0.0, 0.0, 200.0, 120.0);
+    d.patterns.push(PatternDef { tile: page, ..PatternDef::new("Tile", vec![Arc::new(mark)]) });
+    let art = Node::path(d.alloc_id(), shapes::rectangle(page), Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Filled".into(), art: Arc::new(art) });
+    instance(&mut d, "Filled", Affine::scale(2.0));
+    let svg = export(&d, &ExportOptions::default());
+    for image in [render_artboard(&d), resvg_render(&svg, 200, 120)] {
+        assert!(image.over_white(32, 60)[0] < 30, "paint reaches eight points outside the placed path");
+        assert!(image.over_white(24, 60)[0] > 245, "paint stops before sixteen points outside the placed path");
+    }
+}
+
 #[test]
 fn scaling_a_symbol_keeps_the_contour_gradient_distance_in_its_mask() {
     let mut d = Document::new(120.0, 120.0);
     let outer = shapes::rectangle(Rect::new(-20.0, -20.0, 20.0, 20.0));
     let mut art = Node::path(d.alloc_id(), outer, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
     let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::WHITE)]);
-    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0 });
+    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0, ..Default::default() });
     let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }));
     let outline = shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0));
     let shape = Node::path(d.alloc_id(), outline, Appearance::basic(paint, Paint::None, 0.0));
@@ -463,12 +512,14 @@ fn sampled_symbol_scaling_keeps_nested_override_strokes_at_their_width() {
 }
 
 #[test]
-fn sampled_inline_symbol_scaling_preserves_stroke_width() {
+fn sampled_inline_symbols_share_a_definition_with_the_stroke_scaled_by_the_type() {
     use vectorcraft_doc::{CharStyle, InlineArt, TextObject};
 
     let mut d = symbol_doc(4.0, &[]);
     let mut text = TextObject::point(craft_geom::Point::ZERO, "\u{fffc}", CharStyle::default());
-    text.runs[0].inline = Some(InlineArt { symbol: "My Mark".into(), scale: 2.0, baseline_shift: 0.0, bounds: None });
+    // The type shows the 24 pt high art at 1.5 times its size.
+    text.runs[0].style.size = 12.0;
+    text.runs[0].inline = Some(InlineArt { symbol: "My Mark".into(), scale: 3.0, baseline_shift: 0.0, bounds: None });
     let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
     d.symbols.push(Symbol { name: "Inline Holder".into(), dynamic: false, art: Arc::new(art) });
     for xf in [Affine::translate((30.0, 60.0)), Affine::translate((95.0, 75.0)) * Affine::scale(3.0)] {
@@ -477,10 +528,10 @@ fn sampled_inline_symbol_scaling_preserves_stroke_width() {
     }
     d.resolve_inline_art();
     let svg = export(&d, &ExportOptions::default());
-    // Inline graphics scale their strokes with the placement, so the scaled copy shares the
-    // sampled definition, whose inline art keeps its own weight.
+    // An instance that scales the type scales the strokes in its inline graphics too, so the scaled
+    // copy shares the sampled definition, where the 4 pt stroke is 6 pt wide.
     assert_eq!(svg.matches("xlink:href=\"#Inline_Holder-repeater\"").count(), 2, "{svg}");
-    assert_eq!(svg.matches("stroke-width=\"4\"").count(), 1, "{svg}");
+    assert_eq!(svg.matches("stroke-width=\"6\"").count(), 1, "{svg}");
 }
 
 #[test]
@@ -546,14 +597,15 @@ fn instances_are_written_with_the_first_symbol_of_their_name() {
     assert!(svg.contains("#ff0000") && !svg.contains("#0000ff"), "{svg}");
 }
 
-/// An export of 300 instances with drop shadows, among 2,000 symbols, reads the symbol list once
-/// to find their symbols.
+/// An export of 300 instances with feathers, which start at the outline of the symbol's stroked art, and
+/// drop shadows, among 2,000 symbols, reads the symbol list once to find their symbols.
 #[test]
 fn an_export_reads_the_symbol_list_once() {
     let mut d = marks("Other");
     for i in 0..300 {
         let xf = Affine::translate((f64::from(i % 20) * 10.0, f64::from(i / 20) * 8.0)) * Affine::scale(0.2);
         let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf });
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.feather".into(), params: serde_json::json!({"radius": 1}), visible: true });
         n.appearance.effects.push(vectorcraft_doc::Effect {
             id: "stylize.dropShadow".into(),
             params: serde_json::json!({"x": 1, "y": 1, "blur": 0}),
@@ -640,7 +692,9 @@ fn a_nine_slice_instance_with_a_guide_outside_its_art_is_written_as_drawn() {
     assert!(back.unknown.get(vectorcraft_doc::SYMBOL_NINE_SLICE).is_none());
     let mut boxes = vec![];
     back.walk(|n| {
-        if let NodeKind::Path { path, .. } = &n.kind {
+        if let NodeKind::Path { path, .. } = &n.kind
+            && n.appearance.has_drawn_fill()
+        {
             boxes.extend(path.bounds());
         }
     });
@@ -683,12 +737,15 @@ fn a_nine_slice_instance_past_the_object_limit_is_left_out() {
 /// objects, as on the canvas: of two instances whose art placed through the guides could hold
 /// about 9,009,000 objects each (a gradient square in all nine cells, each copy with a disabled
 /// opacity mask of 1,001,001 objects), the first is written in its nine clip groups and the
-/// second is left out. With a small mask both are written. One such instance over a square in a
-/// knockout group is written twice, as itself and in the group's knockout mask, which copies it
-/// with the count it was written with: after another such instance, it is left out of both. Of
+/// second is left out. With a small mask both are written. One such instance at half opacity over a
+/// square in a knockout group is written twice, as itself and in the group's knockout mask, which
+/// copies it with the count it was written with: after another such instance, it is left out of
+/// both. The same goes for an instance after one in an opacity mask, which the knockout mask uses again
+/// instead of copying it: with small masks, the instance beside the masked square is copied. Of
 /// two instances of a symbol "Outer" whose art holds one such instance, the first is a `<use>` of
 /// a def holding the instance's nine clip groups, and the second, which the def's art would take
 /// past the limit, is written as its own art without the instance.
+/// An omitted opacity mask still counts toward its knockout shape's symbol budget.
 #[test]
 fn nine_slice_instances_share_one_object_limit_in_an_export() {
     let doc = |mask_objects: usize, plain: &[f64], layout: &str| {
@@ -713,7 +770,27 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
         let l = d.layers[0].id;
         if layout == "knockout" {
             let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), Appearance::default());
-            let top = panel(&mut d, 60.0);
+            let mut top = panel(&mut d, 60.0);
+            // At full opacity it would be drawn over the square without a mask.
+            top.opacity = 0.5;
+            let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            d.insert(Some(l), usize::MAX, group).unwrap();
+        } else if layout == "masked" {
+            let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), Appearance::default());
+            let mut square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 20.0, 160.0, 120.0)), Appearance::default());
+            square.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(panel(&mut d, 60.0), true)));
+            let beside = panel(&mut d, 40.0);
+            let mut top = Node::group(d.alloc_id(), vec![square.into(), beside.into()]);
+            (top.opacity, top.knockout) = (0.5, vectorcraft_doc::Knockout::Off);
+            let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            d.insert(Some(l), usize::MAX, group).unwrap();
+        } else if layout == "own_mask" {
+            let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), Appearance::default());
+            let mut top = Node::group(d.alloc_id(), vec![panel(&mut d, 40.0).into()]);
+            (top.opacity, top.knockout) = (0.5, vectorcraft_doc::Knockout::Off);
+            top.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(panel(&mut d, 60.0), true)));
             let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
             group.knockout = vectorcraft_doc::Knockout::On;
             d.insert(Some(l), usize::MAX, group).unwrap();
@@ -726,17 +803,27 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
         }
         d
     };
-    let svg = export(&doc(2, &[20.0, 40.0], ""), &ExportOptions::default());
+    let limit_warning = |warnings: &[String]| warnings.iter().any(|warning| warning.contains("symbol instances") && warning.contains("object limit"));
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&doc(2, &[20.0, 40.0], ""), &ExportOptions::default());
     assert_eq!(svg.matches("<clipPath").count(), 18, "{svg}");
-    let svg = export(&doc(1_000, &[20.0, 40.0], ""), &ExportOptions::default());
+    assert!(!limit_warning(&warnings), "{warnings:?}");
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&doc(1_000, &[20.0, 40.0], ""), &ExportOptions::default());
     assert_eq!(svg.matches("<clipPath").count(), 9);
     assert_eq!(svg.matches("<use ").count(), 0);
+    assert!(limit_warning(&warnings), "{warnings:?}");
     let svg = export(&doc(1_000, &[], "knockout"), &ExportOptions::default());
     assert_eq!(svg.matches("<mask").count(), 1);
     assert_eq!(svg.matches("<clipPath").count(), 18);
     let svg = export(&doc(1_000, &[20.0], "knockout"), &ExportOptions::default());
     assert_eq!(svg.matches("<mask").count(), 1);
     assert_eq!(svg.matches("<clipPath").count(), 9);
+    for layout in ["masked", "own_mask"] {
+        for (mask_objects, clip_paths) in [(2, 27), (1_000, 9)] {
+            let svg = export(&doc(mask_objects, &[], layout), &ExportOptions::default());
+            assert_eq!(svg.matches("<mask").count(), 2, "{layout}: {mask_objects}");
+            assert_eq!(svg.matches("<clipPath").count(), clip_paths, "{layout}: {mask_objects}");
+        }
+    }
     let svg = export(&doc(2, &[], "outer"), &ExportOptions::default());
     assert_eq!(svg.matches("<use ").count(), 2, "{svg}");
     assert_eq!(svg.matches("<clipPath").count(), 9);
@@ -965,25 +1052,57 @@ fn path_data(svg: &str) -> Vec<String> {
     svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect()
 }
 
-/// The paths of the outline the canvas draws for `stroke` along `arc` placed by `xf` (its weight
-/// scaled with it), exported with `opts`. A plain placed stroke is written as its clean outline,
-/// or as its line's outline when that can't be made.
+/// An inline graphic drawn at half its natural size, which is twice its size in symbol space, is only
+/// moved from there. Its strokes and dashes are half those of an instance that is only moved, so the
+/// two do not share a definition. At the natural size of its symbol space they do.
+#[test]
+fn inline_strokes_scale_with_the_type_and_not_with_the_natural_size() {
+    use vectorcraft_doc::{CharStyle, Dash, InlineArt, SYMBOL_SIZES, TextObject};
+
+    // The art and its 4 pt stroke are 24 pt high in symbol space.
+    for (natural, widths, dashes, uses) in [(Some(40.0), vec![2.0, 4.0], 2, 1), (None, vec![4.0], 1, 2)] {
+        let mut d = symbol_doc(4.0, &[Affine::translate((150.0, 60.0))]);
+        Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap().dash =
+            Some(Dash { pattern: vec![8.0, 4.0], offset: 0.0, align_corners: false });
+        if let Some(side) = natural {
+            d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "My Mark": [side, side] }));
+        }
+        let mut text = TextObject::point(craft_geom::Point::new(30.0, 70.0), "\u{fffc}", CharStyle { size: 24.0, ..Default::default() });
+        text.runs[0].inline = Some(InlineArt::new("My Mark"));
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        d.insert(Some(d.layers[0].id), usize::MAX, text).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        let mut written = stroke_widths(&svg);
+        written.sort_by(f64::total_cmp);
+        assert_eq!(written, widths, "{natural:?}: {svg}");
+        assert_eq!(svg.matches("stroke-dasharray=").count(), dashes, "{svg}");
+        assert_eq!(svg.contains("stroke-dasharray=\"4 2\""), natural.is_some(), "{svg}");
+        assert_eq!(svg.matches("xlink:href=\"#My_Mark\"").count(), uses, "{svg}");
+        assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.005);
+    }
+}
+
+/// The `stroke-width` attributes of an SVG.
+fn stroke_widths(svg: &str) -> Vec<f64> {
+    svg.split("stroke-width=\"").skip(1).map(|s| s.split_once('"').unwrap().0.parse().unwrap()).collect()
+}
+
+/// The paths of what the canvas draws for `stroke` along `arc` placed by `xf` (its weight scaled
+/// with it), exported with `opts`: its outline, or the placed arc itself when a plain stroke draws
+/// the same.
 fn placed_stroke_paths(arc: &craft_geom::BezPath, stroke: &vectorcraft_doc::StrokeLayer, xf: Affine, opts: &ExportOptions) -> Vec<String> {
     use craft_geom::PathData;
-    use vectorcraft_effects::stroke::{OUTLINE_TOL, WrittenShape, for_writer, line_outline, written_region};
+    use vectorcraft_effects::stroke::{WrittenShape, for_writer};
 
     let mut placed_stroke = stroke.clone();
     placed_stroke.width *= xf.determinant().abs().sqrt();
     let placed = xf * arc.clone();
-    let outlines = match for_writer(&placed, FillRule::NonZero, &placed_stroke).shape {
+    let written = match for_writer(&placed, FillRule::NonZero, &placed_stroke).shape {
         WrittenShape::Fill(outlines) => outlines,
-        WrittenShape::Stroke { width } => match written_region(&PathData::from_bezpath(&placed), FillRule::NonZero, &placed_stroke) {
-            Some(region) => vec![region.to_bezpath()],
-            None => vec![line_outline(&placed, &placed_stroke, width, OUTLINE_TOL)],
-        },
+        WrittenShape::Stroke { .. } => vec![placed],
     };
     let mut expected = Document::new(400.0, 400.0);
-    for outline in outlines {
+    for outline in written {
         let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         let shape = Node::path(expected.alloc_id(), PathData::from_bezpath(&outline), ap);
         expected.insert(Some(expected.layers[0].id), usize::MAX, shape).unwrap();
@@ -1135,14 +1254,16 @@ fn stretched_inline_graphic_trims_in_placed_space() {
     let lay = layout(FontDb::global(), &doc.inline_resolved(&t));
     let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
     let stretch = Affine::translate((100.0, 120.0)) * Affine::scale_non_uniform(1.0, 0.125);
-    let xf = stretch * (t.xf * inline.xf * doc.symbol_natural_xf("Arc"));
+    let xf = stretch * (t.xf * inline.xf);
+    let in_type = 150.0 * (t.xf * inline.xf).determinant().abs().sqrt();
     let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
     doc.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
     instance(&mut doc, "Type", stretch);
 
     let opts = ExportOptions { outline_text: true, decimals: 2, ..Default::default() };
     let off = with_trim_inner_lobes(false, || export(&doc, &opts));
-    assert!(off.contains("stroke-width=\"150\"") && off.contains("xlink:href=\"#Type\""), "{off}");
+    let [width] = stroke_widths(&off)[..] else { panic!("one stroke: {off}") };
+    assert!((width - in_type).abs() < 0.01 && off.contains("xlink:href=\"#Type\""), "{in_type}: {off}");
 
     with_trim_inner_lobes(true, || {
         let arc = path.to_bezpath();
@@ -1465,6 +1586,308 @@ fn pattern_paints_in_symbols_stay_on_the_page() {
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.003);
 }
 
+/// Add patterns "1" to "`levels`" to `d`: each covers a 40 pt tile painted with the next, and the last
+/// is red at `opacity` from x = 0 to 4 in every 10.
+fn nest_patterns(d: &mut Document, levels: u32, opacity: f32) {
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    for level in 1..levels {
+        let next = Appearance::basic(pattern_paint(&(level + 1).to_string()), Paint::None, 0.0);
+        let art = Node::path(d.alloc_id(), shapes::rectangle(page), next);
+        d.patterns.push(PatternDef { tile: page, ..PatternDef::new(&level.to_string(), vec![Arc::new(art)]) });
+    }
+    let red = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0);
+    let mut stripe = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 10.0)), red);
+    stripe.opacity = opacity;
+    d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new(&levels.to_string(), vec![Arc::new(stripe)]) });
+}
+
+/// Add a square filled with pattern `name` to `d`.
+fn patterned_square(d: &mut Document, r: Rect, name: &str) {
+    let n = Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(pattern_paint(name), Paint::None, 0.0));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, n).unwrap();
+}
+
+/// The fifth pattern is written in the color and opacity of its art, as the canvas draws it, and the
+/// export says so.
+#[test]
+fn a_pattern_nested_too_deep_is_written_as_the_color_the_canvas_draws() {
+    for levels in [4, 5] {
+        let mut d = Document::new(40.0, 40.0);
+        nest_patterns(&mut d, levels, 0.5);
+        patterned_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), "1");
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+        for (name, image) in [("canvas", render_artboard(&d)), ("SVG", resvg_render(&svg, 40, 40))] {
+            let [stripe, gap] = [2, 7].map(|x| image.over_white(x, 25)[1]);
+            assert!(stripe.abs_diff(128) < 6, "{levels} levels, {name}: {stripe}");
+            let wanted = if levels == 4 { 255 } else { 128 };
+            assert!(gap.abs_diff(wanted) < 6, "{levels} levels, {name}: {gap}");
+        }
+        let warned = warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING);
+        assert_eq!(warned, levels == 5, "{levels} levels: {warnings:?}");
+    }
+}
+
+/// A pattern whose period would hold 10,000 copies of a path of 2,000 points is written in the color and
+/// opacity of its art, and the export says so. The same path inside its tile is a `<pattern>`.
+#[test]
+fn a_pattern_with_too_much_in_its_period_is_written_as_one_color() {
+    for (radius, one_color) in [(500.0, true), (4.0, false)] {
+        let mut d = Document::new(40.0, 40.0);
+        let star = shapes::star(craft_geom::Point::new(5.0, 5.0), radius, radius / 2.0, 1_000, 0.0);
+        let mut art = Node::path(d.alloc_id(), star, Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0));
+        art.opacity = 0.5;
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Star", vec![Arc::new(art)]) });
+        patterned_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), "Star");
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+        assert_eq!(svg.contains("<pattern"), !one_color, "radius {radius}");
+        assert_eq!(warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED), one_color, "radius {radius}: {warnings:?}");
+        if one_color {
+            let green = resvg_render(&svg, 40, 40).over_white(20, 20)[1];
+            assert!(green.abs_diff(128) < 6, "{green}");
+        }
+    }
+}
+
+/// A pattern written as one color, for either reason, gets the filters of a fill with that color and
+/// opacity: a Feather doesn't count the blur in the art, and an Inner Glow counts the opacity.
+#[test]
+fn a_pattern_written_as_one_color_is_filtered_as_that_color() {
+    use vectorcraft_doc::Effect;
+    let filters = |d: &Document| {
+        let svg = export(d, &ExportOptions::default());
+        assert!(!svg.contains("<pattern"), "{svg}");
+        svg.split("<filter ").skip(1).filter_map(|f| Some(f.split_once('>')?.1.split_once("</filter>")?.0.to_string())).collect::<Vec<_>>()
+    };
+    // The period of the first would hold too much, and the copies of the second aren't looked for.
+    let star = shapes::star(craft_geom::Point::new(5.0, 5.0), 500.0, 250.0, 1_000, 0.0);
+    for (case, shape) in [("star", star), ("square", shapes::rectangle(Rect::new(0.0, 0.0, 6_000.0, 6_000.0)))] {
+        for (id, primitive) in [("stylize.feather", r#"result="shape""#), ("stylize.innerGlow", r#"slope="2""#)] {
+            for on_fill in [false, true] {
+                let effect = |id: &str| Effect { id: id.into(), params: serde_json::json!({"radius": 4.0, "blur": 4.0}), visible: true };
+                let written = |patterned: bool| {
+                    let mut d = Document::new(40.0, 40.0);
+                    let mut art = Node::path(d.alloc_id(), shape.clone(), Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0));
+                    art.opacity = 0.5;
+                    art.appearance.effects.push(effect("blur.gaussian"));
+                    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+                    d.patterns.push(PatternDef { tile, ..PatternDef::new("Art", vec![Arc::new(art)]) });
+                    let paint = if patterned { pattern_paint("Art") } else { Paint::solid(Color::rgb8(255, 0, 0)) };
+                    let look = Appearance::basic(paint, Paint::None, 0.0);
+                    let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(5.0, 5.0, 35.0, 35.0)), look);
+                    let fill = n.appearance.fill_mut().unwrap();
+                    fill.opacity = if patterned { 1.0 } else { 0.5 };
+                    if on_fill {
+                        fill.effects.push(effect(id));
+                    } else {
+                        n.appearance.effects.push(effect(id));
+                    }
+                    let layer = d.layers[0].id;
+                    d.insert(Some(layer), usize::MAX, n).unwrap();
+                    filters(&d)
+                };
+                let (pattern, color) = (written(true), written(false));
+                assert_eq!(pattern, color, "{case}, {id}, on the fill {on_fill}");
+                assert_eq!(pattern.len(), 1, "{case}, {id}, on the fill {on_fill}");
+                assert!(pattern[0].contains(primitive), "{case}, {id}, on the fill {on_fill}: {}", pattern[0]);
+            }
+        }
+    }
+}
+
+/// An Inner Glow over tiles that hold a pattern written as one see-through color makes their alpha full.
+#[test]
+fn an_inner_glow_sees_the_opacity_of_one_color_inside_other_tiles() {
+    use vectorcraft_doc::Effect;
+    for (opacity, full) in [(0.5, true), (1.0, false)] {
+        let mut d = Document::new(40.0, 40.0);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let area = shapes::rectangle(Rect::new(0.0, 0.0, 6_000.0, 6_000.0));
+        let mut wide = Node::path(d.alloc_id(), area, Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0));
+        wide.opacity = opacity;
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Wide", vec![Arc::new(wide)]) });
+        let holder = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(pattern_paint("Wide"), Paint::None, 0.0));
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Outer", vec![Arc::new(holder)]) });
+        let look = Appearance::basic(pattern_paint("Outer"), Paint::None, 0.0);
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(5.0, 5.0, 35.0, 35.0)), look);
+        n.appearance.effects.push(Effect { id: "stylize.innerGlow".into(), params: serde_json::json!({"blur": 4.0}), visible: true });
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.matches("<pattern ").count(), 1, "{svg}");
+        assert_eq!(svg.matches(r#"slope="255""#).count(), usize::from(full), "{opacity}: {svg}");
+    }
+}
+
+/// A pattern whose art crosses too many tiles to look for the copies in its period is one color with a
+/// warning. Hidden art gives the warning alone, where the file would keep it, and a pattern flattened to a
+/// line paints nothing.
+#[test]
+fn a_refused_period_walk_warns_for_visible_or_exported_hidden_art() {
+    let warning = "pattern fills with more tiles than a fill places are written as one color";
+    for (visible, hidden_layers, xf, color, patterned, warnings_expected) in [
+        (true, false, Affine::IDENTITY, [255, 0, 0], 0, vec![warning]),
+        (true, false, Affine::scale_non_uniform(0.0, 1.0), [255; 3], 0, vec![]),
+        (false, false, Affine::IDENTITY, [255; 3], 0, vec![]),
+        (false, true, Affine::IDENTITY, [255; 3], 0, vec![warning]),
+    ] {
+        let mut d = Document::new(40.0, 40.0);
+        let mut art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 6_000.0, 6_000.0)),
+            Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0),
+        );
+        art.visible = visible;
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Wide", vec![Arc::new(art)]) });
+        let fill = Paint::Pattern { pattern: "Wide".into(), xf };
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::basic(fill, Paint::None, 0.0));
+        d.insert(d.default_layer(), usize::MAX, square).unwrap();
+        let opts = ExportOptions { hidden_layers, ..ExportOptions::default() };
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &opts);
+        assert_eq!(warnings, warnings_expected, "{visible}, {hidden_layers}, {xf:?}");
+        assert_eq!(svg.matches("<pattern ").count(), patterned, "{svg}");
+        assert_eq!(resvg_render(&svg, 40, 40).over_white(20, 20), color, "{svg}");
+    }
+}
+
+/// Characters filled with a pattern nested too deep take its color's opacity, and the opaque ones
+/// after them in the same line don't.
+#[test]
+fn the_opacity_of_a_pattern_nested_too_deep_stays_on_its_characters() {
+    let mut d = Document::new(40.0, 40.0);
+    nest_patterns(&mut d, 5, 0.5);
+    let plain = vectorcraft_doc::CharStyle::default();
+    let patterned = vectorcraft_doc::CharStyle { fill: pattern_paint("5"), ..plain.clone() };
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(5.0, 30.0), "", plain.clone());
+    text.runs = vec![vectorcraft_doc::TextRun::new("A", patterned), vectorcraft_doc::TextRun::new("B", plain)];
+    d.patterns[3].art = vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text))))];
+    patterned_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), "1");
+    let svg = export(&d, &ExportOptions::default());
+    let (start, end) = (svg.find("<text").expect("live text"), svg.find("</text>").expect("live text"));
+    let (first, second) = svg[start..end].split_once('B').map(|(before, _)| before).and_then(|t| t.split_once('A')).expect("both runs");
+    assert!(first.contains("fill-opacity=\"0.5\""), "{svg}");
+    assert!(second.contains("fill-opacity=\"1\""), "{svg}");
+}
+
+/// A definition of a pattern, and of a symbol painted with one, is used where the patterns in it are
+/// drawn alike: "1" nests four deep on the page, and in the tiles of "Outer" its last pattern is one
+/// color, whichever of the two comes first in the file.
+#[test]
+fn a_definition_serves_only_where_its_patterns_nest_alike() {
+    for symbol in [false, true] {
+        for outer_first in [false, true] {
+            let mut d = Document::new(40.0, 40.0);
+            nest_patterns(&mut d, 4, 1.0);
+            let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+            let mut art = Node::path(d.alloc_id(), shapes::rectangle(page), Appearance::basic(pattern_paint("1"), Paint::None, 0.0));
+            if symbol {
+                d.symbols.push(Symbol { dynamic: false, name: "Sheet".into(), art: Arc::new(art) });
+                art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: Affine::IDENTITY });
+            }
+            d.patterns.push(PatternDef { tile: page, ..PatternDef::new("Outer", vec![Arc::new(art)]) });
+            // "Outer" covers the right half, and "1" shows in the left half, written after or before it.
+            let (left, right) = (Rect::new(0.0, 0.0, 20.0, 40.0), Rect::new(20.0, 0.0, 40.0, 40.0));
+            let layer = d.layers[0].id;
+            if outer_first {
+                patterned_square(&mut d, right, "Outer");
+                if symbol {
+                    let mut group = vec![Node::path(d.alloc_id(), shapes::rectangle(left), Appearance::default())];
+                    group.push(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: Affine::IDENTITY }));
+                    if let NodeKind::Path { clipping, .. } = &mut group[0].kind {
+                        *clipping = true;
+                    }
+                    let children = group.into_iter().map(Arc::new).collect();
+                    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+                    d.insert(Some(layer), usize::MAX, clipped).unwrap();
+                } else {
+                    patterned_square(&mut d, left, "1");
+                }
+            } else {
+                if symbol {
+                    instance(&mut d, "Sheet", Affine::IDENTITY);
+                } else {
+                    patterned_square(&mut d, page, "1");
+                }
+                patterned_square(&mut d, right, "Outer");
+            }
+            let svg = export(&d, &ExportOptions::default());
+            for (name, image) in [("canvas", render_artboard(&d)), ("SVG", resvg_render(&svg, 40, 40))] {
+                let row = [2, 7, 22, 27].map(|x| image.over_white(x, 25)[1] < 128);
+                assert_eq!(row, [true, false, true, true], "symbol: {symbol}, outer first: {outer_first}, {name}");
+            }
+        }
+    }
+}
+
+/// Instances on the page share a definition of their own when the first one is in a pattern's tile,
+/// where the patterns of the symbol's brush art nest too deep.
+#[test]
+fn a_symbol_first_drawn_in_a_tile_has_a_definition_for_the_page_too() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let mut d = Document::new(40.0, 40.0);
+    nest_patterns(&mut d, 4, 1.0);
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let stamp = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(pattern_paint("1"), Paint::None, 0.0));
+    let scatter = Scatter { art: stamp, ..Default::default() };
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(scatter) }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Stamp".into());
+    let line = shapes::line(craft_geom::Point::new(10.0, 10.0), craft_geom::Point::new(20.0, 10.0));
+    let art = Node::path(d.alloc_id(), line, look);
+    d.symbols.push(Symbol { dynamic: false, name: "Stamped".into(), art: Arc::new(art) });
+    let placed = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamped".into(), xf: Affine::IDENTITY });
+    d.patterns.push(PatternDef { tile: page, ..PatternDef::new("Outer", vec![Arc::new(placed)]) });
+    patterned_square(&mut d, page, "Outer");
+    instance(&mut d, "Stamped", Affine::IDENTITY);
+    instance(&mut d, "Stamped", Affine::translate((0.0, 20.0)));
+    let svg = export(&d, &ExportOptions::default());
+    let (_, body) = svg.rsplit_once("</defs>").expect("definitions");
+    assert_eq!((svg.matches("<symbol ").count(), body.matches("<use ").count()), (2, 2), "{svg}");
+}
+
+/// A pattern stays on the page while an instance places the art it paints, and with it what stays
+/// put in the art of an instance in its tile: a pattern paint and an unlinked opacity mask.
+#[test]
+fn an_instance_in_a_tile_keeps_its_pattern_and_unlinked_mask_in_place() {
+    let page = Rect::new(0.0, 0.0, 200.0, 120.0);
+    let solid = |color| Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+    let mut differ = Vec::new();
+    for masked in [false, true] {
+        for (placed, xf) in [("moved", Affine::translate((15.0, 8.0))), ("squeezed", Affine::scale_non_uniform(0.5, 1.0))] {
+            let mut d = Document::new(200.0, 120.0);
+            let stripe = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 15.0, 120.0)), solid(Color::BLACK));
+            let tile = Rect::new(0.0, 0.0, 30.0, 120.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new("Stripes", vec![Arc::new(stripe)]) });
+            let paint = if masked { Paint::solid(Color::BLACK) } else { pattern_paint("Stripes") };
+            let mark = shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 60.0));
+            let mut mark = Node::path(d.alloc_id(), mark, Appearance::basic(paint, Paint::None, 0.0));
+            if masked {
+                let shape = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 40.0, 110.0, 80.0)), solid(Color::WHITE));
+                let mut mask = vectorcraft_doc::OpacityMask::new(shape, true);
+                mask.linked = false;
+                mark.extras_mut().mask = Some(Box::new(mask));
+            }
+            d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+            let mark = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((30.0, 30.0)) };
+            let mark = Node::new(d.alloc_id(), mark);
+            d.patterns.push(PatternDef { tile: page + craft_geom::Vec2::new(10.0, 5.0), ..PatternDef::new("Marks", vec![Arc::new(mark)]) });
+            let filled = Appearance::basic(pattern_paint("Marks"), Paint::None, 0.0);
+            let filled = Node::path(d.alloc_id(), shapes::rectangle(page), filled);
+            d.symbols.push(Symbol { dynamic: false, name: "Filled".into(), art: Arc::new(filled) });
+            instance(&mut d, "Filled", xf);
+            let svg = export(&d, &ExportOptions::default());
+            let canvas = render_artboard(&d);
+            assert!(canvas.ink() > 500, "masked {masked}, {placed}: the canvas draws the tile");
+            let unlike = perceptual_diff(&canvas, &resvg_render(&svg, 200, 120), 24.0).bad_pixels;
+            if unlike > canvas.ink() / 50 {
+                differ.push(format!("masked {masked}, {placed}: {unlike} pixels differ"));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{differ:#?}");
+}
+
 /// A page-pinned pattern trims its tile strokes in the same space inside and outside a scaled symbol.
 #[test]
 fn pattern_tiles_trim_in_their_own_space() {
@@ -1513,7 +1936,7 @@ fn a_pattern_used_by_stretched_outlined_type_keeps_text_space_precision() {
     let mut def = PatternDef::new("Checks", vec![Arc::new(art)]);
     def.tile = tile;
     d.patterns.push(def);
-    let paint = Paint::Pattern { pattern: "Checks".into(), xf: Affine::scale_non_uniform(0.0004, 1.0) };
+    let paint = Paint::Pattern { pattern: "Checks".into(), xf: Affine::translate((0.0004, 0.0)) * Affine::scale_non_uniform(0.0004, 1.0) };
     let path = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint.clone(), Paint::None, 0.0));
     let style = CharStyle { size: 0.014, fill: Paint::None, stroke: paint, stroke_width: 0.001, ..Default::default() };
     let mut text = TextObject::point(craft_geom::Point::new(0.06, 0.08), "H", style);
@@ -1525,7 +1948,7 @@ fn a_pattern_used_by_stretched_outlined_type_keeps_text_space_precision() {
 
     let svg = export(&d, &ExportOptions { outline_text: true, ..Default::default() });
     assert_eq!(svg.matches("<pattern ").count(), 2, "{svg}");
-    assert!(svg.contains("patternTransform=\"matrix(0.0004 0 0 1 0 0)\""), "{svg}");
+    assert!(svg.contains("patternTransform=\"matrix(0.0004 0 0 1 0.0004 0)\""), "{svg}");
 }
 
 /// `d` with every top-level instance replaced by its art moved as the instance moves it.
@@ -1584,7 +2007,9 @@ fn a_mask_in_a_scaled_instance_covers_the_strokes_at_their_weight() {
     // The stroke runs 10 either side of the 20 × 20 square's edge at (50, 50).
     for (x, y) in [(43, 60), (77, 60), (60, 43), (60, 77)] {
         let (c, w) = (canvas.over_white(x, y), written.over_white(x, y));
+        // test-lint: allow all-unguarded c is [u8; 3]
         assert!(c.iter().all(|v| *v < 60), "the stroke shows on the canvas at {x},{y}: {c:?}");
+        // test-lint: allow all-unguarded c and w are [u8; 3]
         assert!(c.iter().zip(w).all(|(a, b)| (*a as i32 - b as i32).abs() <= 8), "at {x},{y}: canvas {c:?}, svg {w:?}\n{svg}");
     }
 }
@@ -1838,6 +2263,647 @@ fn top_level_groups_become_named_layers() {
     // Art beside the groups puts everything in one layer, as before.
     let loose = EXPORTED_LAYERS.replace("</svg>", "<rect x=\"1\" y=\"1\" width=\"2\" height=\"2\"/></svg>");
     assert_eq!(import(&loose).unwrap().layers.iter().map(|l| l.name.as_deref()).collect::<Vec<_>>(), [Some("Layer 1")]);
+}
+
+/// An SVG of `body` with a triangle beside it, so that no group in it is a layer.
+fn beside_art(body: &str) -> String {
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">{body}<path d="M90 90H95V95Z"/></svg>"#)
+}
+
+/// The hidden objects of `outline`, and the outline as if they were shown.
+fn split_hidden(outline: &[String]) -> (Vec<String>, Vec<String>) {
+    let hidden = outline.iter().filter_map(|l| l.strip_suffix(" (hidden)")).map(|l| l.trim().to_string()).collect();
+    (hidden, outline.iter().map(|l| l.replace(" (hidden)", "")).collect())
+}
+
+/// Hidden art in a nested `<svg>`, a hidden nested `<svg>` and a hidden `<switch>` import as the same art
+/// does when it is shown, hidden: at the same place, with the clip of the `<svg>`'s viewport and the one
+/// child the `<switch>` chooses.
+#[test]
+fn hidden_nested_svgs_and_switches_import_hidden() {
+    const ART: &str = r##"<rect width="10" height="10" fill="#f00"/><circle cx="5" cy="5" r="2"/>"##;
+    let viewport = r#"x="20" y="10" width="40" height="20" viewBox="0 0 10 10" preserveAspectRatio="xMinYMin meet""#;
+    let chosen = format!(
+        r#"<g requiredExtensions="urn:example:none"><path d="M1 1H9V9Z"/></g><g id="b" transform="translate(20 10) scale(2)">{ART}</g><path d="M0 0H9V9Z"/>"#
+    );
+    let nested_switch = r#"<switch><path d="M0 0H9V9Z" systemLanguage="ja"/>SVG<path d="M0 0H9V9Z"/></switch>"#;
+    let in_switch = |more: &str| nested_switch.replace("SVG", &format!(r#"<svg {viewport} systemLanguage="en" {more}>{ART}</svg>"#));
+    let off = r#"display="none""#;
+    for (what, shown, hidden, hides) in [
+        (
+            "a group in a nested svg",
+            format!(r#"<svg {viewport}><g id="a">{ART}</g></svg>"#),
+            format!(r#"<svg {viewport}><g id="a" {off}>{ART}</g></svg>"#),
+            "Group a",
+        ),
+        ("a nested svg", format!("<svg {viewport}>{ART}</svg>"), format!("<svg {viewport} {off}>{ART}</svg>"), "Clip Group -"),
+        (
+            "a nested svg that doesn't clip",
+            format!(r#"<svg {viewport} overflow="visible">{ART}</svg>"#),
+            format!(r#"<svg {viewport} overflow="visible" style="display:none">{ART}</svg>"#),
+            "Group -",
+        ),
+        (
+            "a nested svg with an id",
+            format!(r#"<svg id="n" {viewport}>{ART}</svg>"#),
+            format!(r#"<svg id="n" {viewport} {off}>{ART}</svg>"#),
+            "Clip Group n",
+        ),
+        ("a nested svg a switch chooses", in_switch(""), in_switch(off), "Clip Group -"),
+        ("a switch", format!("<switch>{chosen}</switch>"), format!("<switch {off}>{chosen}</switch>"), "Group b"),
+        (
+            "a switch hidden by a rule",
+            format!("<switch>{chosen}</switch>"),
+            format!(r#"<style>.off{{display:none}}</style><switch class="off">{chosen}</switch>"#),
+            "Group b",
+        ),
+    ] {
+        let [shown, hidden] = [shown, hidden].map(|body| import(&beside_art(&body)).unwrap());
+        let (hidden_objects, otherwise) = split_hidden(&outline(&hidden));
+        assert_eq!(hidden_objects, [hides], "{what}");
+        let as_shown = outline(&shown);
+        assert_eq!(otherwise, as_shown, "{what}");
+        for d in [&shown, &hidden] {
+            let mut reds = vec![];
+            d.walk(|n| {
+                if n.path_data().is_some() && n.appearance.fill().is_some_and(|f| f.paint == Paint::solid(Color::rgb(1.0, 0.0, 0.0))) {
+                    reds.push(n.geometric_bounds().unwrap());
+                }
+            });
+            assert_eq!(reds, [Rect::new(20.0, 10.0, 40.0, 30.0)], "{what}");
+        }
+    }
+}
+
+/// Hidden `<svg>`s in one another are each hidden, and prefixes and namespaces may differ between them.
+#[test]
+fn hidden_svgs_in_a_hidden_svg_are_hidden_themselves() {
+    let two = r#"<rect width="9" height="9"/><rect x="20" width="9" height="9"/>"#;
+    let expected = ["Layer Layer 1", "  Group - (hidden)", "    Path", "    Path", "    Group - (hidden)", "      Path", "      Path", "  Path"];
+    let body = format!(r#"<svg display="none">{two}<svg display="none">{two}</svg></svg>"#);
+    let plain = beside_art(&body);
+    let prefixed = format!(
+        r#"<s:svg xmlns:s="http://www.w3.org/2000/svg" width="200" height="100">{}<s:path d="M90 90H95V95Z"/></s:svg>"#,
+        body.replacen("<svg", r#"<svg xmlns="http://www.w3.org/2000/svg""#, 1)
+    );
+    for svg in [plain, prefixed] {
+        assert_eq!(outline(&import(&svg).unwrap()), expected, "{svg}");
+    }
+}
+
+/// Hidden `<svg>`s written with nothing between them are hidden side by side, not in one another.
+#[test]
+fn hidden_svgs_side_by_side_stay_apart() {
+    let hidden = r#"<svg display="none"><rect width="9" height="9"/><rect x="20" width="9" height="9"/></svg>"#;
+    let group = ["  Group - (hidden)", "    Path", "    Path"];
+    let expected = [&["Layer Layer 1"][..], &group, &group, &["  Path"]].concat();
+    assert_eq!(outline(&import(&beside_art(&hidden.repeat(2))).unwrap()), expected);
+}
+
+/// A hidden object alone in a hidden group, `<svg>` or `<switch>` stays hidden by itself: showing the group
+/// doesn't show it. A shown one is the hidden object itself.
+#[test]
+fn a_hidden_object_alone_in_hidden_art_stays_in_a_group() {
+    for tag in ["g", "svg", "switch"] {
+        let of = |more: &str| {
+            let body = format!(r#"<{tag} display="none"><rect width="9" height="9" {more}/></{tag}>"#);
+            outline(&import(&beside_art(&body)).unwrap())
+        };
+        assert_eq!(of(r#"display="none""#), ["Layer Layer 1", "  Group - (hidden)", "    Path (hidden)", "  Path"], "{tag}");
+        assert_eq!(of(""), ["Layer Layer 1", "  Path (hidden)", "  Path"], "{tag}");
+    }
+}
+
+/// Art that `!important` hides, in the `style` of an element or in a rule, imports hidden like other hidden art.
+#[test]
+fn art_hidden_with_important_imports_hidden() {
+    for tag in ["g", "svg", "switch"] {
+        let rule = format!("<style>svg>{tag}{{display:none!important}}</style>");
+        for (sheet, own) in
+            [("", r#"style="display:none!important""#), (rule.as_str(), ""), (rule.as_str(), r#"style="fill:#f00;display:none !important""#)]
+        {
+            let body = format!(r#"{sheet}<{tag} {own}><rect width="9" height="9"/></{tag}>"#);
+            let expected = ["Layer Layer 1", "  Path (hidden)", "  Path"];
+            assert_eq!(outline(&import(&beside_art(&body)).unwrap()), expected, "{tag} {sheet} {own}");
+        }
+    }
+}
+
+/// Art hidden by an attribute and an important first-child rule still imports hidden.
+#[test]
+fn hidden_art_that_a_first_child_rule_hides_too_imports_hidden() {
+    let sheet = "<style>g:first-child{display:none!important}</style>";
+    let body = format!(r#"{sheet}<g><g display="none"><rect width="9" height="9"/></g><circle cx="50" cy="50" r="5"/></g>"#);
+    let expected = ["Layer Layer 1", "  Group -", "    Path (hidden)", "    Path", "  Path"];
+    assert_eq!(outline(&import(&beside_art(&body)).unwrap()), expected);
+}
+
+/// The opacities of the objects of `d`, each group before what it holds.
+fn opacities(d: &Document) -> Vec<f32> {
+    let mut opacities = vec![];
+    d.walk(|n| opacities.push(n.opacity));
+    opacities
+}
+
+/// What a hidden nested `<svg>` or `<switch>` takes from its parent by `inherit` is what it takes when it is
+/// shown, also when the `inherit` is `!important`.
+#[test]
+fn hidden_nested_art_inherits_from_its_parent() {
+    for tag in ["svg", "switch"] {
+        for inherit in [r#"opacity="inherit""#, r#"style="opacity:inherit!important""#] {
+            for hidden in ["", r#"display="none""#] {
+                let art = format!(r#"<{tag} {inherit} {hidden}><rect width="9" height="9"/></{tag}>"#);
+                let d = import(&beside_art(&format!(r#"<g opacity="0.5"><path d="M50 50H60V60Z"/>{art}</g>"#))).unwrap();
+                // The layer, the group and its two objects, and the art beside them.
+                assert_eq!(opacities(&d), [1.0, 0.5, 1.0, 0.5, 1.0], "{art}");
+            }
+        }
+    }
+}
+
+/// Art in a hidden nested `<svg>` keeps the opacity it sets over an `inherit` of its own.
+#[test]
+fn art_in_a_hidden_nested_svg_sets_its_own_opacity() {
+    for hidden in ["", r#"display="none""#] {
+        let group = r#"<g opacity="inherit" style="opacity:1"><rect width="9" height="9"/><rect x="20" width="9" height="9"/></g>"#;
+        let art = format!(r#"<svg style="opacity:inherit!important" {hidden}>{group}</svg>"#);
+        let d = import(&beside_art(&format!(r#"<g opacity="0.5"><path d="M50 50H60V60Z"/>{art}</g>"#))).unwrap();
+        // The layer, the group and its path, the `<svg>` with its two paths, and the art beside them.
+        assert_eq!(opacities(&d), [1.0, 0.5, 1.0, 0.5, 1.0, 1.0, 1.0], "{art}");
+    }
+}
+
+/// A first-child rule wins over the `inherit` of a hidden nested `<svg>` as it does over that of a shown one.
+#[test]
+fn a_first_child_rule_wins_over_what_a_hidden_nested_svg_inherits() {
+    for value in ["0.25", "0.25!important"] {
+        for hidden in ["", r#"display="none""#] {
+            let art = format!(r#"<g opacity="0.5"><svg opacity="inherit" {hidden}><rect width="9" height="9"/></svg><path d="M50 50H60V60Z"/></g>"#);
+            let d = import(&beside_art(&format!("<style>g>svg:first-child{{opacity:{value}}}</style>{art}"))).unwrap();
+            assert_eq!(opacities(&d), [1.0, 0.5, 0.25, 1.0, 1.0], "{value}: {art}");
+        }
+    }
+}
+
+/// A first-child rule can hide an object even when the element has no display attribute.
+#[test]
+fn art_hidden_only_by_a_first_child_rule_imports_hidden() {
+    for tag in ["g", "svg", "switch"] {
+        for value in ["none", "none!important"] {
+            let art = format!(r#"<g><{tag}><rect width="9" height="9"/></{tag}><path d="M50 50H60V60Z"/></g>"#);
+            let body = format!("<style>g>{tag}:first-child{{display:{value}}}</style>{art}");
+            let expected = ["Layer Layer 1", "  Group -", "    Path (hidden)", "    Path", "  Path"];
+            assert_eq!(outline(&import(&beside_art(&body)).unwrap()), expected, "{tag} {value}");
+        }
+    }
+}
+
+/// A first-child rule can show an object with a display attribute that hides it.
+#[test]
+fn art_shown_by_an_important_first_child_rule_imports_shown() {
+    for tag in ["g", "svg"] {
+        let art = format!(r#"<g><{tag} display="none"><rect width="9" height="9"/></{tag}><path d="M50 50H60V60Z"/></g>"#);
+        let body = format!("<style>g>{tag}:first-child{{display:inline!important}}</style>{art}");
+        let expected = ["Layer Layer 1", "  Group -", "    Path", "    Path", "  Path"];
+        assert_eq!(outline(&import(&beside_art(&body)).unwrap()), expected, "{tag}");
+    }
+}
+
+/// A first-child rule after an XML comment in a `<style>` applies to nothing, so it shows no hidden art.
+#[test]
+fn art_stays_hidden_when_a_first_child_rule_follows_a_style_comment() {
+    let body = concat!(
+        "<style>circle{fill:red}<!-- -->g:first-child{display:inline}</style>",
+        r#"<g><g display="none"><rect width="9" height="9"/></g><path d="M50 50H60V60Z"/></g>"#,
+    );
+    let expected = ["Layer Layer 1", "  Group -", "    Path (hidden)", "    Path", "  Path"];
+    assert_eq!(outline(&import(&beside_art(body)).unwrap()), expected);
+}
+
+/// A first-child rule outside the inheritance chain leaves the opacity inherited from the parent intact.
+#[test]
+fn an_unrelated_first_child_rule_preserves_inherited_opacity() {
+    for tag in ["svg", "switch"] {
+        for hidden in ["", r#"display="none""#] {
+            let art =
+                format!(r#"<g opacity="0.5"><path d="M50 50H60V60Z"/><{tag} opacity="inherit" {hidden}><rect width="9" height="9"/></{tag}></g>"#);
+            let d = import(&beside_art(&format!("<style>rect.unrelated:first-child{{opacity:.25}}</style>{art}"))).unwrap();
+            assert_eq!(opacities(&d), [1.0, 0.5, 1.0, 0.5, 1.0], "{art}");
+        }
+    }
+}
+
+/// The values that hidden nested `<svg>`s take from their parents by `inherit` are written up to 1 MiB in
+/// all, as they are written: a quote takes six bytes. An `<svg>` past that is left out with a warning.
+#[test]
+fn hidden_svgs_that_inherit_too_much_are_left_out_with_a_warning() {
+    let hidden = r#"<svg display="none" opacity="inherit"><rect width="9" height="9"/></svg>"#.repeat(600);
+    // Each value with the bytes it is written in.
+    for (opacity, written) in [(format!("0.5{}", "0".repeat(1997)), 2000), ("'".repeat(400), 2400)] {
+        let (d, w) = vectorcraft_svg::import_with_report(&beside_art(&format!(r#"<g opacity="{opacity}">{hidden}</g>"#))).unwrap();
+        assert_eq!(w, ["hidden art was left out: the styles it inherits are too long"], "{written}");
+        assert_eq!(outline(&d).iter().filter(|l| l.ends_with(" (hidden)")).count(), (1 << 20) / written);
+    }
+}
+
+/// A hidden nested `<svg>` takes the clip path, mask, filter and overflow of its parent by `inherit` as a
+/// shown one does: from an attribute, a `style` or a rule, `!important` or not.
+#[test]
+fn a_hidden_nested_svg_inherits_the_look_of_its_parent() {
+    let defs = r##"<clipPath id="c"><rect width="90" height="90"/></clipPath><mask id="m"><rect width="90" height="90" fill="#fff"/></mask><filter id="f"><feGaussianBlur stdDeviation="2"/></filter>"##;
+    // Each with the value it has in a `<g>` that sets none.
+    let links = [("clip-path", "url(#c)", "none"), ("mask", "url(#m)", "none"), ("filter", "url(#f)", "none")];
+    for (name, value, initial) in links.into_iter().chain([("overflow", "hidden", "visible")]) {
+        let looks = |sheet: &str, own: &str| {
+            let art = format!(r#"<svg x="5" width="40" height="40" {own}><rect width="9" height="9"/><rect x="20" width="9" height="9"/></svg>"#);
+            let body = format!(r#"<style>{sheet}</style><defs>{defs}</defs><g {name}="{value}"><path d="M50 50H60V60Z"/>{art}</g>"#);
+            let mut looks = vec![];
+            import(&beside_art(&body)).unwrap().walk(|n| looks.push((n.kind_label(), n.extras().mask.is_some(), n.appearance.effects.len())));
+            looks
+        };
+        let without = looks("", &format!(r#"{name}="{initial}""#));
+        for (sheet, own) in [
+            (String::new(), format!(r#"{name}="inherit""#)),
+            (String::new(), format!(r#"style="{name}:inherit!important""#)),
+            (format!("g>svg{{{name}:inherit!important}}"), String::new()),
+        ] {
+            let shown = looks(&sheet, &own);
+            assert_ne!(shown, without, "{name}: {sheet} {own}");
+            assert_eq!(looks(&sheet, &format!(r#"{own} display="none""#)), shown, "{name}: {sheet} {own}");
+        }
+    }
+}
+
+/// A warning about a hidden text without an id doesn't name it by the id that import makes up for it.
+#[test]
+fn a_warning_about_hidden_text_names_no_made_up_id() {
+    let text = r##"<text display="none" x="10" y="45" font-size="36" fill="#fc0" stroke="#000" stroke-width="8" paint-order="stroke">A<tspan stroke-width="2">b</tspan></text>"##;
+    let (_, mut warnings) = vectorcraft_svg::import_with_report(&beside_art(text)).unwrap();
+    warnings.retain(|w| w.starts_with("paint-order"));
+    assert_eq!(warnings, ["paint-order on a text ignored: its characters' strokes differ"]);
+}
+
+/// A hidden `<svg>` of another namespace is no art: a `<switch>` passes it over.
+#[test]
+fn a_hidden_svg_of_another_namespace_is_not_imported() {
+    let other = r#"<e:svg xmlns:e="urn:example" display="none"><e:rect width="9" height="9"/><rect width="9" height="9"/></e:svg>"#;
+    let body = format!(r#"<switch>{other}<circle cx="9" cy="9" r="5"/></switch>"#);
+    assert_eq!(outline(&import(&beside_art(&body)).unwrap()), ["Layer Layer 1", "  Path", "  Path"]);
+}
+
+/// Hidden flowed text (`<flowRoot>`) imports hidden, by itself and in a hidden nested `<svg>`.
+#[test]
+fn hidden_flowed_text_imports_hidden() {
+    let flow =
+        |more: &str| format!(r#"<flowRoot {more}><flowRegion><rect width="80" height="40"/></flowRegion><flowPara>Flowed</flowPara></flowRoot>"#);
+    for body in [flow(r#"display="none""#), format!(r#"<svg display="none">{}</svg>"#, flow(""))] {
+        let d = import(&beside_art(&body)).unwrap();
+        let mut texts = vec![];
+        for n in d.layers[0].children().unwrap() {
+            if let NodeKind::Text(t) = &n.kind {
+                texts.push((t.plain_text(), n.visible));
+            }
+        }
+        assert_eq!(texts, [("Flowed".to_string(), false)], "{body}");
+    }
+}
+
+/// Where the style sheet can't move into the elements, as with text or art from an XML entity, with too
+/// many rules for the elements or with rules after an XML comment, which usvg doesn't read, a hidden nested
+/// `<svg>` is left out with a warning, and the visible art keeps its look.
+#[test]
+fn a_hidden_nested_svg_is_left_out_where_the_style_sheet_cannot_move() {
+    let hidden = r#"<svg display="none"><circle cx="9" cy="9" r="5"/></svg><rect width="9" height="9"/>"#;
+    let red = "svg+rect{fill:#f00}";
+    let entity = beside_art(&format!("<style>{red}</style>{hidden}&dot;"));
+    let entity = format!(r#"<!DOCTYPE svg [<!ENTITY dot "<path d='M50 50H60V60Z'/>">]>{entity}"#);
+    let rules = beside_art(&format!("<style>{red}{}</style>{hidden}{}", "line{fill:#00f}".repeat(1000), "<g/>".repeat(1000)));
+    // Only the rule before the comment applies.
+    let split = beside_art(&format!("<style>rect{{fill:#f00}}<!-- -->rect{{fill:#00f}}</style>{hidden}"));
+    for (what, svg, paths) in [("an entity", entity, 3), ("many rules", rules, 2), ("a comment", split, 2)] {
+        let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+        assert_eq!(w, ["hidden art was left out: the style sheet can't be kept when it is shown"], "{what}");
+        let mut fills = vec![];
+        d.walk(|n| fills.extend(n.path_data().and(n.appearance.fill()).map(|f| f.paint.clone())));
+        assert_eq!((fills.len(), &fills[0]), (paths, &Paint::solid(Color::rgb(1.0, 0.0, 0.0))), "{what}");
+    }
+}
+
+/// The style sheets match the art of a hidden nested `<svg>` as they do when it is shown: by its place
+/// among the elements, and with no rule for groups on it.
+#[test]
+fn style_rules_apply_to_a_hidden_nested_svg_as_to_a_shown_one() {
+    let sheet = "<style>g{fill:#f00}svg>svg{opacity:.5}svg>svg>rect{fill:#00f}</style>";
+    let nested = |more: &str| beside_art(&format!(r#"{sheet}<svg {more}><rect width="9" height="9"/><circle cx="20" cy="5" r="4"/></svg>"#));
+    let looks = |svg: &str| {
+        let d = import(svg).unwrap();
+        let mut looks = vec![];
+        d.walk(|n| looks.push((n.opacity, n.appearance.fill().map(|f| f.paint.clone()))));
+        looks
+    };
+    let shown = looks(&nested(""));
+    assert_eq!(looks(&nested(r#"display="none""#)), shown);
+    let blue = Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    assert!(shown.iter().any(|(_, fill)| *fill == blue) && shown.iter().any(|(opacity, _)| *opacity == 0.5), "{shown:?}");
+}
+
+/// A hidden nested `<svg>` beside the named groups joins the layer below it, and they stay layers.
+#[test]
+fn a_hidden_nested_svg_beside_layers_joins_one() {
+    let nested = r#"<svg display="none"><rect width="9" height="9"/><rect x="20" width="9" height="9"/></svg>"#;
+    let d = import(&EXPORTED_LAYERS.replace("  <g id=\"Second\"", &format!("{nested}<g id=\"Second\""))).unwrap();
+    let main = ["Layer Main", "  Path", "  Path (hidden)", "  Group HiddenSub (hidden)", "    Path", "  Group - (hidden)", "    Path", "    Path"];
+    assert_eq!(outline(&d), [&main[..], &["Layer Second (hidden)", "  Path"]].concat());
+}
+
+/// Hidden art that only defines something, that a link names, or that an XML entity holds stays out, and so
+/// does the art of a hidden outermost `<svg>`.
+#[test]
+fn hidden_svgs_that_are_not_imported_stay_out() {
+    let rect = r#"<rect width="9" height="9"/>"#;
+    let hidden = format!(r#"<svg display="none">{rect}</svg>"#);
+    let entity = |value: &str, body: &str| format!(r#"<!DOCTYPE svg [<!ENTITY u "{value}">]>{}"#, beside_art(body));
+    for (what, svg) in [
+        ("symbols", beside_art(&format!(r#"<svg display="none" width="9" height="9"><symbol id="s">{rect}</symbol><defs>{rect}</defs></svg>"#))),
+        ("definitions", beside_art(&format!(r#"<defs>{hidden}</defs><symbol id="s">{hidden}</symbol><clipPath id="c">{hidden}</clipPath>"#))),
+        ("a template", beside_art(&format!(r##"<svg id="s" display="none">{rect}</svg><use href="#s"/>"##))),
+        ("a template after a space", beside_art(&format!(r##"<svg id="s" display="none">{rect}</svg><use href=" #s"/>"##))),
+        ("an entity", entity(&hidden.replace('"', "'"), "&u;&u;")),
+        ("a switch in an entity", entity("<switch display='none'><rect width='9' height='9'/></switch>", "&u;&u;")),
+        ("an entity in a nested svg", entity("<g display='none'><rect width='9' height='9'/></g>", "<svg>&u;&u;</svg>")),
+    ] {
+        assert_eq!(outline(&import(&svg).unwrap()), ["Layer Layer 1", "  Path"], "{what}");
+    }
+    let outermost = beside_art(&format!(r#"<svg>{rect}</svg>{hidden}"#)).replacen("<svg", r#"<svg display="none""#, 1);
+    assert_eq!(outline(&import(&outermost).unwrap()), ["Layer Layer 1"]);
+}
+
+/// Hidden art that an entity repeats comes back hidden in each place, whichever quotes the entity's value
+/// stands in and also where the rules of the style sheet move into the elements.
+#[test]
+fn hidden_art_that_an_entity_repeats_imports_hidden() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for held in [
+        "<g display='none'><rect width='9' height='9' fill='#f00'/></g>",
+        "<rect id='' width='9' height='9' fill='#f00' style='display:none'/>",
+        "<rect width='9' height='9' fill='#f00' style='' display='none'/>",
+    ] {
+        for value in [format!("\"{held}\""), format!("'{}'", held.replace('\'', "\""))] {
+            for sheet in ["", "<style>rect[width]{stroke:none}</style>"] {
+                let svg = format!("<!DOCTYPE svg [<!ENTITY u {value}>]>{}", beside_art(&format!("{sheet}&u;&u;")));
+                let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+                assert_eq!((outline(&d).join("\n"), w), ("Layer Layer 1\n  Path (hidden)\n  Path (hidden)\n  Path".to_string(), vec![]), "{svg}");
+                let mut fills = vec![];
+                d.walk(|n| fills.extend(n.path_data().and(n.appearance.fill()).map(|f| f.paint.clone())));
+                assert_eq!(fills[..2], [red.clone(), red.clone()], "{svg}");
+            }
+        }
+    }
+}
+
+/// Art that an entity shows in two places, hidden by a rule in one of them, stays visible in the other. The
+/// hidden one is left out with a warning.
+#[test]
+fn art_an_entity_hides_in_one_place_only_stays_visible_in_the_other() {
+    let body = "<style>g g{display:none}</style><g>&u;</g>&u;";
+    let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g><rect width='9' height='9'/></g>">]>{}"#, beside_art(body));
+    let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+    assert_eq!((outline(&d).join("\n"), w.len()), ("Layer Layer 1\n  Path\n  Path".to_string(), 1), "{w:?}");
+    // An unreferenced definition does not count as a visible copy. A symbol among them is left out with its own
+    // warning.
+    let unused = "1 unused symbol was left out";
+    for (defs, warnings) in [
+        ("<defs>&u;</defs>", vec![]),
+        ("<defs id=\"assets\"><g id=\"mark\">&u;</g></defs>", vec![]),
+        ("<symbol id=\"mark\">&u;</symbol>", vec![unused.to_string()]),
+        ("<symbol id=\"mark\">&u;</symbol><a href=\"#mark\"/>", vec![unused.to_string()]),
+    ] {
+        let defined = svg.replace("</g>&u;", &format!("</g>{defs}"));
+        assert_ne!(defined, svg);
+        let (d, w) = vectorcraft_svg::import_with_report(&defined).unwrap();
+        assert_eq!((outline(&d).join("\n"), w), ("Layer Layer 1\n  Path (hidden)\n  Path".to_string(), warnings), "{defs}");
+    }
+}
+
+/// Where the rules move into the elements, art that an entity hides in one place and shows in another is
+/// visible in both, with a warning about the look they share.
+#[test]
+fn art_an_entity_hides_in_one_place_only_is_visible_where_the_rules_move() {
+    // The class gives the last rectangle an id, which the attribute selector could match.
+    let import_with = |own: &str, rules: &str| {
+        let body = format!(r#"<style>{rules}[fill]{{stroke:#00f}}</style><g>&u;</g>&u;<rect class="a" width="5" height="5"/>"#);
+        let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g {own}><rect width='9' height='9'/></g>">]>{}"#, beside_art(&body));
+        let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+        (outline(&d), w)
+    };
+    for (own, rules) in [
+        ("", "g g{display:none}"),
+        ("style='display:none'", "svg>g{display:inline!important}"),
+        ("display='none' style='fill:#000'", "g g{stroke:none}svg>g{display:inline}"),
+    ] {
+        let (outline, w) = import_with(own, rules);
+        assert_eq!(outline, ["Layer Layer 1", "  Path", "  Path", "  Path", "  Path"], "{own} {rules}");
+        assert_eq!(w, ["art that an XML entity repeats has the same look in each place"], "{own} {rules}");
+    }
+}
+
+/// Art of an entity in a hidden group is not shown there: the art that a rule hides in the other place comes in
+/// hidden, also where the rules move into the elements.
+#[test]
+fn art_an_entity_shows_only_in_a_hidden_group_imports_hidden() {
+    for rules in ["", "[fill]{stroke:#00f}"] {
+        let body = format!(r#"<style>g>g{{display:none}}{rules}</style><g>&u;</g><a display="none">&u;</a><rect class="a" width="5" height="5"/>"#);
+        let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g><rect width='9' height='9'/></g>">]>{}"#, beside_art(&body));
+        let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+        assert_eq!(outline(&d)[..2], ["Layer Layer 1", "  Path (hidden)"], "{rules}");
+        assert!(w.is_empty(), "{rules} {w:?}");
+    }
+}
+
+/// Art of an entity that a first-child rule hides in each place comes back hidden.
+#[test]
+fn art_of_an_entity_hidden_by_a_first_child_rule_imports_hidden() {
+    let body = "<style>g>g:first-child{display:none}</style><g>&u;</g><g>&u;</g>";
+    let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g><rect width='9' height='9'/></g>">]>{}"#, beside_art(body));
+    let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+    assert_eq!(outline(&d), ["Layer Layer 1", "  Path (hidden)", "  Path (hidden)", "  Path"]);
+    assert!(w.is_empty(), "{w:?}");
+}
+
+/// A hex color can share an ID with an unused definition. The hidden copy still imports.
+#[test]
+fn a_hex_color_does_not_make_an_entity_copy_in_defs_visible() {
+    let body = "<style>g g{display:none}</style><g>&u;</g><defs id='abc'>&u;</defs>";
+    let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g><rect width='9' height='9' fill='#abc'/></g>">]>{}"#, beside_art(body));
+    let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+    assert_eq!(outline(&d), ["Layer Layer 1", "  Path (hidden)", "  Path"]);
+    assert!(w.is_empty(), "{w:?}");
+}
+
+/// Where a `:not()` rule hides the art of an entity in one of its places only, both come in visible, with a
+/// warning about the look they share and none about hidden art.
+#[test]
+fn a_not_rule_leaves_an_entity_visible_where_it_does_not_match() {
+    let entity = |body: &str| format!(r#"<!DOCTYPE svg [<!ENTITY u "<rect width='9' height='9'/>">]>{}"#, beside_art(body));
+    let sheet = "<style>g rect:not(.keep){display:none}</style>";
+    let mixed = entity(&format!("{sheet}<g>&u;</g>&u;"));
+    let (d, w) = vectorcraft_svg::import_with_report(&mixed).unwrap();
+    assert_eq!(outline(&d), ["Layer Layer 1", "  Path", "  Path", "  Path"]);
+    assert_eq!(w, ["art that an XML entity repeats has the same look in each place"]);
+
+    // The rule before the comment hides the first one without the `:not()` rule, so it is left out.
+    let commented = "<style>g rect{display:none}<!-- -->g rect{display:inline}g rect:not(.keep){display:none}</style>";
+    let (d, w) = vectorcraft_svg::import_with_report(&entity(&format!("{commented}<g>&u;</g>&u;"))).unwrap();
+    assert_eq!(outline(&d), ["Layer Layer 1", "  Path", "  Path"]);
+    assert!(w.iter().any(|note| note.contains("left out")), "{w:?}");
+
+    let hidden = entity(&format!("{sheet}<g>&u;</g><g>&u;</g>"));
+    let (d, w) = vectorcraft_svg::import_with_report(&hidden).unwrap();
+    assert_eq!(outline(&d), ["Layer Layer 1", "  Path (hidden)", "  Path (hidden)", "  Path"]);
+    assert!(w.is_empty(), "{w:?}");
+}
+
+/// Where a rule with `:not()` gives the art of an entity another look in one of its places, the file opens
+/// with one look for both and a warning.
+#[test]
+fn art_an_entity_repeats_with_other_not_rules_opens_with_a_warning() {
+    let body = "<style>g rect:not(.x){fill:#f00}</style><g>&u;</g>&u;";
+    let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<rect width='9' height='9'/>">]>{}"#, beside_art(body));
+    let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+    assert_eq!(outline(&d), ["Layer Layer 1", "  Path", "  Path", "  Path"]);
+    assert_eq!(w, ["art that an XML entity repeats has the same look in each place"]);
+}
+
+/// Each hidden `<svg>` around another nests its art one deeper. Past the limit on depth, the art is left out
+/// with a warning, and the file still opens.
+#[test]
+fn hidden_svgs_nested_too_deeply_are_left_out_with_a_warning() {
+    let nested = |n: usize| beside_art(&format!(r#"{}<rect width="9" height="9"/>{}"#, r#"<svg display="none">"#.repeat(n), "</svg>".repeat(n)));
+    let (d, w) = vectorcraft_svg::import_with_report(&nested(20)).unwrap();
+    let hidden = outline(&d).iter().filter(|l| l.ends_with(" (hidden)")).count();
+    assert_eq!((hidden, w), (20, vec![]));
+    let deep = nested(200);
+    let read = move || vectorcraft_svg::import_with_report(&deep).unwrap();
+    let (d, w) = std::thread::Builder::new().stack_size(8 << 20).spawn(read).unwrap().join().unwrap();
+    let warning = "hidden art was left out: it is nested too deeply".to_string();
+    assert_eq!((outline(&d), w), (["Layer Layer 1", "  Path"].map(String::from).to_vec(), vec![warning]));
+}
+
+/// The named top-level groups of a file whose root has a `background-color` are still its layers,
+/// with the color in a layer of its own below them, wherever the color is set.
+#[test]
+fn a_root_background_color_is_a_layer_below_the_files_layers() {
+    const LAYERED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40" viewBox="0 0 40 20"><g id="Left"><rect width="10" height="10" fill="#f00"/></g><g id="Right"><rect x="20" width="10" height="10" fill="#00f"/></g></svg>"##;
+    let expected = ["Layer Background", "  Path", "Layer Left", "  Path", "Layer Right", "  Path"];
+    for (name, svg) in [
+        ("attribute", LAYERED.replacen("<svg", r#"<svg background-color="lime""#, 1)),
+        ("style attribute", LAYERED.replacen("<svg", r#"<svg style="background-color:lime""#, 1)),
+        (
+            "style sheet",
+            LAYERED.replacen("<g ", "<style>svg{background-color:lime !important}</style><g ", 1).replacen(
+                "<svg",
+                r#"<svg background-color="none""#,
+                1,
+            ),
+        ),
+    ] {
+        let d = import(&svg).unwrap();
+        assert_eq!(outline(&d), expected, "{name}");
+        let page = d.layers[0].children().unwrap()[0].geometric_bounds().unwrap();
+        assert_eq!(page, d.artboards[0].rect, "{name}");
+        assert_similar(&render_artboard(&d), &resvg_render(&svg, 80, 40), 24.0, 0.002);
+    }
+    // The layers wrapped in a group that moves them: the color stays where the page is.
+    let green = LAYERED.replacen("<svg", r#"<svg style="background-color:lime""#, 1);
+    let moved = green.replacen("<g ", r#"<g transform="translate(5 5)"><g "#, 1).replace("</svg>", "</g></svg>");
+    let d = import(&moved).unwrap();
+    assert_eq!(outline(&d), expected);
+    assert_eq!(d.layers[0].children().unwrap()[0].geometric_bounds().unwrap(), d.artboards[0].rect);
+    assert_similar(&render_artboard(&d), &resvg_render(&moved, 80, 40), 24.0, 0.002);
+    // Type below the first layer joins that layer, not the color's.
+    let typed = import(&green.replacen("<g ", r#"<text y="9">Before</text><g "#, 1)).unwrap();
+    let art: Vec<_> = layer_art(&typed).into_iter().map(|(name, _, art)| (name, art)).collect();
+    assert_eq!(art, [("Background".to_string(), vec!["Path"]), ("Left".into(), vec!["Type", "Path"]), ("Right".into(), vec!["Path"])]);
+    // A file's own layer keeps the name.
+    let named = import(&green.replace("Left", "Background")).unwrap();
+    assert_eq!(named.layers.iter().map(|l| l.name.as_deref().unwrap()).collect::<Vec<_>>(), ["Background 2", "Background", "Right"]);
+}
+
+/// A sublayer keeps the name too, and the ruler guide saved with it.
+#[test]
+fn a_guide_stays_on_the_sublayer_named_like_the_root_background() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" style="background-color:lime"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Background"/></vc:settings></metadata><g id="Art"><rect width="10" height="10"/><g id="Background" data-vc-layer="sublayer"><rect width="5" height="5"/></g></g></svg>"#;
+    let d = import(svg).unwrap();
+    assert_eq!(d.layers.iter().map(|l| l.name.as_deref().unwrap()).collect::<Vec<_>>(), ["Background 2", "Art"]);
+    let sublayer = d.layers[1].children().unwrap().iter().find(|n| n.is_layer()).unwrap();
+    assert_eq!(sublayer.name.as_deref(), Some("Background"));
+    assert_eq!(d.ruler_guides().iter().map(|g| g.layer).collect::<Vec<_>>(), [Some(sublayer.id)]);
+}
+
+/// A guide saved without a layer, or with one the file doesn't hold, goes to the topmost of the
+/// file's layers when all of them are hidden, not to the visible one of the root's background.
+#[test]
+fn a_guide_without_a_layer_stays_off_the_root_background() {
+    for layer in ["", r#"layer="Gone""#] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" style="background-color:lime"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" {layer}/></vc:settings></metadata><g id="Low" display="none"><rect width="10" height="10"/></g><g id="Top" display="none"><rect width="5" height="5"/></g></svg>"#
+        );
+        let d = import(&svg).unwrap();
+        assert_eq!(
+            d.layers.iter().map(|l| (l.name.as_deref().unwrap(), l.visible)).collect::<Vec<_>>(),
+            [("Background", true), ("Low", false), ("Top", false)]
+        );
+        assert_eq!(d.ruler_guides().iter().map(|g| g.layer).collect::<Vec<_>>(), [Some(d.layers[2].id)], "{layer}");
+    }
+}
+
+/// A group around the layers that keeps them from blending with the root's background stays a group.
+/// One that keeps nothing from blending is no more than a wrapper.
+#[test]
+fn a_group_isolated_from_the_root_background_stays_isolated() {
+    let svg = |background: &str, group: &str, art: &str| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" background-color="{background}"><g {group}><g id="Art"><rect width="40" height="20" fill="#f00" {art}/></g></g></svg>"##
+        )
+    };
+    let (isolated, moved, multiply) = (r#"style="isolation:isolate""#, r#"transform="translate(0 .5)""#, r#"style="mix-blend-mode:multiply""#);
+    // The same art in a root that is isolated itself, and holds the background with the art.
+    let in_isolated = |svg: String| svg.replacen("<svg", &format!("<svg {isolated}"), 1);
+    let names = |d: &Document| d.layers.iter().map(|l| l.name.clone().unwrap()).collect::<Vec<_>>();
+    let plain = svg("lime", isolated, multiply);
+    for svg in [plain.clone(), in_isolated(plain)] {
+        let d = import(&svg).unwrap();
+        assert_eq!(names(&d), ["Layer 1"], "{svg}");
+        let [r, g, b, _] = render_artboard(&d).pixel(20, 10);
+        assert!(r > 250 && g < 4 && b < 4, "the red doesn't multiply with the lime: {r} {g} {b}: {svg}");
+    }
+    // Not isolated, it does, on layers of their own.
+    let plain = svg("lime", moved, multiply);
+    for svg in [plain.clone(), in_isolated(plain)] {
+        let d = import(&svg).unwrap();
+        assert_eq!(names(&d), ["Background", "Art"], "{svg}");
+        let [r, g, b, _] = render_artboard(&d).pixel(20, 10);
+        assert!(r < 4 && g < 4 && b < 4, "the red multiplies with the lime: {r} {g} {b}: {svg}");
+    }
+    assert_eq!(names(&import(&svg("lime", isolated, "")).unwrap()), ["Background", "Art"], "nothing blends");
+    assert_eq!(names(&import(&svg("transparent", isolated, multiply)).unwrap()), ["Art"], "no color to blend with");
+}
+
+/// What paints no background makes no layer for one, and a file's own rectangle under its groups is
+/// still art beside them.
+#[test]
+fn only_a_painted_root_background_makes_a_layer() {
+    let svg = |root: &str, first: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" {root}>{first}<g id="Art"><rect width="10" height="10"/></g></svg>"#
+        )
+    };
+    let names = |svg: &str| import(svg).unwrap().layers.iter().map(|l| l.name.clone().unwrap()).collect::<Vec<_>>();
+    assert_eq!(names(&svg(r#"style="background-color:transparent""#, "")), ["Art"]);
+    let page = r#"<rect width="40" height="20" fill="lime"/>"#;
+    for root in ["", r#"background-color="none""#, r#"style="background-color:lime""#] {
+        assert_eq!(names(&svg(root, page)), ["Layer 1"], "{root}");
+    }
 }
 
 /// Layer "Base" holding a path, a named group, a clipping sublayer and a hidden sublayer "Notes"

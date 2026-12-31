@@ -313,8 +313,9 @@ fn css_gradient_at(value: &str, p: f64) -> ([f64; 3], f64) {
 }
 
 /// A gradient swatch's CSS draws, by the CSS rule, the colors and opacity the swatch has: an
-/// off-center midpoint and the curve of a Perceptual or hue gradient are written as stops of their
-/// own, also on a reflected and a mirrored conic swatch.
+/// off-center midpoint, the curve of a Perceptual or hue gradient and the mix between stops that
+/// differ in color and opacity are written as stops of their own, also on a reflected and a mirrored
+/// conic swatch.
 #[test]
 fn css_gradient_swatches_draw_their_midpoints_and_curves() {
     let check = |label: &str, gp: GradientPaint, at: &dyn Fn(f64) -> f64| {
@@ -330,7 +331,9 @@ fn css_gradient_swatches_draw_their_midpoints_and_curves() {
             let (css, css_alpha) = css_gradient_at(value, p);
             let (color, opacity) = gp.gradient.sample(at(p) as f32);
             let want = color.to_rgb();
-            let off = (0..3).map(|k| (css[k] - f64::from(want[k])).abs()).fold((css_alpha - f64::from(opacity)).abs(), f64::max);
+            // The colors as much as they show: a clear one shows none.
+            let alpha = f64::from(opacity);
+            let off = (0..3).map(|k| (css[k] * css_alpha - f64::from(want[k]) * alpha).abs()).fold((css_alpha - alpha).abs(), f64::max);
             assert!(off < 2.0 / 255.0, "{label} at {p}: {css:?} {css_alpha} vs {want:?} {opacity}: {value}");
         }
     };
@@ -344,15 +347,17 @@ fn css_gradient_swatches_draw_their_midpoints_and_curves() {
     for method in crate::GradientMethod::ALL {
         check(&format!("{method:?}"), GradientPaint::new(ramp(method)), &|p| p);
     }
-    // Opacity through an off-center midpoint, on one color so premultiplying does not change it.
-    let fade = Gradient::new(
-        GradientKind::Linear,
-        vec![
-            GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, Color::BLACK) },
-            GradientStop { opacity: 0.0, ..GradientStop::new(1.0, Color::BLACK) },
-        ],
-    );
-    check("fade", GradientPaint::new(fade), &|p| p);
+    // Opacity through an off-center midpoint, on one color and from one color to another.
+    for to in [Color::BLACK, Color::rgb8(255, 160, 0)] {
+        let fade = Gradient::new(
+            GradientKind::Linear,
+            vec![
+                GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, Color::BLACK) },
+                GradientStop { opacity: 0.0, ..GradientStop::new(1.0, to) },
+            ],
+        );
+        check("fade", GradientPaint::new(fade), &|p| p);
+    }
     let reflected = Gradient { spread: crate::GradientSpread::Reflect, repeats: 2, ..ramp(crate::GradientMethod::Classic) };
     let spread = reflected.spreader();
     check("reflect", GradientPaint::new(reflected), &spread);
@@ -378,6 +383,65 @@ fn css_gradient_swatches_keep_their_stop_count_bounded() {
     };
     let text = written(&lib, PaletteFormat::Css);
     assert_eq!(text.matches('%').count(), n, "one stop for each of the gradient's own");
+}
+
+/// CSS adds stops to a translucent swatch gradient within the stop budget.
+#[test]
+fn css_gradient_swatches_limit_added_translucent_stops() {
+    let n = 3000u16;
+    let stops = (0..n)
+        .map(|i| {
+            let (color, opacity) = if i.is_multiple_of(2) { (Color::BLACK, 1.0) } else { (Color::WHITE, 0.0) };
+            GradientStop { opacity, ..GradientStop::new(f32::from(i) / f32::from(n - 1), color) }
+        })
+        .collect();
+    let g = Gradient::new(GradientKind::Linear, stops);
+    let lib = SwatchLibrary {
+        name: "x".into(),
+        swatches: vec![Swatch { name: "x".into(), paint: Paint::Gradient(Box::new(GradientPaint::new(g))), global: false, spot: false }],
+        groups: vec![],
+    };
+    let written = written(&lib, PaletteFormat::Css).matches('%').count();
+    assert!((usize::from(n) + 1..=MAX_SPREAD_STOPS).contains(&written), "{written} stops");
+}
+
+/// A CSS library names the gradients that the stop limit left stops out of, in and out of color
+/// groups: on a curve, between translucent stops and in repeated runs. One with as many stops of
+/// its own that needs no others is written whole.
+#[test]
+fn css_names_the_gradient_swatches_the_stop_limit_cut() {
+    let swatch =
+        |name: &str, g: Gradient| Swatch { name: name.into(), paint: Paint::Gradient(Box::new(GradientPaint::new(g))), global: false, spot: false };
+    let bands = |n: u16, opacity: f32| {
+        let stops = (0..n).map(|i| {
+            let (color, opacity) = if i.is_multiple_of(2) { (Color::rgb8(255, 0, 0), 1.0) } else { (Color::rgb8(0, 255, 255), opacity) };
+            GradientStop { opacity, ..GradientStop::new(f32::from(i) / f32::from(n - 1), color) }
+        });
+        Gradient::new(GradientKind::Linear, stops.collect())
+    };
+    let over = u16::try_from(MAX_SPREAD_STOPS + 1).unwrap();
+    let mut midpoint = bands(over, 1.0);
+    midpoint.stops[0].midpoint = 0.25;
+    let curve = Gradient { method: crate::GradientMethod::HueClockwise, ..bands(4000, 1.0) };
+    let runs = Gradient { spread: crate::GradientSpread::Repeat, repeats: 100, ..bands(200, 1.0) };
+    let lib = SwatchLibrary {
+        name: "x".into(),
+        swatches: vec![
+            swatch("Short", bands(2, 0.0)),
+            Swatch { name: "None".into(), paint: Paint::None, global: false, spot: false },
+            swatch("Curve", curve),
+            swatch("Whole", bands(over, 1.0)),
+            swatch("Midpoint", midpoint),
+            swatch("Runs", runs),
+        ],
+        groups: vec![SwatchGroup { name: "Kit".into(), swatches: vec![swatch("Fades", bands(3000, 0.0))] }],
+    };
+    let css = write_noting(&lib, PaletteFormat::Css).unwrap();
+    let swatches: Vec<_> = lib.iter().collect();
+    let names: Vec<_> = css.limited.iter().map(|&i| swatches[i].name.as_str()).collect();
+    assert_eq!(names, ["Curve", "Midpoint", "Runs", "Fades"]);
+    let native = write_noting(&lib, PaletteFormat::Native).unwrap();
+    assert!(native.limited.is_empty(), "a lossless file leaves nothing out");
 }
 
 #[test]

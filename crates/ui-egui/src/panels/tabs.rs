@@ -17,7 +17,7 @@ use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::{SmartGuides, SmartLine};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::PanelRow;
@@ -29,6 +29,7 @@ use craft_geom::{Point, Vec2};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, Selection, TabAlign, TabStop, TextKind, TextObject};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 
 use super::Live;
 use crate::VectorcraftApp;
@@ -82,7 +83,7 @@ const COMMANDS: [&str; 3] = [CLEAR_ALL, DELETE_TAB, REPEAT_TAB];
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TabsPanel {
     /// The picked stop, clamped to the paragraph's last stop where it is read ([`Self::stop_for`]).
-    stop: usize,
+    pub(crate) stop: usize,
     /// The committed X pick recovered for one paragraph.
     recovered_pick: Option<PositionPick>,
     /// The indent marker picked on the ruler; the fields show and edit it in place of the stop.
@@ -365,6 +366,7 @@ fn aim_at_targets(app: &mut VectorcraftApp, targets: &[IndentTarget], params: &m
     if super::character::text_editing(app).is_none() {
         let mut seen = HashSet::new();
         params["ids"] = json!(targets.iter().map(|p| p.id).filter(|id| seen.insert(*id)).collect::<Vec<_>>());
+        params[TYPE_SELECTION] = json!(true);
     }
     super::paragraph::target_paragraphs(app, params)
 }
@@ -601,8 +603,8 @@ fn apply(app: &mut VectorcraftApp, stops: &[TabStop]) -> bool {
     let params = if let Some((id, a, b)) = editing {
         match super::character::text_story(app) {
             // After Select All in threaded text: every paragraph of every frame.
-            Some(story) => json!({"stops": stops_json(stops), "ids": story.iter().map(|f| f.0).collect::<Vec<_>>()}),
-            None => json!({"stops": stops_json(stops), "ids": [id.0], "start": a, "end": b}),
+            Some(story) => json!({"stops": stops_json(stops), "ids": story.iter().map(|f| f.0).collect::<Vec<_>>(), TYPE_SELECTION: true}),
+            None => json!({"stops": stops_json(stops), "ids": [id.0], "start": a, "end": b, TYPE_SELECTION: true}),
         }
     } else {
         let mut p = json!({"stops": stops_json(stops)});
@@ -1256,7 +1258,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut stops = para.tabs.clone();
 
     let shown_align = if marker.is_some() { align } else { stops.get(stop).map_or(align, |s| s.align) };
-    let row = Row::new().fill_width().align(RowAlign::SpaceBetween).show(ui, |ui, _| {
+    let row = Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).show(ui, |ui, _| {
         let buttons = Row::new().show(ui, |ui, _| {
             ALIGNS.iter().fold(None, |hit, (a, glyph)| {
                 let name = align_name(*a, vertical);
@@ -1288,38 +1290,41 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         (None, Some(item)) => picked_position(item, &para, span),
         (None, None) => stops.get(stop).map(|s| s.position),
     };
-    let field = Field::new(label)
-        .show(ui, |ui, _| NumberField::length(label, Bind::given(position), lengths).range(0.0..=MAX_STOP).edit_target(position_target).show(ui))
-        .inner;
-    if let Some(out) = field {
-        apply_position(app, &out.edit.events);
-    }
+    // The three fields share one label column.
+    FieldGroup::new(tl!("Tab Stops")).show(ui, |ui, _| {
+        let field = Field::new(label)
+            .show(ui, |ui, _| NumberField::length(label, Bind::given(position), lengths).range(0.0..=MAX_STOP).edit_target(position_target).show(ui))
+            .inner;
+        if let Some(out) = field {
+            apply_position(app, &out.edit.events);
+        }
 
-    let on_stop = marker.is_none() && stop < stops.len();
-    let leader = stops.get(stop).filter(|_| marker.is_none()).map(|s| s.leader.clone()).unwrap_or_default();
-    let typed = Field::new(tl!("Leader:"))
-        .show(ui, |ui, _| {
-            TextField::new(tl!("Leader:"), Bind::given(leader.clone())).limit(8_usize).enabled(on_stop).edit_target((edited, stop)).show(ui)
-        })
-        .inner
-        .and_then(|out| out.events.committed().cloned());
-    if let (Some(leader), Some(s)) = (typed, stops.get_mut(stop)) {
-        s.leader = leader;
-        apply(app, &stops);
-    }
+        let on_stop = marker.is_none() && stop < stops.len();
+        let leader = stops.get(stop).filter(|_| marker.is_none()).map(|s| s.leader.clone()).unwrap_or_default();
+        let typed = Field::new(tl!("Leader:"))
+            .show(ui, |ui, _| {
+                TextField::new(tl!("Leader:"), Bind::given(leader.clone())).limit(8_usize).enabled(on_stop).edit_target((edited, stop)).show(ui)
+            })
+            .inner
+            .and_then(|out| out.events.committed().cloned());
+        if let (Some(leader), Some(s)) = (typed, stops.get_mut(stop)) {
+            s.leader = leader;
+            apply(app, &stops);
+        }
 
-    let decimal = marker.is_none() && stops.get(stop).is_some_and(|s| s.align == TabAlign::Decimal);
-    let on = stops.get(stop).map_or_else(|| ".".to_string(), |s| s.align_on.to_string());
-    let typed = Field::new(tl!("Align On:"))
-        .show(ui, |ui, _| {
-            TextField::new(tl!("Align On:"), Bind::given(on.clone())).limit(1_usize).enabled(decimal).edit_target((edited, stop)).show(ui)
-        })
-        .inner
-        .and_then(|out| out.events.committed().and_then(|text| text.chars().next()));
-    if let (Some(c), Some(s)) = (typed, stops.get_mut(stop)) {
-        s.align_on = c;
-        apply(app, &stops);
-    }
+        let decimal = marker.is_none() && stops.get(stop).is_some_and(|s| s.align == TabAlign::Decimal);
+        let on = stops.get(stop).map_or_else(|| ".".to_string(), |s| s.align_on.to_string());
+        let typed = Field::new(tl!("Align On:"))
+            .show(ui, |ui, _| {
+                TextField::new(tl!("Align On:"), Bind::given(on.clone())).limit(1_usize).enabled(decimal).edit_target((edited, stop)).show(ui)
+            })
+            .inner
+            .and_then(|out| out.events.committed().and_then(|text| text.chars().next()));
+        if let (Some(c), Some(s)) = (typed, stops.get_mut(stop)) {
+            s.align_on = c;
+            apply(app, &stops);
+        }
+    });
 
     let values = ruler_values(&para, &para.tabs);
     let indent_keys = || targets.iter().map(|p| (p.id, p.start));

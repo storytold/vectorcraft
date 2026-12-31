@@ -6,24 +6,30 @@
 //! pattern) into the document; `swatch.library.save` writes the document's ([`palette_io`]).
 //! `swatch.library.copyToUser` copies a loaded library into the user library folder.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use vectorcraft_color::cms::with_active;
+use vectorcraft_color::gradient::MAX_SPREAD_STOPS;
 use vectorcraft_color::libraries::{BuiltinLibrary, GRADIENT_LIBRARIES, SWATCH_LIBRARIES, builtin_library};
 use vectorcraft_color::palette_io::{self, PaletteFormat};
 use vectorcraft_color::recolor::Palette;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{Paint, Swatch, SwatchGroup, SwatchLibrary, default_swatches};
+use vectorcraft_color::{GradientStop, Paint, Swatch, SwatchGroup, SwatchLibrary, default_swatches};
+use vectorcraft_doc::inks;
 use vectorcraft_doc::pattern::pattern_paint;
+use vectorcraft_doc::source::Source;
 
-use super::clipboard::resources::numbered_name;
+use super::clipboard::resources::{Imported, SwatchIndex, SwatchPlace, numbered_name};
+use super::colormgmt::doc_cms;
 use super::fileio::{self, create_dir, extension, read_file, write_file, write_new_file};
 use super::menucmds::squash;
 use super::package::free_name;
 use super::patternlib;
-use super::swatch::{map_default_paints, map_swatch_links, str_list, swatch_json};
+use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, map_swatch_paints, relink_ramp, relink_ramps, swatch_json};
+use super::textwrap::AddedWrap;
 use super::{Color, CommandSpec, Result, Session, always, bad, cmd, has_doc, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -51,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Swatches",
             ["Window", "Swatch Libraries"],
             None,
-            "{library: id or name, names?: [swatch or colour group names in the library] (default: all of it; a group comes as a colour group, a single swatch ungrouped), apply?: \"fill\"|\"stroke\" (also apply the first one to the selection and the defaults, as paint.setFill / paint.setStroke), focus?: true (with apply: false keeps the active proxy), defaultsOnly?: bool (with apply: apply it to the defaults only, as paint.setFill does; the journal records it for swatches applied while the Live Paint Bucket is the active tool)} copy library swatches into the document as one undo step. A swatch the document already has (same name and paint, and for a color the same process, global or spot kind, or a numbered copy of that name with the same color when the name has another color there) isn't added again; a name taken by another swatch gets a number (\"Clay 1 2\"); a tint or gradient whose global or spot color comes in under a numbered name, or is in the document as such a numbered copy, links to that copy; a global or spot color it links to that the document lacks comes in with it. A pattern swatch brings its pattern, as pasting art painted with it does: the same pattern the document has is used, also when its art links to the document's own color of a name, and a name another pattern or swatch has gets a number; a global or spot color its art links to whose name the document gives another color comes in numbered, skipping the names of the library's other swatches, and the pattern links to it, not to a numbered copy that is the library's other swatch of that name; a swatch of a numbered library name that the art brings, such as a tint \"Ink 2\" or a pattern's swatch when its pattern comes in under another name, keeps that name when the document does not use it, and a pattern swatch or a pattern the art is painted with that comes in numbered skips the library's other names too → {library, added: [names in the document, the colors patterns, tints and gradients brought included], existing: [names already there], applied?: name}",
+            "{library: id or name, names?: [swatch or colour group names in the library] (default: all of it; a group comes as a colour group, a single swatch ungrouped), apply?: \"fill\"|\"stroke\" (also apply the first one to the selection and the defaults, as paint.setFill / paint.setStroke), focus?: true (with apply: false keeps the active proxy), defaultsOnly?: bool (with apply: apply it to the defaults only, as paint.setFill does; the journal records it for swatches applied while the Live Paint Bucket is the active tool)} copy library swatches into the document as one undo step. A swatch the document already has (same name and paint, and for a color the same process, global or spot kind, or a numbered copy of that name with the same color when the name has another color there) isn't added again; a name taken by another swatch gets a number (\"Clay 1 2\"); a tint or gradient whose global or spot color comes in under a numbered name, or is in the document as such a numbered copy, links to that copy; a global or spot color it links to that the document lacks comes in with it; it has the color the document shows for a Lab spot color it links to (swatch.spotOptions), as a pattern's art does. A pattern swatch brings its pattern, as pasting art painted with it does: the same pattern the document has is used, also when its art links to the document's own color of a name, and a name another pattern or swatch has gets a number; a global or spot color its art links to whose name the document gives another color comes in numbered, skipping the names of the library's other swatches, and the pattern links to it, not to a numbered copy that is the library's other swatch of that name; a swatch of a numbered library name that the art brings, such as a tint \"Ink 2\" or a pattern's swatch when its pattern comes in under another name, keeps that name when the document does not use it, and a pattern swatch or a pattern the art is painted with that comes in numbered skips the library's other names too → {library, added: [names in the document, the colors patterns, tints and gradients brought included], existing: [names already there], applied?: name, warning?: as symbol.addFromLibrary}",
             has_doc,
             add
         ),
@@ -60,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Default Swatches",
             ["Window", "Swatch Libraries"],
             None,
-            "{replace?: false} bring back the default swatches and colour groups of the document's colour mode that are missing (by name), as one undo step; replace: true makes the swatches exactly the defaults (art linked to a removed global swatch keeps its colour, unlinked) → {added: [names]}",
+            "{replace?: false} bring back the default swatches and colour groups of the document's colour mode that are missing (by name), as one undo step; replace: true makes the swatches exactly the defaults (art linked to a removed global or gradient swatch keeps its color or gradient, unlinked) → {added: [names]}",
             has_doc,
             reset_defaults
         ),
@@ -69,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Swatch Library…",
             ["Window", "Swatches"],
             None,
-            "{path?, format?: \"vcswatches\" (lossless JSON: colour models, global, spot, gradients, groups) | \"gpl\" (8-bit RGB palette; groups as `# Group:` comments) | \"ase\" (swatch exchange, binary: solid colors in their own model (RGB, CMYK, Lab, Gray) as global, spot or process colors, and color groups; gradients are left out, and a tint swatch is saved as the color it shows) | \"css\" (custom properties on :root) (default: the path's extension, else vcswatches), names?: [swatch or colour group names] (default: all; None and patterns are never saved), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's swatches as a library → {path, format, count: the swatches written (gpl and ase hold solid colors only, and css leaves freeform gradients out), library?: id when saved to the user folder}; without path or user → {data: the file's text, format, count}, or {dataBase64, format, count} for ase",
+            "{path?, format?: \"vcswatches\" (lossless JSON: color models, global, spot, gradients, groups) | \"gpl\" (8-bit RGB palette; groups as `# Group:` comments) | \"ase\" (swatch exchange, binary: solid colors in their own model (RGB, CMYK, Lab, Gray) as global, spot or process colors, and color groups; gradients are left out, and a tint swatch is saved as the color it shows) | \"css\" (custom properties on :root; adds stops where neighboring stops of a Classic gradient use two spot inks, showing them printed over each other. Perceptual and hue gradients keep their own mix); gpl and css hold the colors the document shows (a Lab spot color as its CMYK equivalent when Spot Colors uses CMYK values) (default: the path's extension, else vcswatches), names?: [swatch or color group names] (default: all; None and patterns are never saved), name?: library name (default: the document's), user?: false (save into the user library folder. VectorCraft lists vcswatches, gpl and ase files there under User Defined. CSS files are written there and do not appear under User Defined)} save the document's swatches as a library → {path, format, count: the swatches written (gpl and ase hold solid colors only, and css leaves freeform and contour gradients out), warnings: [text] (css: when gradients need more than 16384 stops, the warning names the first 20 affected swatches and counts the rest), library?: id when saved to the user folder}; without path or user → {data: the file's text, format, count, warnings}, or {dataBase64, format, count, warnings} for ase",
             has_doc,
             save
         ),
@@ -78,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Swatch Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcswatches, .gpl, .ase (swatch exchange) or .acb (color book, read only) library, or the swatches of any document VectorCraft opens (see document.formats), such as a .ai or .eps swatch library, for the library panel (Window → Swatch Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library). A document's colors, tints, gradients and pattern swatches come in, in its order and color groups; swatch.library.add brings a pattern swatch's pattern with it. A document's graph designs are offered by Object › Graph › Column… and Marker… (graph.column, graph.marker and graph.design take the library's id) until the app quits. A document with no swatches is an error, and so is a .ai, .eps or PostScript file whose swatches are only the default ones (it has no palette of its own), unless it has graph designs, which then load with no swatches. A file larger than 256 MB is refused before it is read → {library: id, name, count, graphDesigns: the document's graph designs (0 for a library file)}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcswatches, .gpl, .ase (swatch exchange) or .acb (color book, read only) library, or the swatches of any document VectorCraft opens (see document.formats), such as a .ai or .eps swatch library, for the library panel (Window → Swatch Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library). A document's colors, tints, gradients and pattern swatches come in, in its order and color groups; swatch.library.add brings a pattern swatch's pattern with it. A document's graph designs are offered by Object › Graph › Column… and Marker… (graph.column, graph.marker and graph.design take the library's id) until the app quits. A document with no swatches is an error, and so is a .ai, .eps or PostScript file whose swatches are only the default ones (it has no palette of its own), unless it has graph designs, which then load with no swatches. A file larger than 256 MB is refused before it is read when the free memory has no room for it, and always in the web app → {library: id, name, count, graphDesigns: the document's graph designs (0 for a library file), warnings: [the document's import notes, those of what was left out first (none for a library file); path finds the files an SVG, DXF or DWG links to]}",
             always,
             load
         ),
@@ -176,22 +182,28 @@ struct Extra<L> {
     /// The hash of the bytes parsed from a User Defined file.
     file_hash: Option<[u8; 32]>,
     lib: Arc<L>,
+    /// What a User Defined file lost while it was read, for the commands that use its art. The reply
+    /// of the command that loaded another library had them.
+    notes: Vec<String>,
 }
+
+/// Why the log says a User Defined library file is skipped that can be read but holds no library.
+const DAMAGED_LIBRARY: &str = "it is damaged or not a library of this kind";
 
 /// A kind of library that lives in files ([`Libraries`]).
 pub trait LibraryFile: Sized {
     /// The extensions of its files (lower case).
     const EXTS: &'static [&'static str];
     /// Read the bytes of a library file whose name without the extension is `stem` (an unnamed
-    /// library's name).
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String>;
+    /// library's name), with notes about what of the file could not be used.
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String>;
     fn name(&self) -> &str;
 }
 
 impl LibraryFile for SwatchLibrary {
     const EXTS: &'static [&'static str] = LIBRARY_EXTS;
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
-        palette_io::read_bytes(bytes, stem)
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String> {
+        palette_io::read_bytes(bytes, stem).map(|lib| (lib, vec![]))
     }
     fn name(&self) -> &str {
         &self.name
@@ -253,37 +265,75 @@ impl<L: LibraryFile> Libraries<L> {
         self.rescan();
     }
 
-    /// Re-read the library files of the user library folder (unreadable ones are skipped). The
-    /// folder is the app's own: automation roots don't apply to it ([`crate::file_access`]). Each
-    /// file is read inside [`crate::guard::catch_panic`], and a file whose reading panics is
-    /// skipped too. A file with the same bytes keeps its parsed library. A file this session saved,
-    /// whose bytes are no longer the ones written, is forgotten ([`Libraries::write`]); a missing
-    /// file is left remembered until it is back.
+    /// Re-read the library files of the user library folder (unreadable ones are skipped, and the
+    /// log names each with the reason). The folder is the app's own: automation roots don't apply to
+    /// it ([`crate::file_access`]). Each file is read inside [`crate::guard::catch_panic`], and a file
+    /// whose reading panics is skipped too. A file with the same bytes keeps its parsed library. A
+    /// file this session saved, whose bytes are no longer the ones written, is forgotten
+    /// ([`Libraries::write`]); a missing file is left remembered until it is back.
     pub fn rescan(&mut self) {
+        for (file, why) in self.rescan_files() {
+            log::warn!("Skipping library `{file}`: {why}");
+        }
+    }
+
+    /// [`Libraries::rescan`] → the name of each file that is skipped, with the reason. Neither says
+    /// where the folder is, which can have the user's name in it, or what the file holds.
+    fn rescan_files(&mut self) -> Vec<(String, String)> {
+        let mut skipped = vec![];
         let user_files = self.extra.extract_if(.., |entry| entry.info.category == "user");
-        let mut previous: HashMap<_, _> = user_files.filter_map(|entry| Some((entry.path?, (entry.file_hash?, entry.lib)))).collect();
-        let Some(dir) = self.user_dir.clone() else { return };
+        let mut previous: HashMap<_, _> = user_files.filter_map(|entry| Some((entry.path?, (entry.file_hash?, entry.lib, entry.notes)))).collect();
+        let Some(dir) = self.user_dir.clone() else { return skipped };
         for path in library_files(&dir, L::EXTS) {
             let file = file_name(&path);
-            let read = || crate::file_access::unconfined(|| read_file(&path)).ok();
-            let Some(bytes) = crate::guard::catch_panic(read).ok().flatten() else { continue };
+            let known = previous.remove(&path);
+            // A file with a parsed library is held whole only when its bytes are no longer the same.
+            let read = || {
+                crate::file_access::unconfined(|| {
+                    let same = known.as_ref().map(|(hash, ..)| *hash).filter(|hash| fileio::file_sha256(&path) == Some(*hash));
+                    if let Some(hash) = same {
+                        return Ok((hash, vec![]));
+                    }
+                    let bytes = read_file(&path).map_err(|e| e.to_string())?;
+                    Ok((Sha256::digest(&bytes).into(), bytes))
+                })
+            };
+            let read: std::result::Result<([u8; 32], Vec<u8>), String> = crate::guard::catch_panic(read).flatten();
+            let (hash, bytes) = match read {
+                Ok(read) => read,
+                Err(why) => {
+                    let why = why.replace(&path, &file);
+                    skipped.push((file, why));
+                    continue;
+                }
+            };
             let id = format!("user/{file}").to_lowercase();
             // Compared before parsing, so a file that no longer reads as a library is forgotten too.
-            let hash: [u8; 32] = Sha256::digest(&bytes).into();
             if self.saved_as.get(&id).is_some_and(|saved| saved.hash != hash) {
                 self.saved_as.remove(&id);
             }
-            let lib = match previous.remove(&path) {
-                Some((old_hash, lib)) if old_hash == hash => lib,
+            let (lib, notes) = match known {
+                Some((old_hash, lib, notes)) if old_hash == hash => (lib, notes),
                 _ => {
                     let parsed = || L::read(&bytes, stem(&file)).ok();
-                    let Some(lib) = crate::guard::catch_panic(parsed).ok().flatten() else { continue };
-                    Arc::new(lib)
+                    // The reader's own error can quote what the file holds.
+                    let Some((lib, notes)) = crate::guard::catch_panic(parsed).ok().flatten() else {
+                        skipped.push((file, DAMAGED_LIBRARY.into()));
+                        continue;
+                    };
+                    (Arc::new(lib), notes)
                 }
             };
             let info = LibraryInfo { id: format!("user/{file}"), name: library_tab_name(&file, lib.name()), category: "user" };
-            self.extra.push(Extra { info, path: Some(path), file_hash: Some(hash), lib });
+            self.extra.push(Extra { info, path: Some(path), file_hash: Some(hash), lib, notes });
         }
+        skipped
+    }
+
+    /// What the file of User Defined library `id` lost while it was read. The reply of the command
+    /// that adds art of the library warns with it.
+    pub(super) fn notes(&self, id: &str) -> &[String] {
+        self.extra.iter().find(|e| e.info.id == id).map_or(&[], |e| &e.notes)
     }
 
     /// The User Defined and loaded libraries, in menu order.
@@ -319,13 +369,19 @@ impl<L: LibraryFile> Libraries<L> {
         self.user_dir().filter(|d| readable(d))
     }
 
-    /// The User Defined library whose file has the extension of file name `file` and holds `bytes`.
-    fn user_file(&self, file: &str, bytes: &[u8]) -> Option<&Extra<L>> {
+    /// The User Defined library whose file has the extension of file name `file` and the contents of
+    /// `held`. An error when `held` can't be read.
+    fn user_file(&self, file: &str, held: Source<'_>) -> Result<Option<&Extra<L>>> {
         let ext = extension(file);
-        self.extra.iter().find(|e| {
-            e.info.category == "user"
-                && e.path.as_deref().is_some_and(|p| extension(p) == ext && crate::file_access::unconfined(|| read_file(p)).is_ok_and(|b| b == bytes))
-        })
+        for e in self.extra.iter().filter(|e| e.info.category == "user") {
+            if let Some(p) = e.path.as_deref()
+                && extension(p) == ext
+                && crate::file_access::unconfined(|| fileio::same_contents(p, held))?
+            {
+                return Ok(Some(e));
+            }
+        }
+        Ok(None)
     }
 
     /// Write library file `data` as the save commands do: into the user library folder as
@@ -354,7 +410,7 @@ impl<L: LibraryFile> Libraries<L> {
             let fallback = |other: &str| library_file_name(other, ext).to_lowercase() != file.to_lowercase();
             // A format with no title reads its name from the file name, so a file a device name could
             // have made has no known owner until it is saved here.
-            let untitled = L::read(bytes, "\0").is_ok_and(|lib| lib.name() == "\0");
+            let untitled = L::read(bytes, "\0").is_ok_and(|(lib, _)| lib.name() == "\0");
             let owner = |e: &Extra<L>| match self.saved_as.get(&e.info.id.to_lowercase()) {
                 Some(saved) => Some(saved.name.clone()),
                 None if untitled && device_file_name(e.lib.name()) => None,
@@ -406,10 +462,11 @@ impl<L: LibraryFile> Libraries<L> {
     }
 
     /// Load a library from `p` (`path`, `data` or `dataBase64`; `name`: the file's name) as the
-    /// load commands do, `parse(bytes, file name)` reading it. A file of the user library folder,
-    /// or a file with the same extension and bytes as one there, is that User Defined library;
-    /// others are listed as loaded until the app quits.
-    pub(crate) fn load(&mut self, p: &Value, cmd: &str, parse: impl FnOnce(&[u8], &str) -> Result<L>) -> Result<(LibraryInfo, Arc<L>)> {
+    /// load commands do, using `parse(file, file name)`. A document at `path` stays on disk if its
+    /// reader takes parts of it, so [`Source::head`] gives only its first bytes. Other files are held
+    /// whole. A file in the user library folder, or one with the same extension and bytes, opens as
+    /// that User Defined library. Other libraries are listed as loaded until the app quits.
+    pub(crate) fn load(&mut self, p: &Value, cmd: &str, parse: impl FnOnce(Source<'_>, &str) -> Result<L>) -> Result<(LibraryInfo, Arc<L>)> {
         self.load_within(p, cmd, None, parse)
     }
 
@@ -419,42 +476,58 @@ impl<L: LibraryFile> Libraries<L> {
         p: &Value,
         cmd: &str,
         max: Option<usize>,
-        parse: impl FnOnce(&[u8], &str) -> Result<L>,
+        parse: impl FnOnce(Source<'_>, &str) -> Result<L>,
     ) -> Result<(LibraryInfo, Arc<L>)> {
         let path = text_param(p, "path", cmd)?;
         let data = text_param(p, "data", cmd)?;
         let data_base64 = text_param(p, "dataBase64", cmd)?;
         let name = text_param(p, "name", cmd)?;
-        let bytes = match (path, data, data_base64) {
-            (Some(path), ..) => match max {
-                Some(max) => fileio::with_read_limit(max, || fileio::read_document_file(path))
-                    .map_err(|e| if e.to_string() == fileio::READ_TOO_LARGE { bad(cmd, too_big_message(max)) } else { e })?,
-                None => fileio::read_document_file(path)?,
-            },
+        let file = name.map(str::to_string).or_else(|| path.map(file_name)).unwrap_or_else(|| "Library".into());
+        match (path, data, data_base64) {
+            (Some(path), ..) => fileio::read_library_file(path, max, |held| self.take_in(Some(path), &file, held, parse)).map_err(|e| match max {
+                Some(max) if e.to_string() == fileio::READ_TOO_LARGE => bad(cmd, too_big_message(max)),
+                _ => e,
+            }),
             (None, Some(text), _) => {
                 if text.len() > fileio::freehand_input_limit() {
                     fileio::check_document_prefix(name.unwrap_or("Library"), text.as_bytes()).map_err(|e| bad(cmd, e.to_string()))?;
                 }
-                text.as_bytes().to_vec()
+                self.take_in(None, &file, Source::Borrowed(text.as_bytes()), parse)
             }
             (None, None, Some(b64)) => {
                 fileio::check_document_data(name.unwrap_or("Library"), b64, fileio::freehand_input_limit())?;
-                vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(cmd, "bad dataBase64"))?
+                let bytes = vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(cmd, "bad dataBase64"))?;
+                self.take_in(None, &file, Source::Borrowed(&bytes), parse)
             }
-            _ => return Err(bad(cmd, "give `path`, `data` or `dataBase64`")),
-        };
-        let file = name.map(str::to_string).or_else(|| path.map(file_name)).unwrap_or_else(|| "Library".into());
-        let lib = parse(&bytes, &file)?;
-        self.rescan();
-        let user =
-            |p: &str| self.extra.iter().find(|e| e.info.category == "user" && e.path.as_deref() == Some(p)).or_else(|| self.user_file(p, &bytes));
-        if let Some(e) = path.and_then(user) {
-            return Ok((e.info.clone(), e.lib.clone()));
+            _ => Err(bad(cmd, "give `path`, `data` or `dataBase64`")),
         }
-        let info = LibraryInfo { id: format!("loaded/{}", path.unwrap_or(&file)), name: library_tab_name(&file, lib.name()), category: "loaded" };
+    }
+
+    /// The library `parse` reads from `held`, the file at `path` (`None` for data) named `file`: listed
+    /// as loaded, unless it is that of a User Defined one ([`Self::load`]).
+    fn take_in(
+        &mut self,
+        path: Option<&str>,
+        file: &str,
+        held: Source<'_>,
+        parse: impl FnOnce(Source<'_>, &str) -> Result<L>,
+    ) -> Result<(LibraryInfo, Arc<L>)> {
+        let lib = parse(held, file)?;
+        self.rescan();
+        if let Some(path) = path {
+            let listed = self.extra.iter().find(|e| e.info.category == "user" && e.path.as_deref() == Some(path));
+            let user = match listed {
+                Some(e) => Some(e),
+                None => self.user_file(path, held)?,
+            };
+            if let Some(e) = user {
+                return Ok((e.info.clone(), e.lib.clone()));
+            }
+        }
+        let info = LibraryInfo { id: format!("loaded/{}", path.unwrap_or(file)), name: library_tab_name(file, lib.name()), category: "loaded" };
         let lib = Arc::new(lib);
         self.extra.retain(|x| x.info.id != info.id);
-        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), file_hash: None, lib: lib.clone() });
+        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), file_hash: None, lib: lib.clone(), notes: vec![] });
         Ok((info, lib))
     }
 
@@ -499,7 +572,7 @@ impl<L: LibraryFile> Libraries<L> {
             None => (library_file_name(lib.name(), ext), encode(&lib)?),
         };
         self.rescan();
-        let (user_id, written) = match self.user_file(&file, &bytes).map(|e| e.info.id.clone()) {
+        let (user_id, written) = match self.user_file(&file, Source::Borrowed(&bytes))?.map(|e| e.info.id.clone()) {
             Some(same) => (same, None),
             None => {
                 let mut taken: HashSet<String> = library_files(&dir, L::EXTS).iter().map(|p| file_name(p).to_lowercase()).collect();
@@ -785,14 +858,22 @@ pub(crate) fn limit_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<Pa
     Ok(Some(palette))
 }
 
-/// The `names` parameter ([`str_list`]): empty when it is left out; anything but a list of
-/// strings is an error.
+/// The `names` parameter: empty when it is left out; anything but a list of strings is an error.
 pub(super) fn names_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
-    match crate::cmd::given(p, "names") {
-        None => Ok(vec![]),
-        Some(Value::Array(a)) if a.iter().all(Value::is_string) => Ok(str_list(p, "names")),
-        Some(_) => Err(bad(cmd, "`names` must be a list of names")),
+    let names = match crate::cmd::given(p, "names") {
+        None => return Ok(vec![]),
+        Some(names) => names.as_array().and_then(|a| a.iter().map(|n| n.as_str().map(str::to_string)).collect()),
+    };
+    names.ok_or_else(|| bad(cmd, "`names` must be a list of names"))
+}
+
+/// [`names_param`] for names that older versions recorded without checking them: a saved step leaves out
+/// what is not a list of strings, and the entries of the list that are not strings.
+pub(super) fn recorded_names(p: &Value, cmd: &str) -> Result<Vec<String>> {
+    if !crate::cmd::is_reading_saved_step() {
+        return names_param(p, cmd);
     }
+    Ok(p["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect())
 }
 
 fn library_param(s: &Session, p: &Value, cmd: &str) -> Result<(LibraryInfo, Arc<SwatchLibrary>)> {
@@ -839,20 +920,79 @@ fn document_library(d: &vectorcraft_doc::Document, names: &[String], name: Strin
     Ok(SwatchLibrary { name, swatches, groups })
 }
 
+/// Give the swatches of `lib`, taken from document `d`, the colors `d` shows, for a file of a
+/// `format` that holds only the colors on screen: a gradient with two spot inks printed over each
+/// other ([`inks::shown_gradient`]), in at most [`MAX_SPREAD_STOPS`] stops or as many as it has of
+/// its own, and a spot color as its linked art shows it
+/// ([`vectorcraft_doc::Document::linked_color`]). Gives the positions in [`SwatchLibrary::iter`] of
+/// the gradients that needed more stops than that.
+fn show_colors(d: &vectorcraft_doc::Document, lib: &mut SwatchLibrary, format: PaletteFormat) -> Vec<usize> {
+    let mut limited = Vec::new();
+    let swatches = lib.swatches.iter_mut().chain(lib.groups.iter_mut().flat_map(|g| &mut g.swatches));
+    for (i, w) in swatches.enumerate().filter(|(_, w)| format.holds(&w.paint)) {
+        match &mut w.paint {
+            Paint::Solid { color, swatch: None, .. } => *color = d.linked_color(*color, w.spot),
+            Paint::Gradient(g) => {
+                if let Some(mut shown) = inks::shown_gradient(d, &g.gradient) {
+                    // Fit the expanded stops in display RGB to match browser interpolation.
+                    let curve = shown.without_links().expanded_stops().into_iter();
+                    shown.stops = curve
+                        .map(|(offset, color, opacity)| GradientStop {
+                            opacity,
+                            ..GradientStop::new(offset, Color::from_display_rgb(color.to_rgb()))
+                        })
+                        .collect();
+                    let (fitted, thinned) = shown.fitted_thinned(MAX_SPREAD_STOPS.max(g.gradient.stops.len()));
+                    g.gradient = fitted.into_owned();
+                    if thinned {
+                        limited.push(i);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    limited
+}
+
+/// The warning that the gradient swatches `names` are written without some of the stops that show
+/// their colors; `None` without names. It names the first 20 and counts the rest.
+fn stop_limit_warning(names: &[String]) -> Option<String> {
+    const NAMED: usize = 20;
+    let (named, rest) = names.split_at(names.len().min(NAMED));
+    let (mut list, limit) = (named.join(", "), MAX_SPREAD_STOPS);
+    if !rest.is_empty() {
+        list += &format!(" and {} more", rest.len());
+    }
+    (!names.is_empty()).then(|| format!("some color stops were left out of gradient swatches that need more than {limit} of them in CSS: {list}"))
+}
+
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.library.save";
     let path = text_param(p, "path", C)?;
-    let format = match text_param(p, "format", C)?.or_else(|| path.map(|p| p.rsplit_once('.').map_or("", |(_, e)| e))).filter(|f| !f.is_empty()) {
+    let file = path.and_then(|p| std::path::Path::new(p).file_name()?.to_str());
+    let ext = file.and_then(|f| f.rsplit_once('.').map(|(_, ext)| ext)).filter(|f| !f.is_empty());
+    let format = match text_param(p, "format", C)?.or(ext) {
         Some(f) => PaletteFormat::parse(f).ok_or_else(|| bad(C, format!("unknown format `{f}` (vcswatches, gpl, ase or css)")))?,
         None => PaletteFormat::Native,
     };
     let names = names_param(p, C)?;
     let st = s.doc()?;
     let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
-    let lib = document_library(&st.doc, &names, name, false, C)?;
-    let bytes = palette_io::write(&lib, format).map_err(|e| bad(C, e))?;
+    let mut lib = document_library(&st.doc, &names, name, false, C)?;
+    // The colors on screen are those of the document's own profiles.
+    let (bytes, limited) = with_active(doc_cms(&st.doc), || {
+        let limited = if matches!(format, PaletteFormat::Gpl | PaletteFormat::Css) { show_colors(&st.doc, &mut lib, format) } else { vec![] };
+        let written = palette_io::write_noting(&lib, format)?;
+        // A gradient cut to fit the limit can need stops for its opacity too: it is named once.
+        let limited: BTreeSet<_> = limited.into_iter().chain(written.limited).collect();
+        Ok((written.bytes, limited))
+    })
+    .map_err(|e: String| bad(C, e))?;
     let data = if format.binary() { FileData::Binary(bytes) } else { FileData::Text(String::from_utf8_lossy(&bytes).into_owned()) };
-    let mut out = json!({"format": format.id(), "count": lib.iter().filter(|w| format.holds(&w.paint)).count()});
+    let limited_names: Vec<_> = lib.iter().enumerate().filter(|(i, _)| limited.contains(i)).map(|(_, w)| w.name.clone()).collect();
+    let warnings: Vec<String> = stop_limit_warning(&limited_names).into_iter().collect();
+    let mut out = json!({"format": format.id(), "count": lib.iter().filter(|w| format.holds(&w.paint)).count(), "warnings": warnings});
     s.swatch_libraries.write(p, &lib.name, format.id(), data, &mut out, C)?;
     Ok(out)
 }
@@ -862,46 +1002,49 @@ fn too_big_message(max: usize) -> String {
     format!("the file is larger than {} MB", max >> 20)
 }
 
-/// Whether the library `p` gives (`path`, `data` or `dataBase64`) is larger than `max` bytes,
-/// checked before the file is read, copied or decoded.
-pub(crate) fn library_too_big(p: &Value, cmd: &str, max: usize) -> Result<bool> {
-    Ok(match text_param(p, "path", cmd)? {
-        Some(path) => super::fileio::file_stamp(path).is_some_and(|(len, _)| len > max as u64),
-        None => match text_param(p, "data", cmd)? {
-            Some(text) => text.len() > max,
-            // Base64 holds 3 bytes in every 4 characters (padding and white space hold none).
-            None => {
-                text_param(p, "dataBase64", cmd)?.is_some_and(|b| b.bytes().filter(|c| *c != b'=' && !c.is_ascii_whitespace()).count() * 3 / 4 > max)
-            }
-        },
-    })
+/// The bytes of the library `p` gives (`path`, `data` or `dataBase64`), counted before the file is read,
+/// copied or decoded: 0 when there is none.
+pub(crate) fn library_len(p: &Value, cmd: &str) -> Result<u64> {
+    if let Some(path) = text_param(p, "path", cmd)? {
+        return Ok(super::fileio::file_stamp(path).map_or(0, |(len, _)| len));
+    }
+    if let Some(text) = text_param(p, "data", cmd)? {
+        return Ok(text.len() as u64);
+    }
+    // Base64 holds 3 bytes in every 4 characters (padding and white space hold none).
+    let digits = |b: &str| b.bytes().filter(|c| *c != b'=' && !c.is_ascii_whitespace()).count() as u64;
+    Ok(text_param(p, "dataBase64", cmd)?.map_or(0, |b| digits(b) * 3 / 4))
 }
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.library.load";
-    let max = super::place::document::MAX_FILE;
-    if library_too_big(p, C, max)? {
-        return Err(bad(C, too_big_message(max)));
+    let len = library_len(p, C)?;
+    let max = super::place::document::file_room(len);
+    if len > max as u64 {
+        return Err(bad(C, super::place::document::no_room()));
     }
     let mut designs = None;
     // The document a library with pattern swatches was read from, which holds their patterns.
     let mut patterns = None;
+    let mut warnings = vec![];
     // The file is read no further than the limit, so a file that grew since it was checked is
     // refused too.
-    let (info, lib) = s.swatch_libraries.load_within(p, C, Some(max), |bytes, file| {
+    let (info, lib) = s.swatch_libraries.load_within(p, C, Some(max), |held, file| {
         // A library file, or a document whose swatches become the library and whose graph
-        // designs the Graph Column and Graph Marker dialogs offer.
-        if palette_io::sniff_bytes(bytes) {
+        // designs the Graph Column and Graph Marker dialogs offer. A document whose reader takes
+        // parts stays on disk, so Source::head gives only its first bytes.
+        let palette = (!matches!(held, Source::File(_))).then_some(held.head()).filter(|bytes| palette_io::sniff_bytes(bytes));
+        if let Some(bytes) = palette {
             return palette_io::read_bytes(bytes, stem(file)).map_err(|e| bad(C, e));
         }
-        let loaded = super::fileio::load(file, bytes).map_err(|e| bad(C, e.to_string()))?;
+        let mut loaded = super::fileio::load_library_document(file, held, p, C)?;
         if loaded.preview_only {
             return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
         }
         // A `.ai`, EPS or PostScript file without a palette of its own opens with the default swatches.
         let defaults = matches!(loaded.format.id, "ai" | "ait" | "eps" | "ps") && has_only_default_swatches(&loaded.doc);
         let mut lib = document_library(&loaded.doc, &[], stem(file).to_string(), true, C)?;
-        let doc_designs = super::clipboard::resources::graph_design_library(&loaded.doc);
+        let doc_designs = super::clipboard::resources::graph_design_library(&loaded.doc).map_err(|e| bad(C, e.to_string()))?;
         if defaults || lib.is_empty() {
             // A document with graph designs loads for them, with no swatches.
             if doc_designs.is_none() {
@@ -911,6 +1054,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
             lib.groups.clear();
         }
         designs = doc_designs;
+        warnings = loaded.take_library_notes();
         if lib.iter().any(|w| matches!(w.paint, Paint::Pattern { .. })) {
             patterns = Some(Arc::new(loaded.doc));
         }
@@ -921,7 +1065,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let count = designs.as_ref().map_or(0, |d| d.graph_designs.len());
     s.graph_design_libraries.set(&info.id, &info.name, designs);
-    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len(), "graphDesigns": count}))
+    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len(), "graphDesigns": count, "warnings": warnings}))
 }
 
 /// `d`'s swatches and color groups are exactly the default ones of a color mode, as a new
@@ -999,24 +1143,207 @@ fn picked<'a>(lib: &'a SwatchLibrary, names: &[String], cmd: &str) -> Result<Vec
     Ok(out)
 }
 
-/// The swatch of `d` that library pattern swatch `w` stands for once its pattern is `target` in `d`:
-/// one that paints `target` placed as `w` places its pattern, named as `w` or a numbered copy of
-/// that name ("Tiles 2"); for a swatch named after its pattern, under any name.
-fn library_pattern_swatch(d: &vectorcraft_doc::Document, w: &Swatch, target: &str) -> Option<String> {
-    let Paint::Pattern { pattern, xf } = &w.paint else { return None };
-    let paint = Paint::Pattern { pattern: target.to_string(), xf: *xf };
-    let named = |n: &str| {
-        w.name == *pattern
-            || n == w.name
-            || n.strip_prefix(w.name.as_str())
-                .and_then(|r| r.strip_prefix(' '))
-                .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
-    };
-    d.swatches_iter().find(|x| x.paint == paint && named(&x.name)).map(|x| x.name.clone())
+/// The swatch of `d` that library pattern swatch `w` stands for once its pattern is `target` in `d`
+/// ([`PatternSwatches::library_swatch`]).
+pub(crate) fn library_pattern_swatch(d: &vectorcraft_doc::Document, w: &Swatch, target: &str) -> Option<String> {
+    PatternSwatches::of(d).library_swatch(w, target).map(str::to_string)
+}
+
+/// A pattern as a swatch places it: its name, and the coefficients of its transform, zero without its
+/// sign.
+type PlacedPattern = (String, [u64; 6]);
+
+/// The document's pattern swatches by the pattern they paint and how they place it, while
+/// `swatch.library.add` looks up a swatch for each pattern it adds. A swatch added to the document is
+/// noted with [`PatternSwatches::push`].
+#[derive(Debug, Default)]
+struct PatternSwatches {
+    of: HashMap<PlacedPattern, PatternSwatchNames>,
+    /// How many swatches have been noted, which orders those of one list.
+    noted: usize,
+}
+
+/// The swatches that place one pattern alike, in the document's order: each one's list (0 for the
+/// ungrouped swatches, a color group's place + 1) and its number in the order they were noted.
+#[derive(Debug, Default)]
+struct PatternSwatchNames {
+    names: BTreeMap<(usize, usize), String>,
+    /// Those of each name, the numbered copies of it ("Tiles 2") included.
+    named: HashMap<String, BTreeSet<(usize, usize)>>,
+}
+
+impl PatternSwatches {
+    fn of(d: &vectorcraft_doc::Document) -> Self {
+        let mut all = Self::default();
+        d.swatches.iter().for_each(|w| all.push(0, w));
+        for (i, g) in d.swatch_groups.iter().enumerate() {
+            g.swatches.iter().for_each(|w| all.push(i + 1, w));
+        }
+        all
+    }
+
+    /// The pattern `paint` paints; `None` for another paint, or one that equals no paint.
+    fn placed(paint: &Paint) -> Option<PlacedPattern> {
+        let Paint::Pattern { pattern, xf } = paint else { return None };
+        let coeffs = xf.as_coeffs();
+        // Adding zero takes the sign off a negative zero.
+        (!coeffs.iter().any(|c| c.is_nan())).then(|| (pattern.clone(), coeffs.map(|c| (c + 0.0).to_bits())))
+    }
+
+    /// The name that numbered copy `name` ("Tiles 2") is numbered after.
+    fn numbered_after(name: &str) -> Option<&str> {
+        numbered_name(name).then(|| name.rsplit_once(' '))?.map(|(base, _)| base)
+    }
+
+    /// Note swatch `w`, the last of its list.
+    fn push(&mut self, list: usize, w: &Swatch) {
+        #[cfg(test)]
+        counts::SWATCHES_NOTED.with(|c| c.set(c.get() + 1));
+        let Some(placed) = Self::placed(&w.paint) else { return };
+        let at = (list, self.noted);
+        self.noted += 1;
+        let alike = self.of.entry(placed).or_default();
+        for name in std::iter::once(w.name.as_str()).chain(Self::numbered_after(&w.name)) {
+            alike.named.entry(name.to_string()).or_default().insert(at);
+        }
+        alike.names.insert(at, w.name.clone());
+    }
+
+    /// The name of the first swatch that paints `paint`.
+    fn first(&self, paint: &Paint) -> Option<&str> {
+        self.of.get(&Self::placed(paint)?)?.names.first_key_value().map(|(_, name)| name.as_str())
+    }
+
+    /// Forget the first swatch that paints `paint`, which has left the document.
+    fn forget_first(&mut self, paint: &Paint) {
+        let Some(alike) = Self::placed(paint).and_then(|placed| self.of.get_mut(&placed)) else { return };
+        let Some((at, own)) = alike.names.pop_first() else { return };
+        for name in std::iter::once(own.as_str()).chain(Self::numbered_after(&own)) {
+            if let Some(places) = alike.named.get_mut(name) {
+                places.remove(&at);
+            }
+        }
+    }
+
+    /// The document's swatch that library pattern swatch `w` stands for once its pattern is `target`
+    /// in the document: one that paints `target` placed as `w` places its pattern, named as `w` or a
+    /// numbered copy of that name ("Tiles 2"); for a swatch named after its pattern, under any name.
+    fn library_swatch(&self, w: &Swatch, target: &str) -> Option<&str> {
+        let Paint::Pattern { pattern, xf } = &w.paint else { return None };
+        let paint = Paint::Pattern { pattern: target.to_string(), xf: *xf };
+        if w.name == *pattern {
+            return self.first(&paint);
+        }
+        let alike = self.of.get(&Self::placed(&paint)?)?;
+        alike.names.get(alike.named.get(&w.name)?.first()?).map(String::as_str)
+    }
+}
+
+/// How much `swatch.library.add` reads, for the tests.
+#[cfg(test)]
+pub(crate) mod counts {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// How many swatches [`super::PatternSwatches`] has been given on this thread.
+        pub(super) static SWATCHES_NOTED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn swatches_noted() -> usize {
+        SWATCHES_NOTED.with(Cell::get)
+    }
+}
+
+/// The swatches that patterns, tints and gradients bring with them as `swatch.library.add` adds a
+/// library's swatches, found by their library name without searching all of them.
+#[derive(Debug, Default)]
+struct Brought {
+    /// (library name, document name).
+    list: Vec<(String, String)>,
+    /// Where each library name is in `list`.
+    at: HashMap<String, BTreeSet<usize>>,
+}
+
+impl Brought {
+    fn push(&mut self, from: String, to: String) {
+        self.at.entry(from.clone()).or_default().insert(self.list.len());
+        self.list.push((from, to));
+    }
+
+    /// Whether it holds a swatch of library name `from`.
+    fn has(&self, from: &str) -> bool {
+        self.at.get(from).is_some_and(|places| !places.is_empty())
+    }
+
+    /// Takes out the first swatch of library name `from` whose document name `fits` → that name.
+    /// The last of the list takes its place.
+    fn take(&mut self, from: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+        let places = self.at.get_mut(from)?;
+        let i = places.iter().copied().find(|&i| self.list.get(i).is_some_and(|(_, to)| fits(to)))?;
+        places.remove(&i);
+        let last = self.list.len() - 1;
+        let (_, to) = self.list.swap_remove(i);
+        if let Some((moved, _)) = self.list.get(i)
+            && let Some(places) = self.at.get_mut(moved)
+        {
+            places.remove(&last);
+            places.insert(i);
+        }
+        Some(to)
+    }
+}
+
+/// Where the document's swatches are by name while `swatch.library.add` moves the ones a pattern brought
+/// to the places of the library's. A swatch taken out stays in the document until [`Places::settle`]
+/// removes all of them at once, so that the places of the others hold until then.
+#[derive(Debug, Default)]
+struct Places {
+    /// `None` until a lookup needs it.
+    index: Option<SwatchIndex>,
+    /// The places among the ungrouped swatches of those taken out.
+    left: HashSet<usize>,
+}
+
+impl Places {
+    /// Read the swatches of `d` for the lookups that follow, unless they have been read.
+    fn read(&mut self, d: &vectorcraft_doc::Document) {
+        self.index.get_or_insert_with(|| SwatchIndex::of(d));
+    }
+
+    /// Swatch `name` of `d` as `Document::swatch` finds it, those taken out aside. `None` when `d` has
+    /// not been read.
+    fn get<'d>(&self, d: &'d vectorcraft_doc::Document, name: &str) -> Option<&'d Swatch> {
+        self.index.as_ref()?.get(d, name)
+    }
+
+    /// Note a swatch added to the document at `place` under a name no other has.
+    fn added(&mut self, name: &str, place: SwatchPlace) {
+        if let Some(index) = &mut self.index {
+            index.note(name, place);
+        }
+    }
+
+    /// Take ungrouped swatch `name` out of `d` → the swatch.
+    fn take_out(&mut self, d: &vectorcraft_doc::Document, name: &str) -> Option<Swatch> {
+        let i = self.index.as_mut()?.forget_ungrouped(name)?;
+        let w = d.swatches.get(i)?.clone();
+        self.left.insert(i);
+        Some(w)
+    }
+
+    /// Remove the swatches taken out from `d`, whose swatches are read again for the next lookup.
+    fn settle(&mut self, d: &mut vectorcraft_doc::Document) {
+        self.index = None;
+        let left = std::mem::take(&mut self.left);
+        if !left.is_empty() {
+            let mut places = 0..;
+            d.swatches.retain(|_| places.next().is_none_or(|i: usize| !left.contains(&i)));
+        }
+    }
 }
 
 /// Every name a swatch or colour group of `d` uses (they share one namespace, with the registration swatch).
-fn taken_names(d: &vectorcraft_doc::Document) -> HashSet<String> {
+pub(in crate::cmd) fn taken_names(d: &vectorcraft_doc::Document) -> HashSet<String> {
     let names = d.swatches_iter().map(|w| &w.name).chain(d.swatch_groups.iter().map(|g| &g.name));
     names.cloned().chain([REGISTRATION.to_string()]).collect()
 }
@@ -1057,9 +1384,11 @@ fn pattern_swatch_name(w: &Swatch, target: &str, made: Option<String>, taken: &m
     match made {
         _ if named_after && owns && numbered_name(&w.name) && !taken.contains(&w.name) => w.name.clone(),
         _ if !owns && numbered_name(&w.name) && !taken.contains(&w.name) => {
-            let mut held = taken.clone();
-            held.insert(w.name.clone());
-            free_copy_in(&mut held, &w.name, reserved)
+            // Its own name is held back for the numbering only.
+            taken.insert(w.name.clone());
+            let name = free_copy_in(taken, &w.name, reserved);
+            taken.remove(&w.name);
+            name
         }
         Some(made) if named_after => made,
         None if named_after && (target == w.name || !reserved(target)) => free_copy_in(taken, target, reserved),
@@ -1130,6 +1459,99 @@ fn linked_names(p: &Paint) -> Vec<&str> {
     }
 }
 
+/// The Lab spot colors that paints of a library link to, by name, and how a document's Spot Colors option shows them.
+/// A library stores a tint or gradient stop with the color its spot color had in the document it was saved from: the Lab
+/// color, or the CMYK equivalent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LabSpots {
+    /// The Lab color of each spot color.
+    spots: BTreeMap<String, Color>,
+    /// Whether the document shows them in Lab values ([`vectorcraft_doc::Document::spot_use_lab`]).
+    use_lab: bool,
+}
+
+impl LabSpots {
+    /// The Lab spot colors that `paints`, those of swatches of `lib`, link to, as `d` shows them: a name is the library's
+    /// first swatch of it when that is a global or spot color, else the first one of `d`, as `swatch.library.add` links
+    /// them.
+    pub fn of<'a>(d: &vectorcraft_doc::Document, lib: &'a SwatchLibrary, paints: impl Iterator<Item = &'a Paint>) -> Self {
+        let mut names: HashSet<&str> = paints.flat_map(linked_names).collect();
+        if names.is_empty() {
+            return Self::default();
+        }
+        let (own, process): (Vec<&Swatch>, Vec<_>) = lib.iter().filter(|w| names.remove(w.name.as_str())).partition(|w| w.global || w.spot);
+        names.extend(process.iter().map(|w| w.name.as_str()));
+        Self::among(d, own.into_iter().chain(d.swatches_iter().filter(|w| names.remove(w.name.as_str()))))
+    }
+
+    /// The Lab spot colors among `swatches`, as `d` shows them.
+    fn among<'a>(d: &vectorcraft_doc::Document, swatches: impl Iterator<Item = &'a Swatch>) -> Self {
+        let lab = swatches.filter(|w| w.spot).filter_map(|w| match w.paint {
+            Paint::Solid { color: color @ Color::Lab { .. }, swatch: None, .. } => Some((w.name.clone(), color)),
+            _ => None,
+        });
+        Self { spots: lab.collect(), use_lab: d.spot_use_lab }
+    }
+
+    /// `paint` with each color linked to one of these swatches as a tint of the color the document shows for the swatch;
+    /// `None` when `paint` has those colors.
+    pub fn shown(&self, paint: &Paint) -> Option<Paint> {
+        if self.spots.is_empty() || matches!(paint, Paint::Pattern { .. } | Paint::None) {
+            return None;
+        }
+        let mut out = paint.clone();
+        out.map_links_keeping_mixes(&mut self.follow());
+        (out != *paint).then_some(out)
+    }
+
+    /// Recolors the colors linked to these swatches as [`Self::shown`] shows them; true when a color changed.
+    fn follow(&self) -> impl FnMut(&mut Color, &mut Option<String>, &mut f32) -> bool + '_ {
+        let mut inks: HashMap<&str, Color> = HashMap::new();
+        move |color, link, tint| {
+            let Some((name, lab)) = link.as_deref().and_then(|n| self.spots.get_key_value(n)) else { return false };
+            let ink = if self.use_lab { *lab } else { *inks.entry(name.as_str()).or_insert_with(|| vectorcraft_doc::Document::cmyk_ink(*lab)) };
+            let new = ink.tinted(*tint);
+            std::mem::replace(color, new) != new
+        }
+    }
+}
+
+/// `lib` with its tints and gradients in the colors that document `d` shows them in ([`LabSpots`]); `None` when they
+/// stay as they are.
+fn shown_library(d: &vectorcraft_doc::Document, lib: &SwatchLibrary) -> Option<SwatchLibrary> {
+    let labs = LabSpots::of(d, lib, lib.iter().map(|w| &w.paint));
+    if labs.spots.is_empty() {
+        return None;
+    }
+    let mut out = lib.clone();
+    let mut follow = labs.follow();
+    let swatches = out.swatches.iter_mut().chain(out.groups.iter_mut().flat_map(|g| &mut g.swatches));
+    for w in swatches {
+        w.paint.map_links_keeping_mixes(&mut follow);
+    }
+    Some(out)
+}
+
+/// `src`, the document that holds a library's patterns, with the art of the patterns in the colors that document `d`
+/// shows it in ([`LabSpots`]); `None` when it stays as it is.
+pub fn shown_patterns(d: &vectorcraft_doc::Document, src: &vectorcraft_doc::Document) -> Option<vectorcraft_doc::Document> {
+    // Lab values are the same in both; a CMYK equivalent can come from another profile.
+    if d.spot_use_lab && src.spot_use_lab {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let labs = LabSpots::among(d, src.swatches_iter().filter(|w| seen.insert(w.name.as_str())));
+    if labs.spots.is_empty() {
+        return None;
+    }
+    let mut out = src.clone();
+    out.spot_use_lab = d.spot_use_lab;
+    let mut follow = labs.follow();
+    let changed = map_swatch_paints(&mut out, &mut |p| p.map_links_keeping_mixes(&mut follow)) > 0;
+    // The option also decides the colors between stops of different inks.
+    (changed || src.spot_use_lab != d.spot_use_lab).then_some(out)
+}
+
 /// Paint `p` with each link to a swatch that `links` names changed to the name it maps to.
 fn relinked(p: &Paint, links: &HashMap<String, String>) -> Paint {
     let mut out = p.clone();
@@ -1152,6 +1574,113 @@ fn all_linked(p: &Paint, links: &HashMap<String, String>) -> bool {
     linked_names(p).iter().all(|n| *n == REGISTRATION || links.contains_key(*n))
 }
 
+/// Whether swatches `x` and `w` are both global or both not, and both spot or both not.
+fn same_kind(x: &Swatch, w: &Swatch) -> bool {
+    x.global == w.global && x.spot == w.spot
+}
+
+/// [`same_kind`] when `w` is a color, which is the same swatch only as the same kind: a library
+/// global color is not the document's process color of the same name and paint, which a tint cannot
+/// link to.
+fn same_color_kind(x: &Swatch, w: &Swatch) -> bool {
+    w.paint.color().is_none() || same_kind(x, w)
+}
+
+/// Whether the document's swatch `x`, numbered after library swatch `w`, is the copy of `w` that an
+/// earlier add or a pattern's art brought in: it has `paint`, `w`'s paint as linked in the document,
+/// and `w`'s kind. A copy whose name the library gives a swatch of the same paint (`named`) stands
+/// for that swatch alone, as adding that swatch finds it under its own name. That paint is compared
+/// with its colors linked as `links` says ([`relinked`]).
+fn stands_for(x: &Swatch, w: &Swatch, paint: &Paint, named: Option<&Swatch>, links: &HashMap<String, String>) -> bool {
+    x.paint == *paint && same_kind(x, w) && !named.is_some_and(|l| relinked(&l.paint, links) == x.paint && same_color_kind(x, l))
+}
+
+/// Swatches of a document by name (the first of a name wins, as in `Document::swatch`), looked up once
+/// so that a large palette takes linear time.
+struct DocSwatches<'a> {
+    by_name: HashMap<&'a str, &'a Swatch>,
+    /// The numbered copies ("Ink 2") by the name they are numbered after, in order.
+    copies: HashMap<&'a str, Vec<&'a Swatch>>,
+}
+
+impl<'a> DocSwatches<'a> {
+    /// The swatches of `d` whose names `wanted` takes.
+    fn new(d: &'a vectorcraft_doc::Document, wanted: impl Fn(&str) -> bool) -> Self {
+        let mut by_name = HashMap::new();
+        let mut copies: HashMap<&str, Vec<&Swatch>> = HashMap::new();
+        for w in d.swatches_iter().filter(|w| wanted(&w.name)) {
+            let std::collections::hash_map::Entry::Vacant(e) = by_name.entry(w.name.as_str()) else { continue };
+            e.insert(w);
+            if let Some((base, _)) = w.name.rsplit_once(' ').filter(|_| numbered_name(&w.name)) {
+                copies.entry(base).or_default().push(w);
+            }
+        }
+        Self { by_name, copies }
+    }
+}
+
+/// The swatches of `lib` whose names `wanted` takes, by name (the first of a name wins).
+fn library_by_name(lib: &SwatchLibrary, wanted: impl Fn(&str) -> bool) -> HashMap<&str, &Swatch> {
+    let mut by_name = HashMap::new();
+    for w in lib.iter().filter(|w| wanted(&w.name)) {
+        by_name.entry(w.name.as_str()).or_insert(w);
+    }
+    by_name
+}
+
+/// The first of `copies` ([`DocSwatches::copies`]) that [`stands_for`] library swatch `w`.
+fn numbered_copy<'a>(
+    copies: &HashMap<&str, Vec<&'a Swatch>>,
+    lib_by_name: &HashMap<&str, &Swatch>,
+    w: &Swatch,
+    paint: &Paint,
+    links: &HashMap<String, String>,
+) -> Option<&'a str> {
+    let found = copies.get(w.name.as_str())?.iter().find(|x| stands_for(x, w, paint, lib_by_name.get(x.name.as_str()).copied(), links));
+    found.map(|x| x.name.as_str())
+}
+
+/// The names that some global and spot colors of a library get in a document when `swatch.library.add`
+/// adds a tint or gradient that links to them, without the colors themselves. It holds only the swatches
+/// and color groups with one of their names or a numbered one after it, as a panel makes it every frame.
+pub struct LinkNames<'a> {
+    doc: DocSwatches<'a>,
+    groups: HashSet<&'a str>,
+    lib_by_name: HashMap<&'a str, &'a Swatch>,
+}
+
+impl<'a> LinkNames<'a> {
+    /// The names in `d` of `colors`, swatches of `lib`.
+    pub fn new(d: &'a vectorcraft_doc::Document, lib: &'a SwatchLibrary, colors: &[&Swatch]) -> Self {
+        let names: HashSet<&str> = colors.iter().map(|w| w.name.as_str()).collect();
+        let wanted = |n: &str| names.contains(n) || n.rsplit_once(' ').is_some_and(|(base, _)| names.contains(base));
+        Self {
+            doc: DocSwatches::new(d, wanted),
+            groups: d.swatch_groups.iter().map(|g| g.name.as_str()).filter(|n| wanted(n)).collect(),
+            lib_by_name: library_by_name(lib, wanted),
+        }
+    }
+
+    /// The name that `w`, one of the colors given to [`Self::new`], gets: its own when the document has the
+    /// same color under it, else its numbered copy's, else its own or, when the document gives that name
+    /// to another swatch or a color group, the first free numbered one.
+    pub fn name_of(&self, w: &Swatch) -> String {
+        let existing = self.doc.by_name.get(w.name.as_str());
+        if existing.is_some_and(|x| x.paint == w.paint && same_kind(x, w)) {
+            return w.name.clone();
+        }
+        if let Some(copy) = numbered_copy(&self.doc.copies, &self.lib_by_name, w, &w.paint, &HashMap::new()) {
+            return copy.to_string();
+        }
+        let taken = |n: &str| self.doc.by_name.contains_key(n) || self.groups.contains(n);
+        if !taken(&w.name) {
+            return w.name.clone();
+        }
+        let free = (2..).map(|i| format!("{} {i}", w.name)).find(|n| !taken(n) && !self.lib_by_name.contains_key(n.as_str()));
+        free.unwrap_or_else(|| w.name.clone())
+    }
+}
+
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.library.add";
     let (info, lib) = library_param(s, p, C)?;
@@ -1163,32 +1692,18 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let focus = switch_or(p, "focus", true, C)?;
     switch_or(p, "defaultsOnly", false, C)?;
+    let d = &s.doc()?.doc;
+    // The tints, gradients and pattern art come in with the colors that art linked to the same swatches shows here.
+    let lib = shown_library(d, &lib).map_or(lib, Arc::new);
     let picked = picked(&lib, &names_param(p, C)?, C)?;
     // Swatches the document already has (same name and paint; for a pattern swatch, a swatch of the
     // same pattern) are reused, not added again. The patterns are in a built-in pattern library's
     // document, or in the document a loaded library was read from.
     let patterns = patternlib::library_doc(&info.id).or_else(|| s.swatch_libraries.pattern_doc(&info.id));
-    let d = &s.doc()?.doc;
-    // The document's swatches by name (the first of a name wins, as in `Document::swatch`), looked
-    // up once so that a large palette takes linear time.
-    let mut by_name: std::collections::HashMap<&str, &Swatch> = std::collections::HashMap::new();
-    // The document's numbered copies ("Ink 2") by the name they are numbered after, in order.
-    let mut copies: HashMap<&str, Vec<&Swatch>> = HashMap::new();
-    for w in d.swatches_iter() {
-        let std::collections::hash_map::Entry::Vacant(e) = by_name.entry(w.name.as_str()) else { continue };
-        e.insert(w);
-        if let Some((base, n)) = w.name.rsplit_once(' ')
-            && !n.is_empty()
-            && n.bytes().all(|b| b.is_ascii_digit())
-        {
-            copies.entry(base).or_default().push(w);
-        }
-    }
-    // The library's swatches by name (the first of a name wins), looked up once.
-    let mut lib_by_name: HashMap<&str, &Swatch> = HashMap::new();
-    for w in lib.swatches.iter().chain(lib.groups.iter().flat_map(|g| &g.swatches)) {
-        lib_by_name.entry(w.name.as_str()).or_insert(w);
-    }
+    let picks_pattern = picked.iter().any(|(_, w)| matches!(w.paint, Paint::Pattern { .. }));
+    let patterns = patterns.map(|src| picks_pattern.then(|| shown_patterns(d, &src)).flatten().map_or(src, Arc::new));
+    let DocSwatches { by_name, copies } = DocSwatches::new(d, |_| true);
+    let lib_by_name = library_by_name(&lib, |_| true);
     // A swatch a pattern's art brings under a numbered name skips the library's numbered names,
     // which a later add looks up as those swatches'. Only the names a picked pattern's swatches and
     // patterns can come in under, their own or one numbered after them, are needed.
@@ -1210,20 +1725,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Arc::new(lib_by_name.iter().filter(|(n, _)| numbered_name(n) && can_take(n)).map(|(n, w)| (n.to_string(), (*w).clone())).collect());
     let group_names: HashSet<&str> = d.swatch_groups.iter().map(|g| g.name.as_str()).collect();
     // A color whose name the document gives another color, or a color group, is the numbered copy
-    // of it that an earlier add or a pattern's art brought in, when that copy is the same color. A
-    // numbered copy whose name the library gives a swatch of the same paint stands for that swatch
-    // alone, as adding that swatch finds it under its own name. Paints are compared with their
-    // colors linked as `links` says ([`relinked`]).
-    let same_kind = |x: &Swatch, w: &Swatch| x.global == w.global && x.spot == w.spot;
-    // A color is the same swatch only as the same kind: a library global color is not the
-    // document's process color of the same name and paint, which a tint cannot link to.
-    let same_color_kind = |x: &Swatch, w: &Swatch| w.paint.color().is_none() || same_kind(x, w);
-    let numbered = |w: &Swatch, paint: &Paint, links: &HashMap<String, String>| {
-        let c = copies.get(w.name.as_str())?;
-        let own = |x: &Swatch| lib_by_name.get(x.name.as_str()).is_some_and(|l| relinked(&l.paint, links) == x.paint && same_color_kind(x, l));
-        let found = c.iter().find(|x| !own(x) && x.paint == *paint && same_kind(x, w));
-        found.map(|x| x.name.clone())
-    };
+    // of it that an earlier add or a pattern's art brought in, when that copy is the same color
+    // ([`stands_for`]).
+    let numbered =
+        |w: &Swatch, paint: &Paint, links: &HashMap<String, String>| numbered_copy(&copies, &lib_by_name, w, paint, links).map(str::to_string);
     let unlinked = HashMap::new();
     // Whether a library global or spot color that paint `p` links to has no place in `links`
     // while the document gives its name another swatch, which such a link would find instead.
@@ -1278,12 +1783,13 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(restore)
     };
+    let mut pattern_swatches = PatternSwatches::of(d);
     // `paint` is `w`'s paint with the colors it links to as `links` has them in the document → the
     // name of the document's swatch, and the library colors to bring back for it ([`fit`]).
     let there = |w: &Swatch, paint: &Paint, links: &HashMap<String, String>| -> Option<(String, Vec<String>)> {
         if let (Paint::Pattern { pattern, .. }, Some(_)) = (&w.paint, &patterns) {
             let (target, _) = present.get(pattern.as_str())?.as_ref()?;
-            return library_pattern_swatch(d, w, target).map(|n| (n, vec![]));
+            return pattern_swatches.library_swatch(w, target).map(|n| (n.to_string(), vec![]));
         }
         if let Some(restore) = by_name.get(w.name.as_str()).filter(|x| same_color_kind(x, w)).and_then(|x| fit(x, w, links)) {
             return Some((w.name.clone(), restore));
@@ -1350,6 +1856,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // the document has no swatch of that name (one deleted without unlinking them): they come back
     // under their own names.
     let mut restore: Vec<String> = vec![];
+    let mut restoring: HashSet<String> = HashSet::new();
     // Those that this call picks: they are added first, so that they keep their names, which the
     // art of a pattern added before them could otherwise take.
     let mut reserved: HashSet<String> = HashSet::new();
@@ -1362,7 +1869,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 for n in back {
                     if picked_names.contains(n.as_str()) {
                         reserved.insert(n);
-                    } else if !restore.contains(&n) {
+                    } else if restoring.insert(n.clone()) {
                         restore.push(n);
                     }
                 }
@@ -1388,6 +1895,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut links: HashMap<String, String> = existing.iter().filter(|(l, n)| base_of(l, n)).cloned().collect();
     links.extend(base_names);
+    let mut wrap = AddedWrap::new();
+    let mut warnings = vec![];
     let added: Vec<(String, String)> = if fresh.is_empty() && restore.is_empty() {
         vec![]
     } else {
@@ -1397,20 +1906,26 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             let mut reused = vec![];
             // Each library group goes into one document group: the group of that name the document
             // already had, or one made here.
-            let before = d.swatch_groups.len();
-            let mut placed: Vec<(&str, usize)> = vec![];
+            let mut had_groups: HashMap<String, usize> = HashMap::new();
+            for (i, g) in d.swatch_groups.iter().enumerate() {
+                had_groups.entry(g.name.clone()).or_insert(i);
+            }
+            let mut placed: HashMap<&str, usize> = HashMap::new();
             let mut taken = taken_names(d);
             // The swatches the patterns imported in this call brought with their art: (library
             // name, document name).
-            let mut brought: Vec<(String, String)> = vec![];
+            let mut brought = Brought::default();
+            let mut places = Places::default();
             // The colors to bring back come first, under their own names, which no swatch or color
             // group of the document has; the tints and gradients added here link to them too.
             for n in &restore {
                 let Some(b) = lib_by_name.get(n.as_str()) else { continue };
                 let name = free_in(&mut taken, &b.name);
-                d.swatches.push(Swatch { name: name.clone(), ..(*b).clone() });
+                let sw = Swatch { name: name.clone(), ..(*b).clone() };
+                pattern_swatches.push(0, &sw);
+                d.swatches.push(sw);
                 links.insert(n.clone(), name.clone());
-                brought.push((n.clone(), name));
+                brought.push(n.clone(), name);
             }
             // The swatches added here with a link `links` did not name yet: (document name, library
             // swatch).
@@ -1431,20 +1946,25 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                     // or spot color is only a document color of its paint and kind, as for `base_of`.
                     let colors_of = |d: &vectorcraft_doc::Document, colors: &[(String, String)], took: &[(String, String)]| {
                         let mut out: HashMap<String, String> = HashMap::new();
-                        for (from, to) in colors.iter().chain(took.iter().filter(|(from, _)| !picked_names.contains(from.as_str()))) {
+                        let took = took.iter().filter(|(from, _)| !picked_names.contains(from.as_str()));
+                        let named: Vec<&(String, String)> = colors.iter().chain(took).collect();
+                        let swatches = d.swatches_named(named.iter().map(|(_, to)| to.as_str()));
+                        for (from, to) in named {
                             let library = lib_by_name.get(from.as_str()).filter(|b| b.global || b.spot);
                             let fits = |x: &Swatch| (x.global || x.spot) && library.is_none_or(|b| x.paint == b.paint && same_kind(x, b));
-                            if d.swatch(to).is_some_and(fits) {
+                            if swatches.get(to.as_str()).copied().is_some_and(fits) {
                                 out.entry(from.clone()).or_insert_with(|| to.clone());
                             }
                         }
                         out
                     };
+                    // The import reads the document without the swatches moved so far.
+                    places.settle(d);
                     // The names learned from the copy, which the import into the document confirms.
                     let mut learned = vec![];
                     if pending.iter().any(|(_, w)| linked_names(&w.paint).iter().any(waited)) {
                         let mut probe = d.clone();
-                        let (_, colors, took) = patternlib::import(&mut probe, src, pattern, &lib_names)?;
+                        let (_, colors, took) = patternlib::try_import(&mut probe, src, pattern, &lib_names)?;
                         for (from, to) in colors_of(&probe, &colors, &took) {
                             if let std::collections::hash_map::Entry::Vacant(e) = links.entry(from.clone()) {
                                 e.insert(to);
@@ -1453,8 +1973,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                         }
                     }
                     let settled = settle(d, &mut pending, &links);
-                    let had = taken_names(d);
-                    let (target, colors, took) = patternlib::import(d, src, pattern, &lib_names)?;
+                    let had = d.swatches.len();
+                    let (target, colors, took) = patternlib::import(d, src, pattern, &lib_names, &mut wrap, &mut warnings)?;
                     // Those colors are the ones the library's tints of them link to, unless the
                     // document already has one for them. A name the copy gave that the import
                     // into the document did not give is replaced, and the tints linked to it are
@@ -1478,17 +1998,26 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                         relink_in(d, &settled, &links);
                         pending.extend(settled.into_iter().filter(|(_, w)| !all_linked(&w.paint, &links)));
                     }
-                    brought.extend(colors);
-                    if let Some(name) = library_pattern_swatch(d, w, &target).filter(|n| had.contains(n)) {
-                        reused.push((w.name.clone(), name));
-                        taken = taken_names(d);
+                    for (from, to) in colors {
+                        brought.push(from, to);
+                    }
+                    // An import adds its swatches after the ungrouped ones, under names not taken.
+                    let mut came: HashMap<String, usize> = d.swatches.iter().enumerate().skip(had).map(|(i, x)| (x.name.clone(), i)).collect();
+                    d.swatches.iter().skip(had).for_each(|x| pattern_swatches.push(0, x));
+                    if let Some(name) = pattern_swatches.library_swatch(w, &target).filter(|n| !came.contains_key(*n)) {
+                        reused.push((w.name.clone(), name.to_string()));
+                        taken.extend(came.into_keys());
                         continue;
                     }
-                    let made = patternlib::pattern_swatch(d, &target).filter(|n| !had.contains(n));
-                    if let Some(made) = &made {
-                        d.swatches.retain(|x| x.name != *made);
-                    }
-                    taken = taken_names(d);
+                    // The pattern's own swatch, which paints it as placed in its own space.
+                    let own = pattern_paint(&target);
+                    let made = pattern_swatches.first(&own).and_then(|n| came.remove_entry(n));
+                    let made = made.map(|(name, i)| {
+                        d.swatches.remove(i);
+                        pattern_swatches.forget_first(&own);
+                        name
+                    });
+                    taken.extend(came.into_keys());
                     let name = pattern_swatch_name(w, &target, made, &mut taken, &lib_by_name);
                     taken.insert(name.clone());
                     // The library swatch's placement of its pattern is kept.
@@ -1498,6 +2027,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                     };
                     (name.clone(), Swatch { name, paint, global: false, spot: false })
                 } else {
+                    if brought.has(&w.name) {
+                        places.read(d);
+                    }
                     // A color a pattern added earlier in this call brought with its art is that
                     // swatch when it shows the library swatch's color: it moves to the library
                     // swatch's place, when its colors link where the library swatch's do: to the
@@ -1512,20 +2044,16 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                                 None => {
                                     !picked_names.contains(l)
                                         && match lib_by_name.get(*l) {
-                                            Some(b) => d.swatch(t).is_some_and(|x| x.paint == b.paint && same_kind(x, b)),
+                                            Some(b) => places.get(d, t).is_some_and(|x| x.paint == b.paint && same_kind(x, b)),
                                             None => l == t,
                                         }
                                 }
                             })
                     };
                     let same = |to: &str| {
-                        d.swatch(to).is_some_and(|x| shows(&x.paint, &w.paint) && x.global == w.global && x.spot == w.spot && fits(&x.paint))
+                        places.get(d, to).is_some_and(|x| shows(&x.paint, &w.paint) && x.global == w.global && x.spot == w.spot && fits(&x.paint))
                     };
-                    let at = brought.iter().position(|(from, to)| *from == w.name && same(to));
-                    let moved = at.map(|i| brought.swap_remove(i).1).and_then(|n| {
-                        let i = d.swatches.iter().position(|x| x.name == n)?;
-                        Some(d.swatches.remove(i))
-                    });
+                    let moved = brought.take(&w.name, same).and_then(|n| places.take_out(d, &n));
                     match moved {
                         Some(sw) => (sw.name.clone(), sw),
                         None => {
@@ -1548,8 +2076,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 match group {
                     Some(g) => {
-                        let found = placed.iter().find(|(n, _)| *n == g).map(|&(_, i)| i);
-                        let i = match found.or_else(|| d.swatch_groups.iter().take(before).position(|x| x.name == *g)) {
+                        let i = match placed.get(g).or_else(|| had_groups.get(g)).copied() {
                             Some(i) => i,
                             None => {
                                 let name = free_in(&mut taken, g);
@@ -1557,15 +2084,20 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                                 d.swatch_groups.len() - 1
                             }
                         };
-                        if found.is_none() {
-                            placed.push((g, i));
-                        }
+                        placed.insert(g, i);
+                        places.added(&name, (i + 1, d.swatch_groups[i].swatches.len()));
+                        pattern_swatches.push(i + 1, &sw);
                         d.swatch_groups[i].swatches.push(sw);
                     }
-                    None => d.swatches.push(sw),
+                    None => {
+                        places.added(&name, (0, d.swatches.len()));
+                        pattern_swatches.push(0, &sw);
+                        d.swatches.push(sw);
+                    }
                 }
                 out.push((w.name.clone(), name));
             }
+            places.settle(d);
             // A library global or spot color that a tint or gradient added here links to, which the
             // document does not have and nothing in this call brought, comes in with it, as pasting
             // art painted with the tint brings its color. It is listed with the colors patterns
@@ -1584,10 +2116,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 let name = free_copy_in(&mut taken, &b.name, |x| lib_by_name.contains_key(x));
                 d.swatches.push(Swatch { name: name.clone(), ..(*b).clone() });
                 links.insert(n.to_string(), name.clone());
-                brought.push((n.to_string(), name));
+                brought.push(n.to_string(), name);
             }
             relink_in(d, &pending, &links);
-            Ok((out, reused, brought))
+            Ok((out, reused, brought.list))
         })?;
         existing.extend(reused);
         brought_alone = brought;
@@ -1597,6 +2129,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let mut added_names = names(&added);
     added_names.extend(names(&brought_alone));
     let mut out = json!({"library": shown_library_id(s, &info.id), "added": added_names, "existing": names(&existing)});
+    Imported::warn(&warnings, &mut out);
     if let (Some(cmd), Some((_, first))) = (apply, picked.first()) {
         let name = added.iter().chain(&existing).find(|(l, _)| *l == first.name).map_or(first.name.clone(), |(_, n)| n.clone());
         let only = super::paint::defaults_only(s, p, C, cmd == "paint.setStroke")?;
@@ -1612,9 +2145,11 @@ fn reset_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     let replace = switch_or(p, "replace", false, "swatch.resetDefaults")?;
     let model = s.doc()?.doc.color_mode.model();
     let (defaults, groups) = default_swatches(model);
-    // With replace, links to swatches that are no longer global ones are dropped (the art keeps
-    // its colour); filled in by the edit.
+    // With replace, color links to swatches that are not global ones and gradient links to
+    // swatches that are not gradients are dropped (the art keeps its color or gradient); filled
+    // in by the edit.
     let mut live: Vec<String> = vec![];
+    let mut live_ramps: Vec<String> = vec![];
     let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
     let added = s.edit("Default Swatches", |d, _| {
         let mut added = vec![];
@@ -1623,7 +2158,9 @@ fn reset_defaults(s: &mut Session, p: &Value) -> Result<Value> {
             (d.swatches, d.swatch_groups) = (defaults.into(), groups.into());
             added.extend(d.swatches_iter().filter(|w| !before.contains(&w.name)).map(|w| w.name.clone()));
             live.extend(d.swatches_iter().filter(|w| w.global).map(|w| w.name.clone()));
+            live_ramps.extend(d.swatches_iter().filter(|w| matches!(w.paint, Paint::Gradient(_))).map(|w| w.name.clone()));
             map_swatch_links(d, &mut |_, l, _| unlink_dead(&live, l));
+            relink_ramps(d, &|n| live_ramps.iter().all(|l| l != n), None);
             super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("swatch.resetDefaults", e))?;
             return Ok(added);
         }
@@ -1655,6 +2192,7 @@ fn reset_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     if replace {
         map_default_paints(s, &mut |_, l, _| unlink_dead(&live, l))?;
+        map_default_paints_by(s, &mut |p| relink_ramp(p, &|n| live_ramps.iter().all(|l| l != n), None))?;
     }
     Ok(json!({ "added": added }))
 }
@@ -1662,4 +2200,155 @@ fn reset_defaults(s: &mut Session, p: &Value) -> Result<Value> {
 /// Drop a link to a swatch not in `live`; true when it did.
 fn unlink_dead(live: &[String], link: &mut Option<String>) -> bool {
     link.as_ref().is_some_and(|n| !live.contains(n)) && link.take().is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn stop_limit_warning_names_up_to_twenty_swatches() {
+        let names: Vec<String> = (1..=22).map(|i| format!("Swatch {i}")).collect();
+        assert!(stop_limit_warning(&[]).is_none());
+        let warning = stop_limit_warning(&names[..20]).unwrap();
+        assert!(warning.ends_with(&names[..20].join(", ")), "{warning}");
+        assert_eq!(stop_limit_warning(&names).unwrap(), format!("{warning} and 2 more"));
+    }
+
+    fn brought(pairs: &[(&str, &str)]) -> Brought {
+        let mut b = Brought::default();
+        for (from, to) in pairs {
+            b.push(from.to_string(), to.to_string());
+        }
+        b
+    }
+
+    /// A damaged file and one that can't be read are each skipped with their name and the reason, which
+    /// don't give the folder away, and the other libraries load.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_skipped_user_library_is_named_with_the_reason() {
+        use vectorcraft_doc::{StyleLibrary, style_libs};
+
+        let dir = vectorcraft_testkit::TempDir::new("swatchlib-skipped");
+        let path = |file: &str| dir.join(file).to_string_lossy().into_owned();
+        let good = style_libs::write(&StyleLibrary { name: "Warm".into(), ..StyleLibrary::default() });
+        std::fs::write(path("Good.vcstyles"), good).unwrap();
+        std::fs::write(path("Damaged.vcstyles"), b"not a style library").unwrap();
+        // A folder with a library's name can't be read as a file.
+        std::fs::create_dir(path("Folder.vcstyles")).unwrap();
+        let mut libraries = Libraries::<StyleLibrary> { user_dir: Some(path("")), ..Libraries::default() };
+        let skipped = libraries.rescan_files();
+        let [(damaged, why), (folder, unread)] = skipped.as_slice() else { panic!("two files are skipped: {skipped:?}") };
+        assert_eq!((damaged.as_str(), folder.as_str()), ("Damaged.vcstyles", "Folder.vcstyles"));
+        assert_eq!(why, DAMAGED_LIBRARY);
+        assert_eq!(unread, "Folder.vcstyles: not a file");
+        assert_eq!(libraries.infos().map(|info| info.name.as_str()).collect::<Vec<_>>(), ["Warm"]);
+    }
+
+    /// The first swatch of the name that fits comes out, and the last of the list takes its place
+    /// and is still found there.
+    #[test]
+    fn a_brought_swatch_is_taken_once_by_its_library_name() {
+        let mut b = brought(&[("Ink", "Ink"), ("Sky", "Sky"), ("Ink", "Ink 2"), ("Moss", "Moss")]);
+        assert_eq!(b.take("Gold", |_| true), None);
+        assert_eq!(b.take("Ink", |to| to == "Gold"), None);
+        assert_eq!(b.take("Ink", |to| to == "Ink 2").as_deref(), Some("Ink 2"));
+        let left: Vec<&str> = b.list.iter().map(|(_, to)| to.as_str()).collect();
+        assert_eq!(left, ["Ink", "Sky", "Moss"]);
+        assert_eq!(b.take("Moss", |_| true).as_deref(), Some("Moss"));
+        assert_eq!(b.take("Ink", |_| true).as_deref(), Some("Ink"));
+        assert_eq!(b.take("Ink", |_| true), None);
+        assert_eq!(b.take("Sky", |_| true).as_deref(), Some("Sky"));
+        assert!(b.list.is_empty());
+    }
+
+    /// A pattern's swatch is found by its pattern, placement and name, in the document's order: the
+    /// ungrouped swatches first, then each color group's, whenever they were added.
+    #[test]
+    fn a_pattern_swatch_is_found_by_its_pattern_placement_and_name() {
+        let moved = craft_geom::Affine::translate((5.0, 0.0));
+        let paints = |pattern: &str, xf: craft_geom::Affine| Paint::Pattern { pattern: pattern.into(), xf };
+        let swatch = |name: &str, paint: Paint| Swatch { name: name.into(), paint, global: false, spot: false };
+        let own = |name: &str, pattern: &str| swatch(name, pattern_paint(pattern));
+        let mut d = vectorcraft_doc::Document::new(100.0, 100.0);
+        d.swatches = vec![own("Tiles 2", "Squares"), swatch("Moved", paints("Squares", moved)), swatch("Ink", Paint::solid(Color::BLACK))].into();
+        d.swatch_groups = vec![SwatchGroup { name: "Set".into(), swatches: vec![own("Tiles", "Squares"), own("Dots", "Dots")] }].into();
+        let mut all = PatternSwatches::of(&d);
+        assert_eq!(all.first(&pattern_paint("Squares")), Some("Tiles 2"));
+        assert_eq!((all.first(&pattern_paint("Lines")), all.first(&Paint::solid(Color::BLACK))), (None, None));
+        // Its name or a numbered copy of it, and any name for one named after its pattern.
+        assert_eq!(all.library_swatch(&own("Tiles", "Squares"), "Squares"), Some("Tiles 2"));
+        assert_eq!(all.library_swatch(&own("Tiles 2", "Squares"), "Squares"), Some("Tiles 2"));
+        assert_eq!(all.library_swatch(&own("Til", "Squares"), "Squares"), None);
+        assert_eq!(all.library_swatch(&own("Squares", "Squares"), "Squares"), Some("Tiles 2"));
+        assert_eq!(all.library_swatch(&own("Tiles", "Dots 3"), "Dots"), None);
+        assert_eq!(all.library_swatch(&swatch("Ink", Paint::solid(Color::BLACK)), "Squares"), None);
+        // Placed otherwise, it is another swatch; a zero is a zero whatever its sign.
+        assert_eq!(all.library_swatch(&swatch("Moved", paints("Squares", moved)), "Squares"), Some("Moved"));
+        assert_eq!(all.library_swatch(&swatch("Tiles", paints("Squares", moved)), "Squares"), None);
+        let zeros = craft_geom::Affine::new([1.0, -0.0, -0.0, 1.0, -0.0, -0.0]);
+        assert_eq!(all.first(&paints("Squares", zeros)), Some("Tiles 2"));
+        assert_eq!(all.first(&paints("Squares", craft_geom::Affine::new([f64::NAN; 6]))), None);
+        // One added ungrouped comes before those in color groups, and one that left is not found.
+        all.push(0, &own("Late", "Dots"));
+        assert_eq!(all.first(&pattern_paint("Dots")), Some("Late"));
+        all.forget_first(&pattern_paint("Dots"));
+        assert_eq!(all.first(&pattern_paint("Dots")), Some("Dots"));
+        all.forget_first(&pattern_paint("Squares"));
+        assert_eq!(all.library_swatch(&own("Tiles", "Squares"), "Squares"), Some("Tiles"));
+        assert_eq!(all.library_swatch(&own("Tiles 2", "Squares"), "Squares"), None);
+        all.forget_first(&pattern_paint("Lines"));
+    }
+
+    /// Swatches taken out leave the others where they were until all of them are removed at once.
+    #[test]
+    fn swatches_taken_out_leave_the_document_together() {
+        let ink = |name: &str, k: f32| Swatch { name: name.into(), paint: Paint::solid(Color::gray(k)), global: true, spot: false };
+        let mut d = vectorcraft_doc::Document::new(100.0, 100.0);
+        d.swatches = vec![ink("A", 0.1), ink("B", 0.2), ink("C 2", 0.3), ink("D", 0.4)].into();
+        d.swatch_groups = vec![SwatchGroup { name: "Inks".into(), swatches: vec![ink("E", 0.5)] }].into();
+        let mut places = Places::default();
+        assert_eq!(places.get(&d, "A"), None, "nothing is read yet");
+        places.read(&d);
+        assert_eq!(places.take_out(&d, "E"), None, "a grouped swatch stays");
+        assert_eq!(places.take_out(&d, "B"), Some(ink("B", 0.2)));
+        assert_eq!((places.get(&d, "B"), places.take_out(&d, "B")), (None, None), "it is out once");
+        // B goes into the group, and a new swatch comes in ungrouped.
+        d.swatch_groups[0].swatches.push(ink("B", 0.2));
+        places.added("B", (1, 1));
+        places.added("F", (0, d.swatches.len()));
+        d.swatches.push(ink("F", 0.6));
+        assert_eq!(places.take_out(&d, "C 2"), Some(ink("C 2", 0.3)));
+        for (name, k) in [("A", 0.1), ("B", 0.2), ("D", 0.4), ("E", 0.5), ("F", 0.6)] {
+            assert_eq!(places.get(&d, name), Some(&ink(name, k)), "{name}");
+        }
+        places.settle(&mut d);
+        let left: Vec<&str> = d.swatches.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(left, ["A", "D", "F"]);
+        // Read again, the places are those of the shorter list.
+        places.read(&d);
+        assert_eq!(places.take_out(&d, "D"), Some(ink("D", 0.4)));
+        places.settle(&mut d);
+        assert_eq!(d.swatches.len(), 2);
+    }
+
+    /// Only the swatches of the library name are looked at.
+    #[test]
+    fn taking_brought_swatches_looks_at_those_of_the_name_only() {
+        const N: usize = 200;
+        let names: Vec<String> = (0..N).map(|i| format!("Ink {i}")).collect();
+        let mut b = brought(&names.iter().map(|n| (n.as_str(), n.as_str())).collect::<Vec<_>>());
+        let looked = Cell::new(0);
+        for n in names.iter().rev() {
+            let fits = |to: &str| {
+                looked.set(looked.get() + 1);
+                to == n
+            };
+            assert_eq!(b.take(n, fits).as_ref(), Some(n));
+        }
+        assert_eq!(looked.get(), N);
+    }
 }

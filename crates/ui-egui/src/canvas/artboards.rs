@@ -10,6 +10,7 @@ use craft_geom::{BezPath, Point};
 use egui::Color32;
 use serde_json::json;
 use vectorcraft_doc::GridSize;
+pub(crate) use vectorcraft_ui_dialogs::canvas::artboards::shows_transparency_grid;
 
 use super::{BodyKind, CanvasSpace, VectorcraftApp};
 use crate::View;
@@ -49,7 +50,7 @@ pub(super) fn frames(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, vi
     }
     let setup = &st.doc.setup;
     let paper = paper_color(setup);
-    let grid = shows_transparency_grid(st);
+    let grid = shows_transparency_grid(st, app.session.prefs.transparency_grid_by_default);
     let checker = (!outline && grid).then(|| {
         let (size, colors) = app.session.prefs.transparency_grid_appearance(setup);
         checker_of(size, colors.map(|c| crate::panels::c32(&c)))
@@ -132,9 +133,38 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         .artboard_edge(ArtboardEdge::Plain)
         .shows_outside()
         .show_at(ui, space.view.rect);
+    paint_drawing_area(app, ui, space, st, outline);
     match kind {
         BodyKind::Live => apply(app, &out),
         BodyKind::Pane => None,
+    }
+}
+
+/// Paints the 16,383 pt (or 163,830 pt for Large Canvas) Drawing Area bounds:
+/// - A 1 pt boundary line separating the Drawing Area from the outer infinite void.
+/// - A void tint covering the infinite space outside the Drawing Area.
+pub(super) fn paint_drawing_area(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, st: &vectorcraft_engine::DocState, outline: bool) {
+    if app.ui.screen_mode == 3 {
+        return;
+    }
+    let da = st.doc.drawing_area();
+    let da_quad = space.view.quad(da);
+    let env = craft::ui::runtime::env::Env::of(ui);
+    let tokens = env.tokens.tokens();
+    let border =
+        if outline { craft::ui::style::rgba_color(tokens.color.overlay.grid) } else { craft::ui::style::rgba_color(tokens.color.line.border) };
+    let void_tint = if outline { Color32::TRANSPARENT } else { craft::ui::style::rgba_color(tokens.color.surface.scrim).gamma_multiply(0.35) };
+
+    let painter = ui.painter();
+    // 1. Boundary line of the 16,383 pt Drawing Area:
+    painter.add(egui::Shape::convex_polygon(da_quad.to_vec(), Color32::TRANSPARENT, egui::Stroke::new(1.0, border)));
+
+    // 2. Void outside the Drawing Area (infinite pasteboard):
+    if void_tint != Color32::TRANSPARENT {
+        let frame = PageFrame::new(da);
+        for quad in Pasteboard::quads(&space.view, &[frame], &[]) {
+            painter.add(egui::Shape::convex_polygon(quad.to_vec(), void_tint, egui::Stroke::NONE));
+        }
     }
 }
 
@@ -196,13 +226,8 @@ pub(super) fn paper_color(setup: &vectorcraft_doc::DocSetup) -> Color32 {
 /// The color of artboard `ab`'s paper, the paper `paper`: an artboard with a background color
 /// multiplies it with the paper, each sRGB channel artboard × paper / 255, rounded.
 pub(super) fn artboard_paper(ab: &vectorcraft_doc::Artboard, paper: Color32) -> Color32 {
-    ab.color.map_or(paper, |c| crate::panels::c32(&c) * paper)
-}
-
-/// The transparency grid covers the artboards of document `st`: it is shown, and the Background
-/// Contents are transparent.
-pub(crate) fn shows_transparency_grid(st: &vectorcraft_engine::DocState) -> bool {
-    st.transparency_grid && st.doc.setup.background == vectorcraft_doc::Background::Transparent
+    let [r, g, b] = ab.canvas_paper_rgb([paper.r(), paper.g(), paper.b()]);
+    Color32::from_rgb(r, g, b)
 }
 
 /// Does the area outside the artboards draw darker? Artboard Options › Fade Region Outside Artboard

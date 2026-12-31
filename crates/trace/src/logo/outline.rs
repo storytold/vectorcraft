@@ -6,6 +6,7 @@ use super::geom::{
     smooth_pinned, wide_pinned_kernel,
 };
 use super::restore::{RestoreParams, restore_corners};
+use super::sharp::{Sharp, sharpen_corners};
 use craft_geom::Point;
 
 /// How an outline is fitted. Lengths are in (working) pixels.
@@ -37,6 +38,8 @@ pub(crate) struct Style {
     /// says) to 1 (Paths 0): bumps along an edge shorter than a length this sets, which grows with
     /// the image's size, are smoothed away (see `fit::loosen`). The other modes leave it 0.
     pub loose: f64,
+    /// Find corners of a gentler turn than `corner_deg` too, where they are sharp.
+    pub sharp: Option<Sharp>,
 }
 
 impl Default for Style {
@@ -57,6 +60,7 @@ impl Default for Style {
             upright: false,
             contour: false,
             loose: 0.0,
+            sharp: None,
         }
     }
 }
@@ -100,10 +104,11 @@ fn sweep(pts: &[Point], c: Point) -> Option<(f64, f64)> {
     for p in pts.iter().skip(1) {
         let a = ang(p);
         let mut d = a - prev;
-        while d > std::f64::consts::PI {
+        // Both angles are from -π to π, so one turn is enough.
+        if d > std::f64::consts::PI {
             d -= std::f64::consts::TAU;
         }
-        while d < -std::f64::consts::PI {
+        if d < -std::f64::consts::PI {
             d += std::f64::consts::TAU;
         }
         total += d;
@@ -180,7 +185,7 @@ pub(crate) fn fit_open(p: &[Point], st: &Style, stats: &mut Stats) -> Vec<Cubic>
             segs.push(line_cubic(first, last));
         }
     };
-    let Some((r, step)) = resample_open(p, st.step) else {
+    let Some((mut r, step)) = resample_open(p, st.step) else {
         whole(&mut segs);
         return segs;
     };
@@ -200,6 +205,10 @@ pub(crate) fn fit_open(p: &[Point], st: &Style, stats: &mut Stats) -> Vec<Cubic>
         }
     }
     cuts.push(n - 1);
+    if let Some(sharp) = &st.sharp {
+        cuts.extend(sharpen_corners(&mut r, &s0, false, &cuts, step, sharp));
+        cuts.sort_unstable();
+    }
     let sg = st.sigma / step;
     for pair in cuts.windows(2) {
         let Some(run) = r.get(pair[0]..=pair[1]) else { continue };
@@ -240,8 +249,14 @@ fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> 
     let w = ((st.corner_win / step).round() as usize).max(2);
     let corner_samples = if forced.is_empty() { &s0 } else { &r };
     let mut corners = find_corners(corner_samples, w, st.corner_deg);
-    drop(s0);
+    let restored = !forced.is_empty();
     corners.extend(forced);
+    if let Some(sharp) = &st.sharp {
+        let s = if restored { smooth_closed(&r, light) } else { s0 };
+        corners.extend(sharpen_corners(&mut r, &s, true, &corners, step, sharp));
+    } else {
+        drop(s0);
+    }
     corners.sort_unstable();
     corners.dedup();
     let n = r.len();
@@ -303,10 +318,15 @@ pub(crate) fn fit_outline(p: &[Point], st: &Style, stats: &mut Stats) -> Option<
     };
     // A fit that strays is tried again without the clever parts before the plain fit, which
     // nothing checks.
-    let fitted = checked(st, &mut local).or_else(|| {
-        local = Stats::default();
-        checked(&Style { snap: false, restore: None, ..*st }, &mut local)
-    });
+    let plainer = Style { snap: false, restore: None, ..*st };
+    let mut fitted = checked(st, &mut local);
+    let sharp = st.sharp.is_some();
+    for (other, style) in [(sharp, Style { sharp: None, ..*st }), (true, plainer), (sharp, Style { sharp: None, ..plainer })] {
+        if other && fitted.is_none() {
+            local = Stats::default();
+            fitted = checked(&style, &mut local);
+        }
+    }
     match fitted {
         Some(segs) => {
             stats.restored += local.restored;

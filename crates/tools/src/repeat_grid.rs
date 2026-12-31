@@ -28,7 +28,7 @@ pub const REACH: f64 = 8.0;
 /// The smallest tile (source size plus spacing) a spacing slider leaves, in points.
 const MIN_TILE: f64 = 0.01;
 
-/// The most rows or columns a grid repeat has (as `object.repeat.options` clamps them).
+/// The most rows or columns `object.repeat.options` accepts.
 const MAX_COUNT: f64 = 500.0;
 
 /// A control of [`GridHandles`].

@@ -1,11 +1,15 @@
 //! What the import uses of a drawing, from `craft_dxf::model`: header variables; the layer,
 //! linetype and text style tables; the blocks; the entities; the layouts; the image files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use craft_dxf::model::{self, EntityRecord};
 use craft_geom::Point;
+
+use super::entity::Referenced;
+use super::parts::Parts;
+use super::refs::Refs;
 
 /// The first bytes of a binary DXF file (its format's signature).
 pub const BINARY_SENTINEL: &[u8] = b"AutoCAD Binary DXF\r\n\x1a\x00";
@@ -48,8 +52,11 @@ pub(crate) struct BlockDef<'a> {
     pub name: String,
     pub base: Point,
     pub records: Vec<EntityRecord<'a>>,
-    /// Binary region data from the drawing that owns these records, by local handle.
-    pub regions: Rc<HashMap<u64, Vec<u8>>>,
+    /// For the art of a referenced drawing whose entities are not in memory: what gives those of its
+    /// ENTITIES section, drawn before `records`.
+    pub batches: Option<&'a Parts<'static>>,
+    /// What these records look up in the drawing that owns them.
+    pub refs: Rc<Refs>,
     /// A reference to another drawing whose art isn't in this file (not found, or not read).
     pub xref: bool,
     /// An external reference whose drawing was read: its art is that drawing's model space.
@@ -136,9 +143,8 @@ pub(crate) struct Drawing<'a> {
     pub images: HashMap<u64, ImageFile>,
     /// How many sections the file has (none: not a drawing).
     pub sections: usize,
-    /// The binary solid-modeler data of the regions, by handle (DXF 2013 and later keep it in
-    /// the ACDSDATA section).
-    pub regions: Rc<HashMap<u64, Vec<u8>>>,
+    /// What its entities look up.
+    pub refs: Rc<Refs>,
 }
 
 /// The colour of index `i` on paper: index 7 (white on a CAD screen) is black.
@@ -176,7 +182,7 @@ impl<'a> Drawing<'a> {
                 d.images.entry(h).or_insert(ImageFile { path: def.file, size: def.size });
             }
         }
-        d.regions = Rc::new(craft_dxf::acis::binary_data(&doc));
+        d.refs = Rc::new(Refs::read(&doc, &d.styles));
         for b in doc.blocks {
             if b.name.is_empty() {
                 continue;
@@ -194,7 +200,8 @@ impl<'a> Drawing<'a> {
                 lwdefault: None,
                 images: None,
                 records: b.entities,
-                regions: d.regions.clone(),
+                batches: None,
+                refs: d.refs.clone(),
             };
             d.blocks.insert(b.name.to_uppercase(), def);
         }
@@ -209,16 +216,22 @@ impl<'a> Drawing<'a> {
 
     /// The entity records of `layout`.
     pub fn layout_records(&self, layout: &LayoutDef) -> Vec<EntityRecord<'a>> {
-        let block = |name: &str| self.blocks.get(name).map(|b| b.records.clone()).unwrap_or_default();
-        // The active paper layout keeps its art in the ENTITIES section, flagged paper space.
-        let (block_name, paper) = match &layout.block {
-            None => (MODEL_BLOCK, false),
-            Some(b) if b == PAPER_BLOCK => (PAPER_BLOCK, true),
-            Some(b) => return block(b),
-        };
-        let mut out: Vec<EntityRecord<'a>> = self.entities.iter().filter(|e| e.paper_space() == paper).cloned().collect();
-        out.extend(block(block_name));
+        let (paper, block) = self.layout_art(layout);
+        let mut out = paper.map(|paper| records_in(&self.entities, paper)).unwrap_or_default();
+        out.extend(block);
         out
+    }
+
+    /// Where the art of `layout` is: whether the records of the ENTITIES section it draws are those in
+    /// paper space ([`records_in`]; `None`: it draws none), and the records of its block, drawn after them.
+    pub fn layout_art(&self, layout: &LayoutDef) -> (Option<bool>, Vec<EntityRecord<'a>>) {
+        // The active paper layout keeps its art in the ENTITIES section, flagged paper space.
+        let (block, paper) = match layout.block.as_deref() {
+            None => (MODEL_BLOCK, Some(false)),
+            Some(PAPER_BLOCK) => (PAPER_BLOCK, Some(true)),
+            Some(block) => (block, None),
+        };
+        (paper, self.blocks.get(block).map(|b| b.records.clone()).unwrap_or_default())
     }
 
     /// The layer named `name` (any case).
@@ -226,13 +239,25 @@ impl<'a> Drawing<'a> {
         self.layer_index.get(&name.to_uppercase()).and_then(|i| self.layers.get(*i))
     }
 
+    /// The upper-case names of the layers that are off or frozen, as [`Self::layer`] finds them.
+    pub fn hidden_layers(&self) -> HashSet<String> {
+        self.layer_index.keys().filter(|name| self.layer(name).is_some_and(|l| l.hidden)).cloned().collect()
+    }
+
+    /// The blocks read from the drawings this one references, by upper-case name.
+    pub fn referenced_blocks(&self) -> HashMap<String, Referenced> {
+        let referenced = |b: &BlockDef<'_>| Some(Referenced { prefix: format!("{}|", b.prefix.as_ref()?), refs: b.refs.clone() });
+        self.blocks.iter().filter_map(|(name, b)| Some((name.clone(), referenced(b)?))).collect()
+    }
+
     /// Make external reference `key` (a block's upper-case name) show `child`, the drawing it
     /// names, `scale` units of this drawing per unit of `child`. The block's art becomes `child`'s
     /// model space, and `child`'s layers, linetypes, text styles and blocks come in named
     /// `<block>|<name>`, as CAD apps name them (its layer 0 is this drawing's). Its linetypes are
     /// scaled by its `$LTSCALE` over this drawing's. `path` is the file `child` was read from: its
-    /// images' relative paths are found from that file's folder.
-    pub fn attach(&mut self, key: &str, mut child: Drawing<'a>, scale: f64, path: Option<&str>) {
+    /// images' relative paths are found from that file's folder. `batches` gives the entities of a
+    /// `child` that doesn't have them in memory.
+    pub fn attach(&mut self, key: &str, mut child: Drawing<'a>, scale: f64, (path, batches): (Option<&str>, Option<&'a Parts<'static>>)) {
         let Some(name) = self.blocks.get(key).map(|b| b.name.clone()) else { return };
         let upper = name.to_uppercase();
         let lt = |t: &str| if is_keyword_linetype(t) { t.to_string() } else { format!("{upper}|{t}") };
@@ -270,7 +295,9 @@ impl<'a> Drawing<'a> {
         for (k, family) in &child.styles {
             self.styles.insert(format!("{upper}|{k}"), family.clone());
         }
-        let records = child.layout(MODEL).map(|m| child.layout_records(m)).unwrap_or_default();
+        // Without its entities in memory, those it has are only what the import looks up among them.
+        let records = |m| if batches.is_some() { child.layout_art(m).1 } else { child.layout_records(m) };
+        let records = child.layout(MODEL).map(records).unwrap_or_default();
         let base = child.header.insbase;
         // Resolved only for the images its art uses, when its blocks are read.
         let images = Rc::new(RefImages { drawing: path.map(str::to_string), files: std::mem::take(&mut child.images) });
@@ -289,7 +316,8 @@ impl<'a> Drawing<'a> {
         }
         if let Some(b) = self.blocks.get_mut(key) {
             b.records = records;
-            b.regions = child.regions;
+            b.batches = batches;
+            b.refs = child.refs;
             b.xref = false;
             b.attached = true;
             b.prefix = Some(name);
@@ -373,6 +401,17 @@ impl std::hash::Hash for LayoutKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.0.hash(state);
     }
+}
+
+/// The records of `entities` in paper space, or in model space.
+pub(super) fn records_in<'a>(entities: &[EntityRecord<'a>], paper: bool) -> Vec<EntityRecord<'a>> {
+    entities.iter().filter(|e| e.paper_space() == paper).cloned().collect()
+}
+
+/// Whether `doc` has a paper layout. One without layout objects has one when an entity is in paper
+/// space.
+pub(super) fn has_paper_layout(doc: &model::Document<'_>) -> bool {
+    layouts(doc, &doc.block_names()).len() > 1
 }
 
 /// Model space, then each paper layout (its LAYOUT object, in tab order); a file without layout

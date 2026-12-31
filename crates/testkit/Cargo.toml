@@ -3,7 +3,7 @@ name = "vectorcraft-testkit"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "VectorCraft test helpers: fixtures, generators, render comparison, geometry assertions"
+description = "VectorCraft test helpers for tests that use the engine: sessions, generators, invariants, and the helpers of vectorcraft-testkit-core"
 publish = false
 
 [lints]
@@ -11,16 +11,9 @@ workspace = true
 
 [dependencies]
 craft-geom = { workspace = true }
-craft-testkit = { workspace = true }
-vectorcraft-color = { workspace = true }
+vectorcraft-testkit-core = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-engine = { workspace = true, features = ["bundled-fonts"] }
-vectorcraft-render = { workspace = true }
 vectorcraft-format = { workspace = true }
-vectorcraft-svg = { workspace = true }
-kurbo = { workspace = true }
 serde_json = { workspace = true }
 proptest = { workspace = true }
-craft-image-codecs = { workspace = true }
-# A Group 4 encoder and the T.4 run codes, to write CCITT Group 3 TIFFs (`tiff::group3`).
-fax = "0.2"

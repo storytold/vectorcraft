@@ -1,6 +1,6 @@
 # vectorcraft-affinity
 
-The reader is [`craft-affinity`](https://github.com/storytold/craft-libs/tree/main/crates/affinity) in craft-libs; this crate re-exports it under its old name for the corpus tests and fuzz targets. The engine maps its document onto VectorCraft art (`crates/engine/src/cmd/fileio/affinity`), as described below.
+The reader is [`craft-affinity`](https://github.com/storytold/craft-libs/tree/main/crates/affinity) in craft-libs; this crate re-exports it under its old name for the corpus tests and fuzz targets. The engine maps its document onto VectorCraft art (`crates/import/src/affinity`), as described below.
 
 An independent, bounded Rust reader for native Affinity documents: `.af` from Affinity 3 and
 `.afdesign`, `.afphoto` and `.afpub` from Affinity 1 and 2 (container versions 8 to 12). It reads
@@ -171,7 +171,10 @@ warns and uses default attributes for remaining text, preserving its characters.
 gradient overlays share one work budget per import (`overlay::MAX_WORK`: the nodes and pixels
 each is baked into); past it they are left out, and said. In VectorCraft, master pages are
 copied onto at most as many objects, characters and pixels as a document may hold, a few times
-over, and objects beyond `MAX_COORD` of the origin are left out.
+over, and objects beyond `MAX_COORD` of the origin are left out. VectorCraft's import gives a file
+the limits on archive entries, on the whole import, on the document's pixels, on overlays and on
+master page copies once for each 64 MB of the file, as far as the free memory goes; in the web app
+they hold for the whole file.
 Every archive entry's CRC-32 and size must match. Malformed input returns an `Error`; the
 crate has no panics outside tests.
 

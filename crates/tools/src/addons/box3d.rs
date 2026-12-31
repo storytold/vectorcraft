@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind, ellipse_arc_with_anchors};
 
 use crate::guides::{DrawSnap, Leave};
+use crate::select::past_mark;
 use crate::shape::{box_params, space_moves, turned_box};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -140,6 +141,15 @@ fn four_anchors() -> u32 {
 
 fn is_four(n: &u32) -> bool {
     *n == 4
+}
+
+/// The start and end angles, in degrees, of the cut a shape gets when its own angles leave no gap.
+pub const DEFAULT_CUT: (f64, f64) = (0.0, 270.0);
+
+/// Returns whether the angles in degrees point in the same direction within tolerance.
+pub fn spans_full_turn((start, end): (f64, f64)) -> bool {
+    let gap = (end.rem_euclid(360.0) - start.rem_euclid(360.0)).abs();
+    gap.min(360.0 - gap) < 1e-9
 }
 
 /// Parse an [`EllipseMode`] from a command or tool option string (`"slice"`/`"pie"`, `"arc"`/`"open"`,
@@ -417,15 +427,17 @@ impl CustomShape {
 
     /// Whether this shape uses extended add-on parameters beyond what `LiveShape` stores on its own.
     pub fn needs_extra_storage(&self) -> bool {
-        // A whole shape's `LiveShape` keeps no angles, so angles set for a later arc mode are
-        // stored with it.
-        let angles = match self {
-            CustomShape::Rectangle { pie, .. } | CustomShape::Ellipse { pie, .. } | CustomShape::Polygon { pie, .. } => *pie != (0.0, 360.0),
+        // Keep the mode of a cut shape even at the default angles. A whole shape keeps angles
+        // set for a later cut only when they differ from the defaults.
+        let arc = match self {
+            CustomShape::Rectangle { pie, arc_mode, .. }
+            | CustomShape::Ellipse { pie, arc_mode, .. }
+            | CustomShape::Polygon { pie, arc_mode, .. } => *arc_mode != EllipseMode::Whole || *pie != (0.0, 360.0),
             _ => false,
         };
         // A polygon's `LiveShape` keeps no star ratio either.
         let star_ratio = matches!(self, CustomShape::Polygon { star_ratio: Some(_), .. });
-        self.to_live_shape().is_none() || angles || star_ratio
+        self.to_live_shape().is_none() || arc || star_ratio
     }
 
     /// Write this shape's regenerated path, `LiveShape` (if standard) and `vc-shape-tools` attribute
@@ -600,6 +612,10 @@ impl CustomShape {
     /// An entry without a `LiveShape` is read only while the path is still the outline it drew,
     /// and it gives the shape where that outline is now.
     pub fn read(n: &Node) -> Option<Self> {
+        Self::read_shape(n, true)
+    }
+
+    fn read_shape(n: &Node, detect_star: bool) -> Option<Self> {
         let NodeKind::Path { path, live, guide: false, .. } = &n.kind else { return None };
         let stored = Self::stored(n);
         let snapped = Self::is_snapped(n, stored.as_ref());
@@ -611,8 +627,21 @@ impl CustomShape {
             // Live Corners keep the outline the shape drew, with its corners uncut.
             (Some(s), Some(LiveShape::Path { base, .. })) if s.to_live_shape().is_none() => s.placed_on(base, snapped),
             (stored_opt, Some(l)) => Self::from_live_shape(l, stored_opt),
-            (None, None) if Self::entry(n) == Some(EDITED) => None,
-            (None, None) => Self::detect_star_from_path(path),
+            (None, None) if detect_star && Self::entry(n) != Some(EDITED) => Self::detect_star_from_path(path),
+            (None, None) => None,
+        }
+    }
+
+    /// [`CustomShape::read`] for a shape that `n` keeps as one: its live shape or its `vc-shape-tools` entry. A plain
+    /// path that only looks like a star gives none.
+    pub fn read_live(n: &Node) -> Option<Self> {
+        Self::read_shape(n, false)
+    }
+
+    /// Forget the cut that the whole ellipse stored on `n` keeps, after the pie angles of its live shape are edited.
+    pub fn forget_kept_cut(n: &mut Node) {
+        if matches!(Self::stored(n), Some(Stored { shape: CustomShape::Ellipse { arc_mode: EllipseMode::Whole, .. }, .. })) {
+            n.edit_attrs(|a| a.data.retain(|(k, _)| k != KEY));
         }
     }
 
@@ -831,6 +860,8 @@ impl CustomShape {
 pub struct Box3dTool {
     start: Option<Point>,
     last: Point,
+    /// Where the pointer is before snapping: the label shows beside it.
+    raw: Point,
     mods: Mods,
     began: bool,
     pub shape: &'static str,
@@ -864,6 +895,7 @@ impl Default for Box3dTool {
         Self {
             start: None,
             last: Point::ZERO,
+            raw: Point::ZERO,
             mods: Mods::default(),
             began: false,
             shape: "box3d",
@@ -895,6 +927,7 @@ impl Default for Box3dTool {
 }
 
 impl Box3dTool {
+    /// Builds the drawing command and its parameters from the drag and the current tool options.
     pub fn command_at(&self, start: Point, p: Point, m: Mods, base: f64) -> (String, Value) {
         let mut out = match self.shape {
             "rectangle" => {
@@ -968,13 +1001,12 @@ impl Box3dTool {
                 return ("addon.shapes.box3d".into(), v);
             }
         };
-        if matches!(self.shape, "rectangle" | "ellipse" | "polygon" | "star") {
-            let span = (self.arc_end - self.arc_start).rem_euclid(360.0);
-            if self.arc_mode != "whole" || (span > 1e-4 && (span - 360.0).abs() > 1e-4) {
-                out.1["startAngle"] = json!(self.arc_start);
-                out.1["endAngle"] = json!(self.arc_end);
-                out.1["arcMode"] = json!(self.arc_mode);
-            }
+        if matches!(self.shape, "rectangle" | "ellipse" | "polygon" | "star")
+            && (self.arc_mode != "whole" || !spans_full_turn((self.arc_start, self.arc_end)))
+        {
+            out.1["startAngle"] = json!(self.arc_start);
+            out.1["endAngle"] = json!(self.arc_end);
+            out.1["arcMode"] = json!(self.arc_mode);
         }
         out
     }
@@ -1023,6 +1055,7 @@ impl Tool for Box3dTool {
                 let Some(mut s) = self.start else { return vec![] };
                 let radial = matches!(self.shape, "polygon" | "star" | "spiral");
                 let leave = (!radial).then(|| Leave::diagonal(s, ev.mods.shift && craft_geom::constrain_axes(cx.constrain_angle).is_none()));
+                self.raw = ev.pos;
                 let pos = self.snap.drag(cx, ev.pos, leave.as_ref());
                 let ev = &PointerEvent { pos, ..*ev };
                 space_moves(&mut s, &mut self.last, ev, self.began);
@@ -1108,7 +1141,7 @@ impl Tool for Box3dTool {
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = self.snap.guides().to_vec();
         if let Some(s) = self.start.filter(|_| self.began && cx.measurement_labels) {
-            let p = self.last + Vec2::new(cx.tol(12.0), cx.tol(12.0));
+            let p = past_mark(cx, self.raw);
             let (r, _) = turned_box(s, self.last, self.mods, cx.constrain_angle);
             o.push(Overlay::Measure { p, text: cx.size_label(r.width(), r.height()) });
         }
@@ -1253,6 +1286,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_turn_compares_angles_modulo_360() {
+        assert!(spans_full_turn((1e20, 280.0)));
+        assert!(spans_full_turn((-90.0, 630.0)));
+        assert!(!spans_full_turn((1e20, 281.0)));
+    }
+
+    #[test]
+    fn a_recognizable_star_with_invalid_metadata_is_not_live() {
+        let path = shapes::star(Point::new(50.0, 50.0), 40.0, 20.0, 5, 0.0);
+        let mut node = Node::path(vectorcraft_doc::NodeId(1), path, Default::default());
+        for text in ["{".into(), " ".repeat(MAX_STORED + 1)] {
+            node.edit_attrs(|attrs| attrs.data = vec![(KEY.into(), text)]);
+            assert!(matches!(CustomShape::read(&node), Some(CustomShape::Polygon { sides: 5, spoke_ratio: Some(_), .. })));
+            assert_eq!(CustomShape::read_live(&node), None);
+        }
+    }
+
+    #[test]
     fn idle_box_hover_guides_clear_when_leaving_canvas() {
         use crate::testutil::{cx, doc_with_rect, paint};
         use vectorcraft_doc::Selection;
@@ -1269,6 +1320,23 @@ mod tests {
         assert!(tool.overlays(&context).is_empty());
         tool.pointer(&context, &hover);
         assert!(!tool.overlays(&context).is_empty());
+    }
+
+    /// A whole shape is drawn with the angles the tool keeps for the next cut, and without any when they leave no gap.
+    #[test]
+    fn a_whole_shape_is_drawn_with_the_angles_of_the_tools_cut() {
+        for (start, end, mode, kept) in
+            [(0.0, 359.99995, "whole", true), (0.0, 200.0, "whole", true), (0.0, 360.0, "whole", false), (40.0, 40.0, "arc", true)]
+        {
+            let mut tool = Box3dTool::default();
+            for (key, value) in [("shape", json!("ellipse")), ("arcStart", json!(start)), ("arcEnd", json!(end)), ("arcMode", json!(mode))] {
+                tool.set_option(key, &value);
+            }
+            let (_, params) = tool.command_at(Point::ZERO, Point::new(80.0, 60.0), Mods::default(), 0.0);
+            let drawn = kept.then(|| (json!(start), json!(end), json!(mode)));
+            let got = params.get("arcMode").map(|mode| (params["startAngle"].clone(), params["endAngle"].clone(), mode.clone()));
+            assert_eq!(got, drawn, "{mode} ({start}, {end})");
+        }
     }
 
     #[test]

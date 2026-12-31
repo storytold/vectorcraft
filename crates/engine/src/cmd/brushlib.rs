@@ -19,13 +19,13 @@ use vectorcraft_brush::{
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, ImageBlob, ImageObject, Node, NodeId, NodeKind, PatternDef, Symbol};
 
-use super::brushsym::{apply_brush, brush_targets, roots, stroke_paint};
+use super::brushsym::{apply_brush, brush_stroke, brush_targets, roots};
 use super::clipboard::Clipboard;
-use super::clipboard::resources::SwatchChoices;
+use super::clipboard::resources::{Imported, SwatchChoices};
 use super::patterncmds::add_pattern;
-use super::swatch::str_list;
+use super::swatchlib::recorded_names;
 use super::swatchlib::{FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, recorded_switch_or, str_param};
 
 /// The extension of saved brush libraries: native documents.
 pub const BRUSHES_EXT: &str = vectorcraft_format::EXTENSION;
@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Brushes",
             ["Window", "Brush Libraries"],
             None,
-            "{library: id or name, name? | names?: [brush names in the library] (default: all of it), apply?: false (also apply the first one to paths, as brush.apply does), ids?|id? (the paths apply takes; default the selected ones), swatchConflict? (as edit.paste)} copy library brushes into the document's Brushes as one undo step (with the apply; named Apply Brush when no brush is added and it only applies one), with the resources their art uses (patterns, symbols, swatches, graphic styles, images). A brush the document already has (same name and definition) isn't added again; a name another brush has gets a number (\"Ribbon 2\"). The first one becomes the current brush → {library, names: [each brush's name in the document], added: [names added], existing: [names already there], applied: [ids of the paths it was applied to]}",
+            "{library: id or name, name? | names?: [brush names in the library] (default: all of it), apply?: false (also apply the first one to paths, as brush.apply does), ids?|id? (the paths apply takes; default the selected ones), swatchConflict? (as edit.paste)} copy library brushes into the document's Brushes as one undo step (with the apply; named Apply Brush when no brush is added and it only applies one), with the resources their art uses (patterns, symbols, swatches, graphic styles, images). A brush the document already has (same name and definition) isn't added again; a name another brush has gets a number (\"Ribbon 2\"). The first one becomes the current brush → {library, names: [each brush's name in the document], added: [names added], existing: [names already there], applied: [ids of the paths it was applied to], warning?: as symbol.addFromLibrary}",
             has_doc,
             add
         ),
@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Brush Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the brushes of any document VectorCraft opens (see document.formats; one without brushes of its own has the default ones), a saved brush library included, for the library panel (Window → Brush Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the brushes of any document VectorCraft opens (see document.formats; one without brushes of its own has the default ones), a saved brush library included, for the library panel (Window → Brush Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count, warnings: [import notes for the document and brush art, those of what was left out first; path finds the files an SVG, DXF or DWG links to]}",
             always,
             load
         ),
@@ -107,7 +107,8 @@ impl BrushLibrary {
     }
 
     /// Document `src`'s brushes `names` (empty: all of them, in panel order) as a library named
-    /// `name`: the brushes and every resource their art uses.
+    /// `name`: the brushes and every resource their art uses. An error when the library would copy the
+    /// opacity masks shared in the art of those resources into too many objects.
     pub fn from_document(src: &Document, names: &[String], name: String) -> std::result::Result<Self, String> {
         let all = brush::library(src);
         // Names looked up in sets: scanning the lists for each brush made a library of N brushes
@@ -119,6 +120,7 @@ impl BrushLibrary {
         let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
         let picked = all.iter().filter(|b| names.is_empty() || wanted.contains(b.name.as_str()));
         let clip = Clipboard::gather(src, picked.map(|b| stroke(&b.name)).collect());
+        clip.check_document_masks().map_err(|e| e.to_string())?;
         let mut doc = clip.to_document();
         for l in &mut doc.layers {
             if let Some(ch) = Arc::make_mut(l).children_mut() {
@@ -137,9 +139,9 @@ impl BrushLibrary {
 
 impl LibraryFile for BrushLibrary {
     const EXTS: &'static [&'static str] = &[BRUSHES_EXT];
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
-        let doc = vectorcraft_format::load(bytes).map_err(|e| e.to_string())?;
-        BrushLibrary::from_document(&doc, &[], stem.to_string())
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String> {
+        let file = vectorcraft_format::load_file(bytes).map_err(|e| e.to_string())?;
+        Ok((BrushLibrary::from_document(&file.doc, &[], stem.to_string())?, file.depth_notes))
     }
     fn name(&self) -> &str {
         &self.name
@@ -1191,6 +1193,7 @@ pub(crate) fn dry_media() -> BrushLibrary {
         let mut g = Grain(0xc4a2_c0a1);
         let mut parts = vec![];
         let mut x0 = 0.0;
+        #[allow(clippy::while_float, reason = "each piece but the last is at least 14 pt long, so at most seven fit")]
         while x0 < 100.0 {
             let x1 = (x0 + g.range(14.0, 24.0)).min(100.0);
             let x1 = if 100.0 - x1 < 8.0 { 100.0 } else { x1 };
@@ -1339,8 +1342,8 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.addFromLibrary";
     let (info, lib) = library_param(s, p, C)?;
-    let mut names = str_list(p, "names");
-    names.extend(str_param(p, "name").map(str::to_string));
+    let mut names = recorded_names(p, C)?;
+    names.extend(super::recorded_text(p, "name", C)?.map(str::to_string));
     if let Some(n) = names.iter().find(|n| lib.brush(n).is_none()) {
         return Err(bad(C, format!("no brush `{n}` in `{}`", lib.name)));
     }
@@ -1348,7 +1351,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // Each once, in the order asked for.
     let mut seen = HashSet::new();
     picked.retain(|n| seen.insert(n.clone()));
-    let apply = bool_or(p, "apply", false);
+    let apply = recorded_switch_or(p, "apply", false, C)?;
     if apply && picked.is_empty() {
         return Err(bad(C, format!("`{}` has no brushes to apply", lib.name)));
     }
@@ -1373,14 +1376,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let imported = clip.import_into(&mut probe, &choices, false)?;
     let doc_names: Vec<String> = picked.iter().map(|n| target(&imported.renamed, n)).collect();
     let paths = if apply { brush_targets(&st.doc, &roots(s, p)?) } else { vec![] };
-    let paint = stroke_paint(s);
+    let look = brush_stroke(s);
     if imported.added > 0 || !paths.is_empty() {
         let label = if imported.added > 0 { "Add to Brushes" } else { "Apply Brush" };
         s.edit(label, |d, _| {
             *d = probe;
             if let Some(first) = doc_names.first() {
                 d.unknown.insert(brush::CURRENT_KEY.into(), json!(first));
-                apply_brush(d, &paths, first, &paint);
+                apply_brush(d, &paths, first, &look);
             }
             Ok(())
         })?;
@@ -1389,31 +1392,39 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (added, existing): (Vec<&String>, Vec<&String>) = doc_names.iter().partition(|n| !before.contains(*n));
     let applied: Vec<u64> = paths.iter().map(|id| id.0).collect();
-    Ok(json!({"library": shown_library_id(s, &info.id), "names": doc_names, "added": added, "existing": existing, "applied": applied}))
+    let mut out = json!({"library": shown_library_id(s, &info.id), "names": doc_names, "added": added, "existing": existing, "applied": applied});
+    if imported.added > 0 {
+        Imported::warn(s.brush_libraries.notes(&info.id), &mut out);
+    }
+    Imported::warn(&imported.warnings, &mut out);
+    Ok(out)
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.saveLibrary";
     let st = s.doc()?;
-    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
-    let lib = BrushLibrary::from_document(&st.doc, &str_list(p, "names"), name).map_err(|e| bad(C, e))?;
+    let name = super::trimmed_param(p, "name", C)?.map_or_else(|| stem(&st.title()).to_string(), str::to_string);
+    let lib = BrushLibrary::from_document(&st.doc, &recorded_names(p, C)?, name).map_err(|e| bad(C, e))?;
     if lib.is_empty() {
         return Err(bad(C, "the document has no brushes to save"));
     }
     let mut out = json!({ "count": lib.len() });
-    let bytes = vectorcraft_format::save_file(&lib.doc);
+    let doc = super::links::with_previews_apart(&lib.doc);
+    let bytes = vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
     s.brush_libraries.write(p, &lib.name, BRUSHES_EXT, FileData::Binary(bytes), &mut out, C)?;
     Ok(out)
 }
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.loadLibrary";
-    let (info, lib) = s.brush_libraries.load(p, C, |bytes, file| {
-        let loaded = super::fileio::load(file, bytes).map_err(|e| bad(C, e.to_string()))?;
+    let mut warnings = vec![];
+    let (info, lib) = s.brush_libraries.load(p, C, |held, file| {
+        let mut loaded = super::fileio::load_library_document(file, held, p, C)?;
         if loaded.preview_only {
             return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
         }
+        warnings = loaded.take_library_notes();
         BrushLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))
     })?;
-    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len()}))
+    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len(), "warnings": warnings}))
 }

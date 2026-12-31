@@ -20,7 +20,6 @@
 //! (`open_documents`), so this is off there.
 
 use std::fs::{self, OpenOptions};
-use std::hash::{BuildHasher as _, RandomState};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -243,13 +242,20 @@ fn forward(path: &Path, timeouts: Timeouts, files: &[String], rejected_names: &[
 /// Listen for later launches and record this app at `path`; each launch's files go to `deliver`.
 /// `None` when that fails (logged): the app then runs on its own, as before.
 fn listen(path: &Path, timeouts: Timeouts, deliver: impl Fn(OpenRequest) + Send + 'static) -> Option<Primary> {
-    try_listen(path, timeouts, deliver).inspect_err(|e| log::warn!("files opened while VectorCraft runs will open in another window: {e}")).ok()
+    try_listen(path, timeouts, random_tokens(), deliver)
+        .inspect_err(|e| log::warn!("files opened while VectorCraft runs will open in another window: {e}"))
+        .ok()
 }
 
-fn try_listen(path: &Path, timeouts: Timeouts, deliver: impl Fn(OpenRequest) + Send + 'static) -> io::Result<Primary> {
+fn try_listen(
+    path: &Path,
+    timeouts: Timeouts,
+    tokens: io::Result<(String, String)>,
+    deliver: impl Fn(OpenRequest) + Send + 'static,
+) -> io::Result<Primary> {
+    let (token, hello) = tokens?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
-    let (token, hello) = random_tokens();
     write_endpoint(path, &json!({ "port": port, "token": token, "hello": hello }))?;
     // From here on a failure removes the file again.
     let primary = Primary { path: path.to_path_buf(), token: token.clone() };
@@ -331,12 +337,14 @@ fn same(given: Option<&Value>, expected: &str) -> bool {
         .is_some_and(|g| g.len() == expected.len() && g.bytes().zip(expected.bytes()).fold(0, |acc, (a, b)| acc | (a ^ b)) == 0)
 }
 
-/// Two unrelated 128-bit hex tokens. `RandomState` is keyed from the system's random numbers, and
-/// its keyed hash of distinct values gives unpredictable, independent output (no crate needed).
-fn random_tokens() -> (String, String) {
-    let keyed = RandomState::new();
-    let token = |a: u8, b: u8| format!("{:016x}{:016x}", keyed.hash_one(a), keyed.hash_one(b));
-    (token(1, 2), token(3, 4))
+/// Two unrelated 128-bit hex tokens from the system's random source.
+fn random_tokens() -> io::Result<(String, String)> {
+    let token = || -> io::Result<String> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|e| io::Error::other(format!("no random numbers ({e})")))?;
+        Ok(format!("{:032x}", u128::from_ne_bytes(bytes)))
+    };
+    Ok((token()?, token()?))
 }
 
 /// Replace `path` with `endpoint` at once (a temporary file renamed over it), readable only by the
@@ -428,6 +436,17 @@ mod tests {
         assert!(same(read_message(&stream).unwrap().get("hello"), &endpoint.hello));
         (&stream).write_all(message)?;
         read_message(&stream)
+    }
+
+    #[test]
+    fn token_failure_preserves_the_existing_endpoint() {
+        let (path, _dir, _) = folder("token-failure");
+        let endpoint = b"existing endpoint";
+        fs::write(&path, endpoint).unwrap();
+        let tokens = Err(io::Error::other("No random numbers."));
+        let result = try_listen(&path, PATIENT, tokens, |_| {});
+        assert!(result.is_err_and(|error| error.to_string() == "No random numbers."));
+        assert_eq!(fs::read(path).unwrap(), endpoint);
     }
 
     #[test]
@@ -588,9 +607,9 @@ mod tests {
 
     #[test]
     fn tokens_are_random_and_distinct() {
-        let (a, b) = random_tokens();
-        let (c, _) = random_tokens();
-        assert_eq!(a.len(), 32);
+        let (a, b) = random_tokens().unwrap();
+        let (c, _) = random_tokens().unwrap();
+        assert_eq!([a.len(), b.len()], [32, 32]);
         assert!(a != b && a != c);
     }
 
