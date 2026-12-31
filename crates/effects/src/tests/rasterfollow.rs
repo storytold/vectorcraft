@@ -7718,6 +7718,39 @@ fn crop_marks_keep_one_shadow_around_the_copies_of_a_path_with_a_reshaped_fill()
     assert_eq!(crate::outer_effects(object).len(), 2, "the shadow stays with the effects around the copies");
 }
 
+/// The fills and the strokes of a clipping path with Crop Marks are drawn apart, the marks with the strokes. A
+/// geometry effect of the fill or of the stroke keeps one shadow around all the copies of both. Without marks,
+/// each copy of both carries it. Also for a clipping path that is a piece of a group.
+#[test]
+fn crop_marks_keep_one_shadow_around_the_copies_of_the_fills_and_strokes_of_a_clipping_path() {
+    for (row, marked, in_group) in [(0, true, false), (1, true, false), (0, false, false), (0, true, true), (1, true, true), (0, false, true)] {
+        let mut effects = vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1, "strokes": true}))];
+        effects.extend(marked.then(crop_marks));
+        let mut n = square(505, effects);
+        n.appearance = Appearance { effects: n.appearance.effects.clone(), ..stroked() }.into();
+        n.appearance.items[row].effects_mut().push(fx("path.offsetPath", json!({"offset": 10})));
+        let paint = if in_group {
+            let mut pieces = Node::group(NodeId(506), vec![Arc::new(n)]);
+            pieces.extras_mut().clip_pieces = true;
+            pieces.set_clipping_path(true);
+            pieces.clip_paint()
+        } else {
+            n.set_clipping_path(true);
+            n.clip_paint()
+        };
+        for (part, art) in [("fills", paint.fill), ("strokes", paint.stroke)] {
+            let art = art.unwrap_or_else(|| panic!("no {part}"));
+            let piece = art.children().and_then(|members| members.first()).map_or(&art, |piece| &**piece);
+            assert_eq!(crate::copies_carry_raster(piece), !marked, "{part}, effect on {row}, marked: {marked}, in a group: {in_group}");
+        }
+    }
+}
+
+/// A red fill and a black stroke 4 pt wide.
+fn stroked() -> Appearance {
+    Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 4.0)
+}
+
 /// Type whose own fill's Transform effect makes copies is drawn as its outlines, and each copy
 /// carries the shadow listed before that Transform effect, as a path's copies do: for the fill's
 /// first Transform effect and for one listed after a Transform effect with Transform Patterns on.
