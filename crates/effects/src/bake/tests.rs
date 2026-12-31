@@ -4145,8 +4145,8 @@ fn count_drawn(d: &Document, is: fn(&NodeKind) -> bool) -> usize {
     d.layers.iter().map(|l| count(l, is)).sum()
 }
 
-/// The deepest document that can be drawn is baked in the 1 MB of stack that the main thread has on Windows,
-/// half of what a test's thread has: each object around another one keeps its frames on the stack.
+/// The deepest document that can be drawn is baked in 900 KB of stack: the main thread has 1 MB on Windows, and
+/// the app takes some of that before it bakes. Each object around another one keeps its frames on the stack.
 #[test]
 fn placing_symbols_down_to_the_drawn_depth_fits_a_small_stack() {
     use craft_geom::Affine;
@@ -4158,32 +4158,57 @@ fn placing_symbols_down_to_the_drawn_depth_fits_a_small_stack() {
         group
     };
     let masked = |id: u64, n: Node| masked_square(id, n, false);
+    let bent = |id: u64, n: Node| {
+        let mut around = envelope(n, false);
+        around.id = NodeId(id);
+        around
+    };
+    let united = |id: u64, n: Node| {
+        let mut group = in_groups(id, 1, n);
+        group.appearance.effects.push(fx("pathfinder.add", json!({})));
+        group
+    };
     let as_it_is = |_: u64, n: Node| n;
     let reshaped = |_: u64, mut n: Node| {
         n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
         n
     };
     type Around<'a> = &'a dyn Fn(u64, Node) -> Node;
-    // What is around each object in the symbols, and what becomes of each instance there.
-    let cases: [(&str, Around, Around); 4] = [
-        ("groups", &plain, &as_it_is),
-        ("groups with a fill of their own", &painted, &as_it_is),
-        ("opacity masks", &masked, &as_it_is),
-        ("groups and reshaped instances", &plain, &reshaped),
+    // What is around each object in the symbols, what becomes of each instance there, how many groups E has
+    // and which objects stay live. An envelope is one piece of art with all that it holds, so when that is a
+    // level too deep, the instance on the layer stays.
+    let cases: [(&str, Around, Around, u64, &[u64]); 7] = [
+        ("groups", &plain, &as_it_is, 1, &[]),
+        ("groups with a fill of their own", &painted, &as_it_is, 1, &[]),
+        ("opacity masks", &masked, &as_it_is, 1, &[]),
+        ("envelopes", &bent, &as_it_is, 0, &[]),
+        ("envelopes whose art is a level too deep", &bent, &as_it_is, 1, &[900]),
+        ("groups with a Pathfinder effect", &united, &as_it_is, 1, &[]),
+        ("groups and reshaped instances", &plain, &reshaped, 1, &[]),
     ];
-    for (what, around, placed) in cases {
-        // The instance on the layer is 2 deep, A to D each hold the next 31 objects down, and E holds 2:
-        // 2 + 4 × 31 + 2 = MAX_DRAWN_DEPTH.
+    for (what, around, placed, groups, left) in cases {
+        // The instance on the layer is 2 deep, A to D each hold the next 31 objects down, and E holds a square
+        // in a group: 2 + 4 × 31 + 2 = MAX_DRAWN_DEPTH.
         let mut d = doc_with(placed(900, instance(900, "A", Affine::IDENTITY)));
         for (i, (name, next)) in [("A", "B"), ("B", "C"), ("C", "D"), ("D", "E")].into_iter().enumerate() {
             let base = 1000 * (i as u64 + 1);
             let art = (0..30).fold(placed(base + 100, instance(base + 100, next, Affine::IDENTITY)), |n, i| around(base + i, n));
             add_symbol(&mut d, name, art);
         }
-        add_symbol(&mut d, "E", in_groups(5000, 1, moved_square(5100)));
-        assert_eq!(DrawnHeights::of(&d).deepest(&d.layers[0], 1), MAX_DRAWN_DEPTH, "{what}");
-        let out = with_stack(1 << 20, || bake_document_placing_symbols(&d, true, ALL).unwrap());
-        assert_eq!(count_drawn(&out, |kind| matches!(kind, NodeKind::SymbolInstance { .. })), 0, "{what}: every instance is placed");
+        add_symbol(&mut d, "E", in_groups(5000, groups, moved_square(5100)));
+        assert_eq!(DrawnHeights::of(&d).deepest(&d.layers[0], 1) + 1, MAX_DRAWN_DEPTH + groups as usize, "{what}");
+        let out = with_stack(900 << 10, || bake_document_placing_symbols(&d, true, ALL).unwrap());
+        let mut live = vec![];
+        for layer in &out.layers {
+            vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+                if matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::Envelope { .. }) {
+                    live.push(n.id.0);
+                }
+            });
+        }
+        assert_eq!(live, left, "{what}: the other instances are placed, and the other envelopes are their art");
+        let drawn = count_drawn(&out, |kind| matches!(kind, NodeKind::Path { path, .. } if !path.is_empty()));
+        assert_eq!(drawn > 0, left.is_empty(), "{what}: the square in E is drawn");
     }
 }
 
