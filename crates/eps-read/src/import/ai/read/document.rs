@@ -3080,6 +3080,20 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Give the document its assets, with the art of waiting envelopes and drawn blend steps counted as present.
+    fn apply_assets(&mut self) {
+        fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {
+            held.insert(n.id);
+            n.children().into_iter().flatten().for_each(|c| hold(c, held));
+        }
+        let mut held = std::collections::HashSet::new();
+        self.typed_envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)).for_each(|n| hold(n, &mut held));
+        self.drawn_steps.objects().for_each(|n| hold(n, &mut held));
+        if super::assets::apply(&mut self.doc, &self.assets, &held) {
+            self.warn(super::assets::CUT);
+        }
+    }
+
     pub(super) fn finish(mut self) -> Result<Structure, Unread> {
         self.settle_unclosed();
         // A pending record can move an owner out of the frame that would have dropped it.
@@ -3118,16 +3132,7 @@ impl<'a> Reader<'a> {
         self.settle_waiting_groups();
         self.note_lost_type_masks();
         self.finish_perspective();
-        let mut held = std::collections::HashSet::new();
-        fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {
-            held.insert(n.id);
-            n.children().into_iter().flatten().for_each(|c| hold(c, held));
-        }
-        self.typed_envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)).for_each(|n| hold(n, &mut held));
-        self.drawn_steps.objects().for_each(|n| hold(n, &mut held));
-        if super::assets::apply(&mut self.doc, &self.assets, &held) {
-            self.warn(super::assets::CUT);
-        }
+        self.apply_assets();
         self.read_arrowheads(true);
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
