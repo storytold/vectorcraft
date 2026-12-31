@@ -3180,7 +3180,7 @@ impl ReplaceAsk {
         let again: dialogs::confirm::Then = Box::new(move |app| {
             if app.session.active().is_some_and(|st| st.reverts != reverts) {
                 app.saves.replace_files_ok.clear();
-                app.status(tl!("The document was reverted. Reopen this dialog to continue."));
+                app.status("The document was reverted. Reopen this dialog to continue.");
                 return Ok(Value::Null);
             }
             again(app)
