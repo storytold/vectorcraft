@@ -21,7 +21,7 @@ use vectorcraft_doc::random_transform::{settle_own, takes_own_shares};
 use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{
     CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeId, NodeKind,
-    SymbolBoxes, TextObject, live,
+    RepeatKind, SymbolBoxes, TextObject, live,
 };
 use vectorcraft_eps::Level;
 use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintSettings};
@@ -841,9 +841,9 @@ impl<'a> CharacterOutlines<'a> {
     }
 
     /// [`Self::replace`] the members of `node`. An envelope keeps mapping from the box of the objects it holds,
-    /// as their outlines and symbol art can have another one.
+    /// as their outlines and symbol art can have another one, and a Repeat keeps where its copies are.
     fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize, around: Surroundings) -> Result<()> {
-        let source = live::envelope_source(node);
+        let (source, repeated) = (live::envelope_source(node), repeat_source(node));
         let clip = node.clipping_path_index();
         let _shapes = effects::TypeOnOnePath::in_members_of(node);
         let (members, _left_out) = around.in_members_of(node);
@@ -851,6 +851,7 @@ impl<'a> CharacterOutlines<'a> {
             self.replace(child, placed, depth, members)?;
         }
         live::keep_envelope_source(node, source);
+        keep_layout_boxes(node, &repeated);
         Ok(())
     }
 
@@ -1211,10 +1212,10 @@ impl<'a> CharacterOutlines<'a> {
         }
     }
 
-    /// [`Self::outline`] the members of `node`. An envelope keeps its source box, as in
-    /// [`Self::replace_children`].
+    /// [`Self::outline`] the members of `node`. An envelope keeps its source box and a Repeat its layout, as
+    /// in [`Self::replace_children`].
     fn outline_children(&self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
-        let source = live::envelope_source(node);
+        let (source, repeated) = (live::envelope_source(node), repeat_source(node));
         effects::unmark_empty_type_clip(node, depth.frames);
         let (frames, _left_out) = depth.frames.in_members_of(node, false);
         let depth = OutlineDepth { frames, ..depth };
@@ -1255,6 +1256,9 @@ impl<'a> CharacterOutlines<'a> {
         }
         if source.is_some() {
             live::keep_envelope_source(Arc::make_mut(node), source);
+        }
+        if !repeated.is_empty() {
+            keep_layout_boxes(Arc::make_mut(node), &repeated);
         }
         Ok(())
     }
@@ -1383,6 +1387,45 @@ impl<'a> CharacterOutlines<'a> {
         let art = group.children_mut().and_then(Vec::pop).filter(|_| drawn);
         *placed = art.ok_or_else(|| self.row_effect_error())?;
         Ok(())
+    }
+}
+
+/// The source of `node`, a Repeat, to give to [`keep_layout_boxes`] once print has replaced the type and the
+/// symbol instances in it. Empty for other nodes, and for a Repeater that measures its source along turned axes,
+/// where the upright box of an object is larger than the object.
+fn repeat_source(node: &Node) -> Vec<Arc<Node>> {
+    let NodeKind::Repeat(repeat) = &node.kind else { return Vec::new() };
+    let turned = matches!(&repeat.kind, RepeatKind::Repeater(grid) if grid.source_frame() != Affine::IDENTITY);
+    if turned { Vec::new() } else { repeat.source.clone() }
+}
+
+/// Lay out the copies of `node`, a Repeat, by the boxes of `source`, the objects it held before print replaced
+/// some of them: a Repeat measures type by its layout and a symbol instance as a square, not by the art they
+/// draw.
+fn keep_layout_boxes(node: &mut Node, source: &[Arc<Node>]) {
+    for (before, drawn) in source.iter().zip(node.children_mut().into_iter().flatten()) {
+        keep_layout_box(before, drawn);
+    }
+}
+
+/// [`keep_layout_boxes`] for one object. The members of a group keep boxes of their own. A Repeat and an
+/// envelope in it are measured by the sources that they keep.
+fn keep_layout_box(before: &Arc<Node>, drawn: &mut Arc<Node>) {
+    if Arc::ptr_eq(before, drawn) || matches!(before.kind, NodeKind::Repeat(_) | NodeKind::Envelope { .. }) {
+        return;
+    }
+    let kept = before.extras().layout_box;
+    let replaced = before.clips() || std::mem::discriminant(&before.kind) != std::mem::discriminant(&drawn.kind);
+    if kept.is_none() && !replaced {
+        let drawn = Arc::make_mut(drawn).children_mut();
+        for (before, drawn) in before.children().into_iter().flatten().zip(drawn.into_iter().flatten()) {
+            keep_layout_box(before, drawn);
+        }
+        return;
+    }
+    let measured = kept.or_else(|| before.geometric_bounds());
+    if measured != drawn.extras().layout_box.or_else(|| drawn.geometric_bounds()) {
+        Arc::make_mut(drawn).extras_mut().layout_box = measured;
     }
 }
 
