@@ -49,16 +49,17 @@ done
 
 ARCH="${CROSS_ARCH:-$(uname -m)}"
 case "$ARCH" in
-  riscv64) DEB_ARCH=riscv64; GLIBC_FLOOR="${GLIBC_FLOOR:-2.39}" ;;
+  riscv64) DEB_ARCH=riscv64; GLIBC_FLOOR="${GLIBC_FLOOR-2.39}" ;;
   x86_64) DEB_ARCH=amd64 ;;
   aarch64 | arm64) ARCH=aarch64; DEB_ARCH=arm64 ;;
   *) echo "unsupported architecture $ARCH" >&2; exit 2 ;;
 esac
-GLIBC_FLOOR="${GLIBC_FLOOR:-2.35}"
+GLIBC_FLOOR="${GLIBC_FLOOR-2.35}"
 # The .rpm asks for the symbol version of this name, and not every glibc release has one (2.37 has none).
-case "$GLIBC_FLOOR" in
-  2.35 | 2.39) ;;
-  *) echo "error: GLIBC_FLOOR must be 2.35 or 2.39, not $GLIBC_FLOOR" >&2; exit 2 ;;
+case "$ARCH:$GLIBC_FLOOR" in
+  riscv64:2.39 | x86_64:2.35 | x86_64:2.39 | aarch64:2.35 | aarch64:2.39) ;;
+  riscv64:*) echo "error: GLIBC_FLOOR must be 2.39 for $ARCH (got '$GLIBC_FLOOR')" >&2; exit 2 ;;
+  *) echo "error: GLIBC_FLOOR must be 2.35 or 2.39 for $ARCH (got '$GLIBC_FLOOR')" >&2; exit 2 ;;
 esac
 export VECTORCRAFT_MAINTAINER="${VECTORCRAFT_MAINTAINER:-VectorCraft maintainers <vectorcraft@storyteller.ai>}"
 IS_NIGHTLY=0

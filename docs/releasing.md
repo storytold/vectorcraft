@@ -278,8 +278,8 @@ through backports, so a libc capability alone let it install binaries that can't
 recommended windowing libraries are capabilities too. The recommended Mesa drivers and desktop portal
 are package names. Recommendations do not block installation.
 
-**Glibc floor.** `package.sh` writes `GLIBC_FLOOR` into the dependencies of the `.deb` and `.rpm`. It is
-2.39 for riscv64 and 2.35 for the others unless the environment sets it.
+**Glibc floor.** The `.deb` and `.rpm` dependencies use `GLIBC_FLOOR`, which must be 2.39 on riscv64.
+On x86_64 and aarch64, it accepts 2.35 (the default) or 2.39.
 
 Before publishing a Linux release:
 

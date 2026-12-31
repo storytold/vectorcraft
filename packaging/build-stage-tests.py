@@ -345,9 +345,17 @@ class PackagingScripts(Fixture):
                     for need in needs[kind]:
                         self.assertIn(f"      - {need}", depends)
                 shutil.rmtree(self.dist)
-        self.env["CROSS_ARCH"] = "x86_64"
-        self.env["GLIBC_FLOOR"] = "2.37"
-        self.run_refused("GLIBC_FLOOR must be 2.35 or 2.39", *script)
+        for arch, floor, accepted in (
+            ("x86_64", "2.37", "2.35 or 2.39"),
+            ("x86_64", "", "2.35 or 2.39"),
+            ("riscv64", "2.35", "2.39"),
+        ):
+            with self.subTest(arch=arch, floor=floor):
+                self.env["CROSS_ARCH"] = arch
+                self.env["GLIBC_FLOOR"] = floor
+                done = self.run_command(*script)
+                self.assertEqual(done.returncode, 2, done.stdout)
+                self.assertIn(f"GLIBC_FLOOR must be {accepted} for {arch}", done.stdout)
 
     def test_the_freebsd_archive_holds_the_files_of_the_desktop(self):
         # The font folder is xtask's work, which this stand-in leaves out.
