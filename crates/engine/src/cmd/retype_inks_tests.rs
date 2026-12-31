@@ -843,15 +843,36 @@ fn a_low_letter_across_the_side_of_an_area_is_told_by_the_letters_beside_it() {
     };
     assert_eq!(across(vec![high, low.clone()]), (vec![2], true));
     assert_eq!(across(vec![low]), (vec![], false), "a low shape alone is no lettering");
+    let speck = Rect::new(29.5, 10.0, 30.5, 11.0).to_path(0.1);
+    assert_eq!(across(vec![l(8.0, 8.0), speck]), (vec![1], false), "a speck away from the letters");
+}
+
+/// An L that touches the edge of the crop and lies across a side of the area. Among clear pixels it may be a light
+/// letter. In an opaque image it is the paper.
+#[test]
+fn a_light_letter_on_no_ground_at_the_edge_of_a_crop_is_reported_among_clear_pixels() {
+    let letter = BezPath::from_svg("M0 10H3V27H12V30H0Z").unwrap();
+    let mut ring = Rect::new(30.0, 30.0, 50.0, 50.0).to_path(0.1);
+    ring.extend(Rect::new(35.0, 35.0, 45.0, 45.0).to_path(0.1).iter());
+    let keep = |b: Rect| InCrop { across: b.x0 < 1.0, ..InCrop::WHOLE };
+    for (ground, across) in [(CLEAR, true), (WHITE, false)] {
+        let raster = Raster::from_fn(60, 60, |_, _| ground);
+        let found = inks::letters_from_outlines(&raster, Ink::dark(128), &[ring.clone()], vec![letter.clone()], keep).unwrap();
+        assert_eq!((found.groups.len(), found.across), (0, across), "{ground:?}");
+    }
 }
 
 /// The groups of a wider crop have the letter that lies across the side of the area, unlike those of the area alone.
+/// Wider crops that hit a limit do not take the place of the letters that were read.
 #[test]
 fn a_letter_cut_off_from_the_groups_of_the_area_alone_is_reported() {
-    for (alone, across, limited) in [(true, true, true), (true, false, false), (false, true, false)] {
-        let mut groups = inks::Groups { alone, ..inks::Groups::default() };
-        groups.keep_round(inks::Groups { limited: true, across, ..inks::Groups::default() }, false);
-        assert_eq!(groups.limited, limited, "alone: {alone}, across: {across}");
+    let letter = Rect::new(2.0, 2.0, 6.0, 6.0).to_path(0.1);
+    for (alone, across, truncated) in [(true, true, true), (true, false, false), (false, true, false)] {
+        let mut groups = inks::Groups { groups: vec![vec![letter.clone()]], alone, ..inks::Groups::default() };
+        for round in 1..3 {
+            groups.keep_round(inks::Groups { limited: true, across, ..inks::Groups::default() }, false);
+            assert_eq!((groups.groups.len(), groups.truncated()), (1, truncated), "alone: {alone}, across: {across}, round {round}");
+        }
     }
 }
 

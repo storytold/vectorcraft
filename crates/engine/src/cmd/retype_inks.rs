@@ -76,14 +76,20 @@ impl Groups {
     }
 
     /// Keeps the earlier groups if only the wider crop hits a limit, and reports parts that go on past the kept crop
-    /// and a letter that the side of the scanned area cuts off from groups traced from the area alone.
+    /// and a letter across a side of the scanned area.
     pub(super) fn keep_round(&mut self, other: Self, first: bool) {
         if first || self.limited || !other.limited {
             *self = other;
         } else {
             self.across |= other.across;
-            self.limited = self.goes_on || (self.alone && self.across);
+            self.limited = self.goes_on;
         }
+    }
+
+    /// Whether a limit left some letters out, or the groups were traced from the area alone and its side cuts off a
+    /// letter.
+    pub(super) fn truncated(&self) -> bool {
+        self.limited || (self.alone && self.across)
     }
 
     /// Keeps the letters in reading order up to the room left for the other ink.
@@ -234,12 +240,16 @@ pub(super) fn has_lettered_ground(parts: Vec<BezPath>, grounds: Vec<BezPath>) ->
     Ok((!limited).then_some(false))
 }
 
+/// Whether `raster` has pixels without paint.
+fn has_clear_pixels(raster: &tr::Raster) -> bool {
+    raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 128)
+}
+
 /// The parts of `raster` in the ink that `ink` is not, with `first` those in `ink`: none when an
 /// opaque image shows no part of `ink` with a hole they could lie in. Both inks together have at
 /// most [`MAX_ANCHORS`] anchors; `None` when the other ink has more.
 fn parts_in_other_ink(raster: &tr::Raster, ink: Ink, first: &[BezPath], traced: Option<Vec<BezPath>>) -> Result<Option<Vec<BezPath>>> {
-    let clear = || raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 128);
-    if ink.threshold == 0 || !(first.iter().any(holed) || clear()) {
+    if ink.threshold == 0 || !(first.iter().any(holed) || has_clear_pixels(raster)) {
         return Ok(Some(vec![]));
     }
     let taken: usize = first.iter().map(|p| p.elements().len()).sum();
@@ -337,18 +347,24 @@ fn letters_inner(
             by_ground.entry(ground).or_default().push(part.path);
         }
     }
-    if cropped {
-        by_ground.remove(&None);
-    }
     let mut room = MAX_PARTS.saturating_sub(first.iter().filter(|part| keep(part.bounds).whole).count());
-    // The parts of groups that do not fit which are still grouped, to tell whether they are lettering.
+    // The parts of groups that are not read which are still grouped, to tell whether they are lettering.
     let mut unread = MAX_PARTS;
+    let cut_off = |letters: &[BezPath]| show_lettering(letters) && letters.iter().any(|p| keep(p.bounding_box()).across);
+    if cropped {
+        // In an opaque crop these parts are its paper. Among clear pixels they may be light letters.
+        let parts = by_ground.remove(&None).filter(|_| crossing.contains(&None) && has_clear_pixels(raster));
+        if let Some(parts) = parts {
+            unread = unread.saturating_sub(parts.len());
+            out.across = parts.len() > MAX_PARTS || cut_off(&without_specks(grouped(parts)));
+        }
+    }
     for (ground, parts) in by_ground {
         vectorcraft_doc::cancel::check()?;
         let across = crossing.contains(&ground);
         // A letter across the side of the area is reported also when its group does not fit.
         if across && !out.across && parts.len() > room {
-            out.across = parts.len() > unread || show_lettering(&without_specks(grouped(parts.clone())));
+            out.across = parts.len() > unread || cut_off(&without_specks(grouped(parts.clone())));
             unread = unread.saturating_sub(parts.len());
         }
         // Limit the raw parts by whole rows so grouping has bounded work and keeps dots with stems.
@@ -358,7 +374,7 @@ fn letters_inner(
         room = room.saturating_sub(parts.len());
         let letters = without_specks(grouped(parts));
         if show_lettering(&letters) {
-            out.across |= across;
+            out.across |= across && cut_off(&letters);
             out.groups.push(reading_order(letters));
         }
     }

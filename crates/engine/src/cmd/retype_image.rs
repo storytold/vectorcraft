@@ -687,7 +687,7 @@ pub(super) fn letters_in_area(
         margin *= 4.0;
     }
     drop(source);
-    *truncated |= limited || others.limited;
+    *truncated |= limited || others.truncated();
     letters.iter_mut().for_each(|p| p.apply_affine(xf));
     let (mut letters, mut across): (Vec<_>, Vec<_>) = letters.into_iter().partition(|p| area.contains(p.bounding_box().center()));
     across.retain(|p| super::lies_across(p.bounding_box(), area));
