@@ -385,24 +385,33 @@ mod tests {
         let key = crate::panels::actions::model::function_key(action).unwrap();
         assert_eq!((key.key, key.shift, key.cmd), (2, true, false));
 
-        let damaged = [
-            with("name", json!(7)),
-            with("name", json!(" ")),
-            with("automaticAlignTo", json!("yes")),
-            with("excluded_steps", json!([0, -1])),
-            with("excluded_steps", json!([3])),
-            with("dialog_steps", json!("all")),
-            with("dialog_steps", json!([3])),
-            with("color", json!("infrared")),
-            with("key", json!({"key": 99})),
-            with("steps", json!("edit.undo")),
-            with("steps", json!([["edit.undo"], [7]])),
-            with("steps", json!([["edit.redo", {}, "{"]])),
+        let all_steps: &[&str] = &["edit.undo", "object.move", "edit.redo"];
+        let damaged: &[(Value, Option<&[&str]>)] = &[
+            (with("name", json!(7)), None),
+            (with("name", json!(" ")), None),
+            (with("automaticAlignTo", json!("yes")), Some(all_steps)),
+            (with("excluded_steps", json!([0, -1])), Some(all_steps)),
+            (with("excluded_steps", json!([3])), Some(all_steps)),
+            (with("dialog_steps", json!("all")), Some(all_steps)),
+            (with("dialog_steps", json!([3])), Some(all_steps)),
+            (with("color", json!("infrared")), Some(all_steps)),
+            (with("key", json!({"key": 99})), Some(all_steps)),
+            (with("steps", json!("edit.undo")), Some(&[])),
+            (with("steps", json!([["edit.undo"], [7]])), Some(&["edit.undo"])),
+            (with("steps", json!([["edit.redo", {}, "{"]])), Some(&[])),
+            (with("steps", json!([["edit.undo"], ["edit.redo", {}, 7]])), Some(&["edit.undo"])),
         ];
-        for sets in damaged {
-            let settings = read(&sets);
+        for (sets, expected) in damaged {
+            let settings = read(sets);
             assert!(settings.unread_actions, "{sets}");
             assert!(settings.ui.actions.actions().iter().any(|action| action.name == "Last"), "{sets}");
+            let actions = settings.ui.actions.actions();
+            assert_eq!(actions.len(), 1 + usize::from(expected.is_some()), "{sets}");
+            let commands = actions
+                .iter()
+                .find(|action| action.name == "Whole")
+                .map(|action| action.steps.iter().map(|step| step.command.as_str()).collect::<Vec<_>>());
+            assert_eq!(commands.as_deref(), *expected, "{sets}");
         }
         let last = json!({"name": "Mine", "actions": [{"name": "Last"}]});
         for sets in [json!([{"actions": []}, last]), json!([{"name": " "}, last]), json!([{"name": "Other", "actions": 7}, last])] {
