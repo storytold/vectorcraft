@@ -488,7 +488,7 @@ mod tests {
         let mut panel = adjusting(json!({ "spaceX": 5.0 }));
         set(&mut panel, "spaceX", json!(40.0));
         let other = vectorcraft_doc::NodeId(u64::MAX);
-        let refused = vectorcraft_ui_egui::dialogs::repeater_options::open_on(&mut panel.app(), other);
+        let refused = vectorcraft_ui_egui::dialogs::repeater_options::open_on(&mut *panel.app(), other);
         assert_eq!(refused, Err("Select a Repeater.".to_owned()));
         panel.frame();
         assert!(is_open(&panel));

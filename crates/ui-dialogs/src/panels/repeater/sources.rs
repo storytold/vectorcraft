@@ -11,13 +11,16 @@ use craft::ui::layout_components::Row;
 use craft::ui::list::ThumbAspect;
 use craft::ui::pickers::Select;
 use craft::ui::primitives::textures::{Priority, ThumbPaint, ThumbRequest};
-use craft::ui::tile_grid::{Tile, TileGrid};
+use craft::ui::tile_grid::{GridZoom, Tile, TileGrid};
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater_sources::SourceSelection;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind};
 
 use super::{dimmed_for, row};
 use crate::panels::layers::{LINK_THUMBS, NodeThumb, NodeThumbs, link_thumbnails};
+
+/// The size of the list's thumbnails, a factor of the usual one: several fit side by side in the panel.
+const TILE_ZOOM: f64 = 0.5;
 
 /// The Repeater a [`SourceList`] belongs to: its document's `uid`, its id, and the document's `reverts`,
 /// `history_restores` and `rollbacks`, after each of which the ids can name other artwork.
@@ -147,24 +150,21 @@ fn source_label(doc: &Document, source: &Node) -> String {
 fn source_grid(ui: &mut egui::Ui, uid: u64, doc: &Arc<Document>, sources: &[Arc<Node>], selection: &mut Selection<NodeId>) -> Option<NodeId> {
     let source = keyed(sources, |source: &Arc<Node>| source.id).with_text(|source| Cow::Owned(source_label(doc, source)));
     let by_id: std::collections::HashMap<_, _> = sources.iter().map(|source| (source.id, source)).collect();
-    let grid = TileGrid::new(tl!("Sources")).select(SelectMode::Single).max_rows(2).deletable(true).selection(Bind::bound(selection)).show_items(
-        ui,
-        &source,
-        &mut |node, _| {
-            let Some(&art) = by_id.get(node) else { return Tile::new(String::new()) };
-            let name = source_label(doc, art);
-            let (doc, art) = (doc.clone(), art.clone());
-            Tile::new(name).thumb(ThumbAspect::SQUARE, move |painter, rect| {
-                let ctx = painter.painter.ctx();
-                let store = link_thumbnails(ctx);
-                let nodes = NodeThumbs::new(&doc, |id| (art.id == id).then(|| art.clone()));
-                let nodes = crate::ink_retry::InkRetry::new(ctx, LINK_THUMBS, &nodes);
-                let request = ThumbRequest::for_cell(rect.width().max(rect.height()), painter.pixels_per_point());
-                let state = store.state(ctx, &nodes, &NodeThumb { uid, node: art.id }, &request, Priority::VISIBLE);
-                store.paint(painter, rect, &state, &ThumbPaint::default());
-            })
-        },
-    );
+    let grid = TileGrid::new(tl!("Sources")).select(SelectMode::Single).max_rows(2).deletable(true).zoom(GridZoom::Fixed(TILE_ZOOM));
+    let grid = grid.selection(Bind::bound(selection)).show_items(ui, &source, &mut |node, _| {
+        let Some(&art) = by_id.get(node) else { return Tile::new(String::new()) };
+        let name = source_label(doc, art);
+        let (doc, art) = (doc.clone(), art.clone());
+        Tile::new(name).thumb(ThumbAspect::SQUARE, move |painter, rect| {
+            let ctx = painter.painter.ctx();
+            let store = link_thumbnails(ctx);
+            let nodes = NodeThumbs::new(&doc, |id| (art.id == id).then(|| art.clone()));
+            let nodes = crate::ink_retry::InkRetry::new(ctx, LINK_THUMBS, &nodes);
+            let request = ThumbRequest::for_cell(rect.width().max(rect.height()), painter.pixels_per_point());
+            let state = store.state(ctx, &nodes, &NodeThumb { uid, node: art.id }, &request, Priority::VISIBLE);
+            store.paint(painter, rect, &state, &ThumbPaint::default());
+        })
+    });
     grid.response.events.iter().find_map(|event| match event {
         CollectionEvent::Delete(keys) => keys.iter().copied().find(|key| selection.items.first() == Some(key)),
         _ => None,
