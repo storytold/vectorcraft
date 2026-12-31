@@ -24377,10 +24377,12 @@ insert's attribute on such a layer unless its insert names that same layer itsel
 not, whatever layer it takes from its placement). Without `mergeLayers`, each DXF layer holding art becomes a layer
 (off and frozen layers hidden, locked ones locked, non-plotting ones non-printing). Lines, polylines (arc segments from
 bulges), circles, arcs, ellipses, splines (NURBS, within a millionth of their size), solids and hatches become paths (solid
-hatches filled; a non-associative solid hatch right after outlines that match its loops, in its color and at the default
-lineweight, as DXF export writes a fill, becomes one filled path with them; hatches follow their island style (normal, outer, ignore), except that a hatch with too many boundary
-points to sort into islands is filled as if every loop were a boundary, with a warning, so an ignore-style hatch can
-keep its holes; gradient hatches filled with a linear or
+hatches filled. A non-associative solid hatch in the normal island style with straight polyline loops and no source
+entities becomes one filled path with the closed outlines immediately before it if they match its loops in order and
+share its layer, color and transparency. The outlines must take their lineweight and linetype by layer, and the layer
+must have the default lineweight and a continuous linetype. Hatches follow their island style (normal, outer, ignore),
+except that a hatch with too many boundary points to sort into islands is filled as if every loop were a boundary,
+with a warning, so an ignore-style hatch can keep its holes; gradient hatches filled with a linear or
 radial gradient at their angle, in their two colors or one color shaded or tinted; pattern hatches as their pattern's lines clipped to the boundary, each cut into its dashes
 and dots and stroked at the lineweight without the linetype; a pattern hatch with no usable pattern lines, with more
 than 20,000 dashes, 200,000 boundary edges or 20,000,000 clipping and dash steps, or past the drawing's budget of

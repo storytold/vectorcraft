@@ -3312,12 +3312,12 @@ fn a_line_between_a_fills_outlines_and_its_hatch_stays_a_line() {
     }
 }
 
-/// A line drawn around a hatch stays when it is not the outline that the export writes for a fill: in
-/// another color, with a lineweight of its own, its layer's or its block's layer's, around another
-/// area, or one that the hatch follows.
+/// Outlines stay separate when their geometry or appearance differs from the export's fill outlines,
+/// when the layer has a custom lineweight or linetype, or when the hatch uses association, source
+/// handles, a different island style or edge loops.
 #[test]
 fn a_line_around_a_hatch_that_is_not_its_fills_outline_stays() {
-    let table = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Heavy"), (62, "7"), (370, "100"), (0, "ENDTAB")];
+    let mut table = vec![(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Heavy"), (62, "7"), (370, "100"), (0, "ENDTAB")];
     let square = |layer: &'static str, color: &'static str, weight: &'static str, right: &'static str| {
         let mut e = vec![(0, "LWPOLYLINE"), (8, layer), (62, color), (370, weight), (90, "4"), (70, "1")];
         e.extend([(10, "0"), (20, "0"), (10, right), (20, "0"), (10, right), (20, "100"), (10, "0"), (20, "100")]);
@@ -3347,6 +3347,27 @@ fn a_line_around_a_hatch_that_is_not_its_fills_outline_stays() {
         symbol.art.walk(&mut |n| found += usize::from(n.children().is_none()));
         assert_eq!(found, paths, "a block on layer {layer}");
     }
+    table.splice(table.len() - 1.., [(0, "LAYER"), (2, "Dashed"), (62, "7"), (370, "-3"), (6, "DASHED"), (0, "ENDTAB")]);
+
+    let mut source = square("0", "1", "-1", "100");
+    source.insert(1, (5, "AB"));
+    let mut sourced = hatch("0", "0");
+    let sources = sourced.iter().position(|p| *p == (97, "0")).unwrap();
+    sourced.splice(sources..=sources, [(97, "1"), (330, "AB")]);
+
+    let mut outer = hatch("0", "0");
+    let style = outer.iter().position(|p| *p == (75, "0")).unwrap();
+    outer[style] = (75, "1");
+
+    let mut edged = hatch("0", "0");
+    let start = edged.iter().position(|p| *p == (92, "3")).unwrap();
+    let end = edged.iter().position(|p| *p == (97, "0")).unwrap();
+    let mut edges = vec![(92, "1"), (93, "4")];
+    for (x, y, end_x, end_y) in [("0", "0", "100", "0"), ("100", "0", "100", "100"), ("100", "100", "0", "100"), ("0", "100", "0", "0")] {
+        edges.extend([(72, "1"), (10, x), (20, y), (11, end_x), (21, end_y)]);
+    }
+    edged.splice(start..end, edges);
+
     let cases = [
         ("an area with a corner cut off", square("0", "1", "-1", "100"), cut, 2),
         ("the outline of a fill", square("0", "1", "-1", "100"), hatch("0", "0"), 1),
@@ -3355,10 +3376,17 @@ fn a_line_around_a_hatch_that_is_not_its_fills_outline_stays() {
         ("its layer's lineweight", square("Heavy", "1", "-1", "100"), hatch("Heavy", "0"), 2),
         ("another area", square("0", "1", "-1", "101"), hatch("0", "0"), 2),
         ("an associative hatch", square("0", "1", "-1", "100"), hatch("0", "1"), 2),
+        ("a hatch with a source handle", source, sourced, 2),
+        ("an outer-style hatch", square("0", "1", "-1", "100"), outer, 2),
+        ("a hatch with line edges", square("0", "1", "-1", "100"), edged, 2),
+        ("its layer's dashed linetype", square("Dashed", "1", "-1", "100"), hatch("Dashed", "0"), 2),
     ];
     for (what, line, area, paths) in cases {
         let doc = open(&drawing(&[], &table, &[], &[line, area].concat()), &points()).document;
-        assert_eq!(leaves(&doc).len(), paths, "{what}");
+        let art = leaves(&doc);
+        assert_eq!(art.len(), paths, "{what}");
+        let filled = art.iter().filter(|n| n.path_data().is_some() && n.appearance.fill().is_some_and(|f| !f.paint.is_none())).count();
+        assert_eq!(filled, 1, "{what}");
     }
 }
 
