@@ -248,11 +248,6 @@ fn pattern_corners_draw(doc: &Document, node: &Node, art: BrushArtCoverage) -> b
     };
     match &node.kind {
         NodeKind::Path { path, .. } => draws(path),
-        // The brush follows the combined shape, which can lack the corners of a member.
-        NodeKind::Group { .. } if node.is_compound_shape() => {
-            let hook = |member: &Node| effects::outline_object(Some(doc), member);
-            effects::compound_shape_area(Some(doc), node, Some(&hook)).is_some_and(|area| draws(&area))
-        }
         NodeKind::Group { .. } | NodeKind::Layer { .. } => effects::member_shapes(Some(doc), node).iter().any(|(path, _)| draws(path)),
         _ => crate::cmd::pathops::node_path(node).is_some_and(|(path, _)| draws(&path)),
     }
