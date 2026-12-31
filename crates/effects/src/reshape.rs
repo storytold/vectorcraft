@@ -276,12 +276,13 @@ fn copied_row_raster_at(fx: &[Effect]) -> Option<usize> {
 /// recolors all the copies ([`with_adjustments`]). The Pathfinder effects of a symbol instance or
 /// live object do not count, as they do nothing on it, nor do those that combine the letters of type
 /// before copying ([`Node::combines_letters`]). `None` otherwise, and for an object with a linked
-/// opacity mask, a 3D effect, Vector Halftone, a live-effect plug-in that paints what it returns, a
-/// fill or stroke that paints with geometry effects of its own, or a perspective with Crop Marks
-/// before the copies: marks go around what is drawn on the plane. So it is for a live object with Crop
-/// Marks or with a color adjustment before the copies. Other type and symbol instances in perspective
-/// are copied flat, and the copies are then projected onto their plane ([`project_onto_plane`]). The
-/// fills and strokes of a path or an image have copies of their own ([`has_copied_row_raster`],
+/// opacity mask and Crop Marks ([`marks_outside_mask`]), a 3D effect, Vector Halftone, a live-effect
+/// plug-in that paints what it returns, a fill or stroke with geometry effects of its own that holds the
+/// raster effects around all the copies ([`rows_hold_copies`]), or a perspective with Crop Marks before
+/// the copies: marks go around what is drawn on the plane. So it is for a live object with Crop Marks or
+/// with a color adjustment before the copies. Other type and symbol instances in perspective are copied
+/// flat, and the copies are then projected onto their plane ([`project_onto_plane`]). The fills
+/// and strokes of a path or an image have copies of their own ([`has_copied_row_raster`],
 /// [`has_copied_image_rows`]).
 pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
     let live = vectorcraft_doc::live::is_live(n);
@@ -311,7 +312,7 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
     let does_nothing = live || matches!(n.kind, NodeKind::SymbolInstance { .. });
     let unused = |e: &Effect| (combines_letters && !e.goes_on_art()) || e.leaves_members() || (does_nothing && crate::is_pathfinder(&e.id));
     let carried = crate::raster::carried_by_copies(before.iter().filter(|e| !unused(e)), rows);
-    let excluded = n.extras().mask.as_ref().is_some_and(|m| m.linked)
+    let excluded = marks_outside_mask(n)
         || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::has_vector_bevel(n)
@@ -319,8 +320,40 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
         || has_painted_effects(n)
         || (n.projection().is_some() && before.iter().any(crate::marks::draws_marks))
         || (live && (paints_pieces(effects) || crate::has_crop_marks(n) || before.iter().any(|e| e.visible && crate::is_adjustment(&e.id))))
-        || n.appearance.items.iter().any(|i| crate::marks::draws_or_measured(i) && crate::has_geometry(i.effects()));
+        || rows_hold_copies(n);
     (carried && !excluded).then_some(t)
+}
+
+/// Has `n` a fill or stroke that paints with geometry effects of its own, which keeps the raster effects
+/// around all the copies? `false` for a group or layer ([`copied_container_raster_at`]). Each copy of a
+/// path or compound path, and of type without inline graphics and perspective, has its own fills and
+/// strokes with their effects, so those carry the raster effects. With Crop Marks they do not, nor
+/// without the marks of such an object ([`crate::without_outer_crop_marks`]), nor do the fills of a
+/// clipping path whose marks go with its strokes ([`Node::clip_paint`]): the marks go around the art of
+/// that fill or stroke in all the copies.
+pub(crate) fn rows_hold_copies(n: &Node) -> bool {
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        return false;
+    }
+    if n.extras().copies_together {
+        return true;
+    }
+    if !n.appearance.items.iter().any(|i| crate::marks::draws_or_measured(i) && crate::has_geometry(i.effects())) {
+        return false;
+    }
+    let own_rows = match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+        NodeKind::Text(t) => n.projection().is_none() && t.runs.iter().all(|r| r.inline.is_none()),
+        _ => false,
+    };
+    !own_rows || crate::has_crop_marks(n)
+}
+
+/// Has `n` a linked opacity mask and visible Crop Marks? The marks are drawn outside the mask, so under
+/// it the copies carry no marks, and the marks go around all of them. The copies of the object that
+/// [`crate::crop_marks_art`] draws inside the marks carry their raster effects.
+fn marks_outside_mask(n: &Node) -> bool {
+    n.extras().mask.as_ref().is_some_and(|m| m.linked) && crate::has_crop_marks(n)
 }
 
 /// Has type or symbol instance `n` a raster effect that follows a Transform effect
@@ -356,7 +389,24 @@ fn has_copied_image_rows(n: &Node) -> bool {
 /// layer, [`outer_effects`]), or those on the shapes that an image's fills and strokes paint
 /// ([`has_copied_image_rows`])? For the fills and strokes of a path, see [`has_copied_row_raster`].
 pub fn copies_carry_raster(n: &Node) -> bool {
-    copied_raster_at(n).or_else(|| copied_container_raster_at(n)).is_some() || has_copied_image_rows(n)
+    splits_at_copies(n) || has_copied_image_rows(n)
+}
+
+/// Do the own effects of `n` split at a Transform effect whose copies carry those before it
+/// ([`copied_raster_at`], [`copied_container_raster_at`])?
+fn splits_at_copies(n: &Node) -> bool {
+    copied_raster_at(n).or_else(|| copied_container_raster_at(n)).is_some()
+}
+
+/// `n` without its Crop Marks when only its copies without them carry its raster effects, as those of the
+/// object that [`crate::crop_marks_art`] draws inside the marks do: with a linked opacity mask, and for a
+/// live object. `None` for any other object.
+pub(crate) fn carrying_without_marks(n: &Node) -> Option<Node> {
+    if !crate::has_crop_marks(n) || splits_at_copies(n) {
+        return None;
+    }
+    let object = crate::without_outer_crop_marks(n);
+    splits_at_copies(&object).then_some(object)
 }
 
 /// Where the own effects of `n`, a group or layer, split so that each copy of a Transform effect
@@ -366,13 +416,13 @@ pub fn copies_carry_raster(n: &Node) -> bool {
 /// copies, when they carry the effects listed before it or the raster effects of a fill or stroke that
 /// paints ([`crate::raster::carried_by_copies`]), Pathfinder effects before it passed over. A compound
 /// shape's operation and Pathfinder effects combine the members before every other effect, wherever
-/// they are listed. `None` otherwise, and for a linked opacity mask, a 3D effect, Vector Halftone, a
-/// live-effect plug-in that paints what it returns (its own or on a fill or stroke that paints), a
-/// perspective, Crop Marks beside a fill or stroke that paints with geometry effects of its own, or a
-/// Shaper group with a fill or stroke of its own that paints and a geometry effect after the copies:
-/// that effect works about the shapes the group draws, and the fill or stroke paints its original
-/// shapes too. The geometry effects of a fill or stroke of its own run on that fill's or stroke's art
-/// in each copy.
+/// they are listed. `None` otherwise, and for a linked opacity mask with Crop Marks
+/// ([`marks_outside_mask`]), a 3D effect, Vector Halftone, a live-effect plug-in that paints what it
+/// returns (its own or on a fill or stroke that paints), a perspective, Crop Marks beside a fill or
+/// stroke that paints with geometry effects of its own, or a Shaper group with a fill or stroke of its
+/// own that paints and a geometry effect after the copies: that effect works about the shapes the group
+/// draws, and the fill or stroke paints its original shapes too. The geometry effects of a fill or
+/// stroke of its own run on that fill's or stroke's art in each copy.
 pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;
@@ -396,7 +446,7 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     // clipping pieces those of the group are on the groups in it.
     let own = &n.extras().measured_as.as_deref().unwrap_or(n).appearance.items;
     let marks = crate::has_crop_marks(n);
-    let excluded = n.extras().mask.as_ref().is_some_and(|m| m.linked)
+    let excluded = marks_outside_mask(n)
         || (later && n.extras().shaper.is_some() && crate::group::has_own_paint(n))
         || (marks && own.iter().any(|i| crate::marks::draws_or_measured(i) && crate::has_geometry(i.effects())))
         || crate::has_solid(n)
@@ -433,10 +483,50 @@ fn transformed(n: &Node, a: Affine) -> Node {
     n
 }
 
-/// The most geometry effects listed after a container's copies that [`copied_container_art`] tries
+/// The most geometry effects listed after an object's copies that [`later_effects_that_fit`] tries
 /// one after another when they pass the effect budget together; it leaves out those after them. Each
 /// trial runs all those kept so far on every copy.
 const MAX_LATER_TRIALS: usize = 8;
+
+/// Runs the effects at the given places of a list on art, and returns their [`crate::Carry`].
+type RunAtPlaces<'a> = dyn Fn(&mut Node, &[usize], &[Effect]) -> crate::Carry + 'a;
+
+/// `copied`, the copies that a Transform effect made, reshaped by those of the effects at `places` of
+/// `ran`, listed after it, that keep the art within `max` with what the fills and strokes in it make
+/// ([`live_effects_fit`]): these run their geometry effects on what the later effects make of each copy.
+/// Each later effect is tried on the copies with those before it that fit, all in one run by `run`, and
+/// the ones that pass the budget are left out: hidden in `ran` and added to `left`. The Transform effects
+/// tried after one left out do not measure the raster effects as if it had run.
+fn later_effects_that_fit(
+    copied: &Node,
+    places: &[usize],
+    ran: &mut [Effect],
+    left: &mut crate::Carry,
+    max: Budget,
+    run: &RunAtPlaces<'_>,
+) -> (Node, crate::Carry) {
+    crate::note_incomplete_effect();
+    let (mut art, mut carry) = (copied.clone(), crate::Carry::default());
+    let mut kept: Vec<usize> = vec![];
+    for (k, &i) in places.iter().enumerate() {
+        if k < MAX_LATER_TRIALS {
+            kept.push(i);
+            let mut tried = copied.clone();
+            let took = run(&mut tried, &kept, ran);
+            if live_effects_fit(&tried, max) {
+                (art, carry) = (tried, took);
+                continue;
+            }
+            kept.pop();
+        }
+        crate::raster::leave_out(ran, i);
+        if let Some(e) = ran.get_mut(i) {
+            e.visible = false;
+        }
+        left.skip(i);
+    }
+    (art, carry)
+}
 
 /// `piece`, the art that the effects of `n` (a group or layer whose own effects split at `t`,
 /// [`copied_container_raster_at`]) before the Transform effect at `t` make of it, with the raster
@@ -523,32 +613,8 @@ pub(crate) fn copied_container_art(
         reshape_leaves_apart(art, &fx, list, Budget::EFFECTS, (false, false, of), doc)
     };
     let mut carry = run(&mut art, &places, &ran);
-    // The fills and strokes of `n` run their geometry effects on what the later effects make of
-    // each copy. Past the budget, each later effect is tried on the copies with those before it that
-    // fit, all in one run, and the ones that pass the budget are left out. The Transform effects
-    // tried after one left out do not measure the raster effects as if it had run.
     if let Some(copied) = copied.filter(|_| !live_effects_fit(&art, max)) {
-        crate::note_incomplete_effect();
-        art = copied.clone();
-        carry = crate::Carry::default();
-        let mut kept: Vec<usize> = vec![];
-        for (k, &i) in places.iter().enumerate() {
-            if k < MAX_LATER_TRIALS {
-                kept.push(i);
-                let mut tried = copied.clone();
-                let took = run(&mut tried, &kept, &ran);
-                if live_effects_fit(&tried, max) {
-                    (art, carry) = (tried, took);
-                    continue;
-                }
-                kept.pop();
-            }
-            crate::raster::leave_out(&mut ran, i);
-            if let Some(e) = ran.get_mut(i) {
-                e.visible = false;
-            }
-            left.skip(i);
-        }
+        (art, carry) = later_effects_that_fit(&copied, &places, &mut ran, left, max, &run);
     }
     carry.hide_skipped(&mut ran);
     let effects = crate::raster::without_geometry(ran.get(t..).unwrap_or_default(), n.id.0);
@@ -8355,10 +8421,13 @@ fn art_carrying(
     if let Some(t) = copied_raster_at(n) {
         let checked = complete.is_some();
         let (whole, mut copied) = (Cell::new(true), true);
+        // The fills and strokes of a path, of type and of what a live object holds take their own effects on
+        // each copy.
+        let rows_on_copies =
+            vectorcraft_doc::live::is_live(n) || matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
         let outlined = |s: &Node| {
             let mut ok = true;
-            // The fills and strokes of what a live object holds take their own effects on each copy.
-            let flags = (apart, pieces && !vectorcraft_doc::live::is_live(n), checked.then_some(&mut ok), paint);
+            let flags = (apart, pieces && !rows_on_copies, checked.then_some(&mut ok), paint);
             // Held until the effects of what a live object shows are applied, as they are below.
             let _later = if vectorcraft_doc::live::is_live(n) { own_later_effects(n) } else { None };
             let _total = live_total(n);
@@ -8377,7 +8446,7 @@ fn art_carrying(
         // Type and symbols in perspective: the copies are made flat, as Edit Text shows the type,
         // then projected with the art.
         let flat = unprojected(n);
-        let art = copied_raster_art(paint_doc, flat.as_ref().unwrap_or(n), t, (apart, pieces), &outlined, check);
+        let art = copied_raster_art(paint_doc, flat.as_ref().unwrap_or(n), t, apart, &outlined, check);
         if let Some(complete) = complete.filter(|_| !(copied && whole.get())) {
             *complete = false;
             return None;
@@ -8385,7 +8454,7 @@ fn art_carrying(
         return art.map(|(mut art, left)| {
             let on_plane = live_members_on_plane((symbols, paint_doc), n, &mut art, outline, (nodes, shown, reserve));
             if pieces {
-                if on_plane || vectorcraft_doc::live::is_live(n) {
+                if on_plane || rows_on_copies {
                     transform_items(&mut art, paint_doc);
                 }
                 split_parts(&mut art, paint_doc);
@@ -8675,14 +8744,15 @@ fn drop_idle_bevel(art: &mut Node, n: &Node) {
 /// copies have `n`'s attributes and slice options ([`with_attributes`]). Type is copied with its type
 /// path as that path's own effects draw it ([`crate::marks::draw_type_paths`]). The copies stop where
 /// [`copy_art`]'s do, each with its raster effects. With `apart`, the Transform effects before
-/// `t` make each copy of a path an object of its own ([`copy_leaf`]). Type, an image, a symbol
+/// `t` make each copy of a path an object of its own ([`copy_leaf`]) unless a painted fill or stroke
+/// has geometry effects of its own. Type, an image, a symbol
 /// instance or a live object becomes its art through `outlined` ([`as_art_carrying`]) before it is
 /// copied: type as its outlines, an image in its frame, an instance as its symbol's art, and a live
 /// object as what it evaluates to, once for all the copies. The members of the last two take their
 /// own geometry effects first ([`crate::group::members_as_drawn`]), and those of a live object keep
-/// their own raster effects as they are in each copy ([`follow_live_copy`]). With `items`, the pieces a
-/// path's fills and strokes make of it ([`transform_items`]) are made before it is copied; without,
-/// its fills and strokes keep their effects for their own stage. Given `check`, a budget and a
+/// their own raster effects as they are in each copy ([`follow_live_copy`]). The fills
+/// and strokes of a path keep their effects, which work on each copy after it is placed
+/// ([`transform_items`]). Given `check`, a budget and a
 /// flag, the art keeps to that budget in place of [`Budget::EFFECTS`], and the flag is set to
 /// `false` when an effect leaves a path with its shape or makes fewer copies than it asks for
 /// ([`reshape_leaves_checked`]); the art is then incomplete. The [`crate::Carry`] with the art lists
@@ -8692,10 +8762,13 @@ fn copied_raster_art(
     doc: Option<&Document>,
     n: &Node,
     t: usize,
-    (apart, items): (bool, bool),
+    apart: bool,
     outlined: &dyn Fn(&Node) -> Option<(Node, crate::Carry)>,
     mut check: Option<(Budget, &mut bool)>,
 ) -> Option<(Node, crate::Carry)> {
+    let reshaped_rows = n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()));
+    // Fill and stroke geometry effects reshape the earlier copies together.
+    let apart = apart && !reshaped_rows;
     let budget = check.as_ref().map_or(Budget::EFFECTS, |(b, _)| *b);
     // The effects from `t` on reshape the members of the source too.
     let _instances = ReshapedInstances::enter(&n.appearance.effects);
@@ -8708,7 +8781,7 @@ fn copied_raster_art(
     let letters = crate::marks::MarkedLetters::for_marks_among(&source.appearance.effects);
     // The Transform effects before `t` that were left out, by their index in `n`'s list too.
     let (mut piece, mut left) = match copied_raster_at(&source) {
-        Some(at) => copied_raster_art(doc, &source, at, (apart, items), outlined, check.as_mut().map(|(b, c)| (*b, &mut **c)))?,
+        Some(at) => copied_raster_art(doc, &source, at, apart, outlined, check.as_mut().map(|(b, c)| (*b, &mut **c)))?,
         None if needs_outline(&source) => {
             let (mut art, carry) = outlined(&source)?;
             if matches!(source.kind, NodeKind::SymbolInstance { .. }) && geometry_effects(&source).is_empty() {
@@ -8744,11 +8817,6 @@ fn copied_raster_art(
             if apart {
                 hoist_copies(&mut art);
             }
-            if items {
-                // The effects from `t` on, applied below, reshape the pieces.
-                let _outlined = OutlinedMembers::enter(n.appearance.effects.get(t..).unwrap_or_default());
-                transform_items(&mut art, doc);
-            }
             let mut ran = source.appearance.effects.clone();
             if carry.skipped() {
                 carry.hide_skipped(&mut ran);
@@ -8779,7 +8847,10 @@ fn copied_raster_art(
         let letters = if is_type { letter_bounds(art, |letters| letters.geometric_bounds_in(doc)) } else { None };
         letters.or_else(|| crate::group::measured_bounds(doc, art))
     };
-    let later: Vec<&Effect> = ran.iter().skip(t + 1).filter(|e| e.visible && is_geometry(&e.id)).collect();
+    // The places of the visible geometry effects after `t`.
+    let places: Vec<usize> = ran.iter().enumerate().skip(t + 1).filter(|(_, e)| e.visible && is_geometry(&e.id)).map(|(i, _)| i).collect();
+    let later: Vec<&Effect> = places.iter().filter_map(|&i| ran.get(i)).collect();
+    let mut max = budget.at_least(art_cost(&art));
     if let (Some(e), Some(bounds)) = (ran.get(t), measure(&art)) {
         // The raster effects of the copies then follow the Transform effects after `t`.
         let _later = crate::raster::LaterGroups::enter_listed(&later, n.id.0);
@@ -8791,9 +8862,9 @@ fn copied_raster_art(
         if live.is_none() {
             scaling.effects = options.strokes.then_some(scale_unfollowed as fn(&mut Effect, f64));
         }
-        let max = budget.at_least(art_cost(&art));
         let room = copy_room(&art);
-        let (_, wrapped) = copy_art(&mut art, m, copies, scaling, max, &room, options.copies_above);
+        let (made, wrapped) = copy_art(&mut art, m, copies, scaling, max, &room, options.copies_above);
+        max = max.at_least(made);
         if let Some((_, complete)) = check.as_mut()
             && art.children().map_or(0, Vec::len) <= copies
             && !vectorcraft_doc::live::copies_left_out()
@@ -8807,12 +8878,31 @@ fn copied_raster_art(
         }
     }
     let rows = has_copied_row_raster(n);
-    // The copies made here and those of the Transform effects before `t` are groups in one another.
-    let of = match ArtOf::object(n) {
-        ArtOf::Members(_) => ArtOf::Members(copying_splits(n)),
-        of => of,
+    let (checked, whole) = (check.is_some(), Cell::new(true));
+    // Run the effects at `places` of `list` on `art`.
+    let run = |art: &mut Node, places: &[usize], list: &[Effect]| {
+        let fx: Vec<&Effect> = places.iter().filter_map(|&i| list.get(i)).collect();
+        // The copies made here and those of the Transform effects before `t` are groups in one another.
+        let of = match ArtOf::object(n) {
+            ArtOf::Members(_) => ArtOf::Members(copying_splits(n)),
+            of => of,
+        };
+        let mut ok = true;
+        let carry = reshape_leaves_checked(art, &fx, list, budget, (apart, rows, of), doc, checked.then_some(&mut ok));
+        whole.set(whole.get() && ok);
+        carry
     };
-    let carry = reshape_leaves_checked(&mut art, &later, &ran, budget, (apart, rows, of), doc, check.map(|(_, c)| c));
+    let copied = (reshaped_rows && !places.is_empty()).then(|| art.clone());
+    let mut carry = run(&mut art, &places, &ran);
+    if let Some(copied) = copied.filter(|_| !live_effects_fit(&art, max)) {
+        whole.set(false);
+        (art, carry) = later_effects_that_fit(&copied, &places, &mut ran, &mut left, max, &run);
+    }
+    if let Some((_, complete)) = check
+        && !whole.get()
+    {
+        *complete = false;
+    }
     carry.hide_skipped(&mut ran);
     let outer = crate::raster::on_art(ran.get(t..).unwrap_or_default(), n.id.0);
     art.appearance.effects = with_adjustments(n.appearance.effects.get(..t).unwrap_or_default(), outer);
@@ -9937,8 +10027,24 @@ pub(crate) fn instance_effects_art(doc: &Document, n: &Node) -> Option<Node> {
     Some(art)
 }
 
+/// Make each path under `art`, the copies of [`copied_raster_art`], whose fills or strokes place images of
+/// their own the art with those images ([`crate::member_images::placed_images_art`]), where a container
+/// keeps their places. The other paths stay as they are, and so does one with a fill that paints only some
+/// of its subpaths until [`finish_parts`].
+fn place_row_images(doc: Option<&Document>, art: &mut Node) {
+    for_each_leaf(art, &mut |leaf| {
+        if has_item_image(leaf)
+            && !leaf.appearance.items.iter().any(crate::geometry::paints_part)
+            && let Some(placed) = crate::member_images::placed_images_art(doc, leaf)
+        {
+            *leaf = placed;
+        }
+    });
+}
+
 /// Apply the geometry effects that the fills and strokes of the paths under `art`, which
-/// [`as_art`] makes of an image, still have, such as the Convert to Shape that gives them a shape.
+/// [`as_art`] makes of an image or [`copied_raster_art`] of a path, still have, such as the Convert to
+/// Shape that gives those of an image a shape.
 fn apply_row_effects(doc: Option<&Document>, art: &mut Node) {
     for c in art.children_mut().into_iter().flatten() {
         if has_own_effects_art(c) {
@@ -10340,8 +10446,15 @@ pub(crate) fn applied_own_effects(doc: Option<&Document>, n: &Node) -> Option<No
     let takes_rows = !crate::group::makes_solid_shapes();
     let parts_budget = takes_rows.then_some(Budget::EFFECTS);
     if let Some(t) = copied_raster_at(n) {
-        let (mut art, _) = copied_raster_art(doc, n, t, (false, true), &|_| None, None)?;
+        let (mut art, _) = copied_raster_art(doc, n, t, false, &|_| None, None)?;
+        if takes_rows {
+            place_row_images(doc, &mut art);
+            transform_items(&mut art, doc);
+        }
         finish_parts(&mut art, doc, parts_budget);
+        if takes_rows {
+            apply_row_effects(doc, &mut art);
+        }
         return Some(with_attributes(dressed_keeping_effects(art, n), n));
     }
     if takes_rows && n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects())) {
@@ -10552,7 +10665,7 @@ fn flat_art_reshaped(doc: &Document, n: &Node, mut flat: Node) -> Option<Node> {
             NodeKind::Text(_) => Some(flat_type_reshaped(doc, s, flat.clone())),
             _ => flat_instance_reshaped(doc, s, flat.clone()),
         };
-        return copied_raster_art(Some(doc), source.as_ref().unwrap_or(n), t, (false, false), &outlined, None).map(|(art, _)| art);
+        return copied_raster_art(Some(doc), source.as_ref().unwrap_or(n), t, false, &outlined, None).map(|(art, _)| art);
     }
     if matches!(n.kind, NodeKind::Text(_)) {
         return Some(flat_type_reshaped(doc, n, flat).0);
@@ -13825,7 +13938,7 @@ pub(crate) fn dress_piece(one: &mut Node, look: &vectorcraft_plugins::painted::L
     if let Some(t) = copied_raster_at(&probe) {
         let before = art_cost(one);
         let mut complete = true;
-        let (art, _) = copied_raster_art(doc, &probe, t, (false, false), &|_| None, Some((room.plus(before), &mut complete)))?;
+        let (art, _) = copied_raster_art(doc, &probe, t, false, &|_| None, Some((room.plus(before), &mut complete)))?;
         #[cfg(test)]
         DRESSED.with(|d| d.set(d.get().plus(art_cost(&art))));
         extra = art_cost(&art).minus(before);

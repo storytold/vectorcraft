@@ -183,6 +183,11 @@ pub struct NodeExtras {
     /// While effects run on art: this group holds an object and, last, the crop marks that it carries,
     /// also where the objects of the art have the id 0. Copies keep it. Documents do not save it.
     pub carries_marks: bool,
+    /// The object, with a painted fill or stroke that has geometry effects of its own, or the part of
+    /// it that has its fills, is drawn or measured without its Crop Marks: its raster effects still run
+    /// around all the copies that a Transform effect makes, as with the marks. Copies keep it.
+    /// Documents do not save it.
+    pub copies_together: bool,
     /// On the box that the Crop Marks of clipping type with inline graphics go around
     /// ([`Node::clip_paint`]): that type, to measure how far its graphics paint past the box in a
     /// document. Copies keep it. Documents do not save it.
@@ -554,6 +559,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     image_marks: None,
     measured_by_last: false,
     carries_marks: false,
+    copies_together: false,
     marks_around: None,
     measured_as: None,
     told_pieces: false,

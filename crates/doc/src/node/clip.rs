@@ -584,7 +584,7 @@ impl Node {
                     n.appearance.effects = n.appearance.effects_on_art();
                 }
                 if fill {
-                    remove_visible_crop_marks(&mut n);
+                    leave_marks_to_strokes(&mut n, self);
                 } else if boxed || self.appearance.has_crop_marks() {
                     keep_measured_fills(&mut n, self);
                 }
@@ -998,6 +998,23 @@ fn remove_visible_crop_marks(n: &mut Node) {
     n.appearance.effects.retain(|e| !e.visible || e.id != crate::marks::CROP_MARKS);
 }
 
+/// Remove the visible Crop Marks of `fills`, the fills of `source`, whose marks go with its strokes. The raster
+/// effects of both then run around the copies alike ([`crate::NodeExtras::copies_together`]). A stroke of no
+/// weight counts only when its effects draw without it.
+fn leave_marks_to_strokes(fills: &mut Node, source: &Node) {
+    use crate::appearance::AppearanceItem;
+    let look = &source.appearance;
+    let draws = |i: &AppearanceItem| {
+        let weightless = matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);
+        ((i.visible() || i.measure_for_marks()) && !i.paint().is_none() && !weightless) || i.paints_without_input()
+    };
+    let reshaped = |i: &AppearanceItem| draws(i) && i.effects().iter().any(|e| e.visible && reshapes_path(&e.id));
+    if look.has_crop_marks() && look.items.iter().any(reshaped) {
+        fills.extras_mut().copies_together = true;
+    }
+    remove_visible_crop_marks(fills);
+}
+
 /// Group `n` with `kept` in place of its members; `None` without any.
 fn with_members(n: &Node, kept: Vec<Arc<Node>>) -> Option<Node> {
     if kept.is_empty() {
@@ -1336,7 +1353,7 @@ fn pieces_of(n: &Node, pass: PiecePass, around: RowReaders) -> Option<Node> {
     };
     // The marks of the piece and those of a group around it go around its fill too.
     if fill && is_marked_piece(n, hidden) {
-        remove_visible_crop_marks(&mut piece);
+        leave_marks_to_strokes(&mut piece, n);
     } else if !fill && opposite_draws && (boxed || is_marked_piece(n, hidden)) {
         keep_measured_fills(&mut piece, n);
     }
