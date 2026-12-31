@@ -419,6 +419,7 @@
 //!   `cargo xtask command-params` reports each hit of the workspace.
 //! - `missing-field`: a struct or a variant written without a field that the change or the main branch adds
 //!   to it ([`missing_field`]). `--all` has no base and leaves this rule out.
+//! - `name-clash`: a name that a module declares or imports twice ([`name_clash`]).
 //!
 //! Two rules read all the code at every run, and fail on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
@@ -536,6 +537,7 @@ mod missing_field;
 mod missing_param;
 mod moved_code;
 mod moved_frame;
+mod name_clash;
 mod name_scan;
 mod name_scopes;
 mod nested_mask;
@@ -776,6 +778,7 @@ pub enum Rule {
     MovedFrame,
     MissingParam,
     MissingField,
+    NameClash,
     UnloadedFile,
     UnwalkedChunk,
     RolePick,
@@ -919,6 +922,7 @@ impl Rule {
         Rule::MovedFrame,
         Rule::MissingParam,
         Rule::MissingField,
+        Rule::NameClash,
         Rule::UnloadedFile,
         Rule::UnwalkedChunk,
         Rule::RolePick,
@@ -1062,6 +1066,7 @@ impl Rule {
             Rule::MovedFrame => "moved-frame",
             Rule::MissingParam => "missing-param",
             Rule::MissingField => "missing-field",
+            Rule::NameClash => "name-clash",
             Rule::UnloadedFile => "unloaded-file",
             Rule::UnwalkedChunk => "unwalked-chunk",
             Rule::RolePick => "role-pick",
@@ -1420,6 +1425,7 @@ impl Rule {
             }
             Rule::MissingParam => "give the command the parameter, or check the refusal with `unwrap_err()`",
             Rule::MissingField => "write the field, after a merge of the main branch when the field is only there",
+            Rule::NameClash => "remove one of the two, or give one another name (`use … as`): the compiler refuses a name that a module has twice",
             Rule::UnloadedFile => "load the file with a `mod`, or delete it when its code is not needed",
             Rule::UnwalkedChunk => {
                 "take the shapes from `painted_shapes` in `vectorcraft_ui_egui::testing::labels`, which opens both, or add an arm for `Shape::PaintChunk(shapes)` that goes through the `shape` of each"
@@ -4415,6 +4421,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(symbol_size::hits(&file, inherited_cfgs));
     hits.extend(complex_type::hits(&file, &ctx.lints_off));
     hits.extend(fixed_chunks::hits(&file));
+    hits.extend(name_clash::hits(&file));
     hits.extend(unwalked_chunk::hits(&file));
     hits.extend(role_pick::hits(&file));
     hits.extend(next_version::hits(&file));
