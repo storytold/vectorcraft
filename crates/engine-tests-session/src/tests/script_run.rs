@@ -78,18 +78,25 @@ fn a_run_with_canceling_moves_keeps_redo_and_preserves_a_save() {
 /// A script that restores the selected stroke's weight still records the change to new art's stroke weight.
 #[test]
 fn a_run_keeps_a_change_to_new_art_weight_when_the_document_matches() {
-    let mut s = two_docs();
-    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
-    s.execute("stroke.set", &json!({"weight": 3})).unwrap();
-    s.execute("stroke.set", &json!({"weight": 1, "defaultsOnly": true})).unwrap();
-    let st = s.active().unwrap();
-    let (before, undo) = (st.doc.clone(), st.history.undo.len());
-    run(&mut s, "vc.run('stroke.weightUp'); vc.run('stroke.weightDown');").unwrap();
-    let st = s.active().unwrap();
-    assert!(st.doc.unchanged_since(&before));
-    assert_eq!(st.history.undo.len(), undo + 1);
-    assert_eq!(st.history.undo.last().unwrap().label, "Run Script");
-    assert_eq!(s.paint.stroke_width, 3.0);
+    // The moves push the steps that changed the weight out of the history.
+    let moves = "for (var i = 0; i < 20; i++) { vc.run('object.move', {dx: i % 2 ? -5 : 5, dy: 0}); }";
+    for (limit, more) in [(None, ""), (Some(4), moves)] {
+        let mut s = two_docs();
+        s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 3})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 1, "defaultsOnly": true})).unwrap();
+        let st = s.doc_mut().unwrap();
+        // The undo step for the run, when it gets one, must not push out one of the steps counted here.
+        st.history.undo.truncate(1);
+        st.history.limit = limit.unwrap_or(st.history.limit);
+        let (before, undo) = (st.doc.clone(), st.history.undo.len());
+        run(&mut s, &format!("vc.run('stroke.weightUp'); vc.run('stroke.weightDown'); {more}")).unwrap();
+        let st = s.active().unwrap();
+        assert!(st.doc.unchanged_since(&before), "{limit:?}");
+        assert_eq!(st.history.undo.len(), undo + 1, "{limit:?}");
+        assert_eq!(st.history.undo.last().unwrap().label, "Run Script");
+        assert_eq!(s.paint.stroke_width, 3.0);
+    }
 }
 
 #[test]

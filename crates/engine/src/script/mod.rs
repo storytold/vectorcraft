@@ -832,7 +832,8 @@ fn script_changed_new_art(history: &crate::History) -> bool {
 
 /// Whether a run gets an undo step in `st`, which was `start` when it began. When the run left the document as
 /// it was, apart from the dates a save stamped, `st` goes back to the document it began with, with those dates.
-fn script_changed_document(st: &mut crate::DocState, start: &mut crate::DocState, swatches_renamed: bool, save_dates: Option<(i64, i64)>) -> bool {
+/// `beside_art` says that the run renamed swatches, or that a trimmed step changed the paint of new art.
+fn script_changed_document(st: &mut crate::DocState, start: &mut crate::DocState, beside_art: bool, save_dates: Option<(i64, i64)>) -> bool {
     // The perspective grid's view state changes without an undo step, as it does outside a run, when no
     // command in the run recorded a step. The working copy starts with no undo steps (`World::working`),
     // so any step it holds now was recorded in the run.
@@ -840,7 +841,7 @@ fn script_changed_document(st: &mut crate::DocState, start: &mut crate::DocState
     if st.same_content(&start.doc) || (!recorded && cmd::distortcmds::only_grid_view_changed(&st.doc, &start.doc)) {
         return false;
     }
-    if swatches_renamed || script_changed_new_art(&st.history) {
+    if beside_art || script_changed_new_art(&st.history) {
         return true;
     }
     let mut baseline = st.saved_from(&start.doc);
@@ -2235,9 +2236,10 @@ impl Session {
                 changed_names.push(st.title());
                 continue;
             };
+            let trimmed_new_art = st.history.trimmed_new_art();
             let mut swatch_edits = st.history.take_swatch_prefix();
             swatch_edits.extend(st.history.undo.iter_mut().flat_map(|e| std::mem::take(&mut e.swatch_edits)));
-            let changed = script_changed_document(st, b, !swatch_edits.is_empty(), save_dates);
+            let changed = script_changed_document(st, b, trimmed_new_art || !swatch_edits.is_empty(), save_dates);
             // Only retained edits count: a row edit the script undid must not restore a row.
             let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
             let symbol_edit_return = std::mem::take(&mut st.history.symbol_edit_return);
