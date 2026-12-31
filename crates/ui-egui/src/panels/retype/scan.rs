@@ -345,9 +345,9 @@ pub(crate) fn exit(app: &mut VectorcraftApp) -> bool {
         app.ui.retype.favorites_only = true;
         app.retype_scan.filtered = true;
     }
-    let message = tl!("Retype scan mode ended");
+    let message = "Retype scan mode ended";
     if let Some(ctx) = &app.ui_ctx {
-        announce(ctx, message, Politeness::Polite);
+        announce(ctx, crate::i18n::msg(message), Politeness::Polite);
         ctx.request_repaint();
     }
     app.status(message);

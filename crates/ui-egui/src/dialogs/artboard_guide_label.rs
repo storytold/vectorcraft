@@ -88,7 +88,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
         return;
     };
     let Some(indices) = pick.boards.iter().map(|id| st.doc.artboards.iter().position(|board| board.id == *id)).collect::<Option<Vec<_>>>() else {
-        app.status(tl!("This artboard was removed."));
+        app.status("This artboard was removed.");
         return;
     };
     let picked = answer.picked.color;

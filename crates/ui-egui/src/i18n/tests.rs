@@ -161,6 +161,41 @@ fn a_paste_message_translates_the_feature_it_dropped() {
     assert_eq!(message_in(&catalog, de, "Opened with 1 note: Opacity"), "Offen: Opacity");
 }
 
+/// A status message with only a plain row shows by it, with the names of the glyph and the fonts as they are. Its own
+/// `@msg` row comes first, and a label that is no status message gets no message row.
+#[test]
+fn a_status_message_shows_by_its_plain_row() {
+    let glyph = "{glyph} is a glyph of {font}, not of the font the selected text is set in ({text_font}).";
+    let rows = format!(
+        "\tNo unused symbols\tAlle Symbole verwendet\n\tCopied finding\tKopiert\n\tLayers\tEbenen\n\t{glyph}\t{{glyph}}: {{font}}, nicht {{text_font}}\n\
+         @msg\tCopied finding\tErgebnis kopiert\n@msg\tType\tSchrift"
+    );
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), with_status_rows(rows))], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(catalog.check_all(), [""; 0]);
+    let de = catalog.from_code("de").expect("German offered in the fixture");
+    let shown = |status: &str| message_in(&catalog, de, status);
+    assert_eq!(shown("No unused symbols"), "Alle Symbole verwendet");
+    assert_eq!(shown("Copied finding"), "Ergebnis kopiert");
+    assert_eq!(shown("Layers"), "Layers");
+    let status = fmt(glyph, &[("glyph", "Type"), ("font", "Type"), ("text_font", "Type")]);
+    assert_eq!(shown(&status), "Type: Type, nicht Type");
+}
+
+/// Each text of [`STATUS_ROWS`] is one the interface shows, some catalog translates it, and it has a message row in each
+/// catalog that has its plain row.
+#[test]
+fn the_plain_rows_of_status_messages_are_message_rows() {
+    let (literals, messages, catalog) = (tl_literals(), message_literals(), shared());
+    for text in STATUS_ROWS {
+        assert!(literals.contains(*text) || messages.contains(*text), "no status shows {text:?}");
+        let translated = |lang: &Lang| catalog.get(*lang, "@msg", text).is_some();
+        assert!(Lang::all().any(|lang| translated(&lang)), "no catalog has a row for {text:?}");
+        let untranslated: Vec<_> = Lang::all().filter(|lang| has(*lang, text) && !translated(lang)).map(LangExt::code).collect();
+        assert_eq!(untranslated, [""; 0], "{text:?}");
+    }
+}
+
 /// The report lists a label translated only where it is drawn, and the paste message around it.
 #[test]
 fn untranslated_report_checks_the_features_a_paste_drops() {
@@ -3526,7 +3561,7 @@ const MESSAGE_MARKERS: &[&str] = &[
 /// `.type_error(msg)`, `.throw(kind, msg)` and the XPath evaluator's `.error(msg)`, with the reasons
 /// it gives for a property it cannot define or assign (`.reject_bool(throw, key, why)` and
 /// `.reject(throw, key, why)`), and the interface's `unavailable(tool, reason)` (a tool's place that
-/// no toolbar can show, which Help puts in the status bar) and `let label = format!(…)`, also as
+/// no toolbar can show, which Help puts in the status bar), `tell(app, msg)` (Compare Fonts) and `let label = format!(…)`, also as
 /// `let label = if converts { format!(…)` for a drawing that is converted first, the name of a job
 /// that the status bar and the progress window show with `…` after it (`opening.rs`, `io/save.rs`). A helper that starts with `.` is a method of any receiver; any other
 /// is a function, not a type's own function of the same name (`Grays::param(C, p)`).
@@ -3561,6 +3596,7 @@ const ERROR_HELPERS: &[(&str, &str, usize)] = &[
     ("js", ".reject_bool(", 2),
     ("js", ".reject(", 2),
     ("ui-egui", "unavailable(", 1),
+    ("ui-egui", "tell(", 1),
     ("ui-egui", "let label = format!(", 0),
     ("ui-egui", "let label = if converts { format!(", 0),
 ];

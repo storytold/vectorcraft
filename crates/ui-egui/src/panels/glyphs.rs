@@ -1213,7 +1213,7 @@ fn insert_character(app: &mut VectorcraftApp, face: &FontFace, c: char, gid: u32
         Some(base) => {
             if insert(app, base).is_some_and(|reply| reply.get("warning").is_none()) {
                 app.status(crate::i18n::fmt(
-                    tl!("Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position."),
+                    tl_later!("Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position."),
                     &[("base", &base.to_string()), ("code", &format!("{:04X}", base as u32))],
                 ));
             }
@@ -1252,7 +1252,7 @@ fn insert_alternate(app: &mut VectorcraftApp, face: &FontFace, c: char, gid: u32
             None => style.map(|s| s.font_family).unwrap_or_default(),
         };
         app.status(crate::i18n::fmt(
-            tl!("{glyph} is a glyph of {font}, not of the font the selected text is set in ({text_font})."),
+            tl_later!("{glyph} is a glyph of {font}, not of the font the selected text is set in ({text_font})."),
             &[("glyph", &glyph_label(face, picked)), ("font", &format!("{} {}", face.family, face.style)), ("text_font", &text_font)],
         ));
         return;

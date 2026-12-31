@@ -1055,7 +1055,7 @@ The `label()` of a type outside the interface, such as `Dither::label`, gives an
 
 ### Status messages stored in the language of the interface
 
-The app stores a status message in English, and the status bar translates it when it draws. `app.status(tl!("No document"))` stores the translation. Agents, scripts and tests then read another text in each language, and the message stays in the old language when the language changes. Write `app.status("No document")`, or `app.status(i18n::fmt("{name} is open", &[("name", name)]))` for a message with a value. The translation of a status message is an `@msg` row.
+The app stores a status message in English, and the status bar translates it when it draws. `app.status(tl!("No document"))` stores the translation. Agents, scripts and tests then read another text in each language, and the message stays in the old language when the language changes. Write `app.status("No document")`, or `app.status(i18n::fmt("{name} is open", &[("name", name)]))` for a message with a value. The translation of a status message is an `@msg` row. When the catalogs have a text only as a plain row, add it to `STATUS_ROWS` in `crates/ui-egui/src/i18n.rs`, and the status bar shows it by that row.
 
 `translated-status` reads the code of the interface crates (`crates/ui-*`) and of `apps` that ships. It reports a `tl!` in the argument of `app.status(…)` or `app.status_first(…)`, or in a value that is assigned to `ui.status`, also through a local that is the whole argument. It does not report a `tl_later!`, or a `status` of anything but the app. To keep the text, write `// test-lint: allow translated-status <reason>` on the line above.
 

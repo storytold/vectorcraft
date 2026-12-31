@@ -98,7 +98,7 @@ pub fn open(app: &mut VectorcraftApp) {
         return;
     };
     let Some((document, reverts)) = app.session().active().map(|st| (st.uid, st.reverts)) else {
-        app.status(tl!("Open a drawing to convert its images"));
+        app.status("Open a drawing to convert its images");
         return;
     };
     if let Some(old) = app.open_dialogs_mut().indexed.take() {

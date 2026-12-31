@@ -172,7 +172,7 @@ fn ask(app: &mut VectorcraftApp, command: &'static str, title: &'static str, nam
         app.run(command, params).map(|_| ())
     });
     if opened.is_none() {
-        app.status(tl!("There is no window to show the dialog in"));
+        app.status("There is no window to show the dialog in");
     }
 }
 

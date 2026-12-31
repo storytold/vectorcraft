@@ -994,7 +994,7 @@ fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, absolute: bool) {
         && a != 0.0
     {
         if app.session.in_interaction() {
-            app.status(tl!("Finish the active edit first."));
+            app.status("Finish the active edit first.");
         } else if let Err(e) = app.run("object.rotate", with_pattern_switches(app, json!({"angle": a}))) {
             app.status(e);
         }
