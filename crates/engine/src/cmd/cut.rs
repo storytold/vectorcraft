@@ -74,11 +74,13 @@ struct Axis {
 }
 
 impl Axis {
-    /// The line through `a` and `b` (`None` when they coincide).
+    /// The line through `a` and `b` (`None` when they coincide). The direction of an upright or level
+    /// line has a length of exactly 1.
     fn through(a: Point, b: Point) -> Option<Self> {
         let v = b - a;
         let len = v.hypot();
-        (len > 1e-9 && len.is_finite()).then(|| Axis { p: a, d: v / len })
+        let d = if v.x == 0.0 || v.y == 0.0 { Vec2::new(v.x / len, v.y / len) } else { v / len };
+        (len > 1e-9 && len.is_finite()).then_some(Axis { p: a, d })
     }
 
     /// Signed distance of `q` from the line: positive on the side `d` points to when turned a
@@ -95,9 +97,15 @@ impl Axis {
         })
     }
 
-    /// `q` moved onto the line.
+    /// `q` moved onto the line. An upright line keeps the y of `q` exactly, and a level one its x.
     fn project(&self, q: Point) -> Point {
-        self.p + self.d * self.d.dot(q - self.p)
+        if self.d.x == 0.0 {
+            Point::new(self.p.x, q.y)
+        } else if self.d.y == 0.0 {
+            Point::new(q.x, self.p.y)
+        } else {
+            self.p + self.d * self.d.dot(q - self.p)
+        }
     }
 
     /// The reflection across the line.
@@ -458,6 +466,14 @@ mod tests {
     }
 
     #[test]
+    fn points_that_give_no_direction_give_no_axis() {
+        let from = Point::new(50.2, 500.1);
+        for by in [Vec2::ZERO, Vec2::new(0.0, 1e-10), Vec2::new(1e-10, 1e-10), Vec2::new(f64::INFINITY, 0.0)] {
+            assert!(Axis::through(from, from + by).is_none(), "{by:?}");
+        }
+    }
+
+    #[test]
     fn keep_names_a_side_of_the_axis() {
         let v = Axis { p: Point::ZERO, d: Vec2::new(0.0, 1.0) };
         let left = keep_sign(&v, Some("left")).unwrap();
@@ -507,6 +523,55 @@ mod tests {
         let sp = SubPath::new(vec![Anchor::corner(Point::new(10.0, 0.0)), Anchor::corner(Point::new(50.0, 40.0))], false);
         let out = mirror_open(&sp, &axis, axis.reflection());
         assert_eq!((out.len(), out[0].closed, out[0].anchors.len()), (1, false, 3));
+    }
+
+    /// The line cut at the axis meets its reflection in one anchor that is exactly on the line and on the axis.
+    #[test]
+    fn a_level_or_upright_line_mirrors_exactly_onto_itself() {
+        let (at, line) = (50.2, 0.37);
+        for level in [true, false] {
+            // The other coordinate of the axis' point is far from the line, so a sum over the distance rounds.
+            let place = |along: f64, across: f64| if level { Point::new(along, across) } else { Point::new(across, along) };
+            let named = Axis { p: place(at, 500.1), d: if level { Vec2::new(0.0, 1.0) } else { Vec2::new(1.0, 0.0) } };
+            // Its length times the reciprocal of the length is just below 1.
+            let free = Axis::through(place(at, 500.1), place(at, 549.1)).unwrap();
+            for axis in [named, free] {
+                let points = mirrored_line(&axis, place(10.3, line), place(83.7, line));
+                assert_eq!(points[1], place(at, line), "{axis:?}");
+                for p in [points[0], points[2]] {
+                    assert_eq!(if level { p.y } else { p.x }, line, "{p:?} across {axis:?}");
+                }
+            }
+        }
+    }
+
+    /// The three anchors of the open line from `from` to `to`, cut at `axis` and joined with its reflection.
+    fn mirrored_line(axis: &Axis, from: Point, to: Point) -> [Point; 3] {
+        let pd = PathData::single(SubPath::polyline(&[from, to], false));
+        let out = mirror(&pd, FillRule::NonZero, axis, keep_sign(axis, None).unwrap()).unwrap();
+        let [one] = out.as_slice() else { panic!("one path: {out:?}") };
+        let points: Vec<Point> = one.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)).collect();
+        points.try_into().unwrap()
+    }
+
+    #[test]
+    fn a_line_cut_at_a_diagonal_axis_joins_its_reflection_there() {
+        let axis = Axis::through(Point::ZERO, Point::new(100.0, 100.0)).unwrap();
+        let [first, middle, last] = mirrored_line(&axis, Point::new(10.0, 50.0), Point::new(60.0, 20.0));
+        assert!(middle.distance(Point::new(35.0, 35.0)) < 1e-6, "{middle:?}");
+        assert!(last.distance(Point::new(first.y, first.x)) < 1e-9, "{first:?} and {last:?}");
+    }
+
+    /// Rounded points of the line would lie on both sides of the cut.
+    #[test]
+    fn a_line_along_the_cut_stays_whole() {
+        let across = 0.37;
+        for (from, to) in [((10.3, across), (83.7, across)), ((across, 10.3), (across, 83.7))] {
+            let (from, to) = (Point::from(from), Point::from(to));
+            let axis = Axis::through(from, to).unwrap();
+            let pd = PathData::single(SubPath::polyline(&[from, to], false));
+            assert_eq!(split_by_line(&pd, FillRule::NonZero, &axis).unwrap(), None);
+        }
     }
 
     /// A shape the booleans refuse (here: so far from the origin that the sweep tolerance exceeds the precision) is an error,

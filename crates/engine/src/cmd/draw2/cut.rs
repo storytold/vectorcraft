@@ -113,6 +113,17 @@ fn outline_edges(area: &BezPath, tolerance: f64) -> Vec<Line> {
     edges
 }
 
+/// The part of segment `i` of `sp` from `t0` to `t1`. The part of a line has its handles on its ends,
+/// and it has exactly the x of an upright line and the y of a level one.
+fn segment_part(sp: &SubPath, i: usize, t0: f64, t1: f64) -> CubicBez {
+    if sp.segment_is_line(i) {
+        let (from, to) = (sp.segment_point(i, t0), sp.segment_point(i, t1));
+        CubicBez::new(from, from, to, to)
+    } else {
+        sp.segment(i).subsegment(t0..t1)
+    }
+}
+
 /// The pieces of `sp` where `remove(point)` is false. `None` when nothing is removed. Each segment
 /// uses 24 through 4096 even samples, aiming for spacing no greater than `step` pt, plus the
 /// parameters supplied by `extra`.
@@ -134,8 +145,9 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
             ts.sort_by(f64::total_cmp);
             ts.dedup();
         }
+        let removed_at = |t: f64| remove(sp.segment_point(i, t));
         let mut prev_t = 0.0;
-        let mut prev_rm = remove(c.eval(0.0));
+        let mut prev_rm = removed_at(0.0);
         let mut start = if prev_rm { None } else { Some(0.0) };
         if prev_rm {
             any = true;
@@ -144,12 +156,12 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
             }
         }
         for t in ts {
-            let rm = remove(c.eval(t));
+            let rm = removed_at(t);
             if rm != prev_rm {
                 let (mut lo, mut hi) = (prev_t, t);
                 for _ in 0..30 {
                     let m = 0.5 * (lo + hi);
-                    if remove(c.eval(m)) == prev_rm { lo = m } else { hi = m }
+                    if removed_at(m) == prev_rm { lo = m } else { hi = m }
                 }
                 let b = 0.5 * (lo + hi);
                 if prev_rm {
@@ -193,19 +205,18 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
         // when its control polygon is longer than 0.001 pt (a piece of a very long segment).
         .filter(|r| {
             let (i, t0, t1) = r[0];
-            let c = sp.segment(i).subsegment(t0..t1);
+            let c = segment_part(sp, i, t0, t1);
             r.len() > 1 || t1 - t0 > 1e-4 || (c.p1 - c.p0).hypot() + (c.p2 - c.p1).hypot() + (c.p3 - c.p2).hypot() > 1e-3
         })
         .map(|r| {
             let mut anchors: Vec<Anchor> = vec![];
             for &(i, t0, t1) in r {
-                let c = sp.segment(i).subsegment(t0..t1);
-                let (h1, h2) = if sp.segment_is_line(i) { (c.p0, c.p3) } else { (c.p1, c.p2) };
+                let c = segment_part(sp, i, t0, t1);
                 match anchors.last_mut() {
-                    Some(a) => a.h_out = h1,
-                    None => anchors.push(Anchor { h_out: h1, ..Anchor::corner(c.p0) }),
+                    Some(a) => a.h_out = c.p1,
+                    None => anchors.push(Anchor { h_out: c.p1, ..Anchor::corner(c.p0) }),
                 }
-                anchors.push(Anchor { p: c.p3, h_in: h2, h_out: c.p3, kind: AnchorKind::Corner });
+                anchors.push(Anchor { p: c.p3, h_in: c.p2, h_out: c.p3, kind: AnchorKind::Corner });
             }
             for a in &mut anchors {
                 *a = Anchor::with_handles(a.p, a.h_in, a.h_out);
@@ -1436,7 +1447,30 @@ mod eraser_area_tests {
     use craft_geom::shapes::rectangle;
     use vectorcraft_doc::{Appearance, Node};
 
-    use super::{Document, FillRule, NodeKind, PathData, Point, Rect, SubPath, closing_chords, erase_filled_area, erase_target, po};
+    use super::{Document, FillRule, NodeKind, PathData, Point, Rect, SubPath, closing_chords, cut_subpath, erase_filled_area, erase_target, po};
+
+    /// The formula of a cubic misses these coordinates by a rounding error at many places on a side.
+    #[test]
+    fn pieces_of_upright_and_level_lines_stay_exactly_on_them() {
+        let (x0, y0, x1, y1) = (100.1, 57.3, 501.3, 882.7);
+        let frame = SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true);
+        for k in 2..18 {
+            let share = f64::from(k) / 20.0;
+            let gap = Point::new(x0 + (x1 - x0) * share, y0 + (y1 - y0) * share);
+            let gone = |q: Point| (q.x - gap.x).abs() < 4.0 || (q.y - gap.y).abs() < 4.0;
+            let pieces = cut_subpath(&frame, 2.0, &gone, &|_| vec![]).unwrap();
+            assert_eq!(pieces.len(), 4, "a gap in each side at {gap:?}");
+            for piece in &pieces {
+                assert_eq!(piece.segment_count(), 2, "{piece:?}");
+                for i in 0..2 {
+                    let (from, to) = (piece.anchors[i].p, piece.anchors[i + 1].p);
+                    let upright = from.x == to.x && (from.x == x0 || from.x == x1);
+                    let level = from.y == to.y && (from.y == y0 || from.y == y1);
+                    assert!(piece.segment_is_line(i) && (upright || level), "{from:?} to {to:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn eraser_collects_closing_chords_only_when_fill_is_removed() {

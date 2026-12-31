@@ -366,7 +366,7 @@ fn before_where(m: &[u8], start: usize, open: usize) -> (usize, usize) {
 }
 
 /// The type of the `impl` around `pos`, which `Self` stands for.
-fn type_around(m: &[u8], pos: usize) -> Option<String> {
+pub(super) fn type_around(m: &[u8], pos: usize) -> Option<String> {
     impl_head(m, pos).map(|head| type_name(m, head))
 }
 
