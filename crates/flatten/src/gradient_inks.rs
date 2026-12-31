@@ -858,7 +858,9 @@ mod tests {
                 assert!(made.shifted, "{name}, {parts:?}");
                 let s = made.layers[0].stop_at(0.5);
                 let Color::Cmyk { c, m, y, k } = s.color else { panic!("{name}, {parts:?}: {s:?}") };
-                assert!(s.swatch.is_none() && [c, m, y, k].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{name}, {parts:?}: {s:?}");
+                let thousandths = |amounts: [f32; 4]| amounts.map(|a| (a * 1000.0).round());
+                assert_eq!(thousandths([c, m, y, k]), thousandths(want), "{name}, {parts:?}: {s:?}");
+                assert!(s.swatch.is_none(), "{name}, {parts:?}: {s:?}");
             }
         }
     }
