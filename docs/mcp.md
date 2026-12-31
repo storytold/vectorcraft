@@ -29062,14 +29062,16 @@ value rejects the edit. The overrides apply to the targeted paragraphs and are s
 `type.mojikumiSets.set {sets: [{name, from?, base, rules?}]}` replaces the active document's custom Mojikumi sets as one
 undo step, and records none when nothing changes. `base` is one of the values above, and `rules` is `{previousClass:
 {nextClass: {minimum, desired, maximum, priority}}}`: the space between two kinds of character in thousandths of an em,
-where a lower priority number is adjusted first. The classes are `openingBracket`, `closingBracket`, `fullStop`, `comma`,
-`middleDot`, `hiragana`, `katakana`, `ideographic`, `westernLetter`, `westernDigit` and `wordSpace`, with `lineStart` as a
-previous class and `lineEnd` as a next one for a line's ends; the other way round is refused. Type on a path does not
-use the rules, and neither does the line start of a right-to-left paragraph use a `lineStart` rule. A pair
-without a rule takes the spacing of `base`. A new set can't take the name of a built-in one. A set the document already
-has under such a name stays: `text.setFormat {mojikumi}` takes a value listed above as the built-in set (`betaGumi`), and
-the name in another case (`BETAGUMI`) as the document's. `from` names the set a renamed one replaces. Paragraphs and
-styles that use an edited set take its new rules and name, and those that use a set left out take its base.
+where a lower priority number is adjusted first. In horizontal type the em is measured at the Desired glyph scaling,
+which vertical type does not use. The space of a middle dot, a bracket, a comma or a full stop is measured in that
+mark's em. The classes are `openingBracket`, `closingBracket`, `fullStop`, `comma`, `middleDot`, `hiragana`,
+`katakana`, `ideographic`, `westernLetter`, `westernDigit` and `wordSpace`, with `lineStart` as a previous class and `lineEnd` as a next one for a line's ends; the
+other way round is refused. Type on a path does not use the rules, and neither does the line start of a right-to-left
+paragraph use a `lineStart` rule. A pair without a rule takes the spacing of `base`. A new set can't take the name of a
+built-in one. A set the document already has under such a name stays: `text.setFormat {mojikumi}` takes a value listed
+above as the built-in set (`betaGumi`), and the name in another case (`BETAGUMI`) as the document's. `from` names the set
+a renamed one replaces. Paragraphs and styles that use an edited set take its new rules and name, and those that use a set
+left out take its base.
 `type.mojikumiSets.list` returns `{sets}`.
 
 `type.mojikumiSets.export {path?, names?}` writes the document's sets, all or those named, to an `.mjk` file of up to

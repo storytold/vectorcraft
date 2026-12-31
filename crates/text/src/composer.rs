@@ -177,6 +177,9 @@ pub(crate) struct CustomSpacing {
     /// How far the gap after the glyph also stretches when the line is spread over its CJK gaps.
     pub spread: f64,
     pub start: (f64, f64),
+    /// How much less the gap after the glyph closes on a line that starts with the glyph (negative
+    /// when it closes further there).
+    pub start_loss: f64,
     pub end: (f64, f64),
     /// What a line ending in a hyphen after the glyph takes off its advance.
     pub hyphen: f64,
@@ -228,6 +231,9 @@ fn candidate_capacity(
         if has_word_space {
             shrink += original.word.1 + original.letter.1;
         }
+    }
+    if range.len() > 1 {
+        shrink -= custom[range.start].start_loss;
     }
     let first = custom[range.start].start;
     let end = if hyphen { (0.0, 0.0) } else { edge.end };
@@ -332,8 +338,8 @@ pub(crate) fn compose_with<M: Measure>(
                 // A future break can drop its final advance entirely. Added boundary space
                 // and a hyphen count only against this candidate.
                 let full = w[t] - w[a.pos] - credit;
-                let minimum = full
-                    - if p.ragged { 0.0 } else { sh[t] - sh[a.pos] + ordinary + custom.get(a.pos).map_or(0.0, |gap| gap.start.1) + max_end_shrink };
+                let start = custom.get(a.pos).map_or(0.0, |gap| gap.start.1 + (-gap.start_loss).max(0.0));
+                let minimum = full - if p.ragged { 0.0 } else { sh[t] - sh[a.pos] + ordinary + start + max_end_shrink };
                 if minimum <= lw + EPS || measure.may_widen(&a.state, a.pos, bp.end) {
                     keep.push(ai);
                 }
