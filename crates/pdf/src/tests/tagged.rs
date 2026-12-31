@@ -1041,6 +1041,20 @@ fn a_mirrored_bitmap_glyph_before_other_text_has_actual_text() {
     }
 }
 
+/// The character of a glyph drawn as its outline, its bitmap past the size cap, is in no text: the
+/// paragraph spells it out.
+#[test]
+fn a_glyph_with_a_bitmap_past_the_size_cap_has_actual_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_as, solid_png};
+    const FAMILY: &str = "Pdftagged Oversized";
+    vectorcraft_text::FontDb::global().add_font(colour_bitmap_font_as(FAMILY, true, &solid_png(1025, COLOUR_LARGE)).unwrap());
+    let text = format!("{COLOUR_CHAR}F");
+    let st = CharStyle { font_family: FAMILY.into(), ..style() };
+    let d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), &text, st))))]);
+    let paragraphs = read(&tagged(&d, json!({})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some(text.as_str())]);
+}
+
 #[test]
 fn type_in_an_inline_graphic_belongs_to_the_text_around_it() {
     let mut text = TextObject::point(Point::new(20.0, 60.0), "Before ", style());

@@ -454,7 +454,8 @@ impl Exporter<'_> {
     /// text in their fonts, embedded (in text space; `text` is the plain text followed by
     /// [`BREAK_HYPHENS`], the characters the glyphs stand for, which make the text selectable and
     /// searchable) → the outlines of the glyphs left to draw as paths:
-    /// those of fonts that can't be embedded, and missing glyphs. Glyphs sharing a font, a frame
+    /// those of fonts that can't be embedded, missing glyphs, and glyphs whose font would draw them
+    /// in colours the layout leaves out ([`looks_as_laid_out`]). Glyphs sharing a font, a frame
     /// (size, scale, rotation) and a layout line are written together. Colour glyphs (bitmap emoji,
     /// COLR, SVG), where `shown` is given, are written as text too, which draws their images or layers; the
     /// indices of those it can't write or draw (SVG glyphs, and bitmaps that are another glyph's
@@ -564,7 +565,7 @@ impl Exporter<'_> {
             if g.off_path || (blank && !ch.is_some_and(|c| c.is_whitespace() && !c.is_control())) {
                 continue;
             }
-            let font = if g.gid != 0 && ch.is_some() { self.font(g.font_id) } else { None };
+            let font = ch.and_then(|_| self.text_font(g));
             let Some((font, upem)) = font.filter(|(_, upem)| has_a_text_size(g, *upem)) else {
                 rest.extend(g.outline.iter());
                 if coloured {
@@ -736,8 +737,8 @@ impl Exporter<'_> {
     }
 
     /// Whether glyph `g` (index `gi` of `layout`) is written as text by [`Self::glyph_text`],
-    /// not left as an outline: its font can be embedded, it isn't missing or an SVG glyph, and it
-    /// stands for characters (a kashida stands for none), as a list marker's or a line-break
+    /// not left as an outline: its font can be embedded and draws it as laid out
+    /// ([`looks_as_laid_out`]), it isn't an SVG glyph, and it stands for characters (a kashida stands for none), as a list marker's or a line-break
     /// hyphen's glyphs do. Glyphs that draw nothing count, and so do those without a size that text
     /// can be written at ([`has_a_text_size`]), whose outlines are painted beside the others' text.
     fn writes_as_text(&mut self, layout: &TextLayout, gi: usize, g: &vectorcraft_text::PositionedGlyph) -> bool {
@@ -791,6 +792,23 @@ impl Exporter<'_> {
         vectorcraft_effects::type_beside_text(n, t, &layout, &items, &mut |run, gi, g| {
             plain && !self.area_paint(&run.style.fill, true) && as_text(gi, g)
         })
+    }
+
+    /// The font that writes glyph `g` as text, as [`Self::font`] gives it; `None` for a glyph that
+    /// text doesn't show as laid out ([`looks_as_laid_out`]), with a warning unless it is a missing one.
+    fn text_font(&mut self, g: &PositionedGlyph) -> Option<(krilla::text::Font, f64)> {
+        if looks_as_laid_out(g) {
+            return self.font(g.font_id);
+        }
+        if g.gid != 0
+            && let Some(face) = vectorcraft_text::FontDb::global().face_by_id(g.font_id)
+        {
+            self.warn(format!(
+                "the font “{} {}” has color glyphs that are too large or can't be used: their characters are left out of the text, and drawn as outlines where they show",
+                face.family, face.style
+            ));
+        }
+        None
     }
 
     /// The font of face `id` for real text and its units per em; `None` (with a warning) when its
@@ -861,6 +879,14 @@ fn shows_other_glyph(g: &PositionedGlyph) -> bool {
     g.image.as_ref().is_some_and(|image| image.from_other_glyph)
 }
 
+/// Does text show glyph `g` as the layout has it? Not a missing glyph, nor one laid out as its
+/// outline whose font has COLR layers or a bitmap for it that the layout leaves out: the PDF writer
+/// draws the font's own layers or bitmap in text, invisible text included.
+fn looks_as_laid_out(g: &PositionedGlyph) -> bool {
+    let coloured = g.image.is_some() || g.colour.is_some();
+    g.gid != 0 && (coloured || !vectorcraft_text::FontDb::global().has_layers_or_bitmap(g.font_id, g.gid))
+}
+
 /// Is `g` drawn beside the text, its characters written as invisible text?
 fn written_unseen(g: &PositionedGlyph) -> bool {
     g.bend.is_some() || shows_other_glyph(g)
@@ -869,7 +895,7 @@ fn written_unseen(g: &PositionedGlyph) -> bool {
 /// Whether glyph `g` (index `gi` of `layout`) can be written as text where its font can be embedded
 /// ([`Exporter::writes_as_text`]).
 fn stands_for_characters(layout: &TextLayout, gi: usize, g: &PositionedGlyph) -> bool {
-    g.gid != 0 && !is_svg_glyph(g) && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
+    looks_as_laid_out(g) && !is_svg_glyph(g) && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
 }
 
 /// Whether glyph `g`, from a font of `upem` units per em, has a size that text can be written at: its

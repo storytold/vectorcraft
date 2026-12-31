@@ -593,7 +593,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Fonts with bitmaps but no outlines (Noto Color Emoji) are now found among the installed fonts. `sbix`
   duplicate and flipped glyphs draw the picture of the glyph they name, mirrored when flipped (a glyph with
   a PNG of its own draws that one, and a named glyph must have one); PDF with real text writes these as images over
-  invisible text. Envelopes and Warp effects bend bitmap glyphs as images.
+  invisible text, and draws the outline of a glyph whose PNG is past the size limit. Envelopes and Warp effects bend
+  bitmap glyphs as images.
   Limits: `sbix` JPEG and TIFF glyphs, `CBDT` BGRA and mask data, and emoji in ruby draw nothing; estimate unchanged.
 - **Done:** COLR colour fonts (v0 and v1): a glyph's layers are vector art (solid colours, linear and radial
   gradients, clips, blend modes, palette 0, the foreground colour from the run's fill), placed with the type, drawn on

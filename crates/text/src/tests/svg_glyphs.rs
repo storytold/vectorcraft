@@ -157,6 +157,7 @@ fn a_glyph_whose_colr_layers_dont_read_keeps_its_outline() {
     let l = layout(&fonts, &TextObject::point(Point::ZERO, &SVG_CHAR.to_string(), style(Color::BLACK)));
     assert!(l.glyphs[0].colour.is_none() && !l.glyphs[0].outline.elements().is_empty());
     assert!(!fonts.is_svg_glyph(l.glyphs[0].font_id, l.glyphs[0].gid));
+    assert!(fonts.has_layers_or_bitmap(l.glyphs[0].font_id, l.glyphs[0].gid), "a writer may still draw the layers");
 }
 
 /// A glyph in the text's stroke colour follows the stroke: added later, it shows.

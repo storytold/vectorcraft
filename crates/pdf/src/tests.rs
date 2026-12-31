@@ -1248,6 +1248,39 @@ fn a_mirrored_bitmap_glyph_exports_as_an_image_over_invisible_text() {
     assert_eq!(imported(&pdf), (vec![false], vec![]), "one unmirrored image");
 }
 
+/// A glyph whose bitmap is larger than the layout takes is drawn as its outline in the text's paint,
+/// and its font's bitmap stays out of the visible and the invisible text.
+#[test]
+fn a_glyph_with_a_bitmap_past_the_size_cap_exports_as_its_outline() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_as, solid_png};
+    // One pixel more than the longest side the layout takes.
+    let png = solid_png(1025, COLOUR_LARGE);
+    for (family, sbix) in [("Pdfoversized Sbix", true), ("Pdfoversized Cbdt", false)] {
+        vectorcraft_text::FontDb::global().add_font(colour_bitmap_font_as(family, sbix, &png).unwrap());
+        for (fill, outlines) in [(Paint::solid(Color::rgb8(0, 255, 0)), 1), (Paint::None, 0)] {
+            let mut d = doc(300.0, 100.0);
+            let st = CharStyle { font_family: family.into(), size: 24.0, fill: fill.clone(), ..CharStyle::default() };
+            let t = TextObject::point(Point::new(10.0, 50.0), &format!("{COLOUR_CHAR}F"), st);
+            add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+            let exported = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+            let warned: Vec<_> = exported.warnings.iter().map(|w| w.contains(family)).collect();
+            assert_eq!(warned, [true], "one warning names the font: {:?}", exported.warnings);
+            let text = String::from_utf8_lossy(&exported.bytes).replace(' ', "");
+            assert!(!text.contains("/Type3") && !text.contains("/Subtype/Image"), "{family}, {fill:?}: no bitmap");
+            let r = import_with_report(&exported.bytes, &ImportOptions::default()).unwrap();
+            let (mut paths, mut characters) = (vec![], String::new());
+            for n in leaves(&r.document) {
+                match &n.kind {
+                    NodeKind::Path { .. } | NodeKind::Compound { .. } => paths.push(n.appearance.fill_paint().color().unwrap().to_hex()),
+                    NodeKind::Text(t) => characters += &t.plain_text(),
+                    _ => panic!("neither an outline nor text: {n:?}"),
+                }
+            }
+            assert_eq!((paths, characters.as_str()), (vec!["#00ff00".to_string(); outlines], "F"), "{family}, {fill:?}");
+        }
+    }
+}
+
 fn tiny_png() -> Vec<u8> {
     let mut img = image::RgbaImage::new(4, 2);
     for (x, _, p) in img.enumerate_pixels_mut() {
