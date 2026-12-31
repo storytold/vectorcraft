@@ -186,7 +186,7 @@ pub struct NodeExtras {
     /// The object, with a painted fill or stroke that has geometry effects of its own, or the part of
     /// it that has its fills, is drawn or measured without its Crop Marks: its raster effects still run
     /// around all the copies that a Transform effect makes, as with the marks. Copies keep it.
-    /// Documents do not save it.
+    /// Documents save it, as the fills that an import makes objects of their own have no marks to tell it by.
     pub copies_together: bool,
     /// On the box that the Crop Marks of clipping type with inline graphics go around
     /// ([`Node::clip_paint`]): that type, to measure how far its graphics paint past the box in a

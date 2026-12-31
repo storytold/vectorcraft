@@ -319,6 +319,9 @@ fn style_node(n: &mut Node, g: &GraphicStyle, shared: &mut Option<Shared<Appeara
         Cow::Borrowed(ap) => shared.get_or_insert_with(|| Shared::new(ap.clone())).clone(),
         Cow::Owned(ap) => ap.into(),
     };
+    if n.extras().copies_together {
+        n.extras_mut().copies_together = false;
+    }
     if chars {
         override_chars(n, &g.appearance);
     }

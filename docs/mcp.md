@@ -18751,7 +18751,7 @@ later effects or other marks are placed about, and of the later geometry effects
 raster effect listed before the Transform effect does not apply to the marks, and one listed after it applies to the
 copies together with the marks they carry. The object's color adjustments recolor it once and leave its marks in
 Registration. An object with a linked opacity mask, Vector Halftone, a live-effect plug-in that paints what
-it returns listed after its copies or after Crop Marks, a fill or stroke with geometry effects of its own, or a Rasterize effect before its copies has
+it returns listed after its copies or after the last visible Crop Marks effect before them, a fill or stroke with geometry effects of its own, or a Rasterize effect before its copies has
 one set of marks: around the object without its copies when Crop Marks is listed before the Transform effect, and around
 all the copies when it is listed after it. The marks of an object with a 3D effect go around the art that the 3D effect
 draws, on whichever side of that effect Crop Marks is listed: around each copy that a Transform effect after both makes,

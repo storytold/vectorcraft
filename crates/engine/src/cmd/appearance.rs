@@ -1681,6 +1681,9 @@ fn clear(n: &mut Node) {
     n.appearance = if is_group(n) { Appearance::default().into() } else { Appearance::basic(Paint::None, Paint::None, 1.0).into() };
     n.opacity = 1.0;
     n.blend = BlendMode::Normal;
+    if n.extras().copies_together {
+        n.extras_mut().copies_together = false;
+    }
 }
 
 fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
