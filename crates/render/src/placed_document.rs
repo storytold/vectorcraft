@@ -2376,6 +2376,8 @@ fn measured_past_crop(p: &PlacedDocument, read: &ReadDocument) -> Option<Option<
     CROP_MEASUREMENTS.set(CROP_MEASUREMENTS.get() + 1);
     // What is found is kept for Preview.
     let _preview = LayerMode::now().filter(|m| m.outline).map(|m| LayerMode { outline: false, ..m }.enter());
+    // With the resources of the file, as it is drawn.
+    let _reads = read.doc.use_prepared_placed_reads();
     let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
     let symbols = read.doc.symbol_boxes();
     let measure = || crate::effects::measuring_effects(|| crate::brush_fx::cull_bounds(&symbols, &read.art));
@@ -2495,6 +2497,7 @@ fn few_objects(read: &Arc<ReadDocument>) -> bool {
         let Some(rest) = room.checked_sub(read.object_count().max(1)) else { return false };
         room = rest;
         if files < MAX_DEPTH && read.places_files() {
+            let _reads = read.doc.use_prepared_placed_reads();
             read.visit_placed(|p| left.extend(read_in(&read.doc, p).map(|inner| (inner, files + 1))));
         }
     }
@@ -3312,6 +3315,32 @@ mod tests {
         assert_eq!(keys.map(|key| painted_past_crop(&host, &cropped(key)).is_some()), [true, true]);
     }
 
+    /// What a file placed in another one paints past its crop is found when only the outer file holds its read.
+    #[test]
+    fn a_nested_file_that_only_its_file_holds_is_measured_past_the_crop() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let _serial = serial();
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let cropped = |key: &str| PlacedDocument { bounding: true, ..linked_placement(key, "/art/held-by-its-file.vectorcraft") };
+        let [outer, inner] = ["past-crop-outer", "past-crop-inner"].map(cropped);
+        let [outer_blob, inner_blob] = [&outer, &inner].map(|p| ImageBlob::new("application/json", p.key.as_bytes().to_vec()));
+        // A layer with a stroke of its own that reaches past the page.
+        let page = Node::path(NodeId(3), craft_geom::shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut layer = Node::group(NodeId(4), vec![Arc::new(page)]);
+        layer.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0).into();
+        let mut file = Document::new(40.0, 20.0);
+        file.images.insert(inner.key.clone(), inner_blob.clone());
+        file.keep_placed_read(&inner, inner_blob.bytes, (Document::new(40.0, 20.0), Node::group(NodeId(1), vec![Arc::new(layer)]), frame));
+        let placed = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(inner)));
+        let art = Node::group(NodeId(1), vec![Arc::new(placed)]);
+        vectorcraft_doc::placed_document::prime(&outer, outer_blob.bytes.clone(), (file, art, frame));
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert(outer.key.clone(), outer_blob);
+        assert!(painted_past_crop(&host, &outer).is_some_and(|b| b.x1 > 43.0));
+    }
+
     #[test]
     fn rings_of_cropped_files_are_measured_once_per_layer_options_setting() {
         use vectorcraft_color::{Color, Paint};
@@ -3333,7 +3362,6 @@ mod tests {
                     (p, blob)
                 })
                 .collect();
-            let mut host = Document::new(100.0, 100.0);
             for (i, (p, blob)) in ring.iter().enumerate() {
                 let (next, next_blob) = &ring[(i + 1) % ring.len()];
                 let mut file = Document::new(40.0, 20.0);
@@ -3344,10 +3372,9 @@ mod tests {
                 file.images.insert(next.key.clone(), next_blob.clone());
                 let placed = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(next.clone())));
                 let art = Node::group(NodeId(90), vec![file.layers[0].clone(), Arc::new(placed)]);
-                host.keep_placed_read(p, blob.bytes.clone(), (file, art, frame));
+                vectorcraft_doc::placed_document::prime(p, blob.bytes.clone(), (file, art, frame));
             }
             let (first, blob) = &ring[0];
-            let _reads = host.use_prepared_placed_reads();
             let read = read_cached_file(first, &blob.bytes).expect("the read");
             CROP_MEASUREMENTS.set(0);
             past_bitmap(first, &read);
