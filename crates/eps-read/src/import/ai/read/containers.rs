@@ -4888,7 +4888,7 @@ impl<'a> Reader<'a> {
     /// Check the symbols read for instances in their art of symbols the file doesn't have, before
     /// the first layer: a symbol with one isn't kept, and so on for the symbols holding its
     /// instances. The instances in the art kept, and in the drawn steps of its blends, then name the
-    /// symbols as the document does.
+    /// symbols as the document does, and the notes on that art are added.
     pub(super) fn check_symbols(&mut self) {
         if std::mem::replace(&mut self.symbols_checked, true) {
             return;
@@ -4974,6 +4974,7 @@ impl<'a> Reader<'a> {
             rename_uses(Arc::make_mut(step), &names, 0);
         }
         self.keep_variants(&names);
+        self.note_kept_symbols();
     }
 
     /// Make the symbols the file marks as variants of another ones, when their base symbol was read as a

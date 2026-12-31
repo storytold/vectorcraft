@@ -868,9 +868,18 @@ impl Importer {
             return Some(vec![]);
         }
         let text::PendingText { name, obj, servers, rest, paints, non_scaling, under, .. } = self.slots.texts.get(i)?.clone();
-        let slot_paint = |im: &mut Self, k: usize, m: Affine| match kids.get(main + 1 + k) {
-            Some(usvg::Node::Path(p)) => p.fill().map_or(Paint::None, |f| im.paint(f.paint(), m)),
-            _ => Paint::None,
+        // These paths resolve paint servers in text space. Author path rules can match them,
+        // so use their paint (including gradient stops) and take opacity only from the text and from a
+        // color the server resolves to. The rules set the opacity of the opaque main path too.
+        let path_fill = |k: usize| match kids.get(k) {
+            Some(usvg::Node::Path(p)) => p.fill(),
+            _ => None,
+        };
+        let ruled = path_fill(main).map_or(1.0, |f| f.opacity().get());
+        let slot_paint = |im: &mut Self, k: usize, m: Affine| {
+            let Some(f) = path_fill(main + 1 + k) else { return (Paint::None, 1.0) };
+            let alpha = if ruled > 0.0 { (f.opacity().get() / ruled).min(1.0) } else { 1.0 };
+            (im.paint(f.paint(), m), alpha)
         };
         // A text split into several objects becomes a group of them, named after the element.
         let whole = rest.is_empty();
@@ -884,14 +893,18 @@ impl Importer {
             // usvg resolved the `url(#…)` paints (the paths after the main one) in the element's user
             // space; runs paint in text space.
             let to_text = Affine::scale(grow) * obj.xf.inverse();
-            let resolved: Vec<Paint> = (0..paints).map(|k| slot_paint(self, k, to_text)).collect();
-            let server = |k: usize| resolved.get(k).cloned().unwrap_or(Paint::None);
+            let resolved: Vec<(Paint, f32)> = (0..paints).map(|k| slot_paint(self, k, to_text)).collect();
+            let server = |k: usize| resolved.get(k).cloned().unwrap_or((Paint::None, 1.0));
             for (run, (fill, stroke)) in obj.runs.iter_mut().zip(servers) {
                 if let Some(k) = fill {
-                    run.style.fill = server(k);
+                    let (paint, alpha) = server(k);
+                    run.style.fill = paint;
+                    run.style.fill_opacity *= alpha;
                 }
                 if let Some(k) = stroke {
-                    run.style.stroke = server(k);
+                    let (paint, alpha) = server(k);
+                    run.style.stroke = paint;
+                    run.style.stroke_opacity *= alpha;
                 }
             }
             obj.xf = xf;
@@ -899,7 +912,9 @@ impl Importer {
             // A stroke under the characters is the object's own: it paints in the document.
             let under = under.clone().map(|(mut sl, k)| {
                 if let Some(k) = k {
-                    sl.paint = slot_paint(self, k, ts);
+                    let (paint, alpha) = slot_paint(self, k, ts);
+                    sl.paint = paint;
+                    sl.opacity *= alpha;
                 }
                 let mut ap = Appearance { items: vec![AppearanceItem::Stroke(sl)], ..Default::default() };
                 if !non_scaling && let Some(st) = ap.stroke() {

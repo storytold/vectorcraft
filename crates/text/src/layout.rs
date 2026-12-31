@@ -13,7 +13,6 @@ use vectorcraft_doc::{
     PathAlign, PathEffect, RubyAlign, RubyPosition, SingleWordJustify, SourceSpacing, TextKind, TextObject,
 };
 
-use crate::GlyphBend;
 use crate::composer::{Breakpoint, Params, compose};
 use crate::fontdb::{FontDb, FontFace};
 use crate::hyphen::{Language, has_polytonic_letter, points_for};
@@ -23,7 +22,9 @@ use crate::shape::{
     Punct, SGlyph, Tcy, cap_x_heights, find_hyphen, is_cjk, mark_word_ends, no_line_end, no_line_start, punct, run_face, shape_range, shape_runs,
     soft_line_start, style_metrics, upright_spacing_scale,
 };
-use crate::{FirstBaseline, InlineGlyph, LayoutOptions, LineInfo, ListMarker, OtFeatures, PositionedGlyph, TextLayout, VerticalAlign};
+use crate::{
+    BendEdges, FirstBaseline, GlyphBend, InlineGlyph, LayoutOptions, LineInfo, ListMarker, OtFeatures, PositionedGlyph, TextLayout, VerticalAlign,
+};
 
 mod bidi;
 mod breaking;
@@ -523,9 +524,7 @@ impl Ctx<'_> {
         }
         self.finish_shaping(&mut marker, |_| &st);
         let Some(last) = marker.last() else { return 0 };
-        let mut tab = last.clone();
-        tab.ch = '\t';
-        tab.gid = 0;
+        let mut tab = SGlyph { ch: '\t', gid: 0, mark: false, ..last.clone() };
         tab.turn = None;
         tab.flat_turn_center = None;
         tab.dx = 0.0;
@@ -569,9 +568,7 @@ impl Ctx<'_> {
     fn glyph_colour(&self, g: &SGlyph) -> Option<crate::colr::ColourContent> {
         let st = self.style_at(g.byte);
         let foreground = crate::colr::Foreground::from_paint(&st.fill, self.opts.color_glyph_ink_links);
-        self.db
-            .glyph_colour(&g.face, g.gid, foreground, stroke_color(st))
-            .or_else(|| self.db.glyph_image(&g.face, g.gid).map(crate::colr::ColourContent::Image))
+        self.db.drawn_colour(&g.face, g.gid, foreground, stroke_color(st))
     }
 
     fn emit(&mut self, g: &SGlyph, pre: Affine, origin: Point, angle: f64, advance: f64, line: usize) {
@@ -846,9 +843,7 @@ impl Ctx<'_> {
     /// cluster when harakat are coloured or hidden apart from their letters.
     fn emit_kashida(&mut self, g: &SGlyph, kind: Kashida, len: f64, at: Point, line: usize) {
         let Some((gid, t)) = kashida::tatweel(g) else { return };
-        let mut k = g.clone();
-        k.gid = gid;
-        k.adv = t;
+        let mut k = SGlyph { gid, adv: t, mark: false, ..g.clone() };
         k.turn = None;
         k.flat_turn_center = None;
         k.dx = 0.0;
@@ -912,6 +907,7 @@ mod emit_kashida_mark_last {
             len: 2,
             run: 0,
             adv: 10.0,
+            mark: false,
             tracking: 0.0,
             dx: 0.0,
             dy: 0.0,
@@ -989,6 +985,7 @@ mod emit_kashida_mark_last {
             len: 4,
             run: 1,
             adv: 0.0,
+            mark: true,
             tracking: 0.0,
             dx: 0.0,
             dy: 0.0,
@@ -1063,8 +1060,7 @@ mod emit_kashida_mark_last {
             out: TextLayout::default(),
         };
         // Simulate the pre-fix path: clone run from the mark glyph only.
-        let mut k = g.clone();
-        k.gid = tat_gid;
+        let mut k = SGlyph { gid: tat_gid, mark: false, ..g.clone() };
         k.len = 0;
         k.ch = kashida::TATWEEL;
         // k.run stays 1 — what emit_kashida did before the fix.

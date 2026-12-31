@@ -8,7 +8,8 @@ use craft_geom::{PathData, Point, Rect, Shape, SubPath};
 use craft_pathops::addons as po;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::live::{generation_refusals, is_live};
-use vectorcraft_doc::{Document, Knockout, Node, NodeExtras, NodeId, NodeKind, Selection, SymbolBoxes};
+use vectorcraft_doc::random_transform::{settle_own, takes_own_shares};
+use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, Selection, SymbolBoxes};
 use vectorcraft_engine_base::Result;
 use vectorcraft_tools::addons::box3d::CustomShape;
 
@@ -211,7 +212,28 @@ pub fn duplicates_the_one_below(d: &Document, n: &Node) -> bool {
             && b.opacity == n.opacity
             && b.blend == n.blend
             && b.extras() == n.extras()
+            && same_shares(&b, n)
     })
+}
+
+/// Do `a` and `b`, paths or type with equal appearances, still look alike with the random values that
+/// each object's Transform effects take by its id, those on the path of type included?
+fn same_shares(a: &Node, b: &Node) -> bool {
+    fn path_paint(n: &Node) -> Option<&Appearance> {
+        match &n.kind {
+            NodeKind::Text(t) => t.type_path_paint.as_deref(),
+            _ => None,
+        }
+    }
+    if !takes_own_shares(a) {
+        return true;
+    }
+    let [a, b] = [a, b].map(|n| {
+        let mut settled = n.clone();
+        settle_own(&mut settled);
+        settled
+    });
+    a.appearance == b.appearance && path_paint(&a) == path_paint(&b)
 }
 
 /// Distance (pt) within which doubled type counts as stacked: text set twice from a PDF or an old

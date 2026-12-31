@@ -489,8 +489,10 @@ pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
 
 /// [`output_bounds`] of `doc` with the placed files its art shows read first
 /// ([`crate::placed_document::read_drawn_files`]), as drawing the output reads them: the page of an
-/// export is then the same before and after the document is drawn.
+/// export is then the same before and after the document is drawn. They stay read until it is measured,
+/// within the limit of [`KeptReads`](vectorcraft_doc::placed_document::KeptReads).
 pub fn read_output_bounds(doc: &Document) -> Option<Rect> {
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let doc = &*doc.without_template_sublayers();
     crate::placed_document::read_drawn_files(doc);
     output_bounds_as_held(doc)
@@ -499,6 +501,7 @@ pub fn read_output_bounds(doc: &Document) -> Option<Rect> {
 /// [`read_output_bounds`] of `doc` with the art of its template sublayers ([`output_bounds_as_held`]),
 /// whose files are read too: the effects of the layers around them take in that art.
 pub fn read_output_bounds_as_held(doc: &Document) -> Option<Rect> {
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     crate::placed_document::read_drawn_files(&template_sublayers_drawn(doc));
     output_bounds_as_held(doc)
 }
@@ -605,6 +608,7 @@ pub fn output_bounds_of(symbols: &SymbolBoxes, objects: &[Arc<Node>]) -> Option<
 /// [`crate::PICTURE_ART`] of the art that live objects and effects make. `None` when the document has
 /// no artboard and no art, or the region can't be rendered at that size ([`crate::raster_size`]).
 pub fn first_artboard(doc: &Document, max_side: u32) -> Option<Rendered> {
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let r = doc.artboards.first().map(|a| a.rect).or_else(|| read_output_bounds(doc))?;
     let scale = f64::from(max_side) / r.width().max(r.height());
     crate::raster_size(r, scale).ok()?;
