@@ -53,8 +53,9 @@ pub(super) struct Frame {
     /// Where the first `measured` of `children` paint ([`Builder::art_below`]).
     pub(super) painted: Painted,
     pub(super) measured: usize,
-    /// Is its art left out, as there is no room for the clip round it ([`Builder::clip_frame`])?
-    pub(super) no_room: bool,
+    /// When its art is left out, as there is no room for the clip round it ([`Builder::clip_frame`]): what
+    /// [`Builder::free_or_apart`] was as it began.
+    pub(super) no_room: Option<usize>,
     /// The opacity and the soft mask of the transparency group are part of its shape
     /// ([`Builder::alpha_is_shape`]).
     pub(super) alpha_is_shape: bool,
@@ -73,7 +74,7 @@ impl Frame {
             child_groups: vec![],
             painted: Painted::default(),
             measured: 0,
-            no_room: false,
+            no_room: None,
             alpha_is_shape: false,
             from_group: None,
         }
@@ -1024,7 +1025,7 @@ impl Builder<'_> {
     /// type one object, or a path for each of its glyphs when it is kept as outlines
     /// ([`Self::text_glyphs`]). The strokes held with a line or for its glyphs, and the glyphs that
     /// wait for the end of their span, count one each.
-    fn open_type_objects(&self) -> usize {
+    pub(super) fn open_type_objects(&self) -> usize {
         let parked = self.parked.iter().map(|(line, glyphs)| (line, glyphs.len()));
         let lines = parked.chain(self.text.as_ref().map(|line| (line, self.text_glyphs.len())));
         let lines: usize = lines.map(|(line, glyphs)| line.held.len().saturating_add(glyphs.max(1))).sum();
@@ -1222,6 +1223,9 @@ pub(super) struct Builder<'p> {
     pub(super) function_budget: FunctionBudget,
     /// What is left of the import's objects ([`super::entry::max_objects`]).
     pub(super) objects_left: usize,
+    /// How many of the import's objects went to art kept apart from the open frames: soft masks, the cells of
+    /// patterns, and the letters of a span that wait for its end.
+    pub(super) objects_apart: usize,
     /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`],
     /// [`Builder::pop_clip`], [`Builder::split_mixed`]).
     pub(super) clip_anchors_left: usize,

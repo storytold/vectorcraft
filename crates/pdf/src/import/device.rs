@@ -178,27 +178,29 @@ impl Builder<'_> {
         self.layer_begins |= self.aligned && self.scan.layer_forms.contains(&at);
     }
 
-    /// Returns the charge for the points of `bp`, or `None` if the path is empty or the charge is refused.
-    /// A refused charge clears the previous fill. A stroke that can merge with the preceding fill takes
-    /// up to its point charge from the remaining budget without reserving another object.
-    fn charge_drawing(&mut self, bp: &BezPath, draw_mode: &PathDrawMode) -> Option<usize> {
+    /// Charges the points of `bp`: returns what they took, and what they still have to take
+    /// ([`Self::charge`]) if the path becomes an object of its own. `None` if the path is empty or the charge
+    /// is refused, which clears the previous fill. Only a stroke that can merge with the preceding fill, which
+    /// counted the points, is charged later: until then the cell of its pattern has the room. One in a
+    /// see-through pattern never merges.
+    fn charge_drawing(&mut self, bp: &BezPath, paint: &craft::pdf::interpret::Paint<'_>, draw_mode: &PathDrawMode) -> Option<(usize, usize)> {
         if bp.elements().is_empty() {
             return None;
         }
+        let see_through = matches!(paint, craft::pdf::interpret::Paint::Pattern(p) if matches!(p.as_ref(), Pattern::Tiling(t) if t.opacity < 0.999));
         let of_fill = matches!(draw_mode, PathDrawMode::Stroke(_))
+            && !see_through
             && !self.masks_stroke_apart()
             && self.last_fill.as_ref().is_some_and(|(_, outline, ..)| same_outline(outline, bp));
         let objects = objects_of_points(bp.elements().len());
         if of_fill {
-            let taken = objects.min(self.objects_left);
-            self.objects_left -= taken;
-            return Some(taken);
+            return Some((0, objects));
         }
         if !self.charge(objects) {
             self.last_fill = None;
             return None;
         }
-        Some(objects)
+        Some((objects, 0))
     }
 
     /// The object just filled with the path `bp` itself, unstroked, in the same optional content group and
@@ -608,7 +610,7 @@ impl<'a> Device<'a> for Builder<'_> {
         self.flush_text();
         let overprint = self.path_overprint();
         // The type before the path has its objects by now, and the path has taken its turn in the walk.
-        let Some(charged) = self.charge_drawing(&bp, draw_mode) else { return };
+        let Some((charged, due)) = self.charge_drawing(&bp, paint, draw_mode) else { return };
         let shading = match paint {
             craft::pdf::interpret::Paint::Pattern(p) => match p.as_ref() {
                 Pattern::Shading(sp) => Some(sp),
@@ -682,7 +684,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 DrawnLine::Outline(outline) => ((mean, mean), Some(outline)),
                 DrawnLine::Nothing => {
                     self.last_fill = None;
-                    if self.follows_glyph(&bp) {
+                    if self.follows_glyph(&bp) && self.charge(due) {
                         let mut st = stroke_layer(paint, opacity, p, (mean, mean), self.strokes_in_range);
                         st.overprint = overprint;
                         let mut n = self.unpainted_line(bp, st);
@@ -739,6 +741,10 @@ impl<'a> Device<'a> for Builder<'_> {
                 let mut st = stroke_layer(paint, opacity, props, scales, self.strokes_in_range);
                 st.overprint = overprint;
                 let inside = self.draws_over_elements();
+                if outline.is_some() && !self.charge(due) {
+                    self.last_fill = None;
+                    return;
+                }
                 // The fill just drawn that this strokes the outline of.
                 let filled = self.take_filled(&bp).filter(|_| band.is_none() && boxed.is_none());
                 if let Some(outline) = outline {
@@ -765,6 +771,9 @@ impl<'a> Device<'a> for Builder<'_> {
                     // The two are one path, which the fill counted.
                     self.objects_left = self.objects_left.saturating_add(charged);
                     self.warn_shared_mask();
+                    return;
+                }
+                if !self.charge(due) {
                     return;
                 }
                 if on_fill && masked_apart {

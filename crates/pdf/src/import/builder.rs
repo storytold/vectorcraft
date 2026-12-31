@@ -189,6 +189,7 @@ impl<'p> Builder<'p> {
             function_paints: HashMap::new(),
             function_budget: FunctionBudget::new(),
             objects_left: max_objects(),
+            objects_apart: 0,
             clip_anchors_left: MAX_CLIP_COPY_ANCHORS,
             mask_points_left: MAX_MASK_COPY_POINTS,
             split_objects_left: max_objects() / 4,
@@ -1052,7 +1053,12 @@ impl<'p> Builder<'p> {
     /// Charges the points of a path, leaving one object for the path itself. If a nonzero charge
     /// would leave no room for the path, warns and returns `false` without spending anything.
     pub(super) fn charge(&mut self, objects: usize) -> bool {
-        if objects > 0 && self.objects_left < objects.saturating_add(1) {
+        self.charge_beside(objects, 0)
+    }
+
+    /// [`Self::charge`] that leaves room for `others` too, the objects that wait to be pushed.
+    fn charge_beside(&mut self, objects: usize, others: usize) -> bool {
+        if objects > 0 && self.objects_left < objects.saturating_add(others).saturating_add(1) {
             self.warn(TOO_MANY_OBJECTS);
             return false;
         }
@@ -1073,22 +1079,40 @@ impl<'p> Builder<'p> {
     pub(super) fn clip_frame(&mut self, path: &BezPath, rule: FillRule) -> Frame {
         let clip = self.clip_node(path, rule);
         let Some(left) = self.objects_left.checked_sub(objects_of_path(&clip)) else {
-            return Frame { no_room: true, ..Frame::new(FrameKind::Skip) };
+            return Frame { no_room: Some(self.free_or_apart()), ..Frame::new(FrameKind::Skip) };
         };
         self.objects_left = left;
         Frame::new(FrameKind::Clip(Box::new(clip), self.current_group()))
     }
 
+    /// How many of the import's objects are left or went to art that is kept apart ([`Self::objects_apart`]).
+    /// Only the art of the open frames makes it less.
+    fn free_or_apart(&self) -> usize {
+        self.objects_left.saturating_add(self.objects_apart)
+    }
+
     /// Leaves out the art of the frame `f`, which ends, with a warning, when there was no room for the clip
-    /// round it.
-    /// Cached soft masks and patterns stay counted.
+    /// round it. All that the art took is free again, unless the memory ran out. Soft masks, the cells of
+    /// patterns and letters that wait stay counted.
     fn leave_out_unclipped(&mut self, f: &mut Frame) {
-        if f.no_room && !f.children.is_empty() {
-            self.objects_left = self.objects_left.saturating_add(f.children.len());
-            f.children.clear();
-            f.child_groups.clear();
-            self.warn(TOO_MANY_OBJECTS);
+        let Some(before) = f.no_room else { return };
+        if !self.room.as_ref().is_some_and(Room::is_full) {
+            let taken = before.saturating_sub(self.free_or_apart());
+            self.objects_left = self.objects_left.saturating_add(taken);
         }
+        if f.children.is_empty() {
+            return;
+        }
+        for n in f.children.drain(..) {
+            // What is told of its lines goes too, as nothing counts it now.
+            n.walk(&mut |n| {
+                self.lines.remove(&n.id);
+                self.outlined_lines.remove(&n.id);
+                self.pages.round_strokes.remove(&n.id);
+            });
+        }
+        f.child_groups.clear();
+        self.warn(TOO_MANY_OBJECTS);
     }
 
     /// A clip path node.
@@ -3665,7 +3689,9 @@ impl<'p> Builder<'p> {
         }
         // Every painted path takes its turn in the scan's overprint list, a held one too.
         let overprint = self.path_overprint();
-        if !self.charge(objects_of_points(path.elements().len())) {
+        // The type and the strokes held before this one are pushed first, the line as one object.
+        let waiting = self.open_type_objects().saturating_sub(self.text_glyphs.len().saturating_sub(1));
+        if !self.charge_beside(objects_of_points(path.elements().len()), waiting) {
             return true;
         }
         // Its line may paint nothing (a gap of its dashes), but the type is stroked all the same.
@@ -3760,6 +3786,7 @@ impl<'p> Builder<'p> {
         // The art of a type 3 glyph goes in the open group, after the changes that wait. That of a mask or a
         // cell does not.
         let glyph = matches!(scope, Some(crate::import_scan::ImageScope::Type3(_)));
+        let (objects_left, apart) = (self.objects_left, self.objects_apart);
         let open_groups = if glyph { self.next_groups().inside() } else { Default::default() };
         let read_as_shape = self.next_alpha_is_shape();
         let outer_type3 = self.type3_run.take();
@@ -3797,6 +3824,8 @@ impl<'p> Builder<'p> {
         // A stroke in a pattern still finds the fill drawn before its cell was read.
         if !glyph {
             self.last_fill = saved.last_fill;
+            // What was read in it is among its objects.
+            self.objects_apart = apart.saturating_add(objects_left.saturating_sub(self.objects_left));
         }
         Some(art)
     }
@@ -6376,6 +6405,38 @@ mod tests {
                 b.push_path(n);
                 assert_eq!((b.stack[0].children.len(), b.objects_left), (added, left), "{objects}");
                 assert_eq!(b.warnings.iter().any(|w| w == TOO_MANY_OBJECTS), added == 0, "{objects}");
+            });
+        }
+    }
+
+    /// Art left out with its clip gives its objects back, but not once the memory for them ran out. What is
+    /// told of the lines in it goes with it.
+    #[test]
+    fn art_left_out_with_its_clip_leaves_nothing_behind() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let mut clip = BezPath::new();
+        clip.move_to((0.0, 0.0));
+        (1..=6 * POINTS_PER_OBJECT).for_each(|i| clip.line_to((i as f64, (i % 2) as f64)));
+        for (full, left) in [(false, 5), (true, 0)] {
+            with_builder(5, usize::MAX, |b| {
+                let frame = b.clip_frame(&clip, FillRule::NonZero);
+                b.stack.push(frame);
+                let n = Node::path(b.id(), PathData::from_bezpath(&clip), Appearance::default());
+                b.lines.insert(n.id, LineFacts::default());
+                b.outlined_lines.insert(n.id, (clip.clone(), vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0)));
+                b.pages.round_strokes.insert(n.id, Rect::ZERO);
+                let group = Node::group(b.id(), vec![Arc::new(n)]);
+                b.push_node(group);
+                assert_eq!(b.objects_left, 4);
+                if full {
+                    b.most_objects = usize::MAX;
+                    b.room = Some(Room::new(1, OBJECT_MEMORY));
+                    assert!(with_free(Some(SPARE_MEMORY), None, || b.out_of_memory()));
+                }
+                b.pop_frame();
+                assert_eq!((b.stack[0].children.len(), b.objects_left), (0, left), "{full}");
+                assert_eq!((b.lines.len(), b.outlined_lines.len(), b.pages.round_strokes.len()), (0, 0, 0), "{full}");
             });
         }
     }

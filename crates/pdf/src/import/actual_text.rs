@@ -1350,11 +1350,13 @@ impl Builder<'_> {
             return false;
         }
         // Reading the art draws nothing over the glyphs of the span.
-        let (pass, objects_left) = (self.actual.pass, self.objects_left);
+        let (pass, objects_left, apart) = (self.actual.pass, self.objects_left, self.objects_apart);
         letter.art = self.type3_art(t3, transforms, paint).unwrap_or_default();
         letter.see_through = !self.opaque_art(&letter.art);
         self.actual.pass = pass;
         letter.objects = objects_left.saturating_sub(self.objects_left);
+        // The frame open now can end before the letter is placed. Cells read for it are among its objects.
+        self.objects_apart = apart.saturating_add(letter.objects);
         let reach = letter.art.iter().filter_map(|n| self.reach(n)).reduce(|a, b| a.union(b));
         letter.reach = Some(reach.unwrap_or(Rect::ZERO));
         true
@@ -1367,6 +1369,7 @@ impl Builder<'_> {
         let g = g.drawn_again(again);
         if !g.as_ref().is_some_and(|g| g.over) {
             self.objects_left = self.objects_left.saturating_add(objects);
+            self.objects_apart = self.objects_apart.saturating_sub(objects);
         }
         g
     }
