@@ -1765,12 +1765,12 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
         // A saved step without `artboards` predates the repeat of artboard moves. A command that a filter plug-in
         // calls cannot note it, so its replay repeats what the live call did.
         let saved = s.replaying() && s.keeps_notes();
-        if bool_or(p, "artboards", !saved) {
+        if crate::cmd::switch_or(p, "artboards", !saved, "object.transformAgain")? {
             s.note_journal("artboards", json!(true));
             return crate::cmd::xform::artboards_again(s, &again, p);
         }
         (last, perspective) = (again.objects, again.perspective);
-    } else if bool_or(p, "artboards", false) {
+    } else if crate::cmd::switch_or(p, "artboards", false, "object.transformAgain")? {
         return Err(bad("object.transformAgain", "the last transform was not a move or copy of artboards"));
     }
     super::has_selection_or_guides(s).map_err(EngineError::Other)?;
