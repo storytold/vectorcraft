@@ -3144,7 +3144,12 @@ fn symbol_art_on_the_faces_of_a_3d_effect_is_measured_again_when_the_symbol_chan
         let square = shapes::rectangle(Rect::new(-half, -half, half, half));
         Arc::new(Node::path(vectorcraft_doc::NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
     };
-    let view = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "surface": "none", "mapInvisible": true, "mapArt": [{"surface": 1, "symbol": "Mark"}]});
+    // On the two side walls, one of which is seen. Art on the front is in a clip group, whose bounds are
+    // those of the front whatever the symbol shows.
+    let walls = json!([{"surface": 4, "symbol": "Mark"}, {"surface": 6, "symbol": "Mark"}]);
+    let view = json!({
+        "depth": 200.0, "rotationX": 0.0, "rotationY": -60.0, "rotationZ": 0.0, "surface": "none", "mapInvisible": true, "mapArt": walls
+    });
     let mut n = Node::path(
         vectorcraft_doc::NodeId(7),
         shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),

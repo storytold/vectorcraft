@@ -2361,8 +2361,8 @@ fn on_screen_a_file_that_only_an_effect_shows_is_read_in_the_background() {
 }
 
 /// A document that stores only the preview of a linked file with a 3D effect has the file read by a
-/// worker, once, and the solid shows then. Without an effect, or with one that only moves the object, the
-/// preview is enough. A file that is gone is tried once.
+/// worker, once, and the solid shows then. So does one with a Transform effect, whose art is made of the
+/// file's too. Without an effect the preview is enough. A file that is gone is tried once.
 #[test]
 fn on_screen_a_3d_effect_on_a_stored_preview_has_the_file_read() {
     let _serial = serial();
@@ -2376,7 +2376,7 @@ fn on_screen_a_3d_effect_on_a_stored_preview_has_the_file_read() {
     for (key, what, reads) in [
         ("later-solid-preview", "extrude", 1),
         ("later-missing-solid", "extrude", 1),
-        ("later-moved-preview", "effect", 0),
+        ("later-moved-preview", "effect", 1),
         ("later-plain-preview", "none", 0),
     ] {
         let mut d = doc(key);
@@ -2398,7 +2398,8 @@ fn on_screen_a_3d_effect_on_a_stored_preview_has_the_file_read() {
         assert!(!threads.contains(&std::thread::current().id()), "{key}: a worker reads it");
         let shown = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
         let white = shown.iter().all(|&c| c == 255);
-        assert_eq!(white, key != "later-solid-preview", "{key}: the preview is white and the solid is not");
+        let read = ["later-solid-preview", "later-moved-preview"].contains(&key);
+        assert_eq!(white, !read, "{key}: the preview is white and the file's art is not");
         if !white {
             assert!(
                 shown == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { progressive_placed: false, ..opts }).pixels,
@@ -2598,8 +2599,8 @@ fn art_past_the_crop_counts_as_guides_and_effects_place_it() {
             }
             instance
         });
-        // Output reads the file.
-        render(&d, false);
+        // Drawing does not read a file that only an effect shows. Output reads it before it draws.
+        d.with_placed_art();
         painted_bounds(&d, d.node(NodeId(60)).unwrap()).unwrap()
     };
     let instance = |xf| Node::new(NodeId(60), NodeKind::SymbolInstance { symbol: "Card".into(), xf });
