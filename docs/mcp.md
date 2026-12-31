@@ -17353,8 +17353,8 @@ or group's own Transform effect with copies is drawn on each copy, its user spac
 with the copy; one listed after it is drawn once around all the copies. A copy's filter `scale` stops at 0.001 and
 1000, so a filter with `scale` 600 on a 200% copy runs at 1000. One filter runs around all the copies instead when the
 object has a 3D effect on a fill or stroke or listed after the Transform effect,
-or Vector Halftone; when an image, a symbol instance, type with inline graphics or in perspective, or any object with
-Crop Marks has a painted fill or stroke with geometry effects of its own; when a path, group, layer, blend, envelope,
+or Vector Halftone; when an image, a symbol instance, type with inline graphics or in perspective, or a path,
+compound path or type with Crop Marks has a painted fill or stroke with geometry effects of its own; when a path, group, layer, blend, envelope,
 repeat, gradient mesh, Intertwine group or placed document has a live-effect plug-in that paints; when an effect that
 copies do not carry is also listed before the Transform effect (a color adjustment there recolors all the copies once, and each
 still has its filter, except on a blend, envelope, repeat, gradient mesh, Intertwine group or placed document, where one
