@@ -400,29 +400,36 @@ fn the_command_refuses_a_setting_it_cannot_show() {
         json!({"setting": "hostSaveInPlace"}),
         json!({"setting": "keyboardIncrement", "category": "General"}),
         json!({"settting": "keyboardIncrement"}),
+        json!({"category": "nothing"}),
+        json!(["keyboardIncrement"]),
     ] {
         assert!(a.run("edit.preferences", params.clone()).is_err(), "{params}");
         assert!(!is_open(&a), "{params}");
     }
 }
 
-/// The command goes to a page or a setting of a window that is open and keeps the edits in it.
+/// The command goes to a page or a setting of a window that is open and keeps the edits in it. A given page or setting
+/// clears the search. A refused call leaves the window as it is.
 #[test]
 fn the_command_keeps_the_edits_of_an_open_window() {
     use craft::ui::patterns::preferences::PrefValue;
     let mut a = app();
     open(&mut a, Some("General"));
     set_in_window(&mut a, "alignPushTogether", PrefValue::Bool(true));
-    for (params, shown) in [
-        (json!({"category": "units"}), "Units"),
-        (json!({"setting": "rotationLevelGuides"}), "Smart Guides"),
-        (json!({}), "Smart Guides"),
-        (json!({"category": "nothing"}), "Smart Guides"),
+    for (params, shown, search) in [
+        (json!({"category": "units"}), "Units", ""),
+        (json!({"setting": "rotationLevelGuides"}), "Smart Guides", ""),
+        (json!({}), "Smart Guides", "rulers"),
     ] {
+        set_field(&mut a, "__search", json!("rulers")).unwrap();
         a.run("edit.preferences", params.clone()).unwrap();
         assert_eq!(page(&a), Some(shown), "{params}");
+        assert_eq!(field(&a, "__search"), json!(search), "{params}");
         assert_eq!(field(&a, "alignPushTogether"), json!(true), "{params}");
     }
+    assert!(a.run("edit.preferences", json!({"category": "nothing"})).is_err());
+    assert_eq!(page(&a), Some("Smart Guides"));
+    assert_eq!(field(&a, "__search"), json!("rulers"));
 }
 
 /// A pick in the command search turns on or off only check boxes that no other setting dims and that act at once. With

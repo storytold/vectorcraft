@@ -1,8 +1,9 @@
 //! The palette's results for the settings inside windows: one per setting that the tables here and the row builders of
 //! Preferences and the effect dialogs name, shown as "Label, in Window". Its pick runs the command that opens that
 //! window. A pick of a Preferences check box that always acts turns it on or off instead, and its row shows its state;
-//! a pick of any other Preferences row opens the page at it ([`crate::prefs_dialog::setting_command`]). The palette
-//! lists them while Preferences › General › Search Commands Also Finds Settings Inside Panels and Dialogs is on, and
+//! a pick of any other Preferences row opens the page at it ([`crate::prefs_dialog::setting_command`]). A setting
+//! without a row key of its own (a button that shares its row, or a setting of a page that draws itself) opens the
+//! page. The palette lists them while Preferences › General › Search Commands Also Finds Settings Inside Panels and Dialogs is on, and
 //! the settings of [`TOOL_PREFERENCES`] while it is off too.
 //!
 //! The results do not follow the selection, as the palette's other results do not: a window that shows a setting only

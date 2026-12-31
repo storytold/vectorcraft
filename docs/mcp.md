@@ -21892,8 +21892,9 @@ The web version always renders without worker threads, whatever `renderThreads` 
 `edit.preferences {category?, setting?}` opens the Preferences dialog (`preferences`) with its search field focused. With
 `setting`, the key of a row that the dialog shows (a preference's key, or a dialog field such as `__taskBar`), it opens
 the page of that row, scrolls to it and focuses its control instead; a row that is dimmed or has no control is shown and
-takes no focus. A dialog that is already open keeps its edits and goes to the page or the row. A key without a row is an
-error, and so are `setting` together with `category` and any other parameter. The dialog's
+takes no focus. A dialog that is already open keeps its edits, clears its search and goes to the page or the row; without
+parameters it stays as it is. An unknown category or a key without a row is an error, and so are `setting` together with
+`category` and any other parameter. The dialog's
 `__search` field (`ui.dialog.set`) holds the search text. The category list shows pages whose title or keywords match
 or that have a matching visible row. A row matches on its label, keywords, key, help text, or tooltip. A row's keywords
 include its English label, key, section title in the interface language and in English, and other search terms. A listed

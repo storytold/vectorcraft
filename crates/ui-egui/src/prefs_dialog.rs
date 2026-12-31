@@ -571,18 +571,24 @@ pub(crate) fn open_at(app: &mut VectorcraftApp, key: &str) -> Result<(), String>
 }
 
 /// Runs `edit.preferences`: opens the window on the page `category`, or at the row `setting`, as [`open_at`] does, with
-/// the keyboard focus on its control when the control can take it. A window that is open keeps its edits.
+/// the keyboard focus on its control when the control can take it. A window that is open keeps its edits, and its search
+/// clears for a given page or row, which the search could hide.
 pub(crate) fn open_command(app: &mut VectorcraftApp, category: Option<&str>, setting: Option<&str>) -> Result<Value, String> {
     match (category, setting) {
         (Some(_), Some(_)) => return Err("give `category` or `setting`, not both".into()),
         (None, Some(key)) => locate(app, key, PreferencesState::focus_result)?,
-        (category, None) if is_open(app) => {
-            let page = category.and_then(|name| categories(app).find(|page| page.eq_ignore_ascii_case(name)));
-            if let (Some(w), Some(page)) = (app.prefs.as_deref_mut(), page) {
-                w.state.selected = page.to_string();
+        (Some(name), None) => {
+            let page = categories(app).find(|page| page.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no category `{name}`"))?;
+            match app.prefs.as_deref_mut() {
+                Some(w) => {
+                    w.state.search.clear();
+                    w.state.pick_page(page);
+                }
+                None => open(app, Some(page)),
             }
         }
-        (category, None) => open(app, category),
+        (None, None) if is_open(app) => {}
+        (None, None) => open(app, None),
     }
     Ok(Value::Null)
 }

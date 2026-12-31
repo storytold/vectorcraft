@@ -519,7 +519,7 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // which says why.
     #[cfg(not(target_arch = "wasm32"))]
     if id == "prefs.agents" && app.agents.is_some() && p.as_object().is_none_or(|o| o.is_empty()) {
-        crate::prefs_dialog::open(app, Some(crate::agents::PAGE_TITLE));
+        run_or_report(app, "edit.preferences", json!({"category": crate::agents::PAGE_TITLE}));
         return true;
     }
     open_guide_angles(app, id, p)

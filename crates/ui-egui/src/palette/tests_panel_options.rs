@@ -267,6 +267,22 @@ fn a_pick_of_a_preferences_check_box_reverses_it() {
     }
 }
 
+/// A Preferences check box follows a change that only the preferences hold, and the index is not made again for it.
+#[test]
+fn a_changed_preference_shows_while_the_palette_is_open() {
+    let _steady = crate::testing::steady_inputs();
+    let mut window = Window::new();
+    window.app.run("prefs.set", json!({"key": "searchFindsSettings", "value": true})).unwrap();
+    let id = "preferences:General#Show Tool Tips";
+    let before = opened(&mut window);
+    assert_eq!(state_of(&before, id), state_text(true));
+    window.app.session.prefs.show_tool_tips = false;
+    window.frame(vec![]);
+    let after = window.built();
+    assert_eq!(state_of(&after, id), state_text(false));
+    assert!(Arc::ptr_eq(&before.index, &after.index));
+}
+
 /// A change of an option's state shows on its row, and the index is not made again for it.
 #[test]
 fn a_changed_state_shows_without_a_new_index() {

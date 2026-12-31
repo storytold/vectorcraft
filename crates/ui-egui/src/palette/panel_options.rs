@@ -68,7 +68,8 @@ fn panel_of(app: &VectorcraftApp, panel: &str, entry: Option<&HelpEntry>) -> Opt
     Some((english, shown, icon()))
 }
 
-/// The options that `entries`, whose places by id are `by_id`, do not already have as commands.
+/// The options that `entries`, whose places by id are `by_id`, do not already have as commands, and the Preferences
+/// check boxes among `entries` with their states, which take the place of those entries.
 pub(super) fn rows(app: &VectorcraftApp, ctx: &egui::Context, entries: &[HelpEntry], by_id: &HashMap<String, usize>) -> Vec<OptionRow> {
     let commands: HashSet<_> = entries.iter().map(|e| e.command().key_text()).collect();
     let entry = |id: &str| by_id.get(id).and_then(|&at| entries.get(at));
