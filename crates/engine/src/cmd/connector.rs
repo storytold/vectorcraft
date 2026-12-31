@@ -31,7 +31,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Connector",
             ["Object"],
             None,
-            "{start: [x, y] | {object, port}, end: [x, y] | {object, port}, route?: straight|curved|elbow|rounded = straight, arrow?: bool = false, like?: connector (the new connector takes that connector's appearance and corner radius, and its route and end arrowhead where `route` and `arrow` are not given; `arrow: true` keeps the shape of its end arrowhead), around?: bool = false (an elbow or rounded route that would cross a shape gets waypoints that take it around the shapes; they are found once and kept as waypoints when the objects move), select?: bool = true (false keeps the prior selection)} draws a connector between free points or ports (top, right, bottom, left, center, auto, or {outline: {segment, t}}) on editable shapes and symbols. The path follows the bound objects until an endpoint is moved directly or its object is removed. An outline port is the place t (0 to 1) along a segment of the object's path, counting the segments of every subpath in order, and the connector leaves squarely from the outline there. An auto port attaches to the whole object and uses the side facing the other end, changing side as the objects move. A rounded route is an elbow route with rounded corners → {id}",
+            "{start: [x, y] | {object, port}, end: [x, y] | {object, port}, route?: straight|curved|elbow|rounded = straight, arrow?: bool = false, like?: connector (the new connector takes that connector's appearance and corner radius, and its route and end arrowhead where `route` and `arrow` are not given; `arrow: true` keeps the shape of its end arrowhead), largeArrow?: bool = false (the arrowheads are drawn at 200% with their tips on the connector's ends, in place of the stroke's own scale and alignment), around?: bool = false (an elbow or rounded route that would cross a shape gets waypoints that take it around the shapes; they are found once and kept as waypoints when the objects move), select?: bool = true (false keeps the prior selection)} draws a connector between free points or ports (top, right, bottom, left, center, auto, or {outline: {segment, t}}) on editable shapes and symbols. The path follows the bound objects until an endpoint is moved directly or its object is removed. An outline port is the place t (0 to 1) along a segment of the object's path, counting the segments of every subpath in order, and the connector leaves squarely from the outline there. An auto port attaches to the whole object and uses the side facing the other end, changing side as the objects move. A rounded route is an elbow route with rounded corners → {id}",
             has_doc,
             create
         ),
@@ -100,6 +100,22 @@ fn route_ends(doc: &Document, boxes: &SymbolBoxes, ends: [(Option<Binding>, Poin
     [from.unwrap_or(Attachment::free(ends[0].1)), to.unwrap_or(Attachment::free(ends[1].1))]
 }
 
+/// The waypoints that draw the elbow of connector `node` when it runs the other way: its corners now, in their
+/// order now. An elbow's route through its waypoints depends on the end it starts from, so the waypoints it has
+/// would draw another line from the other end. `None` for another route, and for an elbow without waypoints.
+pub(super) fn corners_to_keep(doc: &Document, boxes: &SymbolBoxes, node: &Node) -> Option<Vec<Point>> {
+    let connector = node.extras().connector.filter(|connector| matches!(connector.route, Route::Elbow | Route::Rounded))?;
+    let waypoints = &node.extras().connector_waypoints;
+    if waypoints.is_empty() {
+        return None;
+    }
+    let points = node.path_data().and_then(ends)?;
+    let [from, to] = route_ends(doc, boxes, [(connector.start, points[0]), (connector.end, points[1])], true);
+    let corners = elbow_through(from, to, waypoints);
+    let inner = corners.get(1..corners.len().checked_sub(1)?)?;
+    (inner.len() <= MAX_WAYPOINTS).then(|| inner.to_vec())
+}
+
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let (start, a) = endpoint(&st.doc, st.isolation, p, "start", CREATE)?;
@@ -124,7 +140,6 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(_) => Some(switch_or(p, "arrow", false, CREATE)?),
     };
-    let copied = like.is_some();
     let mut look = match like {
         Some((_, appearance)) => super::newart::NewArt::plain(appearance),
         None => {
@@ -139,7 +154,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         Vec::new()
     };
     if let Some(stroke) = look.appearance.stroke_mut() {
-        if !copied {
+        if switch_or(p, "largeArrow", false, CREATE)? {
             // An arrowhead's tip is on the connector's end, so that it touches the shape the end is attached to.
             stroke.arrow_align = vectorcraft_doc::appearance::ArrowAlign::Tip;
             // Twice the size a 1 pt line's arrowhead has, so that the direction reads on a diagram.
@@ -231,7 +246,9 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let reroute = switch_or(p, "reroute", false, SET)?;
     let changed = ids.clone();
-    s.edit("Smart Connector Options", move |doc, selection| {
+    // Worked out first, so that a call that changes nothing records no undo step.
+    let changes = {
+        let doc = &s.doc()?.doc;
         let mut changes = Vec::new();
         {
             let boxes = doc.symbol_boxes();
@@ -265,15 +282,28 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                     && first != last
                     // `was` holds the corners an elbow would have: another route has none to find again.
                     && matches!(connector.route, Route::Elbow | Route::Rounded)
-                    && was.len() > 2
                 {
                     let ends = [(from, connector.start.map(|b| b.object)), (to, connector.end.map(|b| b.object))];
-                    waypoints = waypoints_reattached(doc, &boxes, connector.route, ends, &was[1..was.len() - 1], last);
+                    waypoints = if was.len() > 2 {
+                        waypoints_reattached(doc, &boxes, connector.route, ends, &was[1..was.len() - 1], last)
+                    } else {
+                        // A level elbow has no corners to keep: the way to the new place is found as for a new connector.
+                        waypoints_around(doc, &boxes, connector.route, from, to, ends.map(|(_, object)| object))
+                    };
                 }
                 let path = connector.route.path_through(from, to, &waypoints, connector.radius);
-                changes.push((id, RouteChange { connector: Some(connector), path: Some(path), waypoints: Some(waypoints) }));
+                let extras = node.extras();
+                if extras.connector != Some(connector) || extras.connector_waypoints != waypoints || node.path_data() != Some(&path) {
+                    changes.push((id, RouteChange { connector: Some(connector), path: Some(path), waypoints: Some(waypoints) }));
+                }
             }
         }
+        changes
+    };
+    if changes.is_empty() {
+        return Ok(json!({"ids": changed}));
+    }
+    s.edit("Smart Connector Options", move |doc, selection| {
         for (id, change) in changes {
             change.apply(doc, id, selection);
         }
@@ -359,6 +389,10 @@ fn label(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(existing) = label_of(&st.doc, id) {
         s.select(|_, selection| selection.set([existing]))?;
         return Ok(json!({"id": existing, "created": false}));
+    }
+    // A locked connector gets no label, as it takes no other change.
+    if !st.doc.is_editable(id) {
+        return Err(bad(LABEL, format!("Object {} is not an editable smart connector", id.0)));
     }
     let route = node.path_data().ok_or_else(|| bad(LABEL, "The connector has no route"))?.clone();
     let parent = st.doc.parent_of(id);
@@ -1072,8 +1106,6 @@ mod tests {
         let info = session.execute("connector.get", &query).unwrap();
         assert_eq!(info["handles"].as_array().unwrap().len(), 1, "a route without waypoints offers one new waypoint");
         let node = |session: &Session| session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().clone();
-        assert_eq!(node(&session).appearance.stroke().unwrap().arrow_align, vectorcraft_doc::appearance::ArrowAlign::Tip);
-        assert_eq!(node(&session).appearance.stroke().unwrap().arrow_scale, (200.0, 200.0));
         let on_route = |session: &Session, p: Point| {
             let path = node(session).path_data().unwrap().to_bezpath();
             // A rounded corner at the waypoint cuts it by less than the radius, which is 3 pt here.
@@ -1418,6 +1450,163 @@ mod tests {
         assert_eq!(ROUTE_DISCOVERY_PASSES.get() - before_edit, 1);
         assert!((extent(&session).min_x() - first.min_x() - 25.0).abs() < 1e-6);
         assert_eq!(session.execute("connector.get", &json!({"id": connector})).unwrap(), original);
+    }
+
+    /// Shapes moved until the two ends of a connector meet leave it a connector, attached at both ends, and it is
+    /// drawn between them again when they move apart.
+    #[test]
+    fn a_connector_whose_ends_meet_stays_attached_and_is_drawn_again_when_they_part() {
+        for route in ["straight", "curved", "elbow", "rounded"] {
+            let mut session = Session::new();
+            session.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+            let left = session.execute("shape.rectangle", &json!({"x": 100, "y": 300, "width": 60, "height": 60})).unwrap()["id"].clone();
+            let right = session.execute("shape.rectangle", &json!({"x": 400, "y": 300, "width": 60, "height": 60})).unwrap()["id"].clone();
+            let ends = json!({"start": {"object": left, "port": "right"}, "end": {"object": right, "port": "left"}, "route": route});
+            let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
+            let get = |session: &mut Session| session.execute("connector.get", &json!({"id": id})).unwrap();
+            let apart = get(&mut session);
+            // The right box's left side comes to lie on the left box's right side, and goes back.
+            session.execute("object.move", &json!({"ids": [right], "dx": -240.0, "dy": 0.0})).unwrap();
+            let met = get(&mut session);
+            assert_eq!(met["points"][0], met["points"][1], "{route}: the ends meet");
+            assert_eq!((&met["start"], &met["end"]), (&apart["start"], &apart["end"]), "{route}: both ends stay attached");
+            session.execute("object.move", &json!({"ids": [right], "dx": 240.0, "dy": 0.0})).unwrap();
+            let back = get(&mut session);
+            assert_eq!(back["points"], apart["points"], "{route}: drawn between the shapes again");
+            assert_eq!((&back["start"], &back["end"]), (&apart["start"], &apart["end"]), "{route}");
+        }
+    }
+
+    /// Shapes closer than the leads out of their sides are joined across the gap, not around the far sides.
+    #[test]
+    fn an_automatic_connector_joins_the_facing_sides_of_shapes_that_are_close() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let left = session.execute("shape.rectangle", &json!({"x": 100, "y": 300, "width": 60, "height": 60})).unwrap()["id"].clone();
+        let right = session.execute("shape.rectangle", &json!({"x": 170, "y": 300, "width": 60, "height": 60})).unwrap()["id"].clone();
+        for route in ["straight", "elbow", "rounded"] {
+            let ends = json!({"start": {"object": left, "port": "auto"}, "end": {"object": right, "port": "auto"}, "route": route});
+            let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
+            let points = session.execute("connector.get", &json!({"id": id})).unwrap()["points"].clone();
+            assert_eq!(points, json!([[160.0, 330.0], [170.0, 330.0]]), "{route}: from the right side to the left side");
+        }
+    }
+
+    /// Reverse Path Direction swaps a connector's ends and leaves it drawn where it was, its label too; undo
+    /// brings the direction back.
+    #[test]
+    fn a_reversed_connector_keeps_its_route_through_its_waypoints_and_its_label() {
+        for route in ["straight", "elbow"] {
+            let mut session = Session::new();
+            let (left, right) = two_boxes(&mut session);
+            let ends = json!({"start": {"object": left, "port": "right"}, "end": {"object": right, "port": "left"}, "route": route});
+            let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
+            session.execute("connector.set", &json!({"id": id, "waypoints": [[200, 60], [200, 200], [300, 200]]})).unwrap();
+            let get = |session: &mut Session| session.execute("connector.get", &json!({"id": id})).unwrap();
+            let label =
+                NodeId(session.execute("connector.label", &json!({"id": id, "at": [210, 120], "text": "yes"})).unwrap()["id"].as_u64().unwrap());
+            let center = |session: &Session| session.active().unwrap().doc.node(label).unwrap().geometric_bounds().unwrap().center();
+            let outline = |session: &Session| {
+                let path = session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().path_data().unwrap().to_bezpath();
+                let mut points: Vec<(i64, i64)> =
+                    path.elements().iter().filter_map(|el| el.end_point()).map(|p| (p.x.round() as i64, p.y.round() as i64)).collect();
+                points.sort_unstable();
+                points
+            };
+            let (was, drawn, labelled) = (get(&mut session), outline(&session), center(&session));
+            session.execute("select.set", &json!({"ids": [id]})).unwrap();
+            session.execute("path.reverse", &json!({})).unwrap();
+            let now = get(&mut session);
+            assert_eq!((&now["start"], &now["end"]), (&was["end"], &was["start"]), "{route}: the ends are swapped");
+            assert_eq!(now["points"], json!([was["points"][1], was["points"][0]]), "{route}");
+            assert_eq!(outline(&session), drawn, "{route}: the same line");
+            assert!(center(&session).distance(labelled) < 1e-6, "{route}: the label stays");
+            session.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(get(&mut session), was, "{route}: undo");
+        }
+    }
+
+    /// `connector.set` with the values a connector has records no undo step; with another value it records one.
+    #[test]
+    fn setting_what_a_connector_already_has_records_no_undo_step() {
+        let mut session = Session::new();
+        let (left, right) = two_boxes(&mut session);
+        let ends = json!({"start": {"object": left, "port": "right"}, "end": {"object": right, "port": "left"}, "route": "rounded"});
+        let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
+        session.execute("connector.set", &json!({"id": id, "radius": 12, "waypoints": [[200, 60], [200, 200]]})).unwrap();
+        let steps = |session: &Session| session.active().unwrap().history.undo.len();
+        let before = steps(&session);
+        session.execute("connector.set", &json!({"id": id, "route": "rounded", "radius": 12, "waypoints": [[200, 60], [200, 200]]})).unwrap();
+        session.execute("connector.set", &json!({"id": id, "end": {"object": right, "port": "left"}})).unwrap();
+        assert_eq!(steps(&session), before, "nothing changed");
+        session.execute("connector.set", &json!({"id": id, "radius": 4})).unwrap();
+        assert!(steps(&session) > before, "a change is a step");
+    }
+
+    /// An end of a level elbow moved with `reroute` goes around a shape in its way, as a new connector does.
+    #[test]
+    fn a_level_elbow_whose_end_moves_goes_around_the_shape_in_its_way() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let left = session.execute("shape.rectangle", &json!({"x": 100, "y": 300, "width": 60, "height": 60})).unwrap()["id"].clone();
+        let right = session.execute("shape.rectangle", &json!({"x": 600, "y": 300, "width": 60, "height": 60})).unwrap()["id"].clone();
+        // Between the two, on the line that joins them.
+        session.execute("shape.rectangle", &json!({"x": 340, "y": 290, "width": 80, "height": 80})).unwrap();
+        let ends = json!({"start": {"object": left, "port": "right"}, "end": [300, 330], "route": "elbow"});
+        let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
+        assert_eq!(session.execute("connector.get", &json!({"id": id})).unwrap()["waypoints"], json!([]), "a level elbow keeps no corners");
+        let between = craft_geom::Rect::new(340.0, 290.0, 420.0, 370.0);
+        let crosses = |session: &Session| {
+            corners(session, &id)
+                .windows(2)
+                .map(|leg| craft_geom::Rect::from_points(leg[0], leg[1]))
+                .any(|leg| leg.x0 < between.x1 && leg.x1 > between.x0 && leg.y0 < between.y1 && leg.y1 > between.y0)
+        };
+        let to_right = json!({"object": right, "port": "left"});
+        session.execute("connector.set", &json!({"id": id, "end": to_right, "reroute": true})).unwrap();
+        assert!(!crosses(&session), "around the shape: {:?}", corners(&session, &id));
+        session.execute("edit.undo", &json!({})).unwrap();
+        session.execute("connector.set", &json!({"id": id, "end": to_right})).unwrap();
+        assert!(crosses(&session), "without `reroute` the plain elbow crosses it: {:?}", corners(&session, &id));
+    }
+
+    /// A locked connector takes no label.
+    #[test]
+    fn a_locked_connector_is_given_no_label() {
+        let mut session = Session::new();
+        let (left, right) = two_boxes(&mut session);
+        let ends = json!({"start": {"object": left, "port": "right"}, "end": {"object": right, "port": "left"}});
+        let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
+        let wire = NodeId(id.as_u64().unwrap());
+        let count = |session: &Session| {
+            let mut labels = 0;
+            session.active().unwrap().doc.walk(|node| labels += usize::from(node.extras().connector_label.is_some()));
+            labels
+        };
+        session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        session.execute("object.lock", &json!({})).unwrap();
+        assert!(!session.active().unwrap().doc.is_editable(wire));
+        assert!(session.execute("connector.label", &json!({"id": id, "text": "no"})).is_err());
+        assert_eq!(count(&session), 0);
+    }
+
+    /// `arrow` alone adds the arrowhead and leaves its size and alignment as the stroke has them; `largeArrow` is
+    /// what enlarges it and puts its tip on the end.
+    #[test]
+    fn an_arrowhead_keeps_the_strokes_scale_and_alignment_unless_a_large_one_is_asked_for() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let mut stroke = |extra: Value| {
+            let mut params = json!({"start": [20, 20], "end": [200, 20]});
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let id = session.execute("connector.create", &params).unwrap()["id"].as_u64().unwrap();
+            session.active().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke().unwrap().clone()
+        };
+        let (plain, arrow, large) = (stroke(json!({})), stroke(json!({"arrow": true})), stroke(json!({"arrow": true, "largeArrow": true})));
+        assert!(plain.end_arrow.is_none() && arrow.end_arrow.is_some() && large.end_arrow.is_some());
+        assert_eq!((arrow.arrow_scale, arrow.arrow_align), (plain.arrow_scale, plain.arrow_align), "`arrow` changes neither");
+        assert!(large.arrow_scale.0 > arrow.arrow_scale.0 && large.arrow_scale.1 > arrow.arrow_scale.1);
+        assert_ne!(large.arrow_align, arrow.arrow_align);
     }
 
     #[test]

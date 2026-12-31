@@ -11,7 +11,7 @@
 use craft_geom::kurbo::ParamCurveNearest;
 use craft_geom::{BezPath, Point, Vec2};
 use serde_json::json;
-use vectorcraft_doc::connector::{CORNER_RADIUS, MAX_WAYPOINTS, Port, Route, waypoints_reattached};
+use vectorcraft_doc::connector::{CORNER_RADIUS, MAX_WAYPOINTS, Port, Route, waypoints_around, waypoints_reattached};
 use vectorcraft_doc::hit::{Hit, HitKind};
 use vectorcraft_doc::{Document, NodeId, Selection};
 
@@ -81,14 +81,12 @@ pub(crate) fn hit_for_label(cx: &ToolContext, mut hit: Hit) -> Hit {
 
 /// `ids` with each label a marquee reached replaced by its connector ([`label_owner`]), each object once.
 pub(crate) fn owners_for_labels(cx: &ToolContext, ids: Vec<NodeId>) -> Vec<NodeId> {
-    let mut out: Vec<NodeId> = Vec::with_capacity(ids.len());
-    for id in ids {
-        let id = label_owner(cx, id).unwrap_or(id);
-        if !out.contains(&id) {
-            out.push(id);
-        }
+    // A label needs a connector.
+    if !cx.doc.connectors {
+        return ids;
     }
-    out
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    ids.into_iter().map(|id| label_owner(cx, id).unwrap_or(id)).filter(|id| seen.insert(*id)).collect()
 }
 
 /// A part of a connector that takes a press.
@@ -167,7 +165,12 @@ impl Handles {
         let path = node.path_data()?.to_bezpath();
         if matches!(connector.route, Route::Elbow | Route::Rounded) {
             let sharp = Route::Elbow.path_through(from, to, &stored, None).to_bezpath();
-            let corners = tidy(sharp.elements().iter().filter_map(|el| el.end_point()).collect());
+            let generated = tidy(sharp.elements().iter().filter_map(|el| el.end_point()).collect());
+            // A connector turned with both ends free keeps the route it is drawn with, which the route from its ends
+            // would not give: its legs are where they are drawn.
+            let free = connector.start.is_none() && connector.end.is_none() && stored.is_empty();
+            let turned = free && !same_line(&connector.route.path_through(from, to, &stored, connector.radius).to_bezpath(), &path);
+            let corners = if turned { drawn_corners(&path).unwrap_or(generated) } else { generated };
             let room = cx.tol(3.0 * REACH);
             let middles = corners
                 .windows(2)
@@ -283,6 +286,36 @@ fn tidy(points: Vec<Point>) -> Vec<Point> {
     out
 }
 
+/// Whether two paths have the same points in the same order.
+fn same_line(a: &BezPath, b: &BezPath) -> bool {
+    let points = |path: &BezPath| path.elements().iter().filter_map(|el| el.end_point()).collect::<Vec<_>>();
+    let (a, b) = (points(a), points(b));
+    a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| p.distance(*q) <= 1e-6)
+}
+
+/// The corners of an elbow as `path` draws it, both ends included: where its legs turn, and for a rounded corner
+/// where the two legs it joins would meet. `None` when a leg is neither level nor upright.
+fn drawn_corners(path: &BezPath) -> Option<Vec<Point>> {
+    use craft_geom::PathEl;
+    let mut corners: Vec<Point> = Vec::new();
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => corners.push(p),
+            PathEl::CurveTo(leaves, _, to) => {
+                // A rounded corner leaves the leg it ends along that leg.
+                let from = *corners.last()?;
+                let along = leaves - from;
+                corners.push(if along.x.abs() >= along.y.abs() { Point::new(to.x, from.y) } else { Point::new(from.x, to.y) });
+                corners.push(to);
+            }
+            _ => return None,
+        }
+    }
+    let corners = tidy(corners);
+    let square = corners.windows(2).all(|leg| (leg[0].x - leg[1].x).abs() <= 1e-6 || (leg[0].y - leg[1].y).abs() <= 1e-6);
+    (corners.len() >= 2 && square).then_some(corners)
+}
+
 /// The corners of an elbow after leg `i` of `corners` is moved across its length to the coordinate `to`: its `y` for
 /// a level leg, its `x` for an upright one. A leg that ends on an end of the route keeps a lead out of that end, half
 /// the leg long, and a new leg joins the lead to the moved part.
@@ -334,6 +367,8 @@ pub struct ConnectorDrag {
     began: bool,
     /// The corners of the elbow at the press, when the press is on one.
     legs: Option<Vec<Point>>,
+    /// Which leg the dragged leg is among the corners the drag has made: a lead out of an end comes before it.
+    leg_now: Option<usize>,
     /// The corner whose widget the press is on.
     turn: Option<Turn>,
     /// The waypoints while the drag runs, with the one being dragged at `index`.
@@ -347,12 +382,16 @@ pub struct ConnectorDrag {
 impl ConnectorDrag {
     /// The drag a press at `p` begins on a handle or a leg of a selected connector.
     pub fn hit(cx: &ToolContext, p: Point, mods: Mods) -> Option<Self> {
-        let (ordinal, handles, (part, index)) =
-            Handles::of(cx).into_iter().enumerate().find_map(|(ordinal, handles)| handles.part_at(cx, p).map(|found| (ordinal, handles, found)))?;
-        // The line itself takes only a press with Cmd, which adds a waypoint; a plain press on it is the tool's.
-        if part == Part::Leg && !mods.cmd {
-            return None;
-        }
+        let mut found: Vec<_> = Handles::of(cx)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(ordinal, handles)| handles.part_at(cx, p).map(|found| (ordinal, handles, found)))
+            .collect();
+        // A handle of any selected connector comes before the line of another that passes under it. The line itself
+        // takes only a press with Cmd, which adds a waypoint; a plain press on it is the tool's.
+        let on_handle = found.iter().position(|(.., (part, _))| *part != Part::Leg);
+        let at = on_handle.or_else(|| (mods.cmd && !found.is_empty()).then_some(0))?;
+        let (ordinal, handles, (part, index)) = found.swap_remove(at);
         Some(Self::press(ordinal, &handles, part, index, p, mods))
     }
 
@@ -377,6 +416,7 @@ impl ConnectorDrag {
             moved: false,
             began: false,
             legs: handles.legs.clone(),
+            leg_now: None,
             turn: match (part, &handles.legs) {
                 (Part::Corner(i), Some(corners)) => Turn::at(corners, i),
                 _ => None,
@@ -462,6 +502,12 @@ impl ConnectorDrag {
             if moved.len() > MAX_WAYPOINTS + 2 {
                 return vec![];
             }
+            let along = |q: Point| if level { q.x } else { q.y };
+            let middle = along(a.midpoint(b));
+            self.leg_now = moved.windows(2).position(|leg| {
+                let (from, until) = (along(leg[0]).min(along(leg[1])), along(leg[0]).max(along(leg[1])));
+                across(leg[0]) == to && across(leg[1]) == to && from <= middle && middle <= until
+            });
             let mut out = vec![];
             if !self.began {
                 self.began = true;
@@ -570,7 +616,12 @@ impl ConnectorDrag {
                 let ends = [(from, first.binding.map(|b| b.object)), (to, second.binding.map(|b| b.object))];
                 waypoints_reattached(cx.doc, &cx.doc.symbol_boxes(), connector.route, ends, &corners[1..corners.len() - 1], last)
             }
-            _ => self.waypoints.clone(),
+            // A level elbow has no corners to keep: the way is found as for a new connector.
+            Some(_) => {
+                let objects = [first.binding.map(|b| b.object), second.binding.map(|b| b.object)];
+                waypoints_around(cx.doc, &cx.doc.symbol_boxes(), connector.route, from, to, objects)
+            }
+            None => self.waypoints.clone(),
         };
         let path = connector.route.path_through(from, to, &waypoints, connector.radius).to_bezpath();
         let mut overlays = vec![Overlay::Path { path, color: cx.smart_guide_color, width: 1.0, dashed: false }];
@@ -638,6 +689,8 @@ pub fn nudge(cx: &ToolContext, key: u64, direction: Vec2, larger: bool, mods: Mo
     }
     let focus = match (drag.part, &drag.legs) {
         (Part::Middle(i), None) => Some(sibling(key, Part::Waypoint(i))),
+        // A leg that got a lead out of an end is further along the route than it was.
+        (Part::Middle(_), Some(_)) => drag.leg_now.map(|leg| sibling(key, Part::Middle(leg))),
         _ => None,
     };
     actions.extend(drag.finish());
@@ -875,6 +928,77 @@ mod tests {
         assert_eq!(radius(nudge(&ctx, key, Vec2::new(-1.0, 0.0), false, Mods::default())), None, "a sharp corner has no radius to lose");
         let wider = radius(nudge(&ctx, key, Vec2::new(1.0, 0.0), true, Mods::default())).unwrap();
         assert!(wider > 0.0 && wider < shown, "one step up from sharp, not from where the widget stands: {wider} and {shown}");
+    }
+
+    /// An elbow with two free ends that was turned a quarter is drawn upright first, where the route from its ends
+    /// would start level: its leg handles are on the legs it is drawn with.
+    #[test]
+    fn a_turned_elbow_with_free_ends_has_its_handles_on_the_legs_it_is_drawn_with() {
+        let drawn = [(100.0, 100.0), (100.0, 200.0), (300.0, 200.0), (300.0, 300.0)].map(Point::from);
+        for route in [Route::Elbow, Route::Rounded] {
+            let mut doc = Document::new(600.0, 400.0);
+            let layer = doc.layers[0].id;
+            let (from, to) = (Attachment::free(drawn[0]), Attachment::free(drawn[3]));
+            // The line through those corners, kept without waypoints as a turned connector keeps its line.
+            let line = route.path_through(from, to, &drawn[1..3], None);
+            let mut node = Node::path(doc.alloc_id(), line, Appearance::default_art());
+            node.extras_mut().connector = Some(Connector { route, start: None, end: None, keep_copied_route: false, radius: None });
+            let id = doc.insert(Some(layer), usize::MAX, node).unwrap();
+            doc.connectors = true;
+            let mut selection = Selection::default();
+            selection.set([id]);
+            let paint = paint();
+            let ctx = cx(&doc, &selection, &paint);
+            let handles = &Handles::of(&ctx)[0];
+            let legs = handles.legs.as_ref().unwrap();
+            assert_eq!(legs.len(), drawn.len(), "{route:?}: {legs:?}");
+            assert!(legs.iter().zip(&drawn).all(|(leg, corner)| leg.distance(*corner) < 1e-6), "{route:?}: {legs:?}");
+            let on_line =
+                |p: Point| drawn.windows(2).any(|leg| (p - leg[0]).cross(leg[1] - leg[0]).abs() < 1e-6 && (p - leg[0]).dot(p - leg[1]) <= 0.0);
+            assert!(handles.middles.iter().all(|&(_, middle)| on_line(middle)), "{route:?}: {:?}", handles.middles);
+        }
+    }
+
+    /// A press on a handle of one selected connector takes it where the line of another, selected before it, passes
+    /// under the handle.
+    #[test]
+    fn a_handle_is_pressed_through_the_line_of_another_selected_connector() {
+        let mut doc = Document::new(600.0, 400.0);
+        let layer = doc.layers[0].id;
+        let mut wire = |from: (f64, f64), to: (f64, f64)| {
+            let line = Route::Straight.path_between(Attachment::free(from.into()), Attachment::free(to.into()));
+            let mut node = Node::path(doc.alloc_id(), line, Appearance::default_art());
+            node.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: None, keep_copied_route: false, radius: None });
+            doc.insert(Some(layer), usize::MAX, node).unwrap()
+        };
+        let (level, upright) = (wire((0.0, 50.0), (300.0, 50.0)), wire((100.0, 50.0), (100.0, 150.0)));
+        doc.connectors = true;
+        let mut selection = Selection::default();
+        selection.set([level, upright]);
+        let paint = paint();
+        let ctx = cx(&doc, &selection, &paint);
+        let drag = ConnectorDrag::hit(&ctx, Point::new(100.0, 50.0), Mods::default()).expect("the end under the pointer");
+        assert_eq!((drag.id, drag.part), (upright, Part::End(false)));
+    }
+
+    /// An arrow key pressed again on an elbow's leg moves the same leg again: the first press gave it a lead out of
+    /// the end, which is not what the keyboard holds.
+    #[test]
+    fn a_second_arrow_key_moves_the_leg_the_first_one_moved() {
+        let (mut doc, selection, id, _) = joined();
+        let paint = paint();
+        let down = Vec2::new(0.0, 1.0);
+        let lowest = |list: &[[f64; 2]]| list.iter().map(|w| w[1]).fold(f64::MIN, f64::max);
+        let first = nudge(&cx(&doc, &selection, &paint), part_key(0, Part::Middle(0)), down, false, Mods::default());
+        let once = waypoints(&first.actions[1]);
+        doc.node_mut(id).unwrap().extras_mut().connector_waypoints = once.iter().map(|w| Point::new(w[0], w[1])).collect();
+        let held = first.focus.expect("the keyboard stays on the leg");
+        let second = nudge(&cx(&doc, &selection, &paint), held, down, false, Mods::default());
+        let twice = waypoints(&second.actions[1]);
+        assert_eq!(twice.len(), once.len(), "no new lead: {once:?} then {twice:?}");
+        assert!(lowest(&twice) > lowest(&once), "the leg goes further down: {once:?} then {twice:?}");
+        let top = |list: &[[f64; 2]]| list.iter().map(|w| w[1]).fold(f64::MAX, f64::min);
+        assert_eq!(top(&twice), top(&once), "the leads stay");
     }
 
     #[test]

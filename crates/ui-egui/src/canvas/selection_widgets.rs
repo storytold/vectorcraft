@@ -854,7 +854,7 @@ pub(super) fn handle_key(app: &mut VectorcraftApp, view: &CanvasView, index: u64
         if key == HandleKey::Delete
             && let Err(e) = app.run("edit.clear", serde_json::json!({}))
         {
-            app.ui.status = e;
+            app.status(e);
         }
         return;
     };
@@ -889,7 +889,7 @@ pub(super) fn next_route(app: &mut VectorcraftApp, id: vectorcraft_doc::NodeId) 
     let Some(route) = app.session.active().and_then(|st| st.doc.node(id)).and_then(|node| node.extras().connector).map(|c| c.route) else { return };
     let next = ORDER[(ORDER.iter().position(|r| *r == route).map_or(0, |i| i + 1)) % ORDER.len()];
     if let Err(e) = app.run("connector.set", serde_json::json!({"id": id, "route": next})) {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 

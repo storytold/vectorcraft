@@ -40,6 +40,7 @@ routes and the arrowhead are in its options.
 
 With **Route Around Shapes** on (the default), a new elbow or rounded elbow that would cross a shape is drawn
 around the two shapes it joins and the visible shapes in its way, and the preview shows that way while you drag.
+The 32 shapes nearest its ends are looked at, so a route through a crowded drawing can still cross one further off.
 The way around is found once, when the connector is drawn. After that its corners are the connector's own: they
 stay when the shapes move, so a connector whose shapes move may cross other art until you adjust it. Straight and
 curved routes are never taken around.
@@ -47,7 +48,7 @@ curved routes are never taken around.
 ## Tool options
 
 The Control bar, and the Properties panel's **Smart Connector Tool** section while the tool is active, set the
-route, the arrowhead, Attach to Whole Shapes and Route Around Shapes.
+route, the arrowhead, Large Arrowhead, Attach to Whole Shapes and Route Around Shapes.
 
 A new connector follows the connector selected last, which is the one you just drew or the last of those you
 selected with another tool before drawing:
@@ -56,8 +57,10 @@ selected with another tool before drawing:
 - The new connector takes its stroke (color, weight, dashes and both arrowheads) and its corner radius.
 - A route or arrowhead option you set after that stays, until you select another connector or change the followed
   one.
-- The connector is still followed once nothing is selected. When it has been deleted and no connector is selected,
-  a new connector has the tool's options and the current stroke.
+- The connector is still followed once nothing is selected, for as long as the tool stays chosen. Choosing another
+  tool or another document forgets it: back in the tool, a connector is followed again once one is selected or
+  drawn. When the followed connector has been deleted and no connector is selected, a new connector has the tool's
+  options and the current stroke.
 
 ## Editing a connector
 
@@ -79,13 +82,15 @@ Direct Selection and Smart Connector tools. Each drag is one undo step and Esc c
 More ways to edit:
 
 - **Next route:** double-click a dot.
-- **Add or remove a waypoint:** press with Cmd (Ctrl) on the line or on a waypoint, without moving.
+- **Add or remove a waypoint** of a straight or curved route: press with Cmd (Ctrl) on the line or on a waypoint,
+  without moving. An elbow has no waypoints to add this way: drag its legs.
 - **Move the whole connector:** press elsewhere on the line and drag, when its ends are free.
 - **Re-attaching an elbow's end** keeps its corners except the one to three nearest that end, which are found again
   around the shapes in the way.
 
-With a connector selected, the Contextual Task Bar and the Properties panel's **Smart Connector** section change
-its route, corner radius, arrowheads, weight, dashes and color. Every other stroke setting is in the Stroke panel.
+With a connector selected, the Contextual Task Bar changes its route, corner radius, arrowheads, weight, dashes and
+color. The Properties panel's **Smart Connector** section changes its route, corner radius and the port of each end,
+and switches its arrowheads and dashes. Weight, color and every other stroke setting are in the Stroke panel.
 
 ### By keyboard
 
@@ -119,7 +124,8 @@ connector has one label; double-clicking a connector that has one selects it.
 - A duplicated or pasted connector is still a connector. It is attached to the copies of the objects it joined
   that were copied with it, and free at an end whose object was not.
 - Waypoints stay where they are when one attached object moves, and go along when both move alike.
-- A new connector's arrowheads are drawn at 200% with their tips on its ends, so they touch the shapes.
+- With **Large Arrowhead** on in the tool's options (off by default), a new connector's arrowheads are drawn at 200%
+  with their tips on its ends, so they touch the shapes. Without it they are as the Stroke panel draws them.
 
 ## Limits
 

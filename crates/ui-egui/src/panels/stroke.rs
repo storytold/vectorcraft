@@ -897,8 +897,9 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The start and the end arrowhead of `st`, each a list of the heads drawn as the canvas draws them; a pick sets
 /// that head on the selection's stroke, with its tip on the end point where `tip` is set (a smart connector's
 /// head touches the shape its end is attached to). Returns whether either was used. The Stroke panel and a smart connector's
-/// Contextual Task Bar show them.
-pub(crate) fn arrow_selects(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, tip: bool) -> bool {
+/// Contextual Task Bar show them. A head that `mixed` marks (the start, the end) differs among the selected objects
+/// and is shown as mixed.
+pub(crate) fn arrow_selects(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, tip: bool, mixed: [bool; 2]) -> bool {
     let mut updated = false;
     let entries: Vec<Entry<Option<Arrowhead>>> = std::iter::once(None)
         .chain(Arrowhead::ALL.iter().cloned().map(Some))
@@ -914,7 +915,8 @@ pub(crate) fn arrow_selects(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&S
     ];
     for (head, start, label, key) in &heads {
         let (start, key) = (*start, *key);
-        let select = Select::new(*label, Bind::given(head.clone()), &entries)
+        let shown = if mixed[usize::from(!start)] { Mixed::Mixed } else { Mixed::Same(head.clone()) };
+        let select = Select::new(*label, Bind::given(shown), &entries)
             .picture(move |a, cx, rect| arrow_thumb(cx, rect, a.as_ref(), start))
             .picture_only()
             .picture_aspect(ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1))
@@ -956,7 +958,7 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
     Field::new(tl!("Arrowheads")).show(ui, |ui, _| {
         // The two heads share the width the Swap button leaves, on one line.
         Grid::new(&ARROWHEAD_COLUMNS).sizing(Sizing::FillWidth).show(ui, |ui, _| {
-            updated |= arrow_selects(app, ui, st, false);
+            updated |= arrow_selects(app, ui, st, false, [false; 2]);
             let swap = IconButton::new(IconId::new("arrow-left-right")).label(tl!("Swap start and end arrowheads")).enabled(st.is_some()).show(ui);
             if swap.clicked() {
                 super::run_or_report(app, "stroke.setAdvanced", json!({"swapArrows": true}));

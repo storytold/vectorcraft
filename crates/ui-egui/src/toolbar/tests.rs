@@ -689,6 +689,24 @@ fn app_with_connector() -> (VectorcraftApp, u64, u64) {
     (app, left, wire)
 }
 
+/// The connector switches show what the selected connectors' strokes have, and a mixed state where they differ.
+#[test]
+fn the_connector_switches_are_mixed_when_the_selected_connectors_differ() {
+    let (mut app, _, wire) = app_with_connector();
+    let other = app.run("connector.create", json!({"start": [100, 300], "end": [300, 350]})).unwrap()["id"].as_u64().unwrap();
+    app.run("stroke.set", json!({"dash": [6, 4]})).unwrap();
+    let dashed = |app: &VectorcraftApp, ids: &[u64]| {
+        let ids: Vec<_> = ids.iter().map(|id| vectorcraft_doc::NodeId(*id)).collect();
+        super::connectors_share(app.session.active().unwrap(), app.session.shown_stroke().as_ref(), &ids, |stroke| stroke.dash.is_some())
+    };
+    app.run("select.set", json!({"ids": [wire, other]})).unwrap();
+    assert_eq!(dashed(&app, &[wire, other]), Mixed::Mixed);
+    app.run("select.set", json!({"ids": [other]})).unwrap();
+    assert_eq!(dashed(&app, &[other]), Mixed::Same(true));
+    app.run("select.set", json!({"ids": [wire]})).unwrap();
+    assert_eq!(dashed(&app, &[wire]), Mixed::Same(false));
+}
+
 /// With only connectors selected the Contextual Task Bar has the connector's controls and its stroke's colour, and
 /// none of a path's actions; with a shape selected too it is the bar of any objects.
 #[test]

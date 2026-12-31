@@ -347,6 +347,8 @@ pub const MAX_WAYPOINTS: usize = 64;
 pub fn usable_waypoints(mut points: Vec<Point>) -> Vec<Point> {
     points.retain(|p| p.is_finite());
     points.truncate(MAX_WAYPOINTS);
+    // A long list from a file is not kept behind the few points that are.
+    points.shrink_to_fit();
     points
 }
 
@@ -381,6 +383,10 @@ impl Route {
             // An end that has moved past a waypoint would run out to it and straight back: the route turns where
             // it meets its own next leg instead. The waypoint stays, for when the end moves back.
             corners = around::without_spikes(corners);
+        }
+        if corners.len() < 2 {
+            // Ends that meet still have a path with both of them, or the route would be no connector's path.
+            corners = vec![from.at, to.at];
         }
         let radius = if self == Self::Rounded { radius.filter(|r| r.is_finite()).unwrap_or(sides::CORNER_RADIUS).max(0.0) } else { 0.0 };
         for (i, &corner) in corners.iter().enumerate().skip(1) {
@@ -800,7 +806,10 @@ fn side_cost(a: Attachment, b: Attachment) -> f64 {
         (None, None) => 0.0,
     };
     let behind = |heading: Option<Heading>, toward: Vec2| heading.is_some_and(|h| h.vec().dot(toward) < 0.0);
-    let turned_away = f64::from(u8::from(behind(ha, between))) + f64::from(u8::from(behind(hb, -between)));
+    // Judged from the ports themselves: the leads of two close shapes pass each other, which would turn the facing
+    // sides away from each other.
+    let apart = b.at - a.at;
+    let turned_away = f64::from(u8::from(behind(ha, apart))) + f64::from(u8::from(behind(hb, -apart)));
     between.x.abs() + between.y.abs() + BEND_COST * bends + 4.0 * BEND_COST * turned_away
 }
 

@@ -88,6 +88,8 @@ impl Rewire {
             [_, corners @ .., _] if !corners.is_empty() => {
                 waypoints_reattached(cx.doc, &cx.doc.symbol_boxes(), connector.route, ends, corners, self.end)
             }
+            // A level elbow has no corners to keep: the way is found as for a new connector.
+            [_, _] => waypoints_around(cx.doc, &cx.doc.symbol_boxes(), connector.route, ends[0].0, ends[1].0, ends.map(|(_, object)| object)),
             _ => stored.clone(),
         };
         (waypoints, connector.radius)
@@ -189,6 +191,8 @@ pub(crate) struct ConnectorTool {
     cursor: Option<End>,
     route: Route,
     arrow: bool,
+    /// A new connector's arrowheads are drawn at twice the size, with their tips on its ends.
+    large_arrow: bool,
     rewire: Option<Rewire>,
     snap: Snap,
     /// A new elbow takes the plain route, not the way around the shapes in it.
@@ -210,6 +214,7 @@ impl Default for ConnectorTool {
             cursor: None,
             route: Route::Straight,
             arrow: false,
+            large_arrow: false,
             rewire: None,
             snap: Snap::default(),
             direct: false,
@@ -261,6 +266,9 @@ impl Snap {
     /// Close to a quarter of the segment, the place is that quarter.
     fn outline_at(&self, cx: &ToolContext, at: Point) -> Option<(End, PathSeg)> {
         let reach = cx.tol(8.0);
+        let hit = HitOptions { scope: cx.isolation, outline: cx.outline, skip_guides: true, ..HitOptions::default() };
+        // The shapes in one container share its masks, prepared once.
+        let mut masks = HashMap::new();
         let mut best: Option<(f64, NodeId, usize, PathSeg, f64)> = None;
         for &(object, bounds) in self.targets.iter().flat_map(|targets| &targets.objects) {
             if !bounds.inflate(reach, reach).contains(at) {
@@ -272,7 +280,11 @@ impl Snap {
             for (segment, piece) in path.to_bezpath().segments().enumerate() {
                 let near = piece.nearest(at, 1e-3);
                 if near.distance_sq <= reach * reach && best.is_none_or(|(least, ..)| near.distance_sq < least) {
-                    best = Some((near.distance_sq, object, segment, piece, near.t));
+                    // A nearer edge that a mask hides does not take the place of one that shows.
+                    let key = masks_key(cx.doc, object, hit);
+                    if masks.entry(key).or_insert_with(|| masks_around(cx.doc, object, hit)).contains_inclusive(piece.eval(near.t)) {
+                        best = Some((near.distance_sq, object, segment, piece, near.t));
+                    }
                 }
             }
         }
@@ -393,7 +405,7 @@ impl Tool for ConnectorTool {
     }
 
     fn options(&self) -> Value {
-        json!({"route":self.route,"arrow":self.arrow,"float":self.snap.float,"around":!self.direct})
+        json!({"route":self.route,"arrow":self.arrow,"largeArrow":self.large_arrow,"float":self.snap.float,"around":!self.direct})
     }
 
     fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
@@ -402,6 +414,8 @@ impl Tool for ConnectorTool {
             ("route", _) => Err("Route must be straight, curved, elbow, or rounded".into()),
             ("arrow", Value::Bool(_)) => Ok(()),
             ("arrow", _) => Err("Arrow must be on or off".into()),
+            ("largeArrow", Value::Bool(_)) => Ok(()),
+            ("largeArrow", _) => Err("Large Arrowhead must be on or off".into()),
             ("float", Value::Bool(_)) => Ok(()),
             ("float", _) => Err("Attach to Whole Shapes must be on or off".into()),
             ("around", Value::Bool(_)) => Ok(()),
@@ -422,6 +436,11 @@ impl Tool for ConnectorTool {
                 if let Some(arrow) = value.as_bool() {
                     self.arrow = arrow;
                     self.chosen[1] = true;
+                }
+            }
+            "largeArrow" => {
+                if let Some(large) = value.as_bool() {
+                    self.large_arrow = large;
                 }
             }
             "float" => {
@@ -484,6 +503,9 @@ impl Tool for ConnectorTool {
                     None => {
                         let mut params =
                             json!({"start":start.params(),"end":end.params(),"route":self.route,"arrow":self.arrow,"around":!self.direct});
+                        if self.large_arrow {
+                            params["largeArrow"] = json!(true);
+                        }
                         // A remembered connector that is gone leaves the new one with the default look.
                         if let Some(like) = self.like.filter(|&id| cx.doc.node(id).is_some_and(|node| node.extras().connector.is_some())) {
                             params["like"] = json!(like);
@@ -951,7 +973,11 @@ mod tests {
         // Zoomed out, all the ports are in reach. The center, the top and the bottom are in the hole.
         let ctx = ToolContext { zoom: 0.05, ..cx(&doc, &selection, &paint) };
         let near_center = hole - Vec2::new(5.0, 0.0);
-        assert_eq!(ConnectorTool::default().snap.at(&ctx, near_center).binding, Some(Binding { object: art, port: Port::Left }));
+        // The middle of the left side shows: the end is there, held as the place on the outline the pointer is nearest.
+        let (left, _) = Binding { object: art, port: Port::Left }.resolve(&doc, &doc.symbol_boxes()).unwrap();
+        let end = ConnectorTool::default().snap.at(&ctx, near_center);
+        assert_eq!(end.binding.map(|binding| binding.object), Some(art));
+        assert!(end.at.distance(left) < 1e-6, "{:?} and {left:?}", end.at);
     }
 
     #[test]

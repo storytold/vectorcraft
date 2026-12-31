@@ -2370,6 +2370,8 @@ pub(super) fn reverse_subpaths(n: &mut Node, flip: &[bool]) {
     {
         if let Some(connector) = &mut extras.connector {
             std::mem::swap(&mut connector.start, &mut connector.end);
+            // The waypoints run from the start to the end, as the path does.
+            extras.connector_waypoints.reverse();
         }
         if let Some(delta) = &mut extras.port_segment_delta {
             *delta = -*delta;
@@ -2418,13 +2420,35 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut turned = Vec::new();
+    // An elbow that turns keeps its corners, which its waypoints would not give from the other end. They are read
+    // before any path turns.
+    let corners: Vec<(NodeId, Vec<Point>)> = {
+        let boxes = d.symbol_boxes();
+        let turns = |n: &Node| n.path_data().map(flip_of).is_some_and(|flip| flip.first() == Some(&true));
+        let kept = |id: &NodeId| d.node(*id).filter(|n| turns(n)).and_then(|n| super::connector::corners_to_keep(&d, &boxes, n)).map(|c| (*id, c));
+        if d.connectors { ids.iter().filter_map(kept).collect() } else { Vec::new() }
+    };
     for id in &ids {
         // A path that keeps its direction keeps its live shape too.
         let Some(flip) = d.node(*id).and_then(Node::path_data).map(flip_of).filter(|f| f.contains(&true)) else { continue };
         if let Some(n) = d.node_mut(*id) {
+            if let Some((_, corners)) = corners.iter().find(|(connector, _)| connector == id) {
+                n.extras_mut().connector_waypoints.clone_from(corners);
+            }
             reverse_subpaths(n, &flip);
         }
         turned.push((*id, flip));
+    }
+    // A label keeps its place on a connector that now runs the other way.
+    let reversed = |id: NodeId| turned.iter().any(|(turned, flip)| *turned == id && flip.first() == Some(&true));
+    let mut labels = Vec::new();
+    if d.connectors {
+        d.walk(|n| labels.extend(n.extras().connector_label.filter(|label| reversed(label.connector)).map(|_| n.id)));
+    }
+    for id in labels {
+        if let Some(label) = d.node_mut(id).and_then(Node::extras_if_any).and_then(|extras| extras.connector_label.as_mut()) {
+            label.at = 1.0 - label.at;
+        }
     }
     if !turned.is_empty() {
         s.edit("Reverse Path Direction", |doc, sel| {
