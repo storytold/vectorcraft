@@ -304,6 +304,75 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
     assert_eq!(warned(&mut document(&[400, 10]), limit), 1, "the other one takes the limit");
 }
 
+/// Pattern tiles are distorted after all the layers. A Repeater beside the artboard, above the art that paints with
+/// the pattern, takes the limit from the one in the tile, so the file holds an incomplete tile and says so.
+#[test]
+fn an_export_warns_of_a_pattern_tile_that_art_beside_the_artboard_leaves_incomplete() {
+    use vectorcraft_doc::live::with_max_generated;
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    // A square on the artboard, painted with the pattern or not, under a Repeater beside the artboard or none.
+    let document = |tiled: bool, beside: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let made = s.execute("shape.rectangle", &json!({"x": 60, "y": 10, "width": 80, "height": 80})).unwrap();
+        let square = NodeId(made["id"].as_u64().unwrap());
+        let [in_tile, off_page] = [10, 400].map(|x| {
+            let [boundary, art] = [50, 10].map(|side| {
+                let made = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": side, "height": side})).unwrap();
+                made["id"].as_u64().unwrap()
+            });
+            s.execute("effect.apply", &json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 20}})).unwrap();
+            let made = s.execute("object.repeater.make", &json!({"ids": [boundary, art], "boundary": boundary, "distorted": true})).unwrap();
+            NodeId(made["id"].as_u64().unwrap())
+        });
+        s.edit("Set Up", |d, _| {
+            let tile = d.remove(in_tile)?;
+            d.patterns.push(PatternDef::new("Tile", vec![tile]));
+            if !beside {
+                d.remove(off_page)?;
+            }
+            let paint = if tiled { pattern_paint("Tile") } else { Paint::solid(Color::BLACK) };
+            d.node_mut(square).unwrap().appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+            Ok(())
+        })
+        .unwrap();
+        s
+    };
+    let warned = |s: &mut Session, (command, params): (&str, &Value), limit: usize| {
+        let out = with_max_generated(limit, || s.execute(command, params).unwrap());
+        let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+        warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count()
+    };
+    let (mut alone, mut both, mut plain) = (document(true, false), document(true, true), document(false, true));
+    let emf = json!({"format": "emf"});
+    let limit = (1..1000).find(|limit| warned(&mut alone, ("document.export", &emf), *limit) == 0).expect("a limit that one Repeater fits in");
+    let mut got = vec![];
+    // An SVG of a chosen artboard is made from the art over it alone, so nothing takes the limit from its tile.
+    for (command, params, taken) in [
+        ("document.export", emf, 1),
+        ("document.export", json!({"format": "eps", "useArtboards": true}), 1),
+        ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false, "thumbnails": false}), 1),
+        ("file.print", json!({"format": "pdf"}), 1),
+        ("document.export", json!({"format": "svg", "artboard": 0}), 0),
+    ] {
+        let export = (command, &params);
+        let counts = [
+            warned(&mut alone, export, 0),
+            warned(&mut alone, export, limit),
+            warned(&mut both, export, limit),
+            warned(&mut both, export, 2 * limit),
+            warned(&mut plain, export, 0),
+        ];
+        // The tile past the limit, the tile alone, after the Repeater, with room for both, and no tile in the file.
+        if counts != [1, 0, taken, 0, 0] {
+            got.push(format!("{command} {params}: {counts:?}"));
+        }
+    }
+    assert!(got.is_empty(), "{got:#?}");
+}
+
 #[test]
 fn pdf_warns_of_an_incomplete_effect_when_only_raster_padding_reaches_the_artboard() {
     use vectorcraft_doc::{Effect, setup::Background};

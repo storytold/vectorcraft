@@ -1061,7 +1061,8 @@ fn is_plain_container(n: &Node) -> bool {
 /// ([`vectorcraft_render::effects::incomplete_bakes`]) can be in the art over `regions` that `held` lets the
 /// file hold, including sources whose raster padding reaches a region. It is when baking that art alone
 /// leaves one incomplete, or when baking it with the other art before it does and that other art alone leaves
-/// none, because the two share a limit. Art baked after it takes nothing from it.
+/// none, because the two share a limit. Art baked after it takes nothing from it, except from the pattern tiles
+/// it paints with, which are baked after all the layers.
 /// Template layers are excluded. An empty region list checks the whole document.
 pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
@@ -1082,13 +1083,34 @@ pub(super) fn loses_effect_in(doc: &Document, shown: &Document, held: HeldArt) -
     // Each document baked has only the art to check, so all of it is baked.
     let written = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: held.masks, tiles: held.tiles };
     let incomplete = |d: &Document| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
-    let shows = incomplete(shown) || {
+    let after_other_art = || {
         let ids = ids_with_masks(shown);
         let baked = cut_to_layers(doc, through_last(&doc.layers, &ids));
         incomplete(&baked) && !incomplete(&cut_to_layers(&baked, objects_besides(&baked.layers, &ids)))
     };
+    let shows = incomplete(shown) || after_other_art() || held.tiles && shows_incomplete_tile(doc, shown, held);
     restore_uncut_strokes(count);
     shows
+}
+
+/// Whether the art `shown` of `doc` paints with a pattern whose tile is left incomplete when a file that holds what
+/// `held` says is baked. All the layers take from the limits before the tiles, also those outside the file's area.
+fn shows_incomplete_tile(doc: &Document, shown: &Document, held: HeldArt) -> bool {
+    use vectorcraft_render::effects::{WrittenLayers, drawn_patterns, patterns_left_incomplete};
+
+    let painted = drawn_patterns(shown, held.masks);
+    if painted.is_empty() {
+        return false;
+    }
+    let written = WrittenLayers {
+        hidden: held.hidden != HiddenArtwork::Omitted,
+        non_printing: held.non_printing,
+        hidden_objects: held.hidden == HiddenArtwork::Included,
+        masks: held.masks,
+        tiles: true,
+    };
+    let left = vectorcraft_render::without_rasterize_band_fallbacks(|| patterns_left_incomplete(doc, written));
+    !painted.is_disjoint(&left)
 }
 
 /// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only
