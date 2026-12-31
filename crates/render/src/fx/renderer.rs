@@ -969,7 +969,7 @@ impl Renderer {
         }
     }
 
-    /// Draw type, an image or a symbol instance `a` with its Rasterize image in the places that the Transform
+    /// Draw `a`, an object that [`stages_art`] finds, with its Rasterize image in the places that the Transform
     /// effects after it put it in. `false`, with nothing drawn, when no Transform effect places an image
     /// of `a` ([`rasterize_stage`]), and for any other object. With `cache`, `a` is held in its document.
     fn draw_staged_object(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) -> bool {
@@ -986,7 +986,7 @@ impl Renderer {
         true
     }
 
-    /// Draw `stage`, type, an image or a symbol instance that a Rasterize image is made of, in one of the places of that
+    /// Draw `stage`, an object that a Rasterize image is made of the art of ([`stages_art`]), in one of the places of that
     /// image ([`Self::draw_staged`]): its art with its raster effects, or the images that earlier
     /// Transform effects place in it with the raster effects around them
     /// ([`effects::placed_image_group`]). With `kept`, `stage` is kept across frames.

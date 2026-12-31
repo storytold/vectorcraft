@@ -1179,9 +1179,12 @@ impl Studio {
         letters.check_format(ext)?;
         let request = if ext == "png" {
             let name = file_asks::filter_name(crate::i18n::current(), "PNG Image");
-            PickRequest::save("font proof").file_name("font-proof.png").filter(name, &["png"])
+            PickRequest::save("font proof").file_name("font-proof.png").suggested_extension("png").filter(name, &["png"])
         } else if ext == "pdf" {
-            PickRequest::save("font specimen").file_name(format!("{}-specimen.pdf", self.family.trim())).filter("PDF", &["pdf"])
+            PickRequest::save("font specimen")
+                .file_name(format!("{}-specimen.pdf", self.family.trim()))
+                .suggested_extension("pdf")
+                .filter("PDF", &["pdf"])
         } else if ext == "csv" {
             spacing_csv_request()
         } else if ext == "web" {
@@ -1194,7 +1197,7 @@ impl Studio {
         } else {
             let style = self.features.style.label().replace(' ', "");
             let name = file_asks::filter_name(crate::i18n::current(), "Font");
-            PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter(name, &[ext])
+            PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).suggested_extension(ext).filter(name, &[ext])
         };
         clear_panel_error(app);
         let command = if ext == "pdf" { SPECIMEN_COMMAND } else { "document.exportFont" };
@@ -2068,7 +2071,12 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
 fn show_set_coverage(ui: &mut egui::Ui, glyphs: &[(char, usize)], custom: &std::collections::BTreeMap<String, String>, lang: crate::i18n::Lang) {
     section(ui, crate::i18n::tr(lang, "Character set coverage"), |ui| {
         for row in character_set_coverage(glyphs, custom) {
-            let name = if row.custom { row.name.as_str() } else { crate::i18n::tr(lang, &row.name) };
+            // The mark tells a custom set from a built-in one with its name.
+            let name = if row.custom {
+                crate::i18n::tr(lang, "{name} (custom)").replace("{name}", &row.name)
+            } else {
+                crate::i18n::tr(lang, &row.name).to_owned()
+            };
             let mapped = crate::i18n::tr(lang, "{mapped} of {total} mapped, {missing} missing")
                 .replace("{mapped}", &row.mapped.to_string())
                 .replace("{total}", &row.total.to_string())
@@ -3131,6 +3139,21 @@ mod tests {
         Ok(())
     }
 
+    /// A name typed without an extension gets the one of the chosen export, so each save dialog names it.
+    #[test]
+    fn each_font_export_suggests_its_extension() -> Result<(), String> {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut studio = family_drawing_named(&mut app, "Proof", "regular")?;
+        studio.sample = "A".into();
+        let picker = crate::tests::picks::scripted(&mut app);
+        for (action, extension) in [("png", "png"), ("pdf", "pdf"), ("web", "zip"), ("ttf", "ttf"), ("otf", "otf")] {
+            studio.perform_action(&mut app, action);
+            assert!(studio.error.is_empty(), "{action}: {}", studio.error);
+            assert_eq!(picker.requests().last().and_then(|r| r.suggested_extension.clone()).as_deref(), Some(extension), "{action}");
+        }
+        Ok(())
+    }
+
     /// PDF Specimen refuses a sample over its limits before it asks for a file, a single line over 80 characters
     /// included, and asks for a file for a sample at the limits.
     #[test]
@@ -3939,7 +3962,7 @@ mod tests {
         assert!(panel.shows("Click Save Settings to keep custom character sets with the document."));
         open_section(&mut panel, "Character set coverage");
         assert!(panel.shows("Digits: 1 of 10 mapped, 9 missing"));
-        assert!(panel.shows("Mine: 0 of 3 mapped, 3 missing"));
+        assert!(panel.shows("Mine (custom): 0 of 3 mapped, 3 missing"));
         edit(&mut panel, remove_character_set);
         {
             let app = panel.app();

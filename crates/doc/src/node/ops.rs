@@ -450,6 +450,19 @@ impl Node {
         matches!(self.kind, NodeKind::RulerGuide { .. } | NodeKind::Path { guide: true, .. })
     }
 
+    /// Whether this object is a guide, or holds shown objects (a group, a compound path, a live object)
+    /// that are all guides or hold only guides. The boundary of a Repeater does not count. The clipping
+    /// path of a clip group does, shown or not.
+    pub fn holds_only_guides(&self) -> bool {
+        if self.is_guide() {
+            return true;
+        }
+        let (boundary, clip) = (self.repeater_boundary(), self.clipping_path_index());
+        let counts = |i: usize, c: &Node| (c.visible || Some(i) == clip) && Some(c.id) != boundary;
+        let mut held = self.children().into_iter().flatten().enumerate().filter(|(i, c)| counts(*i, c)).map(|(_, c)| c).peekable();
+        held.peek().is_some() && held.all(|c| c.holds_only_guides())
+    }
+
     /// This object without the paths made into guides among the members of its groups, layers,
     /// Intertwine groups and compound paths, at any depth, for measuring the art around them while
     /// Lock Guides or Hide Guides leaves them out (#8538). The clipping path of a clip group or

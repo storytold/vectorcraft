@@ -1601,6 +1601,30 @@ fn removing_every_symbol_item_releases_the_mask_of_a_clipping_instance() {
     assert_eq!(undo_steps(&s), steps + 1);
 }
 
+/// A style, a brush and a new symbol for an instance leave art on a locked artboard as it is.
+#[test]
+fn resources_are_not_applied_to_art_on_a_locked_artboard() {
+    let (mut s, a) = doc();
+    log(
+        &mut s,
+        "var d = app.activeDocument, one = d.symbols.add(d.pageItems[0]); one.name = 'one'; one.duplicate().name = 'two'; d.symbolItems.add(one);",
+    );
+    s.execute("graphicStyle.new", &json!({"name": "Style", "id": a.0})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let (before, steps) = (s.active().unwrap().doc.clone(), undo_steps(&s));
+    for call in [
+        "d.graphicStyles.getByName('Style').applyTo(d.pathItems[0]);",
+        "d.graphicStyles.getByName('Style').mergeTo(d.pathItems[0]);",
+        "d.brushes[0].applyTo(d.pathItems[0]);",
+        "d.symbolItems[0].symbol = d.symbols.getByName('two');",
+    ] {
+        let e = failure(&mut s, &format!("var d = app.activeDocument; {call}"));
+        assert!(e.contains("it is on a locked artboard"), "{call}: {e}");
+        assert_eq!(s.active().unwrap().doc, before, "{call}");
+        assert_eq!(undo_steps(&s), steps, "{call}");
+    }
+}
+
 #[test]
 fn brushes_apply_to_paths_only_and_once() {
     let (mut s, a) = doc();
