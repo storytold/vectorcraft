@@ -488,6 +488,9 @@ const MAX_FLATTEN_SEGMENTS: usize = 4 * MAX_POINTS;
 const SYMBOLS_LEFT_OUT: &str = "symbols placed inside symbols hold too many objects for DXF: the instances past that were left out";
 /// The warning for symbol instances past [`MAX_NEST`].
 pub(crate) const NESTED: &str = "symbols nested more than 8 deep in symbols and brush art are left out";
+/// The warning for brush art past [`MAX_NEST`] that [`DEEP_BRUSH_WORK`] ends the check of.
+pub(crate) const NESTED_UNCHECKED: &str =
+    "symbols nested more than 8 deep in brush art may have been left out: the brush art is too large to check in full";
 
 /// The most objects, anchors and bytes of type an export makes of brush art past [`MAX_NEST`] to find
 /// the symbols in it.
@@ -1387,44 +1390,42 @@ impl<'a> Scene<'a> {
     }
 
     /// Warn when the brush art of stroke `st` along `bp`, left out past [`MAX_NEST`], would write a
-    /// symbol. The pieces are made only for a brush whose art holds an instance of a symbol the
-    /// document has. Once [`DEEP_BRUSH_WORK`] is spent, such a brush gives the warning unchecked.
+    /// symbol. The pieces are made only for a brush whose own art shows an instance of a symbol the
+    /// document has. When [`DEEP_BRUSH_WORK`] is spent before a symbol is found, the warning is
+    /// [`NESTED_UNCHECKED`], and later strokes are not checked.
     fn warn_deep_brush_symbols(&mut self, bp: &BezPath, st: &StrokeLayer) {
-        if self.warned(NESTED) {
+        if self.warned(NESTED) || self.deep_brush_left == 0 {
             return;
         }
         let doc = self.doc;
-        let holds_symbol = |art: &Node| {
-            let mut found = false;
-            art.walk(&mut |n| {
-                found = found || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if doc.symbols.iter().any(|s| &s.name == symbol));
-            });
-            found
-        };
         let Some(brush) = self.brushes.stroke(doc, st) else { return };
-        if !brush.art().into_iter().any(holds_symbol) {
+        let opacity = st.opacity.clamp(0.0, 1.0);
+        if !brush.art().into_iter().any(|art| self.shows_symbol(art, opacity, true, false)) {
             return;
         }
         let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, bp, st, &mut self.deep_brush_left);
-        if self.deep_brush_left == 0 || pieces.iter().any(|piece| self.shows_symbol(piece, st.opacity.clamp(0.0, 1.0), true)) {
+        if pieces.iter().any(|piece| self.shows_symbol(piece, opacity, true, true)) {
             self.warn(NESTED);
+        } else if self.deep_brush_left == 0 {
+            self.warn(NESTED_UNCHECKED);
         }
     }
 
-    /// Whether `n`, a piece of brush art at `opacity`, shows an instance of a symbol the document has,
-    /// on the region when the drawing is cropped to it. `force` as in [`Self::node`].
-    fn shows_symbol(&self, n: &Node, opacity: f32, force: bool) -> bool {
+    /// Whether `n`, brush art at `opacity`, shows an instance of a symbol the document has. `force` as
+    /// in [`Self::node`]. `placed`: `n` is a piece along a stroke, so clipping paths and the region of
+    /// a cropped drawing can hide the instance. They are not tested in the brush's own art.
+    fn shows_symbol(&self, n: &Node, opacity: f32, force: bool, placed: bool) -> bool {
         let opacity = opacity * n.opacity.clamp(0.0, 1.0);
         // Hidden layers are written, switched off.
         if (!force && !n.visible && !n.is_layer()) || n.is_template() || self.left_out(opacity) {
             return false;
         }
         match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } => self.doc.symbols.iter().any(|s| &s.name == symbol) && !self.off_region(n),
+            NodeKind::SymbolInstance { symbol, .. } => self.doc.symbols.iter().any(|s| &s.name == symbol) && !(placed && self.off_region(n)),
             _ => {
                 let children = n.children().map_or(&[][..], |c| c);
-                let shows = |c: &std::sync::Arc<Node>| self.shows_symbol(c, opacity, false);
-                match n.clips().then(|| vectorcraft_doc::split_clipping_path(children)).flatten() {
+                let shows = |c: &std::sync::Arc<Node>| self.shows_symbol(c, opacity, false, placed);
+                match (placed && n.clips()).then(|| vectorcraft_doc::split_clipping_path(children)).flatten() {
                     Some((clip, mut rest)) => {
                         let region = self.o.crop.then_some(self.o.region);
                         rest.any(shows) && clip_shows(region, || vectorcraft_effects::clip_outline(clip))

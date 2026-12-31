@@ -3172,23 +3172,32 @@ fn symbols_nested_too_deep_are_left_out_with_a_warning() {
 }
 
 /// A brushed line inside 8 nested symbols is written as a plain line, with the warning when its brush art
-/// would write a symbol. Maximize Editability writes no brush art, so it gives no warning.
+/// would write a symbol. Maximize Editability writes no brush art, so it gives no warning. `large` art
+/// spends the work limit of the check in a few copies: the warning then says that symbols may have been
+/// left out, unless one was found before that or the art shows none.
 #[test]
 fn symbols_in_brush_art_nested_too_deep_give_a_warning() {
+    use crate::scene::{NESTED, NESTED_UNCHECKED};
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
     let (appearance, editability) = (Preserve::Appearance, Preserve::Editability);
-    for (art, preserve, crop, warned) in [
-        ("instance", appearance, false, true),
-        ("instance", appearance, true, true),
-        ("instance off the region", appearance, true, false),
-        ("instance off the region", appearance, false, true),
-        ("instance", editability, false, false),
-        ("instance in a group", appearance, false, true),
-        ("hidden instance in a group", appearance, false, false),
-        ("clipped instance", appearance, false, true),
-        ("instance in an empty clip", appearance, false, false),
-        ("instance of a missing symbol", appearance, false, false),
-        ("path", appearance, false, false),
+    for (art, preserve, crop, large, warning) in [
+        ("instance", appearance, false, false, Some(NESTED)),
+        ("instance", appearance, true, false, Some(NESTED)),
+        ("instance off the region", appearance, true, false, None),
+        ("instance off the region", appearance, true, true, Some(NESTED_UNCHECKED)),
+        ("instance off the region", appearance, false, false, Some(NESTED)),
+        ("instance", editability, false, false, None),
+        ("instance in a group", appearance, false, false, Some(NESTED)),
+        ("instance in a group", appearance, false, true, Some(NESTED)),
+        ("hidden instance in a group", appearance, false, false, None),
+        ("hidden instance in a group", appearance, false, true, None),
+        ("instance in a hidden group", appearance, false, true, None),
+        ("instance in a template layer", appearance, false, true, None),
+        ("instance in a hidden layer", appearance, false, true, Some(NESTED)),
+        ("clipped instance", appearance, false, false, Some(NESTED)),
+        ("instance in an empty clip", appearance, false, false, None),
+        ("instance of a missing symbol", appearance, false, false, None),
+        ("path", appearance, false, false, None),
     ] {
         let mut d = doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s7".into(), xf: Affine::IDENTITY })]);
         let mut line = path(&mut d, shapes::line((10.0, 10.0).into(), (20.0, 10.0).into()), Paint::None, Paint::solid(Color::BLACK), 1.0);
@@ -3198,12 +3207,19 @@ fn symbols_in_brush_art_nested_too_deep_give_a_warning() {
             let next = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.clone(), xf: Affine::IDENTITY });
             d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name, art: Arc::new(std::mem::replace(&mut line, next)) });
         }
-        let dot = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let shape = if large {
+            // A zigzag of 20,000 anchors, so 5 copies spend the limit.
+            let anchors: Vec<Point> = (0..20_000).map(|i| Point::new(f64::from(i) / 5000.0, f64::from(i % 2) * 4.0)).collect();
+            PathData::new(vec![craft_geom::SubPath::polyline(&anchors, true)])
+        } else {
+            shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0))
+        };
+        let dot = path(&mut d, shape, Paint::solid(Color::BLACK), Paint::None, 0.0);
         let symbol = if art == "instance of a missing symbol" { "Gone" } else { "Dot" };
-        // The middle of the art is on the line, so with the instance 1000 pt from the dot both are off
+        // The middle of the art is on the line, so with the instance 2000 pt below the dot both are off
         // the region.
-        let far = if art == "instance off the region" { 1000.0 } else { 0.0 };
-        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((far, 0.0)) });
+        let far = if art == "instance off the region" { 2000.0 } else { 0.0 };
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((0.0, far)) });
         instance.visible = art != "hidden instance in a group";
         let tile = match art {
             "path" => dot.clone(),
@@ -3218,16 +3234,31 @@ fn symbols_in_brush_art_nested_too_deep_give_a_warning() {
                 clip.set_clipping_path(true);
                 Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(instance)], clip: true })
             }
+            "instance in a hidden group" => {
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+                group.visible = false;
+                Node::group(d.alloc_id(), vec![Arc::new(dot.clone()), Arc::new(group)])
+            }
+            "instance in a template layer" | "instance in a hidden layer" => {
+                let mut layer = Node::layer(d.alloc_id(), "Inner", vectorcraft_doc::LayerColor::Preset(0));
+                layer.children_mut().unwrap().push(Arc::new(instance));
+                if let NodeKind::Layer { template, .. } = &mut layer.kind {
+                    *template = art == "instance in a template layer";
+                }
+                layer.visible = art != "instance in a hidden layer";
+                Node::group(d.alloc_id(), vec![Arc::new(dot.clone()), Arc::new(layer)])
+            }
             _ => Node::group(d.alloc_id(), vec![Arc::new(dot.clone()), Arc::new(instance)]),
         };
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
-        // Close copies, so that even art 1000 pt wide is on the 10 pt line.
+        // Close copies, so that several of the art are on the 10 pt line.
         let brush = Scatter { art: tile, spacing: (1.0, 1.0), ..Default::default() };
         store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(brush) }]);
         let out = export(&d, &DxfOptions { preserve, crop, ..opts(&d) }).unwrap();
-        let what = format!("{art}, {preserve:?}, crop: {crop}");
+        let what = format!("{art}, {preserve:?}, crop: {crop}, large: {large}");
         assert_eq!(kinds(&out), ["LINE"], "{what}");
-        assert_eq!(out.warnings.iter().any(|w| w == crate::scene::NESTED), warned, "{what}: {:?}", out.warnings);
+        let nested: Vec<&str> = out.warnings.iter().map(String::as_str).filter(|w| [NESTED, NESTED_UNCHECKED].contains(w)).collect();
+        assert_eq!(nested, Vec::from_iter(warning), "{what}: {:?}", out.warnings);
     }
 }
 
