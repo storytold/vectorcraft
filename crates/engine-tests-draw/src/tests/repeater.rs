@@ -407,14 +407,16 @@ fn backdrop_recolors_symbol_copies_when_the_boundarys_pattern_changes() {
 fn new_backdrop_samples_in_a_symbol_route_the_connectors_to_it_in_stored_art() {
     let mut s = session();
     let (boundary, square) = shapes(&mut s);
-    s.execute("paint.setStroke", &json!({"ids": [square.0], "none": true})).unwrap();
+    // The first row and column of copies are centered on the edge of the boundary. A black stroke there would
+    // keep them at full size, and with them the size of Badge.
+    s.execute("paint.setStroke", &json!({"ids": [boundary.0, square.0], "none": true})).unwrap();
     let tile = rect(&mut s, 120.0, 0.0, 20.0, 20.0);
     s.execute("paint.setStroke", &json!({"ids": [tile.0], "none": true})).unwrap();
     s.execute("paint.setFill", &json!({"ids": [tile.0], "color": "#ffffff"})).unwrap();
     s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Backdrop", "edit": false})).unwrap();
     s.execute("paint.setFill", &json!({"ids": [boundary.0], "swatch": "Backdrop"})).unwrap();
     select(&mut s, &[boundary, square]);
-    let options = json!({"scaling": "backdropContent", "scaleMin": 20, "scaleMax": 100, "clipped": false});
+    let options = json!({"scaling": "backdropContent", "scaleMin": 20, "scaleMax": 100, "clipped": false, "spaceX": 2.5, "spaceY": 2.5});
     let repeater = id_of(&s.execute("object.repeater.make", &options).unwrap());
     let badge = id_of(&s.execute("symbol.new", &json!({"name": "Badge", "ids": [repeater.0]})).unwrap());
     let end = json!({"object": badge.0, "port": "right"});
@@ -437,7 +439,10 @@ fn new_backdrop_samples_in_a_symbol_route_the_connectors_to_it_in_stored_art() {
     let steps = undo_steps(&s);
     s.execute("object.pattern.replaceArt", &json!({"ids": [tile.0], "name": "Backdrop"})).unwrap();
     let now = end(&s);
-    assert!(now.distance(was) > 1.0, "larger copies move the port: {was:?} to {now:?}");
+    // The copies in the last column have their centers at 87.5, so they reach 88.5 at a fifth of their size and
+    // 92.5 at full size. Hub was 201 wide, from -1 to 200, and its art has that width in 20 units.
+    let moved = craft_geom::Vec2::new(4.0 * 20.0 / 201.0, 0.0);
+    assert!((now - was - moved).hypot() < 1e-6, "larger copies move the port: {was:?} to {now:?}");
     assert_eq!(undo_steps(&s), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(end(&s), was);
