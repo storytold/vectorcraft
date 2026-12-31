@@ -603,11 +603,8 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
     let finished = beside::finish(app);
     if !finished.is_empty() {
         let open = refresh_open(app);
-        for uid in finished {
-            if Some(uid) != open && !app.ui.pending_fonts.contains(&uid) {
-                app.ui.pending_fonts.push(uid);
-            }
-        }
+        let mut asked: HashSet<u64> = app.ui.pending_fonts.iter().copied().chain(open).collect();
+        app.ui.pending_fonts.extend(finished.into_iter().filter(|uid| asked.insert(*uid)));
     }
     download::finish(app);
     follow_open(app);
