@@ -151,8 +151,8 @@ struct PathfinderInputs {
     operands: usize,
     /// A generation of the modes of the selected compound-shape members.
     modes: u64,
-    /// The Compound Shapes setting.
-    compound: bool,
+    /// A generation of the Shape Mode shortcut inputs.
+    shortcuts: u64,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
 }
@@ -163,7 +163,7 @@ pub(super) fn pathfinder(app: &mut VectorcraftApp, ui: &mut Ui) {
     let inputs = PathfinderInputs {
         operands: panels::pathfinder::button_operands(app, ui),
         modes: inputs::generation(ui.ctx(), "properties-pathfinder", modes),
-        compound: app.ui.shape_modes_compound,
+        shortcuts: inputs::generation(ui.ctx(), "properties-shape-mode-shortcuts", panels::pathfinder::shortcut_inputs(app, ui.ctx())),
         lang: crate::i18n::current(),
     };
     memoized_with_layout("properties-pathfinder", SectionProps { app, inputs }, None, pathfinder_body, ui);
@@ -193,8 +193,10 @@ impl QuickActionsInputs {
         let actions = super::shown_quick_actions(app);
         let images = crate::place::SeveralImages::selected(app).map(|images| (images.shown(app), images));
         let global_edit = (crate::menus::enabled(app, "select.globalEdit"), app.session.active().is_some_and(|st| st.global_edit.is_some()));
+        let unite_tip = super::quick_actions::unite_tip(app, ctx, &actions);
         let shown = (
             actions,
+            unite_tip,
             images,
             global_edit,
             app.session.trace_presets_revision(),

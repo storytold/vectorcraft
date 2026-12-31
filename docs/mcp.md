@@ -8,12 +8,20 @@
 (newline-delimited JSON-RPC 2.0; see [Protocol](#protocol) for version negotiation). Agents use it to
 draw, inspect and look at VectorCraft documents.
 
+`vectorcraft-cli mcp` starts only with a folder that agents may open files from (`--automation-read-root`) and one that they may save
+files to (`--automation-write-root`). Both must exist, and they may be the same folder. Without them it ends with an
+error that shows a complete command line for this computer. *Edit › Preferences › AI Integrations* has the command
+ready to copy (see [The open window](#the-open-window)). The commands in this section leave the two flags out.
+`mcp` also starts without either folder while *Let agents use files outside their folders* is on (see
+[Files outside the agent folders](#files-outside-the-agent-folders)). A command that names only one of the two is
+always refused.
+
 It has three ways to run:
 
 | Mode | How | What works |
 |---|---|---|
-| **Open window** | `vectorcraft-cli mcp` while agents may use VectorCraft: *Let AI agents use this window* and *Allow Agent Control* on in *Edit › Preferences › AI Integrations* (see [Agents in the open window](#agents-in-the-open-window)); `--automation-read-root` or `--automation-write-root` make it headless instead | Everything. Each tool call goes to the open VectorCraft window, so you watch the app change live. |
-| **Headless** | `vectorcraft-cli mcp --headless` or with automation roots, or plain `mcp` while agents may not use the open window | An in-process engine session with a CPU renderer. Everything except the UI-only tools (`inspect_ui` or `ui_inspect`, `type_text`, `answer_dialog`, `open_panel`, `screenshot {window:true}` or `ui_screenshot`). |
+| **Open window** | `vectorcraft-cli mcp` while agents may use VectorCraft: *Let AI agents use this window* and *Allow Agent Control* on in *Edit › Preferences › AI Integrations* (see [Agents in the open window](#agents-in-the-open-window)) | Everything. Each tool call goes to the open VectorCraft window, so you watch the app change live. |
+| **Headless** | `vectorcraft-cli mcp --headless`, or plain `mcp` while agents may not use the open window | An in-process engine session with a CPU renderer. Everything except the UI-only tools (`inspect_ui` or `ui_inspect`, `type_text`, `answer_dialog`, `open_panel`, `screenshot {window:true}` or `ui_screenshot`). |
 | **Remote** (deprecated) | `vectorcraft-cli mcp --connect 127.0.0.1:7979` with an [explicit loopback connection](#explicit-loopback-connection-deprecated) | Everything, over the [control protocol](control-protocol.md). `--connect` prints a deprecation line and goes away in a later release. |
 
 Logs go to stderr; stdout carries only protocol messages.
@@ -26,8 +34,7 @@ and Retype, which stay in Window › Type. `ui.menu.list` gives the paths in use
 
 The person lets agents use VectorCraft in *Edit › Preferences › AI Integrations*: **Let AI agents use this
 window** on (off by default; saved as `connectAgents`) and **Allow Agent Control** on (the default; off keeps
-agents out of the window, and plain `mcp` then runs headless, confined only by the automation roots on its command line: without them,
-its file commands open and save wherever the user can, so give the roots when the agent should be confined). **Control Port** is the port the window listens on (0, the default, picks a free one).
+agents out of the window, and plain `mcp` then runs headless in the folders on its command line). **Control Port** is the port the window listens on (0, the default, picks a free one).
 Settings saved before `connectAgents` existed read it as off. The window follows a change at once, without a
 restart, also one saved from another VectorCraft window. Only the person
 changes these settings: a click, key or `prefs.agents` request from an agent or a `--control` client changes
@@ -55,15 +62,20 @@ dialog and start again. Text the agent typed counts as the agent's while its fie
 leaves the field: move the focus away first, then enter another path. In Preferences, a folder row is the
 person's once they type another folder in it or choose one with Browse…, also the one the agent gave.
 The [Control protocol](control-protocol.md) lists the other cases in which an answer is confined, and those that only
-dismissing the dialog lifts. The `agent_folders` tool tells the agent which folders it may use.
+dismissing the dialog lifts. The `agent_folders` tool tells the agent which folders it may use. When they are not the
+folders on the command line of `mcp`, its answer has a `note` that says so.
 
 While agents may use VectorCraft but it is closed, Preferences › AI Integrations chooses what plain `mcp`
-does: open VectorCraft and wait for it (the default), run the call in a session without a window confined to
-the agent folders, or answer with an error that asks to open VectorCraft. `--when-closed
+does: open VectorCraft and wait for it (the default), run the call in a session without a window, or answer with an
+error that asks to open VectorCraft. `--when-closed
 launch|headless|error` overrides the choice for one server. A session that went headless stays headless, so
-documents don't move under the agent. While agents may not use VectorCraft, plain `mcp` runs headless with
-only the folders given on its command line, as before. If no agent folder is set and the default folder cannot
-be created, a headless agent session has no file access. Its `agent_folders` response lists no folders.
+documents don't move under the agent. While agents may not use VectorCraft, plain `mcp` runs headless.
+A session without a window that was started with folders opens and saves files only in those, also when the window was
+closed, or the person stopped letting agents in, after `mcp` started. One started without folders can use any file while
+*Let agents use files outside their folders* is on (see
+[Files outside the agent folders](#files-outside-the-agent-folders)). A session without a window has no stores for PDF presets, installed scripts,
+plug-ins, workspaces, color profiles, or the custom dictionary. It reads VectorCraft's own `Fonts` folder and uses the
+CLI's saved font list.
 
 A UI-only tool returns the window-required message when the session is headless. This includes when the
 closed-app policy selects headless mode, such as `--when-closed headless` with a stale connection file
@@ -81,13 +93,47 @@ they open again. An OK or Apply sent by a control request is refused when it wou
 and leaves the window's draft as it is. Started with `--control`,
 the window serves that channel for the whole run instead, and the page says so.
 
+### Files outside the agent folders
+
+*Edit › Preferences › AI Integrations* › **Let agents use files outside their folders** is off by default. While it is
+on, an `mcp` server that is started with neither `--automation-read-root` nor `--automation-write-root` can open, change
+and replace any file that the person can, in the open window and in a session without one. With the deprecated
+`--connect`, a session started without folders uses the app's folders if the app was started with both root flags.
+
+- Only a person can turn it on, in that page: VectorCraft asks once, with **Allow** and **Cancel**. `Allow` takes no
+  click for the first half second, and Enter does not choose it. An agent's click or key turns nothing on, and once an
+  agent has used the Preferences window, the person has to open it again first. `prefs.agents` and `prefs.import` do
+  not set it. The answer of `prefs.agents` has it as `filesOutsideFolders`.
+- Turning it off asks nothing and counts at once. Every call of a session that was started without folders is then
+  refused, also in a session without a window, and files it was still opening or saving are refused too. The call that
+  ends an open undo group still runs. If the change can't be saved, only this window keeps agents to their folders: the
+  page says that other windows and sessions without a window can still use all files, until it is turned off again.
+- Folders on the command line still limit a session, also while the setting is on, and in the open window such a session
+  stays in the agent folders of the page.
+- When the session can use any file, `mcp` reports that access on stderr and in the MCP session's `instructions`.
+  The `agent_folders` tool returns `unrestricted: true` with a `note`. With `--connect` and no client folders, the
+  tool returns the app's folders if the app was started with both root flags.
+- The window shows **Agents Can Use All Your Files** in the status bar or in a bar of its own while the status bar
+  is hidden. A click opens the page.
+- Installing a plug-in and changing the agent settings stay with the person.
+- The setting is saved as `filesOutsideFolders` in `agent-file-access.json` in the settings folder of this computer. It is on only
+  when the value is `true`: any other value and a file that can't be read count as off.
+- While a dialog, Preferences or a typed field is open in the window after a request of an agent with folders, the calls
+  of a session without folders are refused until the person closes it.
+- When the setting is turned off while a dialog, Preferences or a typed field from a session without folders is still
+  open, what automation left in it can use no file until it closes. Requests of agents with folders and AppleScript
+  commands still run in the agent folders meanwhile, but a dialog that they answer is refused its files too.
+- An app started with `--control` does not follow the two rules above. An open dialog does not hold back the calls of a
+  session without folders. After the setting is turned off, the next request of another client gives an open dialog the
+  access of the app's launch options again: its folders, or any file when the app was started without folders.
+
 ### Command catalogue (headless vs remote)
 
 `command_list` / `list_commands` / `vectorcraft://commands` return the live catalogue for the backend in use:
 
-- **Headless:** engine and plug-in commands, plus the desktop menu catalogue (`UI_COMMANDS`) marked `"ui": true` so agents can discover ids such as `view.fitArtboard`, `file.newDialog` and `window.*`. Running a UI-only command that the headless host does not implement returns an error that asks for the open window.
+- **Headless:** engine commands, plus the desktop menu catalogue (`UI_COMMANDS`) marked `"ui": true` so agents can discover ids such as `view.fitArtboard`, `file.newDialog` and `window.*`. Running a UI-only command that the headless host does not implement returns an error that asks for the open window.
   The catalogue is mirrored in `crates/mcp/src/ui_catalog.rs` (mcp does not depend on ui-egui). Regenerate with `cargo xtask ui-commands`; `cargo xtask ci` runs `ui-commands --check` so the mirror cannot drift.
-- **Remote:** the same lists, with each UI entry's `enabled` taken from the live app. Run UI commands with `command_run` / `run_command` or `invoke_menu`.
+- **Remote:** engine, installed plug-in, and desktop menu commands, with each UI entry's `enabled` taken from the live app. Run UI commands with `command_run` / `run_command` or `invoke_menu`.
 
 Effect ids from `effect.list` / `apply_effect` / `vectorcraft://effect/{id}` (for example `warp.arc`, `blur.gaussian`, `threeD.revolve`, `adjust.hueSaturation`, `addon.path.dashes`, `addon.color.halftone`) are not command ids. Apply one with `effect.apply` or the `apply_effect` tool; do not pass an effect id to `command_run`. Path Effects keep the `addon.path.*` effect ids; the Path Tools add-on's *commands* are `addon.pathtools.*`.
 
@@ -1284,7 +1330,11 @@ command, with the arguments below. Nothing else needs to run first. There are tw
    through `flatpak run`, and an AppImage through the `.AppImage` file with `--cli`. The command registers the server
    for every folder (`--scope user`). When the window was started with `VECTORCRAFT_CONFIG_DIR`, both pass it on;
    a Nightly build refuses that variable, so its command names none.
-   A Flatpak can't reach the agent folders until you grant them: run the `flatpak override` command in
+   Both also hold the agent folders set in Preferences, as the `--automation-read-root` and `--automation-write-root`
+   that `mcp` needs to start. After you change an agent folder, copy the setup again: the one the client has still
+   names the old folder.
+   In a Flatpak the command lets the tool see those folders (`--filesystem=…`). The window can't reach them until you
+   grant them: run the `flatpak override` command in
    [From an installed release](#from-an-installed-release) for each one, then close VectorCraft and open it again.
    If the AI app is already running the server, start a new session in it too.
    After VectorCraft moves, or an update gives the AppImage file a new name, close VectorCraft and open it from its
@@ -1296,21 +1346,23 @@ command, with the arguments below. Nothing else needs to run first. There are tw
    For a client set up from the JSON configuration, press **Copy JSON Configuration** again and replace the
    `vectorcraft` entry under `mcpServers` in that client's file.
    The page has no command to copy while the saved settings keep agents out, in a window started with `--control`,
-   or while the app runs from a disk image; it says what to do instead.
+   while the app runs from a disk image, or while an agent folder can't be opened; it says what to do instead.
 
-To register plain `mcp` by hand, give it no folders and no `--headless`:
+To register plain `mcp` by hand, give it both folders, as absolute paths of folders that exist, and no `--headless`:
 
 ```sh
-claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
+claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp --automation-read-root /absolute/path/to/project --automation-write-root /absolute/path/to/project/out
 ```
 
 ```json
-{"mcpServers": {"vectorcraft": {"command": "/absolute/path/to/vectorcraft-cli", "args": ["mcp"]}}}
+{"mcpServers": {"vectorcraft": {"command": "/absolute/path/to/vectorcraft-cli",
+  "args": ["mcp", "--automation-read-root", "/absolute/path/to/project", "--automation-write-root", "/absolute/path/to/project/out"]}}}
 ```
 
 Every tool call then goes to the open window, found through `agent-connection.json` in VectorCraft's settings
-folder: no port or token goes into the client's configuration. The agent's files stay in the agent folders,
-`Documents/ArtCraft/Agents/VectorCraft` by default; the `agent_folders` tool names them. While VectorCraft is
+folder: no port or token goes into the client's configuration. In the window, the agent's files stay in the agent
+folders of Preferences, `Documents/ArtCraft/Agents/VectorCraft` by default; the `agent_folders` tool names them, with a
+`note` when they are not the command's folders. A call that runs without the window uses the command's folders. While VectorCraft is
 closed, plain `mcp` opens it and waits for it; `--when-closed headless` or `--when-closed error` changes that
 for one server. In the release Flatpak the tool asks the host to run the same installed copy of VectorCraft,
 which needs the package's `--talk-name=org.freedesktop.Flatpak` and `--share=network` permissions. If the host
@@ -1325,17 +1377,16 @@ client's own package. See [Agents in the open window](#agents-in-the-open-window
 
 ### Without a window
 
-Give both automation roots, each an absolute path to a folder that exists. The server then runs headless,
-never reaches the window, and refuses every file outside those folders (see [Confining file
-access](#confining-file-access)):
+Add `--headless`. The server then never reaches the window, and refuses every file outside the two folders (see
+[Confining file access](#confining-file-access)):
 
 ```sh
-claude mcp add vectorcraft-headless -- /absolute/path/to/vectorcraft-cli mcp --automation-read-root /absolute/path/to/project --automation-write-root /absolute/path/to/project/out
+claude mcp add vectorcraft-headless -- /absolute/path/to/vectorcraft-cli mcp --headless --automation-read-root /absolute/path/to/project --automation-write-root /absolute/path/to/project/out
 ```
 
 ```json
 {"mcpServers": {"vectorcraft-headless": {"command": "/absolute/path/to/vectorcraft-cli",
-  "args": ["mcp", "--automation-read-root", "/absolute/path/to/project", "--automation-write-root", "/absolute/path/to/project/out"]}}}
+  "args": ["mcp", "--headless", "--automation-read-root", "/absolute/path/to/project", "--automation-write-root", "/absolute/path/to/project/out"]}}}
 ```
 
 ### From a checkout
@@ -1381,27 +1432,31 @@ The release packages ship `vectorcraft-cli` alongside the desktop app, so no bui
 | Linux (Flatpak) | `/app/bin/vectorcraft-cli` inside the sandbox, run with `flatpak run --command=vectorcraft-cli ai.storyteller.vectorcraft` |
 | macOS | `VectorCraft.app/Contents/MacOS/vectorcraft-cli`, beside the app, where the ArtCraft Launcher finds it (`/Applications/VectorCraft.app` by default), or the separate `vectorcraft-cli-<version>-macos-<arch>.zip` release asset |
 
+Replace the two folders with your own, which must exist:
+
 ```sh
 # Windows (PowerShell), default install folder
-claude mcp add vectorcraft -- "$env:LOCALAPPDATA\Programs\ArtCraft\VectorCraft\vectorcraft-cli.exe" mcp
+claude mcp add vectorcraft -- "$env:LOCALAPPDATA\Programs\ArtCraft\VectorCraft\vectorcraft-cli.exe" mcp --automation-read-root C:\work\project --automation-write-root C:\work\project\out
 # macOS, VectorCraft in /Applications (the default; put your own path to VectorCraft.app otherwise)
-claude mcp add vectorcraft -- "/Applications/VectorCraft.app/Contents/MacOS/vectorcraft-cli" mcp
+claude mcp add vectorcraft -- "/Applications/VectorCraft.app/Contents/MacOS/vectorcraft-cli" mcp --automation-read-root /work/project --automation-write-root /work/project/out
 # Linux (deb, rpm)
-claude mcp add vectorcraft -- /usr/bin/vectorcraft-cli mcp
+claude mcp add vectorcraft -- /usr/bin/vectorcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
 # Linux (Flatpak)
-claude mcp add vectorcraft -- flatpak run --command=vectorcraft-cli ai.storyteller.vectorcraft mcp
+claude mcp add vectorcraft -- flatpak run --filesystem=/work/project --command=vectorcraft-cli ai.storyteller.vectorcraft mcp --automation-read-root /work/project --automation-write-root /work/project/out
 # Linux (Flatpak, Nightly)
-claude mcp add vectorcraft -- flatpak run --command=vectorcraft-cli ai.storyteller.vectorcraft.nightly mcp
+claude mcp add vectorcraft -- flatpak run --filesystem=/work/project --command=vectorcraft-cli ai.storyteller.vectorcraft.nightly mcp --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
 For any other install, give the absolute path of its `vectorcraft-cli`.
 
 The Flatpak sees only the folders it is granted: Pictures, and a few folders read-only, not your home folder.
-Grant each folder you give as an automation root, and the agent folders (also the default one in Documents),
-before agents use them, for example `flatpak override --user --filesystem=/work/project ai.storyteller.vectorcraft`
+`--filesystem` in the commands above grants a folder, with the folders in it, to the tool. When your folder to save to is
+not inside the one to open from, add a second `--filesystem=<folder>` for it before `--command`. Grant the agent folders (also the default one in
+Documents) to the window before agents use them, for example with
+`flatpak override --user --filesystem=/work/project ai.storyteller.vectorcraft`
 (with the Nightly's id for the Nightly).
 
-These register the open window; add the two automation roots for a server without a window. Open VectorCraft
+These register the open window; add `--headless` for a server without a window. Open VectorCraft
 as usual (Dock, Start menu, desktop launcher) with agents allowed as in [The open window](#the-open-window).
 The server finds the window whenever it opens, unless the session already went headless (a call made while
 VectorCraft was closed, with the headless closed-app choice); such a session needs a new MCP session to use
@@ -1414,10 +1469,17 @@ private token file. VectorCraft creates the file if it is missing and rejects an
 other users can access.
 
 ```sh
-vectorcraft --control 7979 --control-token-file "/absolute/path/to/control-7979.token"
+vectorcraft --control 7979 --control-token-file "/absolute/path/to/control-7979.token" --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
-Pass `--control-token-file` to the desktop app. Run `vectorcraft-cli mcp --connect 127.0.0.1:7979`
+Pass `--control-token-file` to the desktop app. Run
+`vectorcraft-cli mcp --connect 127.0.0.1:7979 --automation-read-root /work/project --automation-write-root /work/project/out`.
+Give the app both root flags. Every folder the app has must lie inside a folder of the same kind given to `mcp`, or be
+that folder. `mcp` asks the app for its folders before it answers the MCP client, and again on each new connection. It
+reports an error when the app has no folder of one of the two kinds, uses others, or is a version that can't say which
+folders it has. Without folders on its own command line, `mcp --connect` needs
+*Let agents use files outside their folders* on in the app it connects to, which has both root flags or neither; the
+setting of the computer where `mcp` runs doesn't count. Start `mcp`
 with `VECTORCRAFT_CONTROL_TOKEN_FILE` set to the same absolute path in the MCP server's environment.
 Leave `VECTORCRAFT_CONTROL_TOKEN` unset in both processes when using a file. If the CLI reports
 `no control token`, check that the MCP client passed the environment variable and that the file
@@ -1707,9 +1769,10 @@ the suite) keep the agent to the folders you give it:
   of the write roots written, so one session can read a project folder and a shared assets folder, or write to an
   output folder and a scratch folder, without widening a root to their common parent. A folder given twice
   counts once.
-- Read and write access are separate. Give the same folder to both flags for both; a kind left out grants none
+- Read and write access are separate. Give the same folder to both flags for both. `mcp` does not start without a
+  folder of each kind, except as [Files outside the agent folders](#files-outside-the-agent-folders) says. In the desktop app, a kind left out grants none
   of its access (with only `--automation-read-root`, nothing can be written to disk, though `export` and
-  the save commands without a path still return the bytes). Without either flag nothing changes.
+  the save commands without a path still return the bytes).
 - A path is made absolute against the server's working directory, then its links are followed: a file
   (or folder) link that leads out of a root is outside it. For a file that doesn't exist yet, its nearest
   existing folder's links are followed and the rest must be plain names, so `..` below a folder that
@@ -1761,10 +1824,10 @@ the suite) keep the agent to the folders you give it:
 - The roots must be existing folders; a missing one stops the server with an error. Each flag takes one
   folder per use (`--flag <dir>` or `--flag=<dir>`) and may be used again for more.
 
-The flags confine the headless server and imply `--headless`; `--connect` with them is an error, since
-the server would otherwise talk to an app that isn't confined. A running app confines itself: start it
-with the same flags, `vectorcraft --control 7979 --automation-read-root <dir> --automation-write-root
-<dir>`, and connect as usual (see [Control protocol](control-protocol.md#confining-file-access)). The
+The flags, when given, confine every session that runs without a window. The open window has its own agent folders (see
+[Agents in the open window](#agents-in-the-open-window)). An app reached with `--connect` needs both root flags, except as
+[Files outside the agent folders](#files-outside-the-agent-folders) says. When `mcp` was started with folders, every folder the app has must lie inside
+a folder of the same kind given to `mcp`, or be that folder (see [Control protocol](control-protocol.md#confining-file-access)). With a window or `--connect`, the
 server then writes nothing itself: `screenshot {path}` asks the app to write the file.
 
 The checks hold for every thread of the server process. A path is checked, then opened: another program
@@ -1834,7 +1897,7 @@ arguments filled in. A missing required argument is `-32602`.
 
 ```sh
 echo '{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"poster","arguments":{"brief":"a jazz festival"}}}' \
-  | vectorcraft-cli mcp --headless
+  | vectorcraft-cli mcp --headless --automation-read-root . --automation-write-root .
 ```
 
 ### Resource templates
@@ -2488,7 +2551,7 @@ cannot be captured, the press acts at once.
 | `create_graph` | `{type?, x, y, width, height, csv? \| series?, categories?, rows?}` | The nine Illustrator graph types: column, stacked column, bar, stacked bar, line, area, scatter, pie and radar. `width` and `height` must each be at least 1. An empty CSV cell or a `null` in `rows` is a blank value; a number in straight quotes is a label. Edit later with `graph.setData` / `graph.setType` via `run_command`. `graph.column {design, columnType: vertical\|uniform\|repeating\|sliding, each, fractions: chop\|scale}` draws the columns or bars of the series picked with Group Selection (or `seriesIndexes`, or all of them) with a graph design saved by `graph.design`; with no `design` it returns the series' current design and options. Type in the design that holds a `%` followed by two digits shows each column's value, with at least the first digit's places before the decimal point and the second digit's places after it. |
 | `text_wrap` | `{ids?, offset?, invert?, release?}` | Area type below the objects (same layer) flows around them. A type object in `ids` with another of them above it in its layer is the text to wrap, not a wrap object, so the objects and the type can be selected together. The reply has a `warning` when no area type lies below any of the wrap objects or the objects have no area for text to wrap around. `offset` is in points, from -1000 to 1000 (default 6). An offset outside that range or not a number, or an `invert` or `release` that is not true or false, is an error and changes nothing; `object.textWrap.make` and `object.textWrap.options` refuse the same values. |
 | `undo` / `redo` | `{}` | Many calls that change nothing record no undo step, for example `object.align` with nothing to move, `object.move` by 0 without `copy`, `path.moveAnchors` by 0, `layer.setProps` with every row already as given and `object.showAll` with nothing hidden. A save records no undo step in the saved document, also as a `command.batch` step, in a played action or in a script. Other open documents that place the saved file may refresh and record an Update Links step; a script includes that refresh in its Run Script step. `undo` (`edit.undo`) after such a call undoes the step before it. Settings that change without an undo step stay as they are when `undo` or `redo` brings back a step that did not change them: the perspective grid's view options and active plane, the grid preferences (`gridlineEvery`, `gridSubdivisions`), the export settings (`assets.settings.set`), and the current brush and symbol. A step that changed one of them, such as a perspective grid preset that shows the grid, takes that change back. The point Automatic Plane Positioning holds comes back with the step, and is let go when the active plane kept is another one. `inspect_document` lists the undo steps as `history`. `run_command` with `edit.clearHistory` removes every undo and redo step of the active document and returns `{cleared}`, the number of steps removed; the document stays as it is, and the command records no undo step. `run_command` with `edit.newDocumentFromState` and `{index?, created?}` makes a new document holding the art as it was at that state and makes it the active document, and returns `{index, title}`. `index` is a row of the History panel, with 0 the oldest state kept, and an omitted `index` uses the current state. The current row uses the confirmed art while a dialog previews, whether the caller gives its index or omits it. An `index` that names no state fails with `no history state N`, one that is not a whole number (null included) with `` `index` must be a whole number ``, and either changes nothing. `created` is File Info's created date in Unix seconds or null, and defaults to now. The new document takes the next `Untitled-N` name, is marked unsaved, has nothing selected and has no steps to undo or redo. It is out of symbol, opacity-mask and pattern editing, and the art drawn in a pattern's tile is stored in the pattern, as `object.pattern.done` stores it. The source document and its steps stay as they are, except that typing or a drag in progress is first kept as a step. `run_command` with `history.addBookmark` and `{index?, name?, note?}` puts a bookmark on a state of the History panel and returns `{id, index, name, note}`; the panel's row for that state then shows the bookmark's name, its note and a picture of the document at that state. `index` is a row as for `edit.newDocumentFromState`, and an omitted `index` uses the current state. `name` defaults to the trimmed name of the row's step cut to 256 characters, `Bookmark` if the step name is blank after trimming, or `Open` for row 0. A supplied name must be 1 to 256 characters after trimming, and `note` is preserved as entered, with a limit of 4,096 characters including whitespace. A state holds one bookmark. A bookmark is not an undo step, does not change the document and is not saved with it: `undo` and `redo` keep it, a change recorded without an undo step keeps the current state's bookmark on it, and a bookmark is removed when its state leaves the history (the History States limit, the memory budget, `edit.clearHistory`, or a new edit that clears the steps to redo). A bookmark on a redo state that entering symbol editing set aside is kept while the step that entered symbol editing is still in the history, unless the memory budget, or the limit of 32 symbol editing entries kept at once, removes that redo state after the entering step is undone, and is listed again when leaving symbol editing without a change brings that redo state back. A bookmark on a redo state that an open undo group sets aside stays in the history while the group is open. It is absent from the list while set aside. Canceling the group restores its redo state and lists it again. Each bookmark counts its name, its note and a picture of at most 128 by 128 pixels against the history's memory budget. `history.editBookmark` with `{id, name?, note?}` renames a bookmark or changes its note (an empty note removes it) and returns `{id, name, note, changed}`; `history.removeBookmark` with `{id}` removes it and returns `{removed}`; `history.bookmarks` returns `{current, bookmarks: [{id, index, name, note}]}`, with `current` the current state's row. During an interaction preview that row refers to the committed state. Bookmark changes are excluded from actions and the journal. `history.addBookmark`, `history.editBookmark`, and `history.removeBookmark` are refused as `command.batch` steps. Before running `history.addBookmark`, keep or cancel any typing, drag, dialog preview, or pending tool edit. Adding or changing a bookmark while a script is running or an undo group is open in any document returns an error and leaves every history unchanged. Adding or editing a bookmark can trim the oldest steps in open documents to meet the shared history memory budget. The add result's `index` is the row after trimming. If trimming would remove the added or edited bookmark's state, the command returns an error and leaves every history unchanged. The History panel's `ui.history.addBookmark` keeps pending tool edits and typing first. If keeping a pending edit fails or trims the requested state, adding the bookmark returns an error. An `index` that names no state, a state that already has a bookmark, an unknown `id`, an empty name, or a name or note that is not a string or is too long are errors that change nothing. To go to a bookmarked state, run `undo` or `redo` until `current` equals its `index`. When a command keeps a drag whose preview Real-time Drawing off had not applied yet (`edit.undo`, `edit.redo`, `edit.clearHistory`, `edit.newDocumentFromState` and the other commands that end a drag first), and applying that preview gives a warning, the command's result carries it as `previewWarning`, and as `warning` too when the command gives no warning of its own; the app's status bar shows `warning`. Any other command that changes the document during a tool's drag, from `run_command`, a panel or a menu, records its own undo step before the drag's. The command acts on the document without the drag's preview, and the drag then continues from the command's result: with Real-time Drawing on, the drag's preview is applied again at once, and with it off, the release applies it as before. The release records the drag's step after the command's, `undo` takes back the drag first and the command next, and Escape cancels only the drag. The drag acts on the objects it started with, so a selection the command makes (`select.all`, `edit.duplicate`) does not change what the drag moves, and the drag's release and Escape set the selection as they do without the command (with Real-time Drawing on, so does each move of the drag); a command that records no undo step, such as `select.none`, adds no step. When the command deletes or changes the art being dragged, the drag continues with the art the command left, and a drag left with nothing to change records no step. A warning or an error from the drag's preview applied again after the command is in the command's result as `previewWarning`. Typing in progress is kept as a step of its own before the command. Two cases run the command inside the drag, which then keeps the command's edit as part of its own step: a press of the Quick Pen (an edit to its path ends the path), and `object.transform` with `copy` during an Alt-drag, which copies the art as the drag's move left it. While any dialog previews, `undo`, `redo`, `edit.clearHistory`, `command.batch` and the other commands that keep a drag first cancel the dialog's preview instead of keeping it: only the dialog's OK records its values, so `undo` takes back the step before the dialog and `redo` never brings the preview back. The journal keeps a copy made on the preview so a later Paste replays with the copied art. A save (`document.save`, `file.saveAs`, `file.saveCopy`, `file.saveAsTemplate`) writes the document without the preview as a step of its own in the journal. An engine save during an unmarked dialog preview leaves the preview and edits made inside it on show. For either kind of dialog preview, the journal replays earlier buffered print, export, package, and metadata template writes before the save, including when the preview is later canceled or kept. Replaying those writes restores the clipboard and remembered settings before the next journal entry. Committing an unmarked preview keeps the full export and its destination in a recorded action. An unconfirmed Export for Screens replacement request inside a preview leaves export settings alone and is omitted from replay. Cancel takes the tentative edits back and keeps the saved document and its written dates. A dialog that runs outside commands as steps of their own previews again after an engine save. A save through the File menu or the frontend's `document.save` validates the confirmed document, cancels the preview, then applies any pending SVG Source draft. The journal keeps copies made on the preview. A validation error leaves the preview in place. After a save takes the preview off, the dialog previews again on its next frame. If a background save finishes during a later preview, Cancel keeps the written File Info dates. A preview that leaves the drawing unchanged keeps the document clean when the write finishes. A confirmed edit made during the write stays unsaved. A press on the canvas, or a tool's edit that begins during the preview (a drag or typing with the Type tool), cancels the preview first and acts on the confirmed document. The tool uses the shown selection restricted to the confirmed document and loads its inherited paints. The dialog waits to preview again or accept confirmation until the gesture and any edit it starts finish, including a cut that runs on release. A failed preview is canceled the same way. Typing at the caret such a click placed also waits. After a click that starts no edit, choosing another tool lets a later dialog keep typing in progress before it previews. Canvas Place and other edits that run directly on release get their own undo steps. Outside edits during that drag get their own undo steps as described above. Apart from the commands above that cancel or set aside a dialog's preview, a command run while a dialog's or a panel's preview is open runs inside that preview, except during the Color Picker's preview or an add-on dialog's preview (Object › Plug-ins, other than Edit Points Only): there a command that changes the document records its own undo step, acts on the document without the preview using the shown selection restricted to objects present in that document, and stays after the dialog's Cancel or OK. A shown selection containing only preview objects becomes empty for the command. A path whose selected anchors or segments the preview renumbered (Set Corners recut it) is left out of that selection, so Clear does not delete its points. A command that is refused leaves the dialog's selection as it was. The dialog previews again from the command's result and selection, including after a failed preview when only the selection changed. An outside selection command's selection and paint defaults stay together after Cancel or OK. `edit.copy` and the `file.*` commands other than `file.documentColorMode` and `file.place` still run on the document as the preview shows it, except that a save during a dialog live preview writes the confirmed drawing. Save As, Save a Copy and Save as Template during a panel field gesture write the drawing on show. When a command from outside the dialog then changes the document, the journal records those commands with the preview they read, before that command, as a `command.batch` that a replay runs on the preview and then takes off the document again; the copy or the written file stays. A later OK or Cancel does not record them again, and an action recorded from the journal leaves that batch out. When that command cancels an undo group holding earlier edits to the dialog's document, or a later cancel takes back the undo group the batch joined, the journal leaves the batch out, and a replay skips the copy and file writes from that batch. An undo group canceled in another document leaves the batch in the journal. The journal records a command run inside a panel's preview with that preview: OK records them together in one `command.batch`, and when Cancel or the next preview drops the command, the journal records a `command.batch` with `discard: true`, the command as its step and the preview as `preview`. A print, export, package or metadata template that the journal already wrote before a save is left out of that entry. A replay of that entry runs the step on the preview and then cancels both, so the document is put back and what the step changed outside it, such as the clipboard, stays, as in the live session. Such a batch refuses a `shape.drawTrail` or `plugin.panelEvent` step, and a preview or step that ends the preview it runs in. An action recording leaves that entry out. Canceling an undo group that has an edit drops the entry with the group's other commands, as it drops a Copy run in the group. An `edit.undoGroup.*` command run inside a panel's preview is journaled where it runs, not with the preview. A preview, or a step of a `command.batch` preview, cannot begin or end an undo group. A `discard: true` batch checks its `preview` (only `command` and `params`, and the keys its command takes) before it ends a preview that is open. The keys of a few commands, such as `flattener.preview`, are not checked, so an unknown key in their params is not refused. The batch also refuses, before it ends the open preview, a command id that no command has, in `preview`, in the steps of a `command.batch` preview or in `commands`, unless a `plugin.*` command runs before it, and a `fileAccess`, `requireSavePath` or `standalonePaints` that is not true or false, on the batch or on a step in `commands` (a `fileAccess` of `null` reads as left out). A batch refused by these checks, for a step it does not accept or for `artboard`, leaves the open preview as it was. A failure when the preview or a step runs comes after the batch has ended the open preview: a preview or a step that fails, ends the preview it runs in (such as `edit.clearHistory`) or switches documents, and an unknown command id after a `plugin.*` command. The batch has then already kept that preview as a step, or canceled it when it was a dialog's live preview or could not be applied again, and the failure does not reopen it. During an add-on dialog's preview, `file.place` adds its art to the document without the preview, as a step of its own that stays after Cancel. While the Type tool edits type, `undo` and `redo` put its caret, with no characters selected, at the end of the text the step changed: after the text it puts back or retypes, or where the text it takes out was. A step that changes no characters, such as a formatting change, leaves the caret and the selection where they are. A `pointer_gesture` held between its `down` and its `up` whose tool edits only on the release (the Blob Brush, the Eraser, the Knife, the Shape Builder) is dropped by a successful `undo` or `redo`, also one inside `command.batch`: its release edits nothing, so the steps to redo stay. This also applies to a Type frame dragged on blank canvas while typing in another text object. Selection-only drags, including Selection, Direct Selection, and Group Selection marquees, and drags that only update a readout or crop box can finish after the history step. A drag that previews its edit is kept as its own step and undone first, as before. Each result also has `name`, the step's English name as History shows it. |
-| `agent_folders` | `{}` | Where VectorCraft opens and saves files for this session: `{read_folder, write_folder}`, each a path or `null`. In the open window, the agent folders the window enforces: those of Preferences › AI Integrations (`Documents/ArtCraft/Agents/VectorCraft` for an empty one), or `null` for both when a saved folder can't be used (a deleted folder, a file) and the window refuses every file (a window from before `agent.folders` was added answers with the saved folders, even one it can't use); in a headless session started for agents, the folders it was confined to (`read_folders` / `write_folders` list them all when a kind has several); a session started without automation roots answers `unrestricted: true`. An app reached with the deprecated `--connect` answers an error: its own `--automation-*-root` flags, if any, confine it. |
+| `agent_folders` | `{}` | Where VectorCraft opens and saves files for this session: `{read_folder, write_folder}`, each a path or `null`. In the open window, the agent folders the window enforces: those of Preferences › AI Integrations (`Documents/ArtCraft/Agents/VectorCraft` for an empty one), or `null` for both when a saved folder can't be used (a deleted folder, a file) and the window refuses every file (a window from before `agent.folders` was added answers with the saved folders, even one it can't use); in a session without a window, the folders on the command line of `mcp` (`read_folders` / `write_folders` list them all when a kind has several). When the open window's folders are not those on the command line, the answer also has a `note` that says so. A session started without folders by *Let agents use files outside their folders* gets `null` for both, `unrestricted: true` and a `note` when it can use any file. With the deprecated `--connect`, the tool returns the app’s folders if the app was started with both root flags, including when the session was started without folders. |
 
 For `ui.dialog.*`, until the next pass closes a dialog whose OK the app accepted, it is unreachable: `"top"` names the dialog under it; with no other dialog open, `"top"` goes to Preferences when it is open, otherwise to an open Simplify or Smooth strip. Confirming or canceling a dialog it was opened from, directly or through other dialogs, is refused without setting any fields. A dialog under it that it was not opened from can still be confirmed or canceled.
 
@@ -2660,7 +2723,8 @@ for a type path. The Transparency panel and Control bar require an active paint 
 without one, their opacity controls are disabled. Unfinished values reset when switching between whole-object and
 frame paint rows. Other `appearance.*` commands without `ids` or `id`, except defaults-only sampling, are refused while type paths are
 selected. `appearance.copyFrom` requires `ids` for explicit object targets; a singular `id` does not bypass the
-frame-selection guard. Create Outlines keeps a painted type path as a path behind the outlined characters. It refuses
+frame-selection guard. Create Outlines keeps a painted type path as a path behind the outlined characters, or as part
+of the one path that type with a 3D effect and paint of its own becomes (see `type.createOutlines`). It refuses
 type in perspective with stored frame paint; detach the type from perspective before converting it. The type path draws behind
 the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai` files write and read a solid fill and a plain
 stroke on the text object's frame or path, and write other fills and strokes as a path behind the type; the editing data
@@ -4724,7 +4788,9 @@ adjustments applied and with the fills and strokes of its groups. The effects, f
 template layer are left out, with a warning, where the art of that layer can't be kept apart from the group's other art. Apart from these limits, one file keeps up to 1,024 images and 256 megapixels of raster effects, those of its layers
 included. An object whose raster effect goes past that is left unexpanded with its members, with a warning, and the
 instance's other objects are still expanded. The raster effects (shadows, glows, blurs, feathering) on art in pattern
-tiles, blends, envelopes, repeats and other live objects are left out, with a warning. Another warning says when art more than 8 deep in symbols and live objects is left out. With
+tiles, blends, envelopes, repeats and other live objects are left out, with a warning. Another warning says when art more than 8 deep in symbols and live objects is left out. The symbol instances that remain
+after the expansion above are written as their art, with at most 16,000,000 objects in all in one file. An instance whose art could pass the limit is left out, with a
+warning, and later instances that fit are still written. With
 `transparentImages: "flatten"`, the visible see-through images of template layers are left out; hidden ones are
 written as `hiddenObjects` says. Each file holds the objects that touch its page after their effects are expanded. The
 page of the art's bounds (`useArtboards: false`, and Full Document in `document.exportForScreens`) is measured without
@@ -5145,7 +5211,7 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"draw_shape","arguments":{"shape":"ellipse","x":10,"y":10,"width":100,"height":80,"fill":"#ff0000"}}}' \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect_document","arguments":{}}}' \
-  | target/release/vectorcraft-cli mcp --headless
+  | target/release/vectorcraft-cli mcp --headless --automation-read-root . --automation-write-root .
 ```
 
 ## Headless batch CLI
@@ -5193,9 +5259,12 @@ file's results. `--commands` may be given more than once (standard input once). 
 must be UTF-8 (a byte order mark is skipped), at most 64 MiB and 100,000 steps, and a malformed step stops the run
 before anything runs, with the step's number and its entry (`entry 3`) or line (`line 3`) in the message.
 
-### What a headless session remembers
+An `--export` file that is the `--in` file under a name with another format's extension (a link to it), or that is
+an `--in` file without an extension, stops the run before anything runs. The drawing is not changed.
 
-`vectorcraft-cli run` and the headless `mcp` server keep these between runs, in folders and files next to the
+### What `vectorcraft-cli run` remembers
+
+`vectorcraft-cli run` keeps these between runs, in folders and files next to the
 preferences (the folder the desktop app uses, so both see the same ones; `VECTORCRAFT_CONFIG_DIR` moves it):
 
 - **Saved PDF presets** (`pdf.preset.save`, `.delete`, `.import`): one `.vcpdfpresets` file per preset in
@@ -5418,11 +5487,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   keep RGB colors in RGB, and a linked placed document or page keeps its file's colors.
 
 Not remembered: the document, anything else. Nothing is read or written when
-`VECTORCRAFT_NO_PREFS` is set, and a server confined with `--automation-read-root` or
-`--automation-write-root` keeps nothing either (the folders are outside its roots). A file that is damaged, too large
+`VECTORCRAFT_NO_PREFS` is set. An `mcp` session without a window has none of these stores. A file that is damaged, too large
 (a profile over 32 MB, a presets file over 1 MB) or not a valid preset or profile is skipped and logged. When the
 desktop app starts, the presets it kept in its preferences file before this folder existed are moved into it; after
-that the folder is the one place they live, so a preset deleted by `vectorcraft-cli` is gone in the app too.
+that the folder is the one place they live, so a preset deleted by `vectorcraft-cli run` is gone in the app too.
 
 ### Reproducible output
 
@@ -9682,7 +9750,7 @@ The rest of this section is VectorCraft's own rules:
   them runs nothing and shows `the script is no longer in the Scripts folder` in the status bar, and they run the
   script again once a file with that path is back. Holding the shortcut's key down runs the script once. A script
   whose saved id is longer than 256 bytes has no row and cannot be a button.
-- The web build has no Scripts folder, and neither has a run with `VECTORCRAFT_NO_PREFS` set.
+- The web build, runs with `VECTORCRAFT_NO_PREFS` set, and `mcp` sessions without a window have no Scripts folder.
 
 `script.listInstalled {}` returns the same listing: `{folder, scripts: [{path, label, folders}], truncated,
 unreadable}`, with the scripts in menu order and `folders` the labels of the subfolders a script is in. `folder` is
@@ -9736,7 +9804,7 @@ The rest of this section is VectorCraft's own rules:
 - Running the startup scripts is itself a `script.*` command, which a script cannot run, so a startup script cannot
   start another round of them. `script.run` called from automation runs alone.
 - The web build has no Startup Scripts folder, and neither has a run with `VECTORCRAFT_NO_PREFS` set.
-  `vectorcraft-cli` uses the same folder and runs it only through `script.startup.run`.
+  `vectorcraft-cli run` uses the same folder and runs it only through `script.startup.run`.
 
 `script.startup.run {reason: launch|menu, then?, maxFuel?}` runs the folder now. `then` holds `script.run`'s
 parameters for a script that runs after the startup scripts. A `then` that `script.run` would refuse, such as a
@@ -11767,8 +11835,9 @@ already walks Image Trace. Short agent entry points:
   divided by the zoom (0.0313 to 640) and kept within that range, so a stroke is fitted at the same tolerance on screen
   at every zoom. A stroke
   that continues a path (`extend`) closes it when `closed` is true: the Pencil and the Paintbrush send it when the
-  stroke ends within Close Paths When Ends Are Within of the path's other end (the cursor shows the closing ring there),
-  a straight Pencil line too, or with Alt held at the release. The stroke's end then joins the other end when it is
+  stroke ends within Close Paths When Ends Are Within of the path's other end after it has been farther away (the cursor
+  shows the closing ring there), a straight Pencil line too, when it ends on that end with Join to Open Path Ends on, or
+  with Alt held at the release. The stroke's end then joins the other end when it is
   within four times the Fidelity of it (at least 6 pt and at most 400 pt), and a straight segment closes the path from
   farther away. Without `closed`, the stroke closes the path when it ends within that four-times-Fidelity distance. The
   Blob Brush's `path.blob` Fidelity stays in points, 0.01 to 100 pt, and is
@@ -14362,9 +14431,12 @@ library, for a style whose only brushed strokes are in its pattern tiles too. Li
 space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
-Contour, Wet Ink and Fine Pen. Each is a solid fill (Charcoal Shade adds a 6 pt stroke, Ink Contour a 2 pt one and Wet Ink
-an 8 pt one) under one object effect that repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
-`sketch.charcoal`, `brushStrokes.inkOutlines`, `brushStrokes.sumiE` and `sketch.graphicPen`, in that order. The
+Contour, Wet Ink and Fine Pen. Each is a solid fill (Ink Contour adds a 2 pt stroke) under one object effect that
+repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `texture.texturizer`,
+`sketch.graphicPen`, `brushStrokes.inkOutlines`, `artistic.smudgeStick` and `sketch.graphicPen`, in that order.
+Charcoal Shade and Fine Pen draw black strokes on white, and the others keep the color of their fill on any shape. A file
+or `.vcstyles` library from VectorCraft 0.27 or earlier opens with the current look of Washed Blue, Bristle Ochre, Pastel
+Heather, Charcoal Shade, Ink Contour, Wet Ink and Damp Paper (Textures) where an appearance is exactly the style's earlier one. The
 colors and effect settings are VectorCraft's own. These are raster effects, so the document's raster effects
 resolution sets how fine they draw.
 
@@ -16672,7 +16744,8 @@ strokes, or a shadow or glow beside that image. When the copies of a live object
 Transform effect that makes them, and use resources held only by a placed file, Expand Appearance turns the object, its
 copies, and their raster effects into one image. Inside that image a shadow's or glow's blend mode does not mix with
 the art behind the object, as when a blur makes the object an image. Such resources alone do not make copies without
-raster effects of their own an image.
+raster effects of their own an image: the images, patterns and symbols that the expanded art uses join the document,
+with a number after the name when the document has another of that name.
 Type with a geometry effect (Outline Object included) or with fills and strokes of its own
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
 type, with the image under it. A group's or layer's own fills and strokes become objects among its members, and its
@@ -22388,8 +22461,8 @@ and fill. A `font`, `style`, `size` or `color` given to `text.create` still wins
 
 The profiles are `.vectorcraft` files named after their category in the `New Document Profiles` folder next to the
 preferences (VectorCraft's own place and form). A category without a file has the shipped profile, which holds the
-defaults. Runs without preferences (`VECTORCRAFT_NO_PREFS`) and the web build have no folder, so every document starts
-with the defaults.
+defaults. Runs without preferences (`VECTORCRAFT_NO_PREFS`), `mcp` sessions without a window, and the web build
+start every document with the defaults.
 
 - `file.newProfiles` lists `{profiles: [{name, customized?, unusable?, path?}], folder?}`. `customized` is true when the
   category has a file. `unusable` is `"not a plain file"` when that file is a link or a folder: `file.new` does not
@@ -22482,10 +22555,17 @@ that come in. With either, a clipping layer whose bounds reach the artboard come
 artboard; other clipping layers are left out. When the copy that `links.embed` or Object › Expand makes nests too deep,
 its deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
 left out, so the copy can lose art. Each gives a warning; a copy that would hold no visible object is refused. The art's
-bounds of a placed file hold its type by its layout box. For a file placed at them with `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add: the canvas
-draws a linked file only inside that box, and output draws what lies past it too. An SVG, DXF, DWG or HP-GL file is not
+bounds of a placed file hold its type by its layout box. For a file placed at them with `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add. Output
+draws what lies past that box too, and so does the canvas once the file is read; of a file of more than 5,000 objects the
+canvas draws only what is inside the box while it draws the file from a bitmap. It draws a file exactly, whatever its
+number of objects, when the bitmap would be longer than 4,096 pixels on a side. An SVG, DXF, DWG or HP-GL file is not
 filtered by its artboard: art beside it comes in too, and its art's bounds include what a layer's own fills, strokes and
-effects add. A placed document's art and symbols draw, on the canvas and in
+effects add. Blend modes in a placed file reach the art below the placed document, unless it isolates blending, on the
+canvas too once the file is read; from a bitmap, the canvas draws a file of more than 5,000 objects by itself, without
+that art.
+When the document stores only a preview of a linked file, the canvas draws the preview, cut at the box and without
+those blends, until the zoom needs a finer picture or something else reads the file.
+A placed document's art and symbols draw, on the canvas and in
 every output, without the template sublayers inside a layer, group, blend, envelope, repeat or Intertwine object with a
 fill, stroke or effect of its own; the art of an opacity mask is read on its own, also on a clipping path. The saved
 preview is the exception: the canvas can show it until the file is read again, and output draws it, with a warning, when
@@ -23506,7 +23586,8 @@ With a color adjustment such as `adjust.hueSaturation` in the list, it makes one
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left in the path's own list and its grid fits within 64 million pixels and 32,768 pixels
-per side. A geometry effect on a visible fill or stroke can keep the shadow on the parent alongside Rasterize.
+per side. The shadow moves onto each copy also when a visible fill or stroke has a geometry effect of its own, unless
+the path has Crop Marks too. A shadow listed after the Transform effect stays on the parent alongside Rasterize.
 Expand Appearance finishes that path's combined effects with Document Raster Effects Settings. With a white document
 raster-effects background, the document's raster clipping mask off, and transparent Bitmap Rasterize, Expand
 Appearance fills the gap with white. PDF and SVG leave it transparent when they use Rasterize's own options.
@@ -23751,7 +23832,9 @@ and those on a fill or stroke of a symbol instance keep `random` on, and can giv
 Blends in dynamic symbols stay live. Copied definitions share one object limit per resource adoption. Making a placed
 document editable warns once if a blend in the placed art or a copied non-dynamic definition stays live because of the
 limit or a color adjustment. `file.place` without `link` does the same, and `action.batch` adds the warning to
-the row of a file that it places. Expanding an envelope around a placed document gives no such warning.
+the row of a file that it places. `effect.expandAppearance` and legacy `.ai` export give the warning when such a blend is
+in a pattern, symbol or graph design of a file that joins the document with the expanded art. Expanding an envelope
+around a placed document gives no such warning.
 
 `object.expand` fits the symbols of a file to all the copies it makes of that file together, the steps of blends
 included, and copies for which a symbol draws the same share its definition. The strokes in a symbol's art scale with
@@ -24185,8 +24268,9 @@ is refused);
 presets (names in use get a number unless `replace`). A preset that takes over 1 MB as a file is refused by both `save`
 and `import`. Saved presets work as `preset`
 in `document.exportPdf`, `document.pdfSettings`, `document.export`/`serialize` with format `pdf` and `.ai` saves.
-They are kept across restarts, in the desktop app and in `vectorcraft-cli` alike (see
-[What a headless session remembers](#what-a-headless-session-remembers)).
+The desktop app and `vectorcraft-cli run` keep them across restarts (see
+[What `vectorcraft-cli run` remembers](#what-vectorcraft-cli-run-remembers)). An `mcp` session without a window
+keeps them only for that session.
 
 ```json
 {"name":"run_command","arguments":{"command":"pdf.preset.save","params":{"name":"Web","preset":"Smallest File Size","compatibility":"1.5"}}}
@@ -25120,6 +25204,11 @@ image that can't be decoded, the image is left out, and `warnings` carries "an i
 from the picture" once for all such images.
 Colorized grayscale and 1-bit images use their process or spot ink; the flattener leaves them alone unless they have opacity, a blending mode, an opacity mask or effects, or overlap other transparent art. Binary coverage leaves underlying art untouched. For a grayscale image, Level 3 leaves white (zero-coverage) pixels out, Level 2 writes them white, and gray midtones are written over white at both levels.
 
+The symbol instances of one page, those inside symbols included, are written with at most 16,000,000 objects in all. An
+instance whose art could pass the limit is left out, and later instances that fit are still written. Symbols nested more than 8
+deep in symbols and brush art are left out too. `warnings` says when either happened. Instances whose art is expanded first
+for the live effects in it, and those in the tiles of overprinting pattern fills, are counted apart, with limits of their own.
+
 PostScript has no transparency: it is flattened first with `flattenerPreset` (`high`, `medium` (default), `low` or a
 saved preset, see `flattener.presets.list`) and `flattener: {…}` options over it (the preset fields of
 `object.flattenTransparency`). An image with partly transparent pixels, and at Level 2 one with fully clear pixels, is
@@ -25585,6 +25674,11 @@ freeform gradient that has points) is at 0% opacity, draw nothing and are left o
 mode, clipping, shadows or blurs. The art of a brush draws under such a gradient too, so it is written. A stroke without
 a paint is left out in the same way, with its brush art. An SVG filter or a Rasterize with a white background, which
 paint without art, still give a warning.
+
+The symbol instances of one picture, those inside symbols included, are written with at most 16,000,000 objects in all. An
+instance whose art could pass the limit is left out, with a warning, and later instances that fit are still written. Instances
+whose art is expanded first for the live effects in it are counted apart, with a limit of their own. The same limits and
+warning apply to a PICT picture and to each page of a CMX file.
 
 The warning that raster effects are left out is given when an effect is left out of the file and the art it applies to
 draws something. EMF, WMF and PICT export write the effects of such art as images, a drop shadow for example, and an
@@ -28255,6 +28349,12 @@ Appearance panel's Characters row, not the characters' formatting) go on paths o
 below the Characters row on one path under the glyph paths, the others on one path over them, in their order and with
 their opacity, blend mode, effects and stroke settings. Their gradients that are not placed are fixed to the type's
 layout box, as the canvas paints them, so one gradient spans every glyph. The group itself has no fills or strokes.
+When the type object has a visible 3D effect that builds solids and fills or strokes of its own that paint, the group
+has one path with those fills and strokes instead, of all the glyphs, the bars, the character strokes that uneven
+scaling makes filled paths and the painted type path, since the effect draws them as one solid in that paint. Inline
+graphics and color glyphs stay objects of their own, over that path when all of its paint is below the Characters row,
+and under it otherwise. The paths described above stay when the outlines hold an image (a bitmap color glyph, or an
+image in the symbol of an inline graphic), and when all the characters are color glyphs, with or without bars.
 It takes the type object's name, opacity, blend mode, Isolate Blending, Opacity & Mask Define Knockout Shape, opacity
 mask and effects. Type that is hidden or locked in a selected group stays so as outlines. The effects (the object's own, which apply to the type as a whole) keep their order, settings and
 hidden state and stay live on the group; none of them is copied onto the glyph paths. Geometry effects on the group
@@ -28738,9 +28838,9 @@ The custom dictionary holds words every check takes as right, in every language.
 adds one (Check Spelling's Add; one word of at most 64 characters, kept in lower case) and says whether it was new;
 `text.spelling.removeWord {word}` deletes one and `text.spelling.changeWord {word, to}` replaces one (Edit Custom
 Dictionary's Delete and Change; an error when `word` isn't there); `text.spelling.dictionary` lists them, sorted. The
-desktop app and `vectorcraft-cli` (its `mcp` and `run` sessions) keep them in `Custom Dictionary.txt` next to the
-preferences, one word per line; without preferences (`VECTORCRAFT_NO_PREFS`, the web app) they last until the app
-closes. `text.spelling.ignoreAll {word}` is Ignore All: the active document's checks skip the word, in
+desktop app and `vectorcraft-cli run` keep them in `Custom Dictionary.txt` next to the preferences, one word per line.
+In an `mcp` session without a window, the web app, or a run with `VECTORCRAFT_NO_PREFS`, the words last for that
+session. `text.spelling.ignoreAll {word}` is Ignore All: the active document's checks skip the word, in
 any case, while the document is open. It is not saved and not an undo step.
 
 In the app, Edit › Edit Custom Dictionary… (`text.spelling.dictionary` with no params, from the menus) opens a dialog of
@@ -31207,8 +31307,8 @@ panels as they are.
 
 ## Plug-ins
 
-WebAssembly plug-ins ([plugins.md](plugins.md)) are reached through commands; the desktop app and an unconfined
-`vectorcraft-cli` keep the ones `plugin.install` installs in a `Plug-ins` folder next to the preferences and install
+WebAssembly plug-ins ([plugins.md](plugins.md)) are reached through commands; the desktop app and
+`vectorcraft-cli run` keep the ones `plugin.install` installs in a `Plug-ins` folder next to the preferences and install
 them again at startup (`plugin.remove` deletes them there). A window or process locks `disabled.lock` in that folder
 while it changes it, so installs, removals, grants and plug-in settings from two of them do not mix; when the file can't
 be locked, `plugin.install` and `plugin.remove` fail and change nothing:
@@ -31435,9 +31535,9 @@ in the focused window for half a second, counted again for every new question an
 back. A question that a request asked, directly or through a file dialog it opened, can't be approved by the person
 either: the reply adds `approval: "personMustStartInstall"`, OK stays disabled, and the person installs the plug-in
 with Object › Plug-ins › Install Plug-in… themselves. A request's `replace: true` doesn't skip the question about
-taking another module's place. A `vectorcraft-cli mcp` started with `--allow-plugin-grants`
-accepts `grant` and `allowHeavy` from any request, in that session only (headless; it can't be combined with
-`--connect`, `--automation-read-root` or `--automation-write-root`). A server confined to folders has no plug-in
+taking another module's place. A `vectorcraft-cli run` started with `--allow-plugin-grants`
+accepts `grant` and `allowHeavy` from any request, in that run only. `mcp` doesn't take the flag: without a window,
+its server has no plug-in
 store, so it reads no `grants.json`, and a module that lists permissions or asks for a heavy budget does not install
 there. Without `--allow-plugin-grants` and without a recorded grant for the module, `plugin.install` returns an error
 naming the permissions needed. With `VECTORCRAFT_NO_PREFS` set there is no store, and a `grant` accepted under the
@@ -31608,7 +31708,7 @@ folders; Linux and BSD: `/usr/share/fonts`,
 Flatpak sandbox the host's fonts, and the folders fontconfig's configuration lists (`<dir>` in `/etc/fonts/fonts.conf`
 and the files it includes: where packages add theirs, such as TeX fonts under `/usr/share/texmf/fonts`)). Faces without outlines VectorCraft draws (no `glyf`, `CFF`, `CFF2` or `VARC` table, such
 as bitmap-only fonts) are left out. The scan also reads the folder the `fontsFolder` preference names (Preferences › Type ›
-Additional Fonts Folder) with its subfolders and, in the desktop app and `vectorcraft-cli`, VectorCraft's own `Fonts` folder
+Additional Fonts Folder) with its subfolders. The desktop app and `vectorcraft-cli` (including `mcp`) also read VectorCraft's own `Fonts` folder
 next to the preferences: `~/Library/Application Support/VectorCraft/Fonts` on macOS, `%APPDATA%\VectorCraft\Fonts` on
 Windows, and `$XDG_CONFIG_HOME/vectorcraft/Fonts` or `~/.config/vectorcraft/Fonts` on Linux and BSD. `text.addFontFiles`
 copies fonts into that folder. The installed fonts are cataloged once per session (in the background when the app starts, else on the first lookup
@@ -31617,7 +31717,7 @@ by family name), so opening, placing, pasting and importing files find them what
 files, and those that gave no fonts. The first launch of another build reads every file. The lists are in the folder `Font List` in `~/Library/Caches/VectorCraft` on macOS, `%LOCALAPPDATA%\VectorCraft` on
 Windows, and `$XDG_CACHE_HOME/vectorcraft` or `~/.cache/vectorcraft` on Linux and BSD, or next to the preferences in a
 portable copy, a nightly build or with `VECTORCRAFT_CONFIG_DIR`. They can be deleted: the next launch reads every font
-file and saves the list again. With `VECTORCRAFT_NO_PREFS` no list is read or saved. `text.fontList`
+file and saves the list again. With `VECTORCRAFT_NO_PREFS`, no list is read or saved. `text.fontList`
 lists the active document's composite fonts first, then
 every other family available, the installed ones included, each by its English (canonical) name — the same string
 `text.setStyle {font}` and documents use — without the system's hidden families, whose names start with "."
@@ -32323,6 +32423,11 @@ It scales with the envelope, counts with and without `distortAppearance`, and st
 edited later. On leaving Edit Contents, the margins hold how far strokes reach past that box. A `.ai` has no
 place for the difference, so such an envelope is saved there as its art.
 
+An envelope also keeps its box when an image in it is traced, when the view of the tracing changes and when the tracing is
+released: `imageTrace.make`, `imageTrace.makeAndExpand`, `imageTrace.setView` and `imageTrace.release`. A live
+tracing without paths counts as its image when nothing else in the envelope has a box. An `imageTrace.makeAndExpand` that
+makes no paths puts an empty group in place of the image, so an envelope that held only the image has no box after it.
+
 With `keepStrokeWeight`, which needs `distortAppearance` and goes off with it, the strokes of paths in an envelope
 paint along the distorted paths at their own weight, as those of type do, and geometry effects still bend. An envelope
 opened from a `.ai` that draws its strokes so has it on. `object.envelope.options` sets it, and `object.envelope.info`
@@ -32401,8 +32506,25 @@ its 4,000,000 objects, a Warp effect on it leaves its images unwarped. The piece
 the finished art. In a group with geometry effects, a stroke with a gradient along or across it in an envelope keeps its
 weight through that envelope and bends as a filled outline only with the envelopes around the group. A 3D effect builds
 its solid from the bent art, and the effects listed with it apply in order, with
-Distort Appearance on too. The own geometry
-effects of a live object that is itself a clipping path reshape the region it clips to. Without Distort Appearance all these
+Distort Appearance on too. Type with a 3D effect on a fill or stroke of its own, and none on the type itself, bends as
+one outline of all its characters that only its own fills and strokes paint, as it is drawn outside an envelope. Its
+outlines stay separate when that 3D effect builds nothing before the bend, and where an object around it takes the
+shapes of its members, as a group with a Pathfinder effect does. A composite print that flattens transparency with
+`advanced.overprints` set to `simulate` draws such type as the canvas does, in an envelope or not, and leaves out the overprints of its characters,
+which paint nothing there. It still draws the outlines, which the characters paint, in a group or layer with a fill or
+stroke of its own or with a Pathfinder, 3D, Crop Marks or Vector Halftone effect, in a compound shape or Shaper group,
+for the fills and strokes of type that is a clipping path, in a repeat, blend or symbol instance with effects, in a
+Repeater whose boundary distorts it, and in a symbol instance in perspective on the page. Three of these have an
+exception. A group or layer on the page with a fill or stroke of its own and no effects but raster effects keeps the type
+and paints its outlines apart from it, but not for type in a repeat, blend or envelope in that group. A group or layer on
+the page with a 3D effect keeps the type when all visible type in it has a fill or stroke of its own that paints, no
+effects and no inline graphics, when it holds no symbol instance or live object, and when the groups in it that hold
+overprinting type are no clip groups and have no effects, fills or strokes of their own. A repeat whose effects are
+neither Pathfinder nor 3D effects keeps the type in an envelope in it. Geometry and raster effects
+on a fill or stroke of a symbol instance count only on its topmost fill and topmost stroke, when visible at more than
+0% opacity, and those on a fill or stroke of a repeat or blend do not count. 3D effects and color adjustments on their fills and strokes count on the page and not in
+an envelope. In an envelope, a repeat, blend or symbol instance whose only effects are raster effects and color
+adjustments on the object itself keeps such type as the canvas draws it. The own geometry effects of a live object that is itself a clipping path reshape the region it clips to. Without Distort Appearance all these
 effects, fills and strokes apply to the bent art. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
 and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` files also bend these effects with the
 art when Distort Appearance is on. The art of PDF, `.ai`, SVG, EPS, EMF, WMF, PICT, CMX, DXF, DWG and HP-GL files,

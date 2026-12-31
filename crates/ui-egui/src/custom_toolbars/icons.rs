@@ -1803,7 +1803,6 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-plugin-last-options", include_bytes!("../../../../assets/icons/dc-plugin-last-options.svg")),
     ("dc-plugin-reload", include_bytes!("../../../../assets/icons/dc-plugin-reload.svg")),
     ("dc-precise-cursors", include_bytes!("../../../../assets/icons/dc-precise-cursors.svg")),
-    ("dc-prefs-integrations", include_bytes!("../../../../assets/icons/dc-prefs-integrations.svg")),
     ("dc-prefs-reset", include_bytes!("../../../../assets/icons/dc-prefs-reset.svg")),
     ("dc-presentation-mode", include_bytes!("../../../../assets/icons/dc-presentation-mode.svg")),
     ("dc-preview-in-browser", include_bytes!("../../../../assets/icons/dc-preview-in-browser.svg")),

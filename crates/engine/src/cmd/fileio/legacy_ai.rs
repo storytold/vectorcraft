@@ -199,6 +199,23 @@ fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(See
     Ok((mode, hidden, outline_text, boards))
 }
 
+/// Adds to `warnings` what expanding the appearances left as it was or lost, as `raster` counted it.
+fn note_expansion_losses(warnings: &mut Vec<String>, raster: &super::super::effectcmd::RasterBudget) {
+    use super::super::effectcmd::{EFFECTS_LEFT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKES_LEFT};
+
+    let losses = [
+        (raster.left > 0, RASTER_EFFECTS_LEFT),
+        (raster.strokes_left > 0, STROKES_LEFT),
+        (raster.patterns_left > 0, PATTERNS_LEFT),
+        (raster.effects_left > 0, EFFECTS_LEFT),
+        (raster.blends_lost, super::super::rasterfx::BLENDS_LOST),
+        (raster.random_blend_refused, vectorcraft_flatten::placed::RANDOM_BLEND_REFUSED),
+    ];
+    for (_, warning) in losses.into_iter().filter(|(lost, _)| *lost) {
+        note(warnings, warning);
+    }
+}
+
 /// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
 /// `range`; default all). The document's links are looked for from `base`.
 pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
@@ -243,21 +260,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
             let drawn = super::save::DrawnBoxes::of(&d);
             super::save::keep_art_on(&mut d, page, &drawn);
         }
-        if raster.left > 0 {
-            note(&mut enc.warnings, super::super::effectcmd::RASTER_EFFECTS_LEFT);
-        }
-        if raster.strokes_left > 0 {
-            note(&mut enc.warnings, super::super::effectcmd::STROKES_LEFT);
-        }
-        if raster.patterns_left > 0 {
-            note(&mut enc.warnings, super::super::effectcmd::PATTERNS_LEFT);
-        }
-        if raster.effects_left > 0 {
-            note(&mut enc.warnings, super::super::effectcmd::EFFECTS_LEFT);
-        }
-        if raster.blends_lost {
-            note(&mut enc.warnings, super::super::rasterfx::BLENDS_LOST);
-        }
+        note_expansion_losses(&mut enc.warnings, &raster);
         symbols.warnings(&mut enc.warnings);
         if fallback {
             note(&mut enc.warnings, vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES);
