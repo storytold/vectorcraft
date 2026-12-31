@@ -2181,10 +2181,17 @@ fn graphic_style_apply_replaces_the_stack() {
 #[test]
 fn a_replaced_appearance_does_not_keep_the_copies_together() {
     let mut s = session();
-    rect(&mut s, 100.0);
+    let a = rect(&mut s, 100.0);
     let name = run(&mut s, "graphicStyle.new", json!({"name": "Plain"}))["name"].clone();
     let b = rect(&mut s, 250.0);
-    for (id, p) in [("appearance.clear", json!({})), ("graphicStyle.apply", json!({ "name": name }))] {
+    run(&mut s, "effect.apply", json!({"effect": "distort.roughen"}));
+    for (id, p) in [
+        ("appearance.reduceToBasic", json!({})),
+        ("appearance.clear", json!({})),
+        ("appearance.copyFrom", json!({"source": a.0, "ids": [b.0]})),
+        ("appearance.clear", json!({})),
+        ("graphicStyle.apply", json!({ "name": name })),
+    ] {
         let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(b).unwrap();
         n.extras_mut().copies_together = true;
         run(&mut s, id, p);

@@ -315,13 +315,11 @@ pub(crate) fn override_text_chars(t: &mut vectorcraft_doc::TextObject, ap: &Appe
 /// take `g`'s appearance as it is share one copy of it, made in `shared` the first time; an object
 /// whose placed gradients land on its own bounds gets its own.
 fn style_node(n: &mut Node, g: &GraphicStyle, shared: &mut Option<Shared<Appearance>>, chars: bool) {
-    n.appearance = match g.appearance_on(n) {
+    let look: Shared<Appearance> = match g.appearance_on(n) {
         Cow::Borrowed(ap) => shared.get_or_insert_with(|| Shared::new(ap.clone())).clone(),
         Cow::Owned(ap) => ap.into(),
     };
-    if n.extras().copies_together {
-        n.extras_mut().copies_together = false;
-    }
+    n.replace_look(look);
     if chars {
         override_chars(n, &g.appearance);
     }
