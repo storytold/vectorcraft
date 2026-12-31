@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::symbols::{instance_center, is_symbol_set, stored_natural_size};
 use super::{
-    Affine, Document, EngineError, HALF, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, Vec2, bad, ids_json, json, named_ids,
+    Affine, Brush, Document, EngineError, HALF, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, Vec2, bad, brush, ids_json, json,
+    named_ids,
 };
 
 /// Method: how the Scruncher, Sizer, Spinner, Stainer, Screener and Styler adjust instances.
@@ -87,7 +88,7 @@ pub(super) fn spacing(density: f64) -> f64 {
 
 /// The document key that holds each symbol set's Symbol Set Density: `{set id: density}`, written
 /// when the Symbol Sprayer creates a set and when `symbol.setDensity` spaces it, and copied to a
-/// copy of a set by [`Document::reid`].
+/// copy of a set by [`Document::reid`], or by [`Document::carry_set_densities`] from another document.
 const SET_DENSITY_KEY: &str = Document::SYMBOL_SET_DENSITY_KEY;
 
 /// The Symbol Set Density symbol set `set` was created at or last given (None when not recorded).
@@ -95,8 +96,21 @@ fn set_density_of(d: &Document, set: NodeId) -> Option<f64> {
     d.unknown.get(SET_DENSITY_KEY)?.get(set.0.to_string())?.as_f64().filter(|v| (1.0..=10.0).contains(v))
 }
 
+/// Adds to `out` the ids of the symbol sets in `art`, opacity masks included, as the density record names them.
+fn note_sets<'a>(art: impl Iterator<Item = &'a Node>, out: &mut HashSet<String>) {
+    let mut masks = HashSet::new();
+    for n in art {
+        vectorcraft_doc::swatches::walk_with_masks_once(n, &mut masks, &mut |n| {
+            if is_symbol_set(n) {
+                out.insert(n.id.0.to_string());
+            }
+        });
+    }
+}
+
 /// Record `density` as the Symbol Set Density of `sets`, and drop the records of ids that are no
-/// longer symbol sets.
+/// longer symbol sets on the layers or in the art of symbols, graph designs, patterns, brushes and opacity
+/// masks.
 pub(crate) fn record_set_density(d: &mut Document, sets: &[NodeId], density: f64) {
     let mut map = match d.unknown.get(SET_DENSITY_KEY) {
         Some(Value::Object(m)) => m.clone(),
@@ -105,7 +119,18 @@ pub(crate) fn record_set_density(d: &mut Document, sets: &[NodeId], density: f64
     for set in sets {
         map.insert(set.0.to_string(), json!(density));
     }
-    map.retain(|k, _| k.parse::<u64>().ok().and_then(|id| d.node(NodeId(id))).is_some_and(is_symbol_set));
+    let on_layers = |k: &String| k.parse::<u64>().ok().and_then(|id| d.node(NodeId(id))).is_some_and(is_symbol_set);
+    // The other ids are looked for in one pass over all art.
+    let mut stored = HashSet::new();
+    if !map.keys().all(on_layers) {
+        note_sets(d.art_roots().map(|art| &**art), &mut stored);
+    }
+    // The brush library is read only for an id that is in no other art. The default brushes of a document that
+    // stores none have no symbol sets.
+    if d.unknown.contains_key(brush::DOC_KEY) && !map.keys().all(|k| stored.contains(k) || on_layers(k)) {
+        note_sets(brush::library(d).iter().flat_map(Brush::art), &mut stored);
+    }
+    map.retain(|k, _| stored.contains(k) || on_layers(k));
     if map.is_empty() {
         d.unknown.remove(SET_DENSITY_KEY);
     } else {

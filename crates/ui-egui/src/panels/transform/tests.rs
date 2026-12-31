@@ -11,6 +11,13 @@ fn bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     object_bar_fields(app, ui, panel_groups());
 }
 
+/// The Control bar's X, Y, W and H for the active artboard.
+fn bar_artboard(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if let Some((i, r)) = tool_artboard(app) {
+        artboard_bar_fields(app, ui, i, r);
+    }
+}
+
 /// The state of panel-menu row `id`, as the panel menus' states give it.
 fn row_state(app: &VectorcraftApp, id: &str) -> Option<CommandState> {
     let mut states = CommandStates::new();
@@ -481,6 +488,48 @@ fn the_transform_popover_shows_its_fields_whole_beside_their_labels() {
     }
 }
 
+/// The wheel over an unfocused Control bar field leaves the object or artboard unchanged.
+#[test]
+fn the_wheel_over_an_unfocused_control_bar_field_changes_nothing() {
+    let mut object = new_app();
+    object.run("shape.rectangle", json!({"x": 80, "y": 90, "width": 100, "height": 50})).unwrap();
+    let mut artboard = new_app();
+    artboard.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    for (app, draw, width) in [(object, bar as Draw, 100.0), (artboard, bar_artboard, 300.0)] {
+        let mut p = Panel::new(app, draw);
+        p.room(egui::vec2(1600.0, 400.0));
+        p.frame();
+        let depth = undo_depth(&p.app());
+        let at = p.rect("Width").center();
+        p.frame_with(vec![egui::Event::PointerMoved(at)]);
+        p.wheel_on("Width", 2);
+        p.end_wheel();
+        assert_eq!(p.value("Width"), Some(pt(width)));
+        assert_eq!(undo_depth(&p.app()), depth);
+    }
+}
+
+/// An interaction that follows an artboard's X gesture with no frame between them counts from the live ruler origin.
+#[test]
+fn a_new_interaction_after_an_artboard_x_gesture_reads_the_live_origin() {
+    let mut app = new_app();
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    let zero = app.ruler_origin();
+    let mut p = panel(app);
+    let at = p.rect("X position").center();
+    p.frame_with(vec![egui::Event::PointerMoved(at)]);
+    p.wheel_on("X position", 2);
+
+    let mut app = p.app();
+    assert!(app.session.in_interaction());
+    assert_eq!(artboard_zero(&app), zero);
+    assert_ne!(app.ruler_origin(), zero);
+    // Replace the interaction between frames so the panel never sees an idle pass.
+    app.session.commit_interaction().unwrap();
+    app.session.begin_interaction("Another edit").unwrap();
+    assert_eq!(artboard_zero(&app), app.ruler_origin());
+}
+
 /// #1597: with only ruler guides selected the panel shows their X or Y, and nothing of the art.
 #[test]
 fn selected_guides_show_their_position() {
@@ -819,11 +868,6 @@ fn a_target_change_during_a_size_edit_keeps_another_preview_open() {
 #[test]
 fn an_artboard_change_during_a_size_edit_drops_the_value() {
     use egui::{Key, Modifiers};
-    let bar_artboard: Draw = |app, ui| {
-        if let Some((i, r)) = tool_artboard(app) {
-            artboard_bar_fields(app, ui, i, r);
-        }
-    };
     // How the other artboard comes under the fields, and its number afterward.
     let switches: [(&str, Value, usize); 2] =
         [("tool.setOption", json!({"tool": "artboard", "values": {"active": 1}}), 1), ("artboard.reorder", json!({"index": 0, "to": 1}), 0)];
@@ -2099,7 +2143,8 @@ fn picking_the_general_unit_or_changing_it_ends_the_choice() {
     app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 1000, "height": 72})).unwrap();
     let mut p = panel(app);
     let general = p.value("Width");
-    pick_size_unit(&mut p, Unit::Feet);
+    // Feet and Feet & Inches show the same text, so another unit has to show the choice.
+    pick_size_unit(&mut p, Unit::Yards);
     assert_ne!(p.value("Width"), general);
     pick_size_unit(&mut p, Unit::FeetInches);
     assert_eq!(p.value("Width"), general);

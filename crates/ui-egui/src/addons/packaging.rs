@@ -251,7 +251,7 @@ fn show_check(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         if MenuItem::new(tl!("Copy Finding")).show(ui).ran {
             app.clipboard_out = Some(crate::i18n::msg(&issue.message));
-            app.status(tl!("Copied finding"));
+            app.status("Copied finding");
         }
     });
     if shown.output.closed.is_some() {

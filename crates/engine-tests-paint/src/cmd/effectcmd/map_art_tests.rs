@@ -72,6 +72,32 @@ fn map_art_sets_edits_and_removes_a_surfaces_map_one_undo_step_each() {
     assert_eq!(s.doc().unwrap().doc.layers, before.layers);
 }
 
+/// A map stored with its surface as `1.0` is not drawn, so giving it again with `1` changes the effect,
+/// in one undo step. Giving the stored map again changes nothing.
+#[test]
+fn a_map_stored_with_a_float_surface_is_repaired_by_the_whole_number() {
+    let (mut s, id) = setup("threeD.classicExtrude");
+    s.execute("threeD.mapArt", &json!({"surface": 1, "symbol": "Mark"})).unwrap();
+    s.edit("t", |d, _| {
+        d.node_mut(id).unwrap().appearance.effects[0].params["mapArt"][0]["surface"] = json!(1.0);
+        Ok(())
+    })
+    .unwrap();
+    let history = undo_len(&s);
+    let given = json!({"index": 0, "item": null, "params": {"mapArt": [map(1, 0.0, (100.0, 100.0), 0.0)]}});
+    for _ in 0..2 {
+        s.execute("effect.setParams", &given).unwrap();
+        assert_eq!(params(&s, id)["mapArt"][0]["surface"], json!(1));
+        assert_eq!(undo_len(&s), history + 1);
+    }
+    let mut invalid = given;
+    invalid["params"]["mapArt"][0]["surface"] = json!(1.0);
+    let error = s.execute("effect.setParams", &invalid).unwrap_err().to_string();
+    assert!(error.contains("`surface`, a whole number"), "{error}");
+    assert_eq!(params(&s, id)["mapArt"][0]["surface"].as_u64(), Some(1));
+    assert_eq!(undo_len(&s), history + 1);
+}
+
 #[test]
 fn a_map_past_the_surface_count_can_still_be_removed() {
     let (mut s, id) = setup("threeD.classicExtrude");

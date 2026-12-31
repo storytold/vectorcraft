@@ -1856,7 +1856,197 @@ fn a_3d_effect_builds_the_faces_of_bent_type_once() {
     }
 }
 
-/// So does a 3D effect on a group or a symbol instance that holds the type in the envelope.
+/// Type with a 3D effect on one of its own fills bends as the one object it is outside an envelope: its
+/// other fill stays flat beside the faces, wherever its characters are listed, the paint of its
+/// characters is left out, and a Pathfinder effect of the type combines the flat fill with the faces. A
+/// flat envelope and Expand draw what the type draws on the page.
+#[test]
+fn a_3d_effect_on_a_fill_of_bent_type_keeps_its_other_fill() {
+    let doc = Document::new(400.0, 400.0);
+    let yellow = || Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+    let shows_yellow = |rows: &[(Rect, Paint)]| rows.iter().any(|(_, paint)| *paint == yellow());
+    let mut extruded = FillLayer::new(red());
+    extruded.effects.push(extrude());
+    let items = vec![AppearanceItem::Fill(extruded), AppearanceItem::Fill(FillLayer::new(yellow()))];
+    for below in [0, 1, 2] {
+        let mut object = two_run_type(102);
+        object.appearance = Appearance { items: items.clone(), ..Default::default() }.into();
+        object.appearance.set_contents_at(below);
+        for effects in [vec![], vec![fx("pathfinder.add", json!({}))]] {
+            let what = format!("{below} fills below the characters, {} effects", effects.len());
+            let one = with_effects(&as_one_object(&object), &effects);
+            let object = with_effects(&object, &effects);
+            let bent = |n: &Node| expand_live_deep(Some(&doc), &squeezed(on_a_page(n.clone()), EnvelopeOptions::default()));
+            let (art, whole) = (bent(&object), bent(&one));
+            let expected = face_colors(&doc, &whole);
+            assert_same_faces(&face_colors(&doc, &art), &expected, &what);
+            assert_same_faces(&face_colors(&doc, &settled(&doc, &art)), &expected, &format!("{what}, expanded"));
+            assert_same_faces(&colors(&art), &colors(&whole), &format!("{what}, all paint"));
+
+            let mut envelope = squeezed(on_a_page(object.clone()), EnvelopeOptions::default());
+            let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
+            **kind = EnvelopeKind::Warp { style: "squeeze".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+            let (flat, page) = (face_colors(&doc, &expand_live_deep(Some(&doc), &envelope)), face_colors(&doc, &object));
+            assert_eq!(shows_yellow(&flat), shows_yellow(&page), "{what}: {flat:?} and {page:?}");
+            assert!(shows_yellow(&page) || !effects.is_empty(), "{what}: {page:?}");
+        }
+    }
+}
+
+/// Type with characters of its own colors, a 3D effect on its lower fill or stroke and a flat yellow fill
+/// above it, for each kind of fill and stroke that builds faces: an extruded and a revolved fill, an
+/// extruded stroke, and an extruded fill of type in perspective.
+fn types_with_an_item_solid() -> Vec<(&'static str, Node)> {
+    let filled = |effect: Effect| {
+        let mut fill = FillLayer::new(red());
+        fill.effects.push(effect);
+        AppearanceItem::Fill(fill)
+    };
+    let mut stroke = StrokeLayer::new(red(), 2.0);
+    stroke.effects.push(extrude());
+    let object = |item: AppearanceItem| {
+        let mut n = two_run_type(102);
+        let yellow = FillLayer::new(Paint::solid(Color::rgb(1.0, 1.0, 0.0)));
+        n.appearance = Appearance { items: vec![item, AppearanceItem::Fill(yellow)], ..Default::default() }.into();
+        n
+    };
+    let mut receding = object(filled(extrude()));
+    let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    receding.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..Default::default() }));
+    vec![
+        ("an extruded fill", object(filled(extrude()))),
+        ("a revolved fill", object(filled(fx(crate::REVOLVE, json!({ "segments": 8 }))))),
+        ("an extruded stroke", object(AppearanceItem::Stroke(stroke))),
+        ("an extruded fill in perspective", receding),
+    ]
+}
+
+/// The one bent object that type with a 3D effect on a fill or stroke of its own is stays that object where
+/// a geometry effect or an opacity mask evaluates the envelope: an effect on the envelope, on the canvas
+/// and exported, on a group that holds it, also when that group is in another envelope, and in a mask, on
+/// the canvas and in print artwork. The colors of its characters are left out in each.
+#[test]
+fn an_effect_around_bent_type_with_a_3d_fill_keeps_it_one_object() {
+    let doc = Document::new(400.0, 400.0);
+    let in_a_group = |n: Node| Node::group(NodeId(150), vec![Arc::new(n)]);
+    for (what, object) in types_with_an_item_solid() {
+        let one = as_one_object(&object);
+        let plain = |n: &Node| colors(&expand_live_deep(Some(&doc), &bent_page(n.clone())));
+        assert_same_faces(&plain(&object), &plain(&one), what);
+
+        let effected = |n: &Node| with_effects(&bent_page(n.clone()), &[moved(40.0)]);
+        let canvas = |n: &Node| colors(&reshape(Some(&doc), &effected(n), None).expect("the effect reshapes the envelope"));
+        assert_same_faces(&canvas(&object), &canvas(&one), &format!("{what}, effect on the envelope"));
+        let exported = |n: &Node| exported_colors(&doc, effected(n));
+        assert_same_faces(&exported(&object), &exported(&one), &format!("{what}, effect on the envelope, exported"));
+
+        let grouped = |n: &Node| colors(&in_moved_group(&doc, bent_page(n.clone())));
+        assert_same_faces(&grouped(&object), &grouped(&one), &format!("{what}, effect on the group"));
+        let nested = |n: &Node| {
+            let group = with_effects(&in_a_group(bent_page(n.clone())), &[moved(1.0)]);
+            colors(&expand_live_deep(Some(&doc), &squeezed(group, bending())))
+        };
+        assert_same_faces(&nested(&object), &nested(&one), &format!("{what}, effect on a group in an envelope"));
+
+        let all = |_: usize| true;
+        for reserve in [None, Some(&all as &dyn Fn(usize) -> bool)] {
+            let masked = |n: &Node| colors(&crate::reshape::outlined_mask_art(Some(&doc), &in_a_group(bent_page(n.clone())), reserve));
+            assert_same_faces(&masked(&object), &masked(&one), &format!("{what}, in a mask, reserving: {}", reserve.is_some()));
+        }
+    }
+}
+
+/// So it does in a symbol whose instance has an effect on its fill, on the canvas and in print artwork.
+#[test]
+fn a_fill_effect_of_an_instance_keeps_bent_type_with_a_3d_fill_one_object() {
+    let row_art = |n: &Node, print: bool| {
+        let mut doc = Document::new(400.0, 400.0);
+        let mut art = bent_page(n.clone());
+        doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(art.clone()), dynamic: false });
+        let mut instance = Node::new(NodeId(108), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let mut fill = FillLayer::new(Paint::None);
+        fill.effects.push(moved(3.0));
+        instance.appearance.items.push(AppearanceItem::Fill(fill));
+        if print {
+            let symbols = doc.symbol_boxes().quick();
+            let transfer = InstanceEffectTransfer::new(&symbols);
+            transfer.transfer_instance(&instance, &mut art, &|_| true, &|_, _, _, _| None, &HashSet::new()).expect("print takes the art");
+        } else {
+            add_instance_row_effects(Some(&doc), &instance, &mut art);
+        }
+        colors(&art)
+    };
+    for (what, object) in types_with_an_item_solid() {
+        let one = as_one_object(&object);
+        for print in [false, true] {
+            assert_same_faces(&row_art(&object, print), &row_art(&one, print), &format!("{what}, in print: {print}"));
+        }
+    }
+}
+
+/// A gradient on a flat fill beside the faces is placed on the path that bends where it is on the page.
+#[test]
+fn a_gradient_beside_the_faces_of_bent_type_keeps_its_place() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let mut extruded = FillLayer::new(red());
+    extruded.effects.push(extrude());
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut object = two_run_type(102);
+    let items = vec![AppearanceItem::Fill(extruded), AppearanceItem::Fill(FillLayer::new(gradient.clone()))];
+    object.appearance = Appearance { items, ..Default::default() }.into();
+    let gradients = |rows: Vec<(Rect, Paint)>| -> Vec<Paint> {
+        rows.into_iter().map(|(_, paint)| paint).filter(|paint| matches!(paint, Paint::Gradient(_))).collect()
+    };
+    let page = gradients(face_colors(&Document::new(400.0, 400.0), &object));
+    assert_eq!(page.len(), 1, "{page:?}");
+    assert_ne!(page[0], gradient, "the page gives the gradient a place");
+    assert_eq!(gradients(colors(&crate::solids::type_as_path(&object).expect("outlines"))), page);
+}
+
+/// The mesh of an extruded freeform gradient on bent type shows it as that of the type does outside an
+/// envelope: as a picture, and in one color for type in perspective.
+#[test]
+fn a_freeform_gradient_on_the_mesh_of_bent_type_shows_as_on_the_page() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+    let doc = Document::new(400.0, 400.0);
+    let in_one_color = |n: &Node| -> Vec<bool> { crate::three_d_meshes(n).expect("meshes").iter().map(|mesh| mesh.averaged).collect() };
+    for in_perspective in [false, true] {
+        let mut gradient = GradientPaint::new(Gradient::default());
+        gradient.gradient.kind = GradientKind::Freeform;
+        let mut fill = FillLayer::new(Paint::Gradient(Box::new(gradient)));
+        fill.effects.push(extrude());
+        let mut object = two_run_type(102);
+        object.appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }.into();
+        if in_perspective {
+            let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+            object.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..Default::default() }));
+        }
+        let mut bent = vec![];
+        expand_live_deep(Some(&doc), &squeezed(on_a_page(object.clone()), EnvelopeOptions::default())).walk(&mut |n| {
+            if crate::has_solid(n) {
+                bent.extend(in_one_color(n));
+            }
+        });
+        assert_eq!((in_one_color(&object), bent), (vec![in_perspective], vec![in_perspective]));
+    }
+}
+
+/// Where something takes the shapes of type with a 3D effect on a fill or stroke of its own, as a group with
+/// a Pathfinder effect does, the type gives its outlines and not the one object that builds the faces.
+#[test]
+fn type_with_a_3d_fill_gives_its_outlines_where_its_shapes_are_taken() {
+    let doc = Document::new(400.0, 400.0);
+    for (what, object) in types_with_an_item_solid() {
+        let whole = || crate::live::type_with_item_solid(Some(&doc), &object).map(|n| matches!(n.kind, NodeKind::Path { .. }));
+        let alone = whole();
+        let shapes = crate::reshape::PathShapes::enter();
+        let taken = whole();
+        drop(shapes);
+        assert_eq!((alone, taken, whole()), (Some(true), None, Some(true)), "{what}");
+    }
+}
+
+/// A 3D effect on a group or a symbol instance that holds the type in the envelope builds them once too.
 #[test]
 fn a_3d_effect_around_type_in_an_envelope_builds_its_faces_once() {
     let object = type_painted(102, true, false);

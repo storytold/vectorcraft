@@ -10,7 +10,9 @@ use craft_geom::{Affine, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::placed_document::{FileArt, start_brush_spaces};
 use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, PatternDef, PlacedDocument, Scaling, SymbolBoxes, symbol_overrides};
+use vectorcraft_doc::{
+    Appearance, ChangedMasks, Document, Effect, Node, NodeId, NodeKind, PatternDef, PlacedDocument, Scaling, SymbolBoxes, symbol_overrides,
+};
 
 use crate::OutlineHook;
 use crate::reshape::{SymbolNodes, instance_as_art};
@@ -546,7 +548,7 @@ impl<'a> LiveInstances<'a> {
             if grid_source {
                 // The grid arranges the square that stands for the instance, even when its art
                 // reaches farther than that square or the nine-slice guides cut it.
-                art.extras_mut().layout_box = n.geometric_bounds();
+                art.extras_mut().laid_out_as = Some(Arc::new(Node::clone(n)));
             }
             *n = art;
         } else if self.grid_sources
@@ -1110,25 +1112,138 @@ fn follow_look(look: &mut Appearance, a: Affine, up: Later, seed: u64) -> Later 
     below
 }
 
-/// Gives the Transform effects in `n`, art of a placed document that joins a document, their moves
-/// and scales in the parameters that the effect's dialog shows ([`plain_transform`]), in its opacity
-/// masks too. An effect in turned or skewed art keeps its [`crate::distort::REFERENCE_MAP`], since the
-/// bounds of the art do not have its reference point.
-pub fn plain_transforms(n: &mut Node) {
-    if !holds_placed_transform(n) {
-        return;
+/// Makes the effects in `n`, the art of a symbol of a file, follow the placement `xf` of the file's art as
+/// those of its objects do ([`place_as_objects`]). The instances of the symbol place the geometry of `n`, but
+/// its effects draw in the coordinates of the file. An effect that cannot follow a turn or an uneven scale
+/// stays live, its distances in the mean scale. A Transform effect with Random on, and one whose move gets too
+/// long, keep how the placement maps them until [`plain_transforms`], so that Random still takes its shares of
+/// the values in the file. Placed documents in `n` do not store the effects around them.
+/// `masks` is for all the symbols placed by `xf`: the objects that share an opacity mask go on sharing it.
+pub fn place_symbol_effects(n: &mut Node, xf: Affine, masks: &mut ChangedMasks) {
+    let linear = xf.with_translation(Vec2::ZERO);
+    if linear != Affine::IDENTITY && holds_effect(n, |_| true) {
+        follow_in_symbol(n, linear, Later::NONE, masks);
     }
-    let plain = |look: &mut Appearance| {
-        look.effects.iter_mut().for_each(plain_transform);
-        look.items.iter_mut().flat_map(|item| item.effects_mut()).for_each(plain_transform);
-    };
-    if look_holds(&n.appearance, is_placed_transform) {
-        plain(&mut n.appearance);
+}
+
+/// [`place_symbol_effects`] for `n` and the objects in it. `up` is what the Transform effects of the objects
+/// around `n` do to its effects.
+fn follow_in_symbol(n: &mut Node, a: Affine, up: Later, masks: &mut ChangedMasks) {
+    let seed = n.id.0;
+    let mut below = up;
+    if look_holds(&n.appearance, |_| true) {
+        below = place_look(&mut n.appearance, a, up, seed);
     }
     if let NodeKind::Text(t) = &mut n.kind
         && let Some(path) = t.type_path_paint.as_deref_mut()
     {
-        plain(path);
+        place_look(path, a, below, seed);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        let art = masks.changed(&mask.art, |art, masks| {
+            if !holds_effect(art, |_| true) {
+                return None;
+            }
+            let mut art = Node::clone(art);
+            follow_in_symbol(&mut art, a, Later::NONE, masks);
+            Some(Arc::new(art))
+        });
+        if let Some(art) = art {
+            mask.art = art;
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        follow_in_symbol(Arc::make_mut(c), a, below, masks);
+    }
+}
+
+/// Makes the effects of `look` and of its fills and strokes follow `a` ([`follow_look`]), with the distances
+/// of the others in its mean scale.
+fn place_look(look: &mut Appearance, a: Affine, up: Later, seed: u64) -> Later {
+    if let Some(s) = Scaling::factor(a) {
+        look.scale_effects(s, scale_for_placement);
+    }
+    follow_look(look, a, up, seed)
+}
+
+/// An appearance with effects in the art of a symbol.
+pub struct SymbolLook<'a> {
+    look: &'a Appearance,
+    /// The id of its object.
+    seed: u64,
+    /// The place in the list of the closest one around it, whose Transform effects apply after its own.
+    around: Option<usize>,
+}
+
+/// The appearances with effects in `n`, the art of a symbol, its opacity masks included.
+pub fn symbol_looks(n: &Node) -> Vec<SymbolLook<'_>> {
+    let mut looks = vec![];
+    add_symbol_looks(n, None, &mut looks);
+    looks
+}
+
+/// Adds the [`symbol_looks`] of `n`, in an object whose look is at `around`, to `looks`.
+fn add_symbol_looks<'a>(n: &'a Node, mut around: Option<usize>, looks: &mut Vec<SymbolLook<'a>>) {
+    let seed = n.id.0;
+    let own: &'a Appearance = &n.appearance;
+    let path = if let NodeKind::Text(t) = &n.kind { t.type_path_paint.as_deref() } else { None };
+    if look_holds(own, |_| true) {
+        looks.push(SymbolLook { look: own, seed, around });
+        around = Some(looks.len() - 1);
+    }
+    if let Some(look) = path.filter(|look| look_holds(look, |_| true)) {
+        looks.push(SymbolLook { look, seed, around });
+    }
+    if let Some(mask) = &n.extras().mask {
+        add_symbol_looks(&mask.art, None, looks);
+    }
+    for c in n.children().into_iter().flatten() {
+        add_symbol_looks(c, around, looks);
+    }
+}
+
+/// The effects of `looks`, those in the art of a symbol, once [`place_symbol_effects`] with `xf` places them;
+/// `None` when that changes none of them. A Transform effect keeps the map of its move here
+/// ([`crate::distort::MOVE_MAP`]), so placements that turn a random move differently give different effects.
+pub fn placed_symbol_effects(looks: &[SymbolLook<'_>], xf: Affine) -> Option<Vec<Effect>> {
+    let linear = xf.with_translation(Vec2::ZERO);
+    if linear == Affine::IDENTITY {
+        return None;
+    }
+    let (mut below, mut effects, mut changed) = (Vec::<Later>::with_capacity(looks.len()), vec![], false);
+    for SymbolLook { look, seed, around } in looks {
+        let up = around.and_then(|i| below.get(i).copied()).unwrap_or(Later::NONE);
+        let mut placed = Appearance::clone(look);
+        below.push(place_look(&mut placed, linear, up, *seed));
+        let own = |look: &Appearance| -> Vec<Effect> { look.effects.iter().chain(look.items.iter().flat_map(|i| i.effects())).cloned().collect() };
+        let to = own(&placed);
+        changed |= own(look).iter().zip(&to).any(|(from, to)| !crate::distort::same_params(from, to));
+        effects.extend(to);
+    }
+    changed.then_some(effects)
+}
+
+/// [`plain_transform`] for the effects of `look` and of its fills and strokes.
+fn plain_look(look: &mut Appearance) {
+    look.effects.iter_mut().for_each(plain_transform);
+    look.items.iter_mut().flat_map(|item| item.effects_mut()).for_each(plain_transform);
+}
+
+/// Gives the Transform effects in `n`, art of a placed document that joins a document, their moves
+/// and scales in the parameters that the effect's dialog shows ([`plain_transform`]), in its opacity
+/// masks too. An effect in turned or skewed art keeps its [`crate::distort::REFERENCE_MAP`], since the
+/// bounds of the art do not have its reference point. Returns whether `n` has such an effect.
+pub fn plain_transforms(n: &mut Node) -> bool {
+    if !holds_placed_transform(n) {
+        return false;
+    }
+    if look_holds(&n.appearance, is_placed_transform) {
+        plain_look(&mut n.appearance);
+    }
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(path) = t.type_path_paint.as_deref_mut()
+    {
+        plain_look(path);
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
         plain_transforms(Arc::make_mut(&mut mask.art));
@@ -1136,6 +1251,7 @@ pub fn plain_transforms(n: &mut Node) {
     for c in n.children_mut().into_iter().flatten() {
         plain_transforms(Arc::make_mut(c));
     }
+    true
 }
 
 /// Puts the [`crate::distort::MOVE_MAP`] of Transform effect `e` into its move and drops
@@ -1763,7 +1879,7 @@ mod mask_tests {
         let NodeKind::Repeat(spec) = &grid.kind else { panic!("a grid") };
         let art = &spec.repeated()[0];
         assert!(!holds_instance(art));
-        assert_eq!(art.extras().layout_box, square);
+        assert_eq!(art.extras().laid_out_as.as_ref().and_then(|laid_out| laid_out.geometric_bounds()), square);
         assert_eq!(spec.transforms(Some(&doc)), transforms);
         let mut shadow = false;
         art.walk(&mut |n| shadow |= n.appearance.effects.iter().any(|e| e.id == "stylize.dropShadow"));
