@@ -7250,9 +7250,53 @@ fn oversized_sliced_symbol_reports_the_omitted_instance() {
     let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf });
     doc.insert(doc.default_layer(), usize::MAX, instance).unwrap();
     let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == OMITTED_SYMBOL));
+    assert!(out.warnings.iter().any(|w| w == crate::scene::SYMBOLS_LEFT_OUT));
     assert!(!out.warnings.iter().any(|w| w == DEEP_ART));
     assert_eq!(String::from_utf8(out.bytes).unwrap().matches("\nf\n").count(), 0);
+}
+
+/// Symbols in symbols are written until the file's symbol instances hold the most objects they may.
+/// Each instance past that is left out, with one warning. One that does not fit takes nothing from what
+/// a later, smaller one has left, which keeps the color a Repeater sampled for it.
+#[test]
+fn symbols_in_symbols_past_the_object_limit_are_left_out_with_a_warning() {
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, Symbol};
+
+    let mut doc = Document::new(200.0, 100.0);
+    let instance =
+        |doc: &mut Document, symbol: &str| Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), red(), Paint::None);
+    doc.symbols.push(Symbol { dynamic: false, name: "S0".into(), art: Arc::new(square) });
+    for (name, below) in [("S1", "S0"), ("S2", "S1")] {
+        let children = (0..10).map(|_| Arc::new(instance(&mut doc, below))).collect();
+        let art = Node::group(doc.alloc_id(), children);
+        doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    let fan = instance(&mut doc, "S2");
+    let mut recolored = instance(&mut doc, "S0");
+    recolored.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0))));
+    for n in [fan, recolored] {
+        doc.insert(doc.default_layer(), usize::MAX, n).unwrap();
+    }
+    let run = |used: u64| {
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        w.symbol_nodes = used;
+        assert!(doc.layers.iter().any(|l| w.layer(l)));
+        let fills = w.body.lines().filter(|l| *l == "f").count();
+        (fills, w.warnings.iter().any(|w| w == crate::scene::SYMBOLS_LEFT_OUT), w.body)
+    };
+    // The groups of `S2` and its ten `S1` hold 11 objects each, and each square is one.
+    let all = 11 + 10 * 11 + 10 * 10 + 1;
+    let whole = run(0);
+    assert_eq!((whole.0, whole.1), (101, false), "{}", whole.2);
+    assert_eq!(run(MAX_SYMBOL_NODES - all), whole);
+    // One object short, the recolored square is left out. With 30, the first `S1` and eight of its
+    // squares fit. With 20, no `S1` fits, and the recolored square does.
+    for (left, squares) in [(all - 1, 100), (30, 8), (20, 1)] {
+        let (fills, warned, body) = run(MAX_SYMBOL_NODES - left);
+        assert_eq!((fills, warned), (squares, true), "room for {left}: {body}");
+        assert_eq!(body.contains("0 1 0 Xa"), left == 20, "room for {left}: {body}");
+    }
 }
 
 /// A CMYK image has the colors a fill of its inks has.
