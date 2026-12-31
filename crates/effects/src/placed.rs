@@ -1115,7 +1115,9 @@ fn follow_look(look: &mut Appearance, a: Affine, up: Later, seed: u64) -> Later 
 /// Makes the effects in `n`, the art of a symbol of a file, follow the placement `xf` of the file's art as
 /// those of its objects do ([`place_as_objects`]). The instances of the symbol place the geometry of `n`, but
 /// its effects draw in the coordinates of the file. An effect that cannot follow a turn or an uneven scale
-/// stays live, its distances in the mean scale. Placed documents in `n` do not store the effects around them.
+/// stays live, its distances in the mean scale. A Transform effect with Random on, and one whose move gets too
+/// long, keep how the placement maps them until [`plain_transforms`], so that Random still takes its shares of
+/// the values in the file. Placed documents in `n` do not store the effects around them.
 /// `masks` is for all the symbols placed by `xf`: the objects that share an opacity mask go on sharing it.
 pub fn place_symbol_effects(n: &mut Node, xf: Affine, masks: &mut ChangedMasks) {
     let linear = xf.with_translation(Vec2::ZERO);
@@ -1131,13 +1133,11 @@ fn follow_in_symbol(n: &mut Node, a: Affine, up: Later, masks: &mut ChangedMasks
     let mut below = up;
     if look_holds(&n.appearance, |_| true) {
         below = place_look(&mut n.appearance, a, up, seed);
-        plain_look(&mut n.appearance);
     }
     if let NodeKind::Text(t) = &mut n.kind
         && let Some(path) = t.type_path_paint.as_deref_mut()
     {
         place_look(path, a, below, seed);
-        plain_look(path);
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
         let art = masks.changed(&mask.art, |art, masks| {
@@ -1232,10 +1232,10 @@ fn plain_look(look: &mut Appearance) {
 /// Gives the Transform effects in `n`, art of a placed document that joins a document, their moves
 /// and scales in the parameters that the effect's dialog shows ([`plain_transform`]), in its opacity
 /// masks too. An effect in turned or skewed art keeps its [`crate::distort::REFERENCE_MAP`], since the
-/// bounds of the art do not have its reference point.
-pub fn plain_transforms(n: &mut Node) {
+/// bounds of the art do not have its reference point. Returns whether `n` has such an effect.
+pub fn plain_transforms(n: &mut Node) -> bool {
     if !holds_placed_transform(n) {
-        return;
+        return false;
     }
     if look_holds(&n.appearance, is_placed_transform) {
         plain_look(&mut n.appearance);
@@ -1251,6 +1251,7 @@ pub fn plain_transforms(n: &mut Node) {
     for c in n.children_mut().into_iter().flatten() {
         plain_transforms(Arc::make_mut(c));
     }
+    true
 }
 
 /// Puts the [`crate::distort::MOVE_MAP`] of Transform effect `e` into its move and drops

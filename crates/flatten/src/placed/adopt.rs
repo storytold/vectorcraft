@@ -22,6 +22,7 @@ use vectorcraft_doc::{
 };
 pub use vectorcraft_engine_art::each_mut;
 use vectorcraft_engine_art::each_mut_with;
+use vectorcraft_render::effects::plain_transforms;
 use vectorcraft_tools::distort::perspective::{attachment, release};
 
 use crate::families::{CompositeImport, node_families, plan_import};
@@ -450,11 +451,19 @@ fn symbol_limit(dynamic: bool) -> usize {
 }
 
 /// Do symbol `ours` of `dst` and symbol `theirs` to place draw the same, with their connectors
-/// attached to the same objects of the art, whatever ids it has ([`same_art`])?
+/// attached to the same objects of the art, whatever ids it has ([`same_art`])? `ours` can also be what
+/// `theirs` became when it joined `dst` before, with its moves in the values of its effects
+/// ([`plain_transforms`]).
 fn same_symbol(dst: &Document, ours: &Symbol, theirs: &Symbol) -> bool {
     let Symbol { name, art, dynamic } = ours;
-    let (ours, limit) = (std::slice::from_ref(art), symbol_limit(*dynamic));
-    *name == theirs.name && *dynamic == theirs.dynamic && same_art(dst, ours, std::slice::from_ref(&theirs.art), limit)
+    let limit = symbol_limit(*dynamic);
+    let same = |theirs: &Arc<Node>| same_art(dst, std::slice::from_ref(art), std::slice::from_ref(theirs), limit);
+    let same_when_joined = || {
+        let mut remaining = limit;
+        let mut joined = settled_one(&theirs.art, &mut remaining);
+        plain_transforms(Arc::make_mut(&mut joined)) && same(&joined)
+    };
+    *name == theirs.name && *dynamic == theirs.dynamic && (same(&theirs.art) || same_when_joined())
 }
 
 /// The variant has to rebuild the fitted art and retain its symbol options. Structural validity
@@ -2042,10 +2051,8 @@ pub(super) fn adopt_beside(
             def.name = new.to_string();
             refs(Arc::make_mut(&mut def.art), &mut masks, &mut rename);
             // The art takes ids of `dst`: those of `src` may name objects of `dst` already.
-            let mut dynamic_room = 0;
-            let room = if def.dynamic { &mut dynamic_room } else { &mut remaining };
-            let refused = super::settle_random_parts(std::slice::from_mut(&mut def.art), room);
-            random_blend_refused |= refused && !def.dynamic;
+            random_blend_refused |= super::settle_symbol(&mut def, &mut remaining);
+            plain_transforms(Arc::make_mut(&mut def.art));
             def.art = Arc::new(dst.reid_with_connectors(&def.art));
             dst.symbols.push(def);
             SymbolOptions::of(src, old).give(dst, new);

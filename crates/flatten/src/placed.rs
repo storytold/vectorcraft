@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use craft_geom::{Rect, shapes};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, random_transform};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, random_transform};
 use vectorcraft_engine_base::{EngineError, Result};
 
 pub mod adopt;
@@ -105,6 +105,15 @@ pub fn settle_random(nodes: &mut Vec<Node>) -> bool {
 /// Settles random effects, leaving blends with color adjustments live so they still adjust their steps.
 fn settle_random_parts(parts: &mut [Arc<Node>], remaining: &mut usize) -> bool {
     random_transform::settle_before_new_ids(parts, remaining, &vectorcraft_render::effects::has_adjustment)
+}
+
+/// [`settle_random_parts`] for the art of symbol `def`. The blends in a dynamic symbol stay blends, since its
+/// instances refer to the objects in it by their places. Returns whether a blend's random keys stayed
+/// live in one that is not dynamic.
+fn settle_symbol(def: &mut Symbol, remaining: &mut usize) -> bool {
+    let mut none = 0;
+    let room = if def.dynamic { &mut none } else { remaining };
+    settle_random_parts(std::slice::from_mut(&mut def.art), room) && !def.dynamic
 }
 
 /// Adds a warning once when a blend's random keys stayed live.
