@@ -1732,13 +1732,18 @@ fn sample_repeaters(
 ) -> Result<Option<Arc<Document>>> {
     let mut sampled = doc.clone();
     let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
-    super::edit::refresh_repeater_dependents(&mut sampled, selection, inline, doc, &HashSet::new(), &mut wrap, Some(inputs))?;
-    if Arc::ptr_eq(&sampled, doc) {
-        return Ok(None);
+    // A tile that fits a variant made again here can be in the art that a Repeater samples.
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        super::edit::refresh_repeater_dependents(&mut sampled, selection, inline, doc, &HashSet::new(), &mut wrap, Some(inputs))?;
+        if Arc::ptr_eq(&sampled, doc) {
+            return Ok(None);
+        }
+        let settled = sampled.clone();
+        cmd::refresh_symbol_variants(doc, &mut sampled, &mut wrap)?;
+        if !cmd::tile_fit::follow_edit(&settled, &mut sampled) {
+            break;
+        }
     }
-    let settled = sampled.clone();
-    cmd::refresh_symbol_variants(doc, &mut sampled, &mut wrap)?;
-    cmd::tile_fit::follow_edit(&settled, &mut sampled);
     if let (Some(before), Some(after)) = (&doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
         after.changed = before.changed;
     }

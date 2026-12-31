@@ -591,15 +591,21 @@ fn refresh_after_edit(
     cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     // Before the Repeaters sample art painted with the patterns.
     cmd::tile_fit::follow_edit(before, doc);
-    let before_samples = doc.clone();
-    refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
-    // A connector that follows a new sample can be in a blend key.
-    if !Arc::ptr_eq(&before_samples, doc) {
+    // A tile that fits a variant made again here can be in the art that a Repeater samples.
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        let before_samples = doc.clone();
+        refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
+        if Arc::ptr_eq(&before_samples, doc) {
+            break;
+        }
         // The tiles fit the symbols of `sampled`, not those of `before`.
         let sampled = doc.clone();
+        // A connector that follows a new sample can be in a blend key.
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
         cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
-        cmd::tile_fit::follow_edit(&sampled, doc);
+        if !cmd::tile_fit::follow_edit(&sampled, doc) {
+            break;
+        }
     }
     let warnings = wrap_dropped.then_some(vectorcraft_flatten::wraps::WRAPS_DROPPED).into_iter().chain(wrap.warning()).collect();
     Ok((resolved, snapped, warnings))

@@ -1793,8 +1793,9 @@ fn loop_groups(rest: &[Def<'_>], resources: &Defs<'_>) -> Vec<(Vec<usize>, bool)
 /// all have at once, each the same after relinking with those names: each one's name or a
 /// numbered copy of it. The names are picked one definition at a time, in order, and each
 /// definition is compared as soon as the names of those it uses are picked, so a pick that does
-/// not fit is dropped with every combination that follows from it; at most 65,536 comparisons are
-/// made. `None` when no combination fits, or none was found within that many comparisons. `held`: the
+/// not fit is dropped with every combination that follows from it. Patterns with the copied rectangles are
+/// tried before ones that the document fitted to their art ([`copied_rectangles`]). Each of the two searches makes
+/// at most 65,536 comparisons. `None` when no combination fits, or none was found within that many comparisons. `held`: the
 /// names in `d`. The renames of `out` hold the names picked while the definitions are compared, and
 /// are as they were afterwards.
 fn names_of_loop(
@@ -1816,7 +1817,13 @@ fn names_of_loop(
     }
     let renamed = |(res, own): (Res, &str)| out.relink.renames.get(&res)?.get(own).cloned();
     let before: Vec<Option<String>> = looped.iter().map(|def| renamed(def.key())).collect();
-    let found = fitting_names(d, looped, clipboard, out, held, &names, &compare_at);
+    let mut found = None;
+    if let Some(copied) = copied_rectangles(d, looped, &names) {
+        found = fitting_names(d, looped, clipboard, out, held, &copied, &compare_at);
+    }
+    if found.is_none() {
+        found = fitting_names(d, looped, clipboard, out, held, &names, &compare_at);
+    }
     for (def, name) in looped.iter().zip(before) {
         let (res, own) = def.key();
         let Some(renames) = out.relink.renames.get_mut(&res) else { continue };
@@ -1829,6 +1836,21 @@ fn names_of_loop(
         }
     }
     found
+}
+
+/// The `names` of the definitions of `looped`, of the patterns only those whose tile in `d` has the copied rectangle.
+/// `None` when that leaves out no name, or every name of a pattern.
+fn copied_rectangles(d: &Document, looped: &[Def<'_>], names: &[Vec<String>]) -> Option<Vec<Vec<String>>> {
+    let tiles: HashMap<&str, _> = d.patterns.iter().map(|p| (p.name.as_str(), p.tile)).collect();
+    let copied: Vec<Vec<String>> = looped
+        .iter()
+        .zip(names)
+        .map(|(def, names)| match def {
+            Def::Pattern(p) => names.iter().filter(|n| tiles.get(n.as_str()) == Some(&p.tile)).cloned().collect(),
+            _ => names.clone(),
+        })
+        .collect();
+    (copied.as_slice() != names && copied.iter().all(|n| !n.is_empty())).then_some(copied)
 }
 
 /// The first of the `names` of each definition of `looped` that fit together ([`names_of_loop`]). The

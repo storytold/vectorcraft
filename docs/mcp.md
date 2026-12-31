@@ -15204,7 +15204,8 @@ made for the edit, it removes the pattern and every swatch of it, a color group'
 pattern becomes no paint: on art outside the editing layer, in opacity mask art, type runs, symbol definitions, graph
 designs, the series and label paints a graph keeps for its next redraw, other patterns' tiles, graphic and character
 styles and brush art, and in the fill, stroke and appearance new art takes. A pattern that `object.pattern.saveCopy` saved during the edit stays, with those paints cleared in its tile.
-For an existing pattern, Cancel puts the definition back as it was when editing started; when `pattern.options` renamed
+For an existing pattern, Cancel puts the definition back as it was when editing started, except that a tile with `sizeTileToArt`
+on is sized to the symbols it shows when an edit gave one of them another size meanwhile; when `pattern.options` renamed
 it during the edit, the old name comes back with its swatches and paints, unless another pattern, swatch or color group
 has taken that name. `pattern.delete {name}` clears the paints of the pattern in the same places and returns
 `{unpainted}`, the number of document paints it cleared; `names: [..]` deletes several patterns in one undo step. A `pattern.options` rename renames the paints in the same

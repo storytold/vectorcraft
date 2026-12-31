@@ -1284,16 +1284,49 @@ fn a_tile_with_the_copied_rectangle_is_reused_before_a_fitted_one() {
     let known = cmd::patternlib::existing_pattern(doc(&s), &source, "Chart tile");
     assert_eq!(known.as_deref(), Some("Chart tile 2"), "as a library pattern");
     bring_chart_tile(&mut s, &source, "paste");
-    let d = doc(&s);
-    assert_eq!(d.patterns.len(), 2);
+    assert_eq!(doc(&s).patterns.len(), 2);
+    assert_eq!(patterns_painted(&s), ["Chart tile 2"]);
+}
+
+/// The patterns that the objects in the layers are painted with.
+fn patterns_painted(s: &Session) -> Vec<String> {
     let mut painted = vec![];
-    d.walk(|n| {
+    doc(s).walk(|n| {
         painted.extend(n.appearance.items.iter().filter_map(|it| match it.paint() {
             Paint::Pattern { pattern, .. } => Some(pattern.clone()),
             _ => None,
         }));
     });
-    assert_eq!(painted, ["Chart tile 2"]);
+    painted
+}
+
+/// The same for a tile that shows a symbol painted with the tile's own pattern.
+#[test]
+fn a_loop_with_the_copied_rectangle_is_reused_before_a_fitted_one() {
+    let accent = |name: &str, pattern: &str| {
+        let mut appearance = Appearance::default_art();
+        appearance.set_fill(vectorcraft_doc::pattern::pattern_paint(pattern));
+        let square = Node::path(NodeId(2000), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), appearance);
+        Symbol { name: name.into(), art: Arc::new(square), dynamic: false }
+    };
+    let shows = |symbol: &str| {
+        let instance = Node::new(NodeId(2002), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        Arc::new(Node::group(NodeId(2003), vec![node(2001, type_object(NARROW)), Arc::new(instance)]))
+    };
+    let mut source = chart_tile_document();
+    source.symbols = vec![accent("Accent", "Chart tile")];
+    size_first_tile_to(&mut source, shows("Accent"), 0.0);
+    let fitted = source.patterns[0].clone();
+    size_first_tile_to(&mut source, shows("Accent"), 5.0);
+    let copied = PatternDef { name: "Chart tile 2".into(), art: vec![shows("Accent 2")], ..source.patterns[0].clone() };
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.patterns = vec![fitted, copied];
+    d.symbols = vec![accent("Accent", "Chart tile"), accent("Accent 2", "Chart tile 2")];
+    lay_out_again(&mut s);
+    bring_chart_tile(&mut s, &source, "paste");
+    assert_eq!((doc(&s).patterns.len(), doc(&s).symbols.len()), (2, 2));
+    assert_eq!(patterns_painted(&s), ["Chart tile 2"]);
 }
 
 /// Measuring type again fits the tiles that fitted it, in a tile's own art and in a symbol the tile shows. A tile

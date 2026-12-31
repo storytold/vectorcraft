@@ -21,12 +21,14 @@ enum ArtChange {
 }
 
 /// Fit the tiles with Size Tile to Art on to the symbols they show that the edit which made `doc` of `before`
-/// gave another size. The document is copied only when a tile changes.
-pub(crate) fn follow_edit(before: &Document, doc: &mut Arc<Document>) {
+/// gave another size → whether a tile changed. The document is copied only then.
+pub(crate) fn follow_edit(before: &Document, doc: &mut Arc<Document>) -> bool {
     let tiles = refitted(before, doc, ArtChange::Edit);
-    if !tiles.is_empty() {
+    let changed = !tiles.is_empty();
+    if changed {
         put(Arc::make_mut(doc), tiles);
     }
+    changed
 }
 
 /// [`follow_edit`] for a document that the edit already copied → whether a tile changed.
