@@ -1177,7 +1177,20 @@ pub(super) fn page_preview_warnings(cmd: &str, doc: &Document, p: &Value, all: &
     }
     let opts = options(cmd, doc, p)?;
     let hidden = hidden_artwork(cmd, doc, &opts)?;
-    Ok(crate::cmd::fonts::drawn_preview_warnings(all, &pdf_art(doc, &opts.settings), &[], Some(&page_regions(doc, &opts)), hidden))
+    Ok(crate::cmd::fonts::drawn_preview_warnings(
+        all,
+        &pdf_art(doc, &opts.settings),
+        &[],
+        Some(&page_regions(doc, &opts)),
+        (held_art(&opts.settings, hidden), crate::cmd::fonts::EffectImages::RasterEffects),
+    ))
+}
+
+/// The art that a PDF with the settings `set` holds besides its shown objects, with the hidden objects
+/// that `hidden` says. The layers that do not print are left out of symbols too, as [`pdf_art`] leaves
+/// them out of the document's layers.
+fn held_art(set: &PdfSettings, hidden: super::export::HiddenArtwork) -> super::HeldArt {
+    super::HeldArt { non_printing: set.include_non_printing || set.create_layers, ..super::HeldArt::with_hidden(hidden) }
 }
 
 /// The areas of `doc` whose art the pages of a PDF with `opts` hold: the chosen artboards with
@@ -1390,7 +1403,7 @@ fn encode_carrying_at(
         super::encode::add_note(&mut notes, Note::loss(warning));
     }
     // The editing copy tells of its own effects left incomplete.
-    let left_out = left_out.incomplete_effects_over(&art, Some(&shown), super::HeldArt::with_hidden(hidden));
+    let left_out = left_out.incomplete_effects_over(&art, Some(&shown), held_art(&set, hidden));
     let left_out = if blend_steps_in_copy { left_out } else { left_out.blend_steps_over(&art, &shown, hidden) };
     let lost = super::super::rasterfx::left_out_warnings(left_out, notes.iter().map(|n| n.text.as_str()));
     notes.extend(lost.into_iter().map(Note::loss));

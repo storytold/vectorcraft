@@ -1452,9 +1452,14 @@ pub(in crate::cmd) fn included_documents<'a>(d: &'a Document, base: LinkBase<'_>
     (full, warnings)
 }
 
-/// The warnings that count linked images and placed documents output as their previews.
-pub(in crate::cmd) const PREVIEW_COUNTS: [fn(usize, &mut Vec<String>); 4] =
-    [super::super::links::warn_image_previews, super::super::links::warn_image_preview_limit, warn_placed_previews, warn_placed_preview_limit];
+/// The warnings that count linked images and placed documents output as their previews, or as nothing.
+pub(in crate::cmd) const PREVIEW_COUNTS: [fn(usize, &mut Vec<String>); 5] = [
+    super::super::links::warn_image_previews,
+    super::super::links::warn_image_preview_limit,
+    warn_placed_previews,
+    warn_placed_preview_limit,
+    warn_placed_without_file,
+];
 
 /// How many previews `warning` counts, if it is one that `tell` gives.
 pub(in crate::cmd) fn previews_counted(tell: fn(usize, &mut Vec<String>), warning: &str) -> Option<usize> {
@@ -1842,16 +1847,18 @@ fn recover_placed(
     let in_files = art.in_placed_files();
     let mut previews = BTreeSet::new();
     let mut recoverable = BTreeSet::new();
+    let mut without_file = BTreeSet::new();
     with_brush_art(out).visit_stored_where(
         |n, mask, symbol_root| art.includes(n, mask, symbol_root),
         |n, _| {
-            if let NodeKind::PlacedDocument(p) = &n.kind
-                && let Some(blob) = out.images.get(&p.key)
-            {
-                recoverable.insert(p.key.clone());
-                if blob.is_proxy() {
-                    previews.insert(p.key.clone());
-                }
+            let NodeKind::PlacedDocument(p) = &n.kind else { return };
+            let Some(blob) = out.images.get(&p.key) else {
+                without_file.insert(p.key.clone());
+                return;
+            };
+            recoverable.insert(p.key.clone());
+            if blob.is_proxy() {
+                previews.insert(p.key.clone());
             }
         },
     );
@@ -1936,10 +1943,14 @@ fn recover_placed(
     if !recovered.is_empty() {
         use_placed_sources(out.to_mut(), &recovered);
     }
+    let warns = matches!(art, super::super::links::OutputArt::All | super::super::links::OutputArt::Editable { .. });
+    if warns {
+        warn_placed_without_file(without_file.len(), warnings);
+    }
     if !previews.is_empty() {
         let mut limited = staged.limited;
         limited.retain(|key| previews.contains(key));
-        if matches!(art, super::super::links::OutputArt::All | super::super::links::OutputArt::Editable { .. }) {
+        if warns {
             warn_placed_previews(previews.len() - limited.len(), warnings);
             warn_placed_preview_limit(limited.len(), warnings);
         }
@@ -1969,6 +1980,16 @@ pub(in crate::cmd) fn warn_placed_preview_limit(count: usize, warnings: &mut Vec
         n => warnings.push(format!(
             "{n} placed documents output as their previews: the source search reached its read limit. Documents without a preview are left out"
         )),
+    }
+}
+
+/// Warns that `count` placed documents show nothing, because the document they are in does not hold their
+/// files.
+pub(in crate::cmd) fn warn_placed_without_file(count: usize, warnings: &mut Vec<String>) {
+    match count {
+        0 => {}
+        1 => warnings.push("1 placed document shows nothing: neither its file nor a preview of it is in the document (relink it)".into()),
+        n => warnings.push(format!("{n} placed documents show nothing: neither their files nor previews of them are in the document (relink them)")),
     }
 }
 
