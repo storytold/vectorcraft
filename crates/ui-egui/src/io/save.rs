@@ -3857,6 +3857,8 @@ fn write_claimed(
     let rewritten = finished_before.clone();
     let asks_losing = source_files.is_some();
     let write_file = move |write: Writer| {
+        // The writes before this one have ended.
+        let own_file = own_path.as_deref().map_or_else(OwnTarget::default, |path| own_file.reaching(path));
         let mut own_refused = false;
         let mut observed = |p: &str, r: vectorcraft_engine::Result<()>| {
             own_refused = own_path.as_deref() == Some(p) && matches!(&r, Err(EngineError::ReadOnlyLocation(_)));

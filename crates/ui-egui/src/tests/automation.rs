@@ -1672,6 +1672,39 @@ fn a_streamed_save_keeps_a_version_written_during_encoding() {
     std::fs::remove_dir_all(base).unwrap();
 }
 
+/// A save and exports through a hard link to the document's file leave the file that another program puts
+/// in the link's place as the writing starts.
+#[test]
+fn writes_through_a_hard_link_keep_another_programs_file_in_its_place() {
+    const OTHER: &str = "another program's version";
+
+    let (mut app, tx, base) = confined("replaced-hard-link");
+    let own = base.join("out/doc.vectorcraft");
+    changed_document(&mut app, &own);
+    let saved = std::fs::read(&own).unwrap();
+    app.services.stream_shared = Some(std::sync::Arc::new(|path, fill| {
+        let path = Path::new(path);
+        std::fs::remove_file(path).and_then(|()| std::fs::write(path, OTHER)).map_err(|e| e.to_string())?;
+        vectorcraft_format::write_atomic_with(path, |staged| fill(staged)).map_err(|e| e.to_string())
+    }));
+    let link = base.join("out/link.vectorcraft");
+    let engine = |id: &str| ("engine.execute", json!({"command": id, "params": {"path": link, "format": "vectorcraft"}}));
+    for (method, params) in [
+        engine("document.exportSelection"),
+        engine("file.exportAs"),
+        ("app.export", json!({"path": link, "wait": true})),
+        ("app.save", json!({"path": link, "wait": true})),
+    ] {
+        let _ = std::fs::remove_file(&link);
+        std::fs::hard_link(&own, &link).unwrap();
+        let reply = request(&mut app, &tx, method, params.clone());
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{method} {params}: {reply}");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), OTHER, "{method} {params}");
+        assert_eq!(std::fs::read(&own).unwrap(), saved, "{method} {params}");
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
 /// A dialog request that has nothing to do with the person's save does not make the save the request's: when the pump
 /// after the request starts the write and the location refuses it, the person is still asked where to save instead.
 #[test]

@@ -122,7 +122,7 @@ pub(super) fn own_format(cmd: &str, p: &Value, default: &'static str, others: &[
 }
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
-    super::over_own_file(s, |s| export_document(s, p))
+    super::over_own_file_at(s, p, |s| export_document(s, p))
 }
 
 /// [`export`] while the document's own file is compared before it is replaced.
@@ -2543,7 +2543,7 @@ pub fn for_format(cmd: &str, f: &Format, p: &Value, doc: &Document) -> Option<Do
 /// bounds of the art the options ask for ([`selection_page_params`]). Objects on template layers
 /// are guides, not artwork, and are left out.
 pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
-    super::over_own_file(s, |s| write_selection(s, p))
+    super::over_own_file_at(s, p, |s| write_selection(s, p))
 }
 
 /// [`export_selection`] while the document's own file is compared before it is replaced.
@@ -2722,7 +2722,7 @@ impl NativeSelection {
 /// File → Save for Office Documents: one artboard as a PNG at `ppi`, on white unless
 /// `transparent`, with the encoder's warnings.
 pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
-    super::over_own_file(s, |s| write_for_office(s, p))
+    super::over_own_file_at(s, p, |s| write_for_office(s, p))
 }
 
 /// [`export_for_office`] while the document's own file is compared before it is replaced.

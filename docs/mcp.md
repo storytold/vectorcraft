@@ -35601,8 +35601,9 @@ opens the fallback Save As panel. Failed saves keep the original document path a
 state; multi-file saves may already have written other output files.
 
 A save or an export over the document's own file (`save_file`, `export` and the commands behind them) returns
-`CHANGED_ON_DISK: <reason>` when another program changed that file since VectorCraft read or wrote it. The file is
-left as it is, and the document keeps its path and modified state. Write to another file to keep both versions.
+`CHANGED_ON_DISK: <reason>` when another program changed that file since VectorCraft read or wrote it. The path can also
+be a hard link to that file: when another program puts its own file there before the write ends, the error is the same.
+The file is left as it is, and the document keeps its path and modified state. Write to another file to keep both versions.
 
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
 for this on the desktop). Without waiting, an accepted background save still replies before

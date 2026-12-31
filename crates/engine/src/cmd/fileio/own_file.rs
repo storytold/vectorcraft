@@ -79,6 +79,12 @@ impl OwnFile {
         if self.changed() { Err(EngineError::ChangedOnDisk) } else { Ok(()) }
     }
 
+    /// [`Self::check`] for a write to `path`, which led to this file before: another program may have put
+    /// another file there since, for example in the place of a hard link.
+    pub fn check_at(&self, path: &str) -> Result<()> {
+        Self { path: path.to_string(), ..self.clone() }.check()
+    }
+
     /// Whether another program changed the file since this version. A file that is gone, or that has
     /// the same contents under another time, has not changed. Neither has one that automation may not
     /// write: the writer refuses it, and no answer tells the state of the file.
@@ -155,12 +161,30 @@ impl Session {
     }
 }
 
-/// The document's own file while a command writes the front document ([`over_own_file`]).
+/// The document's own file while a command writes the front document ([`over_own_file_at`]).
 struct Writing {
     /// The version the app last read or wrote, also one that the command wrote.
     file: OwnFile,
     /// The command wrote it.
     written: bool,
+    /// The paths that led to it and that the command has not written yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    reached: Vec<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Writing {
+    /// Whether `path` leads to the file, or did earlier in the command.
+    fn reaches(&mut self, path: &str) -> bool {
+        if self.reached.iter().any(|reached| reached == path) {
+            return true;
+        }
+        let reaches = self.file.is_at(path);
+        if reaches {
+            self.reached.push(path.to_string());
+        }
+        reaches
+    }
 }
 
 thread_local! {
@@ -178,14 +202,41 @@ impl Drop for EndWriting {
 
 /// Runs `write`, a command that writes the front document to files. The engine's writers refuse to
 /// replace the document's own file there when another program changed it, whichever name the command
-/// gives the file. The version it writes is the document's.
-pub(crate) fn over_own_file(s: &mut Session, write: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+/// gives the file. The version it writes is the document's. A `path` in the command's `params` that leads
+/// to the file is compared as that file also when it leads to another one once the document is encoded.
+pub(crate) fn over_own_file_at(s: &mut Session, params: &Value, write: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+    over_own_file(s, |s| {
+        if let Some(path) = params.get("path").and_then(Value::as_str) {
+            will_write(path);
+        }
+        write(s)
+    })
+}
+
+/// Notes, before the document is encoded, that the command writes the file at `path`: when it is the one
+/// of [`over_own_file_at`], [`may_replace`] compares the file at `path` also once another one is there.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn will_write(path: &str) {
+    WRITING.with_borrow_mut(|writing| writing.as_mut().is_some_and(|writing| writing.reaches(path)));
+}
+
+/// The web replaces no files.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn will_write(_: &str) {}
+
+/// [`over_own_file_at`] without the command's path.
+fn over_own_file(s: &mut Session, write: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
     let own = s.active().and_then(|st| Some((st.uid, st.own_file()?)));
     let Some((uid, file)) = own.filter(|_| WRITING.with_borrow(Option::is_none)) else { return write(s) };
     let _end = EndWriting;
-    WRITING.set(Some(Writing { file, written: false }));
+    WRITING.set(Some(Writing {
+        file,
+        written: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        reached: Vec::new(),
+    }));
     let out = write(s);
-    if let Some(Writing { file, written: true }) = WRITING.take() {
+    if let Some(Writing { file, written: true, .. }) = WRITING.take() {
         // Also when the command failed at a later file.
         let path = file.path.clone();
         s.note_own_file(uid, &path, file);
@@ -193,21 +244,25 @@ pub(crate) fn over_own_file(s: &mut Session, write: impl FnOnce(&mut Session) ->
     out
 }
 
-/// Whether the file at `path` is the one of [`over_own_file`]; an error when another program changed it.
+/// Whether `path` leads to the file of [`over_own_file_at`], or did earlier in the command; an error when
+/// another program changed the file at `path`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn may_replace(path: &str) -> Result<bool> {
-    let file = WRITING.with_borrow(|writing| writing.as_ref().map(|writing| writing.file.clone()));
-    let Some(file) = file.filter(|file| file.is_at(path)) else { return Ok(false) };
-    file.check()?;
+    let file = WRITING.with_borrow_mut(|writing| writing.as_mut().and_then(|writing| writing.reaches(path).then(|| writing.file.clone())));
+    let Some(file) = file else { return Ok(false) };
+    file.check_at(path)?;
     Ok(true)
 }
 
-/// Records that the file at `path` was written, when it is the one of [`over_own_file`]: `metadata` is
+/// Records that the file at `path` was written, when it is the one of [`over_own_file_at`]: `metadata` is
 /// that of the file written and `digest` the SHA-256 of its bytes.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn replaced(path: &str, metadata: &std::fs::Metadata, digest: [u8; 32]) {
     WRITING.with_borrow_mut(|writing| {
-        if let Some(writing) = writing.as_mut().filter(|writing| writing.file.is_at(path)) {
+        let Some(writing) = writing.as_mut() else { return };
+        // The file written in the place of a hard link is another one than the document's own.
+        writing.reached.retain(|reached| reached != path);
+        if writing.file.is_at(path) {
             writing.file.stamp = Some(SourceStamp::of(metadata));
             writing.file.digest = Some(digest);
             writing.written = true;
@@ -261,6 +316,53 @@ mod tests {
         });
         assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{r:?}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "another program's version");
+    }
+
+    /// Another program puts its file in the place of a hard link to the document's file, before or while the
+    /// writer of an export through that link runs: its file stays.
+    #[test]
+    fn a_file_put_in_the_place_of_a_hard_link_is_kept() {
+        let folder = vectorcraft_testkit::TempDir::new("own-file-hard-link");
+        let (mut s, own) = saved(&folder).unwrap();
+        let link = folder.join("link.svg").to_string_lossy().to_string();
+        let replace_link = || std::fs::remove_file(&link).and_then(|()| std::fs::write(&link, "another program's version"));
+        for staged in [false, true] {
+            let _ = std::fs::remove_file(&link);
+            std::fs::hard_link(&own, &link).unwrap();
+            let r = over_own_file_at(&mut s, &json!({"path": link}), |_| {
+                if staged {
+                    write_file_with(&link, &mut |w| {
+                        w.write_all(b"export")?;
+                        replace_link()
+                    })?;
+                } else {
+                    replace_link().unwrap();
+                    write_file(&link, b"export")?;
+                }
+                Ok(Value::Null)
+            });
+            assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "staged: {staged}, {r:?}");
+            assert_eq!(std::fs::read_to_string(&link).unwrap(), "another program's version", "staged: {staged}");
+        }
+    }
+
+    /// A hard link that is gone by the time it is written, and one that the command writes twice, are no
+    /// other program's version.
+    #[test]
+    fn exports_through_a_hard_link_go_on_without_another_programs_file() {
+        let folder = vectorcraft_testkit::TempDir::new("own-file-hard-link-free");
+        let (mut s, own) = saved(&folder).unwrap();
+        let link = folder.join("link.svg").to_string_lossy().to_string();
+        std::fs::hard_link(&own, &link).unwrap();
+        over_own_file_at(&mut s, &json!({"path": link}), |_| {
+            std::fs::remove_file(&link).unwrap();
+            write_file(&link, b"first")?;
+            write_file(&link, b"second")?;
+            Ok(Value::Null)
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&link).unwrap(), b"second");
+        s.execute("document.save", &json!({})).unwrap();
     }
 
     /// The document knows the version a command wrote before it failed at a later file.

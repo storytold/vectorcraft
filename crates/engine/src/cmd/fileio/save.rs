@@ -2061,7 +2061,7 @@ fn save_unless(
     stop: impl FnOnce(&[&str], Range<usize>, &[usize]) -> Option<Value>,
     before_write: &mut dyn FnMut(&str),
 ) -> Result<Value> {
-    super::over_own_file(s, |s| save_files(s, mode, p, stop, before_write))
+    super::over_own_file_at(s, p, |s| save_files(s, mode, p, stop, before_write))
 }
 
 /// [`save_unless`] while the document's own file is compared before it is replaced.
@@ -2073,6 +2073,10 @@ fn save_files(
     before_write: &mut dyn FnMut(&str),
 ) -> Result<Value> {
     let plan = save_plan(s, mode, p)?;
+    // A template's path can get its extension there.
+    if let Some(path) = plan.path.as_deref() {
+        super::own_file::will_write(path);
+    }
     let job = save_job(s, plan)?;
     let given = job.plan.path_given;
     let job = if given { job } else { job.naming_refusals() };
@@ -2364,6 +2368,35 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             format_options
         ),
     ]
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests_own_file {
+    use serde_json::json;
+
+    use super::{SaveMode, save_unless};
+    use crate::{EngineError, Session};
+
+    /// A template whose name gets its extension is saved through a hard link to the document's file: the
+    /// file that another program puts in the link's place once the template is encoded stays.
+    #[test]
+    fn a_template_keeps_a_file_put_in_the_place_of_a_hard_link() {
+        let folder = vectorcraft_testkit::TempDir::new("template-hard-link");
+        let (own, link) = (folder.join("own.vectorcraft"), folder.join("copy.vctemplate"));
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        s.execute("document.save", &json!({"path": own.to_string_lossy()})).unwrap();
+        std::fs::hard_link(&own, &link).unwrap();
+        let mut before_write = |path: &str| {
+            assert_eq!(std::path::Path::new(path), link);
+            std::fs::remove_file(&link).unwrap();
+            std::fs::write(&link, "another program's version").unwrap();
+        };
+        let params = json!({"path": folder.join("copy").to_string_lossy()});
+        let saved = save_unless(&mut s, SaveMode::Template, &params, |_, _, _| None, &mut before_write);
+        assert!(matches!(saved, Err(EngineError::ChangedOnDisk)), "{saved:?}");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "another program's version");
+    }
 }
 
 #[cfg(all(test, unix))]
