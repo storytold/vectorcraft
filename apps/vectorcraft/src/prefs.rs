@@ -162,17 +162,26 @@ impl SettingsFiles for ReadTexts {
     }
 }
 
+/// The section of the load report that stands for the parts of saved actions that could not be read. The store has no
+/// error for them, because the rest of the actions is read.
+const ACTIONS: &str = "ui.action_sets";
+
 /// Opens the store and returns the text it loaded too: that of `config.toml`, or of the backup it was restored from.
+/// Adds [`ACTIONS`] to the section errors of the report when a part of the saved actions could not be read.
 fn open_reading(options: OpenOptions<AppSettings>) -> (SettingsStore<AppSettings>, LoadReport, Option<String>) {
     let files = Arc::new(ReadTexts::default());
-    let (store, report) = SettingsStore::open_with(options.files(files.clone()));
+    let (store, mut report) = SettingsStore::<AppSettings>::open_with(options.files(files.clone()));
+    if store.get().unread_actions {
+        report.section_errors.push(SectionError { section: ACTIONS.into(), message: "a part could not be read and was left out".into() });
+    }
     let loaded = files.take(report.restored_from.as_deref().unwrap_or(Path::new(CONFIG_FILE)));
     (store, report, loaded)
 }
 
 /// Copies `loaded`, the text of `config.toml` or of the backup used for it, when the load replaced some of its
-/// settings by their defaults, and returns the copy. The next save writes the defaults into the file, and the save
-/// after that into its backup. Another window can have saved the file since it was loaded.
+/// settings by their defaults or left out a part of the saved actions, and returns the copy. The next save writes
+/// what was read into the file, and the save after that into its backup. Another window can have saved the file since
+/// it was loaded.
 fn keep_original(report: &LoadReport, loaded: Option<&str>) -> Option<PathBuf> {
     if report.source != Source::File || report.section_errors.is_empty() || report.read_only.is_some() {
         return None;
@@ -214,13 +223,17 @@ const NONE_READ: &str = "The saved preferences could not be read, so the default
 /// The status message when the settings file was empty or damaged and its backup was read.
 const BACKUP_USED: &str = "The saved preferences could not be read, so their backup is used";
 
-/// What to tell the user about saved settings the start replaced by their defaults. A store that does not write the
-/// file resets nothing in it, and [`Unsaved`] tells why. `original` is the copy of the file [`keep_original`] made.
+/// The status message when a still older [`LEGACY_FILE`] was imported because the first one could not be read.
+const OLDER_READ: &str = "The saved preferences could not be read, so older ones are used";
+
+/// What to tell the user about saved settings the start replaced by their defaults or left out. A store that does
+/// not write the file resets nothing in it, and [`Unsaved`] tells why, so only the actions that play without a part are
+/// told. `original` is the copy of the file [`keep_original`] made.
 fn reset_notice(report: &LoadReport, original: Option<&Path>) -> Option<String> {
-    if report.read_only.is_some() {
-        return None;
-    }
     let (files, settings) = unread(report);
+    if report.read_only.is_some() {
+        return split_actions(settings).0.then(|| ACTIONS_LEFT_OUT.to_string());
+    }
     let restored = report.restored_from.is_some();
     if restored || report.broken_moved_to.is_some() {
         let mut notice = if restored { BACKUP_USED } else { NONE_READ }.to_string();
@@ -238,17 +251,18 @@ fn reset_notice(report: &LoadReport, original: Option<&Path>) -> Option<String> 
     }
     Some(match report.source {
         Source::Defaults => NONE_READ.to_string(),
-        Source::Legacy(_) if !files.is_empty() => "The saved preferences could not be read, so older ones are used".to_string(),
+        Source::Legacy(_) if !files.is_empty() && settings.is_empty() => OLDER_READ.to_string(),
+        Source::Legacy(_) if !files.is_empty() => format!("{OLDER_READ}. {}", not_read(settings)),
         // The old file stays as it is.
-        Source::Legacy(_) => some_read(&setting_names(settings)),
+        Source::Legacy(_) => not_read(settings),
         Source::File => some_reset(settings, original),
     })
 }
 
-/// What the status message says about the `settings` of `config.toml` or its backup that could not be read, and about
-/// the copy of that file.
+/// What the status message says about the `settings` of `config.toml` or its backup that could not be read
+/// ([`not_read`]), and about the copy of that file.
 fn some_reset(settings: Vec<&SectionError>, original: Option<&Path>) -> String {
-    let some_read = some_read(&setting_names(settings));
+    let some_read = not_read(settings);
     match original {
         Some(original) => format!("{some_read}. The original file is kept as {}", file_name(original)),
         None => format!("{some_read}. {NOT_KEPT}"),
@@ -258,7 +272,25 @@ fn some_reset(settings: Vec<&SectionError>, original: Option<&Path>) -> String {
 /// The start of the status message when some of the saved preferences could not be read. The settings follow.
 const SOME_READ: &str = "Some saved preferences could not be read, so their defaults are used";
 
-/// The end of that message when [`keep_original`] could not copy the file.
+/// The status message when a part of the saved actions could not be read.
+const ACTIONS_LEFT_OUT: &str = "Some saved actions could not be read completely, so the unreadable parts are left out";
+
+/// What the status message says about the `settings` that could not be read: their names ([`some_read`]), and
+/// [`ACTIONS_LEFT_OUT`] for [`ACTIONS`].
+fn not_read(settings: Vec<&SectionError>) -> String {
+    let (actions, reset) = split_actions(settings);
+    let reset = (!reset.is_empty()).then(|| some_read(&setting_names(reset)));
+    reset.into_iter().chain(actions.then(|| ACTIONS_LEFT_OUT.to_string())).collect::<Vec<_>>().join(". ")
+}
+
+/// Whether [`ACTIONS`] is among `settings`, and the others, whose defaults are used.
+fn split_actions(mut settings: Vec<&SectionError>) -> (bool, Vec<&SectionError>) {
+    let all = settings.len();
+    settings.retain(|e| e.section != ACTIONS);
+    (settings.len() < all, settings)
+}
+
+/// The end of the status message about unread settings when [`keep_original`] could not copy the file.
 const NOT_KEPT: &str = "The original file could not be copied and will be replaced";
 
 /// The most settings a status message names.
@@ -302,8 +334,12 @@ pub(crate) fn load_problems(report: &LoadReport) -> String {
     if !files.is_empty() {
         problems.push(format!("an old {LEGACY_FILE} could not be read"));
     }
-    if !settings.is_empty() {
-        problems.push(format!("defaults used for: {}", all_names(settings)));
+    let (actions, reset) = split_actions(settings);
+    if !reset.is_empty() {
+        problems.push(format!("defaults used for: {}", all_names(reset)));
+    }
+    if actions {
+        problems.push(format!("unreadable parts left out of: {ACTIONS}"));
     }
     if let Some(why) = &report.read_only {
         let why = match why {
@@ -679,13 +715,19 @@ mod tests {
     /// Opens `config` in a new folder and returns the report and status after [`tell_reset`] puts its notice before `shown`.
     fn start_with(config: &str, shown: &str) -> (tempfile::TempDir, LoadReport, String) {
         let dir = temp();
-        std::fs::write(dir.path().join("config.toml"), config).unwrap();
-        let (_, report, loaded) = open_reading(OpenOptions::new(Location::Dir(dir.path().into())));
+        let (report, status) = start_in(dir.path(), config, shown);
+        (dir, report, status)
+    }
+
+    /// [`start_with`] in the folder `dir`.
+    fn start_in(dir: &Path, config: &str, shown: &str) -> (LoadReport, String) {
+        std::fs::write(dir.join("config.toml"), config).unwrap();
+        let (_, report, loaded) = open_reading(OpenOptions::new(Location::Dir(dir.into())));
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.ui.status = shown.into();
         let original = keep_original(&report, loaded.as_deref());
         tell_reset(&mut app, &report, original.as_deref());
-        (dir, report, app.ui.status)
+        (report, app.ui.status)
     }
 
     /// The copies of damaged or partly read settings files in `dir`.
@@ -717,6 +759,59 @@ mod tests {
             assert!(!std::fs::read_to_string(dir.path().join(file)).unwrap().contains("Client"), "{file}");
         }
         assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), config);
+    }
+
+    /// A malformed action is told in the status bar and the log, without its contents, and the file is copied as it was.
+    /// The first sample saves the file without the action, so the next start has nothing to tell and makes no other copy.
+    #[test]
+    fn a_malformed_action_is_told_once_and_the_file_with_it_is_kept() {
+        let config = r#"schema_version = 1
+[ui]
+action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"]] }, { name = "Whole", steps = [["edit.undo"]] }] }]
+"#;
+        let (dir, report, status) = start_with(config, "");
+        let kept = kept_files(dir.path());
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(status, format!("{ACTIONS_LEFT_OUT}. The original file is kept as {}", file_name(&kept[0])));
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), config);
+        assert_eq!(load_problems(&report), "unreadable parts left out of: ui.action_sets");
+
+        let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui = store.get().ui.clone();
+        let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
+        flush(&app, &store, &mut unsaved);
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(text.contains("Whole") && !text.contains("client.secret"), "{text}");
+        let (_, report, _) = open_reading(OpenOptions::new(Location::Dir(dir.path().into())));
+        assert!(!report.has_problems(), "{report:?}");
+    }
+
+    /// The notice and the log tell unread actions apart from the settings that got their defaults.
+    #[test]
+    fn unread_actions_are_told_after_the_settings_that_were_reset() {
+        let config = "schema_version = 1\n[ui]\nhelp_bar = \"Client\"\naction_sets = 7\n";
+        let (_dir, report, status) = start_with(config, "");
+        assert!(status.starts_with(&format!("{SOME_READ}: ui.help_bar. {ACTIONS_LEFT_OUT}. ")), "{status}");
+        assert_eq!(load_problems(&report), "defaults used for: ui.help_bar; unreadable parts left out of: ui.action_sets");
+    }
+
+    /// Actions of an imported `ui.json` that could not be read are told too, also when it is the older file and the first
+    /// one could not be read at all. The old file stays, so no copy is made.
+    #[test]
+    fn a_malformed_action_of_an_import_is_told() {
+        for (first, notice) in [(None, ACTIONS_LEFT_OUT.to_string()), (Some("{"), format!("{OLDER_READ}. {ACTIONS_LEFT_OUT}"))] {
+            let (dir, older) = (temp(), temp());
+            let files = [dir.path().join(LEGACY_FILE), older.path().join(LEGACY_FILE)];
+            if let Some(text) = first {
+                std::fs::write(&files[0], text).unwrap();
+            }
+            std::fs::write(&files[1], r#"{"action_sets": [{"name": "Mine", "actions": [7]}]}"#).unwrap();
+            let legacy = files.map(|path| LegacyFile { paths: vec![path], parse: parse_legacy_slot }).into();
+            let (_, report, _) = open_reading(OpenOptions::new(Location::Dir(dir.path().into())).legacy(legacy));
+            assert_eq!(keep_original(&report, Some("text")), None);
+            assert_eq!(reset_notice(&report, None), Some(notice));
+        }
     }
 
     /// Two copies made in one second have two names, and neither replaces the other.
@@ -837,6 +932,20 @@ mod tests {
         assert_eq!(load_problems(&report), "the backup of the settings file is used; defaults used for: ui.help_bar");
     }
 
+    /// A malformed action of the backup used for an empty file is told too, and the copy has the text of the backup.
+    #[test]
+    fn a_malformed_action_of_a_backup_is_told_and_kept() {
+        let dir = temp();
+        let backup = "schema_version = 1\n[ui]\naction_sets = [{ name = \"Mine\", actions = [7] }]\n";
+        std::fs::write(dir.path().join("config.toml.bak"), backup).unwrap();
+        let (report, status) = start_in(dir.path(), "", "");
+        let kept = kept_files(dir.path());
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(status, format!("{BACKUP_USED}. {ACTIONS_LEFT_OUT}. The original file is kept as {}", file_name(&kept[0])));
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), backup);
+        assert_eq!(load_problems(&report), "the backup of the settings file is used; unreadable parts left out of: ui.action_sets");
+    }
+
     /// A file of a newer version keeps its values, so only the notice that changes are not saved applies.
     #[test]
     fn a_file_that_is_not_written_has_no_reset_notice() {
@@ -846,6 +955,14 @@ mod tests {
         assert!(kept_files(dir.path()).is_empty(), "the file itself stays as it is");
         let log = load_problems(&report);
         assert!(log.starts_with("defaults used for: ui.help_bar; changes are not saved: "), "{log}");
+    }
+
+    /// The actions of a file that is not written play without their unreadable parts too, so the start tells it.
+    #[test]
+    fn unread_actions_of_a_file_that_is_not_written_are_told() {
+        let (dir, _, status) = start_with("schema_version = 999\n[ui]\naction_sets = [7]\n", "");
+        assert_eq!(status, ACTIONS_LEFT_OUT);
+        assert!(kept_files(dir.path()).is_empty(), "the file itself stays as it is");
     }
 
     #[test]
@@ -868,7 +985,7 @@ mod tests {
     /// preferences are used, and the log names the file without its folder.
     #[test]
     fn an_unreadable_import_is_told_and_logged_without_its_folder() {
-        for (older, notice) in [(None, NONE_READ), (Some("{}"), "The saved preferences could not be read, so older ones are used")] {
+        for (older, notice) in [(None, NONE_READ), (Some("{}"), OLDER_READ)] {
             // A folder with the start of a key path in its name.
             let dir = tempfile::Builder::new().prefix("ui.Jane-").tempdir().unwrap();
             let files = [dir.path().join(LEGACY_FILE), dir.path().join("older").join(LEGACY_FILE)];
