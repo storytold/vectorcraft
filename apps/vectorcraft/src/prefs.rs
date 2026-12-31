@@ -8,7 +8,8 @@ use craft::settings::{
     LegacyFile, LoadReport, Location, OpenOptions, ReadOnlyReason, SaveStatus, SectionError, SettingsError, SettingsStore, SharedSettings, Source,
 };
 use craft::window::restore::{FILE_NAME as PLACEMENT_FILE, Store};
-use vectorcraft_ui_egui::{AppSettings, from_app, opening, parse_legacy, start_notices};
+use vectorcraft_engine::Session;
+use vectorcraft_ui_egui::{AppSettings, Services, from_app, opening, parse_legacy, start_notices};
 
 use super::{VectorcraftApp, prefs_dir};
 
@@ -93,14 +94,17 @@ pub(crate) fn open_store() -> (SharedSettings<AppSettings>, LoadReport) {
     (SharedSettings::new(store), report)
 }
 
-pub(crate) fn load_prefs(app: &mut VectorcraftApp, store: &SharedSettings<AppSettings>) {
-    if !prefs_enabled() {
-        return;
+/// With `Some(store)`, the app restores the saved preferences.
+/// With `None`, the app starts with the default preferences.
+pub(crate) fn start_app(session: Session, services: Services, store: Option<&SharedSettings<AppSettings>>) -> Box<VectorcraftApp> {
+    let mut app = VectorcraftApp::boxed(session, services);
+    if let Some(store) = store {
+        let ui = store.lock().get().ui.clone();
+        app.ui = ui.sanitized();
+        vectorcraft_ui_egui::prefs_dialog::restore(&mut app);
+        vectorcraft_ui_egui::workspaces::sync_options(&mut app);
     }
-    let ui = store.lock().get().ui.clone();
-    app.ui = ui.sanitized();
-    vectorcraft_ui_egui::prefs_dialog::restore(app);
-    vectorcraft_ui_egui::workspaces::sync_options(app);
+    app
 }
 
 /// The status message when none of the saved preferences could be read.
@@ -492,7 +496,7 @@ mod tests {
         fn open(dir: &Path) -> Self {
             let (store, _) = SettingsStore::<AppSettings>::open_at(dir);
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            app.ui = store.get().ui.clone();
+            app.ui = *store.get().ui.clone();
             Window { store, app }
         }
 
@@ -666,6 +670,58 @@ mod tests {
         assert_eq!(name("color_panel.options.Jane"), "color_panel.options");
         assert_eq!(name("docking"), "docking");
         assert_eq!(name("ui"), "ui");
+    }
+
+    /// The stack size of the thread the window runs on in the test below. This limit is well under the 1 MB that a
+    /// Windows program reserves for its first thread by default and far under the 8 MB the app reserves.
+    const WINDOW_STACK: usize = 640 << 10;
+
+    /// The window starts, draws a document with its usual panels, saves the preferences and reads them again on a small
+    /// stack. An overflow ends the process of the test.
+    #[test]
+    fn the_window_draws_and_saves_the_preferences_on_a_small_stack() {
+        use vectorcraft_ui_egui::testing::{app_frame, window_context};
+
+        assert!(std::mem::size_of::<crate::App>() < std::mem::size_of::<VectorcraftApp>(), "The window keeps the app in a box.");
+
+        let dir = temp();
+        let start = || {
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            let store = SharedSettings::new(store);
+            let app = start_app(Session::new(), Services::default(), Some(&store));
+            (store, Unsaved::new(&report), app)
+        };
+        let window = || {
+            let ctx = window_context();
+            let (store, mut unsaved, mut app) = start();
+            let frames = |app: &mut VectorcraftApp| {
+                for _ in 0..3 {
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+                    app_frame(app, &ctx, egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() });
+                }
+            };
+            frames(&mut app);
+            app.run("file.new", serde_json::json!({"width": 600, "height": 400})).unwrap();
+            app.run("shape.rectangle", serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap();
+            frames(&mut app);
+            for panel in ["color", "swatches", "stroke", "character", "layers", "properties"] {
+                app.run("window.panel", serde_json::json!({ "panel": panel })).unwrap();
+                frames(&mut app);
+            }
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            app.ui.help_bar = !app.ui.help_bar;
+            for _ in 0..2 {
+                clock.advance(Duration::from_secs(60));
+                save_tick(&mut app, &store, &mut unsaved, clock.now());
+            }
+            let (_, _, again) = start();
+            assert_eq!(again.ui.help_bar, app.ui.help_bar, "the next start reads the change");
+            assert_ne!(again.ui.help_bar, AppSettings::default().ui.help_bar);
+            let without_store = start_app(Session::new(), Services::default(), None);
+            assert_eq!(without_store.ui.help_bar, AppSettings::default().ui.help_bar);
+        };
+        std::thread::scope(|s| std::thread::Builder::new().stack_size(WINDOW_STACK).spawn_scoped(s, window).unwrap().join().unwrap());
     }
 
     /// Another program damages the file while the app runs: the save that finds it tells the name it is kept under.
