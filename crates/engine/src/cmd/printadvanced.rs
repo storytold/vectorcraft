@@ -613,8 +613,10 @@ impl TypeUse {
                     Self::Shapes
                 }
             }
+            // The fills and strokes of the groups around an instance do not paint its art.
+            (Self::Painted, NodeKind::SymbolInstance { .. }) if !takes_outlines(node, in_envelope) => Self::Page,
             (Self::Painted, _) => {
-                if only_raster() && (effects::only_holds_members(node) || paints_beside_members(node)) {
+                if only_raster() && (effects::holds_or_clips_members(node) || paints_beside_members(node)) {
                     self
                 } else {
                     Self::Shapes
@@ -633,7 +635,7 @@ impl TypeUse {
             }
             (Self::Outlines, _) => self,
             (Self::Page, NodeKind::SymbolInstance { .. }) => self,
-            (Self::Page, _) if effects::only_holds_members(node) && only_raster() => self,
+            (Self::Page, _) if effects::holds_or_clips_members(node) && only_raster() => self,
             _ => Self::Faces,
         }
     }
@@ -1519,6 +1521,11 @@ impl<'a> CharacterOutlines<'a> {
         }
         let mut group = Node::group(node.id, vec![placed]);
         group.bbox_angle = node.bbox_angle;
+        if !depth.in_envelope {
+            // The fills and strokes of the groups around the instance do not paint its art. Those in an
+            // envelope do, as it bends the instance as plain art.
+            group.extras_mut().symbol_art = true;
+        }
         Ok(Some(group))
     }
 

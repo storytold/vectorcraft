@@ -3034,29 +3034,46 @@ fn type_objects(doc: &Document) -> usize {
 
 /// A group with a 3D effect builds its solids from the own fills and strokes of the type in it, at any depth
 /// of its groups, and leaves out the characters, so that type stays type: print draws the solids of the
-/// canvas, without the ink of the characters. Overprinting type becomes outlines when only the characters
-/// paint some of it, when the group has a fill or a Vector Bevel of its own too, and when an envelope bends it.
+/// canvas, which are the same for characters of any color. Overprinting type becomes outlines when only the
+/// characters paint some of it, when it has an effect or an inline graphic itself, when a symbol instance is
+/// beside it, when a group in the 3D group or an envelope around it moves it, and when the 3D group has a fill
+/// or a Vector Bevel of its own too.
 #[test]
 fn simulated_character_outlines_keep_the_painted_type_of_a_3d_group() {
+    use vectorcraft_doc::Effect;
     use vectorcraft_render::effects::{EXTRUDE, REVOLVE, VECTOR_BEVEL, new_effect};
 
     let blank = pixels(&Document::new(300.0, 100.0), RenderOptions::default());
     let red = || Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
-    let fixture = |what: &str, overprints: bool| {
+    let moved = || Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true };
+    let fixture = |what: &str, overprints: bool, characters: Color| {
         let mut doc = Document::new(300.0, 100.0);
-        let mut word = if what == "type with a 3D fill" { type_with_a_3d_fill(&mut doc, overprints) } else { text(&mut doc, overprints, &[]) };
+        let dot = patch(&mut doc, "Dot", Color::BLACK, Rect::new(0.0, 0.0, 8.0, 8.0));
+        define(&mut doc, "Dot symbol", dot);
+        let inlines: &[&str] = if what == "with an inline graphic" { &["Dot symbol"] } else { &[] };
+        let mut word = if what == "type with a 3D fill" { type_with_a_3d_fill(&mut doc, overprints) } else { text(&mut doc, overprints, inlines) };
         if !["type with a 3D fill", "characters"].contains(&what) {
             word.appearance = red().into();
         }
+        if what == "moved type" {
+            word.appearance.effects.push(moved());
+        }
+        let NodeKind::Text(t) = &mut word.kind else { panic!("expected text") };
+        t.runs[0].style.fill = Paint::solid(characters);
         let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(60.0, 10.0, 90.0, 40.0));
         let mut members = vec![Arc::new(word), Arc::new(chip)];
+        if what == "beside a symbol instance" {
+            members.push(Arc::new(instance(&mut doc, "Dot", "Dot symbol", Affine::IDENTITY)));
+        }
         if ["beside characters", "beside hidden characters", "beside non-overprinting characters"].contains(&what) {
             let mut characters = text(&mut doc, overprints && what != "beside non-overprinting characters", &[]);
             characters.visible = what != "beside hidden characters";
             members.push(Arc::new(characters));
         }
-        if what == "nested" {
-            members = vec![Arc::new(Node::group(doc.alloc_id(), members))];
+        if ["nested", "nested moved group"].contains(&what) {
+            let mut inner = Node::group(doc.alloc_id(), members);
+            inner.appearance.effects.extend((what == "nested moved group").then(moved));
+            members = vec![Arc::new(inner)];
         }
         let mut art = Node::group(doc.alloc_id(), members);
         if what == "filled group" {
@@ -3082,20 +3099,105 @@ fn simulated_character_outlines_keep_the_painted_type_of_a_3d_group() {
         ("characters", false),
         ("beside characters", false),
         ("beside non-overprinting characters", false),
+        ("moved type", false),
+        ("with an inline graphic", false),
+        ("beside a symbol instance", false),
+        ("nested moved group", false),
         ("beveled", false),
         ("filled group", false),
         ("bent", false),
     ];
+    let green = Color::rgb(0.0, 1.0, 0.0);
     for (what, stays) in cases {
-        let mut doc = fixture(what, true);
+        let mut doc = fixture(what, true, Color::BLACK);
         outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
         // On the page, print leaves the non-overprinting sibling as type.
         let siblings_left = usize::from(["beside hidden characters", "beside non-overprinting characters"].contains(&what));
         assert_eq!(type_objects(&doc), usize::from(stays) + siblings_left, "{what}");
         if stays {
-            let shown = pixels(&fixture(what, false), RenderOptions::default());
+            let shown = pixels(&fixture(what, false, Color::BLACK), RenderOptions::default());
             assert!(shown != blank, "{what}: the solids are on the page");
+            assert!(pixels(&fixture(what, false, green), RenderOptions::default()) == shown, "{what}: the canvas leaves out the characters");
             assert!(pixels(&doc, RenderOptions::default()) == shown, "{what}: print draws what the canvas draws");
+        }
+    }
+}
+
+/// Inserts `art` into `doc` in the object that `around` names: a group with a blue fill, or a clip group or the
+/// first layer with a clipping path that cuts it.
+fn insert_in_holder(doc: &mut Document, art: Node, around: &str) {
+    if around == "filled group" {
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+        group.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+        return insert(doc, group);
+    }
+    let region = patch(doc, "Region", Color::BLACK, Rect::new(0.0, 0.0, 75.0, 100.0));
+    if around == "clipping layer" {
+        insert(doc, region);
+        insert(doc, art);
+        return Arc::make_mut(&mut doc.layers[0]).set_clips(true);
+    }
+    let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(region), Arc::new(art)]);
+    clip.set_clips(true);
+    insert(doc, clip);
+}
+
+/// On the page, a clip group or clipping layer draws the objects in it as they are inside its path, so type
+/// with 3D solids stays type in a filled group or a 3D group in it. The fill of a group does not change the
+/// type in a filled group, a clip group or a symbol instance in that group either, and paints nothing for the
+/// instance. The type becomes outlines in a group with a Transform effect and in an envelope in a filled group.
+#[test]
+fn simulated_character_outlines_keep_type_with_3d_solids_in_clip_groups_and_filled_groups() {
+    use vectorcraft_doc::Effect;
+    use vectorcraft_render::effects::{EXTRUDE, new_effect};
+
+    let blank = pixels(&Document::new(300.0, 100.0), RenderOptions::default());
+    let fixture = |what: &str, around: &str, overprints: bool| {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut word = type_with_a_3d_fill(&mut doc, overprints);
+        if what == "3D group" {
+            word.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        }
+        let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(60.0, 10.0, 90.0, 40.0));
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(word), Arc::new(chip)]);
+        match what {
+            "3D group" => art.appearance.effects.push(new_effect(EXTRUDE, &json!({})).unwrap()),
+            "filled group" => art.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0).into(),
+            "moved group" => art.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true }),
+            "envelope" => art = print_envelope(&mut doc, vec![Arc::new(art)], 15.0),
+            "symbol instance" => {
+                define(&mut doc, "Artwork", art);
+                art = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+            }
+            "clip group" => {
+                let region = patch(&mut doc, "Inner region", Color::BLACK, Rect::new(5.0, 0.0, 70.0, 100.0));
+                art = Node::group(doc.alloc_id(), vec![Arc::new(region), Arc::new(art)]);
+                art.set_clips(true);
+            }
+            _ => panic!("no object {what}"),
+        }
+        insert_in_holder(&mut doc, art, around);
+        doc
+    };
+    let cases = [
+        ("3D group", "clip group", true),
+        ("3D group", "clipping layer", true),
+        ("filled group", "clip group", true),
+        ("filled group", "clipping layer", true),
+        ("filled group", "filled group", true),
+        ("clip group", "filled group", true),
+        ("symbol instance", "filled group", true),
+        ("moved group", "filled group", false),
+        ("envelope", "filled group", false),
+    ];
+    for (what, around, stays) in cases {
+        let mut doc = fixture(what, around, true);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        assert_eq!(type_objects(&doc), usize::from(stays), "{what} in a {around}");
+        if stays {
+            let shown = pixels(&fixture(what, around, false), RenderOptions::default());
+            assert!(shown != blank, "{what} in a {around}: the art is on the page");
+            assert!(pixels(&doc, RenderOptions::default()) == shown, "{what} in a {around}: print draws what the canvas draws");
         }
     }
 }
@@ -4351,8 +4453,8 @@ fn simulated_character_outlines_give_inline_graphics_in_clipping_type_their_own_
 }
 
 /// The fill of a group or layer in the document paints the region that clipping type in it clips to, and
-/// not the frame and the character strokes that the type paints beside its clip group. The outlines have
-/// ids of their own.
+/// not the frame and the character strokes that the type paints beside its clip group. It paints nothing for
+/// symbol instances, as on the canvas. The outlines have ids of their own.
 #[test]
 fn simulated_character_outlines_leave_the_paint_of_clipping_type_out_of_group_fills() {
     use vectorcraft_doc::{Effect, RepeatSpec};
@@ -4413,7 +4515,7 @@ fn simulated_character_outlines_leave_the_paint_of_clipping_type_out_of_group_fi
     let cases: [(&str, Art, usize); _] = [
         ("a filled group", in_group, 1),
         ("a filled layer", in_layer, 1),
-        ("symbol instances in a filled group", in_instances, 2),
+        ("symbol instances in a filled group", in_instances, 0),
         ("a filled group in a repeat", in_repeated_group, 1),
         ("a filled group with a Transform effect in a repeat", in_repeated_moved_group, 1),
         ("a filled group in an envelope", in_envelope, 1),

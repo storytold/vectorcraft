@@ -286,11 +286,17 @@ fn has_three_d(n: &Node) -> bool {
     crate::has_solid(n) || crate::has_revolve(n)
 }
 
-/// Is `n` a group or layer that only holds its members: no clip group, compound shape or Shaper group, and
-/// one without a Pathfinder effect, a fill or stroke of its own that paints, crop marks around its whole art
-/// or a Vector Halftone?
+/// Is `n` a group or layer that only holds its members: [`holds_or_clips_members`], and no clip group or
+/// clipping layer?
 pub fn only_holds_members(n: &Node) -> bool {
-    is_container(n) && !n.clips() && !n.is_compound_shape() && n.extras().shaper.is_none() && !has_pathfinder(n) && !has_own_paint(n) && !is_marked(n)
+    !n.clips() && holds_or_clips_members(n)
+}
+
+/// Is `n` a group or layer that draws its members as they are, whole or inside its clipping path: no compound
+/// shape or Shaper group, and one without a Pathfinder effect, a fill or stroke of its own that paints, crop
+/// marks around its whole art or a Vector Halftone?
+pub fn holds_or_clips_members(n: &Node) -> bool {
+    is_container(n) && !n.is_compound_shape() && n.extras().shaper.is_none() && !has_pathfinder(n) && !has_own_paint(n) && !is_marked(n)
 }
 
 /// Does `n`, a group or layer that only holds its members ([`only_holds_members`]), draw as the solids that a
