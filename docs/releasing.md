@@ -190,13 +190,18 @@ to the target triple, so host build scripts aren't affected.
 - **Portable zip:** it ships `packaging/windows/portable.txt` beside `vectorcraft.exe`. That
   marker (or a `VectorCraft.portable` file) switches on portable mode, as in PhotoCraft: `ui.json`
   and the folders next to it (Swatches, Graphic Styles, Fonts, Data Recovery, logs…) go to
-  `VectorCraftData\` next to the exe instead of `%APPDATA%\VectorCraft`. The first time
-  `VectorCraftData` is created, the settings already in `%APPDATA%\VectorCraft` are copied into it
-  (the originals stay), so someone updating a portable zip from before the marker keeps their
-  settings. If that folder isn't writable the app logs a warning and uses `%APPDATA%`. Deleting
-  `portable.txt` returns settings to the user profile (the `VectorCraftData` folder is left as it
-  is). The MSI has no marker. `VECTORCRAFT_CONFIG_DIR` still wins, `VECTORCRAFT_NO_PREFS` never
-  looks for the marker, and a portable copy skips the one-time read of the old DrawCraft settings.
+  `VectorCraftData\` next to the exe instead of `%APPDATA%\VectorCraft`. When `VectorCraftData`
+  is created or has nothing saved in it yet, the settings already in `%APPDATA%\VectorCraft` are
+  copied into it (the originals stay), so someone updating a portable zip from before the marker
+  keeps their settings. The log gives the number of skipped entries and the first reason. Files
+  that may copy later, for example after another program closes a file or disk space is freed,
+  are listed in `VectorCraftData\.settings-copy\pending.json`. Each later start on that user
+  profile tries them again, and a file that the portable copy has saved itself is never replaced.
+  If `VectorCraftData` or the initial list can't be written, the app logs a warning and uses
+  `%APPDATA%`. Deleting `portable.txt` returns settings to the user profile (the `VectorCraftData`
+  folder is left as it is). The MSI has no marker. `VECTORCRAFT_CONFIG_DIR` still wins,
+  `VECTORCRAFT_NO_PREFS` never looks for the marker, and a portable copy skips the one-time read
+  of the old DrawCraft settings.
   The logic is in `apps/vectorcraft/src/profile.rs`. On the other platforms the marker goes where
   the user sees the app, never inside it: on macOS next to `VectorCraft.app` (nothing is written
   inside the signed bundle), for an AppImage next to the `.AppImage` file (`$APPIMAGE`; the mounted
