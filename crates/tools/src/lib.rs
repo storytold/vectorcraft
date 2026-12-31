@@ -295,7 +295,7 @@ pub trait Tool: Send {
         false
     }
     /// Whether a drag that turns the selection (the Rotate tool's) turns only its bounding box. `None` while no such
-    /// drag runs.
+    /// drag runs, or when the selection has no box that can turn on its own (a ruler guide).
     fn rotating_box_only(&self) -> Option<bool> {
         None
     }

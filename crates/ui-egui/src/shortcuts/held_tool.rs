@@ -53,7 +53,7 @@ pub(super) fn choose(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fire
     if fired.phase == FirePhase::Repeat && (hold || drag_took) {
         return;
     }
-    if fired.phase == FirePhase::Press && drag_took {
+    if fired.phase == FirePhase::Press && fired.source == FireSource::Key && drag_took {
         app.canvas.drag_took.clear();
     }
     let previous = app.session.tool_id();

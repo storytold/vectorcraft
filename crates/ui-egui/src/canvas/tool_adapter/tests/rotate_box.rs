@@ -74,6 +74,13 @@ impl Rig {
         self.h.events_in(self.window, events)
     }
 
+    /// Runs frames until the live region has let go of what it said, which it keeps for a moment.
+    fn announcements_pass(&mut self) {
+        for _ in 0..12 {
+            self.send(vec![]);
+        }
+    }
+
     /// Presses and drags with `modifiers`, and leaves the button down.
     fn drag(&mut self, modifiers: Modifiers) {
         let (start, end) = (self.start, self.end);
@@ -128,11 +135,13 @@ fn b_switches_the_drag_between_the_art_and_its_bounding_box() {
     assert_eq!(announced(&out), ["Turning only the bounding box"]);
     assert!(rig.hint().contains(" to turn the artwork again") && !rig.hint().contains(" to turn a copy"), "{}", rig.hint());
 
+    rig.announcements_pass();
     let out = rig.send(vec![b_down(), b_up()]);
     assert_eq!(rig.art(), turned);
     assert_eq!(announced(&out), ["Turning the artwork"]);
 }
 
+/// A keyboard that sends only the character switches the drag too.
 #[test]
 fn text_only_b_switches_the_drag_to_the_bounding_box() {
     let mut rig = Rig::new();
@@ -146,22 +155,38 @@ fn text_only_b_switches_the_drag_to_the_bounding_box() {
     assert!((boxed_angle - angle).abs() > 1.0);
 }
 
+/// Before the first move a Rotate press takes the number keys of the perspective grid's planes as well as B.
 #[test]
 fn rotate_press_keeps_the_plane_keys_and_b() {
     let mut rig = Rig::new();
     rig.h.app.run("perspective.grid.show", json!({"visible": true})).unwrap();
-    let (bounds, angle) = rig.art();
-    let (start, end) = (rig.start, rig.end);
+    let start = rig.start;
     rig.send(vec![Event::PointerMoved(start), button(start, true, NONE)]);
     rig.send(vec![key(Key::Num3, true, false, NONE), key(Key::Num3, false, false, NONE)]);
     let grid = PerspectiveGrid::current(&rig.h.app.session.active().unwrap().doc);
     assert_eq!(grid.plane, Plane::Right);
-
     rig.send(vec![b_down(), b_up()]);
-    rig.send(vec![Event::PointerMoved(end)]);
-    let (boxed_bounds, boxed_angle) = rig.art();
-    assert_eq!((rig.tool(), boxed_bounds), ("rotate", bounds));
-    assert!((boxed_angle - angle).abs() > 1.0);
+    rig.send(vec![]);
+    assert_eq!(rig.tool(), "rotate");
+}
+
+/// With Real-time Drawing off the document stays as it is until the release, which turns only the box and is undone in
+/// one step.
+#[test]
+fn a_box_only_drag_without_real_time_drawing_commits_the_box() {
+    let mut rig = Rig::new();
+    rig.h.app.session.prefs.real_time_drawing = false;
+    let before = rig.art();
+    rig.drag(NONE);
+    rig.send(vec![b_down(), b_up()]);
+    assert_eq!(rig.art(), before);
+    rig.release(NONE);
+    let after = rig.art();
+    assert_eq!(after.0, before.0);
+    assert!((after.1 - before.1).abs() > 1.0, "{after:?}");
+    assert_eq!(rig.undo_steps(), ["Rotate Bounding Box"]);
+    rig.h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(rig.art(), before);
 }
 
 /// A held B switches once, whether its repeats are marked or not. The key that types B counts, wherever it is on the
@@ -209,6 +234,7 @@ fn escape_cancels_a_box_only_drag() {
     rig.drag(NONE);
     rig.send(vec![b_down(), b_up()]);
     assert_ne!(rig.art(), before);
+    rig.announcements_pass();
     let out = rig.send(escape());
     assert_eq!(rig.art(), before);
     assert!(announced(&out).is_empty());

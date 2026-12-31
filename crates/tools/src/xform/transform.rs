@@ -118,6 +118,8 @@ struct Drag {
     ctrl: bool,
     /// Shift's step for Rotate (degrees) at the last drag event ([`ToolContext::rotation_shift_step`]).
     shift_step: f64,
+    /// The selection has a bounding box that can turn on its own ([`box_ids`]).
+    boxed: bool,
     /// The Rotate drag turns only the bounding box ([`TransformTool::toggle_box_only`]).
     box_only: bool,
     /// The angle turned at the last drag event, in degrees counter-clockwise (Rotate).
@@ -330,10 +332,20 @@ fn preview_box(cx: &ToolContext, deg: f64) -> Action {
     Action::Preview("object.rotateBoundingBox".into(), json!({ "angle": deg }))
 }
 
+/// The selected objects whose boxes `object.rotateBoundingBox` turns: no layers, and none with an
+/// object of a symbol instance's art selected.
+fn box_ids(cx: &ToolContext) -> Vec<NodeId> {
+    if cx.selection.symbol_part.is_some() {
+        return vec![];
+    }
+    let objects: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|&id| cx.doc.node(id).is_some_and(|n| !n.is_layer())).collect();
+    vectorcraft_doc::hit::outermost(cx.doc, &objects)
+}
+
 /// The bounding box of the selected objects turned by `deg` from its angle before the drag. It is
 /// measured on the document as it was then, which has the angle also with Real-time Drawing off.
 fn turned_box(cx: &ToolContext, deg: f64) -> Option<OrientedBox> {
-    let ids = crate::select::measurement_ids(cx);
+    let ids = box_ids(cx);
     let before = cx.interaction_doc.unwrap_or(cx.doc);
     let mut drawn = vectorcraft_doc::hit::drawn_document(before, cx.selection.objects.iter().copied());
     if deg.abs() > NO_TURN {
@@ -801,10 +813,7 @@ impl TransformTool {
     /// It does nothing during a reference point drag, with only ruler guides selected, or with
     /// an object of a symbol instance's art selected.
     fn toggle_box_only(&mut self, cx: &ToolContext, mods: Mods) -> Vec<Action> {
-        if cx.selection.symbol_part.is_some() {
-            return vec![];
-        }
-        let Some(d) = self.drag.as_mut().filter(|d| !d.pivot && !cx.selection.objects.is_empty()) else { return vec![] };
+        let Some(d) = self.drag.as_mut().filter(|d| !d.pivot && d.boxed) else { return vec![] };
         d.box_only = !d.box_only;
         if !d.began {
             return vec![];
@@ -959,7 +968,7 @@ impl Tool for TransformTool {
     }
 
     fn rotating_box_only(&self) -> Option<bool> {
-        self.drag.filter(|d| self.kind == TransformKind::Rotate && d.transforming()).map(|d| d.box_only)
+        self.drag.filter(|d| d.boxed && d.transforming()).map(|d| d.box_only)
     }
 
     /// A one-drag Reflect sample shows the original while it moves the art.
@@ -1011,6 +1020,7 @@ impl Tool for TransformTool {
                     shift: false,
                     ctrl: false,
                     shift_step: cx.rotation_shift_step,
+                    boxed: self.kind == TransformKind::Rotate && !box_ids(cx).is_empty(),
                     box_only: false,
                     turned: 0.0,
                     by_key: false,
@@ -3776,6 +3786,27 @@ mod tests {
         assert!((box_turn(&up) - expected).abs() < 1e-6, "{up:?}");
     }
 
+    /// The level edges of the art pull a turn of the art, and not a turn of its box alone.
+    #[test]
+    fn a_box_only_turn_leaves_out_the_level_edges() {
+        let (d, id) = doc_with_tilted_triangle();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let cx = ToolContext { rotation_level_guides: true, ..cx(&d, &s, &p) };
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        let pivot = t.reference_point(&cx).unwrap();
+        let to = pivot + Vec2::from_angle(-16f64.to_radians()) * 80.0;
+        t.pointer(&cx, &ev(PointerKind::Down, pivot.x + 80.0, pivot.y));
+        let art = t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y));
+        let level = 30f64.atan2(100.0).to_degrees();
+        assert!((turn_of(&art[1]).abs() - level).abs() < 1e-9, "{art:?}");
+        assert!((box_turn(&t.key(&cx, B, Mods::default())).abs() - 16.0).abs() < 1e-9);
+        assert_eq!(tick_count(&t.overlays(&cx), &cx), 0);
+        assert_eq!(previewed(&t.key(&cx, B, Mods::default())), previewed(&art));
+        assert_eq!(tick_count(&t.overlays(&cx), &cx), 1);
+    }
+
     /// Alt copies the art and never the box: B leaves the copy out and brings it back, also a copy kept after Alt was
     /// let go.
     #[test]
@@ -3798,7 +3829,7 @@ mod tests {
         assert!(box_turn(&up).abs() > 1.0);
     }
 
-    /// B does nothing during a ruler guide drag, a symbol part drag, or a reference point drag.
+    /// B does nothing during a drag of a ruler guide, a symbol part, a layer or the reference point.
     #[test]
     fn b_does_nothing_without_a_box_to_turn() {
         use vectorcraft_doc::{Appearance, Node, NodeKind, Symbol};
@@ -3830,7 +3861,17 @@ mod tests {
         assert!(t.key(&part, B, Mods::default()).is_empty());
         assert_eq!(previewed(&t.pointer(&part, &ev(PointerKind::Up, 200.0, 200.0))).0, ART);
 
+        // A layer has no box of its own.
         let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(d.layers[0].id);
+        let layer = cx(&d, &s, &p);
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        t.pointer(&layer, &ev(PointerKind::Down, 250.0, 150.0));
+        t.pointer(&layer, &ev(PointerKind::Drag, 200.0, 200.0));
+        assert!(t.key(&layer, B, Mods::default()).is_empty());
+        assert_eq!(t.rotating_box_only(), None);
+
         let mut s = Selection::default();
         s.add(id);
         let cx = cx(&d, &s, &p);
