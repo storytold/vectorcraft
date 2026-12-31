@@ -2131,7 +2131,8 @@ fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
         CustomShape::restore_unchanged(was, n);
     }
     if then.layers == now.layers {
-        return ok();
+        let subs = now.node(id).and_then(Node::path_data).map(|path| path.subpaths.clone()).unwrap_or_default();
+        return deselect_lost_points(s, id, &subs);
     }
     s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
         set(d)?;
@@ -2140,6 +2141,18 @@ fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
+    ok()
+}
+
+/// The end of a `path.setAnchors` that leaves path `id` with the subpaths `subs` it has: what the
+/// selection names that is not in them leaves it ([`forget_lost_points`]), with no undo step.
+fn deselect_lost_points(s: &mut Session, id: NodeId, subs: &[SubPath]) -> Result<Value> {
+    let selected = &s.doc()?.selection;
+    let mut kept = selected.clone();
+    forget_lost_points(&mut kept, id, subs);
+    if kept != *selected {
+        s.select(|_, sel| *sel = kept)?;
+    }
     ok()
 }
 
@@ -2174,7 +2187,7 @@ fn set_type_anchors(s: &mut Session, id: NodeId, data: &PathData) -> Result<Valu
     }
     let NodeKind::Text(t) = &node.kind else { return Err(EngineError::NoNode(id)) };
     if t.type_path_outline().is_some_and(|now| same_outline(&now, data)) {
-        return ok();
+        return deselect_lost_points(s, id, &data.subpaths);
     }
     if data.subpaths.is_empty() || data.subpaths.iter().any(|sp| sp.anchors.len() < 2) {
         return Err(refused("needs at least two anchors in each subpath"));

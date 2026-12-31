@@ -7725,7 +7725,9 @@ fn weak_predicate_within(pred: &str, depth: usize) -> bool {
 /// Whether the receiver `list` of a (whitespace-free) call is a range, `(0.0..=1.0)`: its `contains`
 /// compares a value with both ends, which is no presence check.
 fn is_range(list: &str) -> bool {
-    list.strip_prefix('(').and_then(|r| r.strip_suffix(')')).is_some_and(|r| top_level_contains(r, ".."))
+    // Without parentheses around all of it, `(0..4).collect::<Vec<_>>()` is no range but a list made from one.
+    let inside = unparenthesized(list);
+    inside.len() < list.len() && top_level_contains(inside, "..")
 }
 
 /// Whether an assertion in a loop over entries bound to `var` checks only presence, or compares
@@ -26588,6 +26590,9 @@ set_modified(r#"a"b"#, later);"##;
         assert!(!weak_predicate("|c|(0..c.width()).contains(&c.hot_x)"));
         assert!(weak_predicate("(xs).contains(v)"));
         assert!(weak_predicate("names(0..4).contains(v)"));
+        assert!(!weak_predicate("((0..4)).contains(&v)"));
+        assert!(weak_predicate("(0..4).collect::<Vec<_>>().contains(&v)"));
+        assert!(weak_predicate("(0..4).chain(7..9).collect().contains(&v)"));
     }
 
     #[test]
