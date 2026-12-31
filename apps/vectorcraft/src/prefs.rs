@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use craft::atomic::{NewFilePermissions, WriteOptions};
 use craft::settings::store::CONFIG_FILE;
 use craft::settings::{
     DiskFiles, LegacyFile, LoadReport, Location, OpenOptions, ReadOnlyReason, SaveStatus, SectionError, SettingsError, SettingsFiles, SettingsStore,
@@ -182,10 +183,16 @@ fn keep_original(report: &LoadReport, loaded: Option<&str>) -> Option<PathBuf> {
 /// Writes `text` to a new file beside the `config.toml` in `dir`, which only its owner can read. The name is the one the
 /// settings store gives a file damaged at `seconds` after the Unix epoch.
 fn copy_original(dir: &Path, seconds: u64, text: &str) -> io::Result<PathBuf> {
-    let mut names = std::iter::once(format!("config.broken-{seconds}.toml")).chain((1..1000).map(|n| format!("config.broken-{seconds}-{n}.toml")));
-    let path = names.find_map(|name| Some(dir.join(name)).filter(|path| !path.exists())).ok_or(io::ErrorKind::AlreadyExists)?;
-    DiskFiles.write(&path, text)?;
-    Ok(path)
+    let names = std::iter::once(format!("config.broken-{seconds}.toml")).chain((1..1000).map(|n| format!("config.broken-{seconds}-{n}.toml")));
+    let private = WriteOptions::default().with_new_file_permissions(NewFilePermissions::Private);
+    for path in names.map(|name| dir.join(name)) {
+        match private.write_new_no_follow(&path, text.as_bytes()) {
+            Err(e) if craft::atomic::written_but_not_flushed(&e) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            written => return written.map(|()| path),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 pub(crate) fn load_prefs(app: &mut VectorcraftApp, store: &SharedSettings<AppSettings>) {
@@ -694,8 +701,13 @@ mod tests {
     #[test]
     fn a_second_copy_of_the_settings_replaces_no_earlier_one() {
         let dir = temp();
+        // A link that leads to no file has a name in use too.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("config.broken-7-1.toml")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(dir.path().join("config.broken-7-1.toml"), "earlier").unwrap();
         let copies = ["one", "two"].map(|text| copy_original(dir.path(), 7, text).unwrap());
-        assert_eq!(copies.each_ref().map(|path| file_name(path)), ["config.broken-7.toml", "config.broken-7-1.toml"]);
+        assert_eq!(copies.each_ref().map(|path| file_name(path)), ["config.broken-7.toml", "config.broken-7-2.toml"]);
         assert_eq!(copies.map(|path| std::fs::read_to_string(path).unwrap()), ["one", "two"]);
     }
 
@@ -733,10 +745,9 @@ mod tests {
     #[test]
     fn a_reset_setting_is_told_and_logged_without_file_names() {
         let config = "schema_version = 1\n[ui]\nhelp_bar = \"Client\"\n[ui.recent_keys]\n\"/Users/jane/Secret.ai\" = 7\n";
-        let (_dir, report, status) = start_with(config, "Safe Mode");
-        assert!(status.starts_with(&format!("{SOME_READ}: ui.help_bar, ui.recent_keys. ")), "{status}");
-        assert!(status.ends_with("Safe Mode"), "{status}");
-        assert!(!status.contains("Secret") && !status.contains("Client"), "{status}");
+        let (dir, report, status) = start_with(config, "Safe Mode");
+        let kept = file_name(&kept_files(dir.path())[0]);
+        assert_eq!(status, format!("{SOME_READ}: ui.help_bar, ui.recent_keys. The original file is kept as {kept}; Safe Mode"));
         assert_eq!(load_problems(&report), "defaults used for: ui.help_bar, ui.recent_keys");
         let (dir, report, status) = start_with("schema_version = 1\n[ui]\nhelp_bar = true\n", "Safe Mode");
         assert!(!report.has_problems(), "{report:?}");

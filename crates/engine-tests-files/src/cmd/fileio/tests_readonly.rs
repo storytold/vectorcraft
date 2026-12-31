@@ -139,6 +139,37 @@ fn a_file_made_read_only_in_a_moved_folder_is_left_as_it_is() {
     assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1, "the unfinished file is removed");
 }
 
+/// The checks take a path as text. A folder that moves to a path that is not text gets no file, and a link with a
+/// path that is text leads into such a folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_moved_to_a_path_that_is_not_text_keeps_its_file() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let dir = vectorcraft_testkit::TempDir::new("save-moved-not-text");
+    let (inside, moved, link) = (dir.join("inside"), dir.join(std::ffi::OsStr::from_bytes(b"moved-\xff")), dir.join("link"));
+    std::fs::create_dir(&inside).unwrap();
+    std::fs::write(inside.join("Poster.svg"), b"old").unwrap();
+    let root: &std::path::Path = &dir;
+    let roots = AutomationRoots::new(&[], &[root]).unwrap();
+    let result = confine(roots.as_ref(), || {
+        write_save_file_with(&inside.join("Poster.svg").to_string_lossy(), &mut |w| {
+            std::fs::rename(&inside, &moved)?;
+            w.write_all(b"new")
+        })
+    });
+    let error = result.unwrap_err();
+    assert!(error.to_string().ends_with("the folder moved while the file was written"), "{error}");
+    assert_eq!(std::fs::read(moved.join("Poster.svg")).unwrap(), b"old");
+    assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1, "the unfinished file is removed");
+    std::os::unix::fs::symlink(&moved, &link).unwrap();
+    for name in ["Poster.svg", "New.svg"] {
+        confine(roots.as_ref(), || write_save_file_with(&link.join(name).to_string_lossy(), &mut |w| w.write_all(b"new"))).unwrap();
+        assert_eq!(std::fs::read(moved.join(name)).unwrap(), b"new", "{name}");
+    }
+}
+
 #[test]
 fn readonly_sidecar_leaves_every_save_destination_unchanged() {
     let dir = vectorcraft_testkit::TempDir::new("save-readonly-sidecar");

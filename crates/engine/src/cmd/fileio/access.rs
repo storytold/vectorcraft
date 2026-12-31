@@ -1004,7 +1004,8 @@ pub(crate) fn write_export_file(
 /// created: a file there by now is kept, and the write after that refusal replaces it, unless the
 /// caller asks about the file first ([`super::asking_if_taken`]). `replaceable` is asked just before
 /// the writer replaces the file, for `path` and for the file's path in the opened folder, which can
-/// have moved since. While writes are not checked it is asked for `path` only.
+/// have moved since. A folder that moved to a path that is not UTF-8 text gets no file. While writes
+/// are not checked `replaceable` is asked for `path` only.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(
     path: &str,
@@ -1024,9 +1025,16 @@ fn write_checked(
     let committed = std::cell::RefCell::new(None::<std::path::PathBuf>);
     let before_replace = || {
         // The folder can be back at `path` after a move, which `committed` does not tell.
-        let moved = committed.borrow().clone();
-        let moved = moved.as_deref().and_then(std::path::Path::to_str).filter(|moved| *moved != named);
-        replaceable(named).and_then(|()| moved.map_or(Ok(()), &replaceable)).map_err(std::io::Error::other)
+        let opened = committed.borrow().clone();
+        let asked = replaceable(named).and_then(|()| match opened.as_deref().filter(|opened| *opened != path) {
+            None => Ok(()),
+            Some(opened) => match opened.to_str() {
+                Some(opened) => replaceable(opened),
+                None if leads_to(named, opened) => Ok(()),
+                None => Err(EngineError::Other("the folder moved while the file was written".into())),
+            },
+        });
+        asked.map_err(std::io::Error::other)
     };
     let written = if !crate::file_access::writes_checked() {
         vectorcraft_format::write_atomic_with_check(path, fill, before_replace)
@@ -1045,6 +1053,22 @@ fn write_checked(
     };
     note_in_place(committed.into_inner().as_deref().unwrap_or(path), &written);
     written
+}
+
+/// Whether `path`, with its links followed, is `real`, or would be once a file is there. A path that may
+/// not be written is not.
+#[cfg(not(target_arch = "wasm32"))]
+fn leads_to(path: &str, real: &std::path::Path) -> bool {
+    if crate::file_access::check_write_unrecorded(path).is_err() {
+        return false;
+    }
+    // A name alone has no folder to follow.
+    let Ok(path) = std::path::absolute(path) else { return false };
+    let followed = path.canonicalize().or_else(|_| {
+        let (folder, name) = path.parent().zip(path.file_name()).ok_or(std::io::ErrorKind::NotFound)?;
+        Ok::<_, std::io::Error>(folder.canonicalize()?.join(name))
+    });
+    followed.is_ok_and(|followed| followed == real)
 }
 
 /// Gives `path`, where a write put its file (the path its last check was given, when writes are
