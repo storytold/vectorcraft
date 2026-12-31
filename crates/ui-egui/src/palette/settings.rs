@@ -20,11 +20,11 @@ use craft::theme::{ColorModel, HsbModel, LabModel, RgbModel};
 use craft::ui::menu::HelpEntry;
 use vectorcraft_engine::cmd::prefscmds::spec;
 
-use super::{full_name, last_segment, without_ellipsis};
+use super::{full_name, last_segment, own_label, without_ellipsis};
 use crate::VectorcraftApp;
 use crate::dialogs::revolve::Place;
 use crate::dialogs::three_d::setting_names;
-use crate::i18n::{Lang, fmt, in_language, tr, tr_id};
+use crate::i18n::{Lang, LangExt as _, fmt, in_language, tr, tr_id};
 
 /// A setting's name in English and in the interface language.
 type Name = (String, String);
@@ -283,7 +283,7 @@ const PANELS: &[(&str, &[&str])] = &[
         ],
     ),
     ("tabs", &["X:", "Y:", "Leader:", "Align On:"]),
-    ("assetExport", &["Scale", "Suffix", "Format:"]),
+    ("assetExport", &["Use Artboard Size", "Scale", "Suffix", "Format:"]),
     (
         "colorWheel",
         &[
@@ -1285,11 +1285,19 @@ pub(super) fn tool_option_names(id: &str, lang: Lang) -> impl Iterator<Item = St
     labels.flat_map(move |label| <[String; 2]>::from(in_both(lang, label)))
 }
 
-/// The names, in English and in `lang`, of the preference that the setting with result `id` turns on and off
-/// ([`TOOL_PREFERENCES`]): a search for the preference finds the setting by them.
-fn preference_names(id: &str, lang: Lang) -> Option<[String; 2]> {
-    let (.., key) = TOOL_PREFERENCES.iter().find(|(tool, label, _)| id == format!("tool:{tool}#{label}"))?;
-    Some(<[String; 2]>::from(in_both(lang, vectorcraft_engine::cmd::prefscmds::spec(key)?.label)))
+/// Alternate names, in English and in `lang`, of preferences reached by the result `id`.
+fn preference_names(id: &str, lang: Lang) -> Vec<String> {
+    let keys = if id == "preferences:User Interface#Title Bar" {
+        &["systemTitleBar", "appTitleBar"][..]
+    } else if let Some((.., key)) = TOOL_PREFERENCES.iter().find(|(tool, label, _)| id == format!("tool:{tool}#{label}")) {
+        std::slice::from_ref(key)
+    } else {
+        &[]
+    };
+    keys.iter()
+        .filter_map(|key| vectorcraft_engine::cmd::prefscmds::spec(key))
+        .flat_map(|spec| <[String; 2]>::from(in_both(lang, spec.label)))
+        .collect()
 }
 
 /// The results in `lang` of [`TOOL_PREFERENCES`], which the palette lists while the other settings are not listed:
@@ -1464,6 +1472,18 @@ pub(super) fn plain(label: &str) -> &str {
     without_ellipsis(label.trim_end().trim_end_matches([':', '：']).trim_end())
 }
 
+/// The name of the window that the plug-in item `target` opens, whose result is `opens`: the plug-in's whole name, which
+/// can have ` › ` in it, with the item's id after it when the result shows the id. None for any other result.
+fn plugin_window(target: &str, opens: &HelpEntry) -> Option<Name> {
+    let in_english = crate::dialogs::plugin::item_label_in(target, Lang::EN.code())?;
+    // A query matches the manifest's own text where the UI language's name of the plug-in is a translation.
+    let own = crate::shortcut_editor::own_plugin_text_of(target).map(|(_, label)| label);
+    let english = own.as_deref().unwrap_or(in_english);
+    let id = format!(" ({target})");
+    let english = if opens.label().as_str().ends_with(&id) { format!("{english}{id}") } else { without_ellipsis(english).to_string() };
+    Some((english, own_label(opens).to_string()))
+}
+
 /// A setting found in a window.
 struct Setting<'a> {
     /// The result that opens the window, and its id.
@@ -1506,8 +1526,9 @@ impl<'a> Settings<'a> {
     /// window's result has it.
     fn add(&mut self, target: &str, window: Option<Name>, order: u8, names: impl IntoIterator<Item = Name>) {
         let Some((&target, &opens)) = self.at.get_key_value(target) else { return };
-        let (english_window, shown_window) =
-            window.unwrap_or_else(|| (last_segment(english_of(opens)).to_string(), last_segment(opens.label().as_str()).to_string()));
+        let (english_window, shown_window) = window
+            .or_else(|| plugin_window(target, opens))
+            .unwrap_or_else(|| (last_segment(english_of(opens)).to_string(), last_segment(opens.label().as_str()).to_string()));
         for name in names {
             let (english, shown) = (plain(&name.0), plain(&name.1));
             let id = format!("{target}#{english}");
@@ -1569,8 +1590,8 @@ impl<'a> Settings<'a> {
                 // The names of its preference are searched as ids too: the description words leave out "the", so the
                 // whole name would not be found among them. The first id stays the entry's own.
                 let names = preference_names(&entry.id, self.lang);
-                let words = names.as_ref().map(|names| names.join("\n"));
-                let ids = std::iter::once(entry.id).chain(names.into_iter().flatten());
+                let words = (!names.is_empty()).then(|| names.join("\n"));
+                let ids = std::iter::once(entry.id).chain(names);
                 let mut result = HelpEntry::new(command, shown).with_english(english).with_ids(ids).with_tie_order(entry.order);
                 if let Some(words) = words {
                     result = result.with_words(words);

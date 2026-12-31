@@ -1,10 +1,11 @@
 use super::slots::{perspective_grid, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
-use super::state::{command_shortcuts, hidden_when_disabled};
+use super::state::{command_chords, command_shortcuts, hidden_when_disabled};
 use super::tree::menu_tree;
 use super::ui_commands::UI_COMMANDS;
 use super::{Node, Value, VectorcraftApp, unbound};
 use crate::panels::{action_studio, option_rows};
 use craft::keymap::{Chord, CommandRef};
+use std::sync::Arc;
 use vectorcraft_engine::cmd::prefscmds::PREF_CATEGORIES;
 
 /// Label for toggles whose text flips (Outline/Preview, Hide/Show …).
@@ -41,7 +42,10 @@ const FLIPS: &[Flip] = &[
         app.session.active().is_some_and(|d| d.doc.rulers == vectorcraft_doc::RulerMode::Global)
     }),
     ("view.boundingBox", "Hide Bounding Box", "Show Bounding Box", |app| app.ui.view.bounding_box),
-    ("view.transparencyGrid", "Hide Transparency Grid", "Show Transparency Grid", |app| app.session.active().is_some_and(|d| d.transparency_grid)),
+    ("view.transparencyGrid", "Hide Transparency Grid", "Show Transparency Grid", |app| {
+        let session = &app.session;
+        session.active().is_some_and(|d| d.transparency_grid_enabled(session.prefs.transparency_grid_by_default))
+    }),
     ("view.showMissingLinks", "Hide Missing Links", "Show Missing Links", |app| app.session.active().is_some_and(|d| d.show_missing_links)),
     ("view.guides", "Hide Guides", "Show Guides", |app| app.ui.view.guides),
     ("view.grid", "Hide Grid", "Show Grid", |app| app.ui.view.grid),
@@ -360,8 +364,16 @@ pub fn item_shortcut(app: &VectorcraftApp, id: &str, p: &Value) -> Option<Chord>
     item_shortcut_in(&command_shortcuts(app), id, p)
 }
 
-/// [`item_shortcut`] with each entry's command looked up in `chord` ([`command_shortcuts`]).
-pub(crate) fn item_shortcut_in(chord: &dyn Fn(&CommandRef) -> Option<Chord>, id: &str, p: &Value) -> Option<Chord> {
+/// Every shortcut of a menu item, as the hover text of its button lists them: the one [`item_shortcut`] gives, then the
+/// others.
+pub(crate) fn all_item_shortcuts(app: &VectorcraftApp, id: &str, p: &Value) -> Arc<[Chord]> {
+    let chords = command_chords(app);
+    item_shortcut_in(&|command| Some(chords(command)), id, p).unwrap_or_default()
+}
+
+/// [`item_shortcut`] with each entry's command looked up in `chord` ([`command_shortcuts`]), or
+/// [`all_item_shortcuts`] with a lookup of every shortcut.
+pub(crate) fn item_shortcut_in<T>(chord: &dyn Fn(&CommandRef) -> Option<T>, id: &str, p: &Value) -> Option<T> {
     let field = |name: &str| p.get(name).and_then(Value::as_str);
     let key = match (id, field("panel")) {
         ("window.panel", Some(panel)) => format!("panel:{panel}"),

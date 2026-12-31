@@ -11,6 +11,34 @@ fn prepared(body: &str) -> (usize, u64, Vec<String>) {
     (slots.texts.len(), TEXT_PATH_READS.get() - before, warnings)
 }
 
+/// The text built for `<use>` elements is limited for each chunk of the SVG, and what goes past the limit of one
+/// chunk needs free memory.
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn more_text_is_built_for_uses_in_more_chunks() {
+    use vectorcraft_doc::source::with_free;
+
+    // Whether each of `works` fits after those before it, and the warnings.
+    let takes = |chunks: u64, free: u64, works: [usize; 2]| {
+        let mut warnings = vec![];
+        let mut inst = Instances::default();
+        let take = || works.map(|work| inst.takes(work, &mut warnings));
+        let fit = with_free(Some(free), None, || chunks::with_at_least(chunks, || chunks::reading("<svg/>", take)));
+        (fit, warnings)
+    };
+    let one = MAX_INSTANCE_WORK;
+    for (chunks, free, limit) in [(1, 0, one), (2, u64::MAX, 2 * one)] {
+        assert_eq!(takes(chunks, free, [1, limit - 1]), ([true, true], vec![]));
+        let (fit, warnings) = takes(chunks, free, [limit + 1, 1]);
+        assert_eq!((fit, warnings.len()), ([false, false], 1), "{warnings:?}");
+        assert_ne!(warnings, [NO_ROOM_FOR_INSTANCES]);
+    }
+    // Without the memory for more, one chunk's limit holds, and the warning gives the memory as the reason.
+    assert_eq!(takes(2, 0, [1, one - 1]), ([true, true], vec![]));
+    assert_eq!(takes(2, 0, [one + 1, 1]), ([false, false], vec![NO_ROOM_FOR_INSTANCES.to_owned()]));
+    assert!(crate::import::is_loss(NO_ROOM_FOR_INSTANCES));
+}
+
 /// A list of names full of hyphens is read a few times over, not once for each hyphen.
 #[test]
 fn names_full_of_hyphens_are_read_a_few_times() {

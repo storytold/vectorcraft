@@ -14,13 +14,15 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::LineInfo;
 
+use super::edit::check_named_editable;
 use super::object::choice;
 use super::textedit::CharChange;
+use super::textstyles::PlainType;
 use super::threads::ThreadIndex;
 use super::typecmd::{area_text, block_gaps, needed_room, refresh_bounds};
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, index_opt, named_id,
-    named_ids, number_or, object_param, switch_or, targets, text_param,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, in_range, index_opt,
+    named_id, named_ids, number_in, object_param, switch_or, targets, text_param,
 };
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -30,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Case",
             ["Type", "Change Case"],
             None,
-            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused), selectedText?: {id, start, end}|{ids} (the journal records the Type tool's selection here, for a replay)} change the case of the named type. Without ids, id, start and end: of the characters the Type tool has selected, which stay selected, or of every frame of the story after Select All in threaded text, and with no characters selected of the selected type objects → {ids, end? (with a range: where the changed characters end)}",
+            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused), selectedText?: {id, start, end}|{ids} (the journal records the Type tool's selection here, for a replay), typeSelection?: bool = false (as text.setFormat)} change the case of the named type. Without ids, id, start and end: of the characters the Type tool has selected, which stay selected, or of every frame of the story after Select All in threaded text, and with no characters selected of the selected type objects → {ids, end? (with a range: where the changed characters end)}",
             has_selected_text,
             change_case
         ),
@@ -39,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Punctuation…",
             ["Type"],
             None,
-            "{fiLigatures?: false (ff, fi, ffi → the ligatures U+FB00, U+FB01, U+FB03), flLigatures?: false (ff, fl, ffl → U+FB00, U+FB02, U+FB04), quotes?: true (straight quotes become the Document Setup quotes, and ' between two Latin, Greek, Cyrillic or Armenian letters ’), spaces?: false (two or more spaces after a period → one), dashes?: true (-- → en dash, --- → em dash), ellipsis?: true (... → …), fractions?: false (1/2, 1/4, 3/4 and the other fractions Unicode encodes as one character, with no digit, slash or decimal point next to them, → ½, ¼, ¾ …), scope?: \"selection\"|\"document\"} the selected type, or every text object with scope document or nothing selected; a ligature or a fraction is written only where the run's font has a glyph for it. Nothing to replace records no undo step → {changed: text objects changed, replaced: {fiLigatures, flLigatures, quotes, spaces, dashes, ellipses, fractions}: how many of each were replaced}",
+            "{fiLigatures?: false (ff, fi, ffi → the ligatures U+FB00, U+FB01, U+FB03), flLigatures?: false (ff, fl, ffl → U+FB00, U+FB02, U+FB04), quotes?: true (straight quotes become the Document Setup quotes, and ' between two Latin, Greek, Cyrillic or Armenian letters, or after a Greek word that loses its last vowel, such as απ' and κι', ’), spaces?: false (two or more spaces after a period → one), dashes?: true (-- → en dash, --- → em dash), ellipsis?: true (... → …), fractions?: false (1/2, 1/4, 3/4 and the other fractions Unicode encodes as one character, with no digit, slash or decimal point next to them, → ½, ¼, ¾ …), scope?: \"selection\"|\"document\"} the selected type, or every text object with scope document or nothing selected; a ligature or a fraction is written only where the run's font has a glyph for it. Nothing to replace records no undo step → {changed: text objects changed, replaced: {fiLigatures, flLigatures, quotes, spaces, dashes, ellipses, fractions}: how many of each were replaced}",
             has_doc,
             smart_punctuation
         ),
@@ -48,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Area Type",
             ["Type"],
             None,
-            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the room between its indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
+            "{ids?|id? (point type that is hidden, locked or on a locked artboard is refused)} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the room between its indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
             |s| has_selected_text_kind(s, |kinds| kinds.point, "select point type"),
             to_area
         ),
@@ -57,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Point Type",
             ["Type"],
             None,
-            "{ids?|id?} area type → point type; soft line wraps become line breaks, also the one before text that does not fit, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
+            "{ids?|id? (area type that is hidden, locked or on a locked artboard is refused)} area type → point type; soft line wraps become line breaks, also the one before text that does not fit, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
             |s| has_selected_text_kind(s, |kinds| kinds.area, "select area type"),
             to_point
         ),
@@ -66,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Type on a Path Options…",
             ["Type", "Type on a Path"],
             None,
-            "{ids?|id?, start?: -1000000..1 (below 0 only on an open path), end?: 0..1|null, flip?: bool, effect?: rainbow|skew|3dRibbon|stairStep|gravity, alignToPath?: ascender|descender|center|baseline, spacing?: pt} set the selected type on a path's options: start and end place its start and end brackets as fractions of the path's length (end null: the end of the path, or once round a closed path); on an open path a start below 0 starts the text that far before the path's start, and the characters whose middle falls before it are not drawn (on a closed path it is the path's start), and flip then turns the type to the other side of its path (the path runs the other way, the brackets swap ends); alignToPath runs each character's em box top (ascender), font bounding box bottom (descender), half the height of its H's top above the baseline (center) or baseline along the path, by the character's own font, size and vertical scale (vertical type: half an em either way, or none for center); none given: query → the first object's {start, end, flip: false, effect, alignToPath, spacing}",
+            "{ids?|id?, start?: -1000000..1 (below 0 only on an open path), end?: 0..1|null, flip?: bool, effect?: rainbow|skew|3dRibbon|stairStep|gravity, alignToPath?: ascender|descender|center|baseline, spacing?: pt -1000..1000} set the selected type on a path's options: start and end place its start and end brackets as fractions of the path's length (end null: the end of the path, or once round a closed path); on an open path a start below 0 starts the text that far before the path's start, and the characters whose middle falls before it are not drawn (on a closed path it is the path's start), and flip then turns the type to the other side of its path (the path runs the other way, the brackets swap ends); alignToPath runs each character's em box top (ascender), font bounding box bottom (descender), half the height of its H's top above the baseline (center) or baseline along the path, by the character's own font, size and vertical scale (vertical type: half an em either way, or none for center); none given: query → the first object's {start, end, flip: false, effect, alignToPath, spacing}",
             |s| has_selected_text_kind(s, |kinds| kinds.on_path, "select type on a path"),
             path_options
         ),
@@ -120,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Character",
             ["Type"],
             None,
-            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), font?: font family of the inserted text (default: the font of the text it goes into; without `style`, its closest style to that text's), style?: font style of the inserted text, ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. The inserted text takes the size, color and other formatting of the text it goes into, whatever `font` is. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph → {ids, warning?: text (the font or style isn't available: the inserted text is drawn in the fallback font or the family's closest style)}",
+            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), font?: font family of the inserted text (default: the font of the text it goes into; without `style`, its closest style to that text's), style?: font style of the inserted text, ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. The inserted text takes the size, color and other formatting of the text it goes into, whatever `font` is. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph → {ids, warning?: text (the font or style isn't available: the inserted text is drawn in the fallback font or the family's closest style), warningDetails?: [each warning by itself]}",
             has_text_to_insert_in,
             insert_char
         ),
@@ -156,7 +158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste without Formatting",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{center?, dx?, dy?, swatchConflict?, profileMismatch?} paste as edit.paste; pasted text takes the default character style (one run) and leaves its character and paragraph styles behind, as do the labels of pasted graphs, which take a new graph's label character style and paragraph attributes (keeping their alignment); a pasted graph no longer keeps its labels' character and paragraph formats, so a later redraw sets them the same way → {ids, added, merged, renamed}",
+            "{center?, artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?} paste as edit.paste; pasted text takes the attributes of the document's [Normal Character Style] and [Normal Paragraph Style] (one run), in the document's language, and leaves its character and paragraph styles behind, as do the labels of pasted graphs, which take a new graph's label character style and paragraph attributes (keeping their alignment); a pasted graph no longer keeps its labels' character and paragraph formats, so a later redraw sets them the same way → {ids, added, merged, renamed}",
             has_clipboard,
             paste_plain
         ),
@@ -279,6 +281,17 @@ fn texts(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
         return Err(bad(cmd, "no text objects selected"));
     }
     Ok(t)
+}
+
+/// Is there type among `ids` ([`texts`]) of the kind `cmd` converts, which `takes` tells? Type of that
+/// kind that the params `p` name, itself or by an object holding it, and that can't be edited is an
+/// error ([`check_named_editable`]).
+fn converts(s: &Session, p: &Value, ids: &[NodeId], takes: fn(&TextKind) -> bool, cmd: &str) -> Result<bool> {
+    let d = &s.doc()?.doc;
+    let taken = |id: &NodeId| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if takes(&t.kind));
+    let found: Vec<NodeId> = ids.iter().copied().filter(taken).collect();
+    check_named_editable(s, p, &found, cmd)?;
+    Ok(!found.is_empty())
 }
 
 fn ids_json(ids: &[NodeId]) -> Value {
@@ -574,7 +587,7 @@ struct PunctCounts {
 #[derive(Default)]
 struct PunctState {
     /// The characters before the run, back to an inline graphic. Without Smart Quotes, only the last
-    /// two are kept.
+    /// ones are kept, and whether a quote opens is not read.
     before: QuoteContext,
     /// The number of spaces since the last period, while only spaces follow it.
     after_period: Option<usize>,
@@ -745,7 +758,7 @@ fn smarten(text: &str, style: &CharStyle, next: [Option<char>; 2], o: &Punct, st
         .is_some_and(|f| f.covers(c))
     };
     if o.fractions && s.contains('/') {
-        s = expert_fractions(&s, st.before.chars[1], next, &mut covers, &mut n.fractions);
+        s = expert_fractions(&s, st.before.last(), next, &mut covers, &mut n.fractions);
     }
     if (o.fi_ligatures || o.fl_ligatures) && s.contains('f') {
         s = ligatures(&s, o, &mut covers, n);
@@ -757,7 +770,7 @@ fn smarten(text: &str, style: &CharStyle, next: [Option<char>; 2], o: &Punct, st
             out
         }
         None => {
-            st.before.chars = s.chars().fold(st.before.chars, |[_, prev], c| [prev, Some(c)]);
+            s.chars().for_each(|c| st.before.push(c));
             s
         }
     }
@@ -815,7 +828,7 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
                     // Fractions and apostrophes; a quote after it still opens or closes by the
                     // character before it.
                     st.after_period = None;
-                    st.before.chars = [None; 2];
+                    st.before.chars = [None; _];
                     (old_at, new_at) = (old_at + len, new_at + len);
                     continue;
                 }
@@ -876,10 +889,10 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
 // ---------- Area / Point conversion ----------
 
 fn to_area(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = texts(s, p, "type.convertToAreaType")?;
+    const C: &str = "type.convertToAreaType";
+    let ids = texts(s, p, C)?;
     // With no point type among the objects, the document and its undo history stay as they are.
-    let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Point))) {
+    if !converts(s, p, &ids, |kind| matches!(kind, TextKind::Point), C)? {
         return Ok(ids_json(&ids));
     }
     s.edit("Convert To Area Type", |d, _| {
@@ -1360,10 +1373,10 @@ fn overflow_wrap(lay: &vectorcraft_text::TextLayout, plain: &str) -> Option<usiz
 }
 
 fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = texts(s, p, "type.convertToPointType")?;
+    const C: &str = "type.convertToPointType";
+    let ids = texts(s, p, C)?;
     // With no area type among the objects, the document and its undo history stay as they are.
-    let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Area { .. }))) {
+    if !converts(s, p, &ids, |kind| matches!(kind, TextKind::Area { .. }), C)? {
         return Ok(ids_json(&ids));
     }
     s.edit("Convert To Point Type", |d, _| {
@@ -1687,19 +1700,17 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
     let fraction = |k: &str| -> Result<Option<f64>> {
         match p.get(k) {
             None | Some(Value::Null) => Ok(None),
-            Some(v) => v.as_f64().filter(|x| x.is_finite()).map(|x| Some(x.clamp(0.0, 1.0))).ok_or_else(|| bad(C, format!("`{k}` is a number 0..1"))),
+            Some(v) => in_range(v.as_f64().ok_or_else(|| bad(C, format!("`{k}` is a number 0..1")))?, k, (0.0, 1.0), C).map(Some),
         }
     };
     // On an open path the text may start before the path's start (below 0, see
     // `TextKind::path_text_start`); on a closed path a start below 0 is the path's start.
     let start = match crate::cmd::given(p, "start") {
         None => None,
-        Some(v) => Some(
-            v.as_f64()
-                .filter(|x| x.is_finite())
-                .map(|x| x.clamp(-vectorcraft_doc::PATH_LEAD_MAX, 1.0))
-                .ok_or_else(|| bad(C, "`start` is a number up to 1 (below 0: before an open path's start)"))?,
-        ),
+        Some(v) => {
+            let start = v.as_f64().ok_or_else(|| bad(C, "`start` is a number up to 1 (below 0: before an open path's start)"))?;
+            Some(in_range(start, "start", (-vectorcraft_doc::PATH_LEAD_MAX, 1.0), C)?)
+        }
     };
     let start_on = |path: &craft_geom::PathData, v: f64| if path.is_closed() { v.max(0.0) } else { v };
     // `end: null` puts the end bracket back at the end of the path.
@@ -1715,7 +1726,7 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let spacing = match crate::cmd::given(p, "spacing") {
         None => None,
-        Some(_) => Some(number_or(p, "spacing", 0.0, C)?.clamp(-1000.0, 1000.0)),
+        Some(_) => Some(number_in(p, "spacing", 0.0, (-1000.0, 1000.0), C)?),
     };
     // Without a flip, when every object already has every value given, the document and its undo
     // history stay as they are.
@@ -2314,13 +2325,11 @@ fn in_font(change: &CharChange, st: CharStyle) -> CharStyle {
     vectorcraft_text::edit::with_insert_font(st, fitted.font_family, fitted.font_style)
 }
 
-/// What `type.insert` returns: the objects it changed, and a warning when a font of `fonts`, which
+/// What `type.insert` returns: the objects it changed, and the warnings when a font of `fonts`, which
 /// it set the text in, isn't available.
 fn inserted(ids: &[NodeId], fonts: BTreeSet<super::fonts::UsedFont>) -> Value {
     let mut out = ids_json(ids);
-    if let Some(w) = super::fonts::set_font_warning(fonts) {
-        out["warning"] = json!(w);
-    }
+    super::fonts::warn_set_fonts(&mut out, fonts);
     out
 }
 
@@ -2678,28 +2687,31 @@ fn replace_one(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Paste without Formatting ----------
 
-fn strip_formatting(n: &mut vectorcraft_doc::Node) {
+/// Set the type in `n` in the attributes `plain`, in one run, but for its paints ([`PlainType::unpainted`]).
+fn strip_formatting(n: &mut vectorcraft_doc::Node, plain: &PlainType) {
     if let NodeKind::Text(t) = &mut n.kind {
         let text = t.plain_text();
-        t.runs = vec![TextRun { text, style: CharStyle::default(), inline: None }];
-        t.set_all_paras(Default::default());
+        t.runs = vec![TextRun { text, style: plain.unpainted(), inline: None }];
+        t.set_all_paras(plain.para.clone());
         refresh_bounds(t);
     }
     // A graph keeps its labels' character and paragraph formats for each redraw: they go with the
     // labels' own formatting, and the labels are set in a new graph's label formats. The graph's generated
     // bounds follow its changed labels, so the next redraw does not read them as a move.
     if n.extras().graph.is_some() {
-        super::graph::edit_graph_art(n, |n| super::graph::plain_labels(n, &strip_formatting));
+        super::graph::edit_graph_art(n, |n| super::graph::plain_labels(n, &|n| strip_formatting(n, plain)));
         return;
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
-            strip_formatting(std::sync::Arc::make_mut(c));
+            strip_formatting(std::sync::Arc::make_mut(c), plain);
         }
     }
 }
 
 fn paste_plain(s: &mut Session, p: &Value) -> Result<Value> {
+    // Showing merged colors copies each object's mask.
+    s.clipboard.check_mask_copies(1)?;
     let saved = s.clipboard.nodes.clone();
     // Pasted colors linked to a swatch merged with the document's show its color, so a pasted pie's legend labels take
     // the contrast of the wedges as pasted. A `swatchConflict` the paste refuses is left to its error.
@@ -2708,13 +2720,19 @@ fn paste_plain(s: &mut Session, p: &Value) -> Result<Value> {
         let d = std::sync::Arc::clone(&st.doc);
         s.clipboard.show_merged_colors(&d, &choices, same_doc);
     }
-    for n in &mut s.clipboard.nodes {
-        strip_formatting(n);
-    }
     let paste = find_command("edit.paste").map(|c| c.run).ok_or_else(|| EngineError::Other("paste unavailable".into()))?;
-    s.clipboard.unformatted = true;
+    let d = std::sync::Arc::clone(&s.doc()?.doc);
+    let plain = PlainType::of(&d);
+    {
+        // Measured in the fonts of the document, for the place it is pasted at.
+        let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
+        s.clipboard.nodes.iter_mut().for_each(|n| strip_formatting(n, &plain));
+    }
+    // The paste edits the document without a copy.
+    drop(d);
+    s.clipboard.unformatted = Some(std::sync::Arc::new(plain));
     let r = paste(s, p);
-    s.clipboard.unformatted = false;
+    s.clipboard.unformatted = None;
     s.clipboard.nodes = saved;
     if r.is_ok()
         && let Some(e) = s.active_mut().and_then(|d| d.history.undo.last_mut())

@@ -104,6 +104,9 @@ pub struct ContourField {
     /// Depth ranges where cells need exact distances, sorted and joined where they touch.
     exact_depths: Vec<(f64, f64)>,
     dither: bool,
+    /// The value of a color channel without ink: 1, or 0 for channels that are ink amounts. Dither's
+    /// noise leaves such a channel as it is.
+    paper: f32,
     has_translucent_stops: bool,
 }
 
@@ -170,7 +173,7 @@ impl ContourField {
         }
         let has_translucent_stops = g.gradient.stops.iter().any(|stop| stop.opacity < 1.0);
         let dither = fill && g.gradient.dither;
-        Ok(Some(Self { bounds, region, large, edges, corners, ramp, contour, exact_depths, dither, has_translucent_stops }))
+        Ok(Some(Self { bounds, region, large, edges, corners, ramp, contour, exact_depths, dither, paper: 1.0, has_translucent_stops }))
     }
 
     /// The box around what the gradient paints.
@@ -273,6 +276,14 @@ impl ContourField {
         }
     }
 
+    /// The image for a file that shows `page`, or of the whole paint without a `page`.
+    fn image_within(&self, pixels_per_point: f64, max_side: f64, page: Option<Rect>) -> Result<Option<ContourRaster>, ContourRasterError> {
+        match page {
+            Some(_) => self.image_on(pixels_per_point, max_side, page, MAX_IMAGE_WORK),
+            None => self.image(pixels_per_point, max_side, MAX_IMAGE_WORK).map(Some),
+        }
+    }
+
     /// The image of the whole paint at `pixels_per_point`, with at most `max_side` cells along a
     /// side, and with larger cells when those would take more than `max_work`.
     fn image(&self, pixels_per_point: f64, max_side: f64, max_work: usize) -> Result<ContourRaster, ContourRasterError> {
@@ -359,7 +370,7 @@ impl ContourField {
             }
             let [r, g, b, opacity] = last.1;
             let q = |v: f32, noise: f32| (v * 255.0 + noise).round().clamp(0.0, 255.0) as u8;
-            let channel = |v, id| q(v, if self.dither { dither_noise(x as u32, y as u32, id) } else { 0.0 });
+            let channel = |v, id| q(v, if self.dither { dither_noise(v, self.paper, (x as u32, y as u32), id) } else { 0.0 });
             let coverage = if soft {
                 let footprint = normal.dot(across).abs() + normal.dot(down).abs();
                 (0.5 + inside / footprint).clamp(0.0, 1.0) as f32
@@ -723,10 +734,25 @@ impl ContourRaster {
         let Some(field) = ContourField::new(g, path, even_odd, pixels_per_point, fill, rgb)? else {
             return Ok(None);
         };
-        match page {
-            Some(_) => field.image_on(pixels_per_point, max_side, page, MAX_IMAGE_WORK),
-            None => field.image(pixels_per_point, max_side, MAX_IMAGE_WORK).map(Some),
-        }
+        field.image_within(pixels_per_point, max_side, page)
+    }
+
+    /// [`Self::within_on_page`] of a fill whose channels are as `inks` gives them. A channel without ink is
+    /// `paper`: 0 for ink amounts, and 1 for colors and complemented amounts. Dither's noise adds no ink to it.
+    pub fn of_inks(
+        g: &GradientPaint,
+        path: &BezPath,
+        even_odd: bool,
+        pixels_per_point: f64,
+        (max_side, page): (f64, Option<Rect>),
+        paper: f32,
+        inks: &dyn Fn(&Color) -> [f32; 3],
+    ) -> Result<Option<Self>, ContourRasterError> {
+        let Some(mut field) = ContourField::new(g, path, even_odd, pixels_per_point, true, inks)? else {
+            return Ok(None);
+        };
+        field.paper = paper;
+        field.image_within(pixels_per_point, max_side, page)
     }
 
     /// The area covered by cells at or above `alpha`, for output formats without soft masks.
@@ -1170,6 +1196,44 @@ mod tests {
             let area = (Affine::translate((-x, 0.0)) * field.region.to_bezpath()).area();
             assert!((area.abs() - 0.08).abs() < 0.001, "{degrees} at {x}: {area}");
         }
+    }
+
+    /// Dither changes the levels of an ink but puts none of it where the gradient has none, for amounts
+    /// that are 0 without ink and for complemented ones.
+    #[test]
+    fn dither_adds_no_ink_to_a_channel_without_it() {
+        let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.5, 0.0, 0.0))];
+        let square = Rect::new(0.0, 0.0, 64.0, 64.0).to_path(0.1);
+        let image = |dither: bool, paper: f32| {
+            let g = GradientPaint::new(Gradient { dither, ..Gradient::new(GradientKind::Contour, stops.clone()) });
+            let inks = |c: &Color| {
+                let [c, m, y, _] = c.to_cmyk();
+                [c, m, y].map(|v| (paper - v).abs())
+            };
+            let raster = ContourRaster::of_inks(&g, &square, false, 1.0, (ContourRaster::MAX_SIDE, None), paper, &inks);
+            raster.unwrap().expect("the square is sampled").rgba
+        };
+        for (paper, level) in [(0.0, 0), (1.0, 255)] {
+            let (plain, dithered) = (image(false, paper), image(true, paper));
+            assert_ne!(plain, dithered, "the magenta has noise");
+            let pixels = dithered.as_chunks::<4>().0;
+            assert_eq!(pixels.iter().filter(|p| [p[0], p[2]] != [level; 2]).count(), 0, "cyan and yellow stay without ink");
+        }
+    }
+
+    /// Dither leaves the full channels of colors as they are, white ones and those of a magenta tint.
+    #[test]
+    fn dither_leaves_the_full_channels_of_colors() {
+        let square = Rect::new(0.0, 0.0, 64.0, 64.0).to_path(0.1);
+        let image = |dither: bool| {
+            let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::rgb(1.0, 0.5, 1.0))];
+            let g = GradientPaint::new(Gradient { dither, ..Gradient::new(GradientKind::Contour, stops) });
+            ContourRaster::new(&g, &square, false, 1.0, true, &Color::to_rgb).unwrap().expect("the square is sampled").rgba
+        };
+        let (plain, dithered) = (image(false), image(true));
+        assert_ne!(plain, dithered, "the green has noise");
+        let pixels = dithered.as_chunks::<4>().0;
+        assert_eq!(pixels.iter().filter(|p| [p[0], p[2]] != [255; 2]).count(), 0, "red and blue stay full");
     }
 
     fn paint(distance: f64, direction: ContourDirection) -> GradientPaint {

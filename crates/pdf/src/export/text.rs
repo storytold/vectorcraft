@@ -158,6 +158,7 @@ impl Exporter<'_> {
                         }
                         Cow::Owned(left)
                     }
+                    None if fill.is_none() => Cow::Borrowed(outlined.fill()),
                     None => Cow::Borrowed(outlined.fill_with_stroke()),
                 };
                 let style = (1.0, BlendMode::Normal, overprint);
@@ -416,7 +417,7 @@ impl Exporter<'_> {
         for item in items {
             match item {
                 AppearanceItem::Fill(fl) if fl.visible => {
-                    let overprint = PaintOverprint::Object(fl.overprint);
+                    let overprint = PaintOverprint::object(fl.overprint, fl.opacity);
                     overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
                         let style = (fl.opacity, fl.blend, overprint);
                         let rule = krilla::paint::FillRule::NonZero;
@@ -438,7 +439,7 @@ impl Exporter<'_> {
                     });
                 }
                 AppearanceItem::Stroke(st) if st.visible && !st.paint.is_none() && st.width > 0.0 => {
-                    let overprint = PaintOverprint::Object(st.overprint);
+                    let overprint = PaintOverprint::object(st.overprint, st.opacity);
                     self.stroke(s, (bp, source), path, FillRule::NonZero, st, page, tb, overprint, None);
                 }
                 _ => {}

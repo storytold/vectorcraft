@@ -105,10 +105,9 @@ impl VectorcraftApp {
         self.fonts_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Once per frame, and before each document check that `ui.pdfSummary.save` runs: when the
-    /// watch, Fonts panel or browser loader found a font change, runs `text.rescanFonts` so
-    /// documents and lists take it up. It reads no input, so a second pass
-    /// of a frame changes nothing. While a script or a plug-in holds the documents, the fonts wait, so the layout stays as it is.
+    /// Once per frame and before each document check for `ui.pdfSummary.save`, take up changes
+    /// from the font watch, Fonts panel, browser session or downloaded document fonts. A rescan
+    /// advances document revisions, so let scripts and plug-ins finish before changing the layout.
     /// The command is not added to an action being recorded, since nobody chose it.
     // PLAN: contract row ty.S2 keys this on the catalog's generation; that also moves when a document's own fonts are
     // added or removed and when another app in the process rescans, which production's look at the installed fonts
@@ -116,17 +115,30 @@ impl VectorcraftApp {
     pub(crate) fn follow_fonts(&mut self) {
         use std::sync::atomic::Ordering;
 
-        // Noted before the wait for a script, which can outlast the panel.
+        // A script or filter may outlast the panel. Leave both sources pending until the result is applied.
         #[cfg(not(target_arch = "wasm32"))]
         if self.fonts_panel.fonts_scanned() {
             self.fonts_changed.store(true, Ordering::Release);
         }
-        if self.session.script_running() || self.session.plugin_calls_open() {
+        if self.session.script_running() || self.session.plugin_calls_open() || crate::plugin_runs::any_running(self) {
             return;
         }
-        if self.fonts_changed.swap(false, Ordering::AcqRel) {
+        // Fonts added in the browser: picked, kept from an earlier visit, or given by the page.
+        let supplied = crate::session_fonts::changes();
+        let supplied_changed = std::mem::replace(&mut self.session_fonts_seen, supplied) != supplied;
+        if self.fonts_changed.swap(false, Ordering::AcqRel) || supplied_changed {
             // A failure shows in the status bar, as the menu item's does.
             let _ = self.run_for_download("text.rescanFonts", json!({}));
+        }
+    }
+
+    /// After the final filter, the progress timer no longer schedules the deferred font check.
+    pub(super) fn wake_deferred_fonts(&self, ctx: &egui::Context, filter_was_running: bool) {
+        if filter_was_running
+            && !plugin_runs::any_running(self)
+            && (self.fonts_changed.load(std::sync::atomic::Ordering::Acquire) || self.session_fonts_seen != crate::session_fonts::changes())
+        {
+            ctx.request_repaint();
         }
     }
 
@@ -275,7 +287,66 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_filter_with_waiting_fonts_needs_a_frame() {
+        if !crate::testing::in_own_process("app::fonts::tests::only_the_last_filter_with_waiting_fonts_needs_a_frame") {
+            return;
+        }
+
+        let (mut app, jobs) = crate::tests::plugin_runs::filter_waiting_for_fonts();
+        let ctx = crate::testing::ui_context();
+        let wake = |app: &VectorcraftApp, was_running| {
+            let frame = ctx.run_ui(Default::default(), |ui| app.wake_deferred_fonts(ui.ctx(), was_running));
+            frame.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero()
+        };
+        // Drain egui's startup repaints without ticking the app or polling the held filter.
+        assert!((0..8).any(|_| !wake(&app, true)), "the viewport must settle");
+        app.note_document_fonts_changed();
+        assert!(!wake(&app, true), "the filter still owns the result");
+        jobs.run_all();
+        crate::plugin_runs::poll(&mut app);
+        assert!(!crate::plugin_runs::any_running(&app));
+        app.session_fonts_seen = crate::session_fonts::changes();
+        app.fonts_changed.store(false, Ordering::Release);
+        assert!(!wake(&app, true), "completion alone needs no font frame");
+        app.note_document_fonts_changed();
+        assert!(!wake(&app, false), "no filter ended this frame");
+        assert!(wake(&app, true), "the deferred rescan needs the next frame");
+    }
+
+    #[test]
+    fn a_font_arriving_during_a_filter_waits_for_its_result() {
+        if !crate::testing::in_own_process("app::fonts::tests::a_font_arriving_during_a_filter_waits_for_its_result") {
+            return;
+        }
+
+        let (mut app, jobs) = crate::tests::plugin_runs::filter_waiting_for_fonts();
+        assert!(crate::plugin_runs::any_running(&app));
+        assert!(!app.session.plugin_calls_open(), "the filter works without holding a command open");
+        let before = app.session.doc().unwrap().history.undo.len();
+        app.note_document_fonts_changed();
+        app.follow_fonts();
+        assert!(app.fonts_changed.load(Ordering::Acquire), "the rescan waits for the filter");
+
+        jobs.run_all();
+        let ctx = crate::testing::ui_context();
+        // The host checks for fonts before polling the result. A finished job is still a run until then.
+        let tick = |app: &mut VectorcraftApp| crate::testing::part_frame(app, &ctx, Default::default(), |app, ui| app.tick(ui.ctx()));
+        let _ = tick(&mut app);
+        assert!(!crate::plugin_runs::any_pending(&app));
+        let history = &app.session.doc().unwrap().history.undo;
+        assert_eq!(history.len(), before + 1, "{}", app.ui.status);
+        assert_eq!(history.last().unwrap().label, "Test test.ui.heavy.fonts");
+        let _ = tick(&mut app);
+        assert!(!app.fonts_changed.load(Ordering::Acquire), "the next frame consumes the change");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), before + 1, "rescanning is not an edit");
+    }
+
+    #[test]
     fn a_late_document_font_remeasures_korean_point_type_and_linked_frames() {
+        if !crate::testing::in_own_process("app::fonts::tests::a_late_document_font_remeasures_korean_point_type_and_linked_frames") {
+            return;
+        }
+
         use craft_geom::kurbo::Shape as _;
         use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
 

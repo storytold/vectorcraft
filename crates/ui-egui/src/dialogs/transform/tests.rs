@@ -221,6 +221,114 @@ fn ok_with_a_preview_is_one_undo_step_and_cancel_restores() {
     assert_eq!(rig.size(), (60.0, 20.0));
 }
 
+/// Rotate's rows for the angle ticks are preferences. OK at 0° saves them and rotates nothing, so it adds no undo step.
+/// With an angle, the rotation is one step whose params do not hold them, and undoing it leaves them. Cancel leaves both.
+#[test]
+fn rotate_saves_its_angle_ticks_outside_the_rotation() {
+    let mut rig = Rig::new();
+    let steps = rig.undo_steps();
+    let ticks = |rig: &Rig| (rig.app.session.prefs.rotation_angle_ticks, rig.app.session.prefs.rotation_tick_step);
+    assert_eq!(ticks(&rig), (false, 5.0));
+    rig.open("object.rotate");
+    assert_eq!((rig.flag("rotationAngleTicks"), rig.number("rotationTickStep")), (false, 5.0));
+    rig.set("rotationAngleTicks", json!(true));
+    rig.set("rotationTickStep", json!(20));
+    rig.cancel();
+    assert_eq!(ticks(&rig), (false, 5.0), "Cancel saves nothing");
+
+    rig.open("object.rotate");
+    rig.set("rotationAngleTicks", json!(true));
+    rig.set("rotationTickStep", json!(20));
+    rig.confirm();
+    assert!(rig.app.object_dialogs.transform.is_none(), "OK closes the dialog");
+    assert!(!rig.app.session.in_interaction());
+    assert_eq!(ticks(&rig), (true, 20.0));
+    assert_eq!(rig.app.ui.engine_prefs["rotationTickStep"], json!(20.0), "the preferences to save hold it");
+    assert_eq!((rig.size(), rig.undo_steps()), ((60.0, 20.0), steps), "nothing turned");
+
+    rig.open("object.rotate");
+    assert_eq!((rig.flag("rotationAngleTicks"), rig.number("rotationTickStep")), (true, 20.0), "it opens on the saved step");
+    rig.set("angle", json!(90));
+    rig.set("rotationTickStep", json!(7.5));
+    rig.confirm();
+    assert_eq!(ticks(&rig), (true, 7.5));
+    assert_eq!((rig.size(), rig.undo_steps()), ((20.0, 60.0), steps + 1));
+    let rotated = rig.app.session.journal.iter().rev().find(|(id, _)| id == "object.rotate").expect("the rotation ran");
+    assert_eq!(rotated.1["angle"], json!(90.0));
+    assert!(rotated.1.as_object().unwrap().keys().all(|key| !key.starts_with("rotation")), "{}", rotated.1);
+    rig.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!((rig.size(), ticks(&rig)), ((60.0, 20.0), (true, 7.5)));
+}
+
+/// Rotate with Copy on at 0° makes a copy in one undo step. The angle ticks set with it stay when the copy is undone.
+#[test]
+fn rotate_at_zero_with_copy_still_copies() {
+    let mut rig = Rig::new();
+    let steps = rig.undo_steps();
+    let objects = |rig: &Rig| rig.app.session.doc().unwrap().doc.layers[0].children().unwrap().len();
+    assert_eq!(objects(&rig), 1);
+    rig.open("object.rotate");
+    rig.set("copy", json!(true));
+    rig.set("rotationAngleTicks", json!(true));
+    rig.confirm();
+    assert_eq!((objects(&rig), rig.undo_steps()), (2, steps + 1));
+    assert!(rig.app.session.prefs.rotation_angle_ticks);
+    rig.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(objects(&rig), 1);
+    assert!(rig.app.session.prefs.rotation_angle_ticks);
+}
+
+/// With nothing selected, or no document, the Rotate tool's options open for the angle ticks alone: OK saves them and
+/// runs no rotation. Object › Transform › Rotate stays off.
+#[test]
+fn the_rotate_tools_options_open_with_nothing_to_rotate() {
+    let mut rig = Rig::new();
+    let steps = rig.undo_steps();
+    rig.app.run("select.set", json!({"ids": []})).unwrap();
+    assert!(!crate::menus::enabled(&rig.app, "object.rotate"));
+    assert_eq!(rig.app.run("tool.options", json!({"tool": "rotate"})), Ok(json!({"dialog": "rotate"})));
+    rig.frame();
+    rig.frame();
+    let (id, ctx) = (rig.id(), rig.ctx.clone());
+    let set_angle = rig.app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, "angle", json!(45)));
+    assert!(set_angle.is_err(), "the angle is dimmed");
+    rig.set("rotationAngleTicks", json!(true));
+    rig.set("rotationTickStep", json!(30));
+    assert!(!rig.app.session.in_interaction(), "nothing is previewed");
+    rig.confirm();
+    assert!(rig.app.object_dialogs.transform.is_none());
+    assert_eq!((rig.app.session.prefs.rotation_angle_ticks, rig.app.session.prefs.rotation_tick_step), (true, 30.0));
+    assert_eq!((rig.size(), rig.undo_steps()), ((60.0, 20.0), steps));
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = app.ui_ctx.clone().expect("a window");
+    crate::testing::app_frame(&mut app, &ctx, Default::default());
+    let mut rig = Rig { app, ctx };
+    assert!(rig.app.session.active().is_none());
+    assert_eq!(rig.app.run("tool.options", json!({"tool": "rotate"})), Ok(json!({"dialog": "rotate"})));
+    rig.frame();
+    rig.set("rotationAngleTicks", json!(true));
+    rig.confirm();
+    assert!(rig.app.session.prefs.rotation_angle_ticks);
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    assert_eq!(app.run("tool.options", json!({"tool": "rotate"})), Err("no window".into()), "no dialog opens without a window");
+}
+
+/// The step takes 1° to 180°. Another value is refused and the row keeps what it had.
+#[test]
+fn rotates_angle_tick_step_refuses_a_step_out_of_range() {
+    let mut rig = Rig::new();
+    rig.open("object.rotate");
+    rig.set("rotationAngleTicks", json!(true));
+    let (id, ctx) = (rig.id(), rig.ctx.clone());
+    for bad in [json!(0), json!(180.5), json!("15")] {
+        let set = rig.app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, "rotationTickStep", bad.clone()));
+        assert!(set.is_err(), "{bad}");
+        assert_eq!(rig.number("rotationTickStep"), 5.0, "{bad}");
+    }
+}
+
 /// Rotate opened over a previewing Scale: Scale's dialog closes, and nothing it does afterwards ends
 /// Rotate's preview.
 #[test]

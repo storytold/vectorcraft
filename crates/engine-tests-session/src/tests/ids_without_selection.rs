@@ -136,8 +136,8 @@ fn ids_and_selection(cmd: &str, picks: &[usize]) -> std::result::Result<bool, St
 
 /// Every command whose `ids` stand in for the selection: given an object together with a group that
 /// holds it (directly, or inside another group), it does what it does with those objects selected
-/// (the same result or the same error, and the same document). `edit::roots_of` drops such an
-/// object from the selection and keeps the group.
+/// (the same result or the same error, and the same document). `edit::roots_in_paint_order` drops
+/// such an object from the selection and keeps the group.
 #[test]
 fn ids_of_an_object_and_a_group_that_holds_it_do_what_that_selection_does() {
     let (mut failures, mut succeeded) = (vec![], 0);

@@ -95,6 +95,37 @@ fn a_script_reads_the_user_material_library_but_does_not_change_it() {
     assert!(!package.exists());
 }
 
+/// A script sends no request to the external material catalog, by itself, in a batch or through an
+/// action, and no plug-in may run those commands. Adding an archive that is on the computer sends
+/// none, so a script may. `consent` is false here, so no request is sent when a call gets through.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_script_sends_no_request_to_the_material_catalog() {
+    let mut s = set_up();
+    for (refused, params) in [
+        ("material.source.search", json!({"query": "clay", "consent": false})),
+        ("material.source.preview", json!({"assetId": "Clay005", "consent": false})),
+        ("material.source.install", json!({"assetId": "Clay005", "variant": "1K-JPG", "consent": false})),
+    ] {
+        let want = format!("a script cannot run `{refused}`");
+        let step = json!({"command": refused, "params": params});
+        let batch = json!({"commands": [step]});
+        for call in [format!("vc.run('{refused}', {params})"), format!("vc.run('command.batch', {batch})")] {
+            let log = script_log(&mut s, &format!("try {{ {call}; vc.log('ran'); }} catch (e) {{ vc.log(e.message); }}"), &json!([]));
+            assert_eq!(log.len(), 1, "{call}: {log:?}");
+            assert!(log[0].as_str().unwrap().contains(&want), "{call}: {log:?}");
+        }
+        let actions = json!([{"set": "Set", "name": "Catalog", "steps": [step]}]);
+        let log = script_log(&mut s, "try { app.doScript('Catalog', 'Set'); vc.log('ran'); } catch (e) { vc.log(e.message); }", &actions);
+        assert_eq!(log, [json!(format!("step 1 of “Catalog” runs `{refused}`, which a script cannot run"))]);
+        assert!(crate::cmd::plugin_call::denied(crate::find_command(refused).unwrap()).is_some(), "{refused}");
+    }
+    let own = "try { vc.run('material.source.import', {assetId: 'Clay005', title: 'Clay', dataBase64: 'AAAA'}); } catch (e) { vc.log(e.message); }";
+    let log = script_log(&mut s, own, &json!([]));
+    assert_eq!(log.len(), 1, "the bytes are not an archive: {log:?}");
+    assert!(!log[0].as_str().unwrap().contains("a script cannot run"), "{log:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_material_reference_cannot_follow_a_link_outside_its_source_folder() {

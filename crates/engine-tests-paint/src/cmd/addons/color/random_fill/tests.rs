@@ -62,6 +62,24 @@ fn a_cmyk_document_gets_cmyk_colors() {
     assert!(fills(&s, &ids).iter().all(|p| matches!(p, Paint::Solid { color: Color::Cmyk { .. }, .. })), "{:?}", fills(&s, &ids));
 }
 
+/// A CMYK document takes the inks the color settings give the random color an RGB document takes.
+#[test]
+fn random_cmyk_colors_are_separated_through_the_color_settings() {
+    let colors = |mode: &str| -> Vec<Color> {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": mode})).unwrap();
+        let ids = rects(&mut s, 3);
+        select(&mut s, &ids);
+        s.execute(C, &json!({"seed": 7})).unwrap();
+        fills(&s, &ids).iter().filter_map(Paint::color).collect()
+    };
+    let (rgb, cmyk) = (colors("rgb"), colors("cmyk"));
+    assert_eq!((rgb.len(), cmyk.len()), (3, 3));
+    for (c, got) in rgb.into_iter().zip(cmyk) {
+        assert_eq!(got, c.separated(), "{c:?}");
+    }
+}
+
 #[test]
 fn grays_and_tints_stay_within_the_range() {
     let mut s = session();

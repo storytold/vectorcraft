@@ -16,7 +16,7 @@ use super::envelope::{Shared, Spent, copied_alike, copies, warped_alike};
 /// `object`, an image, with `appearance` as its drawn look shows it: with its geometry effects and
 /// without its opacity mask and its shadows, glows, feathers and blurs, which a drawn look doesn't
 /// hold. Its Transform effects keep the reference points they have with those effects.
-pub(super) fn without_raster_effects(object: &Node, appearance: &Appearance) -> Node {
+pub fn without_raster_effects(object: &Node, appearance: &Appearance) -> Node {
     let mut n = object.clone();
     n.appearance = appearance.clone().into();
     if n.extras().mask.is_some() {
@@ -236,9 +236,12 @@ pub enum ImageLook {
 /// its art as baking left it? `look` is taken as a file's drawn look holds it: without its opacity
 /// mask and its shadows, glows, feathers and blurs, shown, opaque and in the Normal mode. The
 /// comparison is the reader's (`read::ops`' `look_alike`): with Transform's copies, the last one must
-/// show ([`copied_alike`]). Two things are apart from it: the pages the reader weighs an image without
-/// copies on, and the order the image's blurs draw in ([`blurs_follow`]), which the caller checks
-/// first. What geometry effects make for the comparison is taken from `work`.
+/// show ([`copied_alike`]). Two things are apart from it: how an image without copies differs from its
+/// look on the pages the reader compares it with, and the order the image's blurs draw in
+/// ([`blurs_follow`]), which the caller checks first. What geometry effects make for the comparison is
+/// taken from `work`, what a save has for all of them. The reader has four times as much and draws the
+/// image `more` times after this comparison, once for each page it is on among them, so `work` gives as
+/// much again for each four drawings after the first four.
 pub fn image_draws_as(
     object: &Node,
     appearance: &Appearance,
@@ -246,7 +249,7 @@ pub fn image_draws_as(
     patterns: &[PatternDef],
     images: &BTreeMap<String, ImageBlob>,
     ppi: f64,
-    work: &mut EffectWork,
+    (work, more): (&mut EffectWork, usize),
 ) -> ImageLook {
     if !can_compare(appearance, look) {
         return ImageLook::NotCompared;
@@ -265,6 +268,15 @@ pub fn image_draws_as(
     let alike = match copies(appearance) {
         0 => warped_alike(&live, &drawn, None, NodeId(0), &shared, &[], &mut spent),
         made => copied_alike(&live, &drawn, made, None, NodeId(0), &shared, &mut spent),
+    };
+    let extra = more / 4;
+    let alike = if alike && extra > 0 {
+        // Charge all extra drawings at once using the work spent on the first comparison.
+        let anchors = work.anchors() - spent.work.anchors();
+        let lines = work.lines() - spent.work.lines();
+        spent.again(EffectWork::new(anchors.saturating_mul(extra), lines.saturating_mul(extra)))
+    } else {
+        alike
     };
     *work = spent.work;
     match alike {

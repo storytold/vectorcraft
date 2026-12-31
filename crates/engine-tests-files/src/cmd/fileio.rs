@@ -16,6 +16,7 @@ mod tests;
 mod tests_affinity;
 mod tests_aiimport;
 mod tests_artboard_fill;
+mod tests_artboard_size;
 mod tests_avifread;
 mod tests_batch;
 mod tests_cdr;

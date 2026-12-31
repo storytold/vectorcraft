@@ -14,6 +14,8 @@ serde_json = { workspace = true }
 craft-fonts-build = { workspace = true }
 # Temporary staging for font-folder generation and test fixtures.
 tempfile = "3"
+# `cargo xtask icons` renders the app's icons to measure them. Already in Cargo.lock (craft-svg uses it).
+resvg = { version = "0.48", default-features = false }
 
 # The files of other crates that this crate compiles, for CI's test selection. The test lint takes the
 # default swatch names from swatch.rs.

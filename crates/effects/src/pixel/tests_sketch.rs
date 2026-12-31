@@ -131,10 +131,11 @@ fn stamp_prints_solid_black_and_white() {
 
 #[test]
 fn charcoal_smears_dark_detail_and_leaves_flat_areas_paper() {
-    assert_eq!(fx("sketch.charcoal", json!({})), PixelFx::Charcoal { thickness: 1.0, detail: 5.0, balance: 50.0 });
+    let basis = Affine::IDENTITY;
+    assert_eq!(fx("sketch.charcoal", json!({})), PixelFx::Charcoal { thickness: 1.0, detail: 5.0, balance: 50.0, basis });
     assert_eq!(
         fx("sketch.charcoal", json!({"thickness": 1e308, "detail": -5, "lightDarkBalance": "x"})),
-        PixelFx::Charcoal { thickness: 7.0, detail: 0.0, balance: 50.0 }
+        PixelFx::Charcoal { thickness: 7.0, detail: 0.0, balance: 50.0, basis }
     );
     let (w, h) = (64, 48);
     // Black on the left, white on the right: bold charcoal draws the edge and leaves both paper.

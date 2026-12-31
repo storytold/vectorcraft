@@ -35,7 +35,7 @@ pub(crate) struct Activation {
     /// The promise the async function's call returned.
     pub(crate) promise: ObjId,
     stack: Vec<Value>,
-    marks: Vec<(ObjId, u32, usize)>,
+    marks: Vec<(Option<ObjId>, u32, usize)>,
     sites: Vec<(ThrowSite, usize)>,
 }
 
@@ -51,7 +51,7 @@ impl Activation {
             .iter()
             .chain(self.new_target.iter())
             .chain([&self.promise])
-            .chain(self.marks.iter().map(|(o, _, _)| o))
+            .chain(self.marks.iter().filter_map(|(o, _, _)| o.as_ref()))
             .map(|o| o.0)
             .chain([self.env.0, self.var_env.0])
             .chain(self.this_env.iter().map(|e| e.0))

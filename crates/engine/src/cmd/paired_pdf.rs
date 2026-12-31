@@ -599,6 +599,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if cfg!(target_arch = "wasm32") {
         return Err(bad(CMD, "the web app can't write files into a folder"));
     }
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let st = s.doc()?;
     let (print, cut) = paths(p)?;
     let source: Cow<'_, Document> = st.doc.without_edit_modes();

@@ -475,6 +475,30 @@ fn unrolled_and_cycle_stops() {
     assert!(matches!(Gradient::default().unrolled(), std::borrow::Cow::Borrowed(_)));
 }
 
+#[test]
+fn fitted_reports_when_a_whole_run_is_left_out() {
+    let repeat = spread(GradientKind::Linear, GradientSpread::Repeat, 3);
+    assert!(repeat.fitted_thinned(4).1);
+    assert!(!repeat.fitted_thinned(6).1);
+}
+
+#[test]
+fn unrolled_reports_when_reflected_hue_curves_are_thinned() {
+    for (count, repeats, thinned) in [(2_u16, 2, false), (100, MAX_REPEATS, true)] {
+        let stops = (0..count).map(|i| {
+            let color = if i.is_multiple_of(2) { Color::rgb8(255, 0, 0) } else { Color::rgb8(0, 255, 255) };
+            GradientStop::new(f32::from(i) / f32::from(count - 1), color)
+        });
+        let g = Gradient {
+            method: GradientMethod::HueClockwise,
+            spread: GradientSpread::Reflect,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, stops.collect())
+        };
+        assert_eq!(g.unrolled_thinned().1, thinned, "{count} stops before expanding the curve");
+    }
+}
+
 /// Holding the end colors out to the ends of a run adds no midpoint to those that count toward
 /// [`MAX_SMOOTH_MIDPOINTS`]: a gradient with exactly that many between inks stays Smooth.
 #[test]
@@ -514,6 +538,7 @@ fn unrolled_many_stops_keep_every_run() {
         assert!(stop.color.to_rgb().iter().zip(want.to_rgb()).all(|(a, b)| (a - b).abs() < 1e-5), "{:?}", stop.color);
     }
     assert!(matches!(pad.fitted(500), std::borrow::Cow::Borrowed(_)));
+    assert!(pad.fitted_thinned(16).1 && !pad.fitted_thinned(500).1, "only the fit to 16 stops leaves some out");
 }
 
 /// One run of more stops than the limit (255 inside it, and a copy of each end color at 0 and 1)
@@ -637,4 +662,37 @@ fn conic_wedges_count_each_run() {
     assert_eq!(g.conic_wedge_count(360), 1440);
     assert_eq!(spread(GradientKind::Conic, GradientSpread::Pad, 4).conic_wedge_count(360), 360);
     assert_eq!(spread(GradientKind::Conic, GradientSpread::Reflect, MAX_REPEATS).conic_wedge_count(360), crate::gradient::MAX_CONIC_WEDGES);
+}
+
+/// The runs of a gradient with too many Smooth midpoints to draw get stops on their curves. Between a gray and a
+/// CMYK color these mix the two colors' inks where [`RunColors::Inks`] asks for it, as the gradient itself does.
+#[test]
+fn stops_on_the_curves_of_many_midpoints_mix_a_gray_and_a_cmyk_color_in_inks() {
+    let stop = |i: u8| {
+        let color = if i.is_multiple_of(2) { Color::gray(1.0) } else { Color::cmyk(1.0, 0.0, 0.0, 0.0) };
+        GradientStop { midpoint: 0.8, ..GradientStop::new(f32::from(i) / 3.0, color) }
+    };
+    let g = Gradient {
+        midpoints: MidpointCurve::Smooth,
+        spread: GradientSpread::Repeat,
+        repeats: 100,
+        ..Gradient::new(GradientKind::Linear, (0..4).map(stop).collect())
+    };
+    let geom = GradientGeom::fit(GradientKind::Linear, Rect::new(0.0, 0.0, 100.0, 10.0), 0.0);
+    let padded = |colors| g.padded_in(&geom, Rect::new(0.0, 0.0, 100.0, 10.0), MAX_SPREAD_STOPS, colors).unwrap().gradient;
+    for (what, runs) in [("unrolled", &g.unrolled_simplified(RunColors::Inks).0), ("padded", &std::borrow::Cow::Owned(padded(RunColors::Inks)))] {
+        assert!(runs.stops.len() > 500, "{what}: {} stops", runs.stops.len());
+        let mut between = 0;
+        for s in &runs.stops {
+            let [c, m, y, k] = s.color.to_cmyk();
+            assert!((c + k - 1.0).abs() < 1e-3 && m.max(y) < 1e-3, "{what}: {:?}", s.color);
+            between += usize::from(c > 0.1 && k > 0.1);
+        }
+        assert!(between > 300, "{what}: {between} stops between the two colors");
+    }
+    // The other colors are the display mix there.
+    for runs in [g.unrolled_within(MAX_SPREAD_STOPS).into_owned(), padded(RunColors::Model), g.unrolled().into_owned()] {
+        let off = |[c, m, y, k]: [f32; 4]| (c + k - 1.0).abs() > 0.02 || m.max(y) > 0.02;
+        assert!(runs.stops.iter().any(|s| off(s.color.to_cmyk())), "a mix with other inks");
+    }
 }

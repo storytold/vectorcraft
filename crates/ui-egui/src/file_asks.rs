@@ -76,6 +76,8 @@ pub(crate) struct FileAsks {
     /// Numbers the replace questions so each is its own dialog.
     next_question: u64,
     automated: bool,
+    /// No file was at the name a save panel answered when it closed ([`as_picked`]).
+    unasked: bool,
     /// The names picked in a save panel while no file was there, until [`settle_picked`].
     pub(crate) picked_free: Vec<String>,
 }
@@ -104,6 +106,11 @@ impl FileAsks {
     /// What runs now handles the answer of a file dialog automation opened ([`as_automated`]).
     pub(crate) fn automated(&self) -> bool {
         self.automated
+    }
+
+    /// What runs now handles a save panel's answer about whose name the panel asked nothing ([`as_picked`]).
+    pub(crate) fn unasked(&self) -> bool {
+        self.unasked
     }
 
     /// A file picker continuation has not consumed its answer yet.
@@ -174,6 +181,16 @@ pub(crate) fn as_automated<R>(app: &mut VectorcraftApp, automated: bool, f: impl
     // A panic caught further up still turns the flag back.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app)));
     app.file_asks.automated = before;
+    r.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// Run `f` with the answer of a file dialog. `unasked`: no file was at the name a save panel answered when the panel
+/// closed ([`craft::host::Files::take_answer_unasked`]), so nobody was asked about a file that is there now.
+pub(crate) fn as_picked<R>(app: &mut VectorcraftApp, unasked: bool, f: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
+    let before = std::mem::replace(&mut app.file_asks.unasked, unasked);
+    // A panic caught further up still turns the flag back.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app)));
+    app.file_asks.unasked = before;
     r.unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
@@ -284,8 +301,9 @@ fn start(
     json!({ "pending": "fileDialog" })
 }
 
-/// Ask whether to replace the file `path`, which the save dialog did not ask about (it answered
-/// `answered`, which the question names when it is another path); `then` runs when the user proceeds.
+/// Ask whether to replace the file `path`, which the save dialog did not ask about: it answered
+/// `answered`, which the question names when it is another path, or the file was not there yet when it
+/// closed. `then` runs when the user proceeds.
 /// Returns `{pending: "replaceFile"}`.
 pub(crate) fn ask_replace(
     app: &mut VectorcraftApp,
@@ -455,12 +473,12 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
     let mut answered = Vec::new();
     // Taken first: a continuation may ask again.
     for w in std::mem::take(&mut app.file_asks.waiting) {
-        match host.files().take_answer(w.ticket) {
+        match host.files().take_answer_unasked(w.ticket) {
             Some(picked) => answered.push((w, picked)),
             None => app.file_asks.waiting.push(w),
         }
     }
-    for (w, picked) in answered {
+    for (w, (picked, unasked)) in answered {
         if w.current.is_some_and(|current| !current(app)) {
             continue;
         }
@@ -500,7 +518,7 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
             continue;
         }
         let Waiting { scope, automated, then, .. } = w;
-        let result = scope.run(|| as_automated(app, automated, |app| then(app, picked)));
+        let result = scope.run(|| as_automated(app, automated, |app| as_picked(app, unasked, |app| then(app, picked))));
         // The status bar has no message row for this text, so it takes the translation, as `on_document` gives it.
         let result = match retired_by {
             Some(why) => result.map_err(|error| if error == why { tl!(why).into() } else { error }),

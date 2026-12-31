@@ -199,6 +199,25 @@ impl Builder<'_> {
         same.then(move || (Arc::make_mut(last), written))
     }
 
+    /// Is what is drawn now an element of a knockout group that is in another one, or that holds art before
+    /// the object drawn last?
+    fn draws_over_elements(&self) -> bool {
+        if self.open_groups.draws_elements_inside() {
+            return true;
+        }
+        if !self.open_groups.draws_elements() {
+            return false;
+        }
+        let mut held = self.masked.art.len();
+        for frame in self.stack.iter().rev() {
+            held = held.saturating_add(frame.children.len());
+            if held > 1 || matches!(frame.kind, FrameKind::Group { .. }) {
+                break;
+            }
+        }
+        held > 1
+    }
+
     /// The area the clips open now, the boxes of forms among them, leave of what the interpreter
     /// draws.
     fn clipped_view(&self) -> craft_geom::Rect {
@@ -665,7 +684,7 @@ impl<'a> Device<'a> for Builder<'_> {
             PathDrawMode::Stroke(props) => {
                 let mut st = stroke_layer(paint, opacity, props, scales, self.strokes_in_range);
                 st.overprint = overprint;
-                let inside = self.open_groups.draws_elements_inside();
+                let inside = self.draws_over_elements();
                 // The fill just drawn that this strokes the outline of.
                 let filled = self.take_filled(&bp).filter(|_| band.is_none() && boxed.is_none());
                 if let Some(outline) = outline {
@@ -1053,6 +1072,24 @@ impl<'a> Device<'a> for Builder<'_> {
         self.pop_frame();
     }
 
+    fn push_fill_stroke_group(&mut self, mask: Option<SoftMask<'a>>, blend_mode: craft::pdf::interpret::BlendMode) {
+        self.fill_stroke_blends.push(self.next_blend());
+        self.push_transparency_group(1.0, mask, blend_mode);
+        self.set_knockout();
+    }
+
+    /// The interpreter sets no blend mode for what an uncolored Type 3 glyph draws next, so the one from before the
+    /// group comes back here.
+    fn pop_fill_stroke_group(&mut self) {
+        self.pop_transparency_group();
+        if let Some(blend) = self.fill_stroke_blends.pop()
+            && blend != self.next_blend()
+            && !self.waits(0, || Change::Blend(blend))
+        {
+            self.use_blend(blend);
+        }
+    }
+
     fn begin_marked_content(&mut self, tag: &[u8], _mcid: Option<i32>) {
         if self.nested > 0 {
             return;
@@ -1093,7 +1130,6 @@ impl<'a> Device<'a> for Builder<'_> {
         if self.nested > 0 {
             return;
         }
-        self.marked_round.push(self.marked.len());
         self.begin_marked(Mark::xobject(xobject));
     }
 
@@ -1101,16 +1137,11 @@ impl<'a> Device<'a> for Builder<'_> {
         if self.nested > 0 {
             return;
         }
-        let Some(round) = self.marked_round.pop() else { return };
-        // Its art is finished here, also that of a sequence its content leaves open.
-        if self.marked.iter().skip(round).any(|(group, _)| group.is_some()) {
+        // The interpreter has ended the sequences its content leaves open. Its art is finished here.
+        if self.marked.last().is_some_and(|(group, _)| group.is_some()) {
             self.flush();
         }
-        // One level ends with it. The sequences still open past that one end with their `EMC`, and the
-        // art after it is on the layer of the art round it.
-        self.marked.truncate(self.marked.len().saturating_sub(1).max(round));
-        let current = round.checked_sub(1).and_then(|i| self.marked.get(i)).and_then(|(_, current)| *current);
-        self.marked.iter_mut().skip(round).for_each(|open| *open = (None, current));
+        self.marked.pop();
     }
 
     fn actual_text(&mut self, text: &[u8]) {

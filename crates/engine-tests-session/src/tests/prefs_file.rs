@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 
-use crate::cmd::prefscmds::{PREF_GROUPS, PREF_SPECS, PREFS_FORMAT};
+use crate::cmd::prefscmds::{PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, PREFS_VERSION};
 use crate::*;
 
 fn is_bad_params(r: Result<Value>) -> bool {
@@ -135,6 +135,9 @@ fn a_bad_preferences_file_is_refused_and_nothing_changes() {
     let mut s = changed();
     let before = s.prefs.to_json().to_string();
     let too_large = " ".repeat((1 << 20) + 1);
+    let next = PREFS_VERSION + 1;
+    let newer = json!({"format": PREFS_FORMAT, "version": next, "prefs": {"uiAccent": "blue"}}).to_string();
+    let refusal = format!("newer version of VectorCraft (version {next})");
     let cases: Vec<(Value, &str)> = vec![
         (json!({"data": ""}), "not a preferences file"),
         (json!({"data": "{\"format\": "}), "not a preferences file"),
@@ -143,7 +146,7 @@ fn a_bad_preferences_file_is_refused_and_nothing_changes() {
         (json!({"data": "{\"format\": \"vcprintpresets\", \"version\": 1, \"prefs\": {}}"}), "(format `vcprintpresets`)"),
         (json!({"data": "{\"format\": \"vectorcraft-preferences\", \"prefs\": {\"uiAccent\": \"blue\"}}"}), "no `version`"),
         (json!({"data": "{\"format\": \"vectorcraft-preferences\", \"version\": 0, \"prefs\": {\"uiAccent\": \"blue\"}}"}), "no `version`"),
-        (json!({"data": file(json!({"uiAccent": "blue"})).replace("\"version\":1", "\"version\":2")}), "newer version of VectorCraft (version 2)"),
+        (json!({"data": newer}), refusal.as_str()),
         (json!({"data": "{\"format\": \"vectorcraft-preferences\", \"version\": 1}"}), "no `prefs`"),
         (json!({"data": file(json!({}))}), "holds no preferences"),
         (json!({"data": file(json!({"uiAccent": "blue", "noSuchPreference": 1}))}), "unknown preference `noSuchPreference`"),

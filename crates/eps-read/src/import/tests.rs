@@ -1195,24 +1195,34 @@ fn device_settings_are_accepted_and_change_nothing() {
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
 
-/// Check that `body` draws one square, blue: it sets blue when what it checks holds, else red.
 /// `warnings` without the notes naming fonts that aren't available: which those are depends on the
 /// fonts installed where the tests run, not on the program.
 pub(super) fn program_warnings(warnings: &[String]) -> Vec<&String> {
     warnings.iter().filter(|w| !vectorcraft_text::UnavailableFonts::is_note(w)).collect()
 }
 
+/// Check that `body` draws one square, blue, without warnings: it sets blue when what it checks holds, else red.
 fn blue(body: &str) {
+    blue_warned(body, &[]);
+}
+
+/// [`blue`] for a `body` that gives the warnings `warnings`.
+fn blue_warned(body: &str, warnings: &[&str]) {
     let r = read(&format!("{body} 10 10 80 80 rectfill"));
     let o = objects(&r.document);
     assert_eq!(o.len(), 1, "{body}: {:?}", r.warnings);
     assert_eq!(fill(&o[0]), Some(&Paint::solid(Color::rgb(0.0, 0.0, 1.0))), "{body}");
-    assert!(program_warnings(&r.warnings).is_empty(), "{body}: {:?}", r.warnings);
+    assert_eq!(program_warnings(&r.warnings), warnings, "{body}");
 }
 
-/// Check that PostScript `cond` leaves `true`.
+/// Check that PostScript `cond` leaves `true`, without warnings.
 pub(super) fn check(cond: &str) {
-    blue(&format!("{cond} {{ 0 0 1 setrgbcolor }} {{ 1 0 0 setrgbcolor }} ifelse"));
+    check_warned(cond, &[]);
+}
+
+/// Check that PostScript `cond` leaves `true` and gives the warnings `warnings`.
+pub(super) fn check_warned(cond: &str, warnings: &[&str]) {
+    blue_warned(&format!("{cond} {{ 0 0 1 setrgbcolor }} {{ 1 0 0 setrgbcolor }} ifelse"), warnings);
 }
 
 /// #3547: a line before counted metadata ends in CR/LF. Leaving LF unread shifts the

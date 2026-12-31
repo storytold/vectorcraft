@@ -754,6 +754,22 @@ mod tests {
         assert_eq!(Arc::strong_count(&first), 1, "the cache permits the context itself to be dropped");
     }
 
+    /// On the ink planes, dither's noise adds no cyan or yellow to a magenta gradient.
+    #[test]
+    fn a_dithered_picture_has_only_the_inks_of_its_gradient() {
+        let shape = Rect::new(5.0, 5.0, 45.0, 45.0);
+        let grid = Grid::new(Affine::IDENTITY, shape, Rect::new(0.0, 0.0, 50.0, 50.0), MAX_CELLS).unwrap();
+        let picture = |dither: bool| {
+            let mut g = paint(ContourDirection::Inward);
+            g.gradient.dither = dither;
+            g.gradient.stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.5, 0.0, 0.0))];
+            art(&g, &shape.to_path(0.1), &grid, Sampling { ink: Ink::Cmy, ..SAMPLING }, MAX_WORK).unwrap().unwrap().pixels
+        };
+        let (plain, dithered) = (picture(false), picture(true));
+        assert!(plain.data() != dithered.data(), "the magenta has noise");
+        assert_eq!(dithered.data().iter().filter(|p| [p.r, p.b] != [p.a; 2]).count(), 0, "cyan and yellow stay without ink");
+    }
+
     /// Round and sharp corners do not share a picture on the same grid.
     #[test]
     fn each_kind_of_corner_has_its_own_picture() {

@@ -2,7 +2,8 @@
 //!
 //! The targets split into groups: each object with transparency with the
 //! objects it overlaps, and the objects without transparency whose stacking order with a member
-//! would change when the group takes its topmost object's place. Objects without transparency
+//! would change if the group took its topmost object's place. `place::Places` finds the place that
+//! the flat art takes, and splits a group that has none. Objects without transparency
 //! that overlap only others without it stay as they are (their type and strokes are outlined on
 //! request), as do groups without transparency. The others are
 //! cut into atomic regions: the faces of the planar arrangement of every fill, outlined stroke and
@@ -36,7 +37,8 @@
 //! - `own_paint`: the own fills and strokes of groups as art, where expanding their members would
 //!   change what they paint.
 //! - `placed`: placed documents as editable art, with the resources the art uses (`families`: its
-//!   composite fonts, `plates`: its image plates, `names`: free names).
+//!   composite fonts, `plates`: its image plates, `names`: free names, `loops`: the order of
+//!   definitions that use each other).
 //! - `wraps`: the text wrap options of the art that takes the place of other art.
 //! - `intertwine`: the marks of the parts that an Intertwine draws over others.
 //! - `spots` and `inks`: the images of art in spot inks, and of its ink amounts.
@@ -58,7 +60,7 @@ use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{Appearance, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind, PlacedDocument};
-use vectorcraft_engine_base::{EngineError, Result, str_param};
+use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects;
 
 use art::{MAX_PIXELS, isolated_doc, unique_key};
@@ -68,18 +70,22 @@ use spots::blends_inks;
 mod analysis;
 mod apply;
 pub mod art;
+mod clear_art;
 pub mod clipping;
 mod compose;
 pub mod envelope;
 pub mod expand;
+mod fades;
 pub mod families;
 mod files;
 pub mod inks;
 pub mod intertwine;
+pub mod loops;
 pub mod names;
 mod options;
 pub mod outline;
 pub mod own_paint;
+mod place;
 pub mod placed;
 pub mod plates;
 mod presets;
@@ -89,22 +95,24 @@ mod replaced;
 mod report;
 pub mod spots;
 pub mod symbols;
+mod tile_depth;
 mod underlap;
 pub mod wraps;
 
 pub use analysis::{
     Clips, LayersShow, LiveClipWork, SeparateClippingPiecesError, SeparatedPieces, carry, carry_with_wrap, clips_by, draws_faces, holds_graphics,
     in_clipping_path, instance_group, instance_group_as_drawn, needs_graphics_art, outline_text_in_place, outlined_text,
-    outlined_text_with_marked_graphics, painted_clipping_piece, see_through_images, separate_clipping_pieces, separate_clipping_type, shown_art,
-    shows_faces, with_three_d_art,
+    outlined_text_with_marked_graphics, painted_clipping_piece, painted_piece_holder, see_through_images, separate_clipping_pieces,
+    separate_clipping_type, shown_art, shows_faces, with_three_d_art,
 };
 pub use apply::{
-    Applied, ExpandedTiles, OutputNotes, Plan, apply, apply_with_repeat_placement, brush_art_shows_transparency, expand_tiles_noting,
-    flatten_document_noting_in, flatten_document_noting_undecoded, flatten_expanded_noting_in, flatten_source_noting_in, flattened_clip_layers,
-    group_clip_layers, group_flattened_layers, has_transparent_tile_images, is_live_group, mask_drops_on, needs_selected_repeat_placement,
-    place_selected_repeat_sources, placed_art_shows_transparency, plan, plan_placed_sources, raster_scale, see_through_clip_layers,
-    symbol_art_shows_transparency,
+    Applied, ExpandedTiles, OutputNotes, Plan, apply, apply_with_repeat_placement, brush_art_shows_transparency, drawn_art_shows_transparency,
+    expand_tiles_noting, flatten_document_noting_in, flatten_document_noting_undecoded, flatten_expanded_noting_in, flatten_source_noting_in,
+    flattened_clip_layers, group_clip_layers, group_flattened_layers, has_transparent_tile_images, is_live_group, mask_drops_on,
+    needs_selected_repeat_placement, open_knockout_groups, place_selected_repeat_sources, placed_art_shows_transparency, plan, plan_placed_sources,
+    raster_scale, remove_emptied_groups, see_through_clip_layers, symbol_art_shows_transparency, unexpanded_tiles_show_transparency,
 };
+pub use clear_art::{draws_nothing, without_clear_art};
 pub use files::{live_instance_warning, unread_warning};
 pub use options::{FlattenOptions, OverWhite, can_hold_group_effects};
 pub use presets::{FlattenerPreset, PRESET_EXTS, PRESET_FORMAT};
@@ -145,4 +153,5 @@ pub mod testing {
     pub use super::files::{Files, Holds, places_files};
     pub use super::placed::live_art::with_placed_art;
     pub use super::repeats::finish_copies;
+    pub use super::spots::repainted::with_copied_objects;
 }

@@ -4,7 +4,10 @@ use super::{
     owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
 use crate::cmd::newart::NewArt;
+use crate::cmd::textwrap_results::{fit_made_wraps, note_dropped, pieces_keep, set_wrap_alone, warn_dropped, with_dropped};
+use crate::cmd::{is_reading_saved_step, stored_color_value, trimmed_param};
 use vectorcraft_doc::ClippingPathAt;
+use vectorcraft_doc::text::wrap_outline_units;
 
 // ---------- brushes ----------
 
@@ -177,6 +180,21 @@ fn merge(base: &mut Value, patch: &Value) {
     }
 }
 
+/// The brush fields `params` with the key color of their `colorization` read as the Brush Options dialog
+/// reads it ([`stored_color_value`]) and held as a color object. A key left out or null stays as it is,
+/// and a key that gives no color is an error, except in a saved step, which keeps it as given.
+fn with_key_color(params: &Value, cmd: &str) -> Result<Value> {
+    let mut params = params.clone();
+    if let Some(key) = params.get_mut("colorization").and_then(|c| c.get_mut("key")).filter(|key| !key.is_null()) {
+        match stored_color_value(key) {
+            Some(color) => *key = json!(color),
+            None if is_reading_saved_step() => {}
+            None => return Err(bad(cmd, format!("bad color {key}"))),
+        }
+    }
+    Ok(params)
+}
+
 /// Sets brush `to` on the strokes in `items` that paint with brush `from`. A renamed brush keeps
 /// each stroke's own settings for it; a stroke left without a brush loses them.
 fn set_stroke_brush(items: &mut [AppearanceItem], from: &str, to: Option<&str>) {
@@ -311,7 +329,7 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     // Checked for a brush that takes no art from the document too.
     given_objects(s, p, C)?;
     let mut lib = brush::library(&s.doc()?.doc);
-    let given = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty());
+    let given = trimmed_param(p, "name", C)?;
     let base_name = given.map_or_else(|| format!("New {} Brush", ty[..1].to_uppercase() + &ty[1..]), str::to_string);
     let name = brush::unique_name(&lib, &base_name);
     if ty == "bristle" {
@@ -319,7 +337,7 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut v = json!({"name": name, "type": ty});
     if let Some(params) = p.get("params") {
-        merge(&mut v, params);
+        merge(&mut v, &with_key_color(params, C)?);
         v["name"] = json!(name);
         v["type"] = json!(ty);
     }
@@ -466,12 +484,12 @@ pub(super) fn brush_move(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn brush_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.duplicate";
     let names = names_param(p, C)?;
+    let given = trimmed_param(p, "newName", C)?.filter(|_| p.get("names").is_none());
     let before = brush::library(&s.doc()?.doc);
     let mut lib = before.clone();
     let mut out = vec![];
     for name in &names {
         let mut b = before.iter().find(|b| &b.name == name).cloned().ok_or_else(|| bad(C, format!("no brush named `{name}`")))?;
-        let given = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty() && p.get("names").is_none());
         let new_name = given.map_or_else(|| format!("{} copy", name.trim()), str::to_string);
         b.name = brush::unique_name(&lib, &new_name);
         out.push(b.name.clone());
@@ -597,7 +615,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
     let mut v = serde_json::to_value(&lib[i]).unwrap_or_default();
     if let Some(params) = p.get("params") {
         let original = v.clone();
-        merge(&mut v, params);
+        merge(&mut v, &with_key_color(params, C)?);
         if lib[i].kind.type_id() == "pattern" {
             let tiles = [
                 ("side_tile", "side"),
@@ -668,7 +686,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let new_name = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty() && *n != name).map(str::to_string);
+    let new_name = trimmed_param(p, "newName", C)?.filter(|n| *n != name).map(str::to_string);
     if let Some(nn) = &new_name {
         if lib.iter().any(|b| &b.name == nn) {
             return Err(bad(C, format!("a brush named `{nn}` exists")));
@@ -699,9 +717,9 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
 /// own settings, `reset` clears them; without either, nothing changes and the settings are given.
 pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.objectOptions";
-    let params = match p.get("params") {
+    let params = match p.get("params").map(|params| with_key_color(params, C)).transpose()? {
         None | Some(Value::Null) => serde_json::Map::new(),
-        Some(Value::Object(o)) => o.clone(),
+        Some(Value::Object(o)) => o,
         Some(_) => {
             let key = "params";
             return Err(bad(C, format!("`{key}` must be an object")));
@@ -984,8 +1002,18 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         art.transform(craft_geom::Affine::translate(at - r.center()), false);
     }
     let parent = s.doc()?.target_parent()?;
+    let tiles = matches!(b.kind, BrushKind::Pattern(_));
     let id = s.edit("Place Brush Art", |d, sel| {
-        let art = d.reid(&art);
+        if tiles {
+            // Tiles made of the same art have the same ids, which each tile's connectors name.
+            for tile in art.children_mut().into_iter().flatten() {
+                *tile = Arc::new(d.reid_with_connectors(tile));
+            }
+            d.set_fresh_id(&mut art);
+        } else {
+            art = d.reid_with_connectors(&art);
+        }
+        art.keep_connector_routes();
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
         crate::cmd::intertwine::check_placed(d, &[id], C)?;
@@ -1291,7 +1319,10 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
         // Object transparency belongs to the whole replacement, once, including its brush art.
         super::super::object::copy_transparency(&mut group, n);
         if let Some(base) = group.children_mut().and_then(|children| children.first_mut()).filter(|base| base.is_compound_shape()) {
-            super::super::object::copy_transparency(Arc::make_mut(base), &Node::group(NodeId(0), vec![]));
+            let base = Arc::make_mut(base);
+            super::super::object::copy_transparency(base, &Node::group(NodeId(0), vec![]));
+            // The replacement takes the text wrap options too.
+            base.extras_mut().wrap = None;
         }
         // Clear the base's transparency and transfer effects while it is still first, then put
         // the whole editable base above brush art that originally painted below its rows.
@@ -1368,14 +1399,22 @@ pub(super) fn expand_brush(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Replace the target brush strokes with their brush art.
 fn expand_brush_art(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
+    let mut checked = roots(s, p)?;
+    let ids = brush_targets(&s.doc()?.doc, &checked);
     let ids: Vec<NodeId> = ids.into_iter().filter(|id| s.doc().ok().and_then(|st| st.doc.node(*id)).is_some_and(brush::has_brush)).collect();
     if ids.is_empty() {
         return Err(EngineError::Other("Expand: no brush strokes selected".into()));
     }
+    let d = &s.doc()?.doc;
+    if crate::cmd::named_ids(p)?.is_some() {
+        // A named object of a compound that expands is checked itself, along with the compound.
+        let expanding: BTreeSet<NodeId> = ids.iter().copied().collect();
+        checked.retain(|id| d.node(*id).is_some_and(|n| expanding.contains(&appearance_owner(d, n).id)));
+        checked.extend(&ids);
+        crate::cmd::edit::check_editable(d, &checked, "object.expandBrush")?;
+    }
     // A compound keeps one editable base, and its brush pieces do not evaluate stroke-row effects.
     // Check every target before editing, even when a preceding target could expand successfully.
-    let d = &s.doc()?.doc;
     let lib = brush::library(d);
     for n in ids.iter().filter_map(|id| d.node(*id)) {
         for item in &n.appearance.items {
@@ -1399,24 +1438,46 @@ fn expand_brush_art(s: &mut Session, p: &Value) -> Result<Value> {
             ));
         }
     }
-    let out = s.edit("Expand", |d, sel| {
-        let mut out = vec![];
-        for id in &ids {
-            let Some(n) = d.node(*id).cloned() else { continue };
-            let expanded = if n.is_compound_shape() { expand_compound_brush(d, &n)? } else { brush::expand(d, &n) };
-            let Some(g) = expanded else { continue };
-            let mut g = d.reid(&g);
-            let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
-            crate::cmd::object::mark_replacement(d, &[*id], &mut g);
-            let gid = g.id;
-            d.remove(*id)?;
-            d.insert(par, idx, g)?;
-            out.push(gid);
-        }
-        sel.set(out.iter().copied());
-        Ok(out)
+    let (out, wrap_dropped) = with_dropped(|| {
+        s.edit("Expand", |d, sel| {
+            let before = d.clone();
+            let out = replace_with_brush_art(d, &ids)?;
+            fit_made_wraps(&before, d, out.iter().copied())?;
+            sel.set(out.iter().copied());
+            Ok(out)
+        })
     })?;
-    Ok(json!({ "ids": ids_json(&out) }))
+    let mut reply = json!({ "ids": ids_json(&out) });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
+}
+
+/// Replaces each brushed object with a group of its expanded art and returns the group IDs.
+/// The group keeps the text wrap options when its pieces can wrap type as the original object did.
+/// Otherwise, the replacement loses its options and the command warns.
+fn replace_with_brush_art(d: &mut Document, ids: &[NodeId]) -> Result<Vec<NodeId>> {
+    let mut out = vec![];
+    for id in ids {
+        let Some(n) = d.node(*id).cloned() else { continue };
+        let expanded = if n.is_compound_shape() { expand_compound_brush(d, &n)? } else { brush::expand(d, &n) };
+        let Some(g) = expanded else { continue };
+        let mut g = d.reid_drawn(g);
+        let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
+        crate::cmd::object::mark_replacement(d, &[*id], &mut g);
+        if let Some(wrap) = n.extras().wrap
+            && !pieces_keep(wrap, g.children().map(Vec::as_slice).unwrap_or_default(), wrap_outline_units(&n))
+        {
+            set_wrap_alone(&mut g, None);
+            note_dropped(true);
+        } else {
+            note_dropped(g.take_text_wrap(&n));
+        }
+        let gid = g.id;
+        d.remove(*id)?;
+        d.insert(par, idx, g)?;
+        out.push(gid);
+    }
+    Ok(out)
 }
 
 /// Paints a `path.freehand` stroke with the brush `brush` names, in one undo step with the path.

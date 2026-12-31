@@ -3321,6 +3321,13 @@ fn saved_graph_values_and_file_urls_load_back_at_their_edges() {
     let xml = s.execute("variable.saveLibrary", &json!({})).unwrap()["xml"].as_str().unwrap().to_string();
     assert_eq!(xml.matches("<row>").count(), 1_001);
     assert!(xml.contains("<data numDataColumns=\"256\">"));
+    let mut other = session();
+    other.execute("variable.loadLibrary", &json!({"xml": xml})).unwrap();
+    // A hundred more rows fit in the library, and they would load as more than 262,144 bytes of graph data.
+    let more = (0..100).fold(csv.clone(), |csv, i| format!("{csv}\n{i}"));
+    s.execute("dataset.set", &json!({"name": "A", "values": {"Chart": more}})).unwrap();
+    let e = s.execute("variable.saveLibrary", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("graph value for `Chart` longer than 262144 bytes with every row as long as the longest"), "{e}");
     // Rows that make the library larger than 8 MiB are refused as each is written.
     for i in 1_000..9_000 {
         csv += &format!("\n{i}");
@@ -3328,6 +3335,58 @@ fn saved_graph_values_and_file_urls_load_back_at_their_edges() {
     s.execute("dataset.set", &json!({"name": "A", "values": {"Chart": csv}})).unwrap();
     let e = s.execute("variable.saveLibrary", &json!({})).unwrap_err().to_string();
     assert!(e.contains("larger than 8388608 bytes"), "{e}");
+}
+
+/// Graph data with more series names than columns of numbers is saved with rows as long as its numbers
+/// and loads back as it was: no blank series is added.
+#[test]
+fn a_saved_graph_value_with_more_series_than_numbers_loads_back_the_same() {
+    for (csv, last) in [
+        (",North,South,East\nQ1,1\nQ2,2", "<row><value key=\"name\" type=\"string\">Q2</value><value>2</value></row>"),
+        (",North,South,East\nQ1,1,2\nQ2,3,", "<row><value key=\"name\" type=\"string\">Q2</value><value>3</value><value></value></row>"),
+    ] {
+        let mut s = session();
+        s.execute("variable.define", &json!({"name": "Chart", "kind": "graph"})).unwrap();
+        s.execute("dataset.new", &json!({"name": "A", "values": {"Chart": csv}})).unwrap();
+        let xml = s.execute("variable.saveLibrary", &json!({})).unwrap()["xml"].as_str().unwrap().to_string();
+        assert!(xml.contains("<data numDataColumns=\"4\">"), "{xml}");
+        assert!(xml.contains(last), "{xml}");
+        let mut other = session();
+        other.execute("variable.loadLibrary", &json!({"xml": xml})).unwrap();
+        assert_eq!(other.doc().unwrap().doc.variables.datasets, s.doc().unwrap().doc.variables.datasets, "{csv:?}");
+    }
+}
+
+/// A data set whose graph value has blank rows and blank series names at its end matches the art once it
+/// is shown, though the graph keeps neither, and stops matching when the graph's data changes.
+#[test]
+fn a_data_set_with_blank_rows_in_a_graph_value_matches_the_graph_that_shows_it() {
+    let mut s = session();
+    let p = json!({"type": "column", "x": 10, "y": 10, "width": 200, "height": 100, "csv": ",North\nQ1,9"});
+    let chart = s.execute("graph.create", &p).unwrap()["id"].as_u64().unwrap();
+    s.execute("variable.define", &json!({"name": "Chart", "kind": "graph"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Chart", "ids": [chart]})).unwrap();
+    s.execute("dataset.new", &json!({"name": "A", "values": {"Chart": ",North,South,,\nQ1,3,2\n,,\nQ2,5,4"}})).unwrap();
+    assert!(!matches(&mut s, "A"));
+    s.execute("dataset.select", &json!({"name": "A"})).unwrap();
+    assert!(matches(&mut s, "A"));
+    s.execute("graph.setData", &json!({"id": chart, "csv": ",North,South\nQ1,3,2\nQ2,5,1"})).unwrap();
+    assert!(!matches(&mut s, "A"));
+}
+
+/// A data set whose graph value has more series than a graph keeps matches the art once it is shown.
+#[test]
+fn a_data_set_with_more_series_than_a_graph_keeps_matches_the_graph_that_shows_it() {
+    let mut s = session();
+    let p = json!({"type": "column", "x": 10, "y": 10, "width": 200, "height": 100, "csv": ",North\nQ1,9"});
+    let chart = s.execute("graph.create", &p).unwrap()["id"].as_u64().unwrap();
+    s.execute("variable.define", &json!({"name": "Chart", "kind": "graph"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Chart", "ids": [chart]})).unwrap();
+    let wide = format!("{}\nQ1{}", ",S".repeat(257), ",1".repeat(257));
+    s.execute("dataset.new", &json!({"name": "A", "values": {"Chart": wide}})).unwrap();
+    assert!(!matches(&mut s, "A"));
+    s.execute("dataset.select", &json!({"name": "A"})).unwrap();
+    assert!(matches(&mut s, "A"));
 }
 
 /// The library is the XML of the public grammar: a document type declaration with the namespace
@@ -3819,6 +3878,46 @@ fn an_svg_with_variable_data_opens_with_its_variables_data_sets_and_bindings() {
         let mut lib = session();
         lib.execute("variable.loadLibrary", &json!({"xml": svg})).unwrap();
         assert_eq!(lib.doc().unwrap().doc.variables.datasets, text_only, "{opts}");
+    }
+}
+
+/// Type that an effect moves, or that has crop marks, is a group in the SVG, and its text variable is
+/// bound to the type in it. Type that an effect copies or turns into paths is written unbound, with a
+/// warning.
+#[test]
+fn an_svg_binds_the_type_that_effects_put_in_a_group() {
+    const REPEATED: &str =
+        "Type that its effects draw more than once is written as several objects: its text variables were written unbound in the SVG's variable data";
+    const OUTLINED: &str = "Type written as outlines opens as art: its text variables were written unbound in the SVG's variable data";
+    for (effect, params, warning) in [
+        ("distort.transform", json!({"moveH": 15, "copies": 0}), None),
+        ("cropMarks", json!({}), None),
+        ("distort.transform", json!({"moveH": 200, "copies": 1}), Some(REPEATED)),
+        ("distort.roughen", json!({"size": 4}), Some(OUTLINED)),
+    ] {
+        let mut s = session();
+        let t = text(&mut s, "Alice");
+        s.execute("variable.define", &json!({"name": "Name", "kind": "text"})).unwrap();
+        s.execute("variable.bind", &json!({"variable": "Name", "ids": [t.0]})).unwrap();
+        s.execute("dataset.new", &json!({"name": "Row", "values": {"Name": "Bob"}})).unwrap();
+        let effect = vectorcraft_doc::Effect { id: effect.into(), params, visible: true };
+        {
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            doc.node_mut(t).unwrap().appearance.effects.push(effect.clone());
+        }
+
+        let (svg, warnings) = svg_export(&mut s, json!({"variableData": true}));
+        let given: Vec<&str> = [REPEATED, OUTLINED].into_iter().filter(|w| warnings.contains(&json!(w))).collect();
+        assert_eq!(given, Vec::from_iter(warning), "{effect:?}: {warnings:?}");
+        assert_eq!(svg.matches("docRef=\"id('").count(), usize::from(warning.is_none()), "{effect:?}: {svg}");
+
+        let (mut o, _) = svg_opened(&svg, "vars.svg");
+        let bound = o.doc().unwrap().doc.variables.objects_of("Name");
+        assert_eq!(bound.len(), usize::from(warning.is_none()), "{effect:?}: {svg}");
+        o.execute("dataset.select", &json!({"name": "Row"})).unwrap();
+        for id in bound {
+            assert_eq!(plain(&o, id), "Bob", "{effect:?}");
+        }
     }
 }
 

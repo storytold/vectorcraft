@@ -52,8 +52,12 @@ fn an_artboard_a_guide_or_a_ruler_origin_beyond_the_canvas_no_longer_blocks_edit
     let (s, warnings) = open_and_move(&v, "setup");
     let d = &s.doc().unwrap().doc;
     assert_eq!((d.artboards.len(), d.ruler_guides().len(), d.ruler_origin.x), (1, 1, 0.0));
-    assert!(warnings.to_string().contains("1 artboard, 1 guide beyond the canvas"), "{warnings}");
-    assert!(warnings.to_string().contains("ruler origin"), "{warnings}");
+    let starts = ["1 artboard beyond the canvas", "1 guide beyond the canvas", "the ruler origin lay beyond the canvas"];
+    let warnings: Vec<&str> = warnings.as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    assert_eq!(warnings.len(), starts.len(), "{warnings:?}");
+    for (warning, start) in warnings.iter().zip(starts) {
+        assert!(warning.starts_with(start), "{warnings:?}");
+    }
 }
 
 #[test]

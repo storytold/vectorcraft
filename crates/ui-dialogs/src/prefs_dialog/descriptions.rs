@@ -103,6 +103,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "When two or more objects are selected, prefixes the Control bar's object label with the number of selected objects in parentheses, and shows selected anchor point, closed path, and open path counts on hover.",
     ),
     ("trackpadRotateView", "A two-finger rotate gesture on a trackpad rotates the canvas view."),
+    ("rotatedViewCrossGuide", "While you drag with the Rotate View tool, shows a red cross guide centered on the canvas."),
     ("panWithSpaceWithoutClick", "Move the pointer to pan while holding Space. When off, hold Space and drag with the primary button."),
     ("interpolateControlPoints", "When you move anchor points, each curve with one moved end keeps its shape relative to its ends."),
     ("deleteKeepsPathsJoined", "Delete removes the selected anchor points and refits the curve around each one, instead of opening the path there."),
@@ -373,6 +374,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("gridsInBack", "Draws the grid behind the artwork; off, the grid is drawn over it."),
     ("showPixelGrid", "In Pixel Preview at 600% zoom or more, the active view shows a line at the edge of every document pixel over the artwork."),
     ("patternTileEdgeColor", "The color of the tile edge and the dashed swatch bounds shown while you edit a pattern."),
+    ("transparencyGridByDefault", "Show the transparency grid in documents without their own View menu setting."),
     ("transparencyGridOverride", "Use these colors and size in every document that shows the transparency grid."),
     ("transparencyGridSize", "The size of each transparency grid square on screen."),
     ("transparencyGridColor1", "The first transparency grid color. Set both colors the same for a solid background."),
@@ -397,8 +399,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "rotationAngleTicks",
-        "While you rotate art or guides by dragging, shows a tick every 5° around the pivot and snaps the turn to a tick the pointer comes near.",
+        "While you rotate art or guides by dragging, shows angle ticks around the pivot and snaps the turn to a tick the pointer comes near.",
     ),
+    ("rotationTickStep", "This angle spaces ticks in both directions from the drag start. The gap opposite the start can be uneven."),
+    ("rotationShiftStep", "Shift uses this step from the drag start. The Parametric Shape rotation handle counts from upright."),
     (
         "rotationLevelGuides",
         "While you rotate art by dragging, snaps the turn to one that lines two anchors up horizontally or vertically, and shows a line through them.",
@@ -487,7 +491,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showArtboardShadows", "Shows the shadows around artboards in normal Preview."),
     (
         "panelDividers",
-        "The lines between the sections of panels. Accent Tint and Accent Glow use the accent color of the interface. With high contrast the lines keep their high contrast color, and this setting has no effect.",
+        "The lines between the sections of panels and between the groups of the toolbars, the Control bar, the Document Bar and the status bar. In these bars Accent Glow is a plain line. Accent Tint and Accent Glow use the accent color of the interface. With high contrast the lines keep their high contrast color, and this setting has no effect.",
     ),
     (
         "autoCollapseIconPanels",
@@ -502,6 +506,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus; the View menu and the shortcuts still change snapping.",
     ),
     (
+        "showStatusBarTimings",
+        "The status bar shows how long the last canvas render and the last interface frame took, and the frame rate, when it has room for them. You can also turn this on or off in the menu you get by right-clicking an empty part of the status bar.",
+    ),
+    (
         "hidePropertiesSnapOptions",
         "The Properties panel leaves out the Snap Options section it shows with nothing selected; the View menu and the shortcuts still change snapping.",
     ),
@@ -514,7 +522,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "addToolSubmenus",
         "The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
     ),
-    ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
+    ("uiToolIcons", "The pictures the tools are shown with: Classic, based on the tool icons of version 0.24, or Current."),
     (
         "toolIconSize",
         "The size of the tool buttons and their icons in the Tools panel, its flyouts and the toolbars you made. The rest of the window keeps its size; UI Scaling changes everything.",
@@ -528,6 +536,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("largeTabs", "Makes the document tabs taller. Their names keep their size."),
     ("compactTabs", "Makes document tabs and panel tabs shorter to save vertical space. Large Tabs keep their height."),
     ("regularWidthTabTitles", "Shows document tab names in the regular semibold interface face instead of the narrower condensed face."),
+    (
+        "titleBar",
+        "What draws the window's title bar from the next start: System uses the desktop's, VectorCraft uses its own on every desktop, and Automatic uses its own only where the desktop draws none.",
+    ),
     (
         "systemTitleBar",
         "From the next start, the system draws the window's title bar where VectorCraft would otherwise draw its own; on Linux and the BSDs, the VECTORCRAFT_TITLEBAR variable takes precedence.",

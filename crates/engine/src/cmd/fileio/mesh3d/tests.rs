@@ -581,7 +581,8 @@ fn a_freeform_gradient_on_clipped_art_is_exported_as_the_canvas_draws_it() {
 }
 
 /// A freeform gradient on type is exported as the canvas draws the type: by its layout for the fill
-/// of the object, and by the layout before the type is turned for the fill of its characters.
+/// of the object, by the layout before the type is turned for the fill of its characters, and by the
+/// outlines that a Transform effect or the perspective of type in a group with the 3D effect leaves.
 #[test]
 fn a_freeform_gradient_on_type_is_exported_as_the_canvas_draws_it() {
     let origin = Point::new(200.0, 200.0);
@@ -598,7 +599,16 @@ fn a_freeform_gradient_on_type_is_exported_as_the_canvas_draws_it() {
     let mut turned = word(paint(Affine::IDENTITY));
     turned.xf = place * Affine::rotate(std::f64::consts::FRAC_PI_4);
     let characters = Node::new(NodeId(1), NodeKind::Text(Box::new(turned)));
-    for (what, art) in [("object", object), ("turned characters", characters)] {
+    let mut moved = object.clone();
+    moved.appearance.effects.push(vectorcraft_render::effects::new_effect("distort.transform", &json!({"rotate": 30.0})).unwrap());
+    let mut receding = object.clone();
+    receding.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment {
+        projection: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]),
+        ..Default::default()
+    }));
+    let receding = Node::group(NodeId(2), vec![Arc::new(receding)]);
+    let cases = [("object", object), ("turned characters", characters), ("turned by an effect", moved), ("in perspective in a group", receding)];
+    for (what, art) in cases {
         let (picture, drawn) = exported_and_drawn(&art);
         // The pixels that the type covers wholly.
         let covered: Vec<([u8; 4], [u8; 4])> =
@@ -738,6 +748,7 @@ fn texture_reads_keep_the_readers_used_last() {
         art: vec![],
         opacity: 1.0,
         object: 1.0,
+        recolor: None,
     };
     let mut reads = TextureReads::default();
     let kept = |reads: &TextureReads<'_>| reads.readers.iter().map(|((l, _), _)| l.first().map_or(-1.0, |g| g.x)).collect::<Vec<_>>();

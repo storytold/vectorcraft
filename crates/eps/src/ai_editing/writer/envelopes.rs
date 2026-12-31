@@ -20,8 +20,8 @@ use std::sync::Arc;
 use craft_geom::{Affine, PathData};
 use kurbo::{CubicBez, ParamCurve, Point, Vec2};
 use vectorcraft_doc::live::{
-    Coons, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET, envelope_content_boxes,
-    envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath, warp_grid,
+    Coons, CornerAxes, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET,
+    envelope_content_boxes, envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath, warp_grid,
 };
 use vectorcraft_doc::{Node, NodeKind};
 
@@ -32,7 +32,7 @@ use crate::import::{
 };
 use crate::ps;
 
-pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes of objects with geometry or Pathfinder effects or a group's own fills and strokes, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes of objects with geometry or Pathfinder effects or a group's own fills and strokes, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp, envelopes past the 2,048 comparisons with artboards they share, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
 
 /// The most rows or columns of an envelope's grid written (Make with Mesh's own limit, and the
 /// reader's).
@@ -51,6 +51,8 @@ pub(super) struct Record {
     keys: String,
     style: u8,
     grid: Option<(usize, usize, Vec<GridPoint>)>,
+    /// How many pages the reader compares the envelope with ([`Writer::page_comparisons_of`]).
+    pages: usize,
 }
 
 /// The `XP` that ends an envelope, after its distorted art.
@@ -87,9 +89,9 @@ fn record(
     frame: Affine,
 ) -> Option<Record> {
     // The reader reads Fidelity as a whole number from 0 to 100, and bounds margins only with
-    // Distort Appearance on.
+    // Distort Appearance on. It has no place for a box that is moved against the contents.
     let whole = (0.0..=100.0).contains(&fidelity) && fidelity.fract() == 0.0;
-    let margin_kept = !options.distort_appearance && options.bounds_margin != [0.0; 4];
+    let margin_kept = !options.distort_appearance && options.bounds_margin != [0.0; 4] || options.bounds_shift != [0.0; 4];
     if content.is_empty() || frame != Affine::IDENTITY || !whole || margin_kept {
         return None;
     }
@@ -136,7 +138,7 @@ fn record(
             }
             (2, Some((r, c, pts)))
         }
-        EnvelopeKind::TopObject { path, corners } => (3, Some(top_object_grid(path, *corners)?)),
+        EnvelopeKind::TopObject { path, corners, axes } => (3, Some(top_object_grid(path, *corners, axes.and_then(CornerAxes::frame))?)),
     };
     if options.distort_appearance {
         let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY)?;
@@ -154,7 +156,7 @@ fn record(
         real(&mut keys, size.height(), "AIDeformArtHeightKey");
         real(&mut keys, size.width(), "AIDeformArtWidthKey");
     }
-    Some(Record { keys, style, grid })
+    Some(Record { keys, style, grid, pages: 0 })
 }
 
 /// `rows` and `cols` as sizes, when the reader reads a grid of them.
@@ -224,15 +226,16 @@ fn split_to(pieces: &[CubicBez], n: usize) -> Option<Vec<CubicBez>> {
     Some(out)
 }
 
-/// The grid a top object with outline `path` and corners `corners` is written with: its edge runs
+/// The grid a top object with outline `path` and corners `corners` (found in the axes `corner_frame`)
+/// is written with: its edge runs
 /// through the outline's anchors in corner order from the top left corner, one grid edge to a segment,
 /// the points inside blending the sides. The top and bottom sides need as many grid edges as each
 /// other, as do the left and right sides, so where one side of a pair has fewer segments than the
 /// other, its segments are split ([`split_to`]) without changing its shape. `None` where that
 /// grid's edge, read back as the top object's outline, doesn't give the same patch
 /// ([`Coons::from_top_object`]) at every place checked.
-fn top_object_grid(path: &PathData, corners: Option<[u32; 4]>) -> Option<(usize, usize, Vec<GridPoint>)> {
-    let coons = Coons::from_top_object(path, corners)?;
+fn top_object_grid(path: &PathData, corners: Option<[u32; 4]>, corner_frame: Option<Affine>) -> Option<(usize, usize, Vec<GridPoint>)> {
+    let coons = Coons::from_top_object_in(path, corners, corner_frame)?;
     // The outline, as the patch takes it: the largest subpath.
     let mut sp = path.subpaths.get(top_object_subpath(path)?)?.clone();
     let count = sp.anchors.len();
@@ -402,7 +405,8 @@ impl Writer<'_> {
     /// What envelope `n` is written live with, or `None` where it is written as its art: in opacity
     /// masks' art, pattern tiles and art cut to a clipping object (not on the `%_` lines of a group
     /// with an art style, [`Writer::at_group`]), and where the reader would open it
-    /// in another shape, or with its type as drawn art (threaded type, type with text wrap options).
+    /// in another shape, or with its type as drawn art (threaded type, type with text wrap options), or
+    /// makes too few more comparisons with pages for it ([`Writer::page_comparisons`]).
     pub(super) fn envelope_record(&mut self, n: &Node) -> Option<Record> {
         let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return None };
         if (self.hidden > 0 && !self.at_group()) || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
@@ -411,19 +415,23 @@ impl Writer<'_> {
         if !self.contents_read_back(content) {
             return None;
         }
-        record(n, content, kind, *fidelity, *editing, options, **frame)
+        let record = record(n, content, kind, *fidelity, *editing, options, **frame)?;
+        let pages = self.page_comparisons_of(n);
+        self.pages_left(pages).then_some(Record { pages, ..record })
     }
 
     /// Envelope `n` as `record` holds it ([`Self::envelope`]). False, writing nothing, where the art
-    /// written since the record was made took the last of the reader's checks, type in it is written
+    /// written since the record was made took the last of the reader's checks or left it too few
+    /// comparisons with pages ([`Writer::page_comparisons`]), type in it is written
     /// as its outlines, its contents hold a live instance of a symbol painted with gradients it draws
     /// as their average color, or some of it is left out for the object limit
     /// ([`Self::take_objects`]).
     pub(super) fn write_envelope(&mut self, record: &Record, n: &Node, xy: Xy) -> bool {
         let NodeKind::Envelope { content, editing, .. } = &n.kind else { return false };
         // Its check is taken before the definitions its contents need, whose art may take checks too.
-        let Some(checks) = self.checks_left.checked_sub(1) else { return false };
+        let Some(checks) = self.checks_left.checked_sub(1).filter(|_| self.pages_left(record.pages)) else { return false };
         self.checks_left = checks;
+        self.page_comparisons += record.pages;
         // These definitions, those that the envelope's own mask asks for included, outlive a failed
         // envelope write. Write them before taking the marks for the envelope's temporary art so each
         // rollback can restore its own text and warnings.
@@ -493,6 +501,7 @@ impl Writer<'_> {
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
             self.checks_left += 1;
+            self.page_comparisons -= record.pages;
             self.bound.truncate(bound);
             self.assets_back(assets);
             self.replaced_since(charges);
@@ -601,7 +610,7 @@ mod tests {
     #[test]
     fn a_top_object_with_two_segments_a_side_gets_its_middle_point_from_the_sides() {
         let path = outline(&[(30.0, 10.0), (100.0, 0.0), (170.0, 10.0), (180.0, 50.0), (170.0, 90.0), (100.0, 90.0), (30.0, 90.0), (30.0, 50.0)]);
-        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 2, 4, 6])) else { panic!("the outline is written as a grid") };
+        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 2, 4, 6]), None) else { panic!("the outline is written as a grid") };
         assert_eq!((rows, cols), (2, 2));
         // (100, 0) and (100, 90) halved, (30, 50) and (180, 50) halved, less the corners' mean.
         assert_near(pts.get(4).map(|q| q.0), (105.0, 45.0));
@@ -623,7 +632,7 @@ mod tests {
             (0.0, 80.0),
             (-4.0, 40.0),
         ]);
-        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 3, 5, 8])) else { panic!("the outline is written as a grid") };
+        let Some((rows, cols, pts)) = top_object_grid(&path, Some([0, 3, 5, 8]), None) else { panic!("the outline is written as a grid") };
         assert_eq!((rows, cols), (2, 3));
         assert_near(pts.get(5).map(|q| q.0), (39.0 + 1.0 / 3.0, 39.0));
         assert_near(pts.get(6).map(|q| q.0), (82.0 + 2.0 / 3.0, 45.0));

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use craft_svg::tree::draw::resvg;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Document, LinkInfo, NodeKind};
-use vectorcraft_svg::{ImportOptions, MAX_NESTED_SVG_READS, import_with};
+use vectorcraft_svg::{ImportOptions, MAX_ELEMENT_DEPTH, MAX_NESTED_SVG_READS, import_with, import_within};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 
 const ONE_LEFT_OUT: &str = "1 use element was left out: the art it links to in another file wasn't read";
@@ -293,6 +293,43 @@ fn widths(doc: &Document) -> Vec<i64> {
     out
 }
 
+/// Empty groups take no objects from the cap, so the icon can fit even when the drawing does not.
+#[test]
+fn linked_art_fits_by_imported_objects() {
+    let cap = 8;
+    let empty = "<g/>".repeat(cap + 1);
+    let text = svg(&format!(r##"{empty}<use href="large.svg#art"/><use href="icon.svg#r"/>"##));
+    let drawing = svg(&format!(r#"<g id="art">{}</g>"#, r#"<rect width="20" height="8"/>"#.repeat(cap + 1)));
+    let icon = svg(&rect(6));
+    let (doc, warnings) = open_within(&text, &[("large.svg", drawing), ("icon.svg", icon)], cap);
+    assert_eq!(widths(&doc), [6]);
+    assert_eq!(left_out(&warnings), [ONE_LEFT_OUT]);
+}
+
+/// The small icon fits within the bounded search even when many larger pieces of art are linked before it.
+#[test]
+fn small_linked_art_fits_after_many_larger_links() {
+    let cap = 8;
+    let rectangles = r#"<rect width="20" height="8"/>"#.repeat(cap + 1);
+    let drawing: String = (0..100).map(|i| format!(r#"<g id="art{i}">{rectangles}</g>"#)).collect();
+    let uses: String = (0..100).map(|i| format!(r##"<use href="large.svg#art{i}"/>"##)).collect();
+    let text = svg(&format!(r##"{uses}<use href="icon.svg#r"/>"##));
+    let (doc, warnings) = open_within(&text, &[("large.svg", svg(&drawing)), ("icon.svg", svg(&rect(6)))], cap);
+    assert_eq!(widths(&doc), [6]);
+    assert_eq!(left_out(&warnings), ["100 use elements were left out: the art they link to in another file wasn't read"]);
+}
+
+/// Import an SVG in a folder with `files`, within the given object cap.
+fn open_within(text: &str, files: &[(&str, String)], cap: usize) -> (Document, Vec<String>) {
+    let read = |path: &str| {
+        let path = Path::new(path);
+        let (_, art) = files.iter().find(|(file, _)| path.ends_with(*file))?;
+        Some((art.as_bytes().to_vec(), LinkInfo::new(path.to_string_lossy().into_owned())))
+    };
+    let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+    import_within(text, &opts, cap).unwrap()
+}
+
 /// A rectangle `width` wide with id `r`.
 fn rect(width: u32) -> String {
     format!(r#"<rect id="r" width="{width}" height="8"/>"#)
@@ -319,6 +356,51 @@ fn an_undrawn_linked_switch_branch_can_warn_about_html_content() {
         svg(r#"<switch id="art"><g requiredFeatures="unsupported"><foreignObject width="9" height="9">text</foreignObject></g><g/></switch>"#);
     let opened = open(&svg(r##"<use href="sheet.svg#art"/>"##), &[("sheet.svg", sheet)]);
     assert_eq!(left_out(&opened.warnings), ["1 object with HTML content (foreignObject) was left out"]);
+}
+
+/// The image files of a `<switch>` branch copied only for the warning about HTML content aren't read, nor are
+/// those of its filters. An image of the branch that a `<use>` shows is read.
+#[test]
+fn the_images_of_an_undrawn_switch_branch_beside_html_content_are_not_read() {
+    let html = r#"<foreignObject width="9" height="9">text</foreignObject>"#;
+    let image = r#"<image id="i" href="unused.svg" width="9" height="9"/>"#;
+    let filtered = r##"<filter id="f"><feImage href="unused.svg"/></filter><rect width="9" height="9" filter="url(#f)"/>"##;
+    let html_left_out = "1 object with HTML content (foreignObject) was left out";
+    for (branches, more, asked, warnings) in [
+        (format!(r#"<g requiredFeatures="unsupported">{html}{image}{filtered}</g><g/>"#), "", &["art/sheet.svg"][..], &[html_left_out][..]),
+        (format!(r#"<g requiredFeatures="unsupported">{image}</g>{html}<g/>"#), "", &["art/sheet.svg"], &[]),
+        (
+            format!(r#"<g requiredFeatures="unsupported">{html}{image}</g><g/>"#),
+            r##"<use href="#i"/>"##,
+            &["art/sheet.svg", "art/unused.svg"],
+            &[html_left_out],
+        ),
+    ] {
+        let sheet = svg(&format!(r#"<g id="art"><switch>{branches}</switch>{more}</g>"#));
+        let opened = open(&svg(r##"<use href="sheet.svg#art"/>"##), &[("sheet.svg", sheet), ("unused.svg", svg(&rect(8)))]);
+        assert_eq!(opened.asked, asked);
+        assert_eq!(left_out(&opened.warnings), warnings, "{asked:?}");
+    }
+}
+
+/// The image of such a branch is read when the last of the files that are followed shows it.
+#[test]
+fn an_image_of_an_undrawn_switch_branch_that_the_last_file_shows_is_read() {
+    let html = r#"<foreignObject width="9" height="9">text</foreignObject>"#;
+    let sheet =
+        format!(r#"<switch id="art"><g requiredFeatures="unsupported">{html}<image id="i" href="shown.svg" width="9" height="9"/></g><g/></switch>"#);
+    let to = |link: &str| svg(&format!(r#"<use id="a" href="{link}"/>"#));
+    let files = [
+        ("one.svg", to("two.svg#a")),
+        ("two.svg", to("three.svg#a")),
+        ("three.svg", to("four.svg#a")),
+        ("four.svg", to("sheet.svg#i")),
+        ("sheet.svg", svg(&sheet)),
+        ("shown.svg", svg(&rect(8))),
+    ];
+    let opened = open(&svg(r#"<use href="sheet.svg#art"/><use href="one.svg#a"/>"#), &files);
+    assert_eq!(opened.asked, ["sheet", "one", "two", "three", "four", "shown"].map(|name| format!("art/{name}.svg")));
+    assert_eq!(widths(&opened.doc).len(), 1);
 }
 
 #[test]
@@ -794,10 +876,11 @@ fn art_that_cannot_be_read_is_left_out_with_a_warning() {
     let files = [("good.svg", good), ("ring.svg", svg(&ring)), ("broken.svg", "<svg><g id='a'></svg>".into())];
     let cases = [
         ("missing.svg#a", 1),
+        ("missing.svg", 1),
         ("good.svg#b", 1),
-        ("good.svg", 0),
         ("good.svg#", 0),
         ("broken.svg#a", 1),
+        ("broken.svg", 1),
         ("ring.svg#a", 1),
         ("https://example.com/good.svg#a", 0),
         ("data:image/svg+xml,good.svg#a", 0),
@@ -808,6 +891,268 @@ fn art_that_cannot_be_read_is_left_out_with_a_warning() {
         assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT], "{link}");
         assert_eq!(opened.asked.len(), asked, "{link}");
     }
+}
+
+/// A link without a fragment shows the whole file, which has the size of the `<use>` when that has one, else its
+/// own, whether or not its root element has an id.
+#[test]
+fn a_link_without_a_fragment_shows_the_whole_file() {
+    for id in ["", r#"id="root""#] {
+        let icon = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" {id} width="10" height="10" viewBox="0 0 10 10" overflow="visible" fill="#ff0000">
+            <style>#b{{fill:#0000ff}}</style><rect width="5" height="5"/><rect id="b" width="3" height="5"/></svg>"##
+        );
+        let text = svg(r##"<use href="icon.svg"/><use href="icon.svg" x="50" width="40" height="40"/><use href="icon.svg#b" x="100"/>"##);
+        let opened = open(&text, &[("icon.svg", icon)]);
+        assert_eq!(widths(&opened.doc), [5, 3, 20, 12, 3], "{id}");
+        let (red, blue) = ((rgb(255, 0, 0), Paint::None), (rgb(0, 0, 255), Paint::None));
+        assert_eq!(paints(&opened.doc), [red.clone(), blue.clone(), red, blue.clone(), blue], "{id}");
+        assert!(opened.warnings.is_empty(), "{id}: {:?}", opened.warnings);
+        assert_eq!(opened.asked, ["art/icon.svg"], "{id}");
+    }
+}
+
+/// A `<use>` of a symbol or an SVG shows nothing with a width or a height of zero, or when what it shows has
+/// an empty `viewBox`, wherever that is. A `<use>` of any other element has no size.
+#[test]
+fn a_use_of_zero_size_shows_nothing() {
+    let art = rect(8);
+    let symbol = format!(r#"<symbol id="s" viewBox="0 0 20 20">{art}</symbol>"#);
+    let nested = format!(r#"<svg id="n" width="20" height="20">{art}</svg>"#);
+    let empty = format!(r#"<symbol id="e" viewBox="0 0 0 20">{art}</symbol><defs><svg id="v" viewBox="0,0,20,0">{art}</svg></defs>"#);
+    let files = [("icons.svg", svg(&symbol)), ("icon.svg", svg(&art))];
+    for (link, size, defs) in [
+        ("#s", r#"width="0" height="20""#, symbol.clone()),
+        ("#s", r#"width="20" height="0px""#, symbol.clone()),
+        ("#s", r#"height="0%""#, symbol.clone()),
+        ("#n", r#"width="0""#, format!("<defs>{nested}</defs>")),
+        ("#e", r#"width="20" height="20""#, empty.clone()),
+        ("#v", r#"width="20" height="20""#, empty),
+        ("icons.svg#s", r#"width="0" height="20""#, String::new()),
+        ("icon.svg", r#"height="0""#, String::new()),
+    ] {
+        for href in ["href", "xlink:href"] {
+            let body = format!(r##"{defs}<use {href}="{link}" {size}/><rect width="4" height="4"/>"##);
+            let opened = open(&svg(&body), &files);
+            assert_eq!(widths(&opened.doc), [4], "{link} {size} {href}");
+            let image = vectorcraft_svg::base64_encode(svg(&body).as_bytes());
+            let opened = open(&svg(&format!(r#"<image href="data:image/svg+xml;base64,{image}" width="200" height="120"/>"#)), &[]);
+            let shown = widths(&opened.doc);
+            assert_eq!([4, 8].map(|width| shown.contains(&width)), [true, false], "{link} {size} {href} in an SVG image: {shown:?}");
+        }
+    }
+    let plain = svg(r##"<defs><g id="g"><rect width="9" height="9"/></g></defs><use href="#g" width="0" height="0"/>"##);
+    assert_eq!(widths(&open(&plain, &[]).doc), [9]);
+}
+
+/// A nested SVG of zero size shows nothing where it stands. What it defines can be used, and a `<use>` that
+/// gives it a size shows it.
+#[test]
+fn a_nested_svg_of_zero_size_shows_nothing() {
+    let art = rect(8);
+    for size in [r#"width="0" height="0""#, r#"width="20" height="0mm" style="fill:red""#, r#"viewBox="0 0 0 0" style="display:inline!important""#] {
+        let text = svg(&format!(r##"<svg {size}><g id="a">{art}</g></svg><use href="#a" x="50"/><rect width="4" height="4"/>"##));
+        let opened = open(&text, &[]);
+        assert_eq!(widths(&opened.doc), [8, 4], "{size}");
+        assert!(opened.warnings.is_empty(), "{size}: {:?}", opened.warnings);
+    }
+    // Two beside each other, so that one starts where the other ends.
+    let sized: String = ["m", "n"].map(|id| format!(r#"<svg id="{id}" width="0" height="0" overflow="visible">{art}</svg>"#)).concat();
+    let uses = r##"<use href="#m" width="20" height="20"/><use href="#n" width="20" height="20"/>"##;
+    for body in [format!("{sized}{uses}"), format!("<defs>{sized}</defs>{uses}")] {
+        assert_eq!(widths(&open(&svg(&body), &[]).doc), [8, 8], "{body}");
+    }
+    // The same in an SVG image: how many of the two kinds of rectangle it shows.
+    let plain = format!(r#"<svg width="0" height="20" overflow="visible">{art}</svg>"#);
+    let important = format!(r#"<svg width="0" height="20" overflow="visible" style="display:inline!important">{art}</svg>"#);
+    for (body, shown) in [(plain, 0), (important, 0), (format!("{sized}{uses}"), 2)] {
+        let image = vectorcraft_svg::base64_encode(svg(&format!(r#"{body}<rect width="4" height="4"/>"#)).as_bytes());
+        let opened = open(&svg(&format!(r#"<image href="data:image/svg+xml;base64,{image}" width="200" height="120"/>"#)), &[]);
+        let found = widths(&opened.doc);
+        assert_eq!([8, 4].map(|width| found.iter().filter(|w| **w == width).count()), [shown, 1], "{body}: {found:?}");
+        assert!(opened.warnings.is_empty(), "{body}: {:?}", opened.warnings);
+    }
+}
+
+/// Zero-size SVGs in one another, in a file whose deepest branch is another one, at the depth limit: each one
+/// that is wrapped leaves a level less for those in it.
+#[test]
+fn zero_size_svg_wrappers_count_toward_those_inside() {
+    let deepest = MAX_ELEMENT_DEPTH - 3;
+    let beside = format!("<defs>{}{}{}</defs>", "<g>".repeat(deepest), rect(16), "</g>".repeat(deepest));
+    let open_tag = r#"<svg width="0" height="0" overflow="visible" style="display:inline!important">"#;
+    // The root, the two SVGs and their rectangle are the other four levels.
+    for (groups, warned) in [(MAX_ELEMENT_DEPTH - 6, 0), (MAX_ELEMENT_DEPTH - 5, 1)] {
+        let nested = format!("{}{open_tag}{open_tag}{}</svg></svg>{}", "<g>".repeat(groups), rect(24), "</g>".repeat(groups));
+        let opened = open(&svg(&format!("{beside}{nested}{}", rect(8))), &[]);
+        assert_eq!(widths(&opened.doc), [8], "{groups}");
+        assert_eq!(left_out(&opened.warnings).len(), warned, "{groups}: {:?}", opened.warnings);
+    }
+}
+
+#[test]
+fn zero_size_svg_wrappers_fit_by_branch() {
+    // The root, the nested SVG, and its rectangle account for the other three levels.
+    let groups = MAX_ELEMENT_DEPTH - 3;
+    let text = svg(&format!(
+        r##"{}<svg width="0" height="0" overflow="visible" style="display:inline!important">{}</svg>{}<svg id="shallow" width="0" height="0" overflow="visible">{}</svg><use href="#shallow" width="20" height="20"/>"##,
+        "<g>".repeat(groups),
+        rect(16),
+        "</g>".repeat(groups),
+        rect(8),
+    ));
+    let opened = open(&text, &[]);
+    assert_eq!(widths(&opened.doc), [8]);
+    assert_eq!(left_out(&opened.warnings).len(), 1, "{:?}", opened.warnings);
+}
+
+/// A `<use>` in a zero-size SVG leads to another one, whose art nests as deep as import allows with one group
+/// more: a group around each would be one too many, although neither SVG is in the other.
+#[test]
+fn zero_size_svg_wrappers_count_along_links() {
+    let open_tag = r#"<svg width="0" height="0" overflow="visible" style="fill:red!important">"#;
+    // The root, the two SVGs, the `<use>`, the group it shows and the rectangle are the other six levels.
+    for (groups, warned) in [(MAX_ELEMENT_DEPTH - 8, 0), (MAX_ELEMENT_DEPTH - 7, 1)] {
+        let deep = format!("{}{}{}", "<g>".repeat(groups), rect(16), "</g>".repeat(groups));
+        let shown = format!(r##"{open_tag}<use href="#x"/></svg><defs><g id="x">{open_tag}{deep}</svg></g></defs>"##);
+        let opened = open(&svg(&format!("{shown}{}", rect(8))), &[]);
+        assert_eq!(widths(&opened.doc), [8], "{groups}");
+        assert_eq!(left_out(&opened.warnings).len(), warned, "{groups}: {:?}", opened.warnings);
+    }
+}
+
+/// Hidden SVGs side by side take one level together, however many there are.
+#[test]
+fn hidden_svgs_side_by_side_leave_room_around_a_zero_size_svg() {
+    let hidden = format!(r#"<svg display="none" overflow="visible">{}</svg>"#, rect(16)).repeat(MAX_ELEMENT_DEPTH);
+    let shown = format!(r##"<svg id="n" width="0" height="0" overflow="visible">{}</svg><use href="#n" width="20" height="20"/>"##, rect(8));
+    let opened = open(&svg(&format!("{hidden}{shown}")), &[]);
+    assert_eq!(widths(&opened.doc).iter().filter(|width| **width == 8).count(), 1);
+    assert_eq!(left_out(&opened.warnings), [""; 0]);
+}
+
+/// An SVG of zero size that is undisplayed too has no art to come back hidden, wherever `display` is set.
+#[test]
+fn a_hidden_svg_of_zero_size_shows_nothing() {
+    for (sheet, hidden) in
+        [("<style>.z{display:none!important}</style>", r#"class="z""#), ("", r#"display="none""#), ("", r#"style="display:none!important""#)]
+    {
+        let nested = format!(r#"<svg {hidden} width="0" height="0" overflow="visible">{}</svg>"#, rect(16));
+        let opened = open(&svg(&format!("{sheet}{nested}{}", rect(8))), &[]);
+        assert_eq!(widths(&opened.doc), [8], "{hidden}");
+    }
+}
+
+/// Style rules that select elements by the link of a `<use>` of zero size, or by where an SVG is, still reach
+/// the art beside them.
+#[test]
+fn style_rules_match_beside_art_of_zero_size() {
+    let art = rect(8);
+    let red = r#"<rect class="r" width="4" height="4"/>"#;
+    for body in [
+        format!(
+            r##"<style>use[href="#n"] + rect{{fill:#ff0000}}</style><defs><g><svg id="n">{art}</svg></g></defs><use href="#n" width="0"/>{red}"##
+        ),
+        format!(
+            r##"<style>svg + rect{{fill:#ff0000}}</style><svg id="n" width="0" height="0" overflow="visible"><g fill="#ff0000">{art}</g></svg>{red}<use href="#n" width="20" height="20"/>"##
+        ),
+    ] {
+        let paints = paints(&open(&svg(&body), &[]).doc);
+        let fills: Vec<&Paint> = paints.iter().map(|(fill, _)| fill).collect();
+        assert_eq!(fills, vec![&rgb(255, 0, 0); body.matches("fill=").count() + 1], "{body}");
+    }
+}
+
+#[test]
+fn split_style_sheets_warn_when_zero_size_edits_can_change_matches() {
+    let warning = "style rules may not apply beside art of zero size: the style sheet can't be moved into the elements";
+    let nested = r#"<svg id="n" width="0" height="20"><rect width="8" height="8"/></svg>"#;
+    for (rule, width, expected) in [
+        (r##"use[href="#n"] + rect{fill:red}"##, 0, vec![warning]),
+        ("svg + use + rect{fill:red}", 20, vec![warning]),
+        ("rect{fill:red!important}", 0, vec![]),
+    ] {
+        let text = svg(&format!(
+            r##"<style>{rule}<!-- split -->rect{{stroke:red}}</style>{nested}<use href="#n" width="{width}"/><rect width="4" height="4"/>"##
+        ));
+        assert_eq!(open(&text, &[]).warnings, expected, "{rule}");
+    }
+}
+
+#[test]
+fn split_style_sheet_warns_when_important_display_can_show_a_zero_size_svg() {
+    let text = svg(&format!(
+        r##"<style>#n{{display:inline!important}}<!-- split -->rect{{stroke:red}}</style><svg id="n" width="0" height="20">{}</svg>"##,
+        rect(8),
+    ));
+    let opened = open(&text, &[]);
+    assert_eq!(widths(&opened.doc), [8]);
+    assert_eq!(opened.warnings, ["an SVG of zero size may be shown: the style sheet can't be moved into the elements"]);
+}
+
+#[test]
+fn a_zero_size_svg_in_an_xml_entity_is_shown_with_a_warning() {
+    let entity = format!(r#"<!DOCTYPE svg [<!ENTITY n '<svg id="n" width="0" height="20" overflow="visible">{}</svg>'>]>"#, rect(8));
+    let opened = open(&format!("{entity}{}", svg("&n;")), &[]);
+    assert_eq!(widths(&opened.doc), [8]);
+    assert_eq!(opened.warnings, ["an SVG of zero size is shown: it is in an XML entity"]);
+
+    let used = svg(r##"<defs>&n;</defs><use href="#n" width="20"/>"##);
+    let opened = open(&format!("{entity}{used}"), &[]);
+    assert_eq!(widths(&opened.doc), [8]);
+    assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+}
+
+/// A link to the whole file the `<use>` is in leads back to art around it, also from another file.
+#[test]
+fn a_link_to_the_whole_file_around_it_is_left_out() {
+    let more = svg(&format!(r##"<g id="a">{}<use href="own.svg"/><use href="more.svg"/></g>"##, rect(16)));
+    for id in ["", r#"id="root""#] {
+        let text = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" {id} width="200" height="120">{}<use href="own.svg"/><use href="more.svg#a"/></svg>"##,
+            rect(8)
+        );
+        let opened = open_file("/art", Some("/art/own.svg"), &text, &[("own.svg", text.clone()), ("more.svg", more.clone())]);
+        assert_eq!(widths(&opened.doc), [8, 16], "{id}");
+        assert_eq!(left_out(&opened.warnings), ["3 use elements were left out: the art they link to in another file wasn't read"], "{id}");
+    }
+}
+
+/// When the art of other files is past the import limits together, the elements that fit come in, whichever
+/// order they are linked in.
+#[test]
+fn only_the_linked_art_that_does_not_fit_is_left_out() {
+    let large = svg(&format!(r#"<g id="a">{}</g>"#, r#"<rect width="9" height="9"/>"#.repeat(2_000)));
+    let uses = r##"<use href="large.svg#a"/>"##.repeat(600);
+    let text = svg(&format!(r##"<use href="one.svg#r"/>{uses}<use href="two.svg#r"/>{}"##, rect(5)));
+    let opened = open(&text, &[("one.svg", svg(&rect(8))), ("large.svg", large), ("two.svg", svg(&rect(16)))]);
+    assert_eq!(widths(&opened.doc), [8, 16, 5]);
+    assert_eq!(left_out(&opened.warnings), ["600 use elements were left out: the art they link to in another file wasn't read"]);
+    assert_eq!(opened.asked, ["art/one.svg", "art/large.svg", "art/two.svg"]);
+}
+
+/// A file past the import limits by itself is left out, and the files after it are read. The file has a small
+/// element: that the rest of it is past the limits leaves that one out too.
+#[test]
+fn a_file_past_the_limits_leaves_the_others_to_be_read() {
+    // Each group shows the one before it ten times: ten million rectangles.
+    let groups: String = (1..=7).map(|n| format!(r##"<g id="g{n}">{}</g>"##, format!(r##"<use href="#g{}"/>"##, n - 1).repeat(10))).collect();
+    let bomb = svg(&format!(r#"<rect id="g0" width="9" height="9"/>{groups}"#));
+    let opened = open(&svg(r##"<use href="bomb.svg#g0"/><use href="small.svg#r"/>"##), &[("bomb.svg", bomb), ("small.svg", svg(&rect(8)))]);
+    assert_eq!(widths(&opened.doc), [8]);
+    assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
+}
+
+/// The link of an `<a>` in the art of another file comes in, as a link from the imported SVG.
+#[test]
+fn links_in_linked_art_are_kept() {
+    let icons = svg(&format!(r##"<g id="a"><a href="https://example.com/x">{}</a><a href="help.html">{}</a></g>"##, rect(8), rect(16)));
+    let opened = open(&svg(r##"<use href="img/icons.svg#a"/>"##), &[("icons.svg", icons)]);
+    let mut urls = vec![];
+    opened.doc.walk(|n| urls.extend(n.url().map(str::to_string)));
+    assert_eq!(urls, ["https://example.com/x", "img/help.html"]);
+    assert_eq!(widths(&opened.doc), [8, 16]);
+    assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
 }
 
 /// Art that would make the SVG expand past the limits is left out, and so are the files past the limit on

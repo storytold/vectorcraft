@@ -31,21 +31,23 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::PathData;
-use kurbo::{Affine, BezPath, Point, Rect, Vec2};
+use kurbo::{Affine, BezPath, Point, Rect, Shape as _, Vec2};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::live::{
-    EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, default_fidelity, envelope_content_boxes,
+    CornerAxes, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, default_fidelity, envelope_content_boxes,
     envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
 };
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Arrowhead, Document, Effect, ImageBlob, Knockout, LayerColor, LineCap, Node, NodeId, NodeKind, OpacityMask,
+    Appearance, AppearanceItem, Arrowhead, CustomArrowhead, Document, Effect, ImageBlob, Knockout, LayerColor, LineCap, Node, NodeId, NodeKind,
     PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes,
 };
 use vectorcraft_effects::EffectWork;
+use vectorcraft_render::Rendered;
 
 use super::image_look::without_raster_effects;
 use super::masked_type::{Around, InMask, compared_in_masks, fits, objects_in_masks, replace_in_masks, with_looks_in};
 use super::obj::{Obj, V};
+use super::read::{mask_for_look, put_mask};
 use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, compare_scale, differ, differ_in_colour, differ_on_black};
 
 /// The plugin that writes envelopes.
@@ -84,7 +86,7 @@ pub const MAX_CHECKED: usize = 256;
 /// masks, make in one import, one for each page an object is on ([`drawn_alike`]), the comparisons of
 /// the other objects in opacity masks ([`WarpedType::settle_masked`]) among them; an object that needs
 /// more keeps its drawn art.
-pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * (MAX_CHECKED + MAX_DASH_CHECKS);
+pub const MAX_PAGE_COMPARISONS: usize = 4 * (MAX_CHECKED + MAX_DASH_CHECKS);
 /// The most objects whose strokes have dashes aligned to corners or one centered width array that
 /// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
 /// their drawn looks.
@@ -106,28 +108,34 @@ const SAVE_WORK: EffectWork = EffectWork::new(8_000_000, 32_000_000);
 /// that one reading of a file's editing data draws to check against their drawn looks (apart from
 /// [`MAX_CHECKED`] and [`MAX_DASH_CHECKS`]); more keep their drawn looks.
 pub const MAX_COPY_CHECKS: usize = 256;
+/// The most arrowheads those objects may have in all, each counted once for all the copies: an object
+/// is drawn twice more to check each ([`heads_alike`]). An object that would pass it keeps its drawn
+/// look.
+const MAX_HEAD_CHECKS: usize = 2 * MAX_COPY_CHECKS;
 /// The most that those objects and their copies may hold in all, in anchors of the outlines they
-/// paint and of their arrowheads and entries of the dash patterns along them ([`painted_parts`]).
-/// An object that would pass it keeps its drawn look.
+/// paint and of their arrowheads and entries of the dash patterns along them ([`painted_parts`]),
+/// counted twice more for each arrowhead. An object that would pass it keeps its drawn look.
 pub(crate) const MAX_COPIED_PARTS: usize = 1_000_000;
 /// How many times the parts of a plain stroke one drawn through an outline of its own counts for
 /// ([`painted_parts`]).
 const OUTLINED_STROKE: usize = 16;
 
 /// What one reading of a file's editing data may still draw to check Transform's copies:
-/// [`MAX_COPY_CHECKS`] and [`MAX_COPIED_PARTS`] less what it has drawn. The default has nothing left.
+/// [`MAX_COPY_CHECKS`], [`MAX_HEAD_CHECKS`] and [`MAX_COPIED_PARTS`] less what it has drawn. The
+/// default has nothing left.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CopyChecks {
     objects: usize,
+    heads: usize,
     parts: usize,
 }
 
 impl CopyChecks {
     /// All that one reading may draw.
-    pub const ALL: Self = Self { objects: MAX_COPY_CHECKS, parts: MAX_COPIED_PARTS };
+    pub const ALL: Self = Self { objects: MAX_COPY_CHECKS, heads: MAX_HEAD_CHECKS, parts: MAX_COPIED_PARTS };
 
-    /// Take what drawing `object` with `appearance` needs, its Transform's copies included. Returns
-    /// whether that was left; when it wasn't, nothing is taken.
+    /// Take what drawing `object` with `appearance` needs, its Transform's copies included, and twice
+    /// more for each of its arrowheads. Returns whether that was left; when it wasn't, nothing is taken.
     pub(crate) fn take(&mut self, object: &Node, appearance: &Appearance) -> bool {
         let Some(left) = self.after(object, appearance, |dash| &dash.pattern) else { return false };
         *self = left;
@@ -141,21 +149,32 @@ impl CopyChecks {
     }
 
     /// What is left after drawing `object` with `appearance`, its dash patterns as `list` gives them.
-    /// With no object left, its parts aren't counted.
+    /// With no object left, its arrowheads and parts aren't counted.
     fn after(self, object: &Node, appearance: &Appearance, list: fn(&vectorcraft_doc::Dash) -> &[f64]) -> Option<Self> {
         let objects = self.objects.checked_sub(1)?;
-        let parts = painted_parts(object, appearance, list).saturating_mul(copies(appearance).saturating_add(1));
-        Some(Self { objects, parts: self.parts.checked_sub(parts)? })
+        let heads = arrowheads(object, appearance);
+        let left = self.heads.checked_sub(heads)?;
+        let times = copies(appearance).saturating_add(1).saturating_mul(heads.saturating_mul(2).saturating_add(1));
+        let parts = painted_parts(object, appearance, list).saturating_mul(times);
+        Some(Self { objects, heads: left, parts: self.parts.checked_sub(parts)? })
     }
 
     /// `self` with `other` added.
     pub fn plus(self, other: Self) -> Self {
-        Self { objects: self.objects.saturating_add(other.objects), parts: self.parts.saturating_add(other.parts) }
+        Self {
+            objects: self.objects.saturating_add(other.objects),
+            heads: self.heads.saturating_add(other.heads),
+            parts: self.parts.saturating_add(other.parts),
+        }
     }
 
     /// `self` with `other` taken off.
     pub fn less(self, other: Self) -> Self {
-        Self { objects: self.objects.saturating_sub(other.objects), parts: self.parts.saturating_sub(other.parts) }
+        Self {
+            objects: self.objects.saturating_sub(other.objects),
+            heads: self.heads.saturating_sub(other.heads),
+            parts: self.parts.saturating_sub(other.parts),
+        }
     }
 }
 
@@ -239,6 +258,11 @@ fn shown_paints<'a>(n: &'a Node, paints: &mut Vec<&'a Paint>) {
         }
         _ => n.children().into_iter().flatten().for_each(|c| shown_paints(c, paints)),
     }
+}
+
+/// What drawing `object` once with `appearance` takes ([`painted_parts`]).
+pub(super) fn painted_work(object: &Node, appearance: &Appearance) -> usize {
+    painted_parts(object, appearance, |dash| &dash.pattern)
 }
 
 /// What drawing path, compound path or group `n` once with `appearance` takes, with the copies that the
@@ -427,6 +451,7 @@ pub(super) fn options(o: &Obj) -> Option<(EnvelopeOptions, f64)> {
         distort_pattern_fills: bit(1),
         distort_linear_gradients: bit(2),
         bounds_margin: [0.0; 4],
+        bounds_shift: [0.0; 4],
         keep_stroke_weight: bit(0) && matches!(o.get(KEEP_STROKE_WEIGHT_KEY), Some([V::Num(on), V::Name(ty)]) if *on == 1.0 && ty == "Bool"),
     };
     Some((options, fidelity))
@@ -947,7 +972,8 @@ fn envelope_as(o: &Obj, before: Option<Node>, inner: Vec<Node>, on_grid: bool, s
             let (rows, cols, pts) = upright(shape?)?;
             // The outline runs clockwise from the top left corner, one segment per grid edge.
             let corners = [0, cols, cols.checked_add(rows)?, cols.checked_mul(2)?.checked_add(rows)?];
-            EnvelopeKind::TopObject { path: outline(rows, cols, &pts)?, corners: Some(corners) }
+            // Axes along the page draw what the saved corners draw, and turn with the envelope.
+            EnvelopeKind::TopObject { path: outline(rows, cols, &pts)?, corners: Some(corners), axes: Some(CornerAxes::PAGE) }
         }
         _ => return None,
     };
@@ -1216,17 +1242,13 @@ fn look_renderer() -> vectorcraft_render::Renderer {
 /// an edge drawn a little apart), and the pixels either inks. `None` when they can't be drawn.
 /// With `levels`, a pixel among such neighbors differs when one of its channels does by more.
 fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64, levels: Option<u8>) -> Option<(usize, usize, usize)> {
-    // Keep the same sampling as the page check: the drawn envelope may represent an
-    // editable mask as an ordinary image with alpha.
-    let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
-    let x = look_renderer().render_region_with(live, region, scale, &opts);
-    let y = look_renderer().render_region_with(drawn, region, scale, &opts);
-    if x.width == 0 || x.height == 0 || x.width != y.width || x.height != y.height {
+    let (x, y) = (rendered(live, region, scale)?, rendered(drawn, region, scale)?);
+    if x.width != y.width || x.height != y.height {
         return None;
     }
     let (w, h) = (x.width as usize, x.height as usize);
     let (xs, ys) = (x.pixels.as_chunks::<4>().0, y.pixels.as_chunks::<4>().0);
-    let differs: Vec<bool> = xs.iter().zip(ys).map(|(p, q)| differ(p, q) || differ_in_colour(p, q) || differ_on_black(p, q)).collect();
+    let differs: Vec<bool> = xs.iter().zip(ys).map(|(p, q)| looks_apart(p, q)).collect();
     let inked = xs.iter().zip(ys).filter(|(p, q)| p[3] > 8 || q[3] > 8).count();
     let any = differs.iter().filter(|d| **d).count();
     let patches: Vec<bool> = match levels {
@@ -1239,6 +1261,20 @@ fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64, levels
         .filter(|&(i, j)| (j - 1..=j + 1).all(|n| (i - 1..=i + 1).all(|m| at(m, n))))
         .count();
     Some((any, solid, inked))
+}
+
+/// `doc` drawn over `region` at `scale` to compare it, `None` when it can't be drawn.
+fn rendered(doc: &Document, region: Rect, scale: f64) -> Option<Rendered> {
+    // Keep the same sampling as the page check: the drawn envelope may represent an
+    // editable mask as an ordinary image with alpha.
+    let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
+    let drawn = look_renderer().render_region_with(doc, region, scale, &opts);
+    (drawn.width > 0 && drawn.height > 0).then_some(drawn)
+}
+
+/// Do two pixels differ in lightness or colour, seen on white or on black?
+fn looks_apart(p: &[u8; 4], q: &[u8; 4]) -> bool {
+    differ(p, q) || differ_in_colour(p, q) || differ_on_black(p, q)
 }
 
 /// The shares of a page, of pixels that differ at all and of those whose neighbors all differ too,
@@ -1333,9 +1369,8 @@ impl Spent {
         !matches!(self.begin(a, b, patterns), Err(false))
     }
 
-    /// Spend `cost`, what [`Self::begin`] gave, for one more drawing: `false` when it is more than is
-    /// left.
-    fn again(&mut self, cost: EffectWork) -> bool {
+    /// Spend `cost` for extra drawings only if the full cost fits.
+    pub(super) fn again(&mut self, cost: EffectWork) -> bool {
         self.refused = !self.work.take(cost);
         !self.refused
     }
@@ -1426,6 +1461,9 @@ pub struct WarpedTypeSave {
     /// How many comparisons with pages were made, for type and paths written live or not
     /// ([`MAX_PAGE_COMPARISONS`]).
     compared: usize,
+    /// How many comparisons with pages the envelopes, images and paths on the layers take
+    /// ([`Self::left_for_masks`]).
+    on_layers: usize,
     /// What geometry effects may still make for the comparisons, of what is written live or not
     /// ([`SAVE_WORK`]).
     pub work: EffectWork,
@@ -1438,31 +1476,56 @@ pub struct WarpedTypeSave {
 #[derive(Debug)]
 pub struct PathShares(Option<Spent>);
 
-impl WarpedTypeSave {
-    /// The comparisons of a file with the pages `boxes`, two of them within half a point of each other
-    /// one page, and an envelope or image with a Warp or Transforms for each of `others`: the box it
-    /// draws in, or `None` for one that may be on any page. `paths` are the boxes of the paths compared
-    /// ([`bends_path`]). For each of both, a check and a comparison with every page it is on are kept
-    /// from the type. Type on a page with any of those has [`TYPE_SHARES`] of it, as in
-    /// [`WarpedType::settle_with`]. The paths have half of what the comparisons may differ by on a
-    /// page, or [`PATH_SHARES`] of one that one of `others` is on, whatever those differ by, and the
-    /// comparisons `others` leave.
-    pub fn new(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>], paths: &[Option<Rect>]) -> Self {
-        let mut pages: Vec<Rect> = vec![];
-        for page in boxes {
-            let same = |p: &Rect| [p.x0 - page.x0, p.y0 - page.y0, p.x1 - page.x1, p.y1 - page.y1].iter().all(|d| d.abs() <= 0.5);
-            if !pages.iter().any(same) {
-                pages.push(page);
-            }
+/// The pages the art of a save may be compared with, of `boxes` in the document: two of them within half
+/// a point of each other are one page.
+pub fn compared_pages(boxes: impl IntoIterator<Item = Rect>) -> Vec<Rect> {
+    let mut pages: Vec<Rect> = vec![];
+    for page in boxes {
+        let same = |p: &Rect| [p.x0 - page.x0, p.y0 - page.y0, p.x1 - page.x1, p.y1 - page.y1].iter().all(|d| d.abs() <= 0.5);
+        if !pages.iter().any(same) {
+            pages.push(page);
         }
-        let room = MAX_CHECKED.saturating_sub(others.len().saturating_add(paths.len()));
+    }
+    pages
+}
+
+/// How many of the [`MAX_PAGE_COMPARISONS`] an object that draws in `reach` takes: one for each of
+/// `pages` it is on.
+pub fn page_comparisons(pages: &[Rect], reach: Rect) -> usize {
+    pages.iter().filter(|page| on_page(around(reach), **page).is_some()).count()
+}
+
+impl WarpedTypeSave {
+    /// The comparisons of a file with the pages of `boxes` ([`compared_pages`]), and an envelope or
+    /// image with a Warp or Transforms for each of `others`: the box it draws in, or `None` for one
+    /// that may be on any page. `paths` are the boxes of the paths compared ([`bends_path`]). For each
+    /// of both, a check and a comparison with every page it is on are kept from the type. Type on a
+    /// page with any of those has [`TYPE_SHARES`] of it, as in [`WarpedType::settle_with`]. The paths have
+    /// half of what the comparisons may differ by on a page, or [`PATH_SHARES`] of one that one of
+    /// `others` is on, whatever those differ by, and the comparisons `others` leave.
+    pub fn new(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>], paths: &[Option<Rect>]) -> Self {
+        Self::with_definitions(boxes, others, paths, 0)
+    }
+
+    /// Like [`Self::new`], with `definitions` additional images or envelopes that reserve checks and
+    /// page comparisons for type. The mask budget counts only the page comparisons for `others` and `paths`.
+    pub fn with_definitions(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>], paths: &[Option<Rect>], definitions: usize) -> Self {
+        let pages = compared_pages(boxes);
+        let room = MAX_CHECKED.saturating_sub(others.len().saturating_add(paths.len()).saturating_add(definitions));
         let (mut spent, mut own) = (Spent::default(), Spent::default());
-        // With no room and no paths, nothing is compared.
-        for &page in pages.iter().filter(|_| room > 0 || !paths.is_empty()) {
+        let mut on_layers = 0usize;
+        for &page in &pages {
             let there = |boxes: &[Option<Rect>]| boxes.iter().filter(|b| on_page(b.map_or(page, around), page).is_some()).count();
             let (before, warped) = (there(others), there(paths));
-            if before + warped > 0 {
-                spent.compared = spent.compared.saturating_add(before + warped);
+            on_layers = on_layers.saturating_add(before + warped);
+            let before = before.saturating_add(if on_page(page, page).is_some() { definitions } else { 0 });
+            // With no room and no paths, nothing is compared.
+            if room == 0 && paths.is_empty() {
+                continue;
+            }
+            let reserved = before.saturating_add(warped);
+            if reserved > 0 {
+                spent.compared = spent.compared.saturating_add(reserved);
                 spent.set(page, MAX_DIFFERENCE / 2.0, MAX_SOLID_DIFFERENCE / 2.0);
             }
             // One limit holds the comparisons with every page, with a path on it or not.
@@ -1483,9 +1546,17 @@ impl WarpedTypeSave {
             left: MAX_CHECKED,
             room,
             compared: 0,
+            on_layers,
             work: save_work(),
             brushes: Brushes::default(),
         }
+    }
+
+    /// How many of the [`MAX_PAGE_COMPARISONS`] the envelopes, images and paths on the layers, and the
+    /// type with `typed` of them, leave for the objects in opacity masks, which the reader compares last
+    /// ([`WarpedType::settle_masked`]).
+    pub fn left_for_masks(&self, typed: usize) -> usize {
+        MAX_PAGE_COMPARISONS.saturating_sub(self.on_layers.saturating_add(typed))
     }
 
     /// How many more objects of type may be written live.
@@ -1723,6 +1794,8 @@ pub struct WarpedType {
     /// with drawn looks put back in them. Whether a mask shows, and so whether the page shows the
     /// difference, is known once the layers are read ([`Self::settle_masked`]).
     pub(super) masked: BTreeMap<NodeId, Node>,
+    /// The images whose alpha channel is their opacity mask, those in the looks included.
+    pub(super) alpha_masked: HashSet<NodeId>,
     pub(super) envelopes: Vec<TypedEnvelope>,
     pub(super) checks: usize,
     pub(super) spent: Spent,
@@ -1805,6 +1878,12 @@ impl WarpedType {
     pub(crate) fn waiting_art(&mut self) -> impl Iterator<Item = &mut Node> {
         let envelopes = self.envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner));
         envelopes.chain(self.looks.iter_mut().map(|l| &mut l.look))
+    }
+
+    /// The art of [`Self::waiting_art`], and the drawn looks of the objects of opacity masks.
+    pub(crate) fn art_beside(&mut self) -> impl Iterator<Item = &mut Node> {
+        let envelopes = self.envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner));
+        envelopes.chain(self.looks.iter_mut().map(|l| &mut l.look)).chain(self.masked.values_mut())
     }
 
     /// Make each envelope of type live where it draws as its drawn art, its contents' text slots
@@ -2192,7 +2271,7 @@ impl WarpedType {
     /// place, except where the text object in the group has an opacity mask of its own, which doesn't
     /// mask the frame: there the look takes the place of the text object alone. The file writes the
     /// opacity mask of what the look replaces on that and not on the look, so the two are compared
-    /// without it, and a look without a mask, on it or in it, takes it with the place. A text object in
+    /// without it, and the look takes it with the place where it needs it ([`mask_for_look`]). A text object in
     /// `threaded` stays type, since the frames of a thread share one story. A replaced object's box
     /// goes back into the comparisons with the page (out of `restyled`), and only what `doc` shows
     /// counts against the share of the budget of each page it is on, of which the type has at least
@@ -2216,7 +2295,7 @@ impl WarpedType {
         restyled: &mut Vec<Rect>,
     ) -> (usize, usize) {
         let non_printing = self.non_printing;
-        let Self { looks, checks, spent, pages, masked: waiting, .. } = self;
+        let Self { looks, checks, spent, pages, masked: waiting, alpha_masked, .. } = self;
         let looks = std::mem::take(looks);
         if !looks.is_empty() {
             spent.keep_type_shares();
@@ -2249,9 +2328,7 @@ impl WarpedType {
             // object taken apart that waits to be compared with its own look.
             let clips_apart = clips && !(draws_letters_alone(text) && clips_as_painted(&look, 0) && !holds_one_of(&look, waiting));
             let name = text.name.clone();
-            let mut look_masked = false;
-            look.walk(&mut |n| look_masked |= n.extras().mask.is_some());
-            let mask = whole.extras().mask.clone().filter(|_| !look_masked);
+            let mask = mask_for_look(&look, &whole, alpha_masked);
             let mut alike = false;
             if *checks > 0 {
                 *checks -= 1;
@@ -2271,8 +2348,8 @@ impl WarpedType {
             if alike {
                 continue;
             }
-            if mask.is_some() {
-                look.extras_mut().mask = mask;
+            if let Some(mask) = mask {
+                put_mask(&mut look, mask, alpha_masked);
             }
             if clips_apart || in_mask && !fits(&look, depth) {
                 kept += 1;
@@ -2321,7 +2398,7 @@ impl WarpedType {
             return 0;
         }
         let mut found = objects_in_masks(&doc.layers, aside, &masked.keys().copied().collect(), self.non_printing);
-        let compared = compared_in_masks(&doc.layers, &masked, self.non_printing);
+        let compared = compared_in_masks(&doc.layers, &masked, self.non_printing, &self.alpha_masked);
         let layer = doc.alloc_id();
         let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &[], ppi: doc.raster_effects_ppi };
         let mut looks = HashMap::new();
@@ -2332,7 +2409,7 @@ impl WarpedType {
             let Some(look) = masked.get(id).filter(|_| matches!(f.node.kind, NodeKind::Image(_))) else { continue };
             if f.node.appearance.effects.iter().any(|e| !vectorcraft_effects::is_geometry(&e.id)) {
                 let mut image = without_raster_effects(&f.node, &f.node.appearance);
-                if let Some(mask) = mask_for(&f.node, look) {
+                if let Some(mask) = mask_for_look(look, &f.node, &self.alpha_masked) {
                     image.extras_mut().mask = Some(mask);
                 }
                 bare.insert(*id, image);
@@ -2351,13 +2428,13 @@ impl WarpedType {
             let placed = with_looks_in(&shown, &mut looks);
             let (mut live, mut drawn) = (placed.unwrap_or(shown), look.clone());
             // The mask would be on either, so what it covers is compared too.
-            if mask_for(&whole, &look).is_some() {
+            if mask_for_look(&look, &whole, &self.alpha_masked).is_some() {
                 live.extras_mut().mask = None;
             }
             for n in [&mut live, &mut drawn] {
                 (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
             }
-            take_place(&mut look, &whole);
+            take_place(&mut look, &whole, &self.alpha_masked);
             let stays = !can_go || !fits(&look, depth);
             let alike = checks > 0 && alike_on_pages(&live, &drawn, layer, &shared, &self.pages, &mut self.spent, stays);
             checks = checks.saturating_sub(1);
@@ -2379,18 +2456,12 @@ fn holds_one_of(n: &Node, masked: &BTreeMap<NodeId, Node>) -> bool {
     holds
 }
 
-/// The opacity mask of `whole`, which `look`, its drawn look, takes with its place unless it has masks.
-pub(super) fn mask_for(whole: &Node, look: &Node) -> Option<Box<OpacityMask>> {
-    let mut masked = false;
-    look.walk(&mut |n| masked |= n.extras().mask.is_some());
-    whole.extras().mask.clone().filter(|_| !masked)
-}
-
 /// `look`, the drawn look of `whole`, takes its place: its name, visibility, lock, transparency, text
-/// wrap, attributes, perspective plane and opacity mask ([`mask_for`]). The look keeps its own id.
-pub(super) fn take_place(look: &mut Node, whole: &Node) {
-    if let Some(mask) = mask_for(whole, look) {
-        look.extras_mut().mask = Some(mask);
+/// wrap, attributes, perspective plane and, where the look needs it, opacity mask ([`mask_for_look`]).
+/// `alpha_masked` has the images whose alpha channel is their opacity mask. The look keeps its own id.
+pub(super) fn take_place(look: &mut Node, whole: &Node, alpha_masked: &HashSet<NodeId>) {
+    if let Some(mask) = mask_for_look(look, whole, alpha_masked) {
+        put_mask(look, mask, alpha_masked);
     }
     look.name = whole.name.clone().or(look.name.take());
     (look.visible, look.locked, look.opacity, look.blend) = (whole.visible, whole.locked, whole.opacity, whole.blend);
@@ -2512,6 +2583,8 @@ pub(crate) fn without_clear_art(doc: &Document) -> Option<Box<Document>> {
         return None;
     }
     let mut d = Box::new(doc.clone());
+    // The box of an instance in the art of another symbol leaves out hidden members.
+    d.keep_inline_sizes_of(doc);
     for (symbol, new) in d.symbols.iter_mut().zip(symbols) {
         if let Some(new) = new {
             symbol.art = Arc::new(new);
@@ -2871,15 +2944,20 @@ fn ungroup(doc: &mut Document, group: NodeId, id: NodeId) -> bool {
     doc.insert_beside(vec![(group, vec![text])], true).is_ok()
 }
 
-/// `text`, in the group `g` with nothing else to stay there, with the group's transparency, visibility
-/// and lock. `None` when the group has more than those. The type keeps its own knockout where the group
-/// has none set, and is hidden or locked where either is: the group round a mask's art has no state of
-/// its own, and one that has the type's transparency holds type with none.
+/// `text`, in the group `g` with nothing else to stay there, with the group's transparency, opacity mask,
+/// visibility and lock. `None` when the group has more than those, or when both have a mask. The type
+/// keeps its own knockout where the group has none set, and is hidden or locked where either is: the group
+/// round a mask's art has no state of its own, and one that has the type's transparency holds type with none.
 fn without_group(g: &Node, text: &Node) -> Option<Node> {
-    if g.name.is_some() || !g.appearance.items.is_empty() || !g.appearance.effects.is_empty() || g.extras().mask.is_some() {
+    let mask = &g.extras().mask;
+    let two_masks = mask.is_some() && text.extras().mask.is_some();
+    if g.name.is_some() || !g.appearance.items.is_empty() || !g.appearance.effects.is_empty() || two_masks {
         return None;
     }
     let mut text = text.clone();
+    if mask.is_some() {
+        text.extras_mut().mask = mask.clone();
+    }
     (text.opacity, text.blend, text.isolate, text.knockout_shape) = (g.opacity, g.blend, g.isolate, g.knockout_shape);
     if g.knockout != Knockout::Neutral {
         text.knockout = g.knockout;
@@ -2993,7 +3071,8 @@ fn effects_reach(live: &Node, layer: NodeId, shared: &Shared<'_>) -> Option<Rect
 /// one of `live` and `drawn` has is seen, however many there are and however small it is: the pixels
 /// that differ are at most half of one object's even share of the inked ones, of what the original
 /// inks and of what the last copy adds. Where the last copy adds nothing that shows (it is too small,
-/// or under the others), a look without it can't be told apart, so they don't draw alike. An object
+/// or under the others), a look without it can't be told apart, so they don't draw alike. Each
+/// arrowhead is compared too ([`heads_alike`]), so that a copy without one of them is seen. An object
 /// that paints nothing draws as a look that paints nothing. What geometry effects make for every
 /// drawing of them is taken from what `spent` has left, and with less left than that they don't draw
 /// alike.
@@ -3018,22 +3097,228 @@ pub(super) fn copied_alike(
         return false;
     }
     let Some(region) = compared_region(effects_reach(live, layer, shared), drawn) else { return false };
-    let [live, drawn, fewer, original] = [live, drawn, &fewer, &original].map(|n| alone(n, layer, shared));
+    let [whole, look, fewer, original] = [live, drawn, &fewer, &original].map(|n| alone(n, layer, shared));
     let differing = |a: &Document, b: &Document| differing(a, b, region, compare_scale(region), None);
     let (Some((any, _, inked)), Some((added, ..)), Some((_, _, first))) =
-        (differing(&live, &drawn), differing(&live, &fewer), differing(&original, &original))
+        (differing(&whole, &look), differing(&whole, &fewer), differing(&original, &original))
     else {
         return false;
     };
-    added > 0 && any.saturating_mul(2) <= first.min(added) && any.saturating_mul(2).saturating_mul(copies.saturating_add(1)) <= inked
+    added > 0
+        && any.saturating_mul(2) <= first.min(added)
+        && any.saturating_mul(2).saturating_mul(copies.saturating_add(1)) <= inked
+        && heads_alike(live, drawn, region, layer, shared, spent)
+}
+
+/// The least area, in pixels, of an arrowhead that [`head_alike`] takes as covered by other art where
+/// no pixel looks different without it.
+const SEEN_HEAD: f64 = 16.0;
+
+/// Do `live`, an object and its `copies` copies, and `drawn` draw each of the object's arrowheads
+/// alike over `region`, on every copy? For each arrowhead ([`head_alike`]), the object is drawn twice
+/// more without it, as a look without it can have the stroke end where it ends under the arrowhead or
+/// at the path's end: [`CopyChecks::take`] limits how often, and what geometry effects make for it is
+/// taken from what `spent` has left. The places of an arrowhead are known where Transforms are the
+/// object's only geometry effects, which on a group only move it
+/// ([`vectorcraft_effects::transform_places`]), and no other effect changes what has the arrowhead
+/// ([`take_head`]). Other arrowheads are compared only together with all else the object draws
+/// ([`copied_alike`]).
+fn heads_alike(live: &Node, drawn: &Node, region: Rect, layer: NodeId, shared: &Shared<'_>, spent: &mut Spent) -> bool {
+    let heads = arrowheads(live, &live.appearance);
+    if heads == 0 {
+        return true;
+    }
+    let most = copies(&live.appearance).saturating_add(1);
+    let Some(maps) = vectorcraft_effects::transform_places(live, most) else { return true };
+    let mut original = live.clone();
+    original.appearance.effects.clear();
+    let scale = compare_scale(region);
+    let view = Affine::scale(scale) * Affine::translate(-region.origin().to_vec2());
+    let draw = |n: &Node| rendered(&alone(n, layer, shared), region, scale);
+    let mut both = None;
+    for at in 0..heads {
+        let bare = [true, false].map(|short| {
+            let mut bare = live.clone();
+            take_head(&mut bare, &mut { at }, short).map(|outline| (bare, outline))
+        });
+        // Fewer than counted draw: a hidden member's don't.
+        let [Some((short, outline)), Some((long, _))] = bare else { break };
+        // Nor does one on a closed path.
+        if outline.elements().is_empty() {
+            continue;
+        }
+        if both.is_none() && spent.pays(live, drawn, shared.patterns) {
+            both = draw(live).zip(draw(drawn));
+        }
+        let Some((whole, look)) = &both else { return false };
+        let placed = |head: &BezPath| (view.transform_rect_bbox(head.bounding_box()), head.area().abs() * scale * scale);
+        let (first, area) = placed(&outline);
+        let places: Vec<(Rect, f64)> = maps
+            .iter()
+            .map(|(map, by)| {
+                if map.with_translation(Vec2::ZERO) == Affine::IDENTITY && *by == 1.0 {
+                    return (first + map.translation() * scale, area);
+                }
+                // An arrowhead is as large as the copy's stroke has it and points along the copy's path.
+                let mut copy = original.clone();
+                copy.transform(*map, false);
+                copy.appearance.scale_strokes(*by);
+                placed(&take_head(&mut copy, &mut { at }, true).unwrap_or_default())
+            })
+            .collect();
+        let alike = |bare: &Node| draw(bare).is_some_and(|bare| head_alike(whole, look, &bare, &places));
+        if !spent.pays(&short, &long, shared.patterns) || !alike(&short) || !alike(&long) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The [`pixel_sums`] of the pixels of a raster `w` wide and `h` high that two or more of `boxes`, each
+/// the columns and the rows from the first number to the one before the second, have in them.
+fn shared_pixels(w: usize, h: usize, boxes: &[([usize; 2], [usize; 2])]) -> Vec<u32> {
+    // What each pixel adds to the number of boxes for those below it and to its right, itself included.
+    let mut steps = vec![0i64; (w + 1) * (h + 1)];
+    for &([x0, x1], [y0, y1]) in boxes {
+        for (x, y, step) in [(x0, y0, 1), (x1, y0, -1), (x0, y1, -1), (x1, y1, 1)] {
+            steps[y * (w + 1) + x] += step;
+        }
+    }
+    for i in 0..steps.len() {
+        let (x, y) = (i % (w + 1), i / (w + 1));
+        let left = if x > 0 { steps[i - 1] } else { 0 };
+        let above = if y > 0 { steps[i - (w + 1)] } else { 0 };
+        let both = if x > 0 && y > 0 { steps[i - (w + 1) - 1] } else { 0 };
+        steps[i] += left + above - both;
+    }
+    pixel_sums(w, h, |i| steps[i / w * (w + 1) + i % w] > 1)
+}
+
+/// Is an arrowhead, drawn in `live` within each of `places`, one for each copy, each with the area that
+/// the arrowhead covers there (all in pixels), drawn alike in each of them in `drawn`? `bare` is `live`
+/// without it. Of the pixels in a place, those where `drawn` looks different from `live` are at most
+/// half of those that look different without the arrowhead. Where none does, it is alike only when it is
+/// large enough to be seen ([`SEEN_HEAD`]) and other art covers it: hardly a pixel changes even faintly
+/// without it, and `drawn` hardly differs. A smaller or fainter one isn't told from none, so it isn't
+/// alike. Where a place overlaps another ([`shared_pixels`]), what its arrowhead alone draws can be any
+/// part of it: it must be large enough to be seen and no pixel in the place that looks different without
+/// it may differ in `drawn`.
+fn head_alike(live: &Rendered, drawn: &Rendered, bare: &Rendered, places: &[(Rect, f64)]) -> bool {
+    let (w, h) = (live.width as usize, live.height as usize);
+    if [drawn, bare].iter().any(|r| (r.width, r.height) != (live.width, live.height)) {
+        return false;
+    }
+    let pixel = |r: &Rendered, i: usize| r.pixels.as_chunks::<4>().0[i];
+    let is_shown = |i: usize| looks_apart(&pixel(live, i), &pixel(bare, i));
+    let is_wrong = |i: usize| looks_apart(&pixel(live, i), &pixel(drawn, i));
+    let (shown, wrong) = (pixel_sums(w, h, is_shown), pixel_sums(w, h, is_wrong));
+    let changed = pixel_sums(w, h, |i| pixel(live, i) != pixel(bare, i));
+    // The whole pixels that hold a place and one more on each side.
+    let pixels = |from: f64, to: f64, size: usize| [from.floor() - 1.0, to.ceil() + 1.0].map(|v| v.clamp(0.0, size as f64) as usize);
+    let boxes: Vec<_> = places.iter().map(|(place, _)| (pixels(place.x0, place.x1, w), pixels(place.y0, place.y1, h))).collect();
+    let shared = shared_pixels(w, h, &boxes);
+    let missed = pixel_sums(w, h, |i| is_shown(i) && is_wrong(i));
+    boxes.iter().zip(places).all(|(&([x0, x1], [y0, y1]), &(_, area))| {
+        let count = |sums: &[u32]| {
+            let at = |x: usize, y: usize| sums[y * (w + 1) + x];
+            f64::from(at(x1, y1) + at(x0, y0) - at(x0, y1) - at(x1, y0))
+        };
+        if count(&shared) > 0.0 && (area < SEEN_HEAD || count(&missed) > 0.0) {
+            return false;
+        }
+        let (shown, wrong) = (count(&shown), count(&wrong));
+        if shown > 0.0 { wrong * 2.0 <= shown } else { area >= SEEN_HEAD && wrong * 8.0 <= area && count(&changed) * 2.0 <= area }
+    })
+}
+
+/// For each corner (x, y) of the pixels of a raster `w` wide and `h` high, row by row, how many of the
+/// pixels above and to the left of it `holds` is true for.
+fn pixel_sums(w: usize, h: usize, holds: impl Fn(usize) -> bool) -> Vec<u32> {
+    let mut sums = vec![0; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let mut row = 0;
+        for x in 0..w {
+            row += u32::from(holds(y * w + x));
+            sums[(y + 1) * (w + 1) + x + 1] = sums[y * (w + 1) + x + 1] + row;
+        }
+    }
+    sums
+}
+
+/// How many arrowheads the strokes of path, compound path or group `n`, painted with `appearance`,
+/// have, those of its members included and those of strokes and members at 0% opacity left out. A
+/// compound path's subpaths are painted by its own strokes.
+fn arrowheads(n: &Node, appearance: &Appearance) -> usize {
+    let own = appearance.items.iter().fold(0usize, |all, i| match i {
+        AppearanceItem::Stroke(s) if !s.paint.is_none() && s.opacity > 0.0 => {
+            all + usize::from(s.start_arrow.is_some()) + usize::from(s.end_arrow.is_some())
+        }
+        _ => all,
+    });
+    if matches!(n.kind, NodeKind::Compound { .. }) {
+        return own;
+    }
+    let members = n.children().into_iter().flatten().filter(|c| c.opacity > 0.0);
+    members.fold(own, |all, c| all.saturating_add(arrowheads(c, &c.appearance)))
+}
+
+/// Take off the arrowhead that comes after `at` others among those [`arrowheads`] counts in `n`,
+/// without those of hidden members and strokes. Returns what it draws, an empty outline at the end of a
+/// closed path or where an effect of its stroke, or of a member of `n` that holds it, changes where it
+/// is, or `None` when there is none; `at` is left less those passed. An arrowhead that draws nothing
+/// takes its place, so copies of a path whose stroke has arrowheads stay objects of their own. The stroke
+/// ends where it ended under the arrowhead when `short`, else it reaches the path's end.
+fn take_head(n: &mut Node, at: &mut usize, short: bool) -> Option<BezPath> {
+    if !n.visible || n.opacity <= 0.0 {
+        return None;
+    }
+    let kind = &n.kind;
+    let line = || match kind {
+        NodeKind::Path { path, .. } => path.to_bezpath(),
+        NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).flat_map(PathData::to_bezpath).collect(),
+        _ => BezPath::new(),
+    };
+    for item in &mut n.appearance.items {
+        let AppearanceItem::Stroke(s) = item else { continue };
+        if !s.visible || s.paint.is_none() || s.opacity <= 0.0 {
+            continue;
+        }
+        for start in [true, false] {
+            if (if start { &s.start_arrow } else { &s.end_arrow }).is_none() {
+                continue;
+            }
+            if *at > 0 {
+                *at -= 1;
+                continue;
+            }
+            let mut alone = s.clone();
+            *(if start { &mut alone.end_arrow } else { &mut alone.start_arrow }) = None;
+            let head = vectorcraft_doc::arrow::stroke_pieces(&line(), &alone).heads.into_iter().next();
+            // A stop is in units of the arrowhead's weight.
+            let stop = head.as_ref().filter(|_| short).map_or(0.0, |h| h.inset / s.arrow_weight(!start));
+            let empty = CustomArrowhead { name: String::new(), path: PathData::default(), stop: Some(stop) };
+            *(if start { &mut s.start_arrow } else { &mut s.end_arrow }) = Some(Arrowhead::Custom(Arc::new(empty)));
+            let placed = !vectorcraft_effects::has_geometry(&s.effects);
+            return Some(head.filter(|_| placed).map(|h| h.outline).unwrap_or_default());
+        }
+    }
+    if matches!(n.kind, NodeKind::Compound { .. }) {
+        return None;
+    }
+    n.children_mut().into_iter().flatten().find_map(|c| {
+        let placed = !vectorcraft_effects::has_geometry(&c.appearance.effects);
+        let outline = take_head(Arc::make_mut(c), at, short)?;
+        Some(if placed { outline } else { BezPath::new() })
+    })
 }
 
 /// Does the last copy that the Transform of `object`, an object of `doc`, makes show where an import
 /// compares the object with its drawn look ([`copied_alike`], which else keeps the look)? An object
 /// that paints nothing has no copy that must. It is drawn with its dash patterns as they are written,
 /// as the import draws it and as [`CopyChecks::after_written`] counts it, and what a hidden object
-/// holds shows as the import shows it ([`super::read::show_look_members`]). What geometry effects make
-/// to draw it is taken from `work`: `None` with less left than that.
+/// holds shows as the import shows it ([`super::read::show_look_members`]). The strokes of an object
+/// written live have no arrowheads, so whether those show isn't asked. What geometry effects make to
+/// draw it is taken from `work`: `None` with less left than that.
 pub fn last_copy_shows(object: &Node, doc: &Document, work: &mut EffectWork) -> Option<bool> {
     let mut live = object.clone();
     write_dashes(&mut live);
@@ -3382,7 +3667,7 @@ fn paints(n: &Node, depth: usize) -> bool {
 mod tests {
     use super::*;
     use vectorcraft_color::Color;
-    use vectorcraft_doc::{CharStyle, Dash, FillLayer, LineJoin, TextObject};
+    use vectorcraft_doc::{ArrowAlign, CharStyle, Dash, FillLayer, LineJoin, TextObject};
 
     #[test]
     fn comparison_document_uses_the_shared_raster_effects_resolution() {
@@ -3573,6 +3858,196 @@ mod tests {
         }
         let light = copying(1, None);
         assert!(!CopyChecks::default().take(&light, &light.appearance));
+        // An arrowhead is taken once, however many copies there are.
+        let headed = copying(3, Some(StrokeLayer { start_arrow: Some(Arrowhead::Triangle), ..headed(10) }));
+        for (heads, left) in [(2, Some(0)), (1, None)] {
+            let mut checks = CopyChecks { heads, ..CopyChecks::ALL };
+            assert_eq!(checks.take(&headed, &headed.appearance).then_some(checks.heads), left, "{heads}");
+        }
+    }
+
+    /// Each arrowhead is taken off by its number, start before end and member by member. Those of a
+    /// hidden member are counted, as a hidden look's object is drawn with its members shown, but not
+    /// taken off while it is hidden.
+    #[test]
+    fn each_arrowhead_is_taken_off_in_turn() {
+        let line = |start: bool, end: bool, visible: bool| {
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, 0.0));
+            bp.line_to((10.0, 0.0));
+            let [start_arrow, end_arrow] = [start, end].map(|head| head.then_some(Arrowhead::Triangle));
+            let stroke = StrokeLayer { start_arrow, end_arrow, arrow_align: ArrowAlign::Tip, ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+            let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+            let mut n = Node::path(NodeId(2), PathData::from_bezpath(&bp), appearance);
+            n.visible = visible;
+            Arc::new(n)
+        };
+        let group = Node::group(NodeId(1), vec![line(true, true, true), line(true, false, false), line(false, true, true)]);
+        assert_eq!(arrowheads(&group, &group.appearance), 4);
+        // For each member, whether its start and its end draw a head.
+        let drawn = |group: &Node| -> Vec<[bool; 2]> {
+            let strokes = group.children().into_iter().flatten().filter_map(|c| c.appearance.stroke());
+            strokes.map(|s| [&s.start_arrow, &s.end_arrow].map(|head| matches!(head, Some(Arrowhead::Triangle)))).collect()
+        };
+        for (at, left) in [
+            (0, [[false, true], [true, false], [false, true]]),
+            (1, [[true, false], [true, false], [false, true]]),
+            (2, [[true, true], [true, false], [false, false]]),
+        ] {
+            for short in [false, true] {
+                let mut bare = group.clone();
+                let outline = take_head(&mut bare, &mut { at }, short).unwrap();
+                // Its tip is on the end it is taken off.
+                let off = if at == 0 { outline.bounding_box().x0 } else { outline.bounding_box().x1 - 10.0 };
+                assert!(off.abs() < 1e-6, "{at} {short}: {outline:?}");
+                assert_eq!(drawn(&bare), left, "{at} {short}");
+            }
+        }
+        assert_eq!(take_head(&mut group.clone(), &mut 3, false), None, "three show");
+        // The end of the last member's stroke, whose head is 4 long: at the path's end or halfway along
+        // the head.
+        for (short, end) in [(false, 10.0), (true, 8.0)] {
+            let mut bare = group.clone();
+            take_head(&mut bare, &mut 2, short).unwrap();
+            let last = &bare.children().unwrap()[2];
+            let path = last.path_data().unwrap().to_bezpath();
+            let line = vectorcraft_doc::arrow::stroke_pieces(&path, last.appearance.stroke().unwrap()).line.bounding_box();
+            assert!(line.x0.abs() < 1e-6 && (line.x1 - end).abs() < 1e-6, "{short}: {line:?}");
+        }
+        // An effect that changes the outline of a member or of its stroke moves its arrowhead elsewhere.
+        let twist = Effect { id: "distort.twist".into(), params: serde_json::json!({"angle": 30.0}), visible: true };
+        for on_stroke in [false, true] {
+            let mut member = line(true, false, true).as_ref().clone();
+            if on_stroke {
+                member.appearance.items[0].effects_mut().push(twist.clone());
+            } else {
+                member.appearance.effects.push(twist.clone());
+            }
+            let mut twisted = Node::group(NodeId(1), vec![Arc::new(member), line(true, false, true)]);
+            assert_eq!(take_head(&mut twisted.clone(), &mut 0, true), Some(BezPath::new()), "{on_stroke}");
+            assert!(!take_head(&mut twisted, &mut 1, true).unwrap().elements().is_empty(), "{on_stroke}");
+        }
+    }
+
+    /// A copy drawn without its arrowhead is seen where the look's line ends where the arrowhead has it
+    /// end, however much longer than the arrowhead's area the line would be without it.
+    #[test]
+    fn a_copy_without_a_thin_arrowhead_on_a_shortened_line_is_not_alike() {
+        // An 8 pt line, 400 long, whose head is 64 long and 3.2 wide and has the line end at its back.
+        let line = |id: u64, y: f64, length: f64, head: bool| {
+            let mut shape = BezPath::new();
+            shape.move_to((0.0, 0.0));
+            shape.line_to((8.0, 0.2));
+            shape.line_to((8.0, -0.2));
+            shape.close_path();
+            let thin = CustomArrowhead::new("Thin".into(), PathData::from_bezpath(&shape)).with_stop(8.0);
+            let stroke = StrokeLayer {
+                end_arrow: head.then(|| Arrowhead::Custom(Arc::new(thin))),
+                arrow_align: ArrowAlign::Tip,
+                ..StrokeLayer::new(Paint::solid(Color::BLACK), 8.0)
+            };
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, y));
+            bp.line_to((length, y));
+            let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+            Node::path(NodeId(id), PathData::from_bezpath(&bp), appearance)
+        };
+        let mut live = line(1, 0.0, 400.0, true);
+        let params = serde_json::json!({"moveV": 50.0, "copies": 1});
+        live.appearance.effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[], ppi: 72.0 };
+        for (what, copy, alike) in [
+            ("with its head", line(2, 50.0, 400.0, true), true),
+            ("a shortened line", line(2, 50.0, 336.0, false), false),
+            ("a whole line", line(2, 50.0, 400.0, false), false),
+        ] {
+            let look = Node::group(NodeId(3), vec![Arc::new(copy), Arc::new(line(4, 0.0, 400.0, true))]);
+            assert_eq!(copied_alike(&live, &look, 1, None, NodeId(999), &shared, &mut Spent::default()), alike, "{what}");
+        }
+    }
+
+    /// An arrowhead is alike when each copy's is, whatever share of all their pixels one's is.
+    #[test]
+    fn an_arrowhead_is_alike_when_it_is_on_each_copy() {
+        // Columns of a 60 × 10 raster, in black at an alpha.
+        let raster = |columns: &[(std::ops::Range<usize>, u8)]| {
+            let mut pixels = vec![0; 60 * 10 * 4];
+            for (range, alpha) in columns {
+                (0..10).flat_map(|y| range.clone().map(move |x| (y * 60 + x) * 4 + 3)).for_each(|i| pixels[i] = *alpha);
+            }
+            Rendered { width: 60, height: 10, pixels }
+        };
+        // The original's and one copy's, of which two columns show.
+        let at = |x: f64, area: f64| (Rect::new(x, 0.0, x + 10.0, 10.0), area);
+        let places = [at(0.0, 100.0), at(40.0, 100.0)];
+        let (none, whole, part) = (raster(&[]), (0..10, 255), (40..42, 255));
+        let both = raster(&[whole.clone(), part.clone()]);
+        let alike = |drawn: &Rendered| head_alike(&both, drawn, &none, &places);
+        assert!(alike(&both));
+        assert!(!alike(&raster(std::slice::from_ref(&whole))), "missing on the copy");
+        assert!(!alike(&raster(std::slice::from_ref(&part))), "missing on the original");
+        assert!(alike(&raster(&[whole.clone(), part.clone(), (20..35, 255)])), "much drawn elsewhere");
+        // Faint on the copy: told from none only by a few levels.
+        let faint = raster(&[whole, (40..50, 20)]);
+        assert!(!head_alike(&faint, &faint, &none, &places));
+        // Covered by other art, with a sliver of it that shows through faintly.
+        let (cover, sliver) = (raster(&[(0..60, 255)]), raster(&[(0..40, 255), (40..42, 235), (42..60, 255)]));
+        assert!(head_alike(&cover, &cover, &sliver, &places));
+        assert!(!head_alike(&cover, &cover, &sliver, &[places[0], at(40.0, 10.0)]), "too small on the copy to tell from none");
+        assert!(!head_alike(&none, &both, &none, &places), "drawn by the look alone");
+        // Three close copies, each of them over at least half of the next: what one alone draws is a
+        // small part of the pixels in its place.
+        let close = [0.0, 4.0, 8.0].map(|x| at(x, 100.0));
+        let (all, without) = (raster(&[(0..18, 255)]), raster(&[(0..8, 255), (10..18, 255)]));
+        assert!(head_alike(&all, &all, &none, &close));
+        assert!(!head_alike(&all, &without, &none, &close));
+        // The original's and the second copy's in the same place, with the first copy's elsewhere.
+        let back = [at(0.0, 100.0), at(40.0, 100.0), at(0.0, 100.0)];
+        let (all, without) = (raster(&[(0..10, 255), (40..50, 255)]), raster(&[(0..8, 255), (40..50, 255)]));
+        assert!(head_alike(&all, &all, &none, &back));
+        assert!(!head_alike(&all, &without, &none, &back));
+        let small = [at(0.0, 100.0), at(40.0, 10.0), at(0.0, 100.0)];
+        assert!(head_alike(&all, &all, &none, &small), "a small one that shows in a place of its own");
+        assert!(head_alike(&all, &without, &none, &back[..2]), "a small part of one that is alone in its place");
+    }
+
+    /// A copy drawn without one of its arrowheads is seen whether the object's other heads are smaller
+    /// or larger, and a head that other art covers doesn't keep copies that draw alike from being alike.
+    #[test]
+    fn a_copy_without_one_of_its_arrowheads_is_not_alike() {
+        // A 4 pt line with a large head and a 2 pt one with a small head, and a box over the latter.
+        let line = |id: u64, x: f64, y: f64, width: f64, head: bool| {
+            let mut bp = BezPath::new();
+            bp.move_to((x, y));
+            bp.line_to((x + 400.0, y));
+            let stroke = StrokeLayer { end_arrow: head.then_some(Arrowhead::Triangle), ..StrokeLayer::new(Paint::solid(Color::BLACK), width) };
+            let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+            Arc::new(Node::path(NodeId(id), PathData::from_bezpath(&bp), appearance))
+        };
+        let mut live = Node::group(NodeId(1), vec![line(2, 0.0, 0.0, 4.0, true), line(3, 0.0, 20.0, 2.0, true)]);
+        let params = serde_json::json!({"moveV": 50.0, "copies": 1});
+        live.appearance =
+            Appearance { effects: vec![Effect { id: "distort.transform".into(), params, visible: true }], ..Appearance::default() }.into();
+        let look = |large: bool, small: bool| {
+            let copy = [line(4, 0.0, 50.0, 4.0, large), line(5, 0.0, 70.0, 2.0, small)];
+            Node::group(NodeId(6), copy.into_iter().chain([line(7, 0.0, 0.0, 4.0, true), line(8, 0.0, 20.0, 2.0, true)]).collect())
+        };
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[], ppi: 72.0 };
+        let alike = |live: &Node, look: &Node| copied_alike(live, look, 1, None, NodeId(999), &shared, &mut Spent::default());
+        for (large, small) in [(true, true), (true, false), (false, true)] {
+            assert_eq!(alike(&live, &look(large, small)), large && small, "large {large}, small {small}");
+        }
+        let cover = |id: u64, y: f64| {
+            let fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+            let appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() };
+            let square = craft_geom::shapes::rectangle(Rect::new(390.0, y - 10.0, 410.0, y + 10.0));
+            Arc::new(Node::path(NodeId(id), square, appearance))
+        };
+        let mut covered = look(true, true);
+        for (n, covers) in [(&mut live, vec![cover(9, 20.0)]), (&mut covered, vec![cover(10, 70.0), cover(11, 20.0)])] {
+            n.children_mut().unwrap().extend(covers);
+        }
+        assert!(alike(&live, &covered));
     }
 
     /// Dashes aligned to corners fit their whole pattern at least once between two corners, however
@@ -3833,6 +4308,88 @@ mod tests {
         assert_eq!(saved(all + fewer - 1).0, None);
     }
 
+    /// A path whose Transform scales, rotates or reflects its copy has its arrowhead compared where the
+    /// copy has it, as large as the copy's stroke has it. That of a member of a group is compared with
+    /// all that the group draws.
+    #[test]
+    fn an_arrowhead_is_compared_where_a_scaled_rotated_or_reflected_copy_has_it() {
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[], ppi: 72.0 };
+        let line = |id: u64, from: (f64, f64), to: (f64, f64), width: f64, head: bool| {
+            let mut bp = BezPath::new();
+            bp.move_to(from);
+            bp.line_to(to);
+            let stroke = StrokeLayer { end_arrow: head.then_some(Arrowhead::Triangle), ..StrokeLayer::new(Paint::solid(Color::BLACK), width) };
+            let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+            Node::path(NodeId(id), PathData::from_bezpath(&bp), appearance)
+        };
+        let transform = |params: serde_json::Value| Effect { id: "distort.transform".into(), params, visible: true };
+        let original = |id: u64| line(id, (0.0, 0.0), (400.0, 0.0), 4.0, true);
+        for (params, from, to, width) in [
+            (serde_json::json!({"moveV": 100.0, "scaleH": 80.0, "scaleV": 80.0, "copies": 1}), (40.0, 100.0), (360.0, 100.0), 4.0),
+            (serde_json::json!({"moveV": 100.0, "scaleH": 75.0, "scaleV": 75.0, "strokes": true, "copies": 1}), (50.0, 100.0), (350.0, 100.0), 3.0),
+            (serde_json::json!({"rotate": 90.0, "copies": 1}), (200.0, 200.0), (200.0, -200.0), 4.0),
+            (serde_json::json!({"moveV": 100.0, "reflectX": true, "copies": 1}), (400.0, 100.0), (0.0, 100.0), 4.0),
+        ] {
+            let mut live = original(1);
+            live.appearance.effects = vec![transform(params.clone())];
+            for head in [true, false] {
+                let look = Node::group(NodeId(2), vec![Arc::new(line(3, from, to, width, head)), Arc::new(original(4))]);
+                assert_eq!(copied_alike(&live, &look, 1, None, NodeId(999), &shared, &mut Spent::default()), head, "{params}");
+            }
+            let mut group = Node::group(NodeId(5), vec![Arc::new(original(6))]);
+            group.appearance.effects = vec![transform(params.clone())];
+            assert!(copied_alike(&group, &group, 1, None, NodeId(999), &shared, &mut Spent::default()), "{params}: a group");
+        }
+        // Another geometry effect: where the arrowheads are isn't known.
+        let mut twisted = original(1);
+        let twist = Effect { id: "distort.twist".into(), params: serde_json::json!({"angle": 0.0}), visible: true };
+        twisted.appearance.effects = vec![twist, transform(serde_json::json!({"reflectX": true, "copies": 1}))];
+        assert!(copied_alike(&twisted, &twisted, 1, None, NodeId(999), &shared, &mut Spent::default()));
+        // A small arrowhead that isn't seen, on a second stroke: at 0% opacity it draws nothing.
+        for (opacity, alike) in [(0.02, false), (0.0, true)] {
+            let mut two = original(1);
+            let AppearanceItem::Stroke(mut thin) = line(2, (0.0, 0.0), (1.0, 0.0), 0.5, true).appearance.items[0].clone() else { panic!("a stroke") };
+            thin.opacity = opacity;
+            two.appearance.items.push(AppearanceItem::Stroke(thin));
+            two.appearance.effects = vec![transform(serde_json::json!({"moveV": 100.0, "copies": 1}))];
+            assert_eq!(copied_alike(&two, &two, 1, None, NodeId(999), &shared, &mut Spent::default()), alike, "{opacity}");
+        }
+    }
+
+    /// The drawings that compare an arrowhead take from what is left for effects too.
+    #[test]
+    fn arrowheads_compared_take_from_the_budget() {
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[], ppi: 72.0 };
+        let line = |head: bool| {
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, 0.0));
+            bp.line_to((100.0, 0.0));
+            let stroke = StrokeLayer { end_arrow: head.then_some(Arrowhead::Triangle), ..StrokeLayer::new(Paint::solid(Color::BLACK), 4.0) };
+            let params = serde_json::json!({"moveV": 50.0, "copies": 1});
+            let effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
+            Node::path(
+                NodeId(1),
+                PathData::from_bezpath(&bp),
+                Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects, ..Appearance::default() },
+            )
+        };
+        let opened = |live: &Node, anchors: usize| {
+            let mut spent = Spent::with_work(EffectWork::new(anchors, 1_000_000));
+            let alike = copied_alike(live, live, 1, None, NodeId(999), &shared, &mut spent);
+            (alike, spent.work.anchors())
+        };
+        let takes = |live: &Node| {
+            let (alike, left) = opened(live, 1_000_000);
+            assert!(alike);
+            1_000_000 - left
+        };
+        let headed = line(true);
+        let needed = takes(&headed);
+        assert!(needed > takes(&line(false)));
+        assert_eq!(opened(&headed, needed), (true, 0));
+        assert!(!opened(&headed, needed - 1).0);
+    }
+
     /// The effects in the tiles that the objects compared paint with are taken from what is left for
     /// effects, those in the tiles of a tile's own patterns too, each pattern once for each object.
     #[test]
@@ -4058,6 +4615,29 @@ mod tests {
         assert_eq!(shown_bounds(&group, Some(&SymbolArt::new(&doc, None))), Some(small.intersect(all)));
     }
 
+    /// Without the art at 0% opacity, a symbol that shows it through an instance keeps its size in type.
+    #[test]
+    fn symbols_without_clear_art_keep_their_size_in_type() {
+        let mut clear = square_node(2, Some(1.0));
+        if let NodeKind::Path { path, .. } = &mut clear.kind {
+            *path = PathData::from_bezpath(&kurbo::Shape::to_path(&Rect::new(300.0, 10.0, 340.0, 50.0), 0.1));
+        }
+        clear.opacity = 0.0;
+        let inner = Node::group(NodeId(3), vec![Arc::new(square_node(1, Some(1.0))), Arc::new(clear)]);
+        let outer = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+        let mut doc = Document::new(400.0, 400.0);
+        for (name, art) in [("Inner", inner), ("Outer", outer)] {
+            doc.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let without = without_clear_art(&doc).unwrap();
+        let widths = |d: &Document| {
+            let placed = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+            let shown = placed.visual_bounds_with(&d.symbol_boxes()).unwrap();
+            [shown.width(), d.inline_art_bounds("Outer").unwrap().width()]
+        };
+        assert_eq!([widths(&doc), widths(&without)], [[330.0, 330.0], [40.0, 330.0]]);
+    }
+
     /// Type in a layer or a group at 0% opacity takes the place of its look, whose box isn't left out of
     /// the comparisons with the page: neither shows.
     #[test]
@@ -4132,6 +4712,31 @@ mod tests {
     fn look_and_text(doc: &mut Document) -> [Arc<Node>; 2] {
         let [look, text] = doc.layers[0].children().unwrap().as_slice() else { panic!("{:?}", doc.layers[0]) };
         [look.id, text.id].map(|id| doc.remove(id).unwrap())
+    }
+
+    /// Type that takes the place of its look and of the group of both takes the opacity mask of that group.
+    /// Where the type has a mask too, the group stays round it.
+    #[test]
+    fn type_with_aligned_dashes_takes_the_opacity_mask_of_its_group() {
+        for own_mask in [false, true] {
+            let (mut doc, mut warped) = dashed_type(false, true, Some(aligned(vec![6.0, 4.0])));
+            let [look, mut text] = look_and_text(&mut doc);
+            let art = Arc::new(square_node(doc.alloc_id().0, None));
+            let mask = masked_square(&mut doc, &art).extras().mask.clone();
+            if own_mask {
+                Arc::make_mut(&mut text).extras_mut().mask = mask.clone();
+            }
+            let (id, slot, layer) = (text.id, warped.dashed[0].slot, doc.layers[0].id);
+            let mut group = Node::group(doc.alloc_id(), vec![look, text]);
+            group.extras_mut().mask = mask;
+            let round = group.id;
+            doc.insert(Some(layer), 0, group).unwrap();
+            let grouped = HashMap::from([(slot, round)]);
+            let settled = warped.settle_dashed(&mut doc, &mut [], |_| Some(id), &grouped, &BTreeSet::new(), &mut vec![]);
+            assert_eq!((settled.live, settled.ungrouped), (vec![id], if own_mask { vec![] } else { vec![slot] }), "{own_mask}");
+            let [n] = doc.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", doc.layers[0]) };
+            assert_eq!((n.id, mask_of(n).id), (if own_mask { round } else { id }, art.id), "{own_mask}");
+        }
     }
 
     /// In mask art that two objects and art kept aside share, type takes the place of its look, and of the
@@ -4502,6 +5107,66 @@ mod tests {
         }
     }
 
+    /// The look that takes the place of an object in a mask takes the object's own opacity mask too where one
+    /// of its two pieces has none, and leaves it out where both have one.
+    #[test]
+    fn a_look_in_a_mask_takes_the_mask_that_its_pieces_do_not_all_have() {
+        // GUARDS: one masked piece in the look was enough for the object's mask to go.
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for (masked_pieces, takes) in [(1, true), (2, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (mut live, mut look) = square_and_look(&mut doc, 20.0);
+            let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+            let art = Arc::new(Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(page), white));
+            let mask = masked_square(&mut doc, &art).extras().mask.clone();
+            for piece in look.children_mut().unwrap().iter_mut().take(masked_pieces) {
+                Arc::make_mut(piece).extras_mut().mask = mask.clone();
+            }
+            live.extras_mut().mask = mask;
+            let id = live.id;
+            let mut warped = WarpedType { pages: vec![page], masked: BTreeMap::from([(id, look)]), ..Default::default() };
+            let object = masked_square(&mut doc, &Arc::new(live));
+            doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+            assert_eq!(warped.settle_masked(&mut doc, &mut []), 1, "{masked_pieces}");
+            let taken = mask_of(&doc.layers[0].children().unwrap()[0]);
+            assert_eq!((taken.id, taken.children().map(Vec::len)), (id, Some(2)), "{masked_pieces}");
+            assert_eq!(taken.extras().mask.as_ref().map(|m| m.art.id), takes.then_some(art.id), "{masked_pieces}");
+        }
+    }
+
+    /// The look that takes the place of warped type on a layer takes the type's opacity mask where a piece of
+    /// it has none or only an image's alpha channel, and leaves it out where all its pieces have one.
+    #[test]
+    fn a_look_takes_the_mask_of_warped_type_that_its_pieces_do_not_all_have() {
+        // GUARDS: a masked piece or an alpha channel in the look was enough for the type's mask to go.
+        for (what, masked_pieces, alpha, takes) in
+            [("one masked piece", 1, false, true), ("two masked pieces", 2, false, false), ("alpha channels", 2, true, true)]
+        {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(50.0, 50.0), "TILT", Default::default()))));
+            let mut appearance = Appearance::default();
+            appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: true });
+            text.appearance = appearance.into();
+            let slot = text.id;
+            let (_, mut look) = square_and_look(&mut doc, 20.0);
+            let [own, on_piece] = [(); 2].map(|()| Arc::new(square_node(doc.alloc_id().0, Some(1.0))));
+            let piece_mask = masked_square(&mut doc, &on_piece).extras().mask.clone();
+            text.extras_mut().mask = masked_square(&mut doc, &own).extras().mask.clone();
+            for piece in look.children_mut().unwrap().iter_mut().take(masked_pieces) {
+                Arc::make_mut(piece).extras_mut().mask = piece_mask.clone();
+            }
+            let pieces: Vec<NodeId> = look.children().unwrap().iter().map(|n| n.id).collect();
+            let mut warped = WarpedType::unchecked(vec![(slot, look)]);
+            warped.alpha_masked.extend(pieces.into_iter().filter(|_| alpha));
+            doc.insert(Some(doc.layers[0].id), 0, text).unwrap();
+            let settled = warped.settle_with(&mut doc, &mut [], |s| Some((s, s)), &BTreeSet::new(), &mut vec![]);
+            assert_eq!(settled, (1, 0), "{what}");
+            let taken = doc.node(slot).unwrap();
+            assert_eq!(taken.children().map(Vec::len), Some(2), "{what}");
+            assert_eq!(taken.extras().mask.as_ref().map(|m| m.art.id), takes.then_some(own.id), "{what}");
+        }
+    }
+
     /// Past the share of a page, an object that draws as its look keeps its appearance, and one that differs
     /// from it takes the look.
     #[test]
@@ -4553,7 +5218,7 @@ mod tests {
         warped.masked.extend([(art.id, inner_look), (outer.id, outer_look)]);
         let own = HashSet::from([art.id, outer.id]);
         let object = masked_square(&mut doc, &Arc::new(outer));
-        assert_eq!(compared_in_masks(&[Arc::new(object)], &warped.masked, false), own);
+        assert_eq!(compared_in_masks(&[Arc::new(object)], &warped.masked, false, &HashSet::new()), own);
     }
 
     /// Mask art that objects share can show both in an object that waits to be compared and outside it. An
@@ -4582,7 +5247,7 @@ mod tests {
             for (at, object) in [holder, other].into_iter().enumerate() {
                 doc.insert(Some(doc.layers[0].id), at, object).unwrap();
             }
-            assert_eq!(compared_in_masks(&doc.layers, &warped.masked, false), own, "{shows}");
+            assert_eq!(compared_in_masks(&doc.layers, &warped.masked, false, &HashSet::new()), own, "{shows}");
             warped.settle_masked(&mut doc, &mut []);
             assert_eq!(warped.spent.compared, own.len(), "{shows}");
         }

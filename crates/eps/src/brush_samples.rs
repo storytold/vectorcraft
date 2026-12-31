@@ -37,6 +37,12 @@ pub(crate) fn put(doc: &mut Document, node: Node) {
 
 /// The file `source` placed over the page of `doc`, drawn as `art`. `key` is its own among the tests.
 pub(crate) fn place(doc: &mut Document, source: Document, art: Vec<Node>, key: &str) {
+    let node = placed(doc, source, art, key);
+    put(doc, node);
+}
+
+/// The object that [`place`] puts in `doc`, which gets the file but not the object.
+pub(crate) fn placed(doc: &mut Document, source: Document, art: Vec<Node>, key: &str) -> Node {
     let placed = PlacedDocument {
         link: LinkInfo::new("brushes.vectorcraft"),
         key: key.into(),
@@ -51,6 +57,5 @@ pub(crate) fn place(doc: &mut Document, source: Document, art: Vec<Node>, key: &
     let art = Node::group(NodeId(0), art.into_iter().map(Arc::new).collect());
     prime(&placed, blob.bytes.clone(), (source, art, PAGE));
     doc.images.insert(placed.key.clone(), blob);
-    let node = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
-    put(doc, node);
+    Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
 }

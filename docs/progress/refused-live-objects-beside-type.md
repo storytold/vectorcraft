@@ -1,0 +1,1 @@
+Export: a blend, repeat or envelope that the object limit refuses stays in a group or layer with type and a Transform effect that only moves it, and draws without that effect, as on the canvas. It is still left out where the Transform effect makes copies. Tests: `crates/effects/src/bake/tests.rs`, `crates/effects/src/group/tests.rs`. Headline numbers unchanged.

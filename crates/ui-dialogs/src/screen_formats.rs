@@ -6,7 +6,8 @@
 //! `subfolders`, `subfolderBy` (scale|format), `__itemFolders` (removed by an iOS or Android press,
 //! set by a preset), `__settings` (the format whose Format Settings show, "" when closed),
 //! `__savePreset` (the name typed; absent when not saving), `exportPreset` (the preset applied
-//! last), `settings` (`{format id: {..}}`), `prefix`, `includeBleed`, `includeArtboardFill`.
+//! last), `settings` (`{format id: {..}}`), `prefix`, `includeBleed`, `includeArtboardFill`,
+//! `artboardSize` ([`artboard_size_check`]).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -17,6 +18,7 @@ use craft::egui::{Response, Ui};
 use craft::host::PickRequest;
 use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
+use craft::ui::choice::Checkbox;
 use craft::ui::contract::overlay::Trigger;
 use craft::ui::contract::{Bind, Entry, Props, Show as _, ShowContainer as _, TooltipSpec};
 use craft::ui::dialog::DrawnColors;
@@ -306,7 +308,7 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
                 .and_then(|p| p["settings"].as_object())
                 .cloned()
                 .unwrap_or_default();
-            for key in ["formats", "preset", "settings", "prefix", "folders", "subfolders", "includeBleed", "includeArtboardFill"] {
+            for key in ["formats", "preset", "settings", "prefix", "folders", "subfolders", "includeBleed", "includeArtboardFill", "artboardSize"] {
                 settings.remove(key);
             }
             settings.insert("formats".into(), fields.get("formats").cloned().unwrap_or(json!([])));
@@ -320,7 +322,7 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
                 }
             }
             settings.insert("folders".into(), json!(folders(fields)));
-            for key in ["includeBleed", "includeArtboardFill"] {
+            for key in ["includeBleed", "includeArtboardFill", "artboardSize"] {
                 settings.insert(key.into(), json!(flag(fields, key)));
             }
             app.run("document.exportPresets.save", json!({"name": name, "settings": settings})).map(|r| {
@@ -368,6 +370,8 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> R
         for (id, o) in given {
             match (all.get_mut(id).and_then(Value::as_object_mut), o.as_object()) {
                 (Some(mine), Some(o)) => fileio::dxf::merge_format_settings(id, mine, o),
+                // Null leaves the format's settings as they are.
+                _ if o.is_null() => {}
                 _ => _ = all.insert(id.clone(), o.clone()),
             }
         }
@@ -393,7 +397,7 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> R
         }
         fields.extend(naming);
     }
-    for key in ["includeBleed", "includeArtboardFill"] {
+    for key in ["includeBleed", "includeArtboardFill", "artboardSize"] {
         if let Some(b) = st[key].as_bool() {
             fields.insert(key.into(), json!(b));
         }
@@ -411,6 +415,17 @@ pub(crate) fn off_for<W: Props>(widget: W, off: Option<&'static str>) -> W {
         Some(why) => widget.enabled(false).tooltip(TooltipSpec::new(why).disabled_text(why)),
         None => widget,
     }
+}
+
+/// Use Artboard Size, the checkbox of the Asset Export panel and of Export for Screens' Assets and Layers tabs, `on`
+/// as the settings have it. Returns the new value when it is changed. With `off`, it is disabled and its tooltip gives
+/// that reason.
+pub fn artboard_size_check(ui: &mut Ui, on: bool, off: Option<&'static str>) -> Option<bool> {
+    let mut now = on;
+    let about = tl!("Each file has the size of the artboard the art is on, with the art in its place.");
+    let check = Checkbox::new(Bind::bound(&mut now)).label(tl!("Use Artboard Size")).tooltip(TooltipSpec::new(about));
+    off_for(check, off).show(ui);
+    (now != on).then_some(now)
 }
 
 /// Formats: the iOS and Android buttons (each sets the rows that platform uses), `menu` (the
@@ -626,11 +641,17 @@ pub(crate) fn settings(
         _ => png_options::raster_params(id, true, None),
     };
     let mut given = form::fields_of(&params, &mine);
+    let unread = form::unread_of(&params, &mine);
     if drawing {
         drawing_options::settle_dxf(&mut given);
         if drawing_options::needs_color_note(&given) {
             params = drawing_options::dxf_rows(true, true, true, dwg);
         }
+    }
+    // A value its row can't read shows blank and stays until the row or a drawing's preset is edited, for the export
+    // to refuse.
+    for key in unread.keys() {
+        given.set_mixed(key.as_str());
     }
     let formats: Vec<Entry<&'static str>> = settings_formats().map(|(f, label)| Entry::new(f, label)).collect();
     let pdf_presets: Vec<Entry<String>> =
@@ -690,6 +711,9 @@ pub(crate) fn settings(
                         *value = color.clone();
                     }
                 }
+                let is_edited = |key: &str| shown.edited.iter().any(|row| row == key);
+                let preset_picked = drawing && is_edited(drawing_options::DXF_PRESET);
+                next.extend(unread.iter().filter(|(key, _)| !preset_picked && !is_edited(key)).map(|(key, value)| (key.clone(), value.clone())));
                 changed = Some(next);
             }
             picking = shown.pick_color.map(|request| (id, request));

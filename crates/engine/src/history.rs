@@ -30,6 +30,8 @@ pub struct HistoryEntry {
     pub(crate) swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
     /// Identity stamps for SVG Source objects this step restores after Undo frees their numeric IDs.
     pub(crate) svg_source_targets: Vec<(NodeId, u64)>,
+    /// The Action Studio entries that made type this redo step brings back ([`vectorcraft_doc::ActionStudio::note_undone`]).
+    pub(crate) studio_makers: Vec<u64>,
     /// The document as it was. It keeps no lookup cache ([`Document::drop_lookup_cache`]): a
     /// table per step would add up, and undoing builds it again once.
     pub doc: Arc<Document>,
@@ -85,6 +87,14 @@ pub struct HistoryEntry {
 /// The [`crate::LastTransform::Matrix`] option that holds the `[dx, dy]` the selected ruler guides
 /// move by when it is not the matrix's own move (a nudge along a turned Constrain Angle).
 pub(crate) const GUIDE_STEP: &str = "guideStep";
+
+/// The [`crate::LastTransform::Matrix`] option that says a move took points of neighboring shapes along
+/// (an entry of its `with` has `select` false), so that Transform Again does too.
+pub(crate) const NEIGHBORS: &str = "neighbors";
+
+/// With [`NEIGHBORS`], the option that says those points were found in Outline view (`outline` in the entry), which
+/// shows points that clipping masks hide in the other views, so that Transform Again finds them in the same way.
+pub(crate) const NEIGHBORS_IN_OUTLINE: &str = "neighborsInOutline";
 
 /// What Object › Transform › Transform Again repeats ([`crate::DocState::last_transform`] and
 /// [`crate::DocState::last_perspective`]) on one side of an undo step. Steps with the same repeat
@@ -226,6 +236,7 @@ impl Clone for HistoryEntry {
             label: self.label.clone(),
             swatch_edits: self.swatch_edits.clone(),
             svg_source_targets: self.svg_source_targets.clone(),
+            studio_makers: self.studio_makers.clone(),
             doc: self.doc.clone(),
             selection: self.selection.clone(),
             bytes: self.bytes,
@@ -583,6 +594,7 @@ impl HistoryEntry {
             label,
             swatch_edits: vec![],
             svg_source_targets: vec![],
+            studio_makers: vec![],
             doc,
             selection,
             bytes,
@@ -662,6 +674,7 @@ impl HistoryEntry {
             label,
             swatch_edits: vec![],
             svg_source_targets: vec![],
+            studio_makers: vec![],
             doc,
             selection,
             bytes: costs.next_bytes,
@@ -700,6 +713,7 @@ impl HistoryEntry {
         let bytes = bytes
             + self.swatch_edits.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>()
             + self.svg_source_targets.capacity() * std::mem::size_of::<(NodeId, u64)>()
+            + self.studio_makers.capacity() * std::mem::size_of::<u64>()
             + self.swatch_edits.iter().map(|e| e.heap_bytes()).sum::<usize>();
         self.bytes = self.bytes.saturating_sub(self.metadata_bytes).saturating_add(bytes);
         self.next_bytes = self.next_bytes.saturating_sub(self.metadata_bytes).saturating_add(bytes);
@@ -1124,6 +1138,11 @@ impl History {
 
     fn steps(&self) -> impl Iterator<Item = &HistoryEntry> {
         self.undo.iter().chain(&self.redo).chain(self.set_aside.iter().flatten())
+    }
+
+    /// Returns the documents that Undo, Redo, and leaving symbol editing can put back.
+    pub(crate) fn documents(&self) -> impl Iterator<Item = &Arc<Document>> {
+        self.steps().map(|e| &e.doc).chain(self.symbol_edit_return.documents())
     }
 
     /// Puts back `saved`, the symbol editing return from before edits that were canceled, when the

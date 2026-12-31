@@ -1215,7 +1215,7 @@ fn text_and_multiline_text() {
     let t = text_of(single);
     assert_eq!(t.plain_text(), "Room ⌀20");
     let st = t.first_style();
-    assert!((st.size - 10.0).abs() < 1e-9, "a 7-unit cap height is 10 pt type: {}", st.size);
+    assert!((st.size * crate::cap_height(&st) - 7.0).abs() < 1e-9, "a 7-unit cap height is type with capitals 7 pt high: {}", st.size);
     assert_eq!(st.font_family, "DejaVuSans");
     // Turned a quarter counter-clockwise, its baseline starting at the insertion point.
     let origin = t.xf * Point::ZERO;
@@ -1231,6 +1231,19 @@ fn text_and_multiline_text() {
     assert!(o.distance(Point::new(100.0, h - 100.0 + 3.5)) < 1e-9, "{o:?}");
     let leading = m.first_style().leading.unwrap();
     assert!((leading - 3.5 * 5.0 / 3.0).abs() < 1e-9, "{leading}");
+}
+
+/// Text is set at the size at which the capitals of its font are as high as the drawing says,
+/// measured on the outline of a capital of the default font.
+#[test]
+fn text_is_set_with_capitals_as_high_as_the_drawing_says() {
+    let e = [(0, "TEXT"), (10, "10"), (20, "10"), (40, "7"), (1, "Gap")];
+    let doc = open(&entities(&e), &points()).document;
+    let [text] = &leaves(&doc)[..] else { panic!() };
+    let st = text_of(text).first_style();
+    assert_eq!(st.font_family, vectorcraft_doc::CharStyle::default().font_family);
+    let capitals = crate::tests::capital_height(&st);
+    assert!((capitals - 7.0).abs() < 0.07, "{capitals} at {} pt", st.size);
 }
 
 #[test]
@@ -1253,8 +1266,18 @@ fn multiline_text_wider_than_its_column_is_reported() {
 }
 
 #[test]
+fn a_caret_line_feed_keeps_mtext_paragraphs_separate() {
+    let e = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "3.5"), (1, "First^JSecond^J^JFourth")];
+    let r = open(&entities(&e), &points());
+    let nodes = leaves(&r.document);
+    let [node] = &nodes[..] else { panic!("expected a single text object") };
+    let NodeKind::Text(t) = &node.kind else { panic!("not text: {:?}", node.kind) };
+    assert_eq!(t.plain_text(), "First\nSecond\n\nFourth");
+}
+
+#[test]
 fn multiline_text_with_a_tab_is_measured_at_its_own_size() {
-    // At 5 pt (3.5 / 0.7), the 36 pt tab stop alone exceeds 30 units. At 10 pt scaled
+    // At about 5 pt (capitals 3.5 high), the 36 pt tab stop alone exceeds 30 units. At 10 pt scaled
     // back by half, the stop would be at 18 units and leave room for the b.
     let e = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "3.5"), (41, "30"), (1, "a^Ib")];
     let r = open(&entities(&e), &points());
@@ -1372,7 +1395,7 @@ fn fit_and_aligned_text_without_a_second_point_keep_their_size() {
         for (n, y) in leaves(&doc).iter().zip([10.0, 30.0]) {
             let t = text_of(n);
             let st = t.first_style();
-            assert!((st.size - 10.0).abs() < 1e-9 && st.h_scale == 100.0, "{} at {}%", st.size, st.h_scale);
+            assert!((st.size * crate::cap_height(&st) - 7.0).abs() < 1e-9 && st.h_scale == 100.0, "{} at {}%", st.size, st.h_scale);
             assert!((t.xf * Point::ZERO).distance(Point::new(10.0, top - y)) < 1e-9);
         }
     }
@@ -1402,9 +1425,9 @@ fn fit_and_aligned_text_scale_within_limits() {
     let doc = open(&entities(&e), &points()).document;
     let [fit, aligned] = &leaves(&doc)[..] else { panic!() };
     let st = text_of(fit).first_style();
-    assert!((st.size - 10.0).abs() < 1e-9 && (st.h_scale - 10_000.0).abs() < 1e-6, "{} at {}%", st.size, st.h_scale);
+    assert!((st.size * crate::cap_height(&st) - 7.0).abs() < 1e-9 && (st.h_scale - 10_000.0).abs() < 1e-6, "{} at {}%", st.size, st.h_scale);
     let st = text_of(aligned).first_style();
-    assert!((st.size - 0.1).abs() < 1e-9 && st.h_scale == 100.0, "{} at {}%", st.size, st.h_scale);
+    assert!((st.size * crate::cap_height(&st) - 0.07).abs() < 1e-9 && st.h_scale == 100.0, "{} at {}%", st.size, st.h_scale);
 }
 
 #[test]
@@ -1432,7 +1455,8 @@ fn fit_attributes_span_their_two_points() {
     let tag = leaves(&doc).into_iter().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap();
     let (a, b) = baseline_ends(text_of(&tag));
     assert!((a.x - 10.0).abs() < 1e-3 && (b.x - 90.0).abs() < 1e-3, "{a:?} to {b:?}");
-    assert_eq!(text_of(&tag).first_style().size, 10.0);
+    let st = text_of(&tag).first_style();
+    assert!((st.size * crate::cap_height(&st) - 7.0).abs() < 1e-9, "capitals 7 units high: {}", st.size);
 }
 
 /// A block "Door" (base point 5, 5) holding `block_art`, and `inserts`.
@@ -3243,6 +3267,52 @@ fn a_lone_segment_reads_back_from_the_line_the_export_writes() {
         assert_eq!(points.len(), 17, "{version:?}: one segment");
         let ends = [shift * points[0], shift * points[16]];
         assert!(ends[0].distance(Point::new(20.0, 30.0)) < 1e-6 && ends[1].distance(Point::new(120.0, 70.0)) < 1e-6, "{version:?}: {ends:?}");
+    }
+}
+
+/// Text in a font that is missing is set at the size its height is 0.7 of: the font that stands
+/// in for it, whose capitals are not 0.7 of its size high, is not measured, so the size does not
+/// depend on which font that is.
+#[test]
+fn text_in_a_missing_font_is_set_at_the_size_its_height_is_seven_tenths_of() {
+    let font = format!("{}.ttf", crate::tests::MISSING_FAMILY);
+    let tables = [(0, "TABLE"), (2, "STYLE"), (0, "STYLE"), (2, "Notes"), (3, font.as_str()), (0, "ENDTAB")];
+    let e = [(0, "TEXT"), (10, "10"), (20, "10"), (40, "7"), (1, "Gap"), (7, "Notes")];
+    let doc = open(&drawing(&[], &tables, &[], &e), &points()).document;
+    let [text] = &leaves(&doc)[..] else { panic!() };
+    let st = text_of(text).first_style();
+    assert_eq!(st.font_family, crate::tests::MISSING_FAMILY);
+    assert!((st.size * 0.7 - 7.0).abs() < 1e-9, "{}", st.size);
+    let capitals = crate::tests::capital_height(&st);
+    assert!((capitals - 7.0).abs() > 0.07, "the stand-in's capitals: {capitals} at {} pt", st.size);
+}
+
+/// Type comes back from a drawing the export wrote at the size it had: both measure the capitals
+/// of the font it is set in, and both take 0.7 for a font that gives no cap height and for one
+/// that is missing.
+#[test]
+fn type_keeps_its_size_through_export_and_import() {
+    use vectorcraft_text::test_fonts::{HEIGHTLESS_FAMILY, height_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(false).unwrap());
+    let default = vectorcraft_doc::CharStyle::default().font_family;
+    for family in [default.as_str(), HEIGHTLESS_FAMILY, crate::tests::MISSING_FAMILY] {
+        let mut doc = Document::new(200.0, 100.0);
+        let style = vectorcraft_doc::CharStyle { size: 20.0, font_family: family.into(), ..Default::default() };
+        let id = doc.alloc_id();
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Plan A", style))))).unwrap();
+        let opts = crate::DxfOptions {
+            preserve: crate::Preserve::Editability,
+            unit: Unit::Points,
+            region: doc.artboards[0].rect,
+            ..crate::DxfOptions::default()
+        };
+        let out = crate::export(&doc, &opts).unwrap();
+        let back = leaves(&open(&out.bytes, &points()).document);
+        let [text] = &back[..] else { panic!("{family}: {back:?}") };
+        let st = text_of(text).first_style();
+        assert_eq!(st.font_family, family);
+        assert!((st.size - 20.0).abs() < 1e-6, "{family}: {}", st.size);
     }
 }
 

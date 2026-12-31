@@ -173,9 +173,11 @@ fn caps_lock(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn transparency_grid(s: &mut Session, p: &Value) -> Result<Value> {
+    let default = s.prefs.transparency_grid_by_default;
     let st = s.doc_mut()?;
-    st.transparency_grid = switch_or(p, "on", !st.transparency_grid, "view.transparencyGrid")?;
-    Ok(json!({ "on": st.transparency_grid }))
+    let on = switch_or(p, "on", !st.transparency_grid_enabled(default), "view.transparencyGrid")?;
+    st.transparency_grid = Some(on);
+    Ok(json!({ "on": on }))
 }
 
 fn list_views(s: &mut Session, _: &Value) -> Result<Value> {
@@ -198,7 +200,7 @@ fn new_view(s: &mut Session, p: &Value) -> Result<Value> {
     if st.doc.views.len() >= SavedView::MAX {
         return Err(bad(C, format!("a document keeps at most {} views", SavedView::MAX)));
     }
-    let name = match str_param(p, "name").and_then(SavedView::clean_name) {
+    let name = match super::text_or_null(p, "name", C)?.and_then(SavedView::clean_name) {
         Some(n) => n,
         None => SavedView::default_name(&st.doc.views),
     };
@@ -221,9 +223,11 @@ fn has_views(s: &Session) -> std::result::Result<(), String> {
 
 fn edit_views(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "view.saved.edit";
-    let (edits, one) = match p.get("edits").and_then(Value::as_array) {
-        Some(list) => (list.as_slice(), false),
-        None if str_param(p, "name").is_some() => (std::slice::from_ref(p), true),
+    let named = super::text_or_null(p, "name", C)?.is_some();
+    let listed = if p.get("edits").is_none_or(Value::is_null) { None } else { super::list_param(p, "edits", C)? };
+    let (edits, one) = match listed {
+        Some(list) => (list, false),
+        None if named => (std::slice::from_ref(p), true),
         None => return list_views(s, p),
     };
     let before = s.doc()?.doc.views.clone();

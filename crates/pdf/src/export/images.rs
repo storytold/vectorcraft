@@ -10,6 +10,11 @@ use vectorcraft_doc::{ImageBlob, ImageObject, NodeExtras, OpacityMask};
 use crate::images::{CMYK_KEPT_NO_MEMORY, CMYK_SHOWN_NO_MEMORY, JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
 use crate::output::InkReading;
 
+/// The solid paint that colorizes the shown image, when its pixels take colorization.
+pub(super) fn image_colorize<'n>(n: &'n Node, blob: Option<&ImageBlob>) -> Option<&'n Paint> {
+    n.extras().colorize.as_deref().filter(|p| matches!(p, Paint::Solid { .. }) && blob.is_none_or(ImageBlob::takes_colorize))
+}
+
 /// The warning for an image whose spot plates don't decode, are larger than an image is written or
 /// are more than a DeviceN color space has inks for.
 const PLATES_IN_PROCESS: &str =
@@ -376,6 +381,18 @@ impl Exporter<'_> {
         self.has_spot_plates(blob) && blob.separated().is_none_or(|image| image.spots().any(inked))
     }
 
+    /// Whether the image can write its plates together in a DeviceN space, with a warning for
+    /// plates that are written in composite colors. PSD spot channels are written separately.
+    pub(super) fn separated_plate_eligibility(&self, blob: &ImageBlob) -> Result<bool, &'static str> {
+        if blob.is_psd_separated() || !self.has_spot_plates(blob) {
+            return Ok(false);
+        }
+        if self.out.standard == Standard::PdfA2b || crate::images::declares_icc(blob) {
+            return Err(PLATES_LEFT_OUT);
+        }
+        Ok(true)
+    }
+
     /// Image `blob` placed `size` points wide and high in a DeviceN space of its process inks and its
     /// spot inks, when it holds a spot plate ([`vectorcraft_doc::separated`]) that has ink and a
     /// spot swatch of its name; a plate without one prints as its process equivalent. `None` for
@@ -385,15 +402,16 @@ impl Exporter<'_> {
     /// a print job in sRGB ([`Self::plain_rgb`]), where every spot ink is. Also `None` for an image
     /// with the spot channels of a PSD, which [`Self::psd_plates`] writes, with its own warnings.
     fn separated_image(&mut self, blob: &vectorcraft_doc::ImageBlob, size: (f64, f64), interpolate: bool) -> Option<Image> {
-        if blob.is_psd_separated() || !self.has_spot_plates(blob) {
-            return None;
+        match self.separated_plate_eligibility(blob) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(warning) => {
+                // The plates are not decoded, so ones without ink warn too.
+                self.warn(warning);
+                return None;
+            }
         }
         let out = self.out.clone();
-        if self.out.standard == Standard::PdfA2b || crate::images::declares_icc(blob) {
-            // The plates are not decoded, so ones without ink warn too.
-            self.warn(PLATES_LEFT_OUT);
-            return None;
-        }
         let plates = blob.try_separated();
         self.lacks_inks |= plates.is_err() && self.draws_visibly();
         let Ok(Some(image)) = plates else {
@@ -560,6 +578,12 @@ impl Exporter<'_> {
         true
     }
 
+    /// Whether an image drawn now keeps RGB pixels that are all gray in RGB ([`crate::output::ColorOut::keeps_neutral_rgb`]).
+    /// In an opacity mask they are gray samples, whose brightness masks: black in four inks is not fully black.
+    pub(super) fn keeps_neutral_rgb(&self) -> bool {
+        self.out.keeps_neutral_rgb() && self.image_left_out.is_none()
+    }
+
     /// Image `im` placed `size` points wide and high, resampled and compressed as the Compression
     /// settings say ([`crate::images::recode`], [`crate::images::recode_cmyk`] for CMYK images);
     /// cached by key (and size when images are resampled). The image object's `extras` say how its
@@ -581,7 +605,9 @@ impl Exporter<'_> {
         let c = self.compression;
         let interpolate = !extras.pixelated && self.interpolate;
         let inks = self.ink_reading(extras);
-        let source = if self.image_left_out.is_some() && self.convert && self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk {
+        // A mask counts no conversions and keeps no neutral RGB, so its image is not the page's.
+        let mask_differs = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk || self.out.keeps_neutral_rgb();
+        let source = if self.image_left_out.is_some() && self.convert && mask_differs {
             ImageSource::OpacityMask(key.to_string())
         } else {
             ImageSource::Placed(key.to_string())
@@ -625,7 +651,7 @@ impl Exporter<'_> {
                     c,
                     interpolate,
                     out.pixels(),
-                    crate::images::ImageOutput { profiles, to_srgb, sixteen_bit: self.sixteen_bit },
+                    crate::images::ImageOutput { profiles, to_srgb, sixteen_bit: self.sixteen_bit, keeps_rgb: self.keeps_neutral_rgb() },
                 )
             };
             no_memory = r.no_memory;
@@ -877,7 +903,7 @@ impl Exporter<'_> {
     }
 
     /// Whether the Compression settings resample any kind of image.
-    fn downsampled(&self) -> bool {
+    pub(super) fn downsampled(&self) -> bool {
         let c = self.compression;
         [c.color.downsample, c.gray.downsample, c.mono.downsample].iter().any(|d| *d != crate::Downsample::None)
     }

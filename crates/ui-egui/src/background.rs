@@ -75,6 +75,12 @@ pub(crate) struct Lane {
 }
 
 impl Lane {
+    /// Unit tests: whether tasks pushed to `self` and to `other` wait for one another.
+    #[cfg(test)]
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     /// Queues `task`; when no job drains the lane, spawns one named `name`.
     pub(crate) fn push(&self, jobs: &dyn craft::host::Jobs, name: &'static str, task: Task) {
         self.queue(jobs, name, |queue| queue.push_back(task));

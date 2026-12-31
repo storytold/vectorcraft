@@ -290,6 +290,7 @@ pub(super) enum BitmapPasses {
 /// Each such group is told apart by the number of effects on that path, which falls from each group
 /// to the one nested in it.
 pub(super) fn image_owner(n: &Node) -> u64 {
+    // test-lint: allow member-id the objects with the id 0 share this id with or without a member
     match n.children().and_then(|c| c.first()).filter(|c| c.id == n.id) {
         Some(inside) => {
             let mut h = DefaultHasher::new();
@@ -1064,6 +1065,12 @@ pub(super) fn content_changing(fx: &&RasterFx) -> bool {
     matches!(fx, RasterFx::Feather { .. } | RasterFx::GaussianBlur { .. } | RasterFx::Pixel(_) | RasterFx::Rasterize(_))
 }
 
+/// Does one of `fx` read the bounds of what the content paints ([`super::entries::Content::bounds`]):
+/// Rasterize, whose image is made over them, or De-Interlace, whose picture ends at them?
+pub(super) fn reads_bounds(fx: &[RasterFx]) -> bool {
+    fx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_) | RasterFx::Pixel(PixelFx::DeInterlace { .. })))
+}
+
 /// Is the content drawn with hard edges for `chain` into a raster of pixels `px` wide (document
 /// units): does it go first through a Rasterize with anti-aliasing off whose pixels are no
 /// smaller? (Smaller ones show as the share of each raster pixel they cover, as smooth edges do.)
@@ -1090,7 +1097,7 @@ pub(super) fn reads_whole_color(fx: &RasterFx) -> bool {
 }
 
 /// Whether `fx` draws the art again from its tones instead of adjusting its colors: the Sketch
-/// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, Colored Pencil,
+/// filters except Water Paper, which keeps the art's colors, Neon Glow, Colored Pencil,
 /// which draws on gray paper, Glowing Edges and Smart Blur's Edge Only mode, which draw bright
 /// lines on black, and Cutout, which cuts one set of shapes by tone. On each ink plane alone they
 /// would take the ink the plane lacks for white and paint the finished picture once per plane, and
@@ -1109,6 +1116,7 @@ pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
             | PixelFx::HalftonePattern { .. }
             | PixelFx::NotePaper { .. }
             | PixelFx::Photocopy { .. }
+            | PixelFx::Plaster { .. }
             | PixelFx::Reticulation { .. }
             | PixelFx::Stamp { .. }
             | PixelFx::TornEdges { .. }
@@ -1688,10 +1696,23 @@ fn filter_region_up_to(reach: Rect, screen: (u16, u16), blur: f64, budget: f64, 
     Some((x0, y0, w as u16, h as u16, k))
 }
 
-/// Draw `image` with its top-left at (`x`, `y`) device pixels, `1 / k` device pixels a pixel.
-pub(super) fn draw_scaled(ctx: &mut RenderContext, image: std::sync::Arc<vello_cpu::Pixmap>, (x, y): (f64, f64), k: f64) {
+/// Draw `image` in the context of `r` as [`paint_scaled`] does, and count it.
+pub(super) fn draw_scaled(r: &mut Renderer, ctx: &mut RenderContext, image: std::sync::Arc<vello_cpu::Pixmap>, at: (f64, f64), k: f64) {
+    let rect = Rect::new(0.0, 0.0, f64::from(image.width()), f64::from(image.height()));
+    paint_scaled(ctx, image, at, k);
+    r.count_image(ctx, scaled_place(at, k), &rect);
+}
+
+/// Where an image drawn with its top-left at `at` device pixels, `1 / k` device pixels a pixel, has its
+/// pixels.
+fn scaled_place(at: (f64, f64), k: f64) -> Affine {
+    Affine::translate(at) * Affine::scale(1.0 / k)
+}
+
+/// Draw `image` with its top-left at `at` device pixels, `1 / k` device pixels a pixel.
+pub(super) fn paint_scaled(ctx: &mut RenderContext, image: std::sync::Arc<vello_cpu::Pixmap>, at: (f64, f64), k: f64) {
     let (w, h) = (image.width() as f64, image.height() as f64);
-    ctx.set_transform(Affine::translate((x, y)) * Affine::scale(1.0 / k));
+    ctx.set_transform(scaled_place(at, k));
     // On whole pixels at full size the cheapest sampler is exact.
     let quality = if k < 1.0 { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
     let sampler = peniko::ImageSampler { quality, ..Default::default() };
@@ -1704,18 +1725,19 @@ pub(super) fn draw_scaled(ctx: &mut RenderContext, image: std::sync::Arc<vello_c
 }
 
 /// Draw `image` with its pixels placed by `xf` (pixels to device pixels). On whole pixels at full
-/// size it is drawn as [`draw_scaled`] draws it.
-pub(super) fn draw_placed(ctx: &mut RenderContext, image: std::sync::Arc<vello_cpu::Pixmap>, xf: Affine) {
+/// size it is drawn as [`draw_scaled`] draws it. Both count it in the context of `r`.
+pub(super) fn draw_placed(r: &mut Renderer, ctx: &mut RenderContext, image: std::sync::Arc<vello_cpu::Pixmap>, xf: Affine) {
     let [a, b, c, d, e, f] = xf.as_coeffs();
     let near = |v: f64, to: f64| (v - to).abs() < 1e-6;
     if near(a, 1.0) && near(b, 0.0) && near(c, 0.0) && near(d, 1.0) && near(e, e.round()) && near(f, f.round()) {
-        return draw_scaled(ctx, image, (e.round(), f.round()), 1.0);
+        return draw_scaled(r, ctx, image, (e.round(), f.round()), 1.0);
     }
-    let (w, h) = (image.width() as f64, image.height() as f64);
+    let rect = Rect::new(0.0, 0.0, f64::from(image.width()), f64::from(image.height()));
     ctx.set_transform(xf);
     let sampler = peniko::ImageSampler { quality: peniko::ImageQuality::Medium, ..Default::default() };
     ctx.reset_paint_transform();
     ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(image), sampler });
-    ctx.fill_rect(&Rect::new(0.0, 0.0, w, h));
+    ctx.fill_rect(&rect);
     ctx.set_transform(Affine::IDENTITY);
+    r.count_image(ctx, xf, &rect);
 }

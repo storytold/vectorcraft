@@ -394,12 +394,12 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::panels::properties::QUICK_ACTIONS_ID, "Quick Actions", "dc-actions"),
     ("color", "Color", "palette"),
     ("colorGuide", "Color Guide", "dc-color-guide"),
-    ("swatches", "Swatches", "swatch-book"),
+    ("swatches", "Swatches", "dc-swatches-panel"),
     (crate::panels::swatch_strip::ID, "Swatch Strip", crate::panels::swatch_strip::ICON),
-    ("brushes", "Brushes", "paintbrush"),
+    ("brushes", "Brushes", "dc-paintbrush"),
     ("symbols", "Symbols", crate::panels::symbols::ICON),
-    ("patternOptions", "Pattern Options", "grid-3x3"),
-    (crate::panels::repeater::ID, "Repeater", "layout-grid"),
+    ("patternOptions", "Pattern Options", "dc-pattern-panel"),
+    (crate::panels::repeater::ID, "Repeater", "dc-repeater-panel"),
     ("stroke", "Stroke", "dc-stroke"),
     ("gradient", "Gradient", "dc-gradient"),
     ("transparency", "Transparency", "dc-transparency"),
@@ -411,43 +411,43 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("align", "Align", "dc-align"),
     ("pathfinder", "Pathfinder", "dc-pathfinder"),
     (crate::panels::blend::ID, "Blend", "dc-blend"),
-    ("character", "Character", "type"),
+    ("character", "Character", "dc-character-panel"),
     ("paragraph", "Paragraph", "pilcrow"),
     ("glyphs", "Glyphs", "dc-glyphs-panel"),
     #[cfg(not(target_arch = "wasm32"))]
-    (crate::panels::FONTS_ID, "Fonts", "type"),
-    ("charStyles", "Character Styles", "type"),
+    (crate::panels::FONTS_ID, "Fonts", "dc-fonts-panel"),
+    ("charStyles", "Character Styles", "dc-char-styles-panel"),
     ("openType", "OpenType", "dc-touch-type"),
     ("paraStyles", "Paragraph Styles", "pilcrow"),
-    ("tabs", "Tabs", "align-horizontal-justify-start"),
+    ("tabs", "Tabs", "dc-tabs-panel"),
     ("history", "History", "history"),
     ("actions", "Actions", "dc-actions"),
     (crate::panels::action_studio::ID, "Action Studio", "dc-action-studio"),
     ("info", "Info", "info"),
     ("docInfo", "Document Info", "dc-list-view"),
-    ("navigator", "Navigator", "map"),
-    ("separations", "Separations Preview", "printer"),
+    ("navigator", "Navigator", "dc-navigator"),
+    ("separations", "Separations Preview", "dc-separations"),
     ("imageTrace", "Image Trace", "image"),
     (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
-    ("magicWand", "Magic Wand", "wand-sparkles"),
+    ("magicWand", "Magic Wand", "dc-magic-wand"),
     (crate::panels::find_replace_art::ID, "Advanced Find & Replace Art", "dc-find-replace-art"),
     (crate::panels::mockup::ID, "Mockup", "image"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
-    (crate::panels::svg_interactivity::ID, "SVG Interactivity", "spline-pointer"),
-    (crate::panels::svg_source::ID, "SVG Source", "spline-pointer"),
+    (crate::panels::svg_interactivity::ID, "SVG Interactivity", "dc-svg-interactivity"),
+    (crate::panels::svg_source::ID, "SVG Source", "dc-svg-source"),
     ("colorThemes", "Color Themes", "sun"),
     (crate::panels::color_wheel::ID, "Color Wheel", "circle"),
     (crate::panels::links::ID, "Links", "link"),
     (crate::panels::preflight::ID, "Production Preflight", "dc-list-view"),
-    (crate::panels::asset_export::ID, "Asset Export", "share-2"),
+    (crate::panels::asset_export::ID, "Asset Export", "dc-asset-export-panel"),
     (crate::panels::css_properties::ID, "CSS Properties", "globe"),
     (crate::panels::three_d::ID, "3D and Materials", "dc-cube"),
-    (crate::panels::variables::ID, "Variables", "chart-column"),
-    (crate::panels::script_console::ID, "Script Console", "message-circle"),
+    (crate::panels::variables::ID, "Variables", "dc-variables-panel"),
+    (crate::panels::script_console::ID, "Script Console", "dc-script-console"),
     (crate::panels::learn::ID, "Learn", "graduation-cap"),
     (crate::panels::discover::ID, "VectorCraft Help…", "search"),
-    (crate::panels::retype::ID, "Retype", "type"),
+    (crate::panels::retype::ID, "Retype", "dc-retype"),
     (crate::addons::cleanup::ID, "Artwork Cleanup", "sparkles"),
     (crate::addons::color::ID, "Color Effects", "sun"),
     (crate::addons::packaging::ID, "Fold Lines", "scissors"),
@@ -455,7 +455,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::addons::pathtools::ID, "Anchor Inspector", "dc-anchor-smooth"),
     (crate::addons::pathtools::shape::ID, "Parametric Shape", "dc-parametric-shape"),
     (crate::addons::pathtools::parallel_offset::ID, "Parallel Offset", "dc-parallel-offset"),
-    (crate::addons::pen::ID, "Smart Pen", "spline-pointer"),
+    (crate::addons::pen::ID, "Smart Pen", "dc-smart-pen"),
     (crate::addons::units::ID, "Unit Converter", "ruler"),
 ];
 
@@ -623,6 +623,10 @@ pub struct UiState {
     /// Used until the shared window store has recorded the main window.
     #[serde(rename = "window", skip_serializing)]
     pub legacy_window: Option<LegacyWindow>,
+    /// No interface state was saved before this start, or the user had seen every entry before the window got a new
+    /// graphics context, so nothing in the app is news to the user ([`crate::whats_new::show`]). Never written, and false in a state read from a file.
+    #[serde(default, skip)]
+    pub(crate) first_start: bool,
     pub brightness: Brightness,
     /// The panel arrangement: docks, floating windows, closed panels and where each goes back. One
     /// `Arc` the dock area keeps across frames; writers change it through `Arc::make_mut`.
@@ -1444,6 +1448,9 @@ pub struct UiState {
     /// apart from `session.prefs` until the drag commits. Not saved.
     #[serde(skip)]
     pub(crate) isolation_dim_drag: Option<f64>,
+    /// The isolation bar was drawn since [`crate::chrome::drop_unshown_dim`] last ran. Not saved.
+    #[serde(skip)]
+    pub(crate) isolation_dim_shown: bool,
     /// Cached Parallel Offset panel preview paths, recomputed only when doc/selection/options change.
     #[serde(skip)]
     pub(crate) parallel_offset_preview: Option<crate::addons::pathtools::parallel_offset::PreviewCache>,
@@ -1829,7 +1836,7 @@ impl UiState {
         // `read_preferences` converted the file's older layouts already; this covers a state read
         // any other way. What it reports lost was dropped there.
         let _ = crate::layout_migration::migrate_ui(&mut self);
-        crate::panel_docking::reconcile(&mut self.dock_workspace);
+        crate::panel_docking::reconcile(&mut self);
         self.workspaces.sanitize();
         if split_circle_group.contains(&true) {
             crate::edit_toolbar::move_circle_strip(&mut self);
@@ -1887,6 +1894,7 @@ impl Default for UiState {
         Self {
             legacy_language: None,
             legacy_window: None,
+            first_start: true,
             brightness: Brightness::MediumDark,
             dock_workspace: std::sync::Arc::new(crate::panel_docking::default_workspace(&[])),
             float_rects: Default::default(),
@@ -2122,6 +2130,7 @@ impl Default for UiState {
             color_fields: Default::default(),
             parallel_offset_shown_pass: None,
             isolation_dim_drag: None,
+            isolation_dim_shown: false,
             parallel_offset_preview: None,
             path_length_panel: Default::default(),
             hidden_parts: BTreeSet::new(),

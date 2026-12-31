@@ -113,6 +113,17 @@ fn between_tints(a: &GradientStop, b: &GradientStop, ink: Color, curve: Midpoint
 /// The stops between `a` and `b` that show the mix `color`, given for each mix position (0..1), with
 /// the midpoint on `curve`. Empty when the mix is a straight line or no offset lies between the two.
 fn mix_stops(a: &GradientStop, b: &GradientStop, curve: MidpointCurve, color: impl Fn(f32) -> Color) -> Vec<GradientStop> {
+    mix_stops_within(a, b, curve, if curve.is_straight() { SPOT_MIX_DEPTH } else { PERCEPTUAL_DEPTH }, color)
+}
+
+/// [`mix_stops`], each half of the mix halved at most `most` times.
+pub(super) fn mix_stops_within(
+    a: &GradientStop,
+    b: &GradientStop,
+    curve: MidpointCurve,
+    most: u32,
+    color: impl Fn(f32) -> Color,
+) -> Vec<GradientStop> {
     // The mix is followed as it shows, in CMYK in its inks, which ink planes draw, and itself,
     // which the opacity takes.
     let at = |w: f32| {
@@ -121,7 +132,7 @@ fn mix_stops(a: &GradientStop, b: &GradientStop, curve: MidpointCurve, color: im
         let ([r, g, b], [cyan, magenta, yellow, black]) = (c.to_rgb(), process(&c).unwrap_or_default());
         [r, g, b, cyan, magenta, yellow, black, v]
     };
-    let mixes = curve_mixes(&at, if curve.is_straight() { SPOT_MIX_DEPTH } else { PERCEPTUAL_DEPTH });
+    let mixes = curve_mixes(&at, most);
     if let [half] = mixes[..] {
         let (start, middle, end) = (at(0.0), at(half), at(1.0));
         if (0..middle.len()).all(|i| ((start[i] + end[i]) / 2.0 - middle[i]).abs() <= PERCEPTUAL_TOLERANCE) {
@@ -222,7 +233,7 @@ fn mixes_from_sources(a: &GradientStop, b: &GradientStop) -> bool {
 }
 
 /// Does stop `s` print a tint of an ink with a [`GradientStop::tint_source`]?
-fn prints_source(s: &GradientStop) -> bool {
+pub(super) fn prints_source(s: &GradientStop) -> bool {
     s.tint_source().is_some() && !is_paper(&s.color)
 }
 

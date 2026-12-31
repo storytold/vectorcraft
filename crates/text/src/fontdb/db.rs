@@ -88,6 +88,7 @@ impl FontDb {
             #[cfg(test)]
             test_craft_fonts: None,
             outlines: Mutex::new(HashMap::new()),
+            kept_glyphs: Default::default(),
             images: Mutex::new(GlyphCache::default()),
             colours: Mutex::new(GlyphCache::default()),
             catalog: Arc::new(catalog),

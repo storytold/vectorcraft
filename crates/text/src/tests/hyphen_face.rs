@@ -132,3 +132,41 @@ fn a_soft_hyphen_without_room_for_its_hyphen_leaves_the_tracking_out_of_an_align
     let center = (line.x0 + line.x1 - line.trailing) * 0.5;
     assert!((center - width * 0.5).abs() < 1e-6, "the letters are centered at {center} in {width}");
 }
+
+/// A soft hyphen that draws no hyphen before the spaces a centered line wraps at, before a forced
+/// line break or at a paragraph's end is not the line's last character: the line is aligned without
+/// the tracking after the letter before it, as the line without the soft hyphen is.
+#[test]
+fn a_soft_hyphen_at_the_end_of_an_aligned_line_is_not_its_last_character() {
+    const FAMILY: &str = "Hyphen Sans";
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(limited_font(FAMILY, "HyphenTest-Regular", "internatolz -").expect("the test font builds")), 1);
+    let style = CharStyle { font_family: FAMILY.into(), size: 20.0, tracking: 25.0, ..CharStyle::default() };
+    let word = &layout(&db, &TextObject::point(Point::ZERO, "inter", style.clone())).lines[0];
+    // Room for "inter" and less than a letter more.
+    let width = word.x1 - word.x0 + 2.0;
+    let first = |text: &str| {
+        let mut t = TextObject::point(Point::ZERO, text, style.clone());
+        t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 300.0).to_path(0.1)) };
+        t.xf = Affine::IDENTITY;
+        t.para.hyphenate = false;
+        t.para.justify = Justify::Center;
+        t.para.composer = Composer::SingleLine;
+        let line = layout(&db, &t).lines[0].clone();
+        (line.end, line.x0, line.trailing)
+    };
+    for (hyphenated, plain) in [
+        ("inter\u{AD} national", "inter national"),
+        ("inter\u{AD}\u{AD} national", "inter national"),
+        ("inter\u{AD}\u{2028}national", "inter\u{2028}national"),
+        ("inter\u{AD}\nnational", "inter\nnational"),
+        ("inter\u{AD}", "inter"),
+    ] {
+        let ((end, x0, trailing), (plain_end, plain_x0, plain_trailing)) = (first(hyphenated), first(plain));
+        let soft = hyphenated.len() - plain.len();
+        assert_eq!(end, plain_end + soft, "{hyphenated:?}: the first line ends where the one without soft hyphens does");
+        // 25/1000 of a 20 pt em.
+        assert!((trailing - 0.5).abs() < 1e-9 && (plain_trailing - 0.5).abs() < 1e-9, "{hyphenated:?}: {trailing} and {plain_trailing}");
+        assert!((x0 - plain_x0).abs() < 1e-6, "{hyphenated:?}: {x0} against {plain_x0}");
+    }
+}

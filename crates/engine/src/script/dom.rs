@@ -61,8 +61,8 @@
 //!   in view-number order, and none without one. View objects keep their window's identity when
 //!   windows are renumbered. The screen mode is the app's:
 //!   setting it on one view sets it on every view. Its `zoom` is 1 at the window's displayed 100%;
-//!   the physical camera scale ranges from 0.0313 to 640 on a standard canvas and from 0.000001
-//!   to 100,000 on an infinite canvas. The allowed zoom ratios account for the window's display
+//!   the physical camera scale ranges from 0.0313 to 640 on a standard canvas, from 0.00313 to 640
+//!   on a Large Canvas and from 0.000001 to 100,000 on an infinite canvas. The allowed zoom ratios account for the window's display
 //!   density with Display Print Size at 100% Zoom enabled. `screenMode` reads
 //!   Presentation Mode as `ScreenMode.FULLSCREEN`. Changing a view runs no command, is not
 //!   undoable and stays when the run fails.
@@ -1096,8 +1096,8 @@ fn first_error<T>(
 /// Whether `e` ends the run, so that a script cannot catch it.
 fn ends_run(e: &HostError) -> bool {
     match e {
-        HostError::Abort(_) => true,
-        HostError::Marked { error, .. } => ends_run(error),
+        HostError::Abort(_) | HostError::Limit(_) => true,
+        HostError::Marked { error, .. } | HostError::Authored(error) => ends_run(error),
         _ => false,
     }
 }
@@ -1819,6 +1819,7 @@ fn hold_preset_bytes(h: &Host, replaced: u64, added: u64) -> std::result::Result
 fn held_bytes(d: &Data) -> u64 {
     let owned = match d {
         Data::String(s) => s.len() as u64,
+        Data::Units(units) => 2 * units.len() as u64,
         Data::Array(a) => a.iter().map(held_bytes).sum(),
         Data::Object(o) => o.iter().map(|(k, v)| (size_of::<String>() + k.len()) as u64 + held_bytes(v)).sum(),
         Data::Undefined | Data::Null | Data::Bool(_) | Data::Number(_) => 0,
@@ -2852,9 +2853,9 @@ fn selected_command(ids: &[NodeId], on: bool) -> (&'static str, Value) {
     if on { ("select.add", json!({"ids": ids, "whole": true})) } else { ("select.toggle", json!({"ids": ids})) }
 }
 
-/// Whether the object or layer `n` is an object slice.
+/// Whether the object or layer `n` is an object slice, or a group of one and its crop marks.
 fn is_sliced(n: &crate::doc::Node) -> bool {
-    n.extras().slice.is_some()
+    n.sliced().is_some()
 }
 
 /// The command and its params that make the object or layer `id` an object slice (`on`) or release
@@ -2869,16 +2870,22 @@ fn item_sliced(h: &Host, a: &[Data]) -> Answer {
 
 /// `sliced = true` makes the object an object slice, and `false` releases it. A change to an object
 /// that is hidden or locked, itself or by a layer or group it is in, or is on a locked artboard is
-/// refused.
+/// refused. Releasing a slice through its crop marks group checks the sliced object.
 fn item_set_sliced(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "sliced")?;
-    let (same, class) = with_doc(h, item.doc, |_, st| {
+    let (same, target, class) = with_doc(h, item.doc, |_, st| {
         let n = st.doc.node(item.id);
-        (n.is_some_and(|n| is_sliced(n) == on), n.and_then(typename).unwrap_or("page item"))
+        let sliced = n.and_then(crate::doc::Node::sliced);
+        let target = if on { n } else { sliced.or(n) };
+        (
+            n.is_some() && sliced.is_some() == on,
+            Item { id: target.map_or(item.id, |n| n.id), ..item },
+            target.and_then(typename).unwrap_or("page item"),
+        )
     });
     if !same {
-        text::refuse_protected(h, item, class)?;
+        text::refuse_protected(h, target, class)?;
         let (id, params) = slice_command(item.id, on);
         edit_item(h, item, id, &params)?;
     }
@@ -3208,7 +3215,7 @@ fn delete_items(h: &Host, doc: Doc, ids: &[NodeId]) -> Answer {
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.
-pub(super) const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
+pub(super) use crate::cmd::layer::ON_LOCKED_ARTBOARD;
 
 /// The error of `move` and `duplicate` given an object of another document.
 pub const CROSS_DOCUMENT: &str = "Cross-document placement is not available";

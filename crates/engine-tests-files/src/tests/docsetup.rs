@@ -517,6 +517,30 @@ fn ruby_before_a_typed_letter_does_not_grow_when_the_quote_becomes_an_apostrophe
     }
 }
 
+/// A letter typed over a selection in another look makes the quote before it an apostrophe in the
+/// quote's own look, and the letter takes the look of the selection. One undo step takes both back.
+#[test]
+fn a_letter_typed_over_another_look_makes_the_quote_before_it_an_apostrophe() {
+    let mut s = session();
+    s.execute("document.setup", &json!({"language": "French"})).unwrap();
+    let id = create_text(&mut s, "l›xz");
+    let (start, end) = ("l›".len(), "l›x".len());
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "start": start, "end": end, "size": 60})).unwrap();
+    let before = text(&s, id);
+    let size = before.runs[0].style.size;
+    assert_ne!(size, 60.0);
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": start, "end": end}));
+    s.tool_typed_text("e", v).unwrap();
+    s.keep_typing().unwrap();
+    let typed = text(&s, id);
+    let looks: Vec<(&str, f64)> = typed.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect();
+    assert_eq!(looks, [("l’", size), ("e", 60.0), ("z", size)]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(text(&s, id), before);
+}
+
 #[test]
 fn superscript_and_small_caps_use_and_follow_the_setup_sizes() {
     let mut s = session();

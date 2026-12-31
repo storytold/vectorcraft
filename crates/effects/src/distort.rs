@@ -5,7 +5,7 @@ use craft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, PathSeg, Point,
 use craft_pathops::addons::pathtools::insert_at;
 use serde_json::{Map, Value};
 use vectorcraft_doc::random_transform::share;
-pub(crate) use vectorcraft_doc::random_transform::{MAX_MOVE, MAX_SCALE, SCALE_SHARES_SWAPPED};
+pub(crate) use vectorcraft_doc::random_transform::{MAX_MOVE, MAX_SCALE, RANDOM_SETTLED, SCALE_SHARES_SWAPPED};
 use vectorcraft_doc::segment_length::{segment_length, segment_param, segment_point};
 use vectorcraft_doc::{Appearance, Effect};
 
@@ -204,7 +204,7 @@ pub fn transform_move(p: &Value) -> Option<(Vec2, usize)> {
     // Transform Patterns moves the patterns along; with Transform Objects off, Scale Strokes &
     // Effects still scales the strokes by the map the geometry doesn't take.
     let o = TransformOptions::of(p);
-    let plain = !flag(p, "random", false) && !o.patterns && (o.objects || !o.strokes);
+    let plain = !is_random(p) && !o.patterns && (o.objects || !o.strokes);
     (plain && [a, b, c, d] == [1.0, 0.0, 0.0, 1.0]).then_some((Vec2::new(x, y), copies))
 }
 
@@ -213,6 +213,12 @@ pub fn transform_translation(effect: &vectorcraft_doc::Effect) -> Option<(Vec2, 
     (effect.visible && effect.id == "distort.transform")
         .then(|| crate::merged_params(&effect.id, &effect.params))
         .and_then(|params| transform_move(&params))
+}
+
+/// Whether a visible Transform effect in `effects` moves the patterns of the paints it is on along
+/// (Transform Patterns).
+pub fn moves_patterns(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && e.id == "distort.transform" && TransformOptions::of(&e.params).patterns)
 }
 
 /// Returns the offsets of successive translation-only Transform effects, with the original first.
@@ -353,19 +359,33 @@ pub(crate) struct TransformOptions {
     /// Scale Strokes & Effects (default off): stroke weights and dashes, and the distances of the
     /// effects on the fills and strokes, scale by the map's mean scale (`√|det|`).
     pub strokes: bool,
+    /// Stack each copy above the previous one (`"stackOrder": "above"`, default `"below"`):
+    /// off keeps the original on top with copies below (#6316); on puts the original at the bottom
+    /// with each copy on top of the one before.
+    pub copies_above: bool,
 }
 
 impl TransformOptions {
     /// The options of a Transform effect with params `p`. Missing keys take their defaults, so
     /// effects saved before the options existed draw as they did.
     pub fn of(p: &Value) -> Self {
-        Self { objects: flag(p, "objects", true), patterns: flag(p, "patterns", false), strokes: flag(p, "strokes", false) }
+        Self {
+            objects: flag(p, "objects", true),
+            patterns: flag(p, "patterns", false),
+            strokes: flag(p, "strokes", false),
+            copies_above: matches!(p.get("stackOrder").and_then(Value::as_str), Some("above")),
+        }
     }
 
     /// Do they reach past the geometry (Transform Patterns or Scale Strokes & Effects)?
     pub fn reach_appearance(self) -> bool {
         self.patterns || self.strokes
     }
+}
+
+/// Does `p` (the unmerged parameters of a Transform effect) explicitly specify `stackOrder`?
+pub(crate) fn has_stack_order(p: &Value) -> bool {
+    matches!(p.get("stackOrder").and_then(Value::as_str), Some("below" | "above"))
 }
 
 /// The Transform effect's map and how many copies of what it is applied to it makes, for bounds
@@ -378,7 +398,7 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
     if !TransformOptions::of(p).objects {
         return (Affine::IDENTITY, 0);
     }
-    (transform_affine(b, p, seed), num(p, "copies", 0.0).clamp(0.0, 1000.0) as usize)
+    (transform_affine(b, p, seed), vectorcraft_doc::random_transform::copies(p))
 }
 
 /// The one transformation of the Transform effect with params `p` on an object of bounds `b`
@@ -404,6 +424,84 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
         * Affine::rotate(-(num(p, "rotate", 0.0) * share(4)).to_radians())
         * Affine::scale_non_uniform(scale("scaleH", h) * reflect("reflectX"), scale("scaleV", v) * reflect("reflectY"))
         * Affine::translate(-o)
+}
+
+/// The places where the visible Transform effects of `n` draw it: the map that takes `n` to each, and
+/// what its strokes scale by there. A Transform with copies draws the original where it is and maps
+/// each copy once more than the one before; a later Transform does so with all that those before it
+/// draw, about the box round all of it, so there are as many places as the effects' copies multiply to.
+/// `None` when that is more than `most`, when another geometry effect of `n` shows, or when `n` isn't a
+/// path or compound path and an effect does more than move it.
+pub fn transform_places(n: &vectorcraft_doc::Node, most: usize) -> Option<Vec<(Affine, f64)>> {
+    let path = crate::reshape::leaf_geometry(n).map(|(path, _)| path);
+    let effects = &n.appearance.effects;
+    let mut places = vec![(Affine::IDENTITY, 1.0)];
+    for e in effects.iter().filter(|e| e.visible && crate::is_geometry(&e.id)) {
+        if e.id != "distort.transform" {
+            return None;
+        }
+        // The box round all that the effects so far draw, moved by `back`.
+        let drawn = |back: Affine| match &path {
+            Some(path) => places.iter().filter_map(|(at, _)| path.transformed(back * *at).bounds()).reduce(|a, b| a.union(b)),
+            // Where the reference point is makes no difference to a move.
+            None => Some(Rect::ZERO),
+        };
+        let bounds = drawn(Affine::IDENTITY)?;
+        let mut p = crate::raster::geometry_params(effects, e, None, n.id.0);
+        pin_reference(&e.id, &mut p, n.id.0, drawn);
+        let options = TransformOptions::of(&p);
+        let (map, copies) = transform_map(bounds, &p, n.id.0);
+        if places.len().saturating_mul(copies.saturating_add(1)) > most {
+            return None;
+        }
+        let mut steps = vec![];
+        if copies == 0 {
+            steps.push((map, crate::geometry::stroke_scale(transform_affine(bounds, &p, n.id.0), options)));
+        } else {
+            let mut at = Affine::IDENTITY;
+            steps.push((at, 1.0));
+            for _ in 0..copies {
+                at *= map;
+                steps.push((at, crate::geometry::stroke_scale(at, options)));
+            }
+        }
+        if path.is_none() && !steps.iter().all(|(map, scale)| map.with_translation(Vec2::ZERO) == Affine::IDENTITY && *scale == 1.0) {
+            return None;
+        }
+        let mut next = Vec::with_capacity(steps.len().saturating_mul(places.len()));
+        for (step, by) in steps {
+            next.extend(places.iter().map(|(at, scale)| (step * *at, scale * by)));
+        }
+        places = next;
+    }
+    Some(places)
+}
+
+/// The map of the Transform effect at `at` of `effects`, worked out from the art as the effect leaves
+/// it: `measure` gives the bounds of that art moved by a map. Its reference point lies on the bounds of
+/// the art before the effect. `None` when the effect moves at random, when its reference point is of
+/// art that a placement turned ([`REFERENCE_MAP`]), when it flattens the art, and without art.
+pub fn transform_from_result(effects: &[Effect], at: usize, measure: impl FnOnce(Affine) -> Option<Rect>) -> Option<Affine> {
+    let e = effects.get(at).filter(|e| e.id == "distort.transform")?;
+    let p = crate::raster::geometry_params(effects, e, None, 0);
+    if is_random(&p) || p.get(REFERENCE_MAP).is_some() {
+        return None;
+    }
+    let turn = transform_affine(Rect::ZERO, &p, 0).with_translation(Vec2::ZERO);
+    if vectorcraft_doc::node::flattens(turn) {
+        return None;
+    }
+    // The art before the effect, moved: the reference point of these bounds is where `turn` takes from
+    // the effect's own reference point with the effect's move added.
+    let bounds = measure(turn.inverse())?;
+    let map = transform_affine(bounds, &p, 0);
+    if pinned_reference(&p).is_some() {
+        return Some(map).filter(Affine::is_finite);
+    }
+    let point = craft_geom::reference_point(crate::raster::reference_box(bounds, &p, 0, Affine::IDENTITY), reference(&p));
+    let moved = map * point - point;
+    let own = turn * point - moved;
+    Some(transform_affine(bounds + (own - point), &p, 0)).filter(Affine::is_finite)
 }
 
 /// How much the visible Transform effects in a list can grow an object, each by its largest copy.
@@ -440,7 +538,7 @@ pub fn transform_growth(effects: &[vectorcraft_doc::Effect], seed: Option<u64>) 
         };
         // Each copy applies the map once more to the last, and the object stays. The copies stop before
         // one grows more than `most` times.
-        let copies = if options.objects { num(&p, "copies", 0.0).clamp(0.0, 1000.0) as i32 } else { 0 };
+        let copies = vectorcraft_doc::random_transform::copies(&p) as i32;
         let grown = |by: f64, most: f64| if copies > 0 { by.max(1.0).powi(copies).min(most) } else { by };
         // With Transform Objects off, a map that flattens leaves the strokes as they are.
         let scaled = options.strokes && (options.objects || strokes > 0.0);
@@ -458,6 +556,36 @@ pub fn transform_growth(effects: &[vectorcraft_doc::Effect], seed: Option<u64>) 
 /// The parameter of a Transform effect in placed art that holds the linear map `[a, b, c, d]` its
 /// move goes through once Random has taken its shares ([`crate::placed`]).
 pub(crate) const MOVE_MAP: &str = "moveMap";
+
+/// Prepares the stored params `cur` of effect `id` for the values `new`: a Transform effect that
+/// gets another value has values of its own, no longer the ones Random took, so
+/// [`RANDOM_SETTLED`] goes, also from `new`. It stays with the values that the effect has already,
+/// the defaults that `cur` leaves out included.
+pub fn edit_settled(id: &str, cur: &mut Map<String, Value>, new: &mut Map<String, Value>) {
+    if id != "distort.transform" {
+        return;
+    }
+    let was = crate::merged_params(id, &Value::Object(cur.clone()));
+    if new.iter().any(|(key, v)| key != RANDOM_SETTLED && !was.get(key).is_some_and(|was| same_value(was, v))) {
+        cur.remove(RANDOM_SETTLED);
+        new.remove(RANDOM_SETTLED);
+    }
+}
+
+/// Whether effect values `a` and `b` are the same, their numbers compared as an effect reads them:
+/// 1 is 1.0, in the four numbers of a placement's map too.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b)),
+        _ => a == b || a.as_f64().is_some_and(|a| b.as_f64() == Some(a)),
+    }
+}
+
+/// Whether the Transform effect with params `p` moves at random, or did when its values were
+/// settled ([`RANDOM_SETTLED`]).
+pub(crate) fn is_random(p: &Value) -> bool {
+    flag(p, "random", false) || flag(p, RANDOM_SETTLED, false)
+}
 
 /// The move of the Transform effect with params `p`, within the largest it takes, before its
 /// [`MOVE_MAP`].

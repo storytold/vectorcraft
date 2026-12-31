@@ -2188,6 +2188,32 @@ fn a_turned_character_keeps_the_rise_of_the_pair_before_it() {
     }
 }
 
+/// The underline and strikethrough of a run stand off the baseline by the font's metrics and the
+/// Baseline Shift, also when the font raises the glyph that the run starts with, upright or turned.
+#[test]
+fn bars_stay_on_the_baseline_under_a_raised_first_glyph() {
+    use crate::test_fonts::{RAISED_PAIR_FAMILY, raised_pair_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(raised_pair_font().unwrap());
+    let st = CharStyle { font_family: RAISED_PAIR_FAMILY.into(), ..style(100.0) };
+    for (shift, rotation) in [(0.0, 0.0), (7.0, 0.0), (0.0, 90.0), (7.0, 90.0)] {
+        let mut t = point("AV", CharStyle { baseline_shift: shift, ..st.clone() });
+        edit::style_range(&mut t.runs, 1, 2, |s| (s.underline, s.strikethrough, s.rotation) = (true, true, rotation));
+        let l = layout(&db, &t);
+        let g = l.glyphs.iter().find(|g| g.byte == 1).unwrap();
+        let baseline = l.lines[0].baseline - shift;
+        let drawn = (g.xf * g.unturned).translation().y;
+        assert!((drawn - baseline + 5.0).abs() < 1e-6, "the font raises the V by 5 pt at {rotation} degrees: {drawn}");
+        let face = db.face_by_id(g.font_id).unwrap();
+        let tops: Vec<f64> = decorations(&l, &db, &t).iter().map(|(_, bar)| bar.bounding_box().y0).collect();
+        let expected = [face.underline.0, face.strikeout.0].map(|offset| baseline - offset * 100.0 / face.units_per_em());
+        assert_eq!(tops.len(), 2);
+        for (top, want) in tops.iter().zip(expected) {
+            assert!((top - want).abs() < 1e-6, "shift {shift}, rotation {rotation}: {top}, want {want}");
+        }
+    }
+}
+
 /// A character whose glyph depends on the next one (`calt`) keeps that glyph when it turns.
 #[test]
 fn a_turned_character_keeps_its_contextual_glyph() {

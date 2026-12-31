@@ -30,6 +30,7 @@ use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::style::StyleCx;
 use egui::{Color32, Rect, Ui};
 use serde_json::{Value, json};
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_doc::{ActionStudio, Document, LiveEntry, LiveNode, Lock};
 
 use crate::VectorcraftApp;
@@ -379,6 +380,7 @@ fn color_value_of(command: &str, params: &serde_json::Value, doc: &Document) -> 
         return swatch_color(doc, name, tint);
     }
     let color = match params.get("color")? {
+        serde_json::Value::String(s) if hex_with_alpha(s) => return None,
         serde_json::Value::String(s) => vectorcraft_color::Color::from_hex(s)?,
         serde_json::Value::Array(items) if items.len() == 3 => {
             let mut channel = [0.0f32; 3];
@@ -712,7 +714,7 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
                 },
                 FooterAction::new(IconId::new("lock"), tl!("Lock Selected Entries")).enabled(!selected.is_empty()),
                 if group_count > 0 {
-                    FooterAction::new(IconId::new("ungroup"), tl!("Ungroup Selected")).enabled(can_group)
+                    FooterAction::new(IconId::new("dc-ungroup"), tl!("Ungroup Selected")).enabled(can_group)
                 } else {
                     FooterAction::new(IconId::new("link"), tl!("Group Selected")).enabled(can_group)
                 },
@@ -1081,21 +1083,18 @@ fn move_commands(live: &ActionStudio, rows: &[Row], mv: &craft::ui::contract::Re
     };
     // Anchor on the first non-dragged item at or after `base_index` in the target level so
     // moving multiple rows keeps their order in every direction (up, down, in, or out).
-    let anchor: Option<u64> = match target_parent {
-        None => live.nodes.iter().map(LiveNode::id).filter(|id| !mv.keys.contains(id)).nth(base_index),
-        Some(group_id) => live.find_group(group_id).and_then(|g| g.children.iter().map(|e| e.id).filter(|id| !mv.keys.contains(id)).nth(base_index)),
-    };
+    let anchors = anchors_from(live, &mv.keys, target_parent, base_index);
     let mut sim = live.clone();
     let mut out = Vec::with_capacity(mv.keys.len());
     for &key in &mv.keys {
         let index = match target_parent {
             None => {
                 let len = sim.nodes.iter().filter(|n| n.id() != key).count();
-                anchor.and_then(|a| sim.nodes.iter().filter(|n| n.id() != key).position(|n| n.id() == a)).unwrap_or(len)
+                anchors.iter().find_map(|a| sim.nodes.iter().filter(|n| n.id() != key).position(|n| n.id() == *a)).unwrap_or(len)
             }
             Some(group_id) => sim.find_group(group_id).map_or(0, |g| {
                 let len = g.children.iter().filter(|e| e.id != key).count();
-                anchor.and_then(|a| g.children.iter().filter(|e| e.id != key).position(|e| e.id == a)).unwrap_or(len)
+                anchors.iter().find_map(|a| g.children.iter().filter(|e| e.id != key).position(|e| e.id == *a)).unwrap_or(len)
             }),
         };
         if sim.move_to(key, target_parent, index) {
@@ -1103,6 +1102,22 @@ fn move_commands(live: &ActionStudio, rows: &[Row], mv: &craft::ui::contract::Re
         }
     }
     out
+}
+
+/// The items a drop can go in front of, nearest first: those from `base_index` on that stay. A
+/// group that loses its entries to the drag can go away, so its entries and the next items follow it.
+fn anchors_from(live: &ActionStudio, dragged: &[u64], parent: Option<u64>, base_index: usize) -> Vec<u64> {
+    let stays = |id: &u64| !dragged.contains(id);
+    match parent.map(|id| live.find_group(id)) {
+        None => {
+            let with_entries = |node: &LiveNode| match node {
+                LiveNode::Entry(e) => vec![e.id],
+                LiveNode::Group(g) => std::iter::once(g.id).chain(g.children.iter().map(|e| e.id)).collect(),
+            };
+            live.nodes.iter().filter(|n| stays(&n.id())).skip(base_index).flat_map(with_entries).filter(stays).collect()
+        }
+        Some(group) => group.map_or_else(Vec::new, |g| g.children.iter().map(|e| e.id).filter(stays).skip(base_index).collect()),
+    }
 }
 
 /// The child index in group `parent` that a drop at `mv.to` (a display position in the order
@@ -1182,15 +1197,9 @@ fn ordered_selection(rows: &[Row], selection: &Selection<u64>) -> Vec<u64> {
     out
 }
 
-/// Whether entry `id` or its containing group has a full lock.
+/// Whether entry `id` has a full lock. In a locked group, an entry unlocked on its own has none.
 fn entry_is_full_locked(live: &ActionStudio, id: u64) -> bool {
-    live.nodes.iter().any(|node| match node {
-        LiveNode::Entry(e) if e.id == id => e.lock == Lock::Full,
-        LiveNode::Group(g) if g.children.iter().any(|e| e.id == id) => {
-            g.lock == Lock::Full || g.children.iter().any(|e| e.id == id && e.lock == Lock::Full)
-        }
-        _ => false,
-    })
+    live.find_entry(id).is_some_and(|e| e.lock == Lock::Full)
 }
 
 /// Play an entry or a group from the panel, which shows an error in the status bar.
@@ -1555,7 +1564,9 @@ pub(crate) fn advance_playback(app: &mut VectorcraftApp, ctx: &egui::Context, no
     }
     let id = playing.entries[playing.next];
     playing.next += 1;
-    if let Err(e) = app.run("actionStudio.play", json!({ "id": id })) {
+    // An entry can write a file at its recorded path: a name that an open dialog holds stays noted as free.
+    let played = vectorcraft_engine::cmd::fileio::NewNames::apart(|| app.run("actionStudio.play", json!({ "id": id })));
+    if let Err(e) = played {
         app.status(e);
         queue_played(app, playing.next - 1);
         return;
@@ -2416,6 +2427,8 @@ mod tests {
         let st = app.session.active().unwrap();
         let params = &st.action_studio.find_entry(fill_id).unwrap().params;
         assert_eq!(color_value_of("paint.setFill", params, &st.doc), Some(ink));
+        // The command refuses a hex color with an alpha part, so the entry shows none.
+        assert_eq!(color_value_of("paint.setFill", &json!({ "color": "#ff000080" }), &st.doc), None);
     }
 
     #[test]
@@ -2502,6 +2515,30 @@ mod tests {
         assert_eq!(updated["params"]["frequency"].as_f64(), Some(27.0), "entry params updated in place: {updated}");
     }
 
+    /// Effect Settings… of a recorded Convert to Shape has no Apply to Fills and Strokes box, also with a path selected,
+    /// and OK keeps the entry's `onArt`.
+    #[test]
+    fn effect_settings_keeps_the_entrys_on_art() {
+        let effect = "convertToShape.ellipse";
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        let drawn = run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }))["id"].as_u64().unwrap();
+        run(&mut app, "effect.apply", json!({ "ids": [drawn], "effect": effect, "params": { "onArt": false } }));
+        let entry_id = entry_ids(&app, "effect.apply")[0];
+        let stored = |app: &VectorcraftApp| app.session.active().unwrap().action_studio.find_entry(entry_id).unwrap().params.clone();
+        let recorded = stored(&app);
+        crate::dialogs::effect::open_for_action_studio(&mut app, entry_id, effect, recorded).unwrap();
+        let open = app.effect_dialogs.effect.as_ref().unwrap();
+        assert_eq!(open.cx.on_art, None);
+        let (ctx, dialog_id) = (app.ui_ctx.clone().unwrap(), open.id);
+        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog_id, "extraW", json!(27.0))).unwrap();
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog_id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let updated = stored(&app);
+        assert_eq!((updated["params"]["extraW"].as_f64(), &updated["params"]["onArt"]), (Some(27.0), &json!(false)), "{updated}");
+    }
+
     #[test]
     fn vector_halftone_command_reopens_and_updates_in_place() {
         use craft::ui::patterns::form_dialogs::HostedParamDialog;
@@ -2526,6 +2563,150 @@ mod tests {
         assert_eq!(entries(&app), count_before, "updating Vector Halftone records no new entry");
         let updated = app.session.active().unwrap().action_studio.find_entry(entry_id).unwrap().params.clone();
         assert_eq!(updated["frequency"].as_f64(), Some(25.0), "entry params updated in place: {updated}");
+    }
+
+    /// Sets `field` in the open Effect Settings dialog `dialog` and presses OK; the entry's params after it.
+    fn confirm_with(app: &mut VectorcraftApp, dialog: craft::ui::dialog::DialogId, entry: u64, field: &str, value: Value) -> Value {
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, field, value)).unwrap();
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog));
+        crate::dialogs::host::pump(app, &ctx);
+        app.session.active().unwrap().action_studio.find_entry(entry).unwrap().params.clone()
+    }
+
+    /// Sets `field` in the open Effect Settings dialog `dialog` and shows its preview for one frame; the previewed params.
+    fn previewed_with(app: &mut VectorcraftApp, dialog: craft::ui::dialog::DialogId, field: &str, value: Value) -> Value {
+        let ctx = app.ui_ctx.clone().unwrap();
+        let show = |app: &mut VectorcraftApp, on: bool| {
+            app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "preview", json!(on))).unwrap();
+            crate::dialogs::host::pump(app, &ctx);
+        };
+        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, field, value)).unwrap();
+        show(app, true);
+        let previewed = app.session.active().unwrap().interaction.as_ref().unwrap().preview.clone().unwrap().1;
+        show(app, false);
+        previewed
+    }
+
+    #[test]
+    fn effect_settings_keeps_a_recorded_color_until_it_is_edited() {
+        let cmyk = serde_json::to_value(Color::cmyk(0.1, 0.9, 0.2, 0.0)).unwrap();
+        for color in [json!("#ff000080"), cmyk, json!([1.0, 0.0, 0.0])] {
+            let effect = "stylize.dropShadow";
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+            run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+            run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+            run(&mut app, "effect.apply", json!({ "effect": effect, "params": { "color": color, "blur": 3.0 } }));
+            let entry = entry_ids(&app, "effect.apply")[0];
+            let open = |app: &mut VectorcraftApp| {
+                let recorded = app.session.active().unwrap().action_studio.find_entry(entry).unwrap().params.clone();
+                crate::dialogs::effect::open_for_action_studio(app, entry, effect, recorded).unwrap();
+                app.effect_dialogs.effect.as_ref().unwrap().id
+            };
+            let dialog = open(&mut app);
+            let previewed = previewed_with(&mut app, dialog, "blur", json!(8.0));
+            assert_eq!(previewed["params"]["color"], color, "the preview draws the recorded color");
+            let updated = confirm_with(&mut app, dialog, entry, "blur", json!(9.0));
+            assert_eq!(updated["params"]["blur"].as_f64(), Some(9.0));
+            assert_eq!(updated["params"]["color"], color, "an edit of Blur keeps the recorded color");
+
+            let dialog = open(&mut app);
+            let previewed = previewed_with(&mut app, dialog, "color", json!([0.0, 0.0, 1.0]));
+            assert_eq!(previewed["params"]["color"], "#0000ff", "the preview draws an edited color");
+            let updated = confirm_with(&mut app, dialog, entry, "color", json!([0.0, 1.0, 0.0]));
+            assert_eq!(updated["params"]["color"], "#00ff00", "an edited color replaces {color}");
+        }
+    }
+
+    /// The preview and OK of a recorded Transform send the stacking order that the entry gives, the default one included,
+    /// and none for an entry without one.
+    #[test]
+    fn effect_settings_previews_the_recorded_stacking_order() {
+        for order in [None, Some("below"), Some("above")] {
+            let effect = "distort.transform";
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+            run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+            run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+            let mut params = json!({ "copies": 2, "moveH": 10 });
+            if let Some(order) = order {
+                params["stackOrder"] = json!(order);
+            }
+            run(&mut app, "effect.apply", json!({ "effect": effect, "params": params }));
+            let entry = entry_ids(&app, "effect.apply")[0];
+            let recorded = app.session.active().unwrap().action_studio.find_entry(entry).unwrap().params.clone();
+            crate::dialogs::effect::open_for_action_studio(&mut app, entry, effect, recorded).unwrap();
+            let dialog = app.effect_dialogs.effect.as_ref().unwrap().id;
+            let previewed = previewed_with(&mut app, dialog, "copies", json!(3));
+            assert_eq!(previewed["params"].get("stackOrder").and_then(Value::as_str), order, "the preview");
+            let updated = confirm_with(&mut app, dialog, entry, "copies", json!(4));
+            assert_eq!(updated["params"].get("stackOrder").and_then(Value::as_str), order, "the entry");
+        }
+    }
+
+    /// A drawing with a recorded `object.vectorHalftone` entry of `params`, and a rectangle selected for its preview.
+    fn recorded_halftone(params: Value) -> (VectorcraftApp, u64) {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "object.vectorHalftone", params);
+        run(&mut app, "shape.rectangle", json!({ "x": 100, "y": 100, "width": 60, "height": 60 }));
+        let entry = entry_ids(&app, "object.vectorHalftone")[0];
+        (app, entry)
+    }
+
+    /// Opens Effect Settings of the halftone entry `entry` on its params; the dialog.
+    fn open_halftone(app: &mut VectorcraftApp, entry: u64) -> craft::ui::dialog::DialogId {
+        let recorded = app.session.active().unwrap().action_studio.find_entry(entry).unwrap().params.clone();
+        crate::dialogs::halftone::open_for_action_studio(app, entry, recorded).unwrap();
+        app.effect_dialogs.halftone.as_ref().unwrap().id
+    }
+
+    #[test]
+    fn vector_halftone_settings_apply_a_picked_style_and_keep_recorded_overrides() {
+        let (mut app, entry) = recorded_halftone(json!({ "frequency": 15.0, "style": "GRID", "shape": "line", "angle": 30.0 }));
+        let dialog = open_halftone(&mut app, entry);
+        let previewed = previewed_with(&mut app, dialog, "frequency", json!(24.0));
+        assert_eq!((&previewed["shape"], previewed["angle"].as_f64()), (&json!("line"), Some(30.0)), "the preview draws the recorded dots");
+        let updated = confirm_with(&mut app, dialog, entry, "frequency", json!(25.0));
+        assert_eq!((&updated["shape"], updated["angle"].as_f64()), (&json!("line"), Some(30.0)));
+
+        let dialog = open_halftone(&mut app, entry);
+        let previewed = previewed_with(&mut app, dialog, "style", json!("custom"));
+        assert_eq!(previewed["shape"], "line");
+        assert_eq!(previewed["angle"].as_f64(), Some(30.0));
+        let updated = confirm_with(&mut app, dialog, entry, "angle", json!(10.0));
+        assert_eq!(updated["style"], "custom");
+        assert_eq!(updated["shape"], "line");
+        assert_eq!(updated["angle"].as_f64(), Some(10.0));
+
+        let dialog = open_halftone(&mut app, entry);
+        let previewed = previewed_with(&mut app, dialog, "style", json!("gridDots"));
+        assert_eq!(previewed["style"], "gridDots");
+        assert_eq!((previewed.get("shape"), previewed.get("angle")), (None, None), "the preview applies the picked style's shape and angle");
+        let updated = confirm_with(&mut app, dialog, entry, "style", json!("gridDots"));
+        assert_eq!(updated["style"], "gridDots");
+        assert_eq!((updated.get("shape"), updated.get("angle")), (None, None), "a picked style applies its own shape and angle");
+    }
+
+    #[test]
+    fn vector_halftone_settings_keep_a_recorded_color_until_it_is_edited() {
+        let color = json!({ "c": 10, "m": 90, "y": 20, "k": 0 });
+        let (mut app, entry) = recorded_halftone(json!({ "frequency": 15.0, "color": color }));
+        let dialog = open_halftone(&mut app, entry);
+        let previewed = previewed_with(&mut app, dialog, "frequency", json!(24.0));
+        assert_eq!(previewed["color"], color, "the preview draws the recorded color");
+        let updated = confirm_with(&mut app, dialog, entry, "frequency", json!(25.0));
+        assert_eq!(updated["frequency"].as_f64(), Some(25.0));
+        assert_eq!(updated["color"], color, "an edit of Frequency keeps the recorded color");
+
+        let dialog = open_halftone(&mut app, entry);
+        let previewed = previewed_with(&mut app, dialog, "color", json!([0.0, 0.0, 1.0]));
+        assert_eq!(previewed["color"], "#0000ff", "the preview draws an edited color");
+        let updated = confirm_with(&mut app, dialog, entry, "color", json!([0.0, 1.0, 0.0]));
+        assert_eq!(updated["color"], "#00ff00", "an edited color replaces the recorded one");
     }
 
     #[test]
@@ -3001,6 +3182,33 @@ mod tests {
             sim.move_to(p["id"].as_u64().unwrap(), p["parent"].as_u64(), p["index"].as_u64().unwrap() as usize);
         }
         assert_eq!(sim.nodes.iter().map(LiveNode::id).collect::<Vec<_>>(), [c, d, a, b]);
+    }
+
+    #[test]
+    fn dragging_every_entry_of_a_locked_group_lands_them_together() {
+        let mut live = recording_live();
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| live.record(name.into(), name.into(), json!({})).unwrap());
+        let group = live.group_onto(b, a).unwrap();
+        live.set_lock(group, Lock::Full);
+        live.set_locks(&[a, b], Lock::None).unwrap();
+        let rows = flatten(&live, &Document::new(200.0, 200.0), None);
+        // The list is (ab)cd; `to` counts the rows that stay: the group's header, c and d.
+        let both = vec![a, b];
+        let drags = [
+            (both.clone(), 0, [a, b, c, d]),
+            (both.clone(), 1, [a, b, c, d]),
+            (both.clone(), 2, [c, a, b, d]),
+            (both, 3, [c, d, a, b]),
+            (vec![a, b, d], 0, [a, b, d, c]),
+        ];
+        for (keys, to, left) in drags {
+            let mv = craft::ui::contract::ReorderMove { key: a, keys, to, copy: false, parent: None };
+            let mut sim = live.clone();
+            for (_, p) in move_commands(&live, &rows, &mv) {
+                assert!(sim.move_to(p["id"].as_u64().unwrap(), p["parent"].as_u64(), p["index"].as_u64().unwrap() as usize));
+            }
+            assert_eq!(sim.nodes.iter().map(LiveNode::id).collect::<Vec<_>>(), left, "{:?} dropped at {to}", mv.keys);
+        }
     }
 
     #[test]

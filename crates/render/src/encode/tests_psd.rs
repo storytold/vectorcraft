@@ -1533,6 +1533,46 @@ fn a_fill_that_an_object_does_not_paint_blends_nothing() {
     assert_eq!(lost(&image, &outlined), ["Shading"], "an image with Outline Object on its fill");
 }
 
+/// With Don't Fill Open Paths, the Multiply fill of a group with an Offset Path effect blends when a
+/// Pathfinder effect of a nested group makes a closed area of open paths, or a member is closed, and
+/// not when the Offset Path effect is what closes the member.
+#[test]
+fn a_group_fill_of_closed_paths_blends_over_what_a_nested_pathfinder_effect_closes() {
+    use craft_geom::{PathData, Point, SubPath};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect};
+    let gray = || Appearance::basic(Paint::solid(Color::rgb8(200, 200, 200)), Paint::None, 0.0);
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let corner = |b: &mut DocBuilder, x: f64, closed: bool| {
+        let points = [Point::new(x, 10.0), Point::new(x + 20.0, 10.0), Point::new(x + 20.0, 30.0)];
+        Node::path(b.alloc(), PathData::new(vec![SubPath::polyline(&points, closed)]), gray())
+    };
+    let lost = |member: &dyn Fn(&mut DocBuilder) -> Node| {
+        let mut doc = shaded(|b| {
+            let (member, open) = (member(b), corner(b, 12.0, false));
+            let mut group = Node::group(b.alloc(), vec![Arc::new(member), Arc::new(open)]);
+            group.appearance = gray().into();
+            group.appearance.items.retain(AppearanceItem::is_fill);
+            group.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+            group.appearance.effects.push(effect("path.offsetPath", serde_json::json!({"offset": 1})));
+            let clip = b.rect_node(Rect::new(0.0, 0.0, 40.0, 60.0), Color::rgb8(255, 255, 255));
+            let plain = grey(b, "Plain");
+            b.group(vec![clip, plain, group], true);
+        });
+        doc.setup.dont_fill_open_paths = true;
+        export_lost(&doc, PsdOptions::default()).1
+    };
+    let joined = |b: &mut DocBuilder| {
+        let paths = vec![Arc::new(corner(b, 10.0, false)), Arc::new(corner(b, 14.0, false))];
+        let mut group = Node::group(b.alloc(), paths);
+        group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        group
+    };
+    assert_eq!(lost(&joined), ["Shading"], "open paths that Add joins");
+    assert_eq!(lost(&|b| corner(b, 10.0, true)), ["Shading"], "a closed path");
+    assert!(lost(&|b| corner(b, 10.0, false)).is_empty(), "an open path that Offset Path closes");
+}
+
 /// An inline graphic in Multiply past the end of its type's frame isn't drawn: no blending is
 /// lost, and point type in its layer stays editable. The same type in a taller frame draws it.
 #[test]

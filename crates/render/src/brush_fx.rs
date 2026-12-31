@@ -153,7 +153,7 @@ impl Default for BrushCache {
             plugins: false,
             placed: false,
             definitions: Default::default(),
-            entries: FrameCache::new(lru::BRUSH_BUDGET, 512),
+            entries: FrameCache::new(lru::made_budget(lru::BRUSH_BUDGET), 512),
             bounds: FrameCache::new(lru::BRUSH_BOUNDS_BUDGET, 0),
             #[cfg(test)]
             made: 0,
@@ -387,6 +387,12 @@ thread_local! {
 /// uses ([`leaves_points_out`]).
 pub(crate) fn without_points<T>(measure: impl FnOnce() -> T) -> T {
     leaving_out(&POINTS_LEFT_OUT, true, measure)
+}
+
+/// What `measure` returns with the room for points in [`pad`], also when [`without_points`] measures: for
+/// the box that drawing culls by.
+pub(crate) fn with_points<T>(measure: impl FnOnce() -> T) -> T {
+    leaving_out(&POINTS_LEFT_OUT, false, measure)
 }
 
 /// Is [`without_points`] measuring?

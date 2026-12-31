@@ -3,13 +3,16 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use vectorcraft_doc::pattern::uses_pattern;
+use vectorcraft_engine_base::params::is_reading_saved_step;
 
 use super::analysis::{draws_image, reach};
 use super::apply::hidden_keys_draw;
+use super::clear_art::draws_nothing;
 use super::presets::{FlattenerPreset, saved_preset};
+use super::spots::SpotPlates;
 use super::{
-    BTreeSet, Color, ColorMode, Deserialize, Document, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Value, effects, json,
-    str_param,
+    BTreeSet, Color, ColorMode, Deserialize, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Value,
+    effects, json,
 };
 
 /// The images whose see-through pixels a file without transparency writes over white
@@ -48,7 +51,18 @@ impl OverWhite {
         }
     }
 
-    fn look_at(&mut self, key: &str, blob: &ImageBlob) {
+    /// Whether the image of `key` was looked at.
+    pub(super) fn looked_at(&self, key: &str) -> bool {
+        self.checked.contains(key)
+    }
+
+    /// The same file, with no image looked at yet.
+    pub(super) fn unlooked(&self) -> Self {
+        Self { masks_clear: self.masks_clear, ..Self::default() }
+    }
+
+    /// Looks at the image `blob` of `key`.
+    pub(super) fn look_at(&mut self, key: &str, blob: &ImageBlob) {
         self.checked.insert(key.to_owned());
         let whitened = if self.masks_clear { ImageBlob::has_partial_transparency } else { ImageBlob::has_transparency };
         if blob.mime != "image/jpeg" && whitened(blob) {
@@ -141,6 +155,12 @@ pub struct FlattenOptions {
     /// alone. Not a preset option.
     #[serde(skip)]
     pub process_mixes: bool,
+    /// Flattening for a file that is printed or exported with [`Self::preserve_overprints`]: in a CMYK
+    /// document, art that overprints leaves the ink of the art it flattens with where it has none of
+    /// that ink, as [`vectorcraft_doc::overprint`] shows it. Off for Object › Flatten Transparency,
+    /// which keeps the look of the canvas. Not a preset option.
+    #[serde(skip)]
+    pub prints_overprints: bool,
     /// The output discards the overprints that [`Self::preserve_overprints`] would keep, which is
     /// off then: art in spot inks stays in them all the same. Not a preset option.
     #[serde(skip)]
@@ -170,6 +190,15 @@ pub struct FlattenOptions {
     /// process). Not a preset option.
     #[serde(skip)]
     pub converted_spots: BTreeSet<String>,
+    /// In output that prints a plate for each spot ink of the document but [`Self::converted_spots`]
+    /// (separations), so that art in Registration prints on every one of them: the inks that the
+    /// job's settings give no plate. Not a preset option.
+    #[serde(skip)]
+    pub unprinted_plates: Option<BTreeSet<String>>,
+    /// The spot plates of such output, which the flattener finds in the document and the files placed
+    /// in it.
+    #[serde(skip)]
+    pub spot_plates: SpotPlates,
     /// The clip groups that hold the art of clipping layers for this flattening. What flattens with
     /// one stays in its layer, as with a clipping layer. Not a preset option.
     #[serde(skip)]
@@ -248,18 +277,28 @@ impl FlattenOptions {
             converts_profiled_images: false,
             downsamples_images: None,
             process_mixes: false,
+            prints_overprints: false,
             discards_overprints: false,
             converts_spots: false,
             keeps_colorize: false,
             overprinting_colorize: HashMap::new(),
             converts_process: false,
             converted_spots: BTreeSet::new(),
+            unprinted_plates: None,
+            spot_plates: SpotPlates::default(),
             clip_layer_groups: vec![],
             target_clip_layers: vec![],
             in_layers: false,
             whole_effects: false,
             plate: false,
         }
+    }
+
+    /// Discard White Overprint for the overprints that art of `d` flattens with
+    /// ([`Self::prints_overprints`]); `None` where they are not composited.
+    pub(super) fn composited_overprints(&self, d: &Document) -> Option<DiscardWhite> {
+        (self.prints_overprints && self.preserve_overprints && !self.plate && !self.process_mixes && d.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+            .then(|| DiscardWhite::printing(d, |ink| !self.converted_spots.contains(ink)))
     }
 
     /// The built-in presets, finest first.
@@ -291,15 +330,23 @@ impl FlattenOptions {
     }
 
     /// The options `p` asks for: `preset` (built-in or one of `saved`; default medium) adjusted by
-    /// the option keys given at the top level or in `options`.
+    /// the option keys given at the top level or in `options`. A `preset` that is not a string and
+    /// `options` that are neither an object nor null are errors, except in a saved step, where they read
+    /// as left out.
     pub fn from_params_with(p: &Value, saved: &[FlattenerPreset]) -> std::result::Result<Self, String> {
-        let base = match str_param(p, "preset") {
-            Some(name) => Self::find_preset(name, saved)
+        let base = match p.get("preset") {
+            Some(Value::String(name)) => Self::find_preset(name, saved)
                 .ok_or_else(|| format!("unknown preset `{name}` (high, medium, low or a saved one: see flattener.presets.list)"))?,
-            None => Self::default(),
+            Some(_) if !is_reading_saved_step() => return Err("`preset` must be a string".into()),
+            _ => Self::default(),
+        };
+        let options = match p.get("options") {
+            Some(Value::Object(options)) => Some(options),
+            Some(v) if !v.is_null() && !is_reading_saved_step() => return Err("`options` must be an object".into()),
+            _ => None,
         };
         let mut v = serde_json::to_value(&base).map_err(|e| e.to_string())?;
-        for src in [Some(p), p.get("options")].into_iter().flatten().filter_map(Value::as_object) {
+        for src in [p.as_object(), options].into_iter().flatten() {
             for (k, val) in src {
                 if let Some(slot) = v.get_mut(k) {
                     *slot = val.clone();
@@ -367,7 +414,7 @@ impl FlattenOptions {
 
     /// The visible images under object `root` of `d` (itself included) that
     /// [`Self::keeps_overprinting_colorize`] accepts under `white`, added to `out` with their image
-    /// keys. Hidden objects and everything inside them are left out, and so are images inside a
+    /// keys. Hidden objects, those at 0% opacity and everything inside them are left out, and so are images inside a
     /// knockout group, a blend object whose steps knock each other out, a clip group or a clipping
     /// layer, the groups and layers around `root` included: those stay transparency, which knocks
     /// out and clips as the groups do. `pixels`: as [`Self::keeps_overprinting_colorize`] says.
@@ -383,6 +430,9 @@ impl FlattenOptions {
         let ancestry = d.ancestry(root).unwrap_or_default();
         let (mut knockout, mut inside) = (false, false);
         for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| d.node(*id)) {
+            if a.opacity <= 0.0 {
+                return;
+            }
             knockout = members_knock_out(a, knockout);
             inside |= knockout || a.clips();
         }
@@ -401,7 +451,7 @@ impl FlattenOptions {
         pixels: &mut HashMap<String, Option<(u32, u32)>>,
         out: &mut HashMap<NodeId, String>,
     ) {
-        if !n.visible {
+        if !n.visible || n.opacity <= 0.0 {
             return;
         }
         if let NodeKind::Image(im) = &n.kind
@@ -443,6 +493,11 @@ impl FlattenOptions {
         draws(n) || hidden_keys_draw(n, &draws)
     }
 
+    /// Whether the pixels that image `im` holds itself were looked at for [`Self::over_white`].
+    pub fn knows_made_pixels(&self, im: &ImageObject) -> bool {
+        im.pixels.is_some() && self.over_white.as_ref().is_some_and(|w| w.looked_at(&im.key))
+    }
+
     /// Whether the file writes fully clear pixels white too ([`Self::over_white`]).
     pub fn whitens_clear_pixels(&self) -> bool {
         self.over_white.as_ref().is_some_and(|w| !w.masks_clear)
@@ -471,6 +526,12 @@ impl FlattenOptions {
     /// output that converts every spot ink.
     pub(super) fn keeps_spots(&self) -> bool {
         (self.preserve_overprints || self.discards_overprints) && !self.converts_spots && !self.plate
+    }
+
+    /// Whether flattened art keeps Registration. Separations with Preserve Overprints keep it
+    /// even when every spot ink converts to process.
+    pub(super) fn keeps_registration(&self) -> bool {
+        self.keeps_spots() || (self.unprinted_plates.is_some() && self.converts_spots && !self.plate && self.preserve_overprints)
     }
 
     /// Whether a group that splits into `regions` atomic regions is rasterized whole.
@@ -570,7 +631,8 @@ impl<'a> Painters<'a> {
             converted_spots,
             symbols: d.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
         };
-        for layer in &d.layers {
+        let knocks = d.layers_in_knockout_page();
+        for layer in d.layers.iter().filter(|l| !draws_nothing(l, knocks(l.id))) {
             out.add(layer, transparent, None);
         }
         out.columns = tiers(&out.art, |r| (r.x0, r.x1 - r.x0));
@@ -622,8 +684,8 @@ impl<'a> Painters<'a> {
                 let clip_at = n.clipping_path_index().filter(|_| !own_effects);
                 let inner = match clip_at.and_then(|at| n.children()?.get(at)) {
                     Some(path) => {
-                        let bounds = effects::clip_outline(path).map(|(p, _)| craft_geom::kurbo::Shape::bounding_box(&p).inflate(1.0, 1.0));
-                        // A clipping path without an outline shows nothing.
+                        let bounds = effects::preview::clip_region_box(path).map(|b| b.inflate(1.0, 1.0));
+                        // A clipping path without an outline, or with an empty one, shows nothing.
                         Some(match (bounds, clip) {
                             (Some(b), Some(c)) => b.intersect(c),
                             (Some(b), None) => b,
@@ -832,6 +894,22 @@ mod tests {
         d.insert(Some(layer), 0, n).unwrap();
     }
 
+    /// A saved step flattens without a `preset` or `options` of the wrong type, as when it was recorded.
+    #[test]
+    fn a_preset_or_options_of_the_wrong_type_are_left_out_only_in_a_saved_step() {
+        use vectorcraft_engine_base::params::reading_saved_step;
+
+        for (p, error) in [
+            (json!({"preset": null, "balance": 40}), "`preset` must be a string"),
+            (json!({"preset": 5, "balance": 40}), "`preset` must be a string"),
+            (json!({"options": 5, "balance": 40}), "`options` must be an object"),
+        ] {
+            assert_eq!(FlattenOptions::from_params(&p).unwrap_err(), error);
+            let saved = reading_saved_step(true, || FlattenOptions::from_params(&p)).unwrap();
+            assert!(saved == FlattenOptions { balance: 40.0, ..FlattenOptions::default() }, "{p}: {saved:?}");
+        }
+    }
+
     /// Flattening an object draws the tiles of its patterns and its opacity mask, so a group there can
     /// lose its effects too.
     #[test]
@@ -877,6 +955,29 @@ mod tests {
         assert!(near <= 4, "{near} candidates");
         let found: Vec<NodeId> = painters.near(Rect::new(-9_000.0, 0.0, -8_990.0, 5.0)).map(|p| p.0).collect();
         assert_eq!(found.len(), 1, "the wide box reaches far left");
+    }
+
+    /// Art over the origin in a clip group paints there while Offset Path leaves part of the clipping
+    /// path, and nowhere once the effect shrinks the path to nothing.
+    #[test]
+    fn art_in_a_clipping_path_shrunk_to_nothing_paints_nowhere() {
+        use std::sync::Arc;
+
+        for (inset, paints) in [(2.0, true), (20.0, false)] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), Appearance::default());
+            clip.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": -inset}), visible: true });
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), look);
+            let id = art.id;
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            let none = BTreeSet::new();
+            let painters = Painters::of(&d, false, &none, &|_| false);
+            let found: Vec<NodeId> = painters.near(Rect::new(-1.0, -1.0, 1.0, 1.0)).map(|p| p.0).collect();
+            assert_eq!(found.contains(&id), paints, "inset by {inset}: {found:?}");
+        }
     }
 
     #[test]

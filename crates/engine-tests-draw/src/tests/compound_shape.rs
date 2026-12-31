@@ -56,6 +56,29 @@ fn release_returns_the_members_as_they_were() {
     assert!(s.execute("object.compoundShape.setMode", &json!({"mode": "add"})).is_err());
 }
 
+/// Expand gives the area that the canvas shows of a member group whose effects are a Transform and a plug-in that
+/// is not installed: the Transform is applied, and the reply warns about the plug-in.
+#[test]
+fn expand_applies_the_transform_of_a_member_with_a_missing_plug_in() {
+    use crate::cmd::INCOMPLETE_EFFECT_WARNING;
+    let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let (mut s, back, front) = two_squares();
+    run(&mut s, "select.set", json!({"ids": [front.0]}));
+    let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    let effects = [effect("distort.transform", json!({"moveH": 100})), effect("plugin.test.engine.compoundabsent", json!({}))];
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(group).unwrap().appearance.effects.extend(effects);
+    run(&mut s, "select.set", json!({"ids": [back.0, group.0]}));
+    let shape = make(&mut s, "add");
+    assert!((drawn(&s, shape) - 20_000.0).abs() < 0.01);
+    let reply = run(&mut s, "object.compoundShape.expand", json!({}));
+    let expanded = NodeId(reply["ids"][0].as_u64().unwrap());
+    let warning = INCOMPLETE_EFFECT_WARNING;
+    assert_eq!(reply, json!({"ids": [expanded.0], "warning": warning, "warningDetails": [warning]}));
+    let bounds = node(&s, expanded).geometric_bounds().unwrap();
+    assert!((bounds.x0 - 0.0).abs() < 1e-6 && (bounds.x1 - 250.0).abs() < 1e-6, "{bounds:?}");
+}
+
 /// A group that holds an Intertwine adds the area of the Intertwine's members to a compound shape and
 /// gives it the paint of the frontmost one.
 #[test]
@@ -665,6 +688,16 @@ fn lines_that_add_no_area_are_reported() {
     fn line_of(s: &mut Session) -> NodeId {
         NodeId(run(s, "shape.line", json!({"x1": 20, "y1": 50, "x2": 180, "y2": 50}))["id"].as_u64().unwrap())
     }
+    fn line_with_end_handles_of(s: &mut Session) -> NodeId {
+        // Any area from a curved closing edge would lie entirely to the right of the square.
+        let anchors = json!([{"x": 120, "y": 50, "in": [120, 190]}, {"x": 180, "y": 50, "out": [180, 190]}]);
+        let id = NodeId(run(s, "path.create", json!({ "anchors": anchors }))["id"].as_u64().unwrap());
+        let line = node(s, id);
+        let anchors = &line.path_data().unwrap().subpaths[0].anchors;
+        assert_eq!(anchors[0].h_in, craft_geom::Point::new(120.0, 190.0));
+        assert_eq!(anchors[1].h_out, craft_geom::Point::new(180.0, 190.0));
+        id
+    }
     fn vee_of(s: &mut Session) -> NodeId {
         let anchors = json!([{"x": 20, "y": 50}, {"x": 100, "y": 150}, {"x": 180, "y": 50}]);
         NodeId(run(s, "path.create", json!({ "anchors": anchors }))["id"].as_u64().unwrap())
@@ -687,6 +720,17 @@ fn lines_that_add_no_area_are_reported() {
     fn two_open_squares_of(s: &mut Session) -> NodeId {
         evenodd_of(s, "M20 20 L80 20 L80 80 L20 80 M20 20 L80 20 L80 80 L20 80")
     }
+    fn two_open_squares_one_with_end_handles_of(s: &mut Session) -> NodeId {
+        let id = two_open_squares_of(s);
+        s.edit("Set end handles", |d, _| {
+            let square = &mut d.node_mut(id).unwrap().path_data_mut().unwrap().subpaths[1];
+            square.anchors[0].h_in = craft_geom::Point::new(50.0, 40.0);
+            square.anchors[3].h_out = craft_geom::Point::new(50.0, 60.0);
+            Ok(())
+        })
+        .unwrap();
+        id
+    }
     fn open_over_closed_of(s: &mut Session) -> NodeId {
         evenodd_of(s, "M20 20 L80 20 L80 80 L20 80 Z M20 20 L80 20 L80 80 L20 80")
     }
@@ -697,9 +741,11 @@ fn lines_that_add_no_area_are_reported() {
     type Build = fn(&mut Session) -> NodeId;
     // (case, mode, the other member, whether it goes behind the 100 pt square, warned, area drawn)
     type Case = (&'static str, &'static str, Build, bool, bool, Option<f64>);
-    let cases: [Case; 13] = [
+    let cases: [Case; _] = [
+        ("a line with handles past its ends", "add", line_with_end_handles_of, false, true, Some(10_000.0)),
         ("an open evenodd square traced twice", "add", twice_around_of, false, true, Some(10_000.0)),
         ("two open evenodd squares on one another", "add", two_open_squares_of, false, true, Some(10_000.0)),
+        ("two open evenodd squares, one with handles past its ends", "add", two_open_squares_one_with_end_handles_of, false, true, Some(10_000.0)),
         ("an open evenodd square on the same closed square", "add", open_over_closed_of, false, true, Some(10_000.0)),
         ("a line", "add", line_of, false, true, Some(10_000.0)),
         ("a line, subtracting", "subtract", line_of, false, true, Some(10_000.0)),
@@ -754,4 +800,132 @@ fn lines_that_add_no_area_are_reported() {
             assert!((got - want).abs() < 0.5, "{what}: draws {got}, not {want}");
         }
     }
+}
+
+/// The document's art within 40 pt of its artboard, on white.
+fn picture(s: &Session) -> vectorcraft_render::Rendered {
+    let area = craft_geom::Rect::new(-40.0, -40.0, 400.0, 300.0);
+    vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, area, 1.0, true)
+}
+
+/// Outline Stroke and Expand make the stroke of a compound shape a filled outline, and the shape draws
+/// the same afterwards: in every shape mode, with the stroke on each side, joined, dashed or under an
+/// effect, and with another compound shape in it. The strokes its members keep paint nothing before
+/// or after, and don't make it larger.
+#[test]
+fn outlining_the_stroke_of_a_compound_shape_keeps_its_size() {
+    let offset = json!({"effect": "path.offsetPath", "params": {"offset": 8}});
+    let copies = json!({"effect": "distort.transform", "params": {"copies": 2, "moveH": 30, "moveV": 12}});
+    let cases = [
+        ("add", json!({"join": "round"}), None, false),
+        ("subtract", json!({}), None, false),
+        ("intersect", json!({"join": "bevel"}), None, false),
+        ("exclude", json!({"align": "inside"}), None, false),
+        ("subtract", json!({"align": "outside"}), None, false),
+        ("subtract", json!({"dash": [12, 6], "alignDashes": true}), None, false),
+        ("subtract", json!({}), Some(offset), false),
+        ("add", json!({}), Some(copies), false),
+        ("add", json!({}), Some(json!({"effect": "pathfinder.outline"})), false),
+        ("subtract", json!({}), None, true),
+    ];
+    for (mode, stroke, effect, nested) in cases {
+        for command in ["object.path.outlineStroke", "object.expand"] {
+            let what = format!("{mode} {stroke} {effect:?}, nested {nested}, {command}");
+            let (mut s, _, _) = two_squares();
+            run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+            run(&mut s, "stroke.set", json!({"weight": 10}));
+            let shape = make(&mut s, mode);
+            if nested {
+                let other = square(&mut s, 120.0, "#00ff00");
+                run(&mut s, "select.set", json!({"ids": [shape.0, other.0]}));
+                make(&mut s, "add");
+            }
+            // The shape's own stroke, not its members'.
+            run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+            run(&mut s, "stroke.set", json!({"weight": 10}));
+            run(&mut s, "stroke.set", stroke.clone());
+            if let Some(effect) = effect.clone() {
+                run(&mut s, "effect.apply", effect);
+            }
+            assert_eq!(run(&mut s, "object.expand.info", json!({}))["stroke"], true, "{what}");
+            let before = picture(&s);
+            run(&mut s, command, json!({}));
+            let after = picture(&s);
+            let off = before.pixels.iter().zip(after.pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 40).count();
+            assert!(off < 40, "{what}: {off} values differ");
+            let out = selected(&s);
+            assert_eq!(out.len(), 1, "{what}");
+            let mut strokes = 0;
+            node(&s, out[0]).walk(&mut |n| {
+                strokes += n.appearance.items.iter().filter(|i| !i.is_fill() && i.visible() && !i.paint().is_none()).count();
+            });
+            assert_eq!(strokes, 0, "{what}: a stroke is left");
+        }
+    }
+}
+
+/// Outline Stroke leaves the fill of a compound shape where the fill's own random Transform effect moved it
+/// on the canvas, also with an effect on the shape itself.
+#[test]
+fn outlining_the_stroke_of_a_compound_shape_keeps_its_random_fill_in_place() {
+    let (mut s, _, _) = two_squares();
+    let id = make(&mut s, "add");
+    run(&mut s, "paint.setFill", json!({"color": "#33aa55"}));
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+    run(&mut s, "stroke.set", json!({"weight": 10}));
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 8}}));
+    let shape = node(&s, id);
+    let fill = shape.appearance.items.iter().position(|i| i.is_fill()).unwrap();
+    let random = json!({"moveH": 150, "moveV": 150, "random": true});
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": random, "item": fill}));
+    let before = picture(&s);
+    run(&mut s, "object.path.outlineStroke", json!({}));
+    let after = picture(&s);
+    let off = before.pixels.iter().zip(after.pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 40).count();
+    assert!(off < 40, "{off} values differ");
+}
+
+/// A compound shape without a stroke has nothing to outline, whatever its members keep.
+#[test]
+fn a_compound_shape_without_a_stroke_keeps_its_members() {
+    let (mut s, back, front) = two_squares();
+    run(&mut s, "paint.setStroke", json!({"ids": [back.0], "color": "#0000ff"}));
+    run(&mut s, "paint.setStroke", json!({"ids": [front.0], "none": true}));
+    run(&mut s, "select.set", json!({"ids": [back.0, front.0]}));
+    let id = NodeId(run(&mut s, "object.compoundShape.make", json!({"mode": "add"}))["id"].as_u64().unwrap());
+    let shape = node(&s, id);
+    assert!(s.execute("object.path.outlineStroke", &json!({})).is_err());
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["stroke"], false);
+    assert_eq!(node(&s, id), shape);
+    // Nor has one whose member is a compound shape with a stroke.
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+    let other = square(&mut s, 120.0, "#00ff00");
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "select.set", json!({"ids": [id.0, other.0]}));
+    make(&mut s, "add");
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["stroke"], false);
+    assert!(s.execute("object.path.outlineStroke", &json!({})).is_err());
+}
+
+/// Fill reaches the gradient fill of a compound shape with a stroke only with Stroke on, and
+/// `object.expand.info` says so unless something else has a gradient too.
+#[test]
+fn the_fill_of_a_stroked_compound_shape_expands_with_its_stroke() {
+    let (mut s, _, _) = two_squares();
+    let shape = make(&mut s, "add");
+    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear"}}));
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["strokeArt"], json!({"fill": true, "gradient": true}));
+    assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "Fill alone has nothing to expand");
+    let other = square(&mut s, 200.0, "#00ff00");
+    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear"}}));
+    run(&mut s, "select.set", json!({"ids": [shape.0, other.0]}));
+    assert!(run(&mut s, "object.expand.info", json!({}))["strokeArt"].is_null());
+    run(&mut s, "select.set", json!({"ids": [shape.0]}));
+    let before = picture(&s);
+    run(&mut s, "object.expand", json!({}));
+    let after = picture(&s);
+    let off = before.pixels.iter().zip(after.pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 40).count();
+    assert!(off < 40, "{off} values differ");
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["gradient"], false, "it is expanded");
 }

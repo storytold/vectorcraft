@@ -104,8 +104,8 @@ fn save(app: &mut VectorcraftApp, cmd: &str, ext: fn(&DialogFields) -> String, r
     let p = params(result);
     let name = result.fields.text("name").unwrap_or_default().trim().to_string();
     if p["user"] == json!(true) {
-        app.run(cmd, p)?;
-        app.status(format!("Saved to User Defined: {}", result.fields.text("name").unwrap_or_default()));
+        let answer = app.run(cmd, p)?;
+        app.status_with_warnings(format!("Saved to User Defined: {}", result.fields.text("name").unwrap_or_default()), &answer);
         return Ok(());
     }
     let name = Some(name).filter(|n| !n.is_empty()).or_else(|| document_name(app)).unwrap_or_default();

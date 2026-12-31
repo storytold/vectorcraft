@@ -38,10 +38,13 @@ pub(super) const SHOWN_NOT_ON_PAGE: &str =
     "objects that the file's own page doesn't draw came in shown, as the file doesn't say whether they are hidden";
 
 /// Does this import note say that the file has something the document doesn't (hidden text, art or
-/// layers that could not be read, opacity masks left out of objects that are painted, the look of type
-/// whose art style wasn't read, an effect that isn't read and has no drawing, glyphs of a font it
-/// carries that aren't drawn, characters in a CMap VectorCraft doesn't have, which can be other ones
-/// in the document, or the page's type that no text object takes or may not take)?
+/// layers that could not be read, opacity masks left out of objects that are painted, effects left out of
+/// single paths of compound paths, symbols, patterns and brush art past the limits, the ends of long font
+/// names, graphic styles or parts of them, the look of type whose art style wasn't read, an effect that
+/// isn't read and has no drawing, glyphs of a font it carries that aren't drawn, characters in a CMap
+/// VectorCraft doesn't have, which can be other ones in the document, characters left out of the document,
+/// brushes left out or without some of their settings, the included bytes of placed files that come in as
+/// links, or the page's type that no text object takes or may not take)?
 /// Writing the document over the file would lose it for good.
 pub fn is_loss(note: &str) -> bool {
     note.ends_with(TEXT_LEFT_OUT)
@@ -50,17 +53,22 @@ pub fn is_loss(note: &str) -> bool {
         || note.starts_with(ai::WARPED_TYPE_DRAWN)
         || note.starts_with(ai::WARPED_TYPE_KEPT)
         || crate::import::is_graphic_style_tile_loss(note)
+        || ai::is_brush_loss(note)
+        || [crate::import::GRAPHIC_STYLES_IN_PART, crate::import::GRAPHIC_STYLES_LEFT_OUT].iter().any(|n| note.starts_with(n))
         || note.contains(SYMBOLS_LEFT_OUT)
         || note.ends_with(ai::TYPE_STYLE_UNREAD)
-        || [ai::NESTED_MASK_LEFT_OUT, ai::PATHS_MASK_LEFT_OUT, ai::TYPE_MASK_LEFT_OUT].iter().any(|n| note.ends_with(n))
+        || [ai::NESTED_MASK_LEFT_OUT, ai::PATHS_MASK_LEFT_OUT, ai::TYPE_MASK_LEFT_OUT, ai::PATH_EFFECTS_LEFT_OUT].iter().any(|n| note.ends_with(n))
+        || note.ends_with(ai::PLACED_COPIES_LEFT_OUT)
+        || note.ends_with(ai::GROUP_FILLS_CUT)
+        || note.ends_with(ai::GROUP_CLIPS_NOT_JOINED)
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
         || note.ends_with(ai::APPEARANCE_LEFT_OUT)
-        || note.ends_with(crate::import::text::TOO_MANY_TABLES)
-        || note.ends_with(crate::import::text::OTHER_OUTLINES)
-        || note.ends_with(crate::import::text::NEAR_CMAP)
-        || note.ends_with(crate::import::text::UNMAPPED_CMAP)
+        || note.ends_with(ai::DEFINITIONS_LEFT_OUT)
+        || note.ends_with(ai::FONT_NAMES_CUT)
+        || note.ends_with(ai::TYPE_CUT)
+        || crate::import::text::LOSSES.iter().any(|n| note.ends_with(n))
         || [ART_LEFT_OUT, SHOWN_ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, graphics::TOO_MUCH, graphics::NO_MEMORY_FOR_ART, graphics::FAR_AWAY]
             .iter()
             .any(|n| note.starts_with(n))
@@ -107,15 +115,33 @@ pub(crate) fn with_mask_copies<T>(budget: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// `names` for a note: the first few, and how many more.
-pub(super) fn few(names: BTreeSet<String>) -> String {
+/// `names` for a note: the first few, and how many more there are.
+fn few(names: BTreeSet<String>) -> (String, usize) {
     const SHOWN: usize = 5;
     let more = names.len().saturating_sub(SHOWN);
-    let mut list: Vec<String> = names.into_iter().take(SHOWN).collect();
-    if more > 0 {
-        list.push(format!("{more} more"));
+    let list: Vec<String> = names.into_iter().take(SHOWN).collect();
+    (list.join(", "), more)
+}
+
+/// The note on the art in hidden layers that is left out, which `kinds` name; `None` when there are none.
+pub(super) fn hidden_art_note(kinds: BTreeSet<String>) -> Option<String> {
+    if kinds.is_empty() {
+        return None;
     }
-    list.join(", ")
+    let (kinds, n) = few(kinds);
+    Some(if n > 0 { format!("{ART_LEFT_OUT} ({kinds}, {n} more), left out of them") } else { format!("{ART_LEFT_OUT} ({kinds}), left out of them") })
+}
+
+/// The note on the art of layers that show that is left out, which `kinds` name.
+pub(super) fn left_out_art_note(kinds: BTreeSet<String>) -> String {
+    let (kinds, n) = few(kinds);
+    if n > 0 { format!("{SHOWN_ART_LEFT_OUT} ({kinds}, {n} more)") } else { format!("{SHOWN_ART_LEFT_OUT} ({kinds})") }
+}
+
+/// The note on the symbols `names`, which are left out for their type.
+pub(super) fn symbols_note(names: BTreeSet<String>) -> String {
+    let (names, n) = few(names);
+    if n > 0 { format!("{SYMBOLS_LEFT_OUT} ({names}, {n} more)") } else { format!("{SYMBOLS_LEFT_OUT} ({names})") }
 }
 
 /// A text slot of the layers.
@@ -137,8 +163,6 @@ pub(super) struct SlotInfo {
     /// It is in a key object of a blend that waits for its type ([`ai::TypedBlends`]): the page draws
     /// the type of the blend's steps, never this.
     pub(super) key: bool,
-    /// It is in a symbol's art, whose space isn't the document's.
-    pub(super) in_symbol: bool,
 }
 
 /// The text slots of the layers and objects, in order.
@@ -163,7 +187,7 @@ fn slots_in<'a>(
                 .then(|| groups.iter().rev().find_map(|g| *boxes.entry(g.id).or_insert_with(|| g.visual_bounds())).unwrap_or(Rect::ZERO));
             let group = groups.last().map(|g| g.id);
             let frame = ai::slot_frame(n.name.as_deref());
-            out.push(SlotInfo { id: n.id, story, frame, shown, art_path: None, look, group, key: false, in_symbol: false });
+            out.push(SlotInfo { id: n.id, story, frame, shown, art_path: None, look, group, key: false });
         } else if let Some(c) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) {
             groups.push(n);
             slots_in(c, shown, groups, boxes, out);
@@ -892,7 +916,11 @@ fn joined_file_fonts(pieces: &[&vectorcraft_doc::TextObject]) -> Option<Option<B
                 return None;
             }
             if let Some(font) = font {
+                // test-lint: allow repeat-scan-in-loop the list holds at most MAX_FILE_FONTS (64) fonts
                 if !fonts.contains(font) {
+                    if fonts.len() == MAX_FILE_FONTS {
+                        return None;
+                    }
                     fonts.push(font.clone());
                 }
                 if let Some(face) = piece.file_fonts.as_ref().and_then(|f| f.face(&font.key)) {
@@ -903,9 +931,6 @@ fn joined_file_fonts(pieces: &[&vectorcraft_doc::TextObject]) -> Option<Option<B
                 }
             }
         }
-    }
-    if fonts.len() > MAX_FILE_FONTS {
-        return None;
     }
     if fonts.is_empty() {
         return Some(None);
@@ -997,16 +1022,48 @@ pub(super) fn matched_box(node: &Node) -> Option<[Rect; 2]> {
 
 /// The visible glyphs of an already laid-out path frame, including the text and its strokes.
 pub(super) fn path_glyph_box(node: &Node, text: &vectorcraft_doc::TextObject, laid: &vectorcraft_text::TextLayout) -> Option<Rect> {
-    let o = node.appearance.outset().max(text.char_stroke_outset());
+    let (own, chars) = (node.appearance.outset(), text.char_stroke_outsets());
     Some(laid.bounds)
         .filter(|b| !laid.glyphs.is_empty() && !b.is_zero_area() && b.is_finite())
-        .map(|b| text.xf.transform_rect_bbox(b).inflate(o, o))
+        .map(|b| text.xf.transform_rect_bbox(b).inflate(own.max(chars.x), own.max(chars.y)))
         .filter(|b| !b.is_zero_area() && b.is_finite())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pieces of type join while their fonts fit the limit of one text, and a font named again takes no more room.
+    #[test]
+    fn joined_type_keeps_at_most_the_fonts_one_text_can_name() {
+        let pieces: Vec<vectorcraft_doc::TextObject> = (0..=MAX_FILE_FONTS)
+            .map(|i| {
+                let family = format!("Family {i}");
+                let style = vectorcraft_doc::CharStyle { font_family: family.clone(), ..Default::default() };
+                let font = FileFont { family, style: style.font_style.clone(), key: format!("font {i}") };
+                let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "a", style);
+                text.file_fonts = Some(Box::new(FileFonts::new(vec![font], "a")));
+                text
+            })
+            .collect();
+        let (last, fitting) = pieces.split_last().unwrap();
+        let mut joined: Vec<&vectorcraft_doc::TextObject> = fitting.iter().chain([&pieces[0]]).collect();
+        assert_eq!(joined_file_fonts(&joined).flatten().expect("the fonts fit").fonts.len(), MAX_FILE_FONTS);
+        joined.push(last);
+        assert!(joined_file_fonts(&joined).is_none());
+    }
+
+    /// The notes on left-out art and symbols name the first five kinds or names, and say how many more there are.
+    #[test]
+    fn notes_name_the_first_five_and_count_the_rest() {
+        let names = |n: usize| -> BTreeSet<String> { ["a", "b", "c", "d", "e", "f", "g"].into_iter().take(n).map(String::from).collect() };
+        assert_eq!(hidden_art_note(names(0)), None);
+        for (n, list) in [(2, "(a, b)"), (5, "(a, b, c, d, e)"), (7, "(a, b, c, d, e, 2 more)")] {
+            assert_eq!(hidden_art_note(names(n)), Some(format!("{ART_LEFT_OUT} {list}, left out of them")));
+            assert_eq!(left_out_art_note(names(n)), format!("{SHOWN_ART_LEFT_OUT} {list}"));
+            assert_eq!(symbols_note(names(n)), format!("{SYMBOLS_LEFT_OUT} {list}"));
+        }
+    }
 
     /// `n` with every id in it 0, its masks' art included.
     fn without_ids(n: &Node) -> Node {
@@ -1068,6 +1125,28 @@ mod tests {
         assert!(right.x1 < anchor + 20.0 && (right.width() - left.width()).abs() < 1.0, "{right:?}");
         assert!((centered.center().x - anchor).abs() < 20.0 && (centered.width() - left.width()).abs() < 1.0, "{centered:?}");
         assert!(down.height() > 2.0 * down.width() && down.height() > 100.0, "{down:?}");
+    }
+
+    /// The strokes of characters on a path that are three times as wide as they are tall reach three
+    /// times as far beside the glyphs as above them.
+    #[test]
+    fn the_box_of_unevenly_scaled_type_on_a_path_follows_its_strokes_in_each_direction() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+        let boxed = |stroke: Paint| {
+            let mut t = TextObject::point(Point::ZERO, "TOP", CharStyle { size: 30.0, stroke, stroke_width: 4.0, ..CharStyle::default() });
+            t.xf = craft_geom::Affine::scale_non_uniform(3.0, 1.0);
+            let points = [Point::new(5.0, 100.0), Point::new(195.0, 100.0)];
+            t.kind = TextKind::OnPath { path: PathData::single(craft_geom::SubPath::polyline(&points, false)), start: 0.0, end: None };
+            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+            let node = Node::new(NodeId(1), NodeKind::Text(Box::new(t.clone())));
+            path_glyph_box(&node, &t, &laid).expect("the glyphs have a box")
+        };
+        let (plain, stroked) = (boxed(Paint::None), boxed(Paint::solid(Color::BLACK)));
+        let past = [plain.x0 - stroked.x0, plain.y0 - stroked.y0, stroked.x1 - plain.x1, stroked.y1 - plain.y1];
+        for (side, want) in past.into_iter().zip([6.0, 2.0, 6.0, 2.0]) {
+            assert!((side - want).abs() < 1e-9, "{side}, not {want}, of {past:?}");
+        }
     }
 
     /// Text in the same place, with a stroke before and after it, is one text object where all of it
@@ -1208,17 +1287,7 @@ mod tests {
         assert_eq!(stories(&infos), [(None, true), (None, true), (Some(0), false)]);
         assert_eq!(stories(&collected(&nodes)), stories(&infos));
         // Slots of blends' key objects beside them don't count towards the limits.
-        let key = |id: u64| SlotInfo {
-            id: NodeId(id),
-            story: Some(1),
-            frame: 0,
-            shown: false,
-            art_path: None,
-            look: None,
-            group: None,
-            key: true,
-            in_symbol: false,
-        };
+        let key = |id: u64| SlotInfo { id: NodeId(id), story: Some(1), frame: 0, shown: false, art_path: None, look: None, group: None, key: true };
         infos.extend((1000..1010).map(key));
         limit_look_slots(&mut nodes, &mut infos, MAX_PAIRS / 3, false);
         assert_eq!((infos.len(), infos.iter().filter(|i| i.look.is_some()).count()), (13, 2));
