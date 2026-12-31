@@ -107,8 +107,8 @@ pub(crate) use batch::{
 };
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_all_with_base, encode_with_notes, encode_with_warnings,
-    export_art_bounds, note_texts, output_art_bounds, writes_native,
+    ARTBOARD_PARAMS, ArtboardPick, EDITING_LEFT_OUT, Encoded, Note, NoteKind, encode, encode_all, encode_all_with_base, encode_with_notes,
+    encode_with_warnings, export_art_bounds, note_texts, output_art_bounds, writes_native,
 };
 pub(crate) use encode::{anti_alias, background, encode_with_notes_and_base, encode_with_warnings_and_base, folder_of, with_single_artboard};
 pub(crate) use export::{
@@ -148,7 +148,9 @@ pub use load::{
 };
 pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite};
-pub(crate) use load::{PSD_KEEP_SPOTS, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
+pub(crate) use load::{
+    PSD_KEEP_SPOTS, PSD_LAYERS_UNREAD, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image,
+};
 use load::{check_drawing_kept, check_losses_kept};
 pub(crate) use load::{image_to_place, listed_losses, page_to_place, psd_image, recognized};
 pub use load::{losses_summary, lossy_source, overwrite_losses, same_file, source_overwrite_losses};
@@ -163,10 +165,11 @@ pub(crate) use mesh3d::{
 pub use naming::{NameParts as FileNameParts, parse_date as parse_file_date, render as render_file_name, uses_clock as screen_name_uses_clock};
 #[cfg(test)]
 pub(crate) use native::preview_png;
+pub(super) use native::save_attachment;
 pub(crate) use native::small_preview_png;
-pub use native::with_compression_pref;
 pub(crate) use own_file::over_own_file;
 pub use own_file::{OwnFile, OwnFileCell};
+pub use native::{BEYOND_CANVAS, with_compression_pref};
 pub(crate) use pdfimport::opened_page_document;
 pub use pdfimport::{LoadOptions, any_page_holds_art, carries_copy, page_document, pages_can_link, pages_hold_art, shared_page_document};
 pub(crate) use psdcomps::chosen as psd_chosen_comp;

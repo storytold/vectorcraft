@@ -149,13 +149,17 @@ pub fn note_texts(notes: &[Note]) -> Vec<String> {
 }
 
 /// How the warning starts that a file was written without its native editing data. The reason comes after it.
-pub(super) const EDITING_LEFT_OUT: &str = "Editing data was left out: ";
+pub const EDITING_LEFT_OUT: &str = "Editing data was left out: ";
 
-/// Return the native editing bytes, or report why they were left out. Save is an error then
-/// ([`super::save`]).
-pub(super) fn editing_attachment(saved: std::result::Result<Vec<u8>, vectorcraft_format::FormatError>, warn: impl FnOnce(String)) -> Option<Vec<u8>> {
+/// Return the editing bytes and report any loss, or why the attachment was left out.
+pub(super) fn editing_attachment(saved: super::native::SavedAttachment, warn: impl FnOnce(String)) -> Option<Vec<u8>> {
     match saved {
-        Ok(bytes) => Some(bytes),
+        Ok((bytes, warning)) => {
+            if let Some(warning) = warning {
+                warn(warning.to_owned());
+            }
+            Some(bytes)
+        }
         Err(error) => {
             warn(format!("{EDITING_LEFT_OUT}{error}"));
             None
@@ -2302,8 +2306,9 @@ fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: im
 /// The file exporter plug-in `plugin` writes of `doc` in its format `f`
 /// ([`vectorcraft_plugins::export`]). The plug-in is given the native file's JSON
 /// ([`vectorcraft_format::json_part`]), without an Export for Screens folder outside the read roots
-/// ([`super::access::for_native_file`]), and `p`'s `params`, for the file `p`'s `path`
-/// names (else one named after the document) with that path's extension when the plug-in lists it,
+/// ([`super::access::for_native_file`]), also when a native file with it couldn't be opened again
+/// ([`vectorcraft_format::SaveOptions::artboards_beyond_canvas`]), and `p`'s `params`, for the file
+/// `p`'s `path` names (else one named after the document) with that path's extension when the plug-in lists it,
 /// else its first. Its warnings come back with the file, as losses (the plug-in gives them no kind).
 /// A document too large to hand over with its parameters is refused before the plug-in runs
 /// ([`vectorcraft_plugins::export::TOO_LARGE`], [`too_large`]); an export
@@ -2312,7 +2317,8 @@ fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format,
     use vectorcraft_plugins::{Error, export};
     let doc = doc.without_edit_modes();
     let doc = &*super::access::for_native_file(&doc, false);
-    let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
+    let version = vectorcraft_format::version_for(doc);
+    let options = vectorcraft_format::SaveOptions { version, artboards_beyond_canvas: true, ..Default::default() };
     let file = vectorcraft_format::save_with(doc, &options).map_err(|e| EngineError::Other(e.to_string()))?;
     let path = p.get("path").and_then(Value::as_str);
     let listed = path.map(super::extension).and_then(|e| f.extensions.iter().copied().find(|x| *x == e));

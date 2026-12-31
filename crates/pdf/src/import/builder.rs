@@ -424,6 +424,9 @@ impl<'p> Builder<'p> {
         if self.scan.incomplete_indexed_images {
             self.warn(crate::import_image::INCOMPLETE_INDEXED);
         }
+        if self.scan.external_data {
+            self.warn(crate::import_image::EXTERNAL_DATA);
+        }
         if self.scan.unbound_type3_mixed_images {
             self.warn("mixed DeviceN plates in Type 3 glyph images could not be preserved");
         }
@@ -471,7 +474,7 @@ impl<'p> Builder<'p> {
         match self.scan.texts.get(self.paint_at) {
             Some(TextOverprint::All { fill, stroke: s }) => *if stroke { s } else { fill },
             Some(TextOverprint::Mixed) => {
-                self.warn("some text is set to overprint in a way that can't be read: it knocks out");
+                self.warn(super::note_kind::TEXT_OVERPRINT_UNREAD);
                 false
             }
             _ => false,
@@ -3811,7 +3814,7 @@ impl<'p> Builder<'p> {
                 mask_spec(art, bottom, alpha, backdrop, inverted, page, |all| Node::group(id, all))
             }
             None => {
-                self.warn("soft masks nested too deeply were left out (content drawn unmasked)");
+                self.warn(super::note_kind::DEEP_MASKS);
                 transfer = None;
                 MaskSpec::Opacity(1.0)
             }
@@ -4152,7 +4155,7 @@ impl<'p> Builder<'p> {
         if !self.image_keys.contains_key(&mkey) {
             let mut alpha = None;
             r.with_rgba(|_, a| alpha = Some(a), None);
-            let alpha = alpha.ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
+            let alpha = alpha.ok_or_else(|| self.warn(super::note_kind::IMAGE_SKIPPED))?;
             self.keep_alpha(mkey, alpha)?;
         }
         Ok(self.placed_image_mask(mkey, r, transform))
@@ -4180,7 +4183,7 @@ impl<'p> Builder<'p> {
             self.opaque.insert(mkey);
             return Ok(());
         };
-        let png = gray_png(a.data, a.width, a.height).ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
+        let png = gray_png(a.data, a.width, a.height).ok_or_else(|| self.warn(super::note_kind::IMAGE_SKIPPED))?;
         let blob = ImageBlob::new("image/png", png);
         let k = blob.content_key();
         self.images.insert(k.clone(), blob);
@@ -4231,7 +4234,7 @@ impl<'p> Builder<'p> {
             v
         } else {
             let Some((blob, w, h)) = make() else {
-                self.warn("an image could not be decoded and was skipped");
+                self.warn(super::note_kind::IMAGE_SKIPPED);
                 return None;
             };
             // Content keys: placing this page into another document merges its images safely.
