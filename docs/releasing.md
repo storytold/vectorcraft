@@ -101,6 +101,37 @@ of the `assets/fonts` faces as `assets/fonts/OFL-<family>.txt`, or as `OFL-bundl
 The build option is in
 [`docs/development.md`](development.md) › Fonts.
 
+### Start check
+
+At their end, `packaging/windows/package.ps1`, `packaging/macos/package.sh` and
+`packaging/linux/package.sh` run `packaging/start-check.py` on the app they packaged, when the machine
+can run that architecture. They do not install the packages first. The app starts in a settings folder
+of its own that holds `packaging/start-check-config.toml`, the settings VectorCraft 0.27.0 saved, and
+without `VECTORCRAFT_NO_PREFS`. The check opens a document over the control channel, waits until the app has
+answered for 10 more seconds, and quits it. After the document opens, each inspection can retry for
+up to 30 seconds while waiting for the window to draw. The packaging fails if the app ends early,
+fails to read the settings, stops answering, or quits with an error. The message names the moment
+and the exit code and shows the end of the app's output. Signing secrets are not passed to the app.
+
+- Windows: the check starts `vectorcraft.exe` from the folder in the portable zip. It needs `python`.
+  If `python --version` cannot run successfully, the check is skipped, and on GitHub Actions the
+  packaging fails. A start that a graphics adapter fails counts as ended, because the app then
+  starts again as another process.
+- macOS: the check starts the signed `VectorCraft.app`. An Intel build on an Apple silicon Mac needs Rosetta.
+- Linux: the check starts the program of the deb, rpm and tar.gz, and then the AppImage in its
+  extract-and-run mode, on an Xvfb display with Mesa's software OpenGL. The check is skipped with a warning if Xvfb or any of
+  `libX11-xcb.so.1`, `libXcursor.so.1`, `libXi.so.6`, and `libxkbcommon-x11.so.0` is missing.
+  Xvfb also runs with a filtered environment that excludes signing secrets.
+
+A nightly build has no control channel, so the check does not run for it. The daily dry run of
+`release.yml` runs it for Windows and Linux on the same branch.
+
+After a stable release, save its settings for the next one with its program and commit the file:
+
+```sh
+python3 packaging/start-check.py <program> --save-settings packaging/start-check-config.toml
+```
+
 ### Build stages
 
 By default a packaging script compiles, links and packages in one run. With `--stage <name>`
