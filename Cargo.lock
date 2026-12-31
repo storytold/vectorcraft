@@ -9059,6 +9059,7 @@ dependencies = [
  "serde_json",
  "vectorcraft-color",
  "vectorcraft-doc",
+ "vectorcraft-text",
 ]
 
 [[package]]

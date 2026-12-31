@@ -1513,6 +1513,7 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         stroke_source_inks: _,
         fill_plate_source: _,
         stroke_plate_source: _,
+        outlines_darken,
         font_family,
         font_style,
         file_font_id,
@@ -1615,6 +1616,7 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         && style_name == &b.style_name
         && overprint_fill == &b.overprint_fill
         && overprint_stroke == &b.overprint_stroke
+        && outlines_darken == &b.outlines_darken
         && stroke_cap == &b.stroke_cap
         && stroke_join == &b.stroke_join
         && stroke_miter_limit == &b.stroke_miter_limit
@@ -1666,6 +1668,7 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         stroke_source_inks: _,
         fill_plate_source: _,
         stroke_plate_source: _,
+        outlines_darken: _,
         font_family,
         font_style,
         file_font_id,
