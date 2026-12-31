@@ -168,7 +168,7 @@ fn eyedropper_reset_keeps_the_branches_as_they_are() {
 #[test]
 fn a_window_that_edits_an_object_has_no_reset_button() {
     let mut panel = panel();
-    crate::dialogs::tile_edge_color::open(&mut panel.app());
+    crate::dialogs::tile_edge_color::open(&mut *panel.app()).unwrap();
     panel.frame();
     assert!(panel.shows("OK") && !panel.shows("Reset"));
     assert!(panel.app().run("ui.dialogReset", json!({})).is_err());
