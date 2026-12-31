@@ -88,6 +88,12 @@ fn members_stay(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && n.appearance.effects.is_empty()
 }
 
+/// The areas of `n` that its opacity mask is measured against. An effect can move the mask with `n`, so it
+/// isn't measured then.
+fn mask_areas<'b>(n: &Node, areas: Option<&'b PrintAreas<'b>>) -> Option<&'b PrintAreas<'b>> {
+    areas.filter(|_| n.appearance.effects.is_empty())
+}
+
 /// Counts the type objects that use each font, those of a symbol or pattern once for each object that
 /// shows it. Type outside the clipping paths around it draws nothing, so it doesn't count.
 struct TypeCounter<'a> {
@@ -257,9 +263,9 @@ struct Place<'p> {
 
 impl Place<'_> {
     /// The place of the opacity mask of `n`, which is here. The mask of a clipping path clips nothing, so its
-    /// type can stay type. An effect can move the mask with `n`, so it isn't measured then.
+    /// type can stay type.
     fn of_mask(self, n: &Node) -> Self {
-        Self { shown: false, clips: false, areas: self.areas.filter(|_| n.appearance.effects.is_empty()), ..self }
+        Self { shown: false, clips: false, areas: mask_areas(n, self.areas), ..self }
     }
 
     /// The place of a member here. `clips`: whether it is the clipping path, which also clips when it is
@@ -510,7 +516,7 @@ impl<'a> Printed<'a> {
             if !self.omit_masks
                 && let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
             {
-                self.lost_type_in(std::slice::from_ref(&mask.drawn_art()), areas, pair, lost);
+                self.lost_type_in(std::slice::from_ref(&mask.drawn_art()), mask_areas(n, areas), pair, lost);
             }
             match &n.kind {
                 // The writer reports the type it had, as text or as outlines.
