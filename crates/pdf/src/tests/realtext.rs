@@ -342,6 +342,34 @@ fn real_text_lands_within_half_a_point_of_the_outlines() {
     }
 }
 
+/// A page that ends at the ink of its type opens without a clip group, though the boxes of the lines
+/// reach past it. One that cuts the letters clips them, with a note.
+#[test]
+fn type_on_a_page_as_large_as_its_ink_opens_without_a_clip() {
+    let at = Point::new(60.0, 160.0);
+    let level = TextObject::point(at, "Title", style(40.0));
+    let vertical = TextObject { vertical: true, ..level.clone() };
+    let turned = TextObject { xf: level.xf * Affine::rotate(-0.5), ..level.clone() };
+    let on_path = TextObject { kind: TextKind::OnPath { path: arc(), start: 0.0, end: None }, xf: Affine::IDENTITY, ..level.clone() };
+    // The lines after the first don't fit the frame.
+    let mut overset = TextObject::point(at, "Title words that are long", style(40.0));
+    (overset.kind, overset.xf) = (TextKind::Area { frame: shapes::rectangle(Rect::new(60.0, 100.0, 160.0, 160.0)) }, Affine::IDENTITY);
+    for (what, t) in [("level", level), ("vertical", vertical), ("turned", turned), ("on a path", on_path), ("overset", overset)] {
+        let mut d = doc(vec![t]);
+        let drawn = vectorcraft_effects::outline_art(None, &d.layers[0].children().unwrap()[0], None).unwrap();
+        let ink = drawn.visual_bounds().unwrap();
+        for (page, clipped) in [(ink, false), (ink.inflate(-1.0, -1.0), true)] {
+            d.artboards[0].rect = page;
+            let r = import_with_report(&pdf(&d, false).bytes, &ImportOptions::default()).unwrap();
+            let mut clips = 0;
+            r.document.walk(|n| clips += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. })));
+            assert_eq!(texts(&r.document).concat(), "Title", "{what}, clipped: {clipped}");
+            assert_eq!(clips > 0, clipped, "{what}: {clips} clip groups");
+            assert_eq!(r.warnings.iter().any(|w| w == PAST_PAGE_NOTE), clipped, "{what}: {:?}", r.warnings);
+        }
+    }
+}
+
 /// Type on an open path that starts before the path writes only the characters drawn on the path,
 /// as text and as outlines.
 #[test]

@@ -1058,6 +1058,7 @@ fn read_pages(
         if opts.crop == CropTo::Bounding
             && let Some(art) = shown_bounds(&children, &b.outlined_lines)
         {
+            let art = if ai { art } else { on_page(art, shown) };
             right = right.max(art.x1);
             if ai && pages.len() == 1 {
                 bounding_source = Some(ab);
@@ -1273,6 +1274,17 @@ fn shown_bounds(nodes: &[Arc<Node>], outlined: &OutlinedLines) -> Option<Rect> {
     bounds.reduce(|a, b| a.union(b))
 }
 
+/// `art`, the box of the art of a page that shows in `shown` with what paints past that clipped to it
+/// ([`clip_past_page`]), without what lies past it: type that paints nothing there has no clip, though
+/// its own box may reach past. `shown` when all of `art` does.
+fn on_page(art: Rect, shown: Rect) -> Rect {
+    if contains(shown.inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE), art) {
+        return art;
+    }
+    let on_page = art.intersect(shown);
+    if on_page.area() > 0.0 { on_page } else { shown }
+}
+
 /// Is this art text and nothing else (in groups and clips), with some text?
 fn is_only_text(nodes: &[Arc<Node>]) -> bool {
     fn walk(nodes: &[Arc<Node>], text: &mut bool) -> bool {
@@ -1440,7 +1452,7 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
         // What the page's lines of type were is told where their glyphs are (the outlines
         // stroked on them are looked for there), so that moves with them.
         for (_, facts) in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id) {
-            for ink in facts.ink.iter_mut().chain(&mut facts.undrawn_ink) {
+            for ink in facts.ink.iter_mut().chain(&mut facts.painted).chain(&mut facts.undrawn_ink) {
                 *ink = *ink + kurbo::Vec2::new(dx, 0.0);
             }
             for ink in &mut facts.ink_turned {
@@ -1457,7 +1469,7 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
     dx
 }
 
-/// Clips each object reaching past `page_box` to `shown`. Tells whether any did.
+/// Clips each object that [paints past](Builder::paints_past) `page_box` to `shown`. Tells whether any did.
 fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<'_>, shown: Rect, page_box: Rect) -> bool {
     let mut clipped = false;
     for (_, art) in parts.iter_mut() {
@@ -1465,7 +1477,7 @@ fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder
             if b.out_of_memory() {
                 return clipped;
             }
-            if crate::import_lines::page_art_bounds(n, &b.pages.round_strokes).is_some_and(|r| !contains(page_box, r)) {
+            if b.paints_past(page_box, n) {
                 let clip = Arc::new(b.clip_node(&shown.to_path(0.1), FillRule::NonZero));
                 *n = Arc::new(Node::new(b.id(), NodeKind::Group { children: vec![clip, n.clone()], clip: true }));
                 b.pages.clips.insert(n.id);
@@ -1587,6 +1599,21 @@ mod tests {
         let result = cancel::scope(&token, None, || read(&bytes, &ImportOptions::default()));
         assert!(matches!(result, Err(PdfError::Cancelled)));
         assert!(!ASSEMBLES_PAGES.get(), "cancellation stops before layers and text are assembled");
+    }
+
+    /// Art that ends within the tolerance keeps its box, other art stops at the page, and art wholly off
+    /// the page has the page's box.
+    #[test]
+    fn the_box_of_a_pages_art_stops_at_the_page() {
+        let page = Rect::new(0.0, 0.0, 100.0, 50.0);
+        for (art, want) in [
+            (Rect::new(-0.005, 10.0, 40.0, 20.0), Rect::new(-0.005, 10.0, 40.0, 20.0)),
+            (Rect::new(10.0, 10.0, 20.0, 10.0), Rect::new(10.0, 10.0, 20.0, 10.0)),
+            (Rect::new(-10.0, 10.0, 40.0, 60.0), Rect::new(0.0, 10.0, 40.0, 50.0)),
+            (Rect::new(200.0, 10.0, 240.0, 20.0), page),
+        ] {
+            assert_eq!(on_page(art, page), want, "{art:?}");
+        }
     }
 
     #[test]
