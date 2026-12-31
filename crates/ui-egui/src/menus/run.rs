@@ -604,6 +604,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Err("view.fontMetricGuides takes no parameters".into())
         }
         "view.fontMetricGuides" => flag(&mut app.ui.view.font_metric_guides),
+        "view.objectCenters" => super::selection_options::takes_no_parameters(id, p).and_then(|()| flag(&mut app.ui.view.object_centers)),
         "effect.last" => match app.last_effect.clone() {
             Some((e, params)) => crate::dialogs::effect::open_last(app, &e, params),
             None => Err("no effect applied yet".into()),
