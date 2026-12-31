@@ -216,13 +216,30 @@ fn brush_draws(doc: &Document, node: &Node, stroke: &StrokeLayer, brushes: &Brus
 }
 
 /// Checks the path length only if the object, the brushed stroke, and all enclosing groups and
-/// layers are free of visible effects. All other cases count as placing a copy.
+/// layers are free of visible effects. A compound path of plain paths counts each contour. All other
+/// cases count as placing a copy.
 fn scatter_places_copy(doc: &Document, node: &Node, brush: &Brush, art_width: f64, stroke: &StrokeLayer) -> bool {
-    let NodeKind::Path { path, .. } = &node.kind else { return true };
+    let contours: Vec<&PathData> = match &node.kind {
+        NodeKind::Path { path, .. } => vec![path],
+        NodeKind::Compound { children, .. } => {
+            let paths: Option<Vec<_>> = children.iter().filter(|member| member.visible).map(|member| plain_contour(member)).collect();
+            let Some(paths) = paths else { return true };
+            paths
+        }
+        _ => return true,
+    };
     let mut effects = node.appearance.effects.iter().chain(&stroke.effects);
     effects.any(|effect| effect.visible)
         || ancestor_has_visible_effects(doc, node).unwrap_or_default()
-        || vectorcraft_brush::scatter_places_copy(brush, art_width, &path.to_bezpath(), stroke)
+        || contours.iter().any(|path| vectorcraft_brush::scatter_places_copy(brush, art_width, &path.to_bezpath(), stroke))
+}
+
+/// The path of `member` of a compound path, unless a visible effect of its own can change it.
+fn plain_contour(member: &Node) -> Option<&PathData> {
+    let NodeKind::Path { path, .. } = &member.kind else { return None };
+    let appearance = &member.appearance;
+    let mut effects = appearance.effects.iter().chain(appearance.items.iter().flat_map(AppearanceItem::effects));
+    (!effects.any(|effect| effect.visible)).then_some(path)
 }
 
 fn ancestor_has_visible_effects(doc: &Document, node: &Node) -> Option<bool> {

@@ -1228,6 +1228,8 @@ pub(crate) fn place_as(paint: &Paint, p: &Value, swatch: bool, bounds: Option<Re
             }
             return Paint::Gradient(g);
         }
+        // A swatch comes before a gradient given with it, whose aspect then is not read.
+        None if super::paint::names_swatch(p) => None,
         None => p.get("gradient").and_then(|g| g.get("aspect")).cloned(),
         Some(_) => return paint.clone(),
     };

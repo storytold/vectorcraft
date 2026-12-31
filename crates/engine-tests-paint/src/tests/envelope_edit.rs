@@ -977,6 +977,74 @@ fn renumbered_points_of_an_object_are_unpicked() {
     assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(e, 1)]);
 }
 
+/// A batch that removes one line of a mesh and adds another leaves as many points under other numbers, so the picked
+/// points are unpicked, by its Undo and its Redo too. A moved point and a moved mesh keep the picks.
+#[test]
+fn points_numbered_anew_in_a_mesh_of_the_same_size_are_unpicked() {
+    let mut s = session();
+    let g = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 90})).unwrap());
+    s.execute("object.mesh.create", &json!({"ids": [g.0], "rows": 3, "cols": 1})).unwrap();
+    let points = |s: &Session| match node(s, g).kind {
+        NodeKind::Mesh(m) => (m.rows, m.cols, m.points.iter().map(|q| q.p).collect::<Vec<_>>()),
+        k => panic!("{k:?}"),
+    };
+    let first = points(&s);
+    // The line at y = 30 goes, and one at y = 75 comes: point 4 was at y = 60, and is at y = 75.
+    let steps = [
+        json!({"command": "object.mesh.deletePoint", "params": {"id": g.0, "index": 2}}),
+        json!({"command": "object.mesh.addLine", "params": {"id": g.0, "x": 0, "y": 75}}),
+    ];
+    let picks = json!([{"id": g.0, "index": 4}]);
+    s.select_tool("directSelection", ViewInfo::default()).unwrap();
+    for (command, params) in [("command.batch", json!({"commands": steps})), ("edit.undo", json!({})), ("edit.redo", json!({}))] {
+        let before = points(&s);
+        s.set_tool_option("meshPoints", &picks);
+        assert_eq!(s.tool_mesh_points().map(|picked| picked.len()), Some(1), "{command}");
+        s.execute(command, &params).unwrap();
+        let after = points(&s);
+        assert_eq!((after.0, after.1), (first.0, first.1), "{command}: the size stays");
+        assert_ne!(after.2[4], before.2[4], "{command}");
+        assert!(s.tool_mesh_points().is_none_or(|picked| picked.is_empty()), "{command}");
+    }
+
+    s.set_tool_option("meshPoints", &picks);
+    for (command, params) in
+        [("object.mesh.movePoint", json!({"id": g.0, "index": 4, "x": 10, "y": 60})), ("object.move", json!({"ids": [g.0], "dx": 0, "dy": 30}))]
+    {
+        s.execute(command, &params).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(g, 4)], "{command}");
+    }
+
+    // The lines at y = 60 and 75 move down by 15 together: the first is now where the second was.
+    let both = json!({"id": g.0, "points": [2, 3, 4, 5], "dx": 0, "dy": 15});
+    assert_eq!([points(&s).2[2].y, points(&s).2[4].y], [60.0, 75.0]);
+    for (command, params) in [("object.mesh.movePoints", both), ("edit.undo", json!({}))] {
+        s.execute(command, &params).unwrap();
+        assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(g, 4)], "{command}");
+    }
+}
+
+/// A null `points` or `meshPoints` is an error of Clear, with and without a selection, and deletes nothing. A step
+/// saved by an older version with a null still plays as one without it.
+#[test]
+fn clear_refuses_null_points() {
+    let mut s = session();
+    let (_, e) = enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 2, "cols": 2}));
+    let (before, n) = (node(&s, e), undo_len(&s));
+    for selected in [vec![e.0], vec![]] {
+        s.execute("select.set", &json!({"ids": selected})).unwrap();
+        for key in ["points", "meshPoints"] {
+            let r = s.execute("edit.clear", &json!({key: null}));
+            assert!(matches!(&r, Err(EngineError::BadParams { .. })), "{key}, {selected:?}: {r:?}");
+            assert_eq!((node(&s, e), undo_len(&s)), (before.clone(), n), "{key}, {selected:?}");
+        }
+    }
+    s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
+    s.replay("edit.clear", &json!({"points": null})).unwrap();
+    assert!(s.doc().unwrap().doc.node(e).is_none());
+}
+
 /// The Eyedropper returns held outline picks only while their point numbers still match.
 #[test]
 fn eyedropper_returns_only_valid_outline_picks() {

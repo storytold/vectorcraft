@@ -350,6 +350,20 @@ fn cut_bridges_use_fallback_only_for_a_profile_with_no_reach() {
     }
 }
 
+/// A misspelled setting of the bridges is an error, not left out.
+#[test]
+fn cut_bridges_refuse_a_key_they_do_not_have() {
+    let (mut s, cut) = setup();
+    let steps = undo_steps(&s);
+    for key in ["placment", "gap"] {
+        let mut bridges = json!({"count": 4, "width": 2.25});
+        bridges[key] = json!("extremes");
+        let error = s.execute(CMD, &json!({"cutId": cut, "bridges": bridges})).unwrap_err().to_string();
+        assert!(error.contains(&format!("unknown key `{key}`")), "{error}");
+    }
+    assert_eq!(undo_steps(&s), steps);
+}
+
 #[test]
 fn cut_bridges_leave_global_edit_matches_untouched() {
     let (mut s, cut) = setup();

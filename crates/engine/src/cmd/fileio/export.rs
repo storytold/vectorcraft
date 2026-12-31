@@ -722,7 +722,7 @@ pub(crate) fn drawn_definitions(art: &Document) -> (HashSet<(bool, String)>, Has
 /// its other definitions and settings, or a symbol or pattern it keeps. A name counts wherever it
 /// appears as a whole string value in the document's saved form, so instances, inline graphics, symbol
 /// overrides, graphic styles and brushes all keep what they name. The name of a field, such as the
-/// document's `title`, does not count. Pattern swatches are library
+/// document's `title`, does not count, and neither does one in a disabled opacity mask. Pattern swatches are library
 /// entries: the artwork which uses one already holds its pattern name. `None` when it keeps every one,
 /// or when the document can't be written out to look.
 pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) -> Option<Document> {
@@ -735,12 +735,15 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
         text.match_indices(&quoted).any(|(at, found)| text.get(at + found.len()..).is_none_or(|rest| !rest.starts_with(':')))
     };
     let mut rest = doc.clone();
-    let mut symbols: Vec<_> = std::mem::take(&mut rest.symbols);
-    let mut patterns: Vec<_> = std::mem::take(&mut rest.patterns);
-    let mut references = rest.clone();
+    rest.symbols = vec![];
+    rest.patterns = vec![];
+    // The references are looked for without the disabled masks, which draw nothing.
+    let mut references = without_disabled_masks(doc).unwrap_or_else(|| doc.clone());
+    let mut symbols: Vec<_> = std::mem::take(&mut references.symbols);
+    let mut patterns: Vec<_> = std::mem::take(&mut references.patterns);
     // Pixels name no symbol or pattern.
     references.images.clear();
-    references.layers = rest.layers.iter().filter_map(|node| resource_reference_art(node, hidden)).collect();
+    references.layers = references.layers.iter().filter_map(|node| resource_reference_art(node, hidden)).collect();
     let is_not_pattern = |swatch: &vectorcraft_color::Swatch| !matches!(swatch.paint, vectorcraft_color::Paint::Pattern { .. });
     references.swatches.retain(is_not_pattern);
     for group in references.swatch_groups.iter_mut() {
@@ -2662,6 +2665,45 @@ mod tests {
         assert!(writer.is_none());
         assert_eq!(reply["format"], "svg");
         assert!(reply["dataBase64"].as_str().is_some_and(|data| !data.is_empty()));
+    }
+
+    /// A symbol that only a disabled opacity mask places is not used, in the artwork or in the art of another symbol. With the
+    /// mask turned on it is.
+    #[test]
+    fn a_symbol_only_in_a_disabled_mask_is_unused() {
+        use vectorcraft_doc::{OpacityMask, Symbol};
+
+        let place = |name: &str| NodeKind::SymbolInstance { symbol: name.into(), xf: Default::default() };
+        let square = || NodeKind::Path {
+            path: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
+            rule: Default::default(),
+            live: None,
+            clipping: false,
+            guide: false,
+        };
+        for (disabled, expected) in [(true, vec!["Shown"]), (false, vec!["Shown", "Masked", "Inner"])] {
+            let mut doc = Document::new(100.0, 100.0);
+            let masked = |d: &mut Document, name: &str| {
+                let mut n = Node::new(d.alloc_id(), square());
+                let mut mask = OpacityMask::new(Node::new(d.alloc_id(), place(name)), true);
+                mask.disabled = disabled;
+                n.extras_mut().mask = Some(Box::new(mask));
+                n
+            };
+            for (name, inner) in [("Shown", Some("Inner")), ("Masked", None), ("Inner", None), ("Unplaced", None)] {
+                let art = inner.map_or_else(|| Node::new(NodeId(900), square()), |inner| masked(&mut doc, inner));
+                doc.symbols.push(Symbol { name: name.into(), art: art.into(), dynamic: false });
+            }
+            let layer = doc.layers[0].id;
+            let shown = Node::new(doc.alloc_id(), place("Shown"));
+            doc.insert(Some(layer), 0, shown).unwrap();
+            let n = masked(&mut doc, "Masked");
+            doc.insert(Some(layer), 1, n).unwrap();
+
+            let used = without_unused_resources(&doc, HiddenArtwork::Omitted).unwrap();
+            assert_eq!(used.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), expected, "disabled: {disabled}");
+            assert_eq!(used.layers, doc.layers, "the artwork stays");
+        }
     }
 
     /// A prepared selection may not be written after all, so preparing it lets no earlier journal

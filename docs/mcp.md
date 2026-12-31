@@ -31998,11 +31998,13 @@ two targets of Automatic Plane Positioning on or off (`anchorPoint`: Anchor Poin
 `gridlineIntersection`: Intersection of Gridlines; both on by default). The options are kept with the preferences
 (`prefs.get`/`prefs.set` key `perspectiveWidget`), and a value that is not `true` or `false` is an error.
 
-Automatic Plane Positioning: `perspective.plane.infer {at?: [x, y], tolerance?, clear?}` moves the active plane
+Automatic Plane Positioning:
+`perspective.plane.infer {at?: [x, y], tolerance?, anchorPoint?, gridlineIntersection?, clear?}` moves the active plane
 through the anchor point of shown art in perspective, or the gridline intersection of a plane that shows, within
 `tolerance` points of `at` (6 by default), for now, and hides the other planes. An anchor point within reach wins
-over an intersection. With the Perspective Selection tool, `pointer` `move` with Shift over one does the same,
-within 6 screen pixels; with a button down, Shift constrains the move as before. `perspective.plane.set` then brings
+over an intersection. `anchorPoint` and `gridlineIntersection` say what `at` can find, and are as the options above set
+them when left out. The recorded step keeps both, so a replay finds the same point after the options changed.
+With the Perspective Selection tool, `pointer` `move` with Shift over one does the same, within 6 screen pixels; with a button down, Shift constrains the move as before. `perspective.plane.set` then brings
 the plane it makes active through the same point. The plane goes back to its place, and the other planes show
 again, when an object is drawn on it or attached to it (`perspective.draw`, `perspective.attach`, or an object
 brought into perspective by `perspective.move` or `perspective.transform`; a drag keeps the plane held until it is
