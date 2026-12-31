@@ -9078,6 +9078,30 @@ fn encoding_pairs_read_the_glyph_list() {
     assert_eq!(got, ["őčЖB,ÍÎÏÐ", "ЯčЖB,ÍÎÏÐ"]);
 }
 
+/// A font's own name for a code goes before `TE`'s, also when it says no letter: the code's letter then stays.
+/// `.notdef` leaves the code to `TE`.
+#[test]
+fn a_fonts_name_that_says_no_letter_is_not_replaced_by_the_file_encoding() {
+    let setup = "[65/B/B\nTE\n%AI3_BeginEncoding: _F F\n[ 65/nosuchglyph/.notdef\n/_F/F 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n";
+    assert_eq!(legacy_chars(setup, &["_F", "_G"], "A\\102"), ["AB", "BB"]);
+    let setup = setup.replace("[65/B/B", "[65/B/D");
+    assert_eq!(legacy_chars(&setup, &["_F"], "A\\102"), ["AD"]);
+}
+
+/// Type at a code whose glyph name says no letter opens with the code's letter, with a warning that counts
+/// as a loss. `.notdef` and a name at a code that the type doesn't use give none.
+#[test]
+fn glyph_names_that_say_no_letter_are_noted_where_type_uses_them() {
+    use crate::import::text::UNREAD_NAMES;
+    for (chars, notes) in [("\\310", 1), ("\\311", 1), ("\\312", 0), ("A", 0), ("A\\010", 1), ("A\\011", 0)] {
+        let setup = "%%BeginSetup\n[200/nosuchglyph/afii57664/.notdef 8/nosuchglyph/controlHT\nTE\n%%EndSetup";
+        let data = type_stream7(&point_type("", chars)).replace("%%BeginSetup\n%%EndSetup", setup);
+        let r = read(data.as_bytes()).unwrap();
+        assert_eq!(r.warnings.iter().filter(|w| w.as_str() == UNREAD_NAMES).count(), notes, "{chars}: {:?}", r.warnings);
+    }
+    assert!(crate::is_loss(UNREAD_NAMES), "writing over the file would keep the wrong letters");
+}
+
 /// A font's name is read up to 256 bytes, in `Tf`, `TZ` and the comment that begins an encoding. A
 /// re-encoded font with a longer name is still the font it was made from, with its own encoding.
 #[test]
@@ -9383,8 +9407,10 @@ fn legacy_type_in_a_plain_chinese_font_decodes_by_the_font_s_own_encoding() {
     // Re-encoded by its pairs (0xD6 is Ü), or not Chinese: byte by byte, `TE`'s 128 included.
     assert_eq!(legacy_chars(&setup, &["_SimHei", "_Helvetica"], "\\326'\\200"), ["Ü'Ä", "Ö'Ä"]);
     // Pairs that give no code a name are no pairs.
-    let setup = plain("SimSun").replace("\n[/", "\n[ 256/ccaron/");
-    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\316\\304"), ["中文"]);
+    for code in ["256", "200.5"] {
+        let setup = plain("SimSun").replace("\n[/", &format!("\n[ {code}/ccaron/"));
+        assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\316\\304"), ["中文"], "{code}");
+    }
     let art = point_type("", "\\326\\320\\r\\316\\304").replace("/_Helvetica", "/_SimSun");
     let data = type_stream7(&art).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{}%%EndSetup", plain("SimSun")));
     let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
