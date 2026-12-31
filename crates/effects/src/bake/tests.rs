@@ -12478,27 +12478,13 @@ fn an_incomplete_effect_in_brush_art_counts_once_it_is_baked() {
     }
 }
 
-/// Brush art past the limits keeps its colors on a print plate: its color adjustments are hidden, so none of
-/// them acts on the plate's ink. Those in its opacity mask stay, as the mask keeps its own colors there.
+/// Hide color adjustments on art that takes plate ink. The mask keeps its own colors and adjustments.
 #[test]
-fn brush_art_past_the_limits_adjusts_no_plate_ink() {
+fn hiding_adjustments_keeps_them_in_opacity_masks() {
     let green = || fx("adjust.hueSaturation", json!({"hue": 120}));
     let mut square = copied_square(0, 50);
     square.appearance.effects.push(green());
     square.appearance.items[0].effects_mut().push(green());
-    let plate = vectorcraft_doc::BrushPlate::new(|_| {}, None);
-    for on_plate in [false, true] {
-        let mut d = doc_with(copied_square(900, 1));
-        d.brush_plate = on_plate.then(|| plate.clone());
-        let (before, lost) = (made::LIMIT.replace(1), art_left_out());
-        let left = BrushArtBaker::default().bake(&d, vec![square.clone()]);
-        made::LIMIT.set(before);
-        assert_eq!(art_left_out() - lost, 1, "on a plate: {on_plate}");
-        let fill = left[0].appearance.items[0].effects();
-        let shown = [&left[0].appearance.effects[0], &fill[1], &fill[0]].map(|e| e.visible);
-        assert_eq!(shown, [!on_plate, !on_plate, true], "the object's, the fill's and the effect that makes copies, on a plate: {on_plate}");
-    }
-
     let mask = with_effects(copied_square(0, 0), &[("adjust.hueSaturation", json!({"hue": 120}))]);
     let masked = square.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
     let mut framed = type_node(0);
@@ -12509,10 +12495,28 @@ fn brush_art_past_the_limits_adjusts_no_plate_ink() {
     let mut group = Node::group(NodeId(0), vec![Arc::new(masked), Arc::new(framed)]);
     crate::hide_adjustments(&mut group);
     let [masked, framed] = &group.children().unwrap()[..] else { panic!("two objects") };
-    assert!(!crate::has_adjustment(masked), "an object in a group");
+    let fill = masked.appearance.items[0].effects();
+    let shown = [&masked.appearance.effects[0], &fill[1], &fill[0]].map(|e| e.visible);
+    assert_eq!(shown, [false, false, true], "the object's adjustment, the fill's adjustment and the Transform effect");
     assert!(crate::has_adjustment(&masked.extras().mask.as_ref().unwrap().art), "the art of its mask");
     let NodeKind::Text(t) = &framed.kind else { panic!("type") };
     assert!(!t.type_path_paint.as_ref().unwrap().effects[0].visible, "the frame of type");
+}
+
+#[test]
+fn baking_brush_art_keeps_the_document_symbol_of_an_inline_graphic() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut d = Document::new(100.0, 100.0);
+    add_symbol(&mut d, "S", moved_square(800));
+    let text = showing_inline(901, vec![vectorcraft_doc::InlineArt::new("S")]);
+    let stamp = instance(902, "S", Affine::IDENTITY);
+    let group = Node::group(NodeId(900), vec![Arc::new(text), Arc::new(stamp)]);
+    let baked = BrushArtBaker::default().bake(&d, vec![group]);
+    let [text, stamp] = &baked[0].children().unwrap()[..] else { panic!("type and a stamp") };
+    assert_eq!(inline_symbols(text).collect::<Vec<_>>(), [d.symbols[0].name.as_str()]);
+    assert!(!matches!(stamp.kind, NodeKind::SymbolInstance { .. }), "the stamp was baked");
 }
 
 /// Strokes whose art lies elsewhere count apart toward the limits, whatever the art is made of.
@@ -12546,6 +12550,16 @@ fn the_brush_art_of_two_strokes_counts_apart() {
         };
         assert_ne!(with(json!({"copies": 1})), with(json!({"copies": 2})), "{what} with other effects");
     }
+    let closed = path(0.0);
+    let mut open = closed.clone();
+    open.path_data_mut().unwrap().subpaths[0].closed = false;
+    assert_ne!(brush_art::key(&[closed]), brush_art::key(&[open]), "open and closed paths");
+
+    let regular = text(0.0);
+    let mut large = regular.clone();
+    let NodeKind::Text(t) = &mut large.kind else { panic!("type") };
+    t.runs[0].style.size *= 2.0;
+    assert_ne!(brush_art::key(&[regular]), brush_art::key(&[large]), "different type sizes");
 }
 
 /// Baking an image with a color adjustment makes a new image, which the document of the writer doesn't

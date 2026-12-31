@@ -253,7 +253,7 @@ pub fn with_own_mask_art(doc: &Document) -> Option<(Document, MaskCopies)> {
 /// keep their swatch links. An amount of cyan, magenta or yellow up to half a percent beside a 100%
 /// black is left out, as an overprinting black's is on a PostScript plate ([`Separator::no_ink`]).
 /// The document's `brush_plate` converts the art of brushes, which is made while drawing from the
-/// strokes' own paints ([`keep_brush_paints`]).
+/// strokes' own paints ([`keep_brush_paints`]). It hides remaining color adjustments after conversion.
 pub(super) fn in_rip_document(doc: &Document, set: &PrintSettings) -> Document {
     let colors = Separator::new(doc, set, true).colors;
     let mut d = without_converted_spots(doc, set);
@@ -287,7 +287,14 @@ pub(super) fn in_rip_document(doc: &Document, set: &PrintSettings) -> Document {
     masks.finish(&mut d, BTreeMap::new());
     let swatches = swatch_document(doc);
     let discard_white = DiscardWhite::of(&d);
-    d.brush_plate = Some(vectorcraft_doc::BrushPlate::postscript(move |piece| colors.composite(&swatches, piece), discard_white, brush_symbols));
+    d.brush_plate = Some(vectorcraft_doc::BrushPlate::postscript(
+        move |piece| {
+            colors.composite(&swatches, piece);
+            vectorcraft_effects::hide_adjustments(piece);
+        },
+        discard_white,
+        brush_symbols,
+    ));
     d
 }
 
@@ -1060,6 +1067,8 @@ impl<'a> Separator<'a> {
         self.colors.node(self.doc, plate, n);
     }
 
+    /// Convert brush pieces after baking their effects in their source colors. Hide any remaining
+    /// color adjustments on the converted art so they cannot change the plate's ink.
     fn brush_plate(&self, plate: &str, discard_white: DiscardWhite, symbols: BTreeMap<String, Arc<Node>>) -> vectorcraft_doc::BrushPlate {
         let colors = self.colors.clone();
         let swatches = self.brush_swatches.get_or_init(|| Arc::new(swatch_document(self.doc))).clone();
@@ -1074,13 +1083,21 @@ impl<'a> Separator<'a> {
                     let separator = Separator::with_colors(&swatches, colors.clone(), true);
                     separator.clear_inkless_overprints(&plate, piece, &policy, &|_| false, false, false);
                     separator.node(&plate, piece);
+                    vectorcraft_effects::hide_adjustments(piece);
                 },
                 discard_white,
                 symbols,
             )
             .with_overprinting_files(self.overprinting_tiles.stamps.clone())
         } else {
-            vectorcraft_doc::BrushPlate::with_source_symbols(move |piece| colors.node(&swatches, &plate, piece), Some(discard_white), symbols)
+            vectorcraft_doc::BrushPlate::with_source_symbols(
+                move |piece| {
+                    colors.node(&swatches, &plate, piece);
+                    vectorcraft_effects::hide_adjustments(piece);
+                },
+                Some(discard_white),
+                symbols,
+            )
         };
         made.on_spot_ink(spot)
     }
@@ -5033,8 +5050,7 @@ mod mask_tests {
         }
     }
 
-    /// A stamp whose effects pass the limits draws the symbol in the plate's ink. The color adjustments in that
-    /// art are hidden, and stay in the source art that the effects start from.
+    /// Brush art that takes plate ink has its color adjustments hidden. The source art keeps them for baking.
     #[test]
     fn a_stamped_symbol_in_plate_ink_has_no_live_color_adjustment() {
         use craft_geom::{Affine, Rect, shapes};
@@ -5055,13 +5071,18 @@ mod mask_tests {
         let line = brush_line(doc.alloc_id(), Paint::solid(Color::BLACK), "Stamps");
         doc.insert(doc.default_layer(), 0, line).unwrap();
         let in_rip: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "inRipSeparations"}})).unwrap();
-        let separated = Separator::new(&doc, &PrintSettings::default(), false).plate("Cyan");
-        for (what, page) in [("a plate", separated), ("an In-RIP page", in_rip_document(&doc, &in_rip))] {
+        let separated = |postscript| Separator::new(&doc, &PrintSettings::default(), postscript).plate("Cyan");
+        for (what, page) in
+            [("a plate", separated(false)), ("a PostScript plate", separated(true)), ("an In-RIP page", in_rip_document(&doc, &in_rip))]
+        {
             let (drawn, plate) = (&page.symbols[0].art, page.brush_plate.as_ref().unwrap());
             let source = plate.source_symbol_art("Stamp").unwrap();
             assert_eq!([drawn.as_ref(), source].map(vectorcraft_effects::has_adjustment), [false, true], "{what}");
             assert_eq!(source.appearance.fill_paint(), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), "{what}");
             assert_ne!(drawn.appearance.fill_paint(), source.appearance.fill_paint(), "{what}");
+            let mut piece = source.clone();
+            plate.convert(&mut piece);
+            assert!(piece.path_data().is_some() && !vectorcraft_effects::has_adjustment(&piece), "{what}");
         }
     }
 

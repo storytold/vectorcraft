@@ -4444,7 +4444,10 @@ impl Exporter<'_> {
     ) -> bool {
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
-        let effects = |pieces| self.brush_effects.bake(doc, pieces);
+        let unseen = self.unseen_art || st.opacity <= 0.0;
+        let effects = |pieces| {
+            if unseen { self.brush_effects.measure(doc, pieces) } else { self.brush_effects.bake(doc, pieces) }
+        };
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut self.symbol_nodes, self.symbol_limit);
         budget.effects = Some(&effects);
         // Brush colors converted here convert once, from the paint the stroke was given.
@@ -5646,6 +5649,39 @@ mod tests {
         assert!((0..100).any(|x| pixels.over_white(x, 40)[0] < 32), "the first stroke uses the remaining symbol node");
         assert!((0..100).all(|x| pixels.over_white(x, 80)[0] > 240), "the second stroke has no symbol nodes left");
         assert!(exporter.warnings.iter().any(|warning| warning.contains("brush artwork was left out")));
+    }
+
+    #[test]
+    fn a_clear_brush_stroke_counts_no_incomplete_effects() {
+        use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, store};
+        use vectorcraft_color::Color;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 4.0)), Appearance::default_art());
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "plugin.test.effects.absent".into(),
+            params: serde_json::json!({}),
+            visible: true,
+        });
+        let brush = Brush { name: "Stamp".into(), kind: BrushKind::Art(ArtBrush { art, scale: ArtScale::Stretch, ..Default::default() }) };
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some(brush.name.clone());
+        store(&mut doc, &[brush]);
+        let path = shapes::line((10.0, 50.0).into(), (90.0, 50.0).into()).to_bezpath();
+        let bounds = doc.artboards[0].rect;
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+        let mut pdf = krilla::Document::new();
+        let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+        let mut surface = Surface::page(page.surface(), 100.0);
+        let before = vectorcraft_effects::incomplete_brush_art();
+        for (opacity, count) in [(0.0, before), (1.0, before + 1)] {
+            stroke.opacity = opacity;
+            assert!(exporter.brush_art(&mut surface, (&path, None), &stroke, bounds, PaintOverprint::Object(false), None));
+            assert_eq!(vectorcraft_effects::incomplete_brush_art(), count, "opacity: {opacity}");
+        }
+        surface.finish();
+        page.finish();
     }
 
     /// A pattern whose tile is too large for a tiling pattern is written as its tiles while the file

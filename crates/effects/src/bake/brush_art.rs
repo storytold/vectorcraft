@@ -13,7 +13,8 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use super::{
-    ArtAllowance, WrittenLayers, bake, bake_art_for_export_within, discarding_losses, drawn_symbols, item_effects, keeping_spot_blends, needs_bake,
+    ArtAllowance, WrittenLayers, bake, bake_art_for_export_within, discarding_losses, drawn_symbols, graphics, item_effects, keeping_spot_blends,
+    needs_bake,
 };
 
 /// Bakes the brush art of the strokes that a writer draws, one stroke after another. All of them share the
@@ -71,8 +72,6 @@ impl BrushArtBaker {
     /// and so has what this makes of them. Pieces past the limits stay as they are and count for the export's
     /// warning ([`super::art_left_out`]). Incomplete effects count in [`crate::incomplete_bakes`], and
     /// each stroke baked with any incomplete effect counts once in [`crate::incomplete_brush_art`].
-    /// On a print plate the color adjustments of pieces past the limits are hidden because they would
-    /// act on the plate's ink.
     pub fn bake(&self, doc: &Document, pieces: Vec<Node>) -> Vec<Node> {
         let before = crate::incomplete_bakes();
         let pieces = self.baked(doc, pieces, true);
@@ -82,8 +81,8 @@ impl BrushArtBaker {
         pieces
     }
 
-    /// Bake pieces for measurement before drawing. This uses none of the limits and leaves the
-    /// warning counts unchanged.
+    /// Bake pieces for measurement within what the limits have left. This takes nothing from the
+    /// limits and leaves the warning counts unchanged.
     pub fn measure(&self, doc: &Document, pieces: Vec<Node>) -> Vec<Node> {
         discarding_losses(|| self.baked(doc, pieces, false))
     }
@@ -118,9 +117,6 @@ impl BrushArtBaker {
             state.left = rest;
         }
         pieces.iter_mut().for_each(|piece| hold_new_images(piece, doc, &state.doc));
-        if doc.brush_plate.is_some() {
-            pieces.iter_mut().for_each(crate::hide_adjustments);
-        }
         pieces
     }
 }
@@ -173,7 +169,7 @@ impl State {
         let baked = crate::counting_incomplete_bakes(|| {
             // A second run starts with the same allowance.
             *left = allowance;
-            left.spend(|| bake(scratch, Some((clip_slices, most, WRITTEN))))
+            left.spend(|| graphics::without_baking_inline_graphics(|| bake(scratch, Some((clip_slices, most, WRITTEN)))))
         });
         let mut pieces = std::mem::take(&mut self.doc.layers);
         if let Some(baked) = baked {
@@ -204,8 +200,13 @@ pub(super) fn key(pieces: &[Node]) -> u64 {
             std::mem::discriminant(&n.kind).hash(hash);
             match &n.kind {
                 NodeKind::Path { path, .. } => {
-                    for a in path.subpaths.iter().flat_map(|s| &s.anchors) {
-                        add(hash, &[a.p.x, a.p.y, a.h_in.x, a.h_in.y, a.h_out.x, a.h_out.y]);
+                    path.subpaths.len().hash(hash);
+                    for subpath in &path.subpaths {
+                        subpath.anchors.len().hash(hash);
+                        subpath.closed.hash(hash);
+                        for a in &subpath.anchors {
+                            add(hash, &[a.p.x, a.p.y, a.h_in.x, a.h_in.y, a.h_out.x, a.h_out.y]);
+                        }
                     }
                 }
                 NodeKind::SymbolInstance { symbol, xf } => {
@@ -213,7 +214,13 @@ pub(super) fn key(pieces: &[Node]) -> u64 {
                     add(hash, &xf.as_coeffs());
                 }
                 NodeKind::Text(t) => {
-                    t.runs.iter().for_each(|r| r.text.hash(hash));
+                    std::mem::discriminant(&t.kind).hash(hash);
+                    t.runs.len().hash(hash);
+                    for run in &t.runs {
+                        run.text.hash(hash);
+                        run.style.size.to_bits().hash(hash);
+                        run.inline.as_ref().map(|art| (&art.symbol, art.scale.to_bits(), art.baseline_shift.to_bits())).hash(hash);
+                    }
                     add(hash, &t.xf.as_coeffs());
                 }
                 NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
