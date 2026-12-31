@@ -201,6 +201,46 @@ fn a_picked_ai_page_keeps_the_font_size_and_the_character_scales() {
     }
 }
 
+/// A PDF page with live type and a square, and a separate text document for the type.
+fn ai_page_with_type_sizes() -> (Vec<u8>, Vec<u8>) {
+    let document = "\
+/0 << /1 << /0 [ << /0 << /0 << /0 (Helvetica) >> >> >> ] >> \
+/8 << /0 [ << /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 0 0 ] >> >> >> ] >> >>
+/1 << /1 [ << /0 << /0 (Tall) /6 << /0 [ << /0 << /0 << /0 () /5 0 /6 << /0 0 /1 40.0 /7 1.25 >> >> >> /1 4 >> ] >> >> \
+/1 << /0 [ << /0 0 >> ] >> >> ] /2 << /1 12.0 >> >>";
+    let lines = ascii85(document.as_bytes()).as_bytes().chunks(60).map(|line| format!("%{}", String::from_utf8_lossy(line))).collect::<Vec<_>>();
+    let block = format!("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument", lines.join("\n"));
+    let private = compressed(ai::editing_data(200.0, 100.0, &block).as_bytes());
+    let page = "0 g 10 10 40 40 re f BT /F1 50 Tf 80 Tz 100 30 Td (Tall) Tj ET";
+    let broken = ai::ai(b"%AI12_CompressedData not zlib", page);
+    (ai::ai(&private, page), broken)
+}
+
+#[test]
+fn a_picked_ai_page_opens_with_page_sizes_if_the_editing_copy_cannot_be_decoded() {
+    let (_, broken) = ai_page_with_type_sizes();
+    let pdf = vectorcraft_pdf::open_pdf(&broken, None).unwrap();
+    assert!(vectorcraft_eps::AiLayers::read_data(&pdf).is_some_and(|data| data.is_err()));
+    let mut s = Session::new();
+    let r = open(&mut s, "broken.ai", &broken, json!({"pages": "1"})).unwrap();
+    assert_eq!(r["restored"], json!(false), "{r}");
+    assert_eq!(shown_sizes(&s.doc().unwrap().doc), [("Tall".to_string(), [50.0, 80.0, 100.0])]);
+}
+
+#[test]
+fn clipboard_pdf_fallback_recovers_type_sizes_only_with_editing_data() {
+    let (bytes, _) = ai_page_with_type_sizes();
+    let mut s = Session::new();
+    for (editing, expected) in [(true, [40.0, 100.0, 125.0]), (false, [50.0, 80.0, 100.0])] {
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let p = json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "page": 1, "editingData": editing});
+        let r = s.execute("clipboard.importPdf", &p).unwrap();
+        assert_eq!(r["count"], json!(2), "{r}");
+        s.execute("edit.paste", &json!({})).unwrap();
+        assert_eq!(shown_sizes(&s.doc().unwrap().doc), [("Tall".to_string(), expected)], "editingData: {editing}");
+    }
+}
+
 #[test]
 fn embedding_a_linked_ai_page_recovers_the_sizes_of_an_embedded_placement() {
     let dir = vectorcraft_testkit::TempDir::new("embed-ai-type-size");
@@ -220,6 +260,26 @@ fn embedding_a_linked_ai_page_recovers_the_sizes_of_an_embedded_placement() {
     let embedded = s.execute("links.embed", &json!({"ids": placed["ids"]})).unwrap();
     assert_eq!(embedded["embedded"], placed["ids"], "{embedded}");
     assert_eq!(shown_sizes(&s.doc().unwrap().doc), expected);
+}
+
+#[test]
+fn saving_a_linked_ai_page_as_an_editable_group_recovers_its_type_sizes() {
+    let dir = vectorcraft_testkit::TempDir::new("older-ai-type-size");
+    let source = dir.join("type.ai");
+    let older = dir.join("older.vectorcraft");
+    let mut s = Session::new();
+    let bytes = sized_type_ai(&mut s, &[("Tall", 40.0, 100.0, 125.0, json!("auto"))]);
+    std::fs::write(&source, &bytes).unwrap();
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    let placed = s.execute("file.place", &json!({"path": source, "page": 1, "link": true})).unwrap();
+    assert_eq!(placed["linked"], json!(true), "{placed}");
+    s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
+    s.execute("document.open", &json!({"path": older})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+    assert!(!doc.has_placed());
+    assert!(matches!(doc.node(id).unwrap().kind, NodeKind::Group { .. }));
+    assert_eq!(shown_sizes(doc), [("Tall".to_string(), [40.0, 100.0, 125.0])]);
 }
 
 /// The lines of type at 125% Vertical Scale are where the whole file has them when one page of it is

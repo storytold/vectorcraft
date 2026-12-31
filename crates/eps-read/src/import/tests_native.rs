@@ -18297,7 +18297,7 @@ fn two_text_objects_the_other_way_round_arent_the_word_the_page_draws() {
 
 /// Adds point type of `runs` (text, size, Horizontal Scale, leading) in the font of the tests' text
 /// documents to the first layer of `page`, as a PDF part is read: the size is the drawn height.
-fn draw_type(page: &mut Document, runs: &[(&str, f64, f64, Option<f64>)]) {
+pub(super) fn draw_type(page: &mut Document, runs: &[(&str, f64, f64, Option<f64>)]) {
     let (font_family, font_style, _) = super::text::document_font("Helvetica", None, None);
     let mut runs = runs.iter().map(|(text, size, h_scale, leading)| vectorcraft_doc::TextRun {
         text: (*text).into(),
@@ -18320,7 +18320,7 @@ fn draw_type(page: &mut Document, runs: &[(&str, f64, f64, Option<f64>)]) {
 }
 
 /// The text, size, scales and leading of each run of type in `doc`.
-fn set_in(doc: &Document) -> Vec<(String, f64, f64, f64, Option<f64>)> {
+pub(super) fn set_in(doc: &Document) -> Vec<(String, f64, f64, f64, Option<f64>)> {
     let mut out = vec![];
     doc.walk(|n| {
         if let NodeKind::Text(t) = &n.kind {
@@ -18331,7 +18331,7 @@ fn set_in(doc: &Document) -> Vec<(String, f64, f64, f64, Option<f64>)> {
 }
 
 /// The text document of point type `stories`: the text and the character attributes of each.
-fn type_document(stories: &[(&str, &str)]) -> String {
+pub(super) fn type_document(stories: &[(&str, &str)]) -> String {
     let stories: Vec<String> = stories.iter().map(|(text, style)| story(text, &[0], "/0 0", style)).collect();
     document_of(&[point_frame(20.0, 50.0)], &stories)
 }
@@ -18466,7 +18466,10 @@ fn a_whole_story_match_yields_to_disagreeing_lines() {
     let with_lines = type_document(&[whole, ("Top", tall), ("Low", tall)]);
     assert_eq!(resized(page.clone(), &with_lines, 1.0), set_in(&page));
 
-    let with_one_line = type_document(&[whole, ("Top", wide)]);
+    let with_conflicting_line = type_document(&[whole, ("Top", tall), ("Top", wide)]);
+    assert_eq!(resized(page.clone(), &with_conflicting_line, 1.0), set_in(&page));
+
+    let with_one_line = type_document(&[whole, ("Top", wide), ("Low", "/0 0 /1 60.0")]);
     assert_eq!(resized(page, &with_one_line, 1.0), [("Top\nLow".to_string(), 25.0, 160.0, 200.0, Some(60.0))]);
 }
 
@@ -18564,6 +18567,16 @@ fn recovery_keeps_the_page_sizes_when_it_would_split_same_line_runs() {
     let doc = document_of(&[point_frame(20.0, 50.0)], &[pair]);
     let mut page = pdf_part(60.0, 60.0);
     draw_type(&mut page, &[drawn("Other\nA"), drawn("V")]);
+    let kept = set_in(&page);
+    assert_eq!(resized(page, &doc, 1.0), kept);
+}
+
+#[test]
+fn recovery_keeps_the_page_sizes_when_it_would_merge_same_line_runs() {
+    let doc = type_document(&[("AV", "/0 0 /1 40.0 /7 1.25")]);
+    let mut page = pdf_part(60.0, 60.0);
+    // Both runs match the story within PDF rounding, but have a size boundary on the page.
+    draw_type(&mut page, &[("A", 50.0, 80.0, None), ("V", 50.001, 80.0, None)]);
     let kept = set_in(&page);
     assert_eq!(resized(page, &doc, 1.0), kept);
 }

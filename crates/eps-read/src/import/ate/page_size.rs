@@ -16,7 +16,7 @@ use super::{FrameKind, Story, Style, Texts, Val, frame_turn};
 /// the sizes the page gives it.
 const MAX_SETTINGS: usize = 32;
 
-/// The most sizes of a page's unit that are tried.
+/// The most page units larger than a point that are tried.
 const MAX_UNITS: usize = 8;
 
 /// How far a drawn em may be from the text document's, in points, or as a share of it when that is
@@ -37,7 +37,7 @@ pub fn recover_ai_page_sizes(doc: &mut Document, decoded: &[u8], units: &[f64]) 
     }
 }
 
-/// Does `doc` hold type whose size [`recover_ai_page_sizes`] can give?
+/// Checks whether `doc` holds horizontal point or area type.
 pub fn holds_sized_type(doc: &Document) -> bool {
     let mut found = false;
     doc.walk(|n| found |= matches!(&n.kind, NodeKind::Text(t) if is_sized(t)));
@@ -54,6 +54,8 @@ fn is_sized(t: &TextObject) -> bool {
 struct Setting {
     /// The PostScript name its font has, by its family and style.
     font: String,
+    /// The original names when the family has no ASCII letters or digits.
+    names: Option<(String, String)>,
     /// The PostScript name its font record keeps, when the family and style don't give it.
     postscript: Option<String>,
     /// The font size on the art, its frame's scale included.
@@ -75,23 +77,39 @@ impl Setting {
     fn of(style: &Style, scale: f64) -> Option<Self> {
         let (family, face, _, postscript) = style.font.as_ref()?;
         let (font, size) = (postscript_form(family, face), style.size * scale);
-        Some(Self { font, postscript: postscript.clone(), size, h_scale: style.h_scale, v_scale: style.v_scale })
+        let names = (!has_postscript_family(family)).then(|| (family.clone(), face.clone()));
+        Some(Self { font, names, postscript: postscript.clone(), size, h_scale: style.h_scale, v_scale: style.v_scale })
+    }
+
+    /// Checks the font by its family and style or its PostScript name.
+    fn same_font(&self, style: &CharStyle) -> bool {
+        if let Some((family, face)) = &self.names {
+            return style.font_family == *family && style.font_style == *face;
+        }
+        if !has_postscript_family(&style.font_family) {
+            return false;
+        }
+        let font = postscript_form(&style.font_family, &style.font_style);
+        font.eq_ignore_ascii_case(&self.font) || self.postscript.as_ref().is_some_and(|name| font.eq_ignore_ascii_case(name))
     }
 
     /// The sizes that give type of `t` in `style` this setting, on a page `unit` times as large as the
     /// art, when the page draws it so.
     fn sizes(&self, t: &TextObject, style: &CharStyle, unit: f64) -> Option<Sizes> {
         let scale = t.style_scale()?;
-        let font = postscript_form(&style.font_family, &style.font_style);
-        let same_font = font.eq_ignore_ascii_case(&self.font) || self.postscript.as_ref().is_some_and(|name| font.eq_ignore_ascii_case(name));
         let (points, wide) = (self.size * unit, scale.points * scale.horizontal);
         let near = |drawn: f64, want: f64| (drawn - want).abs() <= EM_ROUNDING.0.max(want * EM_ROUNDING.1);
-        let drawn = same_font
+        let drawn = self.same_font(style)
             && near(style.size * style.v_scale / 100.0 * scale.points, points * self.v_scale)
             && near(style.size * style.h_scale / 100.0 * wide, points * self.h_scale);
         let size = points / scale.points;
         drawn.then_some([size, self.h_scale / scale.horizontal * 100.0, self.v_scale * 100.0])
     }
+}
+
+/// Checks whether the family survives PostScript name normalization.
+fn has_postscript_family(family: &str) -> bool {
+    family.bytes().any(|c| c.is_ascii_alphanumeric())
 }
 
 /// How each run of `story` is set, when it is horizontal point or area type of one frame that doesn't
@@ -183,11 +201,11 @@ fn letters_of(line: &[Piece<'_>]) -> Arc<str> {
     drawn_letters(&line.iter().map(|(_, text)| *text).collect::<String>())
 }
 
-/// Sizes from a story that draws the same as the page.
+/// The result of comparing story sizes with the page.
 enum MatchedSizes {
     /// Recovered sizes for each piece with letters.
     Fits(Vec<Option<Sizes>>),
-    /// The story's sizes cannot be assigned to the page's runs.
+    /// The story sizes cannot be determined or assigned to the page's runs.
     Ambiguous,
 }
 
@@ -226,7 +244,10 @@ fn sizes_of_runs(stories: &HashMap<Arc<str>, Vec<Settings>>, t: &TextObject, lin
     // Of each run: whether it has letters, and the sizes of all of them so far.
     let mut runs: Vec<(bool, Option<Sizes>)> = vec![(false, None); t.runs.len()];
     for part in parts {
-        let sizes = part_sizes(stories, t, part, units);
+        let sizes = match part_sizes(stories, t, part, units) {
+            Some(MatchedSizes::Fits(sizes)) => Some(sizes),
+            _ => None,
+        };
         if has_whole
             && lines.len() > 1
             && let Some(sizes) = &sizes
@@ -250,9 +271,9 @@ fn sizes_of_runs(stories: &HashMap<Arc<str>, Vec<Settings>>, t: &TextObject, lin
     runs.into_iter().map(|(_, sizes)| sizes).collect()
 }
 
-/// Returns the agreed sizes for the letters of one part of the page text.
-fn part_sizes(stories: &HashMap<Arc<str>, Vec<Settings>>, t: &TextObject, part: &[Piece<'_>], units: &[f64]) -> Option<Vec<Option<Sizes>>> {
-    let settings = stories.get(&letters_of(part)).filter(|s| s.len() <= MAX_SETTINGS)?;
+/// Compares the stories for one part of the page. `None` means there is no match.
+fn part_sizes(stories: &HashMap<Arc<str>, Vec<Settings>>, t: &TextObject, part: &[Piece<'_>], units: &[f64]) -> Option<MatchedSizes> {
+    let settings = stories.get(&letters_of(part))?;
     agreed_sizes(settings, t, part, units)
 }
 
@@ -267,7 +288,11 @@ fn agrees_with_lines(
     lines.iter().all(|line| {
         let Some((expected, rest)) = whole.split_at_checked(line.len()) else { return false };
         whole = rest;
-        part_sizes(stories, t, line, units).is_none_or(|sizes| same_sizes(expected, &sizes))
+        match part_sizes(stories, t, line, units) {
+            None => true,
+            Some(MatchedSizes::Fits(sizes)) => same_sizes(expected, &sizes),
+            Some(MatchedSizes::Ambiguous) => false,
+        }
     })
 }
 
@@ -302,19 +327,23 @@ fn same_sizes(a: &[Option<Sizes>], b: &[Option<Sizes>]) -> bool {
 }
 
 /// Returns sizes when matching stories agree and their sizes fit the page's runs.
-fn agreed_sizes(settings: &[Settings], t: &TextObject, pieces: &[Piece<'_>], units: &[f64]) -> Option<Vec<Option<Sizes>>> {
-    if settings.iter().any(Vec::is_empty) {
-        return None;
+fn agreed_sizes(settings: &[Settings], t: &TextObject, pieces: &[Piece<'_>], units: &[f64]) -> Option<MatchedSizes> {
+    if settings.len() > MAX_SETTINGS || settings.iter().any(Vec::is_empty) {
+        return Some(MatchedSizes::Ambiguous);
     }
     // Editing data can be in points where its page is in larger units.
-    let units = std::iter::once(1.0).chain(units.iter().copied().filter(|u| u.is_finite() && *u > 1.0).take(MAX_UNITS));
+    let larger = units.iter().copied().filter(|u| u.is_finite() && *u > 1.0);
+    if larger.clone().nth(MAX_UNITS).is_some() {
+        return Some(MatchedSizes::Ambiguous);
+    }
+    let units = std::iter::once(1.0).chain(larger);
     let mut found = units.flat_map(|unit| settings.iter().filter_map(move |s| sizes_of(s, t, pieces, unit)));
-    let MatchedSizes::Fits(first) = found.next()? else { return None };
+    let MatchedSizes::Fits(first) = found.next()? else { return Some(MatchedSizes::Ambiguous) };
     let same = |other| {
         let MatchedSizes::Fits(other) = other else { return false };
         same_sizes(&first, &other)
     };
-    found.all(same).then_some(first)
+    Some(if found.all(same) { MatchedSizes::Fits(first) } else { MatchedSizes::Ambiguous })
 }
 
 /// Reads the font size and character scales of a run.
@@ -322,7 +351,7 @@ fn style_sizes(style: &CharStyle) -> Sizes {
     [style.size, style.h_scale, style.v_scale]
 }
 
-/// Checks that recovery keeps the sizes equal across same-line runs that share the page's sizes.
+/// Checks that recovery preserves size boundaries between runs on each line.
 fn keeps_shaping_spans(t: &TextObject, lines: &[Vec<Piece<'_>>], sizes: &[Option<Sizes>]) -> bool {
     lines.iter().all(|line| {
         let mut previous = None;
@@ -331,8 +360,7 @@ fn keeps_shaping_spans(t: &TextObject, lines: &[Vec<Piece<'_>>], sizes: &[Option
             let drawn = style_sizes(style);
             let recovered = sizes.get(*run).copied().flatten().filter(|sizes| !alike(sizes, &drawn)).unwrap_or(drawn);
             if let Some((before, after)) = previous
-                && before == drawn
-                && after != recovered
+                && (before == drawn) != (after == recovered)
             {
                 return false;
             }
@@ -361,7 +389,7 @@ fn resize(t: &mut TextObject, sizes: &[Option<Sizes>]) {
 
 impl Texts {
     /// Recovers page text sizes from stories with the same letters, font, and drawn em.
-    /// Keeps the page's sizes when recovery is ambiguous or would split a shaping span.
+    /// Keeps the page's sizes when recovery is ambiguous or changes shaping spans.
     pub(in crate::import) fn recover_page_sizes(&self, doc: &mut Document, units: &[f64]) {
         let (mut page, mut texts) = (Vec::new(), HashSet::new());
         doc.walk(|n| {
@@ -420,5 +448,83 @@ impl Texts {
             }
         }
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::tests_native::{draw_type, native_with_text, set_in, type_document};
+
+    const TALL: &str = "/0 0 /1 40.0 /7 1.25";
+
+    /// Reads point stories with the same setup as the PDF recovery tests.
+    fn read_stories(stories: &[(&str, &str)]) -> Texts {
+        Texts::read(native_with_text("", &type_document(stories)).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn recovery_tries_usable_units_up_to_the_limit() {
+        let texts = read_stories(&[("Tall", TALL)]);
+        let units: Vec<_> = [1.0, f64::NAN].into_iter().chain((0..=MAX_UNITS).map(|i| 2.0 + i as f64)).collect();
+        let last_usable = 1.0 + MAX_UNITS as f64;
+        let mut page = Document::new(200.0, 200.0);
+        draw_type(&mut page, &[("Tall", 50.0 * last_usable, 80.0, None)]);
+        let mut at_limit = page.clone();
+        texts.recover_page_sizes(&mut at_limit, &units[..units.len() - 1]);
+        assert_eq!(set_in(&at_limit), [("Tall".to_string(), 40.0 * last_usable, 100.0, 125.0, None)]);
+        let kept = set_in(&page);
+        texts.recover_page_sizes(&mut page, &units);
+        assert_eq!(set_in(&page), kept);
+    }
+
+    #[test]
+    fn too_many_settings_of_one_text_keep_the_page_sizes() {
+        let styles: Vec<_> = (0..MAX_SETTINGS).map(|i| format!("/0 0 /1 {}.0", 60 + i)).collect();
+        let mut stories: Vec<_> = std::iter::once(("Tall", TALL)).chain(styles.iter().map(|style| ("Tall", style.as_str()))).collect();
+        let mut page = Document::new(200.0, 200.0);
+        draw_type(&mut page, &[("Tall", 50.0, 80.0, None)]);
+        let kept = set_in(&page);
+        read_stories(&stories).recover_page_sizes(&mut page, &[1.0]);
+        assert_eq!(set_in(&page), kept);
+        stories.truncate(MAX_SETTINGS);
+        read_stories(&stories).recover_page_sizes(&mut page, &[1.0]);
+        assert_eq!(set_in(&page), [("Tall".to_string(), 40.0, 100.0, 125.0, None)]);
+    }
+
+    #[test]
+    fn exhausting_the_story_budget_keeps_every_page_size() {
+        let mut texts = read_stories(&[("First", TALL), ("Second", TALL)]);
+        let mut page = Document::new(200.0, 200.0);
+        draw_type(&mut page, &[("First", 50.0, 80.0, None)]);
+        draw_type(&mut page, &[("Second", 50.0, 80.0, None)]);
+        let kept = set_in(&page);
+        let mut within_budget = page.clone();
+        texts.recover_page_sizes(&mut within_budget, &[1.0]);
+        let recovered = set_in(&within_budget);
+        assert_eq!(recovered.len(), 2);
+        assert!(recovered.iter().all(|(_, size, ..)| *size == 40.0));
+
+        // Supply only enough text to overflow the budget. Recovery never expands this story.
+        let remaining = MAX_TEXT - "First".len() - "Second".len();
+        let text = Val::Str("x".repeat(remaining + 1));
+        texts.stories.push(Val::Dict([("0".into(), Val::Dict([("0".into(), text)].into()))].into()));
+        texts.recover_page_sizes(&mut page, &[1.0]);
+        assert_eq!(set_in(&page), kept);
+    }
+
+    #[test]
+    fn fonts_with_no_ascii_family_characters_match_by_their_original_names() {
+        let story = read_stories(&[("Tall", TALL)]).story(0).unwrap();
+        let mut style = story.runs[0].1.clone();
+        for (family, page_family, page_style, matches) in
+            [("宋体", "黑体", "Regular", false), ("宋体", "宋体", "Regular", true), ("宋体", "宋体", "Italic", false), ("A B", "AB", "Regular", true)]
+        {
+            style.font = Some((family.into(), "Regular".into(), None, None));
+            let setting = Setting::of(&style, 1.0).unwrap();
+            let drawn = CharStyle { font_family: page_family.into(), font_style: page_style.into(), size: 50.0, h_scale: 80.0, ..Default::default() };
+            let page = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Tall", drawn.clone());
+            assert_eq!(setting.sizes(&page, &drawn, 1.0).is_some(), matches, "{family}, {page_family} {page_style}");
+        }
     }
 }
