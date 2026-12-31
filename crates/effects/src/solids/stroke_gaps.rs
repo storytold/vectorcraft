@@ -224,23 +224,24 @@ mod tests {
     }
 
     #[test]
-    fn a_bevel_at_zero_depth_spends_no_work_on_gaps() {
+    fn a_bevel_with_zero_depth_or_width_spends_no_work_on_gaps() {
         let shapes = [Profile::new(PathData::new(vec![stem(0.0)]), FillRule::EvenOdd, vec![stroke(StrokeAlign::Center)])];
         let bounds = union_bounds(&shapes).unwrap();
         let before = vectorcraft_three_d::geometry_work();
         solid_parts(&shapes, bounds);
         let outlining = vectorcraft_three_d::geometry_work() - before;
+        let work = |id, depth, width| {
+            let p = crate::merged_params(id, &json!({"depth": depth, "bevel": "classic", "bevelWidth": width, "bevelHeight": 4.0}));
+            let before = vectorcraft_three_d::geometry_work();
+            let (parts, _) = beveled_parts(id, &p, &shapes, bounds);
+            (vectorcraft_three_d::geometry_work() - before, parts[0].6)
+        };
         for id in [EXTRUDE, CLASSIC_EXTRUDE] {
-            let work = |depth| {
-                let p = crate::merged_params(id, &json!({"depth": depth, "bevel": "classic"}));
-                let before = vectorcraft_three_d::geometry_work();
-                let (parts, _) = beveled_parts(id, &p, &shapes, bounds);
-                (vectorcraft_three_d::geometry_work() - before, parts[0].6)
-            };
-            assert_eq!(work(0.0), (outlining, 0.0));
-            let (steps, limit) = work(20.0);
+            assert_eq!(work(id, 0.0, 4.0), (outlining, 0.0));
+            let (steps, limit) = work(id, 20.0, 4.0);
             assert!(steps > outlining && limit > 0.0, "{id}: {steps}, {limit}");
         }
+        assert_eq!(work(EXTRUDE, 20.0, 0.0), (outlining, 0.0));
     }
 
     #[test]
@@ -289,6 +290,15 @@ mod tests {
         assert_eq!(outline.winding(Point::new(30.5, 50.0)) % 2, 0);
         assert_ne!(outline.winding(Point::new(29.5, 50.0)) % 2, 0);
         assert_eq!(width_limit(&path, FillRule::EvenOdd, &item, &area), 0.0);
+    }
+
+    #[test]
+    fn nonzero_containment_depends_on_the_inner_contours_direction() {
+        let mut path = PathData::new(vec![rect(0.0, 0.0, 20.0, 20.0), rect(5.0, 5.0, 10.0, 10.0)]);
+        let p = Point::new(10.0, 10.0);
+        assert_eq!(ClosedShape::of(&path, FillRule::NonZero).contains(p), Some(true));
+        path.subpaths[1].anchors.reverse();
+        assert_eq!(ClosedShape::of(&path, FillRule::NonZero).contains(p), Some(false));
     }
 
     #[test]

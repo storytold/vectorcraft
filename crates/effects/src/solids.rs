@@ -658,7 +658,7 @@ fn check_mapped_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &Va
     let mut side = false;
     if id == EXTRUDE && graphics.iter().any(|g| g.face == PlanarFace::Side) {
         let Some(b) = union_bounds(shapes) else { return Ok(()) };
-        let (parts, bounds) = solid_parts(shapes, b);
+        let (parts, bounds) = beveled_parts(id, p, shapes, b);
         side = side_carrier(id, p, &parts, bounds).is_some();
         if side {
             graphics::validate_surface_symbols(symbols, p, PlanarFace::Side)?;
