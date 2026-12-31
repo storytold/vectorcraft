@@ -1874,6 +1874,37 @@ fn vector_exports_count_a_missing_placement_on_a_non_printing_layer_only_when_wr
     }
 }
 
+/// A PDF leaves the layers that do not print out of symbols too, unless `includeNonPrinting` or `createLayers`
+/// keeps them. A placed document without its file on such a layer then counts only when the PDF draws the
+/// symbol into an image, which shows the layer.
+#[test]
+fn a_pdf_counts_a_missing_placement_on_a_non_printing_layer_of_a_symbol_only_when_written() {
+    let (mut s, lost) = with_a_lost_placement();
+    let state = s.doc_mut().unwrap();
+    let d = Arc::make_mut(&mut state.doc);
+    let placed = d.remove(lost).unwrap();
+    let mut notes = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, printable, .. } = &mut notes.kind {
+        children.push(placed);
+        *printable = false;
+    }
+    let red = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look(RED));
+    let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(red), Arc::new(notes)]));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mixed".into(), art });
+    let (instance, layer) = (d.alloc_id(), d.layers[0].id);
+    let kind = NodeKind::SymbolInstance { symbol: "Mixed".into(), xf: Default::default() };
+    d.insert(Some(layer), 0, Node::new(instance, kind)).unwrap();
+    state.revision += 1;
+    let pdf = |include: bool, layers: bool| json!({"format": "pdf", "preserveEditing": false, "includeNonPrinting": include, "createLayers": layers});
+    for (include, layers, want) in [(false, false, 0), (true, false, 1), (false, true, 1)] {
+        let params = pdf(include, layers);
+        assert_eq!(warned(&mut s, &params, WITHOUT_FILE), want, "{params}");
+    }
+    let params = json!({"amount": 4, "quality": "draft"});
+    s.execute("effect.apply", &json!({"ids": [instance.0], "item": null, "effect": "blur.radial", "params": params})).unwrap();
+    assert_eq!(warned(&mut s, &pdf(false, false), WITHOUT_FILE), 1, "in an image");
+}
+
 /// A WMF writes one color for a pattern, so a placed document without its file in the tile does not count.
 #[test]
 fn vector_exports_count_a_missing_placement_in_a_pattern_only_when_written() {

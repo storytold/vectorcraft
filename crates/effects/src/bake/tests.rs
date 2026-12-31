@@ -11807,6 +11807,28 @@ fn omitted_art_past_the_limit_leaves_the_clip_copies_of_written_art() {
     assert_eq!(clipped_region(&out.symbols[0].art).width(), 12.0, "the symbol in type");
 }
 
+/// Copies that do not fit in an opacity mask take the copies out of the clipping paths of the other art, and
+/// leave the next instance as it is, only when the export writes masks.
+#[test]
+fn a_mask_that_is_left_out_past_the_limit_leaves_the_written_art() {
+    let mut d = doc_with(masked_square(950, instance(970, "Many", craft_geom::Affine::IDENTITY), false));
+    add_symbol(&mut d, "Many", copied_square(800, 50));
+    add_symbol(&mut d, "Few", copied_square(810, 5));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, clipped_by_copies(2)).unwrap();
+    d.insert(Some(layer), 2, instance(960, "Few", craft_geom::Affine::IDENTITY)).unwrap();
+    for (masks, width) in [(true, 10.0), (false, 12.0)] {
+        let (before, lost) = (made::LIMIT.replace(20), art_left_out());
+        let out = bake(&d, Some((true, u64::MAX, WrittenLayers { masks, ..ALL })));
+        made::LIMIT.set(before);
+        let out = out.expect("something is baked");
+        assert!(mask_art(out.node(NodeId(950)).unwrap()).0, "the mask keeps its instance, masks: {masks}");
+        assert_eq!(clipped_region(out.node(NodeId(700)).unwrap()).width(), width, "masks: {masks}");
+        assert_eq!(is_instance(&out, 960), masks, "masks: {masks}");
+        assert_eq!(art_left_out() > lost, masks, "masks: {masks}");
+    }
+}
+
 /// A hidden object in the clipping path of written art that does not fit still takes the copies out of the
 /// clipping paths there.
 #[test]

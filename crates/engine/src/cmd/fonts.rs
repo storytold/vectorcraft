@@ -736,8 +736,9 @@ pub(super) fn rasterized_fallbacks(d: &Document, node: &Node) -> (PrintedFallbac
 /// of the document: with none, there is nothing to look for. Only the previews in the art of `d`
 /// over `areas` (document space; `None`: the whole of it) and in `extra`, art that the file holds
 /// besides, count, found as [`printed_art`] finds them for Print. `held` says what the export writes besides
-/// shown objects. Masks and tiles that it leaves out count where halftones and the images that `images`
-/// tells of show them. The other warnings in `all` are kept.
+/// shown objects. The masks and tiles that it leaves out, and the layers of symbols and placed files that do
+/// not print, count where halftones and the images that `images` tells of show them. The other warnings in
+/// `all` are kept.
 pub(super) fn drawn_preview_warnings(
     all: &[String],
     d: &Document,
@@ -842,7 +843,7 @@ fn drawn_fallbacks(
     let scoped = vectorcraft_brush::with_placed_brushes(&d);
     let (mounted, incomplete) = if bitmap { scoped.with_bitmap_placed_art() } else { (scoped.with_placed_art(), false) };
     let layers = [&mounted.layers[..], extra].concat();
-    // Masks and tiles that the file leaves out still show in the art that it draws into images and halftones.
+    // What the file leaves out still shows in the art that it draws into images and halftones.
     let samples = |n: &Node| images.sample(&mounted, n);
     let mut walk = Printed::for_layers(&mounted, &layers);
     walk.fallbacks = Some(PrintedFallbacks::default());
@@ -850,7 +851,7 @@ fn drawn_fallbacks(
     walk.omit_non_printing = !held.non_printing;
     walk.omit_masks = !held.masks;
     walk.omit_pattern_tiles = !held.tiles;
-    if !held.masks || !held.tiles {
+    if !(held.masks && held.tiles && held.non_printing) {
         // The walk looks for that art while it collects images.
         walk.images = Some(BTreeMap::new());
         walk.makes_image = Some(&samples);
@@ -1216,7 +1217,7 @@ struct Printed<'a> {
     omit_masks: bool,
     /// Whether to skip pattern tiles outside raster effects.
     omit_pattern_tiles: bool,
-    /// Whether to skip layers that do not print.
+    /// Whether to skip layers that do not print, outside the symbols and placed files that images show.
     omit_non_printing: bool,
     /// Whether the output uses glyph outlines for every clipping region.
     count_clip_fonts: bool,
@@ -1707,7 +1708,8 @@ impl<'a> Printed<'a> {
         if (!n.visible && !force_root && !self.writes_when_hidden(n)) || n.is_template() {
             return;
         }
-        if self.omit_non_printing && matches!(n.kind, NodeKind::Layer { printable: false, .. }) {
+        let in_image = self.in_effect && !self.own;
+        if self.omit_non_printing && !in_image && matches!(n.kind, NodeKind::Layer { printable: false, .. }) {
             return;
         }
         let painting = self.painting;

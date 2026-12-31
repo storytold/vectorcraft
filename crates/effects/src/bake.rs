@@ -232,6 +232,8 @@ thread_local! {
     /// What the same objects may still generate in the art of the opacity masks that an export leaves out,
     /// all of them together. `None` outside a bake and while such art is baked ([`UnwrittenMask`]).
     static UNWRITTEN_MASKS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether an [`UnwrittenMask`] is held.
+    static IN_UNWRITTEN_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The steps group's id and how many more baked member objects it can hold. Cleared on overflow.
     static STEP_ROOM: std::cell::Cell<Option<(NodeId, usize)>> = const { std::cell::Cell::new(None) };
     /// How many objects the hidden Repeaters that [`charged_to_repeaters`] does not take from
@@ -2537,7 +2539,8 @@ impl Placing {
 /// count for each object that has the mask ([`copies::counts_alone`]). A hidden root is baked as the
 /// shown one that a mask draws, and stays hidden. An effect left incomplete in the art is reported
 /// only by an export that writes masks. In one that leaves them out, the art takes nothing from what the
-/// other art may generate ([`UnwrittenMask`]).
+/// other art may generate ([`UnwrittenMask`]), and what does not fit in it leaves the written art as it is
+/// ([`made::omitted`]).
 fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
     let placing = PLACING.with(|p| p.borrow().clone())?;
     let apart = if placing.layers.get().masks { None } else { UnwrittenMask::enter() };
@@ -2545,7 +2548,8 @@ fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
 }
 
 /// While held, the live objects in the art of an opacity mask that the export leaves out are charged to
-/// [`UNWRITTEN_MASKS_LEFT`] and not to [`REPEATER_LEFT`]. Holds what is left of the latter.
+/// [`UNWRITTEN_MASKS_LEFT`] and not to [`REPEATER_LEFT`], and the objects that baking adds to that art count
+/// as omitted ([`made::Counts`]). Holds what is left of [`REPEATER_LEFT`].
 struct UnwrittenMask(Option<usize>);
 
 impl UnwrittenMask {
@@ -2556,12 +2560,14 @@ impl UnwrittenMask {
             return None;
         }
         let room = UNWRITTEN_MASKS_LEFT.take()?;
+        IN_UNWRITTEN_MASK.set(true);
         Some(Self(REPEATER_LEFT.replace(Some(room))))
     }
 }
 
 impl Drop for UnwrittenMask {
     fn drop(&mut self) {
+        IN_UNWRITTEN_MASK.set(false);
         UNWRITTEN_MASKS_LEFT.set(REPEATER_LEFT.replace(self.0));
     }
 }
@@ -2574,11 +2580,26 @@ fn bake_mask_art(d: &mut Document, art: &Arc<Node>, placing: &Placing) -> Option
         return baked;
     }
     let before = Before::now();
-    let mut bake = || with_blend(false, || bake_node(d, &symbol_overrides::root_shown(art)));
-    // An export that leaves masks out loses nothing when an effect in one is incomplete.
-    let baked = if placing.layers.get().masks { bake() } else { crate::geometry::measuring_effects(bake) };
+    let shown = symbol_overrides::root_shown(art);
+    let mut bake = || with_blend(false, || bake_node(d, &shown));
+    let mut refused = false;
+    let baked = if placing.layers.get().masks || made::instance_refused() {
+        bake()
+    } else {
+        // An export that leaves masks out loses nothing when an effect in one is incomplete or does not fit.
+        crate::geometry::measuring_effects(|| {
+            made::omitted(&shown, || {
+                let baked = bake();
+                refused = made::instance_refused();
+                baked
+            })
+        })
+    };
     let baked = baked.map(|baked| Arc::new(Node { visible: art.visible, ..baked }));
-    if !alone && let Some(kept) = before.baked(art, baked.clone()) {
+    if !alone
+        && !refused
+        && let Some(kept) = before.baked(art, baked.clone())
+    {
         placing.masks.borrow_mut().insert(key, kept);
     }
     baked

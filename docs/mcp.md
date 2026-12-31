@@ -25335,8 +25335,9 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   warning says how many do. Output drawn in pixels counts them among the first 4,096 documents placed inside others, and
   another warning says when it draws one past those.
 - A placed document shows nothing when the document holds neither its file nor a preview of it, as after the file's data
-  was lost. A save as another format, for an older version or with Include Linked Files, an export and a print job warn of
-  the placed documents that they leave empty this way.
+  was lost. A save or export in a format other than the native ones and a print job warn of the placed documents that they
+  leave empty this way. So does a native file or template with a `version` below 4 or with `includeLinked`. Any other
+  native file or template keeps its placed documents as they are, and the save does not check them or give this warning.
 - A `version` below 4 saves every placed document, those in the art of the stored brushes included, as a group of the
   art it shows. The designs that the art's graphs name for their columns, bars and markers are saved with it. A design
   that differs from the document's of that name gets a free name (`Coin 2`), and the graphs name it so. A graph drops
