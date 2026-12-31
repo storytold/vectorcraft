@@ -1,4 +1,4 @@
-use super::run::{normalize_panel, opt_bool, toolbar_double, toolbar_panel};
+use super::run::{normalize_panel, opt_bool, opt_text, toolbar_double, toolbar_panel};
 use super::slots::{perspective_grid, recent_font_slot, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
 use super::{Brightness, Value, VectorcraftApp};
 use crate::i18n::LangExt as _;
@@ -234,10 +234,11 @@ pub(crate) fn shown_state_with(
     let en = why_off(id).is_none()
         && (id != crate::dialogs::guide_grid::CMD || guide_grid_opens(app))
         && (id != "ui.menuDialog"
-            || match p.get("command").and_then(Value::as_str) {
-                Some("addon.arrange.artboardGuides") => why_off("addon.arrange.artboardGuides").is_none(),
-                Some(crate::dialogs::guide_grid::CMD) => guide_grid_opens(app),
-                _ => app.session.active().is_some_and(|d| !d.selection.is_empty()),
+            || match opt_text(p, "command") {
+                Err(_) => false,
+                Ok(Some("addon.arrange.artboardGuides")) => why_off("addon.arrange.artboardGuides").is_none(),
+                Ok(Some(crate::dialogs::guide_grid::CMD)) => guide_grid_opens(app),
+                Ok(_) => app.session.active().is_some_and(|d| !d.selection.is_empty()),
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
         && !super::snapping_presets::is_status(id, p)
