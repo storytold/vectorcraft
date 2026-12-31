@@ -3253,13 +3253,14 @@ mod tests {
         prime(&p, blob.bytes.clone(), (file, art, frame));
         let read = read_cached_file(&p, &blob.bytes).expect("the read");
         let mode = |options: bool| LayerMode { options, ..LayerMode::EXPORT }.enter();
+        let stroked = |past: PastBitmap| past.painted.is_some_and(|b| b.x1 > 43.0);
         for options in [false, true] {
             let _mode = mode(options);
-            assert_eq!(past_bitmap(&p, &read).painted.is_some(), !options, "measured with Layer Options {options}");
+            assert_eq!(stroked(past_bitmap(&p, &read)), !options, "measured with Layer Options {options}");
         }
         for options in [false, true] {
             let _mode = mode(options);
-            assert_eq!(remembered_past(&p).unwrap().painted.is_some(), !options, "remembered with Layer Options {options}");
+            assert_eq!(stroked(remembered_past(&p).unwrap()), !options, "remembered with Layer Options {options}");
         }
     }
 
