@@ -375,9 +375,9 @@ impl<'a> Tile<'a> {
 /// A fill or stroke of an object with a pattern.
 struct Painting<'a> {
     pattern: &'a str,
-    /// The pattern's space → the art that the object is in.
+    /// The pattern's space → the document.
     at: Affine,
-    /// The stroke, and the space of its width → the art that the object is in. `None` for a fill.
+    /// The stroke, and the space of its width → the document. `None` for a fill.
     stroke: Option<(Cow<'a, StrokeLayer>, Affine)>,
     /// It paints the type path of type rather than its characters.
     on_type_path: bool,
@@ -393,8 +393,8 @@ impl Painting<'_> {
         let Some((st, space)) = &self.stroke else { return Area::filled(outline, at) };
         // The space that the width is in, where the outline goes along too.
         let (mut path, rule) = (n.stroke_path().unwrap_or(outline.0), outline.1);
-        path.apply_affine(space.inverse());
-        Area::stroked((path, rule), st, at * *space)
+        path.apply_affine(space.inverse() * at);
+        Area::stroked((path, rule), st, *space)
     }
 }
 
@@ -406,8 +406,6 @@ struct Place<'a> {
     painting: Painting<'a>,
     /// The object's box, cut to the clips it is in.
     bounds: Rect,
-    /// The pattern's space → the document.
-    at: Affine,
     clips: Clips<'a>,
     area: OnceCell<Option<Area>>,
 }
@@ -495,8 +493,9 @@ impl<'a> TilePlaces<'a> {
 
     /// Adds the places of `n`, `depth` deep in the document, and of the objects in it. `at` places the
     /// art `n` is in, `non_printing` follows [`on_page`], and `clips` are the clips around `n` in the
-    /// document. The art of a symbol that `n` gives other paints isn't looked at, nor are an object whose
-    /// effects move patterns and the objects in it.
+    /// document. The art of a symbol isn't looked at when `n` gives it other paints or scales its strokes, or
+    /// when 9-slice guides place its parts apart. An object whose effects move patterns isn't looked at, nor are
+    /// the objects in it.
     fn look(&mut self, n: &'a Node, at: Affine, (non_printing, clips): (bool, &Clips<'a>), depth: usize) {
         if depth > MAX_PLACED_DEPTH || self.left == 0 || !spend(&mut self.left, cost_of(n)) || !on_page(n, non_printing) || !draws(n) {
             return;
@@ -504,20 +503,21 @@ impl<'a> TilePlaces<'a> {
         if moves_patterns(&n.appearance.effects) {
             return;
         }
+        // Strokes keep their width where a symbol is resized or slanted, so they can reach past the placed box.
+        let (least, most) = scales(at);
+        let resized = (least - 1.0).abs().max((most - 1.0).abs()) > 1e-9;
+        let farther = if resized { stroke_reach(n) } else { 0.0 };
         let cut = |b: Rect| {
-            let b = at.transform_rect_bbox(b);
+            let b = at.transform_rect_bbox(b).inflate(farther, farther);
             clips.as_ref().map_or(b, |clip| clip.bounds.intersect(b))
         };
-        let paintings = self.paintings(n);
+        let paintings = self.paintings(n, at);
         if !paintings.is_empty() {
             if !spend(&mut self.left, paintings.len().saturating_add(art_size(n))) {
                 return;
             }
             if let Some(bounds) = n.visual_bounds_with(&self.boxes).map(cut).filter(|b| !b.is_zero_area()) {
-                let place = |painting: Painting<'a>| {
-                    let pattern_at = at * painting.at;
-                    Place { node: n, art: at, painting, bounds, at: pattern_at, clips: clips.clone(), area: OnceCell::new() }
-                };
+                let place = |painting: Painting<'a>| Place { node: n, art: at, painting, bounds, clips: clips.clone(), area: OnceCell::new() };
                 self.places.extend(paintings.into_iter().map(place));
             }
         }
@@ -536,9 +536,13 @@ impl<'a> TilePlaces<'a> {
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
             && n.extras().symbol_overrides.is_empty()
             && n.extras().repeater_color.is_none()
+            && n.art_stroke_scale() == 1.0
             && let Some(art) = self.symbols.get(symbol.as_str()).copied()
         {
-            self.look(art, at * *xf, inner, depth + 1);
+            let placed = at * *xf;
+            if self.boxes.slice_map(symbol, placed).is_none() {
+                self.look(art, placed, inner, depth + 1);
+            }
         }
         for c in own_members(n) {
             self.look(c, at, inner, depth + 1);
@@ -546,9 +550,12 @@ impl<'a> TilePlaces<'a> {
     }
 
     /// The paintings of `n` itself with the patterns of `tiles`: its own fills and strokes, and its
-    /// characters' or its type path's. Those of strokes whose area isn't measured ([`is_even`]) are left out,
-    /// and so are those of characters that have another fill or stroke in another run.
-    fn paintings(&self, n: &'a Node) -> Vec<Painting<'a>> {
+    /// characters' or its type path's. `at` places the art `n` is in. A symbol instance places the outlines of
+    /// its art, and its type with the patterns and strokes of the characters. The other patterns stay where they
+    /// are in the document, and the other strokes keep their width. The paintings of strokes whose area isn't
+    /// measured ([`is_even`]) are left out, and so are those of characters that have another fill or stroke in
+    /// another run.
+    fn paintings(&self, n: &'a Node, at: Affine) -> Vec<Painting<'a>> {
         let mut found = vec![];
         let mut add = |paint: &'a Paint, stroke: Option<Cow<'a, StrokeLayer>>, (space, on_type_path): (Affine, bool)| {
             if let Paint::Pattern { pattern, xf } = paint
@@ -572,17 +579,18 @@ impl<'a> TilePlaces<'a> {
             }
         }
         let Some(t) = text else { return found };
-        // The characters' patterns are placed in the type's own space.
+        // The characters' patterns and strokes are placed in the type's own space.
+        let type_at = at * t.xf;
         let runs = t.runs.as_slice();
         let styles = move || runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
         if let Some(first) = styles().next() {
             if styles().all(|s| s.fill == first.fill) {
-                add(&first.fill, None, (t.xf, false));
+                add(&first.fill, None, (type_at, false));
             }
             if matches!(first.stroke, Paint::Pattern { .. }) && first.has_stroke() {
                 let stroke = first.stroke_layer();
                 if styles().all(|s| s.stroke_width == first.stroke_width && s.stroke_layer() == stroke) {
-                    add(&first.stroke, Some(Cow::Owned(stroke)), (t.xf, false));
+                    add(&first.stroke, Some(Cow::Owned(stroke)), (type_at, false));
                 }
             }
         }
@@ -638,7 +646,7 @@ fn drawn_together(on: &OnPage<'_>, texts: &[&TileText<'_>], page: (&Node, &[Stri
     // The angles of the lines looked at, in whole degrees: less apart than MAX_TURN allows.
     let mut tried = HashSet::new();
     texts.iter().any(|t| {
-        let along = t.along(on.place.at);
+        let along = t.along(on.place.painting.at);
         let degrees = along.y.atan2(along.x).to_degrees().rem_euclid(180.0).round() as i64;
         tried.insert(degrees % 180) && joined_along(along, on, texts, page, work)
     })
@@ -647,7 +655,7 @@ fn drawn_together(on: &OnPage<'_>, texts: &[&TileText<'_>], page: (&Node, &[Stri
 /// [`drawn_together`] for repeats on a line that runs along `along`, which is measured with the page turned
 /// so that it runs across.
 fn joined_along(along: Vec2, on: &OnPage<'_>, texts: &[&TileText<'_>], (n, words, b): (&Node, &[String], Rect), work: &mut usize) -> bool {
-    let at = on.place.at;
+    let at = on.place.painting.at;
     // Type that runs that way makes the line, and is as thick as one repeat of it.
     let parallel = |t: &TileText<'_>| {
         let own = t.along(at);
@@ -696,16 +704,17 @@ fn each_repeat(on: &OnPage<'_>, texts: &[&TileText<'_>], region: Rect, work: &mu
         return;
     }
     let OnPage { tile, place, seen, painted } = on;
-    let Some(cost) = tile.search_cost(place.at, region) else { return };
+    let pattern_at = place.painting.at;
+    let Some(cost) = tile.search_cost(pattern_at, region) else { return };
     if !spend(work, cost) {
         return;
     }
-    let repeats = tile.def.offsets_placed(place.at, region);
+    let repeats = tile.def.offsets_placed(pattern_at, region);
     if !spend(work, repeats.len().saturating_mul(texts.len())) {
         return;
     }
     for o in repeats {
-        let at = place.at * tile.def.instance_xf(o);
+        let at = pattern_at * tile.def.instance_xf(o);
         for (i, text) in texts.iter().enumerate() {
             let drawn = at.transform_rect_bbox(text.bounds);
             let area = text.clips.as_ref().map_or(place.bounds, |clip| place.bounds.intersect(at.transform_rect_bbox(clip.bounds)));
@@ -770,6 +779,12 @@ fn draws(n: &Node) -> bool {
 /// The objects in `n` that paint themselves: a compound path and a compound shape paint their members.
 fn own_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
     n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. }) && !n.is_compound_shape()).into_iter().flatten()
+}
+
+/// How far the paints of `n` itself and of its type path reach past their outline, without its characters'.
+fn stroke_reach(n: &Node) -> f64 {
+    let type_path = if let NodeKind::Text(t) = &n.kind { t.type_path_appearance() } else { None };
+    type_path.map_or(0.0, Appearance::outset).max(n.appearance.outset())
 }
 
 /// Does the stroke `st` cover the same width all along its path?
@@ -912,7 +927,7 @@ mod tests {
 
     use vectorcraft_color::Color;
     use vectorcraft_doc::pattern::pattern_paint;
-    use vectorcraft_doc::{OpacityMask, Symbol, SymbolOverride, TextKind, TextObject, TextRun};
+    use vectorcraft_doc::{OpacityMask, Symbol, SymbolNineSlice, SymbolOverride, TextKind, TextObject, TextRun};
 
     /// The text `spelled` in black, of `size` points, from (`x`, `y`).
     fn sized(spelled: &str, size: f64, x: f64, y: f64) -> Arc<Node> {
@@ -1533,7 +1548,8 @@ mod tests {
     }
 
     /// The pattern can be in the art of a symbol that an instance on the layers places, also through
-    /// another symbol, and moves with the instance. A symbol that places itself ends the search.
+    /// another symbol. The instance moves the object and not the pattern on it. A symbol that places itself ends
+    /// the search.
     #[test]
     fn page_text_is_a_tiles_in_the_art_of_a_placed_symbol() {
         let place = |symbol: &str, y: f64| {
@@ -1543,8 +1559,10 @@ mod tests {
         for (placed, y, at, found) in [
             ("Badge", 0.0, 100.0, true),
             ("Holder", 0.0, 100.0, true),
-            ("Badge", 25.0, 125.0, true),
+            ("Badge", 3.0, 100.0, true),
+            ("Badge", 25.0, 125.0, false),
             ("Badge", 25.0, 100.0, false),
+            ("Holder", 25.0, 125.0, false),
             ("Loop", 0.0, 100.0, false),
             ("Missing", 0.0, 100.0, false),
         ] {
@@ -1560,7 +1578,62 @@ mod tests {
         }
     }
 
-    /// The art of a symbol instance that gives its symbol other colors isn't looked at.
+    /// [`plain`] with `art` in a symbol that `xf` places on its layer, instead of the box.
+    fn in_symbol(art: Node, xf: Affine) -> Document {
+        let mut doc = plain();
+        *members(&mut doc) = vec![Arc::new(Node::new(NodeId(904), NodeKind::SymbolInstance { symbol: "Badge".into(), xf }))];
+        doc.symbols.push(Symbol { name: "Badge".into(), art: Arc::new(art), dynamic: false });
+        doc
+    }
+
+    /// A stroke in the art of a symbol keeps its width at every size of the instance.
+    #[test]
+    fn a_stroke_in_a_symbol_covers_its_own_width_at_every_size() {
+        for (scale, width, found) in
+            [(1.0, 16.0, true), (1.0, 4.0, false), (4.0, 16.0, true), (4.0, 4.0, false), (0.25, 16.0, true), (0.25, 40.0, true)]
+        {
+            // On the page the line is always from (5, 97) to (160, 97), through the middle of the words.
+            let point = |x: f64| craft_geom::Point::new(x / scale, 97.0 / scale);
+            let stroke = Appearance::basic(Paint::None, pattern_paint("Words"), width);
+            let line = Node::path(NodeId(901), craft_geom::shapes::line(point(5.0), point(160.0)), stroke);
+            let doc = in_symbol(line, Affine::scale(scale));
+            assert_eq!(taken(typed("Words", 10.0, 100.0), &doc), found, "{width} points wide, {scale} times as large");
+        }
+        // Slanted, the line goes from (40, 42) to (100, 102). The words are to its left, where its stroke is.
+        for (width, found) in [(160.0, true), (40.0, false)] {
+            let line = craft_geom::shapes::line(craft_geom::Point::new(20.0, 1.0), craft_geom::Point::new(50.0, 1.0));
+            let line = Node::path(NodeId(901), line, Appearance::basic(Paint::None, pattern_paint("Words"), width));
+            let doc = in_symbol(line, Affine::new([2.0, 2.0, 0.0, 2.0, 0.0, 0.0]));
+            assert_eq!(taken(typed("Words", 10.0, 100.0), &doc), found, "{width} points wide, slanted");
+        }
+    }
+
+    /// A pattern on characters moves with the type that a symbol instance places.
+    #[test]
+    fn a_pattern_on_characters_in_a_symbol_moves_with_the_instance() {
+        let style = CharStyle { size: 40.0, stroke: pattern_paint("Words"), stroke_width: 20.0, ..Default::default() };
+        // The type's origin is at (5, 105): the tile's words are at (15, 85) from there.
+        let text = TextObject::point(craft_geom::Point::new(5.0, 105.0), "WWWW", style);
+        let text = Node::new(NodeId(906), NodeKind::Text(Box::new(text)));
+        for (down, at, found) in [(0.0, 85.0, true), (25.0, 110.0, true), (25.0, 85.0, false)] {
+            let doc = in_symbol(text.clone(), Affine::translate((0.0, down)));
+            assert_eq!(taken(typed("Words", 15.0, at), &doc), found, "moved by {down}, text at {at}");
+        }
+    }
+
+    /// An instance that 9-slice guides place part by part isn't looked at. One at its natural size is.
+    #[test]
+    fn an_instance_that_guides_cut_is_not_looked_at() {
+        for (scale, guides, found) in [(2.0, false, true), (2.0, true, false), (1.0, true, true)] {
+            let mut art = rectangle(5.0 / scale, 85.0 / scale, 155.0 / scale, 105.0 / scale);
+            art.appearance = Appearance::basic(pattern_paint("Words"), Paint::None, 0.0).into();
+            let mut doc = in_symbol(art, Affine::scale(scale));
+            doc.set_symbol_nine_slice("Badge", guides.then(SymbolNineSlice::default));
+            assert_eq!(taken(typed("Words", 10.0, 100.0), &doc), found, "{scale} times as large, with guides: {guides}");
+        }
+    }
+
+    /// The art of a symbol instance that gives its symbol other colors or stroke weights isn't looked at.
     #[test]
     fn an_instance_that_changes_its_symbols_colors_is_not_looked_at() {
         type Change = fn(&mut Node);
@@ -1572,6 +1645,7 @@ mod tests {
                 false,
             ),
             ("a color of a repeater", |n| n.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK))), false),
+            ("strokes twice as wide", |n| n.extras_mut().art_stroke_scale = Some(2.0), false),
         ];
         for (what, change, found) in changes {
             let mut doc = plain();

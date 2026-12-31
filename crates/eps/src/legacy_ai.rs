@@ -1835,16 +1835,20 @@ impl WrittenObjects<'_> {
     /// Does `wants` hold for one of the objects?
     fn any(&mut self, wants: impl Fn(&Node) -> bool) -> bool {
         while let Some((n, around, root)) = self.left.pop() {
-            if !is_written(&n, !around.with_hidden && !root) {
+            // Ruler guides are kept in the document's native copy only.
+            if n.is_ruler_guide() || !is_written(&n, !around.with_hidden && !root) {
                 continue;
             }
-            if wants(&n) {
+            if wants(&n) || lends_outline(&n, &wants) {
                 return true;
             }
             let as_paths = around.as_paths || writes_as_paths(&n);
             let redrawn = around.redrawn || as_paths || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
             let around = Around { as_paths, redrawn, ..around };
-            self.left.extend(n.children().into_iter().flatten().map(|c| (c.clone(), around, false)));
+            // The members of a compound path give it their outlines and are not painted themselves.
+            if !matches!(n.kind, NodeKind::Compound { .. }) {
+                self.left.extend(n.children().into_iter().flatten().map(|c| (c.clone(), around, false)));
+            }
             self.add_shown_by(&n, around);
         }
         false
@@ -1914,6 +1918,16 @@ impl WrittenObjects<'_> {
         }
         true
     }
+}
+
+/// Does `wants` hold for an object whose outline the file of `n` has whether or not that object shows: a path
+/// of the compound path `n`, or the clipping path of `n` with the paths in it?
+fn lends_outline(n: &Node, wants: &impl Fn(&Node) -> bool) -> bool {
+    let in_compound = |n: &Node| match &n.kind {
+        NodeKind::Compound { children, .. } => children.iter().any(|c| c.path_data().is_some_and(|p| !p.is_empty()) && wants(c)),
+        _ => false,
+    };
+    in_compound(n) || n.clipping_path().is_some_and(|clip| (wants(clip) || in_compound(clip)) && vectorcraft_effects::clip_outline(clip).is_some())
 }
 
 /// Do paths placed by `xf` keep their corners, each turning the same way: moved, turned or scaled alike in every

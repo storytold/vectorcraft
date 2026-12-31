@@ -655,7 +655,8 @@ private editing data. VectorCraft:
   their layer, are omitted, or are made visible (Hidden Objects, `hiddenObjects: "layer"|"omit"|"visible"`).
   Sublayers become groups; appearances, effects and brushes are expanded; object names are left out, and so are the
   notes, URLs, tags, fold angles, Show Center settings and other data of objects, those in the symbols, pattern
-  tiles, placed files and brushes they draw with included, with a warning; layer
+  tiles, placed files and brushes they draw with included, with a warning (ruler guides, which the file does not hold,
+  give none); layer
   names, spot color and gradient names and the title are written in Windows-1252, with `?` for characters outside
   it (two spot colors or two gradients whose names become the same are numbered).
   In a Classic gradient, stops that mix a spot ink with process inks are written as process colors, with a warning.

@@ -7273,6 +7273,69 @@ fn data_of_objects_that_the_file_does_not_hold_gives_no_warning() {
     assert!(!warned(true, true, HiddenObjects::Omit), "a hidden instance that is left out");
 }
 
+/// The file has the outlines of the members of a compound path and of a clipping path also where they are hidden
+/// or clear, so data on them gives the warning. The members are not painted themselves, so data in their
+/// patterns gives none.
+#[test]
+fn data_of_hidden_members_and_clipping_paths_gives_a_warning() {
+    let hide = |n: &mut Node| n.visible = false;
+    let clear = |n: &mut Node| n.opacity = 0.0;
+    let patterned = |n: &mut Node| n.appearance = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Dots"), Paint::None, 0.0).into();
+    let note = |n: &mut Node| n.edit_attrs(|a| a.note = "Cut twice".into());
+    let changes: [(&str, bool, &dyn Fn(&mut Node), [bool; 3]); _] = [
+        ("shown", true, &|_| {}, [true; 3]),
+        ("hidden", true, &hide, [true, true, false]),
+        ("clear", true, &clear, [true, true, false]),
+        ("hidden and without a note", false, &hide, [false; 3]),
+        ("with a noted pattern", false, &patterned, [false, true, true]),
+    ];
+    for (what, noted, change, found) in changes {
+        for (holder, found) in ["a compound path", "a clipping group", "a group"].into_iter().zip(found) {
+            let mut doc = noted_resources();
+            let mut inner = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), red(), Paint::None);
+            change(&mut inner);
+            if noted {
+                note(&mut inner);
+            }
+            inner.set_clipping_path(holder == "a clipping group");
+            let other = shape(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 50.0, 50.0)), red(), Paint::None);
+            let children = vec![Arc::new(inner), Arc::new(other)];
+            let kind = match holder {
+                "a compound path" => NodeKind::Compound { children, rule: FillRule::EvenOdd },
+                _ => NodeKind::Group { children, clip: holder == "a clipping group" },
+            };
+            let mut n = Node::new(doc.alloc_id(), kind);
+            if holder == "a compound path" {
+                n.appearance = Appearance::basic(red(), Paint::None, 0.0).into();
+            }
+            doc.insert(doc.default_layer(), 0, n).unwrap();
+            let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), found, "a path {what} in {holder}");
+        }
+    }
+}
+
+/// The file has no ruler guides, so data on them gives no warning, on a layer or on a sublayer.
+#[test]
+fn data_of_ruler_guides_gives_no_warning() {
+    for nested in [false, true] {
+        let mut doc = Document::new(100.0, 100.0);
+        let ruler = NodeKind::RulerGuide { vertical: true, pos: 20.0, angle: 0.0, artboard: None };
+        let mut guide = Node::new(doc.alloc_id(), ruler);
+        guide.edit_attrs(|a| a.note = "Cut twice".into());
+        let square = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), red(), Paint::None);
+        let mut children = vec![Arc::new(square), Arc::new(guide)];
+        if nested {
+            let mut sublayer = Node::layer(doc.alloc_id(), "Guides", vectorcraft_doc::LayerColor::Preset(2));
+            *sublayer.children_mut().unwrap() = children;
+            children = vec![Arc::new(sublayer)];
+        }
+        *Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() = children;
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), "in a sublayer: {nested}, {:?}", out.warnings);
+    }
+}
+
 /// A document whose pattern Dots, brush Ribbon and symbol Mark hold an object with a note, with an Art brush
 /// Plain, a Calligraphic brush Nib and a dynamic symbol Badge, a red square, that have none.
 fn noted_resources() -> Document {
