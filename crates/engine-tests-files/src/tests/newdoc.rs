@@ -1762,7 +1762,7 @@ fn profile_defaults_replace_the_effects_of_linked_objects() {
     let slots = [linked, other].map(|id| (uid, id, None, 0));
     let effects = |s: &Session| slots.map(|slot| effect_at(&s.doc().unwrap().doc, &slot).cloned());
     let before = effects(&s);
-    assert!(before.iter().all(Option::is_some), "{before:?}");
+    assert_eq!(before.each_ref().map(Option::is_some), [true; 2], "{before:?}");
     slots.iter().for_each(|slot| s.watch_effect(*slot));
     assert_eq!(slots.map(|slot| s.watches_effect(&slot)), [true; 2]);
     let r = s.execute("file.newProfiles.applyDefaults", &json!({"name": "Print"})).unwrap();
