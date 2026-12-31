@@ -47,7 +47,7 @@ mod tests {
     use std::sync::Arc;
 
     use craft_geom::{Rect, shapes};
-    use vectorcraft_doc::{Appearance, ImageMap, LabelStyles, NodeId, ObjectTag, OpacityMask, SeriesPaint};
+    use vectorcraft_doc::{Appearance, ForeignAttribute, ImageMap, LabelStyles, NodeId, ObjectTag, OpacityMask, SeriesPaint};
 
     use super::*;
 
@@ -78,6 +78,9 @@ mod tests {
             ("an event", true, |a| a.events.push(("onclick".into(), "f()".into()))),
             ("a class", true, |a| a.classes.push("part".into())),
             ("an SVG id", true, |a| a.svg_id = Some("lid".into())),
+            ("an attribute of another namespace", true, |a| {
+                a.foreign.push(ForeignAttribute { ns: "urn:plotter".into(), prefix: "plotter".into(), name: "pen".into(), value: "2".into() });
+            }),
             ("a tag", true, |a| a.tags.push(ObjectTag { id: 90, name: "part".into(), value: "lid".into() })),
         ];
         for (what, data, change) in cases {
