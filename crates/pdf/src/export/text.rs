@@ -918,9 +918,12 @@ fn draws_nothing(g: &PositionedGlyph, characters: &str) -> bool {
         return true;
     }
     // Shapers put the space's glyph in place of a format character, which can follow a letter that has
-    // a glyph of its own.
+    // a glyph of its own. A letter that the font gives the space's glyph too is missing.
+    let letter = characters.chars().find(|c| !vectorcraft_text::is_format_control(*c));
     characters.chars().any(vectorcraft_text::is_format_control)
-        && vectorcraft_text::FontDb::global().face_by_id(g.font_id).is_some_and(|face| face.glyph_for(' ') == g.gid)
+        && vectorcraft_text::FontDb::global()
+            .face_by_id(g.font_id)
+            .is_some_and(|face| face.glyph_for(' ') == g.gid && letter.is_none_or(|c| face.glyph_for(c) != g.gid))
 }
 
 /// Is `g` drawn beside the text, its characters written as invisible text?

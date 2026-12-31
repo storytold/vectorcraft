@@ -1303,7 +1303,7 @@ fn a_glyph_whose_colours_are_left_out_warns_in_outlined_type() {
     let filled = CharStyle { font_family: FAMILY.into(), size: 24.0, fill: black.clone(), ..CharStyle::default() };
     let stroked = CharStyle { fill: Paint::None, stroke: black, stroke_width: 1.0, ..filled.clone() };
     for (style, outline_text) in [(filled, true), (stroked, false)] {
-        for (text, warnings) in [(format!("{COLOUR_CHAR}F"), 1), ("\u{200D}F".to_string(), 0)] {
+        for (text, warnings) in [(format!("{COLOUR_CHAR}F"), 1), (format!("{COLOUR_CHAR}\u{200D}F"), 1), ("\u{200D}F".to_string(), 0)] {
             let mut d = doc(300.0, 100.0);
             let t = TextObject::point(Point::new(10.0, 50.0), &text, style.clone());
             add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
