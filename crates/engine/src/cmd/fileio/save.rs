@@ -22,10 +22,10 @@ use vectorcraft_render::effects::stroke::{
 
 use super::super::links::{LinkBase, LinkPaths};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param, switch_or};
-use super::load::{WrittenFile, load_source_with};
+use super::load::{ResolvedFile, WrittenFile, load_source_with};
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, LossySource, file_stem, format, format_for_name, is_loss_of,
-    read_document_file, same_file, with_compression_pref, write_encoded,
+    ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, LossySource, export_destination_key, file_stem, format, format_for_name,
+    is_loss_of, read_document_file, same_file, with_compression_pref, write_encoded,
 };
 use crate::{DocState, Prefs};
 
@@ -1377,9 +1377,40 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkB
     Ok(enc)
 }
 
+/// Refuse `plan`, a save of the active document, when it would give the document a file that is another open document's own
+/// ([`DocState::path`]) or that a running save is giving one ([`Session::saving_files`]): two documents with one file could
+/// each replace what the other saved. A copy, a template and a save to the document's own file pass, and so does a path that
+/// the running request may not write, which the write refuses. The web, which downloads under a name, has no files that
+/// documents could share.
+pub fn check_not_open_elsewhere(s: &Session, plan: &SavePlan) -> Result<()> {
+    if cfg!(target_arch = "wasm32") || !plan.retargets() {
+        return Ok(());
+    }
+    let (Some(path), Some(st)) = (plan.path.as_deref(), s.active()) else { return Ok(()) };
+    let own = st.path.as_deref().filter(|_| !st.converted && !st.recovered);
+    if own == Some(path) || crate::file_access::check_write_unrecorded(path).is_err() {
+        return Ok(());
+    }
+    let target = ResolvedFile::new(path);
+    // Two files that are not there are compared by the files their writes create, without the case of their names.
+    let created = target.real().is_none().then(|| export_destination_key(path));
+    let is_target = |file: &str| {
+        let is_created = |created: &std::path::PathBuf| ResolvedFile::new(file).real().is_none() && export_destination_key(file) == *created;
+        target.is(file) || created.as_ref().is_some_and(is_created)
+    };
+    let open = s.documents().iter().filter_map(|other| Some((other.uid, other.path.as_deref()?)));
+    let saving = s.saving_files.iter().map(|(uid, file)| (*uid, file.as_str()));
+    let mut others = open.chain(saving).filter(|(uid, _)| *uid != st.uid).map(|(_, file)| file);
+    if !others.any(is_target) {
+        return Ok(());
+    }
+    Err(bad(plan.mode.command(), format!("{path} is open in another document: save under another name, or close that document first")))
+}
+
 /// Snapshot the active document's confirmed drawing for `plan` (stamping File Info's dates on the
 /// snapshot when the file becomes the document's own; the live document gets them in [`SaveJob::finish`]).
-/// Bad options fail here, before anything is encoded.
+/// Bad options fail here, before anything is encoded. The caller refuses a file that another open document has
+/// ([`check_not_open_elsewhere`]).
 pub fn save_job(s: &mut Session, plan: SavePlan) -> Result<SaveJob> {
     // A Shape Builder merge still being computed for a click is saved with the document.
     s.finish_tool_edit_later()?;
@@ -1932,8 +1963,10 @@ impl SaveJob {
 }
 
 /// Encode `plan` and write it with `write`, then make the file the document's own (see
-/// [`SaveJob`]). Without a path the document is unchanged.
+/// [`SaveJob`]). Without a path the document is unchanged. A file that another open document has is refused
+/// ([`check_not_open_elsewhere`]).
 pub fn save_with(s: &mut Session, plan: SavePlan, write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+    check_not_open_elsewhere(s, &plan)?;
     let job = save_job(s, plan)?;
     let uid = s.doc()?.uid;
     let out = job.write(write)?;
@@ -2062,6 +2095,7 @@ fn save_unless(
     before_write: &mut dyn FnMut(&str),
 ) -> Result<Value> {
     let plan = save_plan(s, mode, p)?;
+    check_not_open_elsewhere(s, &plan)?;
     let job = save_job(s, plan)?;
     let given = job.plan.path_given;
     let job = if given { job } else { job.naming_refusals() };
@@ -2293,7 +2327,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Save As…",
             ["File"],
             Some("Cmd+Shift+S"),
-            "{…as document.save} {path?, format?: vectorcraft|template|pdf|svg|svgz|ai|eps (default: the path's extension, else the document's own; ait, a .ait template, is written by file.saveAsTemplate), options?, svg?, precision?, modified?} the document takes on the new path, name and format (except a template, which is always a copy) → {path, format, bytes, warnings}; no path → {dataBase64, format, name, folder?, warnings}",
+            "{…as document.save} {path?, format?: vectorcraft|template|pdf|svg|svgz|ai|eps (default: the path's extension, else the document's own; ait, a .ait template, is written by file.saveAsTemplate), options?, svg?, precision?, modified?} With a path, the document takes on the new path, name and format unless it writes a template. A save fails if it would give the document a file that another open document already owns. Path → {path, format, bytes, warnings}; no path → {dataBase64, format, name, folder?, warnings}",
             has_doc,
             |s, p| save(s, SaveMode::SaveAs, p)
         ),

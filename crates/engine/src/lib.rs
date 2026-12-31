@@ -638,6 +638,10 @@ pub struct Session {
     /// The changes the kept runs made to the workspaces, until the frontend takes them
     /// ([`Session::take_script_workspace_changes`]).
     pub(crate) script_workspace_changes: Vec<script::workspaces::WorkspaceChange>,
+    /// The files that the frontend's running saves make documents' own once they are written, each with its document's uid:
+    /// a save of another document does not take them ([`cmd::fileio::check_not_open_elsewhere`]). Empty without
+    /// background saves.
+    pub saving_files: Vec<(u64, String)>,
     /// The desktop app supplies each window by (document uid, runtime window identity) while a
     /// script runs. Scripts read them as `Document.views`, and the app applies their zoom, center,
     /// and screen mode. This list is empty without windows (headless).
