@@ -32,20 +32,6 @@ fn path_steps(ap: &ArcPath, glyphs: &[SGlyph], from: f64, spacing: f64, in_block
         .collect()
 }
 
-/// The step and advance for bending a glyph, using the nearest letter in a mark's cluster.
-fn bend_metrics(placed: &[(&SGlyph, f64)], i: usize) -> (f64, f64) {
-    let (g, step) = placed[i];
-    if g.adv.abs() > 1e-9 {
-        return (step, g.adv);
-    }
-    let before = placed[..i].iter().rev();
-    let after = placed[i + 1..].iter();
-    let letter = |(h, _): &(&SGlyph, f64)| h.adv > 1e-9;
-    let before = before.take_while(|(h, _)| h.byte == g.byte).position(letter).map(|d| i - 1 - d);
-    let after = after.take_while(|(h, _)| h.byte == g.byte).position(letter).map(|d| i + 1 + d);
-    [before, after].into_iter().flatten().min_by_key(|&j| i.abs_diff(j)).map_or((1.0, 1.0), |j| (placed[j].1, placed[j].0.adv))
-}
-
 /// How closely a bent glyph's curves follow the path (text space units).
 const BEND_TOLERANCE: f64 = 0.01;
 
@@ -215,6 +201,65 @@ fn subpath_stretch(ap: &ArcPath, ends: &[f64], middle: f64) -> Option<(f64, f64)
     let start = i.checked_sub(1).map_or(0.0, |before| ends[before]);
     let round = middle - wrap_distance(ap, middle);
     Some((round + start, round + (ends[i] - 1e-6).max(start)))
+}
+
+/// What a glyph's [`GlyphBend`] takes from the letter it bends with.
+#[derive(Clone, Copy)]
+struct BendMetrics {
+    step: f64,
+    advance: f64,
+    /// The stretch of the path the letter's subpath takes ([`subpath_stretch`]).
+    stretch: Option<(f64, f64)>,
+}
+
+/// Is `g` a mark: a glyph without a width of its own, in the font or once shaped? The tracking, manual
+/// kerning and Insert Aki its advance holds are no width of its own.
+fn is_mark(g: &SGlyph) -> bool {
+    g.face.advance(g.gid) == 0.0 || (g.adv - g.spacing).abs() <= 1e-9
+}
+
+/// Checks whether a glyph's step stays on one subpath and does not cross the compound path's wrap.
+fn on_one_subpath(ap: &ArcPath, ends: &[f64], s: f64, step: f64) -> bool {
+    let (from, to) = (s + step * 1e-6, s + step * (1.0 - 1e-6));
+    ends.is_empty()
+        || (subpath_at(ap, ends, from) == subpath_at(ap, ends, to)
+            && (!ap.is_closed() || (0.0..ap.len()).contains(&(wrap_distance(ap, from) + (to - from)))))
+}
+
+/// The bend metrics of each of the glyphs `placed` from `s0`. A mark has those of the nearest letter in
+/// its cluster, or a step and an advance of 1 without one. `None` for a glyph whose letter crosses from
+/// one subpath to another, which is not bent.
+fn bend_metrics(placed: &[(&SGlyph, f64)], ap: &ArcPath, ends: &[f64], s0: f64) -> Vec<Option<BendMetrics>> {
+    let mut metrics = Vec::with_capacity(placed.len());
+    let mut x = 0.0;
+    for cluster in placed.chunk_by(|a, b| a.0.byte == b.0.byte) {
+        let first = metrics.len();
+        let mut letter = None;
+        for &(g, step) in cluster {
+            let s = s0 + x;
+            let i = metrics.len();
+            let at = |bend_step, advance| {
+                on_one_subpath(ap, ends, s, step).then(|| BendMetrics {
+                    step: bend_step,
+                    advance,
+                    stretch: subpath_stretch(ap, ends, s + step * 0.5),
+                })
+            };
+            let bend = if is_mark(g) {
+                letter.map_or_else(|| at(1.0, 1.0), |j: usize| metrics[j])
+            } else {
+                let bend = at(step, g.adv);
+                // Reassign the preceding marks that are closer to this letter. Ties stay left.
+                let nearer = letter.map_or(first, |j| j + (i - j) / 2 + 1);
+                metrics[nearer..].fill(bend);
+                letter = Some(i);
+                bend
+            };
+            metrics.push(bend);
+            x += step;
+        }
+    }
+    metrics
 }
 
 /// The block each of the glyphs `placed` is in, each with its step along the path from `s0`. A block
@@ -916,13 +961,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     let blocks = joined_blocks(&placed, s0, |g, middle| {
         (in_block(g) && !(hides && middle < 0.0)).then(|| (paras.partition_point(|p| p.start <= g.byte), subpath_at(&ap, &ends, middle)))
     });
-    // A glyph over the end of a subpath is not bent, which would stretch it across the gap.
-    let on_one = |s: f64, step: f64| {
-        let (from, to) = (s + step * 1e-6, s + step * (1.0 - 1e-6));
-        ends.is_empty()
-            || (subpath_at(&ap, &ends, from) == subpath_at(&ap, &ends, to)
-                && (!ap.is_closed() || (0.0..ap.len()).contains(&(wrap_distance(&ap, from) + (to - from)))))
-    };
+    let bends = (bends_joined(t.path_effect) && !vertical).then(|| bend_metrics(&placed, &ap, &ends, s0)).unwrap_or_default();
     let frame = |s: f64, step: f64, advance: f64, rise: f64, block: Option<InBlock>| {
         let (at, from) = block.unwrap_or((s + step * 0.5, -advance * 0.5));
         let (p, dir) = ap.at(at);
@@ -1008,9 +1047,10 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         }
         // A glyph of a script whose letters join is bent along a curved path (Rainbow and Skew), so
         // its joining strokes meet its neighbours' instead of standing off the curve.
-        if !hidden && bends_joined(t.path_effect) && joins(g) && !cx.vertical && on_one(s, step) {
-            let stretch = subpath_stretch(&ap, &ends, middle);
-            let (step, advance) = bend_metrics(&placed, i);
+        if !hidden
+            && joins(g)
+            && let Some(Some(BendMetrics { step, advance, stretch })) = bends.get(i).copied()
+        {
             let bend = GlyphBend { s, step, advance, rise, upright: t.path_effect == PathEffect::Skew };
             if let Some(last) = cx.out.glyphs.last_mut()
                 && last.image.is_none()
@@ -1047,7 +1087,8 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
 #[cfg(test)]
 mod tests {
     use super::{
-        Affine, ArcPath, BezPath, GlyphBend, PathData, PathEl, Point, Vec2, bend_outline, gravity, longest_start_tried, subpath_at, subpath_ends,
+        Affine, ArcPath, BEND_MAX_ELEMENTS, BezPath, GlyphBend, PathData, PathEl, Point, Vec2, bend_outline, gravity, longest_start_tried,
+        subpath_at, subpath_ends,
     };
     use craft_geom::{Rect, shapes};
 
@@ -1089,6 +1130,7 @@ mod tests {
             let bend = GlyphBend { s, step: w, advance: w, rise, upright: false };
             let bent = bend_outline(&block(w, h), Affine::IDENTITY, &ap, &bend, None).expect("a turning path bends the outline");
             let points = end_points(&bent);
+            assert!(points.len() > 4);
             let (base, top) = (r + side * rise, r + side * (rise + h));
             let corners = [at_radius(p0, base), at_radius(p1, base), at_radius(p1, top), at_radius(p0, top)];
             for c in corners {
@@ -1115,10 +1157,32 @@ mod tests {
         let bend = GlyphBend { s: 30.0, step: 40.0, advance: 40.0, rise: 0.0, upright: false };
         assert!(bend_outline(&block(40.0, 20.0), Affine::IDENTITY, &line, &bend, None).is_none());
         let circle = ArcPath::new(&shapes::ellipse(Rect::new(0.0, 0.0, 200.0, 200.0)));
-        assert!(bend_outline(&block(40.0, 20.0), Affine::IDENTITY, &circle, &bend, None).is_some());
         for bend in [GlyphBend { advance: 0.0, ..bend }, GlyphBend { step: 0.0, ..bend }] {
             assert!(bend_outline(&block(40.0, 20.0), Affine::IDENTITY, &circle, &bend, None).is_none());
         }
+    }
+
+    #[test]
+    fn bending_rejects_nonfinite_metrics_and_oversized_outlines() {
+        let circle = ArcPath::new(&shapes::ellipse(Rect::new(0.0, 0.0, 200.0, 200.0)));
+        let bend = GlyphBend { s: 30.0, step: 40.0, advance: 40.0, rise: 0.0, upright: false };
+        let outline = block(40.0, 20.0);
+        let bent = bend_outline(&outline, Affine::IDENTITY, &circle, &bend, None).expect("a valid rectangle bends");
+        assert!(bent.elements().len() > outline.elements().len());
+        for invalid in [
+            GlyphBend { s: f64::NAN, ..bend },
+            GlyphBend { step: f64::INFINITY, ..bend },
+            GlyphBend { advance: f64::INFINITY, ..bend },
+            GlyphBend { rise: f64::NAN, ..bend },
+        ] {
+            assert!(bend_outline(&outline, Affine::IDENTITY, &circle, &invalid, None).is_none(), "{invalid:?}");
+        }
+        let mut oversized = BezPath::new();
+        for _ in 0..=BEND_MAX_ELEMENTS / outline.elements().len() {
+            oversized.extend(outline.elements().iter().copied());
+        }
+        assert!(oversized.elements().len() > BEND_MAX_ELEMENTS);
+        assert!(bend_outline(&oversized, Affine::IDENTITY, &circle, &bend, None).is_none());
     }
 
     /// An outline over an S-shaped piece of path is bent, though the path runs the same way at both

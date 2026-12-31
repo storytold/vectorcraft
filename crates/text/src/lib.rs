@@ -289,8 +289,8 @@ pub struct PositionedGlyph {
 }
 
 /// How a glyph on a path is bent along it: a point of its pen space (x along its advance from its
-/// left end, y down from the baseline) goes to `P(s + x · step / advance) + (y + rise) · D` there,
-/// `P` the path's point at a distance along it, held within the glyph's subpath on a compound path.
+/// left end, y down from the baseline) goes to `P(s + x · step / advance) + (y + rise) · D`.
+/// `P` is the path's point at a distance along it, held within the letter's subpath on a compound path.
 /// `D` is the path's normal there, on the glyph's lower side (Rainbow), or straight down the text
 /// space's y axis when [`Self::upright`] (Skew). A mark uses its own pen position and its letter's
 /// step and advance, or 1 for both if it has no letter.

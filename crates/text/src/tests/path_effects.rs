@@ -380,15 +380,19 @@ const BLOCK: f64 = 12.0;
 /// A font whose Arabic letters are blocks as wide as their advance (half an em) and a quarter of an
 /// em tall, standing on the baseline: the edges of two letters side by side fall together.
 fn block_letters() -> FontDb {
-    block_letters_with_ink(500.0)
+    block_letters_with(500.0, 0.0)
 }
 
-/// Block letters with the given ink width in font units.
-fn block_letters_with_ink(width: f64) -> FontDb {
+/// Block letters with ink `width` wide and an accent the font gives the advance `mark_advance`, in
+/// font units.
+fn block_letters_with(width: f64, mark_advance: f64) -> FontDb {
     let db = FontDb::with_font_dirs(vec![]);
     let block = kurbo::Rect::new(0.0, 0.0, width, 250.0).to_path(0.1);
-    let mut glyphs: Vec<FileGlyph> = ['س', 'ل', 'م'].map(|ch| FileGlyph { ch, outline: block.clone(), advance: 500.0 }).into();
+    let mut glyphs: Vec<FileGlyph> = ['س', 'ل', 'م', 'ᠠ'].map(|ch| FileGlyph { ch, outline: block.clone(), advance: 500.0 }).into();
     glyphs.push(FileGlyph { ch: ' ', outline: kurbo::BezPath::new(), advance: 250.0 });
+    // The acute accent follows the left-to-right Mongolian letter at the end of its advance.
+    let mark = kurbo::Rect::new(-375.0, 300.0, -250.0, 400.0).to_path(0.1);
+    glyphs.push(FileGlyph { ch: '\u{0301}', outline: mark, advance: mark_advance });
     let info = FileFontInfo { family: "Block Letters".into(), style: "Regular".into(), ascent: 800.0, descent: -200.0, ..Default::default() };
     let Some(font) = build_file_font(&info, &glyphs) else { panic!("the test font builds") };
     assert_eq!(db.add_font(font), 1);
@@ -520,7 +524,7 @@ fn a_joined_word_over_two_subpaths_stays_on_them() {
 /// Ink beyond the end of a subpath stays at its end when the letter's advance fits on it.
 #[test]
 fn bent_ink_that_overhangs_a_subpath_stays_on_it() {
-    let db = block_letters_with_ink(1000.0);
+    let db = block_letters_with(1000.0, 0.0);
     let mut two = kurbo::BezPath::new();
     two.move_to((0.0, 0.0));
     two.quad_to((60.0, 0.0), (60.0, 60.0));
@@ -536,10 +540,90 @@ fn bent_ink_that_overhangs_a_subpath_stays_on_it() {
         let l = layout(&db, &t);
         assert_eq!(l.glyphs.len(), 1, "{effect:?}");
         let g = &l.glyphs[0];
-        assert!(g.bend.is_some(), "{effect:?}: the letter fits on the first subpath");
+        let bend = g.bend.expect("the letter bends on the first subpath");
+        assert!((bend.s + bend.step * 1.5 - first.len()).abs() < 1e-6, "{effect:?}: {bend:?}");
         let ink = g.outline.bounding_box();
         assert!(ink.x1 < 70.0, "{effect:?}: ink reaches across the gap: {ink:?}");
-        assert!(g.outline.elements().iter().filter_map(|el| el.end_point()).any(|p| p.distance(end) < 0.01), "{effect:?}: ink misses the end");
+        let distance = g.outline.elements().iter().filter_map(|el| el.end_point()).map(|p| p.distance(end)).fold(f64::INFINITY, f64::min);
+        assert!(distance < 0.01, "{effect:?}: ink misses the end by {distance} pt");
+    }
+}
+
+/// A mark whose pen is at a seam uses its letter's subpath.
+#[test]
+fn a_mark_at_a_seam_stays_with_its_letter() {
+    let db = block_letters();
+    let mut two = kurbo::BezPath::new();
+    two.move_to((0.0, 0.0));
+    two.quad_to((60.0, 0.0), (60.0, 60.0));
+    let seam = craft_geom::ArcPath::new(&craft_geom::PathData::from_bezpath(&two)).len();
+    two.move_to((500.0, 0.0));
+    two.quad_to((560.0, 0.0), (560.0, 60.0));
+    let path = craft_geom::PathData::from_bezpath(&two);
+    let length = craft_geom::ArcPath::new(&path).len();
+    for effect in [PathEffect::Rainbow, PathEffect::Skew] {
+        let start = (seam - BLOCK) / length;
+        let l = layout(&db, &blocks_on_path("ᠠ\u{0301}", &path, start, effect));
+        let [letter, mark] = l.glyphs.as_slice() else { panic!("{effect:?}: expected a letter and a mark") };
+        assert_eq!(letter.byte, mark.byte);
+        assert_eq!(mark.advance, 0.0);
+        let a = letter.bend.expect("the letter bends up to the seam");
+        let b = mark.bend.expect("the mark bends on the letter's subpath");
+        assert!((a.s + a.step - seam).abs() < 1e-6 && (b.s - seam).abs() < 1e-6, "{effect:?}: {a:?} {b:?}");
+        let ink = mark.outline.bounding_box();
+        assert!(ink.x0 > 40.0 && ink.x1 < 80.0, "{effect:?}: {ink:?}");
+
+        let start = (seam - BLOCK * 0.5) / length;
+        let l = layout(&db, &blocks_on_path("ᠠ\u{0301}", &path, start, effect));
+        let [letter, mark] = l.glyphs.as_slice() else { panic!("{effect:?}: expected a letter and a mark") };
+        assert!(letter.bend.is_none() && mark.bend.is_none(), "{effect:?}: the letter crosses the seam");
+    }
+}
+
+/// Tracking on a mark changes its step while its bend still uses its letter's ratio, also for a mark
+/// that has an advance in the font, which shaping takes away.
+#[test]
+fn a_mark_with_tracking_uses_its_letters_bend_ratio() {
+    for (effect, mark_advance) in [(PathEffect::Rainbow, 0.0), (PathEffect::Skew, 0.0), (PathEffect::Rainbow, 250.0)] {
+        let db = block_letters_with(500.0, mark_advance);
+        let mut t = blocks_on_path("ᠠ\u{0301}", &circle(60.0), 0.25, effect);
+        t.runs[0].style.tracking = 125.0;
+        t.path_spacing = 20.0;
+        let l = layout(&db, &t);
+        let [letter, mark] = l.glyphs.as_slice() else { panic!("{effect:?}: expected a letter and a mark") };
+        assert_eq!(letter.byte, mark.byte);
+        assert!((mark.advance - 3.0).abs() < 1e-6, "{effect:?}: {}", mark.advance);
+        let a = letter.bend.expect("the letter bends");
+        let b = mark.bend.expect("the mark bends");
+        assert!((a.step - a.advance).abs() > 0.5, "{effect:?}: Spacing changes the letter's step");
+        assert!((b.s - a.s - a.step).abs() < 1e-6, "{effect:?}: the mark uses its own pen");
+        assert_eq!((b.step, b.advance), (a.step, a.advance), "{effect:?}");
+    }
+}
+
+/// A letter that straddles the wrap stays straight. The next letter bends on the first subpath.
+#[test]
+fn letters_over_the_wrap_of_a_closed_compound_path() {
+    let db = block_letters();
+    let mut two = circle(60.0).to_bezpath();
+    two.extend(kurbo::Circle::new((500.0, 0.0), 60.0).to_path(1e-3));
+    let path = craft_geom::PathData::from_bezpath(&two);
+    let ap = craft_geom::ArcPath::new(&path);
+    assert!(ap.is_closed());
+    let start = (ap.len() - 0.75 * BLOCK) / ap.len();
+    for effect in [PathEffect::Rainbow, PathEffect::Skew] {
+        let mut t = blocks_on_path("سلم", &path, start, effect);
+        t.para.justify = vectorcraft_doc::Justify::Left;
+        let l = layout(&db, &t);
+        assert_eq!(l.glyphs.len(), 3, "{effect:?}");
+        let over = &l.glyphs[0];
+        assert!(over.bend.is_none(), "{effect:?}: the first letter crosses the wrap");
+        assert!(over.outline.bounding_box().x0 > 400.0, "{effect:?}: the first letter stays on the second subpath");
+        let next = &l.glyphs[1];
+        let bend = next.bend.expect("the next letter bends on the first subpath");
+        assert!((bend.s - ap.len() - 0.25 * BLOCK).abs() < 1e-6, "{effect:?}: {bend:?}");
+        let ink = next.outline.bounding_box();
+        assert!(ink.x0 > -70.0 && ink.x1 < 70.0, "{effect:?}: {ink:?}");
     }
 }
 
