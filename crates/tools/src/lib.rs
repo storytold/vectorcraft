@@ -185,6 +185,17 @@ impl HoverTarget {
     }
 }
 
+/// An open subpath that a tool is drawing on from one of its ends ([`Tool::continued_end`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContinuedEnd {
+    /// The path.
+    pub path: NodeId,
+    /// The subpath's index in the document shown on the canvas.
+    pub subpath: usize,
+    /// Where the subpath's other end is.
+    pub other: Point,
+}
+
 /// A tool state machine.
 pub trait Tool: Send {
     fn id(&self) -> &'static str;
@@ -350,6 +361,12 @@ pub trait Tool: Send {
     /// in (none for a path of one point), while the tool draws one: the Quick Pen toolbar sits
     /// beside it.
     fn drawing_end(&self, _cx: &ToolContext) -> Option<(Point, Option<Vec2>)> {
+        None
+    }
+    /// The end of an open path that the tool is drawing on from. The tools that reverse a path to go
+    /// on from its first anchor (the Pen, Smart Pen and Quick Pen) return none: they always go on
+    /// from the last anchor of the selected path.
+    fn continued_end(&self, _cx: &ToolContext) -> Option<ContinuedEnd> {
         None
     }
     /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it
