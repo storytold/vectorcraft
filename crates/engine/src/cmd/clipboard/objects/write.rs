@@ -595,11 +595,11 @@ impl<'a> Writer<'a> {
     fn image(&mut self, img: &vectorcraft_doc::ImageObject, embedded: bool) -> Option<CoKind> {
         let blob = img.pixels.clone().or_else(|| self.doc.images.get(&img.key).map(|b| Arc::new(b.clone())))?;
         let stored = match (blob.mime.as_str(), &blob.proxy) {
-            (_, Some(proxy)) if blob.bytes.is_empty() => Some(proxy.as_ref()),
-            ("image/png" | "image/jpeg", _) => Some(blob.bytes.as_ref()),
+            (_, Some(proxy)) if blob.bytes.is_empty() => Some(proxy.as_slice()),
+            ("image/png" | "image/jpeg", _) => Some(blob.bytes.as_slice()),
             _ => None,
         }
-        .and_then(|bytes: &[u8]| match image::guess_format(bytes) {
+        .and_then(|bytes| match image::guess_format(bytes) {
             Ok(image::ImageFormat::Png) => Some(("image/png", bytes)),
             Ok(image::ImageFormat::Jpeg) => Some(("image/jpeg", bytes)),
             _ => None,
