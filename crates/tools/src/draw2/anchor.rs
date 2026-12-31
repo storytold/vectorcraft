@@ -29,8 +29,8 @@ use vectorcraft_doc::hit::WHOLE_SEGMENT;
 
 use super::{FEEDBACK, anchor_owners, hit_owner_anchor, hit_owner_segment, insert_anchor, remove_anchor};
 use crate::direct::{Masks, hit_handle_over, may_reach, nearest_shown};
-use crate::guides::{DrawSnap, HandleSnap};
-use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
+use crate::guides::{DrawSnap, HandleSnap, SnappedObject};
+use crate::{Action, Cursor, HoverTarget, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 use craft_geom::constrain_angle_from;
 
 #[derive(Clone, Copy, Debug)]
@@ -389,6 +389,14 @@ struct ScissorsHover {
     zoom: f64,
     isolation: Option<NodeId>,
     selection_tolerance: f64,
+    anchor_size: u32,
+}
+
+impl ScissorsHover {
+    /// Whether a click reaches as far for a path and for an anchor as when the pointer hovered.
+    fn same_reach(&self, cx: &ToolContext) -> bool {
+        self.selection_tolerance == cx.selection_tolerance && self.anchor_size == cx.anchor_size
+    }
 }
 
 /// What the nearest-point search's result depends on, beyond the hover itself: a redraw with
@@ -449,6 +457,8 @@ pub struct AnchorTool {
     /// Scissors uses the drawing tools' targets; Anchor Point keeps its own handle snap above.
     scissors_snap: DrawSnap,
     scissors_hover: Option<ScissorsHover>,
+    /// The path that the click of the last Scissors hover or press cuts.
+    scissors_object: SnappedObject,
     /// Cursor snaps keep their targets without changing the hover or its guides.
     scissors_cursor_snap: RefCell<DrawSnap>,
     /// The nearest-point search's last result, kept for redraws of the same hover.
@@ -491,6 +501,7 @@ impl AnchorTool {
             snap: HandleSnap::default(),
             scissors_snap: DrawSnap::default(),
             scissors_hover: None,
+            scissors_object: SnappedObject::default(),
             scissors_cursor_snap: RefCell::new(DrawSnap::default()),
             scissors_nearest_cache: RefCell::new(None),
             measure: None,
@@ -503,6 +514,7 @@ impl AnchorTool {
     fn clear_scissors_snap(&mut self) {
         self.scissors_snap.clear();
         self.scissors_hover = None;
+        self.scissors_object = SnappedObject::default();
         *self.scissors_nearest_cache.get_mut() = None;
     }
 
@@ -579,8 +591,17 @@ impl AnchorTool {
         if fallback {
             self.scissors_snap.clear();
         }
-        self.scissors_hover =
-            Some(ScissorsHover { raw, shared, snapped, zoom: cx.zoom, isolation: cx.isolation, selection_tolerance: cx.selection_tolerance });
+        self.scissors_hover = Some(ScissorsHover {
+            raw,
+            shared,
+            snapped,
+            zoom: cx.zoom,
+            isolation: cx.isolation,
+            selection_tolerance: cx.selection_tolerance,
+            anchor_size: cx.anchor_size,
+        });
+        let owner = cut.filter(|cut| cut.point(cx).is_some()).map(|cut| cut.subpath().0);
+        self.scissors_object = SnappedObject::new(cx, raw, owner);
         cut
     }
 
@@ -1320,6 +1341,15 @@ impl Tool for AnchorTool {
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.handle_hover = None;
         self.clear_scissors_snap();
+    }
+    /// The path that a Scissors click at `p` cuts. None where it cuts none, while Alt adds an anchor, and
+    /// after the selection tolerance or the anchor size changed, until the pointer moves.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
+        let same_reach = self.scissors_hover.as_ref().is_some_and(|hover| hover.same_reach(cx));
+        if self.id != "scissors" || scissors_adds(mods) || !same_reach {
+            return None;
+        }
+        self.scissors_object.at(cx, p).map(HoverTarget::object)
     }
     fn wants_rehover(&self) -> bool {
         self.id == "scissors" && self.scissors_hover.is_some()

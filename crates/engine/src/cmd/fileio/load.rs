@@ -4789,8 +4789,9 @@ fn real_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::canonicalize(at).ok()
 }
 
-/// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
-pub(crate) fn same_file(a: &str, b: &str) -> bool {
+/// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)? When one
+/// of them does not lead to a file that is there, they do only if their text is the same.
+pub fn same_file(a: &str, b: &str) -> bool {
     ResolvedFile::new(a).is(b)
 }
 

@@ -147,6 +147,8 @@ pub(crate) struct Interp<'a> {
     pub running: Vec<Rc<RefCell<Stream>>>,
     pub stack: Vec<Obj>,
     pub dicts: Vec<DictRef>,
+    /// Stack positions of dictionaries that list glyph names on demand.
+    pub(super) glyph_dicts: Vec<usize>,
     system: DictRef,
     user: DictRef,
     global: DictRef,
@@ -213,6 +215,10 @@ pub(crate) struct Interp<'a> {
     /// What the `CharStrings` dictionaries of the fonts the file only names are copied from, by the installed font they are
     /// set in and the names they can have (see `text`).
     pub char_strings: HashMap<(Option<u32>, super::text::GlyphNames), Dict>,
+    /// Those dictionaries of the fonts with Latin letters, each with the installed font it stands for: the
+    /// other glyph names are looked up there (see `text`). The last dictionary has the names of those that
+    /// the program has removed.
+    pub named_faces: Vec<(DictRef, std::sync::Arc<vectorcraft_text::FontFace>, DictRef)>,
     /// The CIDFonts a FontSet's Compact Font Format data defined, by the dictionary that stands for
     /// the data in theirs: the data and the font's index in it (see `cid`).
     pub cff: Vec<(DictRef, Rc<super::cid::Cff>)>,
@@ -426,6 +432,7 @@ impl<'a> Interp<'a> {
             running: vec![],
             stack: vec![],
             dicts: vec![system.clone(), global.clone(), user.clone()],
+            glyph_dicts: vec![],
             system,
             user,
             global,
@@ -457,6 +464,7 @@ impl<'a> Interp<'a> {
             cmaps: vec![],
             type1: vec![],
             char_strings: HashMap::new(),
+            named_faces: vec![],
             cff: vec![],
             cid_subrs: vec![],
             cid_collections: super::cid::Collections::default(),
@@ -514,6 +522,7 @@ impl<'a> Interp<'a> {
             }
         }
         self.dicts.clear();
+        self.glyph_dicts.clear();
         self.stack.clear();
         self.journal.clear();
         // What the program linked into itself, reachable or not.
@@ -649,7 +658,80 @@ impl<'a> Interp<'a> {
     /// The value of any key (`load` takes numbers too) on the dictionary stack.
     fn lookup_key(&mut self, key: &Key) -> Res<Option<Obj>> {
         self.spend_lookup(key)?;
+        if self.has_glyph_dict(key) {
+            return Ok(self.dict_listing(key)?.map(|(_, value)| value.unwrap_or_else(|| Obj::string(vec![]))));
+        }
         Ok(self.dicts.iter().rev().find_map(|d| d.borrow().get(key).cloned()))
+    }
+
+    /// The topmost dictionary with an entry for `key`.
+    fn dict_with(&mut self, key: &Key) -> Res<Option<DictRef>> {
+        self.spend_lookup(key)?;
+        if self.has_glyph_dict(key) {
+            return Ok(self.dict_listing(key)?.map(|(d, _)| d));
+        }
+        Ok(self.dicts.iter().rev().find(|d| d.borrow().contains_key(key)).cloned())
+    }
+
+    /// Check whether a name can be listed by a stacked glyph dictionary.
+    fn has_glyph_dict(&self, key: &Key) -> bool {
+        !self.glyph_dicts.is_empty() && matches!(key, Key::Name(_))
+    }
+
+    /// Find the first entry, including glyphs listed on demand.
+    fn dict_listing(&mut self, key: &Key) -> Res<Option<(DictRef, Option<Obj>)>> {
+        let mut glyphs = self.glyph_dicts.len();
+        for i in (0..self.dicts.len()).rev() {
+            let Some(d) = self.dicts.get(i) else { continue };
+            if let Some(value) = d.borrow().get(key).cloned() {
+                return Ok(Some((d.clone(), Some(value))));
+            }
+            if glyphs > 0 && self.glyph_dicts.get(glyphs - 1) == Some(&i) {
+                glyphs -= 1;
+                let d = d.clone();
+                if self.glyph_listed(&d, key)?.is_some() {
+                    return Ok(Some((d, None)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Push a dictionary and record its position if it lists glyphs.
+    fn push_dict(&mut self, d: DictRef) -> Res {
+        if !self.named_faces.is_empty() {
+            self.spend(self.named_faces.len().div_ceil(16) as u64)?;
+            if self.named_faces.iter().any(|(strings, ..)| strings.same(&d)) {
+                self.glyph_dicts.push(self.dicts.len());
+            }
+        }
+        self.dicts.push(d);
+        Ok(())
+    }
+
+    /// Pop a dictionary and remove its recorded glyph position.
+    pub(super) fn pop_dict_stack(&mut self) {
+        self.dicts.pop();
+        if self.glyph_dicts.last() == Some(&self.dicts.len()) {
+            self.glyph_dicts.pop();
+        }
+    }
+
+    /// `undef`: remove a key from a dictionary, also a glyph name that it only lists ([`Self::glyph_listed`]).
+    fn undef(&mut self) -> Res {
+        let k = self.pop()?;
+        let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+        let d = self.pop_dict()?;
+        // Only what is put back later keeps the key of an entry removed.
+        if self.keeps_old_values() {
+            self.keep_key(&k, &key)?;
+        }
+        self.insert(&d, key.clone(), None)?;
+        if let Some(removed) = self.glyph_listed(&d, &key)? {
+            self.keep_key_in(&removed, &k, &key)?;
+            self.insert(&removed, key, Some(Obj::Null))?;
+        }
+        Ok(())
     }
 
     /// Count looking `key` up on the dictionary stack: one operation for each 16 dictionaries, and
@@ -691,12 +773,26 @@ impl<'a> Interp<'a> {
         self.undo.is_some() || !self.saves.is_empty()
     }
 
+    /// `get` of a dictionary: what `d` has under key `k`.
+    fn value_in(&mut self, d: &DictRef, k: &Obj) -> Res<Obj> {
+        let key = self.key_of(k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+        let value = d.borrow().get(&key).cloned();
+        match value {
+            Some(value) => Ok(value),
+            None if self.glyph_listed(d, &key)?.is_some() => Ok(Obj::string(vec![])),
+            None => Err(PsError::Ps("undefined", show_text(k))),
+        }
+    }
+
     /// `known`: a key may be any object but null (PLRM 3rd ed., §3.3.9, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>),
     /// and one that can't be a key here (an array, a dictionary, a real with a fraction) is in no
     /// dictionary, since `put` here refuses it.
     fn known(&mut self, d: &DictRef, k: &Obj) -> Res<bool> {
         match self.key_of(k)? {
-            Some(key) => Ok(d.borrow().contains_key(&key)),
+            Some(key) => {
+                let found = d.borrow().contains_key(&key);
+                Ok(found || self.glyph_listed(d, &key)?.is_some())
+            }
             None if matches!(k, Obj::Null) => ps_err("typecheck", "known"),
             None => Ok(false),
         }
@@ -905,11 +1001,13 @@ impl<'a> Interp<'a> {
         self.undo = Some(vec![]);
         // Copies, so a procedure that counts or reads the operands under its own gives the value it
         // gives in the program. `spare` pays for the time they take.
-        let copied = std::mem::size_of_val(self.stack.as_slice()) + std::mem::size_of_val(self.dicts.as_slice());
+        let copied = std::mem::size_of_val(self.stack.as_slice())
+            + std::mem::size_of_val(self.dicts.as_slice())
+            + std::mem::size_of_val(self.glyph_dicts.as_slice());
         let r = self.spend_bytes(copied).and_then(|()| {
-            let (stack, dicts) = (self.stack.clone(), self.dicts.clone());
+            let (stack, dicts, glyph_dicts) = (self.stack.clone(), self.dicts.clone(), self.glyph_dicts.clone());
             let r = f(self);
-            (self.stack, self.dicts) = (stack, dicts);
+            (self.stack, self.dicts, self.glyph_dicts) = (stack, dicts, glyph_dicts);
             r
         });
         // The newest change is undone first.
@@ -1664,11 +1762,7 @@ impl<'a> Interp<'a> {
                 let o = match self.pop()? {
                     Obj::Array { items, .. } => items.get(index(&k)?).ok_or(PsError::Ps("rangecheck", String::new()))?,
                     Obj::Str(s) | Obj::ExecStr(s) => Obj::Int(i64::from(s.get(index(&k)?).ok_or(PsError::Ps("rangecheck", String::new()))?)),
-                    Obj::Dict(d) => {
-                        let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
-                        let v = d.borrow().get(&key).cloned();
-                        v.ok_or_else(|| PsError::Ps("undefined", show_text(&k)))?
-                    }
+                    Obj::Dict(d) => self.value_in(&d, &k)?,
                     _ => return ps_err("typecheck", ""),
                 };
                 self.push(o)?;
@@ -1747,14 +1841,14 @@ impl<'a> Interp<'a> {
                 if self.dicts.len() >= MAX_DICTS {
                     return Err(PsError::Limit("the dictionary stack overflowed"));
                 }
-                self.dicts.push(d);
+                self.push_dict(d)?;
             }
             End => {
                 // systemdict, globaldict and userdict stay.
                 if self.dicts.len() <= 3 {
                     return ps_err("dictstackunderflow", "end");
                 }
-                self.dicts.pop();
+                self.pop_dict_stack();
             }
             Def => {
                 let v = self.pop()?;
@@ -1774,8 +1868,7 @@ impl<'a> Interp<'a> {
                 let v = self.pop()?;
                 let k = self.pop()?;
                 let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
-                self.spend_lookup(&key)?;
-                let d = self.dicts.iter().rev().find(|d| d.borrow().contains_key(&key)).or(self.dicts.last()).cloned();
+                let d = self.dict_with(&key)?.or_else(|| self.dicts.last().cloned());
                 let d = d.ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
                 self.keep_key_in(&d, &k, &key)?;
                 self.insert(&d, key, Some(v))?;
@@ -1789,8 +1882,7 @@ impl<'a> Interp<'a> {
             Where => {
                 let k = self.pop()?;
                 let k = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
-                self.spend_lookup(&k)?;
-                match self.dicts.iter().rev().find(|d| d.borrow().contains_key(&k)).cloned() {
+                match self.dict_with(&k)? {
                     Some(d) => {
                         self.push(Obj::Dict(d))?;
                         self.push(Obj::Bool(true))?;
@@ -1798,16 +1890,7 @@ impl<'a> Interp<'a> {
                     None => self.push(Obj::Bool(false))?,
                 }
             }
-            Undef => {
-                let k = self.pop()?;
-                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
-                let d = self.pop_dict()?;
-                // Only what is put back later keeps the key of an entry removed.
-                if self.keeps_old_values() {
-                    self.keep_key(&k, &key)?;
-                }
-                self.insert(&d, key, None)?;
-            }
+            Undef => self.undef()?,
             CurrentDict => {
                 let d = self.dicts.last().cloned().ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
                 self.push(Obj::Dict(d))?;
@@ -1891,7 +1974,10 @@ impl<'a> Interp<'a> {
             SetShared | SetVmThreshold | VmReclaim | Echo => {
                 self.pop()?;
             }
-            ClearDictStack => self.dicts.truncate(3),
+            ClearDictStack => {
+                self.dicts.truncate(3);
+                self.glyph_dicts.clear();
+            }
             ExecStack => {
                 let items = self.pop_array()?;
                 self.push_interval(Obj::Array { items, exec: false }, 0, 0)?;

@@ -1258,7 +1258,7 @@ fn a_saved_window_moves_to_its_desktop_position_whatever_the_scale_of_the_displa
 
 /// The saved UI state of an old `ui.json`, as the legacy import reads it.
 fn legacy_ui(bytes: &[u8]) -> Option<vectorcraft_ui_egui::UiState> {
-    vectorcraft_ui_egui::parse_legacy(bytes).ok().map(|(settings, _)| settings.ui)
+    vectorcraft_ui_egui::parse_legacy(bytes).ok().map(|(settings, _)| *settings.ui)
 }
 
 /// Shortcut overrides an earlier version saved still load: its spellings, `panel:` keys, a cleared
