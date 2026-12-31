@@ -24,13 +24,20 @@ fn each(cx: ToolContext<'_>) -> ToolContext<'_> {
     ToolContext { transform_key_object_each: true, smart_guides: false, snap_to_point: false, snap_to_grid: false, ..cx }
 }
 
-/// The matrix of the last preview of `out`, and whether each object takes its own transform.
+/// The params of the last transform preview in `out`.
 #[track_caller]
-fn previewed(out: &[Action]) -> (Affine, bool) {
+fn transform_preview(out: &[Action]) -> &Value {
     let Some((cmd, v)) = out.iter().rev().find_map(|a| if let Action::Preview(cmd, v) = a { Some((cmd, v)) } else { None }) else {
         panic!("no preview: {out:?}")
     };
     assert_eq!(cmd, "object.transform");
+    v
+}
+
+/// The matrix of the last preview of `out`, and whether each object takes its own transform.
+#[track_caller]
+fn previewed(out: &[Action]) -> (Affine, bool) {
+    let v = transform_preview(out);
     let c: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
     (Affine::new([c[0], c[1], c[2], c[3], c[4], c[5]]), v["keyObjectEach"] == true)
 }
@@ -66,6 +73,46 @@ fn a_pattern_drag_of_a_handle_acts_about_the_whole_box() {
         let scale = if event.mods.alt { 3.0 } else { 2.0 };
         assert!((m.as_coeffs()[0] - scale).abs() < 1e-9 && (m.as_coeffs()[3] - scale).abs() < 1e-9, "{event:?}: {m:?}");
     }
+}
+
+/// An edge shear fixes the opposite edge of the key object's box. Backquote keeps the slant
+/// and fixes the opposite edge of the whole selection, as a shear of pattern tiles with the switch off does.
+#[test]
+fn an_edge_shear_uses_the_key_box_until_backquote_is_held() {
+    let (d, s) = pair(KEY);
+    let p = paint();
+    let c = each(cx(&d, &s, &p));
+    let off = ToolContext { transform_key_object_each: false, ..c };
+    let press = ev(PointerKind::Down, 150.0, KEY.y0 - 8.0);
+    let drag = ev(PointerKind::Drag, 170.0, press.pos.y);
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &press);
+    let out = t.pointer(&c, &drag);
+    let (m, own) = previewed(&out);
+    assert!(own);
+    assert_fixes(m, KEY.center().x, KEY.y1);
+    let top = Point::new(KEY.center().x, KEY.y0);
+    assert!((m * top).distance(top + (drag.pos - press.pos)) < 1e-9);
+
+    let pattern = PointerEvent { backquote: true, ..drag };
+    let out = t.pointer(&c, &pattern);
+    let (tiles, own) = previewed(&out);
+    assert!(!own);
+    let whole = shown_transform_box(&off).unwrap().rect;
+    assert_fixes(tiles, whole.center().x, whole.y1);
+
+    // The taller box needs a longer drag for the same slant.
+    let delta = (drag.pos - press.pos) * (whole.height() / KEY.height());
+    let mut t = SelectionTool::default();
+    t.pointer(&off, &press);
+    let off_out = t.pointer(&off, &PointerEvent { pos: press.pos + delta, ..pattern });
+    let (off_m, _) = previewed(&off_out);
+    for corner in [Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)] {
+        assert!((tiles * corner).distance(off_m * corner) < 1e-6, "{corner:?}");
+    }
+    let mut params = transform_preview(&out).clone();
+    params["matrix"] = transform_preview(&off_out)["matrix"].clone();
+    assert_eq!(&params, transform_preview(&off_out));
 }
 
 /// A drag that turns the key object turns a copy with Alt, and pattern tiles alone with the backquote key, about the

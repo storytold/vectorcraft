@@ -778,12 +778,14 @@ pub(crate) fn resolve_effect_origin(s: &Session, params: &mut Value) {
 
 /// Resolve an `originRel` offset on a played `object.scale`, `object.reflect`, `object.shear`
 /// or `object.transform` step against the current selection's oriented bounding box. Always drops
-/// any stale absolute `origin` / `originRel`. A step that transforms each object about its own center
-/// (`keyObjectEach`) is resolved against the key object's box.
+/// any stale absolute `origin` / `originRel`. A `keyObjectEach` step uses the key object's box when
+/// eligible and measures the box in canvas coordinates when `drawn` is true.
 pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut Value) {
     let selected = s.active().map(|st| st.selection.objects.clone()).unwrap_or_default();
-    let key = crate::cmd::object::transforms_each_by(s, params, &selected).ok().flatten();
-    let ids = key.map_or(selected, |key| vec![key]);
+    let key = (command == "object.transform").then(|| crate::cmd::object::transforms_each_by(s, params, &selected).ok().flatten()).flatten();
+    let drawn = command == "object.transform"
+        && params.get(crate::cmd::object::KEY_OBJECT_EACH).and_then(Value::as_bool) == Some(true)
+        && super::oncanvas::is_drawn(params);
     let Some(obj) = params.as_object_mut() else { return };
     obj.remove("origin");
     let Some((rx, ry)) = obj.remove("originRel").and_then(|v| {
@@ -792,10 +794,11 @@ pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut 
     }) else {
         return;
     };
-    if ids.is_empty() {
+    if selected.is_empty() {
         return;
     }
-    let Some(origin) = crate::cmd::object::resolve_relative_pivot(s, &ids, craft_geom::Point::new(rx, ry)) else { return };
+    let Some(b) = crate::cmd::object::transform_pivot_box(s, &selected, key, drawn) else { return };
+    let Some(origin) = crate::cmd::object::resolve_relative_pivot(b, craft_geom::Point::new(rx, ry)) else { return };
     if command == "object.transform" {
         let Some(coeffs) = obj.get("matrix").and_then(Value::as_array) else { return };
         if coeffs.len() != 6 {

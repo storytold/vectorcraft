@@ -115,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Each with Key Object",
             [],
             None,
-            "{on?: bool (omitted: toggle)} the Control bar's Transform Each switch, shown while a key object is set (select.key); saved with the preferences, off by default. On, with two or more objects selected and a key object among them, the Selection tool's bounding box is the key object's, and a drag of its handles or with the Rotate, Scale, Shear or Reflect tool transforms the key object, and each other selected object as much about its own center (keyObjectEach of object.transform); a move, a copy (Alt), a drag of pattern tiles alone and the transform commands act on the selection as one → {on}",
+            "{on?: bool (omitted: toggle)} the Control bar's Transform Each switch, shown in Object Options with two or more outermost whole objects selected, no selected ruler guides, and a key object with bounds among those objects (select.key); saved with the preferences, off by default. When on for an eligible selection, the Selection tool's bounding box is the key object's, and a drag of its handles or with the Rotate, Scale, Shear or Reflect tool transforms the key object, and each other selected object as much about its own center (keyObjectEach of object.transform); a move, a copy (Alt), a drag of pattern tiles alone and the transform commands act on the selection as one → {on}",
             super::always,
             transform_each_by_key
         ),
@@ -650,6 +650,7 @@ fn scale_factor(target: f64, current: f64) -> f64 {
 fn transform_each_by_key(s: &mut Session, p: &Value) -> Result<Value> {
     let on = switch_or(p, "on", !s.prefs.transform_key_object_each, "object.transformEachByKey")?;
     s.prefs.transform_key_object_each = on;
+    s.note_journal("on", json!(on));
     Ok(json!({ "on": on }))
 }
 

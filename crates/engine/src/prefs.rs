@@ -34,8 +34,9 @@ fn language_tag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<S
     Ok(tag.or_else(|| vectorcraft_doc::setup::LANGUAGES.first().map(|(_, t, _)| *t)).unwrap_or_default().to_string())
 }
 
-/// Application preferences (Edit → Preferences). Every field is reachable through `prefs.get` /
-/// `prefs.set {key, value}` (camelCase keys, validated against [`cmd::prefscmds::PREF_SPECS`]).
+/// Application preferences (Edit → Preferences). Fields exposed through `prefs.get` and
+/// `prefs.set {key, value}` use camelCase keys validated against [`cmd::prefscmds::PREF_SPECS`].
+/// Tool settings such as `transform_key_object_each` have their own commands.
 /// Deserializing `Prefs` fails on a single value of the wrong type: [`Prefs::from_saved`] reads saved
 /// preferences.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

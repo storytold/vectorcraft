@@ -61,6 +61,19 @@ fn the_switch_is_off_at_first_and_saved_with_the_preferences() {
     assert!(!s.prefs.transform_key_object_each, "a refused value changes nothing");
 }
 
+/// A toggle records the resulting state, so replay keeps the switch on even if it starts on.
+#[test]
+fn replaying_a_toggle_sets_the_recorded_state() {
+    let mut recorded = session();
+    recorded.execute("object.transformEachByKey", &json!({})).unwrap();
+    let (id, params) = recorded.journal.iter().find(|(id, _)| id == "object.transformEachByKey").unwrap();
+
+    let mut replay = session();
+    replay.prefs.transform_key_object_each = true;
+    replay.replay(id, params).unwrap();
+    assert!(replay.prefs.transform_key_object_each);
+}
+
 /// With `keyObjectEach`, the key object takes the matrix, and the other object turns, scales, slants and reflects about
 /// its own center. Without it, one matrix takes both. A move goes to both either way.
 #[test]
@@ -84,6 +97,18 @@ fn each_object_transforms_about_its_own_center() {
     let (mut s, _, other) = pair();
     s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 5, 7], "keyObjectEach": true})).unwrap();
     assert_box(&s, other, (65.0, 17.0), (40.0, 20.0));
+}
+
+/// Rotate takes the selection as one even if the caller supplies the matrix command's option.
+#[test]
+fn rotate_ignores_key_object_each() {
+    for params in [json!({"angle": -90, "origin": [10, 10]}), json!({"angle": -90, "origin": [10, 10], "keyObjectEach": true})] {
+        let (mut s, key, other) = pair();
+        // Saved steps keep the keys that a command does not name, which `execute` refuses.
+        s.replay("object.rotate", &params).unwrap();
+        assert_box(&s, key, (10.0, 10.0), (20.0, 20.0));
+        assert_box(&s, other, (10.0, 60.0), (20.0, 40.0));
+    }
 }
 
 /// `object.setBounds` gives the key object the size, and the other object scales as much, both as a command and as the
@@ -174,6 +199,31 @@ fn transform_again_repeats_the_mode_the_transform_used() {
     let noted: Vec<_> = s.journal.iter().filter(|(id, _)| id == "object.transform").map(|(_, p)| p["keyObjectEach"].clone()).collect();
     assert_eq!(noted, [json!(false)]);
     assert_box(&replayed(&s), other, (-40.0, 10.0), (40.0, 20.0));
+}
+
+/// An explicit false repeats the matrix on the whole selection after a per-object transform.
+#[test]
+fn transform_again_can_override_the_per_object_mode() {
+    let (mut s, key, other) = pair();
+    s.execute("object.transform", &json!({"matrix": TURN, "keyObjectEach": true})).unwrap();
+    assert_box(&s, other, (60.0, 10.0), (20.0, 40.0));
+    s.execute("object.transformAgain", &json!({"keyObjectEach": false})).unwrap();
+    assert_box(&s, key, (10.0, 10.0), (20.0, 20.0));
+    assert_box(&s, other, (10.0, 60.0), (40.0, 20.0));
+}
+
+/// A non-boolean override leaves the art and undo history intact.
+#[test]
+fn transform_again_rejects_a_non_boolean_mode() {
+    let (mut s, key, other) = pair();
+    s.execute("object.transform", &json!({"matrix": TURN, "keyObjectEach": true})).unwrap();
+    let history = &s.doc().unwrap().history;
+    let (undo, redo) = (history.undo.len(), history.redo.len());
+    assert!(s.execute("object.transformAgain", &json!({"keyObjectEach": "false"})).is_err());
+    let history = &s.doc().unwrap().history;
+    assert_eq!((history.undo.len(), history.redo.len()), (undo, redo));
+    assert_box(&s, key, (10.0, 10.0), (20.0, 20.0));
+    assert_box(&s, other, (60.0, 10.0), (20.0, 40.0));
 }
 
 /// A recorded turn of each object stays the command it is: `object.rotate` would turn the selection as one.

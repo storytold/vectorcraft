@@ -71,7 +71,11 @@ fn check_origin_rel(p: &Value, cmd: &str) -> Result<()> {
 /// Express `o` relative to the oriented bounding box of `ids`, in fractions of its width and
 /// height from its center. Zero-width or zero-height axes yield `0.0`.
 pub(crate) fn relative_pivot(s: &Session, ids: &[NodeId], o: Point) -> Option<[f64; 2]> {
-    let b = s.transform_box(ids)?;
+    pivot_in_box(s.transform_box(ids)?, o)
+}
+
+/// Express `o` as a fractional offset from the center of `b`.
+fn pivot_in_box(b: OrientedBox, o: Point) -> Option<[f64; 2]> {
     let local_o = b.to_local(o);
     let local_c = b.rect.center();
     let (w, h) = (b.rect.width(), b.rect.height());
@@ -80,12 +84,24 @@ pub(crate) fn relative_pivot(s: &Session, ids: &[NodeId], o: Point) -> Option<[f
     (rx.is_finite() && ry.is_finite()).then_some([rx, ry])
 }
 
-/// Resolve an `originRel` offset against the oriented bounding box of `ids`.
-pub(crate) fn resolve_relative_pivot(s: &Session, ids: &[NodeId], rel: Point) -> Option<Point> {
-    let b = s.transform_box(ids)?;
+/// Resolve an `originRel` offset against the oriented bounding box `b`.
+pub(crate) fn resolve_relative_pivot(b: OrientedBox, rel: Point) -> Option<Point> {
     let local_c = b.rect.center();
     let p = b.to_doc() * Point::new(local_c.x + rel.x * b.rect.width(), local_c.y + rel.y * b.rect.height());
     (p.x.is_finite() && p.y.is_finite()).then_some(p)
+}
+
+/// The pivot box of the key object, or of the whole selection when no key applies.
+pub(crate) fn transform_pivot_box(s: &Session, ids: &[NodeId], key: Option<NodeId>, drawn: bool) -> Option<OrientedBox> {
+    let ids = key.as_ref().map_or(ids, std::slice::from_ref);
+    if drawn { s.kept_box(ids) } else { s.transform_box(ids) }
+}
+
+/// Find the matrix's fixed point as a fractional offset from its pivot box's center.
+fn matrix_relative_pivot(s: &Session, p: &Value, ids: &[NodeId], key: Option<NodeId>, m: Affine) -> Option<[f64; 2]> {
+    let b = transform_pivot_box(s, ids, key, key.is_some() && is_drawn(p))?;
+    let fixed = rotation_from_matrix(m).map(|(_, pivot)| pivot).or_else(|| fixed_point_for_box(m, b))?;
+    pivot_in_box(b, fixed)
 }
 
 /// Find a fixed point of affine transform `m` relative to box `b`: the unique fixed point when
@@ -196,7 +212,7 @@ fn rotate_origin(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     let has_origin = point_param(p, "origin").is_some();
     let rel = (!has_origin).then(|| point_param(p, "originRel")).flatten();
     if let Some(rel) = rel
-        && let Some(resolved) = resolve_relative_pivot(s, ids, rel)
+        && let Some(resolved) = s.transform_box(ids).and_then(|b| resolve_relative_pivot(b, rel))
     {
         return Ok(resolved);
     }
@@ -779,7 +795,8 @@ pub(super) fn apply_checked_transform(
 
 /// Apply a Set Bounds edit and report pixel alignment for a page reference or explicit origin.
 pub(super) fn apply_bounds_transform(s: &mut Session, ids: Vec<NodeId>, xf: Affine, p: &Value, anchors: bool, warn_on_snap: bool) -> Result<Value> {
-    apply_transform_moving_guides(s, "Transform", ids, xf, p, anchors, Placing { warn_on_snap, ..Placing::default() })
+    let placing = Placing { warn_on_snap, ..Placing::default() }.with_key(s, p, &ids)?;
+    apply_transform_moving_guides(s, "Transform", ids, xf, p, anchors, placing)
 }
 
 /// [`apply_transform`] for a command that only ever moves, by `(dx, dy)`: its journal entry gets no `guideBox`, as a
@@ -793,6 +810,8 @@ type TransformCheck<'a> = dyn Fn(&Document, &[NodeId]) -> Result<()> + 'a;
 /// How [`apply_transform_moving_guides`] places and checks its targets.
 #[derive(Clone, Copy, Default)]
 struct Placing<'a> {
+    /// The key object that takes the matrix when each other object transforms about its own center.
+    each_key: Option<NodeId>,
     /// The selected ruler guides move by this instead of by the transform's translation.
     guides: Option<Vec2>,
     /// Each copy goes directly below its original instead of above it.
@@ -803,6 +822,17 @@ struct Placing<'a> {
     warn_on_snap: bool,
     /// Check the whole objects after the edit refreshes their geometry.
     check: Option<&'a TransformCheck<'a>>,
+}
+
+impl Placing<'_> {
+    /// Resolve and record the per-object mode of a command that accepts `keyObjectEach`.
+    fn with_key(mut self, s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Self> {
+        self.each_key = transforms_each_by(s, p, ids)?;
+        if bool_or(p, KEY_OBJECT_EACH, false) {
+            s.note_journal(KEY_OBJECT_EACH, json!(self.each_key.is_some()));
+        }
+        Ok(self)
+    }
 }
 
 /// Whether the transform moves selected ruler guides along with the objects.
@@ -861,6 +891,7 @@ pub(crate) const KEY_OBJECT_EACH: &str = "keyObjectEach";
 /// alone, and for a selection without a key object to measure by ([`transform_each_key`]): one transform then takes
 /// them all.
 pub(crate) fn transforms_each_by(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Option<NodeId>> {
+    // test-lint: allow ignored-type `object.transform` and `object.transformAgain` checked it, and `object.setBounds` has no `copy`
     if !bool_or(p, KEY_OBJECT_EACH, false) || bool_or(p, "copy", false) || !transforms_objects(p) || p.get("ids").is_some_and(|ids| !ids.is_null()) {
         return Ok(None);
     }
@@ -905,7 +936,7 @@ fn apply_transform_moving_guides(
     anchors: bool,
     placing: Placing<'_>,
 ) -> Result<Value> {
-    let Placing { guides, below, pure_move, warn_on_snap, check } = placing;
+    let Placing { each_key, guides, below, pure_move, warn_on_snap, check } = placing;
     let copy = bool_or(p, "copy", false);
     let areas = bool_or(p, "typeAreas", false);
     let objects = transforms_objects(p);
@@ -917,7 +948,6 @@ fn apply_transform_moving_guides(
     // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
     sc.patterns = transform_patterns_at(s, p, &paths)?;
-    let each_key = transforms_each_by(s, p, &ids)?;
     let c = xf.as_coeffs();
     let is_translation = is_translation(xf);
     if can_resize_repeater_extent(xf) {
@@ -1148,10 +1178,6 @@ fn apply_transform_moving_guides(
         s.note_journal("guideBox", json!(turn_box));
         s.note_journal("guideLines", json!(guide_lines));
     }
-    // The journal and a committed preview keep whether each object took its own transform.
-    if bool_or(p, KEY_OBJECT_EACH, false) {
-        s.note_journal(KEY_OBJECT_EACH, json!(each_key.is_some()));
-    }
     let st = s.doc_mut()?;
     if st.interaction.is_none() && !no_tiles {
         let mut options = json!({ "copy": copy, "typeAreas": areas, "patterns": sc.patterns, "objects": objects });
@@ -1339,15 +1365,9 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
         Some(v) => (outermost_once(&s.doc()?.doc, v), false),
         None => (selected_roots_to_transform(s)?, bool_or(p, "anchors", false)),
     };
+    let placing = Placing { below, warn_on_snap, ..Placing::default() }.with_key(s, p, &ids)?;
     if s.depth == s.note_depth {
-        s.rotate_pivot_rel = if p.get("ids").is_none() && !anchors {
-            let key = transforms_each_by(s, p, &ids)?;
-            let measured = key.as_ref().map_or(ids.as_slice(), std::slice::from_ref);
-            let fixed = rotation_from_matrix(m).map(|(_, pivot)| pivot).or_else(|| s.transform_box(measured).and_then(|b| fixed_point_for_box(m, b)));
-            fixed.and_then(|pivot| relative_pivot(s, measured, pivot))
-        } else {
-            None
-        };
+        s.rotate_pivot_rel = if p.get("ids").is_none() && !anchors { matrix_relative_pivot(s, p, &ids, placing.each_key, m) } else { None };
     }
     // Shaper's Construction mode: an original shape moved wholly outside its group's bounds leaves
     // the group.
@@ -1362,7 +1382,7 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
     if grouped {
         s.begin_named_undo_group(None);
     }
-    let mut r = apply_transform_moving_guides(s, "Transform", ids, m, p, anchors, Placing { below, warn_on_snap, ..Placing::default() });
+    let mut r = apply_transform_moving_guides(s, "Transform", ids, m, p, anchors, placing);
     let released = match &r {
         Ok(_) if !moved.is_empty() => crate::cmd::shaper::release_outside(s, &moved),
         _ => Ok(Released::None),
@@ -1780,7 +1800,8 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
                 return crate::cmd::path::move_anchors_again(s, &q, guides);
             }
             let ids = selected_roots_to_transform(s)?;
-            apply_transform_moving_guides(s, "Transform Again", ids, m, &options, true, Placing { guides, ..Placing::default() })
+            let placing = Placing { guides, ..Placing::default() }.with_key(s, &options, &ids)?;
+            apply_transform_moving_guides(s, "Transform Again", ids, m, &options, true, placing)
         }
         LastTransform::Each(params) => {
             let params = merge(params);
