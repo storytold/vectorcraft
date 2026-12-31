@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use kurbo::Point;
-use vectorcraft_doc::color::{ContourGradient, Gradient, GradientPaint, Paint};
+use vectorcraft_doc::color::{Color, ContourGradient, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{CharStyle, CompositeFont, FileFont, FileFontFace, FileFonts, TextObject};
 
 use crate::kept::{KEPT_LAYOUTS_BUDGET, KEPT_LAYOUTS_PER_HASH, LayoutStamp, layout_bytes, text_bytes, text_hash};
@@ -78,7 +78,7 @@ fn a_stamp_change_during_layout_prevents_reuse() {
     assert!(Arc::ptr_eq(&next, &laid_out(&t)));
 }
 
-/// Gradients, plate sources, and file fonts count toward the layout budget.
+/// Gradients, plate sources, source inks, and file fonts count toward the layout budget.
 #[test]
 fn gradients_and_file_fonts_count_toward_the_budget() {
     let _steady = steady_fonts(FontDb::global());
@@ -101,12 +101,47 @@ fn gradients_and_file_fonts_count_toward_the_budget() {
         assert!(!Arc::ptr_eq(&laid_out_within(&t, budget), &laid_out_within(&t, budget)));
         assert!(Arc::ptr_eq(&laid_out(&t), &laid_out(&t)));
     }
+    for fill in [true, false] {
+        let mut t = plain.clone();
+        let style = &mut t.runs[0].style;
+        let inks = vec![(Color::rgb(0.0, 0.0, 0.0), Some(String::from("Source ink")))];
+        let unnamed_budget = budget + size_of_val(&inks) + inks.capacity() * size_of::<(Color, Option<String>)>();
+        let inks = Some(Arc::new(inks));
+        if fill {
+            style.fill_source_inks = inks;
+        } else {
+            style.stroke_source_inks = inks;
+        }
+        let _scope = OutputLayouts::begin();
+        for budget in [budget, unnamed_budget] {
+            assert!(!Arc::ptr_eq(&laid_out_within(&t, budget), &laid_out_within(&t, budget)));
+        }
+        assert!(Arc::ptr_eq(&laid_out(&t), &laid_out(&t)));
+    }
     let mut contour = GradientPaint::new(Gradient::default());
     contour.contour = Some(ContourGradient::default());
     let mut plate = plain;
     plate.runs[0].style.stroke_plate_source = Some(Box::new(Paint::Gradient(Box::new(contour))));
     let _scope = OutputLayouts::begin();
     assert!(!Arc::ptr_eq(&laid_out(&plate), &laid_out(&plate)));
+}
+
+#[test]
+fn a_second_layout_that_exceeds_the_remaining_budget_is_not_kept() {
+    let _steady = steady_fonts(FontDb::global());
+    let first = object("First layout");
+    let second = object("Second layout");
+    let bytes = |t: &TextObject| layout_bytes(&laid_out(t)) + text_bytes(t);
+    let budget = bytes(&first).max(bytes(&second));
+
+    let scope = OutputLayouts::begin();
+    assert!(Arc::ptr_eq(&laid_out_within(&second, budget), &laid_out_within(&second, budget)));
+    drop(scope);
+
+    let _scope = OutputLayouts::begin();
+    let kept = laid_out_within(&first, budget);
+    assert!(!Arc::ptr_eq(&laid_out_within(&second, budget), &laid_out_within(&second, budget)));
+    assert!(Arc::ptr_eq(&kept, &laid_out_within(&first, budget)));
 }
 
 #[test]

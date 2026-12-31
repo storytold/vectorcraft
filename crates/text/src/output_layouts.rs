@@ -2,6 +2,7 @@
 //! an export read the same type, and each lays it out. While an [`OutputLayouts`] is held on a thread,
 //! [`laid_out`] keeps what it lays out there and gives it to the next caller that asks for an equal text
 //! object with the same fonts, hyphenation exceptions and Language packs.
+//! Each caller lays out text again when its layout exceeds the budget or has an unknown size.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ use std::mem::size_of_val;
 use std::sync::Arc;
 
 use vectorcraft_doc::TextObject;
-use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::color::{Color, Paint};
 
 use crate::kept::{KEPT_LAYOUTS_BUDGET, KEPT_LAYOUTS_PER_HASH, LayoutStamp, layout_bytes, paint_bytes, text_bytes, text_hash};
 use crate::{FontDb, TextLayout, layout};
@@ -56,7 +57,7 @@ impl Shared {
     }
 }
 
-/// Count file fonts, gradients, plate-source paints, and glyph bitmaps. Return `None` if their size
+/// Count file fonts, gradients, plate sources, source inks, and glyph bitmaps. Return `None` if their size
 /// or the size of another layout resource is unknown.
 fn other_bytes(text: &TextObject, layout: &TextLayout) -> Option<usize> {
     if text.type_path_paint.is_some() || text.placed_composite_fonts.is_some() {
@@ -69,8 +70,15 @@ fn other_bytes(text: &TextObject, layout: &TextLayout) -> Option<usize> {
     let paints = text.runs.iter().try_fold(0, |sum, r| {
         let style = &r.style;
         let gradients = gradient_bytes(&style.fill)? + gradient_bytes(&style.stroke)?;
+        let inks = [style.fill_source_inks.as_deref(), style.stroke_source_inks.as_deref()].into_iter().flatten();
+        let ink_bytes = inks
+            .map(|inks| {
+                let names = inks.iter().filter_map(|(_, name)| name.as_ref()).map(String::capacity).sum::<usize>();
+                size_of_val(inks) + inks.capacity() * size_of::<(Color, Option<String>)>() + names
+            })
+            .sum::<usize>();
         let sources = [style.fill_plate_source.as_deref(), style.stroke_plate_source.as_deref()];
-        sources.into_iter().flatten().try_fold(sum + gradients, |sum, p| Some(sum + size_of_val(p) + paint_bytes(p) + gradient_bytes(p)?))
+        sources.into_iter().flatten().try_fold(sum + gradients + ink_bytes, |sum, p| Some(sum + size_of_val(p) + paint_bytes(p) + gradient_bytes(p)?))
     })?;
     let glyphs = layout.glyphs.iter().chain(&layout.ruby);
     let images = glyphs.into_iter().try_fold(0, |sum: usize, g| {

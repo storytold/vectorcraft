@@ -67,6 +67,30 @@ fn type_with_a_smaller_cached_box_is_measured_by_its_outlines() {
     assert_eq!(DRAWN_BOXES.get(), 1);
 }
 
+#[test]
+fn color_glyph_art_is_measured_even_when_the_cached_box_fits() {
+    use super::pdf::{DRAWN_BOXES, has_pasteboard_art};
+    use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font, colr_family, colr_font};
+
+    let db = vectorcraft_text::FontDb::global();
+    for (family, font) in [(colr_family(false), colr_font(false)), (colour_bitmap_family(true), colour_bitmap_font(true))] {
+        db.add_font(font.unwrap());
+        let mut doc = Document::new(200.0, 100.0);
+        let style = CharStyle { font_family: family.into(), size: 24.0, ..Default::default() };
+        let mut t = TextObject::point(craft_geom::Point::new(40.0, 60.0), &COLOUR_CHAR.to_string(), style);
+        let layout = vectorcraft_text::laid_out(&t);
+        assert!(layout.glyphs.iter().any(|g| g.colour.is_some() || g.image.is_some()), "{family}");
+        t.cached_bounds = Some(layout.bounds);
+        let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        doc.insert(doc.default_layer(), 0, node).unwrap();
+
+        DRAWN_BOXES.set(0);
+        assert!(!has_pasteboard_art(&doc), "{family}");
+        assert_eq!(DRAWN_BOXES.get(), 1, "{family}");
+    }
+}
+
 /// PDF, SVG, and EPS export visible artwork when the native attachment cannot be saved.
 #[test]
 fn oversized_editing_data_is_omitted_with_a_warning() {

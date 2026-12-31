@@ -2641,6 +2641,7 @@ impl Session {
         open: impl FnOnce() -> std::io::Result<W>,
     ) -> Result<(Value, Option<W>)> {
         let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+        let _layouts = vectorcraft_text::OutputLayouts::begin();
         let mut writer = None;
         let reply = self.execute_with(EXPORT_SELECTION, params, |s, spec, p| {
             if !returns_native(p)? {

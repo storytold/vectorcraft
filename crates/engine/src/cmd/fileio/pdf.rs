@@ -1200,10 +1200,13 @@ fn plain_art(n: &Node, type_found: &mut bool) -> bool {
         && children.iter().all(|c| plain_art(c, type_found))
 }
 
-/// Whether every text layout in the object fits within its cached bounds.
+/// Whether each text layout fits its cached bounds and has no color or bitmap glyph art.
 fn current_type_fits_cached_bounds(n: &Node) -> bool {
     if let NodeKind::Text(t) = &n.kind {
-        return t.cached_bounds.is_some_and(|cached| cached.contains_rect(vectorcraft_text::laid_out(t).bounds));
+        return t.cached_bounds.is_some_and(|cached| {
+            let layout = vectorcraft_text::laid_out(t);
+            cached.contains_rect(layout.bounds) && !layout.glyphs.iter().chain(&layout.ruby).any(|g| g.colour.is_some() || g.image.is_some())
+        });
     }
     n.children().is_none_or(|children| children.iter().all(|child| current_type_fits_cached_bounds(child)))
 }

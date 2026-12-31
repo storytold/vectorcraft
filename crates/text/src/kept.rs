@@ -189,6 +189,7 @@ impl Shelf {
     }
 }
 
+/// Hash the run text, font names, sizes, and object transform for layout lookup.
 pub(crate) fn text_hash(t: &TextObject) -> u64 {
     let mut h = DefaultHasher::new();
     t.runs.iter().for_each(|r| {
@@ -213,6 +214,7 @@ fn counts_its_memory(t: &TextObject, layout: &TextLayout) -> bool {
         && !layout.glyphs.iter().chain(&layout.ruby).any(|g| g.image.is_some() || g.colour.is_some())
 }
 
+/// Count the bytes of a solid paint's swatch name or a pattern paint's pattern name.
 pub(crate) fn paint_bytes(p: &Paint) -> usize {
     match p {
         Paint::Solid { swatch: Some(name), .. } | Paint::Pattern { pattern: name, .. } => name.len(),
@@ -273,6 +275,7 @@ fn mojikumi_bytes(set: &MojikumiSet) -> usize {
     bytes
 }
 
+/// Estimate the bytes of the text object and its common owned data.
 pub(crate) fn text_bytes(t: &TextObject) -> usize {
     let kind = match &t.kind {
         TextKind::Point => 0,
@@ -298,6 +301,7 @@ fn glyph_bytes(glyphs: &[PositionedGlyph]) -> usize {
     size_of_val(glyphs) + glyphs.iter().map(|g| size_of_val(g.outline.elements()) + size_of_val(g.carets.as_slice())).sum::<usize>()
 }
 
+/// Estimate the bytes of the layout and its common owned data.
 pub(crate) fn layout_bytes(l: &TextLayout) -> usize {
     size_of::<TextLayout>()
         + glyph_bytes(&l.glyphs)
