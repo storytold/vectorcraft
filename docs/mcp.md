@@ -33663,9 +33663,10 @@ lands where it was drawn.
   composite font, the type is set in it instead. Only a composite replacement can return warnings. They cover
   unavailable part fonts and styles used by all type set in that composite font. `warning` combines the warnings,
   and `warningDetails` lists them individually.
-  `runs` counts the style runs changed and those drawn in a changed part. The command fails when the only missing
-  fonts in use are parts of the replacement composite font, when a composite font hides the replacement's stored
-  family, or when the replacement is unavailable. An unavailable replacement error includes any font folder problems.
+  `runs` counts the style runs changed and those drawn in a changed part. The command fails when no fonts are
+  missing, when the only missing fonts in use are parts of the replacement composite font, when a composite font
+  hides the replacement's stored family, or when the replacement is unavailable. An unavailable replacement error
+  includes any font folder problems.
 
 In the panel, the Text row (which the panel can hide) runs them: Shift-click Lines to break into paragraphs, and
 Alt-click Reset Transform to reset the horizontal scale too. Recovering live text from outlines, combining vertical

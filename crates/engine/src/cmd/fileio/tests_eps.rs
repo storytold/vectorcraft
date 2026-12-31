@@ -908,7 +908,9 @@ fn a_legacy_ai_names_the_missing_font_of_warped_type_beside_live_copies_in_one_s
     use crate::cmd::fonts::{KeptType, export_font_warnings_of, legacy_ai_fonts};
 
     let font = "No Such Ai Copied Symbol Family";
-    for (warped, nested, wrapped) in [(true, false, false), (true, true, false), (false, false, false), (false, true, false), (true, true, true)] {
+    for (warped, nested, wrapped) in
+        [(true, false, false), (true, true, false), (false, false, false), (false, true, false), (true, true, true), (true, false, true)]
+    {
         let mut s = session(400.0, 400.0, 1);
         let mut create = |y| {
             let p = json!({"x": 40, "y": y, "text": "Ab", "size": 40, "font": font});
@@ -948,7 +950,7 @@ fn a_legacy_ai_names_the_missing_font_of_warped_type_beside_live_copies_in_one_s
         let mut sources = std::collections::HashMap::new();
         super::legacy_ai::expand_appearances_with_sources(&mut written, Default::default(), Some(&mut sources));
         if wrapped {
-            let group = written.node(NodeId(outer.unwrap())).unwrap();
+            let group = written.node(NodeId(outer.unwrap_or(inner))).unwrap();
             let [art] = group.children().unwrap().as_slice() else { panic!("the inner instance wraps one art node") };
             assert_eq!((group.opacity, art.opacity), (0.5, 0.75), "CONTROL: both opacities survive in separate groups");
         }

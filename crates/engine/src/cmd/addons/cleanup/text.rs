@@ -112,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Missing Fonts…",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{font?: family (default: Source Sans 3; any family name or alias)} replace unavailable fonts and retained PostScript names that differ from the displayed face throughout the document, including hidden and locked type, masks, symbols, patterns and graph designs, as one undo step. Use the closest style of an ordinary replacement, also in unavailable parts of composite fonts whose missing family draws type. A composite replacement sets the type in that font. Fails if the only missing fonts in use are parts of the replacement composite font, if a composite font hides the replacement's stored family, or if the replacement is unavailable (includes font folder problems) → {runs (style runs changed or drawn in a changed part), font, warning? (unavailable part fonts and styles), warningDetails? (warnings one by one)}",
+            "{font?: family (default: Source Sans 3; any family name or alias)} replace unavailable fonts and retained PostScript names that differ from the displayed face throughout the document, including hidden and locked type, masks, symbols, patterns and graph designs, as one undo step. Use the closest style of an ordinary replacement, also in unavailable parts of composite fonts whose missing family draws type. A composite replacement sets the type in that font. Fails if no fonts are missing, if the only missing fonts in use are parts of the replacement composite font, if a composite font hides the replacement's stored family, or if the replacement is unavailable (includes font folder problems) → {runs (style runs changed or drawn in a changed part), font, warning? (unavailable part fonts and styles), warningDetails? (warnings one by one)}",
             has_doc,
             replace_fonts
         ),
@@ -718,18 +718,19 @@ struct MissingType {
 
 impl Replacement {
     /// Whether each run of `t` takes the replacement font itself: it names a missing font, or the replacement
-    /// is another composite font than its own, which lacks a part that the run is drawn in.
-    fn takes(&self, t: &TextObject) -> Vec<bool> {
-        let parts = if self.composite { missing_parts(self.db, t) } else { vec![] };
+    /// is another composite font than its own, which lacks a part that the run is drawn in. `parts`: the
+    /// [`missing_parts`] of `t`, read only when the replacement is a composite font.
+    fn takes(&self, t: &TextObject, parts: &[BTreeSet<FontName>]) -> Vec<bool> {
         let in_part = |i: usize, r: &TextRun| {
-            parts.get(i).is_some_and(|fonts| !fonts.is_empty()) && !CompositeFont::same_name(&r.style.font_family, &self.family)
+            self.composite && parts.get(i).is_some_and(|fonts| !fonts.is_empty()) && !CompositeFont::same_name(&r.style.font_family, &self.family)
         };
         t.runs.iter().enumerate().map(|(i, r)| names_missing(self.db, r) || in_part(i, r)).collect()
     }
 
-    /// Whether a run of `t` takes the replacement font itself.
-    fn changes(&self, t: &TextObject) -> bool {
-        self.takes(t).contains(&true)
+    /// The runs of `t` that take the replacement font itself ([`Self::takes`]).
+    fn taken(&self, t: &TextObject) -> Vec<bool> {
+        let parts = if self.composite { missing_parts(self.db, t) } else { vec![] };
+        self.takes(t, &parts)
     }
 
     /// The type of `d` in missing fonts: on its layers, in opacity masks and in the art of symbols, patterns and
@@ -738,31 +739,29 @@ impl Replacement {
         let mut found = MissingType::default();
         for l in &d.layers {
             l.walk(&mut |n| {
-                if let NodeKind::Text(t) = &n.kind {
-                    if self.changes(t) {
-                        found.ids.push(n.id);
-                    }
-                    self.find_parts(t, &mut found);
+                if let NodeKind::Text(t) = &n.kind
+                    && self.find_in(t, &mut found)
+                {
+                    found.ids.push(n.id);
                 }
             });
         }
         for (_, t, _) in art_texts_of(d) {
-            found.in_art |= self.changes(t);
-            self.find_parts(t, &mut found);
+            found.in_art |= self.find_in(t, &mut found);
         }
         found
     }
 
-    /// Adds the type of `t` in missing parts of composite fonts to `found`.
-    fn find_parts(&self, t: &TextObject, found: &mut MissingType) {
+    /// Adds the type of `t` in missing parts of composite fonts to `found` → whether a run of `t` takes the
+    /// replacement font itself.
+    fn find_in(&self, t: &TextObject, found: &mut MissingType) -> bool {
         let parts = missing_parts(self.db, t);
-        if parts.iter().all(BTreeSet::is_empty) {
-            return;
-        }
-        for (fonts, _) in parts.into_iter().zip(self.takes(t)).filter(|(fonts, taken)| !fonts.is_empty() && !taken) {
+        let takes = self.takes(t, &parts);
+        for (fonts, _) in parts.into_iter().zip(&takes).filter(|(fonts, taken)| !fonts.is_empty() && !**taken) {
             found.fonts.extend(fonts);
             found.runs += 1;
         }
+        takes.contains(&true)
     }
 
     /// The style of the replacement font closest to `style`. A composite font's parts name their own styles,
@@ -774,7 +773,7 @@ impl Replacement {
 
     /// Sets the runs of `t` that take the replacement font in it → how many there are.
     fn set_runs(&self, t: &mut TextObject) -> usize {
-        let takes = self.takes(t);
+        let takes = self.taken(t);
         let mut runs = 0;
         for (r, _) in t.runs.iter_mut().zip(takes).filter(|(_, taken)| *taken) {
             r.style.font_style = self.style(&r.style.font_style);
@@ -846,7 +845,7 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
                 runs += to.set_runs(t);
             }
         }
-        edit_art_texts_of(d, &|t| to.changes(t), &mut |t| runs += to.set_runs(t));
+        edit_art_texts_of(d, &|t| to.taken(t).contains(&true), &mut |t| runs += to.set_runs(t));
         drop(fonts);
         if !changed.is_empty() {
             let _fonts = db.lend_document_composite_fonts(&after);

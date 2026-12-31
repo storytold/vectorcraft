@@ -97,10 +97,21 @@ impl TypeCounter<'_> {
         count
     }
 
-    /// Adds the type in the enabled opacity mask of `n` to `count`.
-    fn add_mask(&mut self, n: &Node, count: &mut TypeCount) {
-        if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
-            self.add(&mask.art, false, count);
+    /// Adds the fonts of the type objects among `n` and its members to `fonts`. The type that opacity masks,
+    /// patterns and symbols draw is left out. `shown`: whether `n` counts also when it is hidden.
+    fn add_own_fonts(&self, n: &Node, shown: bool, fonts: &mut BTreeSet<FontName>) {
+        if !(n.visible || self.hidden || shown) || n.is_template() {
+            return;
+        }
+        if let NodeKind::Text(t) = &n.kind {
+            fonts.extend(type_fonts(t).into_iter().map(|(family, style, _)| (family, style)));
+        }
+        let clip = n.clipping_path_index();
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            let clips = clip == Some(i);
+            if !clips || self.clips {
+                self.add_own_fonts(c, clips, fonts);
+            }
         }
     }
 
@@ -117,7 +128,9 @@ impl TypeCounter<'_> {
             NodeKind::SymbolInstance { symbol, .. } => count.add(self.shared_count(true, symbol)),
             _ => {}
         }
-        self.add_mask(n, count);
+        if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
+            self.add(&mask.art, false, count);
+        }
         for name in paint_patterns(n) {
             count.add(self.shared_count(false, name));
         }
@@ -234,23 +247,15 @@ impl SymbolType<'_, '_, '_> {
         }
     }
 
-    /// Looks for the type of `t` in its written objects. The mask art is checked on its own.
+    /// Looks for the type of `t` in its written objects. Type in the art of their opacity masks and patterns
+    /// is not the type of `t`.
     fn find_text(&mut self, t: &vectorcraft_doc::TextObject, clips: bool, written: &[&Node]) {
-        let kept: Vec<_> = if clips {
-            vec![]
-        } else {
-            written
-                .iter()
-                .map(|w| {
-                    let total = self.written.count(w);
-                    let mut mask = TypeCount::default();
-                    self.written.add_mask(w, &mut mask);
-                    (total, mask)
-                })
-                .collect()
-        };
+        let mut kept = BTreeSet::new();
+        if !clips {
+            written.iter().for_each(|w| self.written.add_own_fonts(w, true, &mut kept));
+        }
         let fonts = type_fonts(t).into_iter().map(|(family, style, _)| (family, style));
-        self.lost.extend(fonts.filter(|font| kept.iter().all(|(total, mask)| total.of(font) <= mask.of(font))));
+        self.lost.extend(fonts.filter(|font| !kept.contains(font)));
     }
 
     /// Looks for the type that `instance` of `symbol` draws in each of `written`, the objects written in its
