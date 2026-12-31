@@ -96,9 +96,17 @@ fn the_context_menu_offers_the_applicable_expand_action() {
     assert!(app.any_dialog_open());
 }
 
+/// Escape pressed and let go. egui takes another press of a key that was never let go for the repeat of a held
+/// key, which closes no menu.
+fn escape_key() -> Vec<Event> {
+    let key = |pressed| Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    vec![key(true), key(false)]
+}
+
 /// Escape, which closes an open menu.
 fn escape(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    frame(app, ctx, vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    frame(app, ctx, escape_key());
+    assert_eq!(app.ui.context_menu_at, None, "Escape closes the menu");
 }
 
 /// The labels of the menu's rows, submenus and headings included, depth first. A spelling suggestion
@@ -773,7 +781,7 @@ impl CanvasMenu {
     }
 
     fn escape(&mut self) {
-        self.frame(vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        self.frame(escape_key());
     }
 }
 
