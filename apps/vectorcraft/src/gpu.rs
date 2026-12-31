@@ -1054,6 +1054,18 @@ fn graphics_error(e: &eframe::Error) -> bool {
     }
 }
 
+/// Why eframe's run failed, and whether the graphics did ([`graphics_error`]). On Linux eframe only
+/// logs an error of the graphics, and `linux_stylus` returns its `WindowFailed` instead.
+fn failure(e: &eframe::Error) -> (String, bool) {
+    #[cfg(target_os = "linux")]
+    if let eframe::Error::AppCreation(e) = e
+        && e.is::<crate::linux_stylus::WindowFailed>()
+    {
+        return (e.to_string(), true);
+    }
+    (e.to_string(), graphics_error(e))
+}
+
 /// The graphics APIs the window can draw with on this platform, for the error that ends the app
 /// when no adapter can show it and for the note of a start on the [`FALLBACK`] renderer.
 pub const NEEDS: &str = if cfg!(windows) {
@@ -1116,7 +1128,10 @@ pub fn finish(outcome: Result<eframe::Result, String>, startup: &Startup) -> Res
     startup.ended();
     let (why, graphics_failed) = match outcome {
         Ok(Ok(())) => (None, false),
-        Ok(Err(e)) => (Some(e.to_string()), graphics_error(&e)),
+        Ok(Err(e)) => {
+            let (why, graphics) = failure(&e);
+            (Some(why), graphics)
+        }
         Err(panic) => (Some(panic), GRAPHICS_PANIC.load(Ordering::Relaxed)),
     };
     let frames = startup.ui.get().map_or(0, egui::Context::cumulative_frame_nr);
