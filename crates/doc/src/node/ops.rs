@@ -1155,9 +1155,14 @@ impl Node {
                 let mut o = crate::live::max_outset_turned(children, symbols, spec.turns_steps()) + steps;
                 // A key that is a single point takes the strokes of the object it pairs with, so the
                 // steps next to it, and those placed on the spine, draw those strokes past it.
-                let b = children.windows(2).fold(b, |acc, w| match w {
+                let without_steps = crate::blend::pairs_without_steps(children, spec);
+                let b = children.windows(2).enumerate().fold(b, |acc, (i, w)| match w {
                     [x, y] => {
-                        o = o.max(crate::blend::point_pair_pad(x, y, symbols));
+                        let pad = crate::blend::point_pair_pad(x, y, symbols);
+                        if pad > 0.0 && without_steps(i) {
+                            return acc;
+                        }
+                        o = o.max(pad);
                         craft_geom::union_opt(acc, crate::blend::point_pair_reach(x, y, symbols))
                     }
                     _ => acc,
@@ -1360,11 +1365,11 @@ impl Node {
     }
 
     /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
-    /// The source keys go first: they hold the source keys of the blends inside the live keys, which
-    /// then take the transformed ones from `placed`.
+    /// The source keys and the stored keys of a placed copy go first: they hold the source keys of the
+    /// blends inside the live keys, which then take the transformed ones from `placed`.
     fn transform_blend(children: &mut [Arc<Node>], spec: &mut crate::BlendSpec, a: Affine, sc: &Scaling, placed: &mut TransformedMasks) {
         let in_sources = std::mem::replace(&mut placed.in_sources, true);
-        for c in &mut spec.plate_source_keys {
+        for c in spec.plate_source_keys.iter_mut().chain(&mut spec.stored_keys) {
             placed.transform(c, a, sc);
         }
         placed.in_sources = in_sources;

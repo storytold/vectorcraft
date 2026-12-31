@@ -62,6 +62,7 @@ use craft_geom::{Affine, BezPath, FillRule, Line, ParamCurve, PathData, PathEl, 
 use vectorcraft_doc::appearance::FillLayer;
 use vectorcraft_doc::contour_corners::painted_box;
 use vectorcraft_doc::hit::{drawn_document, outermost, placed_within};
+use vectorcraft_doc::node::ClipShapes;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, BlendOrientation, Document, Effect, Node, NodeId, NodeKind, OrientedBox, RepeatKind, Scaling, Selection, StrokeLayer,
     SymbolBoxes,
@@ -3127,62 +3128,96 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let art = self.art_of(n);
         let art = art.as_deref().unwrap_or(n);
-        let (mut g, _) = self.painted_outline(art)?;
+        let (region, parts) = self.region_and_parts(art)?;
+        let mut g = region.map_or_else(BezPath::new, |(region, _)| region);
+        for (part, _) in parts {
+            g.extend(part.iter());
+        }
         self.add_images(n, &mut |(image, _)| g.extend(image.iter()));
         Some(g)
     }
 
-    /// The outline, with its fill rule, of all that `art` paints, for measuring: its clipping region
-    /// ([`crate::clip_outline`]) with what a region leaves out ([`holds_painted_parts`]). `None` when
-    /// nothing in it has an outline, and when no work is left to make those parts.
-    fn painted_outline(&self, art: &Node) -> Option<(BezPath, FillRule)> {
+    /// The clipping region of `art` and the painted parts it leaves out, each with its fill rule.
+    /// Returns `None` when there are no outlines or the work budget is exhausted.
+    fn region_and_parts(&self, art: &Node) -> Option<(Option<(BezPath, FillRule)>, ClipShapes)> {
         let region = crate::clip_outline(art);
-        if !holds_painted_parts(art) {
-            return region;
+        let mut parts = Vec::new();
+        if holds_painted_parts(art) {
+            self.apart(|| self.add_painted_parts(art, &mut parts))?;
+            parts.retain(|(part, _)| !part.elements().is_empty());
         }
-        let has_region = region.is_some();
-        let (mut g, rule) = region.unwrap_or_else(|| (BezPath::new(), FillRule::NonZero));
-        self.apart(|| self.add_painted_parts(art, &mut g))?;
-        (has_region || !g.elements().is_empty()).then_some((g, rule))
+        (region.is_some() || !parts.is_empty()).then_some((region, parts))
     }
 
-    /// Adds to `g` the outlines of the symbol instances in `n` as their symbols' art, and of its type with
-    /// the bars, frame and inline graphics. A clip group shows nothing past its region. An instance whose
-    /// art is not made adds its box.
-    fn add_painted_parts(&self, n: &Node, g: &mut BezPath) {
-        let add = |art: &Node, g: &mut BezPath| {
+    /// Unites the region and painted parts under their individual fill rules. If the union fails,
+    /// appends the contours under the region's rule, or non-zero when there is no region, and notes that the
+    /// measure is not exact ([`Self::refuse`]).
+    fn painted_outline(&self, art: &Node) -> Option<(BezPath, FillRule)> {
+        let (region, parts) = self.region_and_parts(art)?;
+        let has_region = region.is_some();
+        let mut parts = parts.into_iter();
+        let (mut region, rule) = region.or_else(|| parts.next())?;
+        if parts.as_slice().is_empty() {
+            return Some((region, rule));
+        }
+        let paths: Vec<_> = std::iter::once((&region, rule))
+            .chain(parts.as_slice().iter().map(|(part, rule)| (part, *rule)))
+            .map(|(outline, rule)| {
+                let mut path = PathData::from_bezpath(outline);
+                for subpath in &mut path.subpaths {
+                    *subpath = subpath.closed_for_fill();
+                }
+                (path, rule)
+            })
+            .collect();
+        let areas: Vec<_> = paths.iter().map(|(path, _)| path).collect();
+        if vectorcraft_three_d::spend_union_work(&areas) {
+            let shapes: Vec<_> = paths.iter().map(|(path, rule)| (path, *rule)).collect();
+            if let Ok(united) = craft_pathops::try_unite_all(&shapes) {
+                return Some((united.to_bezpath(), FillRule::NonZero));
+            }
+        }
+        self.refuse();
+        for (part, _) in parts {
+            region.extend(part.iter());
+        }
+        Some((region, if has_region { rule } else { FillRule::NonZero }))
+    }
+
+    /// Adds the outlines and fill rules of symbol art and of type with its bars, frame, and inline
+    /// graphics. A clip group shows nothing past its region. An instance without expanded art adds its box.
+    fn add_painted_parts(&self, n: &Node, parts: &mut ClipShapes) {
+        let add = |art: &Node, parts: &mut ClipShapes| {
             let drawn = self.drawn_art(art);
             let art = drawn.as_ref().unwrap_or(art);
-            if let Some((outline, _)) = crate::clip_outline(art) {
-                g.extend(outline.iter());
-            }
-            self.add_images(art, &mut |(image, _)| g.extend(image.iter()));
-            self.add_painted_parts(art, g);
+            parts.extend(crate::clip_outline(art));
+            self.add_images(art, &mut |image| parts.push(image));
+            self.add_painted_parts(art, parts);
         };
         match &n.kind {
             NodeKind::SymbolInstance { .. } => {
                 if let Some(art) = self.raster_art(n) {
-                    add(&art, g);
+                    add(&art, parts);
                 } else if let Some(b) = n.geometric_bounds_with(self.symbols) {
-                    g.extend(b.path_elements(0.1));
+                    parts.push((b.path_elements(0.1).collect(), FillRule::NonZero));
                 }
             }
             NodeKind::Text(_) if crate::paints_beside_letters(n) => {
                 let rows = crate::TypeRowLayout::default();
                 let made = crate::reshape_type_rows_as(self.symbols.document(), n, rows);
                 if let Some(art) = made.filter(|art| !matches!(art.kind, NodeKind::Text(_))) {
-                    add(&art, g);
+                    add(&art, parts);
                 }
             }
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if holds_painted_parts(n) => {
                 // An envelope's bent art has the paths of the symbol instances and the type in it.
                 if let Some(art) = self.live_art(n) {
-                    add(&art, g);
+                    add(&art, parts);
                 }
             }
             NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } | NodeKind::Intertwine { children } => {
                 for c in children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible && !c.is_guide()) {
-                    self.add_painted_parts(c, g);
+                    self.add_painted_parts(c, parts);
                 }
             }
             _ => {}
@@ -6050,6 +6085,66 @@ mod tests {
             let winding = outline.winding(hole);
             let inside = if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
             assert_eq!(inside, covered, "a fill with a {background} background");
+        }
+    }
+
+    /// The outline of what a group paints covers the places where a symbol instance lies on a path of the group, for
+    /// both fill rules of the path and for an instance that mirrors its art.
+    #[test]
+    fn a_painted_outline_covers_the_path_that_an_instance_lies_on() {
+        use vectorcraft_doc::Symbol;
+        use vectorcraft_doc::color::Color;
+
+        let square = |id: u64, rect: Rect| {
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let frame = Rect::new(-20.0, -20.0, 20.0, 20.0);
+        let mut doc = Document::new(300.0, 300.0);
+        doc.symbols.push(Symbol { name: "Square".into(), art: Arc::new(square(1, frame)), dynamic: false });
+        let symbols = doc.symbol_boxes();
+        for path_rule in [FillRule::EvenOdd, FillRule::NonZero] {
+            for mirror in [1.0, -1.0] {
+                let mut path = square(2, frame);
+                if let NodeKind::Path { rule, .. } = &mut path.kind {
+                    *rule = path_rule;
+                }
+                let xf = Affine::translate((20.0, 0.0)) * Affine::scale_non_uniform(mirror, 1.0);
+                let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Square".into(), xf });
+                let group = Node::group(NodeId(4), vec![Arc::new(path), Arc::new(instance)]);
+                let (outline, rule) = Drawn::new(&symbols).painted_outline(&group).expect("the group has an outline");
+                // The path covers -20..20 pt and the instance 0..40 pt.
+                for (x, inside) in [(-30.0, false), (-10.0, true), (10.0, true), (30.0, true), (50.0, false)] {
+                    let winding = outline.winding(Point::new(x, 0.0));
+                    let covered = if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
+                    assert_eq!(covered, inside, "a path filled by {path_rule:?} and an instance scaled by {mirror}, at {x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_painted_outline_keeps_an_even_odd_symbols_hole_open() {
+        use vectorcraft_doc::Symbol;
+        use vectorcraft_doc::color::Color;
+
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut ring = craft_geom::shapes::rectangle(Rect::new(-20.0, -20.0, 20.0, 20.0));
+        ring.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)).subpaths);
+        let mut art = Node::path(NodeId(1), ring, look.clone());
+        if let NodeKind::Path { rule, .. } = &mut art.kind {
+            *rule = FillRule::EvenOdd;
+        }
+        let mut doc = Document::new(300.0, 300.0);
+        doc.symbols.push(Symbol { name: "Ring".into(), art: Arc::new(art), dynamic: false });
+        let path = Node::path(NodeId(2), craft_geom::shapes::rectangle(Rect::new(10.0, 30.0, 30.0, 50.0)), look);
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Ring".into(), xf: Affine::translate((60.0, 40.0)) });
+        let group = Node::group(NodeId(4), vec![Arc::new(path), Arc::new(instance)]);
+        let symbols = doc.symbol_boxes();
+        let (outline, rule) = Drawn::new(&symbols).painted_outline(&group).expect("the group has an outline");
+        for (x, inside) in [(20.0, true), (45.0, true), (60.0, false)] {
+            let winding = outline.winding(Point::new(x, 40.0));
+            let covered = if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
+            assert_eq!(covered, inside, "group coverage at {x}");
         }
     }
 

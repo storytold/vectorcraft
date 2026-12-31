@@ -2556,7 +2556,10 @@ fn placed_blend(n: &Node) -> Option<Rc<PlacedBlend>> {
     let transforms = crate::blend::blend_key_transforms(children, spec);
     let placed = (!transforms.iter().all(|m| *m == craft_geom::Affine::IDENTITY)).then(|| {
         let mut placed = n.clone();
-        if let NodeKind::Blend { children, .. } = &mut placed.kind {
+        if let NodeKind::Blend { children, spec } = &mut placed.kind {
+            if spec.turns_steps() {
+                spec.stored_keys.clone_from(children);
+            }
             for (key, &m) in children.iter_mut().zip(&transforms) {
                 if m != craft_geom::Affine::IDENTITY {
                     Arc::make_mut(key).transform(m, false);
