@@ -134,13 +134,14 @@ pub use group::{
     OutlineHook, OwnPaintShapes, PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_MAX_SEGMENTS,
     PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PaintRows, PathfinderEffectOptions, SharedSymbolArt, SymbolArtBudget, after_paint_matters,
     applies_after_paint, clipped_area, clips_result, combines_members, compound_shape_area, compound_shape_art, compound_shape_too_complex,
-    counting_three_d_members, cuts_members, draw_three_d_on_page, drawing_three_d_members, draws, draws_effects, each_own_paint_art,
-    each_own_paint_art_in, evaluate_container, evaluate_container_rows, evaluate_container_unprojected, evaluate_container_with_paint_budget,
-    finish_solids, has_container_appearance, has_own_paint, has_pathfinder, has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder,
-    holds_shapes, is_clear_path, is_pathfinder, is_unpainted_path, keeps_members_three_d, leaves_members_apart, measuring_three_d_members,
-    member_leaves, member_shapes, own_paint_shapes, paint_groups, paints, paints_when_shown, pathfinder_children, pinned_container_appearance,
-    raised_weaves, reaches_instances, replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art, shape_art_with_raised_copies,
-    solids_may_carry_raster, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    counting_three_d_members, cuts_members, draw_three_d_on_page, drawing_three_d_members, draws, draws_effects, draws_member_solids,
+    each_own_paint_art, each_own_paint_art_in, evaluate_container, evaluate_container_rows, evaluate_container_unprojected,
+    evaluate_container_with_paint_budget, finish_solids, has_container_appearance, has_own_paint, has_pathfinder, has_paths_only_effects_around,
+    has_plain_group_paint, holds_or_clips_members, holds_pathfinder, holds_shapes, is_clear_path, is_pathfinder, is_unpainted_path,
+    keeps_members_three_d, leaves_members_apart, measuring_three_d_members, member_leaves, member_shapes, only_holds_members, own_paint_shapes,
+    paint_groups, paints, paints_when_shown, pathfinder_children, pinned_container_appearance, raised_weaves, reaches_instances, replaces_members,
+    reshapes_three_d_members, settle_raised_copies, shape_art, shape_art_with_raised_copies, solids_may_carry_raster, takes_part,
+    takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -218,7 +219,7 @@ pub use solids::{
 };
 pub use solids::{
     GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, MAX_THREE_D_MEMBERS, SymbolArt, any_placed_document, appearance_graphic_symbols,
-    draws_mapped_symbols, exports_three_d, graphic_fitting_scale, graphic_frame_at, graphic_side_size, graphics_reshaped_after,
+    draws_mapped_symbols, exports_three_d, graphic_fitting_scale, graphic_frame_at, graphic_side_size, graphics_reshaped_after, painted_type_path,
     rename_appearance_graphic_symbol, shown_graphic_symbols, shows_placed_document, takes_three_d_art, three_d_document,
 };
 pub use solids::{
@@ -236,7 +237,7 @@ pub use tile_work::{
 pub use touching::{TooManyEdges, WIDEST_CLOSED_GAP, close_gaps, close_shape_gaps, joining_precision};
 pub use trap::TRAP;
 pub use type_combine::{combined_type_outline, combined_type_pieces, has_letters};
-pub use type_overlap::glyphs_overlap;
+pub use type_overlap::{glyphs_overlap, run_fills_overlap, run_strokes_overlap, split_run_fills_overlap};
 pub use type_paths::{TypeOnOnePath, TypePaths, outlines_as_one_path, pieces_of_rows};
 pub use type_reach::{
     ProjectedBounds, blend_instance_reach, blend_type_reach, clipping_type, clipping_type_in, glyphs_box, has_bars, paints_beside_letters, past_box,

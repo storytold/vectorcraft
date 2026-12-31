@@ -186,11 +186,12 @@ pub struct NodeExtras {
     /// The object, with a painted fill or stroke that has geometry effects of its own, or the part of
     /// it that has its fills, is drawn or measured without its Crop Marks: its raster effects still run
     /// around all the copies that a Transform effect makes, as with the marks. Copies keep it.
-    /// Documents do not save it.
+    /// Documents save it, as the fills that an import makes objects of their own have no marks to tell it by.
     pub copies_together: bool,
     /// On the box that the Crop Marks of clipping type with inline graphics go around
     /// ([`Node::clip_paint`]): that type, to measure how far its graphics paint past the box in a
-    /// document. Copies keep it. Documents do not save it.
+    /// document. On clipping type without letters that is outlined without its fills and strokes: the type
+    /// with those that its Crop Marks go around. Copies keep it. Documents do not save it.
     pub marks_around: Option<std::sync::Arc<Node>>,
     /// On a group of a clipping path's pieces, or one in it, that keeps only some of its fills and
     /// strokes ([`Node::with_whole_pieces`]): that group with all of them, whose bounds the effects of
@@ -480,10 +481,10 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
-    /// The group holds the art of a symbol instance that an envelope bends in a group or layer whose
-    /// own fills and strokes paint the shapes of its members: they paint nothing for it, as for the
-    /// instance. Only art that live evaluation makes for effects is marked; documents do not save the
-    /// mark.
+    /// The group holds the art of a symbol instance, and the own fills and strokes of the groups and
+    /// layers around it paint nothing for it, as for the instance. Live evaluation marks the art of an
+    /// instance that an envelope bends. Print marks the art that takes the place of an instance outside
+    /// an envelope. Documents do not save the mark.
     pub symbol_art: bool,
     /// The clip group is the copy of a raised member of an Intertwine, which is drawn but adds no
     /// shapes to a compound shape or a live Pathfinder effect around it. The effect takes from it where

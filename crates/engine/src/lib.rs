@@ -768,13 +768,16 @@ pub struct Session {
     pub(crate) newer_link_updates: std::collections::HashMap<u64, std::collections::BTreeSet<u64>>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
+    /// The contents of linked files being compared with their links on a look's worker thread.
+    pub(crate) link_comparison: Option<link_watch::LinkComparison>,
     /// The documents whose changed linked files the next look reads again whatever Update Links says
     /// ([`Session::ask_link_update`]).
     pub(crate) link_update_asked: std::collections::BTreeSet<u64>,
     /// Result of the last desktop DCS plate content check.
     pub(crate) plate_scan: Option<link_watch::PlateScan>,
-    /// The Links panel asks for plate content checks while it is being shown.
-    pub(crate) plate_scan_requested: bool,
+    /// Whether a desktop view of the links was shown since the last look, so that the next look compares
+    /// the contents of linked files and plate files with their links.
+    pub(crate) link_checks_requested: bool,
     /// Recovered print artwork retained between desktop Preflight panel refreshes.
     pub(crate) preflight_print_art: cmd::print::PreviewArtCache,
     /// The Global Edit Options Start Global Edit matches with (`select.globalEditOptions`); not
@@ -857,6 +860,6 @@ pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
-pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard};
+pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard, shell};
 #[cfg(test)]
 mod tests;

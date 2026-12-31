@@ -69,7 +69,7 @@ commands:
   pdf-deps        verify immutable shared PDF writer, patched Krilla, usvg and jxl-oxide sources
   layers         enforce the crate dependency layering (plan/architecture.md §3), and that the engine's and the
                   interface's test crates build their dependencies with the features the two crates' own tests do
-  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
+  wasm            cargo clippy --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
                   a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
   ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, ui-commands --check, layers, wasm (stops at first failure)
@@ -140,9 +140,24 @@ commands:
   web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, the
                   interface's startup and demand faces also under fonts/ui/ (the Trunk post_build
                   hook; a no-op without CRAFT_FONTS_DIR)
-  whats-new [--version X.Y.Z[-pre]]
+  version [set X.Y.Z[-pre]]
+                  print the workspace version, or write it to Cargo.toml and Cargo.lock
+  version release <file> [X.Y.Z[-pre]]
+                  print the version a release gets: the one given, a workspace version without -dev as
+                  it is, and otherwise the minor version after the newest release. Fail when it is
+                  published. <file> has a line for each release: the tag, whether it is a draft and
+                  whether it is a pre-release (true or false), with tabs between them
+  version next <file>
+                  print the version main has after the newest release: the next minor version with
+                  -dev. <file> has the tag of one published release a line
+  version set next <file>
+                  set that version, unless the workspace has it or a higher one
+  version check <file>
+                  fail unless the version is higher than the newest release in <file>
+  whats-new [--dry-run | --version X.Y.Z[-pre]]
                   fail when the entries of What's New are not for the release of the workspace
-                  version, or of --version, when there are none, or when one has no picture
+                  version (0.4.0 for 0.4.0-dev), or of --version, when there are none, or when one has
+                  no picture. --dry-run takes entries for a release before a -dev version
   whats-new uncovered <file>
                   list the pull requests in <file>, one [number, \"title\"] a line, that no entry
                   covers, as Markdown
@@ -370,25 +385,32 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
-/// One `cargo check` over the whole wasm set: the crates share one build, and `--keep-going`
-/// reports every crate that fails rather than only the first. Cargo's `build.warnings` setting
-/// makes a lint warning in a workspace crate fail the check, as `-D warnings` does for clippy.
+/// One `cargo clippy` over the whole wasm set: the crates share one build, and `--keep-going`
+/// reports every crate that fails rather than only the first. Clippy compiles what `cargo check`
+/// does, and also lints the code that only the wasm build has. Cargo's `build.warnings` setting
+/// makes a lint warning in a workspace crate fail the step, as `-D warnings` does in the `clippy` step.
 /// It leaves the rustflags alone, so `RUSTFLAGS` and the wasm flags in `.cargo/config.toml` still
 /// apply.
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
-    let mut c = cargo();
-    c.args(WASM_CHECK);
-    for (_, id) in &set {
-        c.args(["-p", id]);
-    }
+    let c = wasm_command(&set);
     let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
-    let [args @ .., config] = WASM_CHECK;
+    let [args @ .., config] = WASM_CLIPPY;
     cache_units::run(c, &format!("cargo {} '{config}' ({} crates: {})", args.join(" "), set.len(), names.join(", ")))
 }
 
-/// The arguments of [`cmd_wasm`]'s `cargo check`, before its `-p` list.
-const WASM_CHECK: [&str; 6] = ["check", "--target", "wasm32-unknown-unknown", "--keep-going", "--config", "build.warnings=\"deny\""];
+/// The `cargo clippy` of [`cmd_wasm`] over the packages of `set`, each a name and a package id.
+fn wasm_command(set: &[(String, String)]) -> Command {
+    let mut c = cargo();
+    c.args(WASM_CLIPPY);
+    for (_, id) in set {
+        c.args(["-p", id]);
+    }
+    c
+}
+
+/// The arguments of [`wasm_command`], before its `-p` list.
+const WASM_CLIPPY: [&str; 6] = ["clippy", "--target", "wasm32-unknown-unknown", "--keep-going", "--config", "build.warnings=\"deny\""];
 
 /// Whether `cargo nextest` is installed.
 fn has_nextest() -> bool {
@@ -1191,6 +1213,20 @@ fn lists_binary(list: &str, id: &str) -> Result<bool, String> {
 mod tests {
     use super::*;
     use shards::{Group, Targets};
+
+    /// The `clippy` step skips the code that only the web build has, so the `wasm` step lints it.
+    #[test]
+    fn the_wasm_step_lints_the_browser_crates_and_denies_warnings() {
+        let set = wasm_set().unwrap();
+        let args: Vec<String> = wasm_command(&set).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args.first().map(String::as_str), Some("clippy"));
+        assert!(args.windows(2).any(|w| w == ["--target", "wasm32-unknown-unknown"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--config", "build.warnings=\"deny\""]), "{args:?}");
+        for name in ["vectorcraft-web", "vectorcraft-plugin-worker", "vectorcraft-ui-egui"] {
+            let (_, id) = set.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name} is not in the wasm set"));
+            assert!(args.windows(2).any(|w| w == ["-p", id.as_str()]), "{name}: {args:?}");
+        }
+    }
 
     #[test]
     fn the_i18n_report_looks_for_the_interfaces_own_tests_in_the_archive() {

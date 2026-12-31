@@ -1,11 +1,14 @@
 //! How an MCP client starts the `vectorcraft-cli mcp` of this install: the command that registers it, and the JSON for
 //! clients that read their servers from a file (Preferences › AI Integrations). Neither holds a port or the control
-//! token: plain `mcp` finds the open window by itself.
+//! token: plain `mcp` finds the open window by itself. Both name the agent folders of Preferences, since `mcp` starts only
+//! with folders.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
+use vectorcraft_engine::cmd::findfiles::plain;
+use vectorcraft_engine::shell::{Shell, flatpak_folder};
 
 /// The name the server is registered under, as `docs/mcp.md` has it.
 const SERVER_NAME: &str = "vectorcraft";
@@ -26,8 +29,7 @@ pub struct AgentSetup {
 /// Why there is no command for this install.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupProblem {
-    /// Let AI agents use this window or Allow Agent Control is off. Plain `mcp` then runs without a window and opens
-    /// files wherever the person can, not only in the agent folders.
+    /// Let AI agents use this window or Allow Agent Control is off. Plain `mcp` then runs without a window.
     AgentsOff,
     /// With the suite's `AI-MCP` flag, the ArtCraft Launcher's switch is off.
     LauncherOff,
@@ -42,6 +44,8 @@ pub enum SetupProblem {
     TemporaryCopy,
     /// A path that isn't Unicode text, which neither the command nor the JSON can hold.
     NotText,
+    /// The folder agents may open files from, or the one they may save to, isn't there, and `mcp` starts only with both.
+    NoFolders,
 }
 
 impl SetupProblem {
@@ -59,51 +63,19 @@ impl SetupProblem {
             Self::NoCli => tl!("vectorcraft-cli was not found beside VectorCraft, so there is no setup command to copy."),
             Self::TemporaryCopy => tl!("Move VectorCraft to the Applications folder and open it again to get the setup command."),
             Self::NotText => tl!("The setup command needs a path that can't be written as text, so there is no command to copy."),
+            Self::NoFolders => tl!("An agent folder can't be opened, so there is no setup command to copy."),
         }
     }
 }
 
-/// The shells the setup command is quoted for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shell {
-    /// `sh`, `bash` and `zsh`.
-    Posix,
-    /// PowerShell. The command also runs in Command Prompt, unless the path has a `$`, a backtick, a curly quote or a
-    /// `%` in it.
-    Windows,
-}
-
-impl Shell {
-    /// The shells of the platform the app runs on.
-    const HERE: Self = if cfg!(windows) { Self::Windows } else { Self::Posix };
-
-    /// `word` as one word of a command line.
-    fn quoted(self, word: &str) -> String {
-        let plain = |c: char| c.is_alphanumeric() || "/._-:=".contains(c) || (self == Self::Windows && c == '\\');
-        if !word.is_empty() && word.chars().all(plain) {
-            return word.to_owned();
-        }
-        match self {
-            Self::Posix => format!("'{}'", word.replace('\'', r"'\''")),
-            // PowerShell reads curly quotes as straight ones, and expands `$` and backticks between double quotes.
-            Self::Windows if word.contains(['$', '`', '"', '\u{201C}', '\u{201D}', '\u{201E}']) => {
-                let mut quoted = String::from("'");
-                for c in word.chars() {
-                    quoted.push(c);
-                    if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-                        quoted.push(c);
-                    }
-                }
-                quoted + "'"
-            }
-            Self::Windows => format!("\"{word}\""),
-        }
-    }
+/// `path` as the command and the JSON write it.
+fn text(path: PathBuf) -> Result<String, SetupProblem> {
+    plain(path).into_os_string().into_string().map_err(|_| SetupProblem::NotText)
 }
 
 impl AgentSetup {
-    /// The setup of the install this process runs from.
-    pub fn of_this_install() -> Result<Self, SetupProblem> {
+    /// The setup of this install. Complete it with [`Self::with_folders`] before running it.
+    pub(crate) fn of_this_install() -> Result<Self, SetupProblem> {
         let exe = std::env::current_exe().map_err(|e| {
             log::warn!("agents: couldn't find the running program: {e}");
             SetupProblem::NoCli
@@ -117,14 +89,6 @@ impl AgentSetup {
     pub(crate) fn of(exe: &Path, env: impl Fn(&str) -> Option<OsString>, is_file: impl Fn(&Path) -> bool) -> Result<Self, SetupProblem> {
         let env = |key: &str| env(key).filter(|value| !value.is_empty());
         let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let text = |path: PathBuf| -> Result<String, SetupProblem> {
-            let path = path.into_os_string().into_string().map_err(|_| SetupProblem::NotText)?;
-            // A path Windows resolved has a prefix that shells and other apps don't all take.
-            Ok(match path.strip_prefix(r"\\?\") {
-                Some(plain) if plain.as_bytes().get(1) == Some(&b':') => plain.to_owned(),
-                _ => path,
-            })
-        };
         // The client starts the tool in another folder, so a relative one is resolved here. Collecting the components
         // drops a trailing separator.
         let config_dir =
@@ -155,6 +119,26 @@ impl AgentSetup {
             return Ok(Self { program: text(image.into())?, args: vec!["--cli".into(), "mcp".into()], config_dir });
         }
         Ok(Self { program: text(cli)?, args: vec!["mcp".into()], config_dir })
+    }
+
+    /// This setup with the folders `mcp` needs to start: `read` and `write`, which agents may open files from and save
+    /// them to. `flatpak run` also gets the option that lets the tool see them.
+    pub(crate) fn with_folders(mut self, read: &Path, write: &Path) -> Result<Self, SetupProblem> {
+        let (read, write) = (text(read.to_path_buf())?, text(write.to_path_buf())?);
+        if self.in_flatpak() {
+            // Options of `flatpak run` come before the app's id.
+            let tool = self.args.split_off(1);
+            self.args.extend(flatpak_folder(&read));
+            self.args.extend(flatpak_folder(&write).filter(|_| read != write));
+            self.args.extend(tool);
+        }
+        self.args.extend(["--automation-read-root".to_owned(), read, "--automation-write-root".to_owned(), write]);
+        Ok(self)
+    }
+
+    /// Whether the tool runs through `flatpak run`.
+    pub(crate) fn in_flatpak(&self) -> bool {
+        self.args.first().is_some_and(|arg| arg == "run")
     }
 
     /// Whether the tool runs through the `.AppImage` file, whose name has the version in it: an update renames it.

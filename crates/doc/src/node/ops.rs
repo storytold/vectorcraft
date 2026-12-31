@@ -341,9 +341,9 @@ impl Node {
     /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
     /// place? On a group or layer that is no clip group it combines the members. On a clip group it does
     /// nothing, on its 3D art either. Any other object gives it faces to combine when it has 3D faces
-    /// ([`Node::has_faces`]) and shows no image, which no 3D effect builds faces from
-    /// ([`Node::shows_image_in`], with the symbols and placed documents of `doc`). The letters of type are
-    /// combined before that group is made ([`Node::combines_letters`]).
+    /// ([`Node::has_faces`]), shows no image, which no 3D effect builds faces from, and holds no more
+    /// objects than a 3D effect takes ([`Node::shows_image_in`], with the symbols and placed documents of
+    /// `doc`). The letters of type are combined before that group is made ([`Node::combines_letters`]).
     pub(crate) fn runs_pathfinder(&self, doc: Option<&crate::Document>) -> bool {
         self.runs_pathfinder_looking(doc).0
     }
@@ -1155,7 +1155,7 @@ impl Node {
             NodeKind::Blend { children, spec } => {
                 let painted: Vec<Option<Rect>> = children.iter().map(|c| c.visual(symbols)).collect();
                 let measure = |n: &Node, visual: bool| if visual { n.visual(symbols) } else { n.geometric(symbols) };
-                let uneven = crate::blend::uneven_reach((children, spec), &painted, symbols, &measure);
+                let uneven = crate::blend::uneven_reach((children, spec), &painted, symbols, Affine::IDENTITY, &measure);
                 let b = painted.into_iter().fold(uneven, craft_geom::union_opt);
                 let steps = crate::live::blend_step_room(children, symbols);
                 let mut o = crate::live::max_outset_turned(children, symbols, spec.turns_steps()) + steps;
@@ -1921,6 +1921,15 @@ impl Node {
         }
     }
 
+    /// Gives the object `look` in place of its whole appearance. The raster effects of the new look run around
+    /// each copy or all of them as its own effects say ([`crate::NodeExtras::copies_together`]).
+    pub fn replace_look(&mut self, look: impl Into<crate::Shared<Appearance>>) {
+        self.appearance = look.into();
+        if self.extras().copies_together {
+            self.extras_mut().copies_together = false;
+        }
+    }
+
     /// The separated clipping paint this group or layer excludes from its effect bounds.
     pub fn clip_paint_bounds(&self) -> Option<&crate::ClipPaintBounds> {
         if !matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) {
@@ -2146,7 +2155,8 @@ impl Node {
                             || ((!i.paint().is_none() || matches!(self.kind, NodeKind::SymbolInstance { .. })) && effects(i.effects())))
                 })
             // Characters' own fills and strokes, which draw with the object.
-            || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| see_through(&r.style.fill) || (r.style.stroke_width > 0.0 && see_through(&r.style.stroke))))
+            || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| (!r.style.fill.is_none() && (r.style.fill_opacity < 1.0 || see_through(&r.style.fill)))
+                || (r.style.has_stroke() && (r.style.stroke_opacity < 1.0 || see_through(&r.style.stroke)))))
     }
 }
 

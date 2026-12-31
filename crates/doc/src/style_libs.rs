@@ -313,7 +313,8 @@ fn rarity_tiers() -> Vec<GraphicStyle> {
 
 /// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
 /// an app that turned Twist counterclockwise: its Twist angles are negated. A file before version 3
-/// has its Pucker & Bloat amounts halved, and one before version 4 its Scribble angles negated. The
+/// has its Pucker & Bloat amounts halved and its built-in painted styles given the looks they have
+/// today (as [`Document::migrate_painted_styles`](crate::Document::migrate_painted_styles) does), and one before version 4 its Scribble angles negated. The
 /// values of the pattern tiles' art are kept within their ranges ([`Node::keep_values_in_range`]). The styles and that
 /// art are unlinked from the swatches and graphic styles a file can name ([`GraphicStyle::standalone`], [`unlink_art`]).
 pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
@@ -330,6 +331,7 @@ pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     }
     if f.version < 3 {
         crate::pucker_bloat::halve_library(&mut lib);
+        crate::painted_styles::update_library(&mut lib);
     }
     if f.version < 4 {
         crate::scribble::turn_library(&mut lib);
@@ -407,11 +409,13 @@ fn solid(h: &str) -> Paint {
     Paint::solid(hex(h))
 }
 
-fn fill(h: &str) -> FillLayer {
+/// A solid fill of the hex color `h`.
+pub(crate) fn fill(h: &str) -> FillLayer {
     FillLayer::new(solid(h))
 }
 
-fn stroke(h: &str, width: f64) -> StrokeLayer {
+/// A solid stroke of the hex color `h`, `width` points wide.
+pub(crate) fn stroke(h: &str, width: f64) -> StrokeLayer {
     StrokeLayer::new(solid(h), width)
 }
 
@@ -422,7 +426,7 @@ fn round(h: &str, width: f64) -> StrokeLayer {
 
 /// Live effect `id` with `params` (the others keep the effect's defaults). A Warp draws with its
 /// style's Bézier net, as a new Warp does.
-fn fx(id: &str, mut params: Value) -> Effect {
+pub(crate) fn fx(id: &str, mut params: Value) -> Effect {
     if id.starts_with("warp.")
         && let Value::Object(m) = &mut params
     {
@@ -556,8 +560,12 @@ fn hand_drawn() -> Vec<GraphicStyle> {
     ]
 }
 
-/// Painted and Sketched: one catalog paint or sketch effect over the whole appearance, so it
-/// repaints the fill and the stroke together (sponge, bristles, pastels, charcoal and ink).
+/// Painted and Sketched: one catalog raster effect over the whole appearance, so it repaints the
+/// fill and the stroke together (sponge, bristles, a weave, pen strokes, ink and smudges). A filter
+/// that spreads the object's tones turns a shape of one color black or white, and one that drags in
+/// the paper beside the object fades a round shape, so each style has an effect that keeps its fill
+/// or draws strokes from it. When a released style's look changes, [`crate::painted_styles`] gets
+/// the look it had.
 fn painted_sketched() -> Vec<GraphicStyle> {
     vec![
         style("Washed Blue", vec![F(fill("#8ab9c9"))], vec![fx("artistic.sponge", json!({"brushSize": 4.0, "definition": 6.0, "smoothness": 5.0}))]),
@@ -570,22 +578,14 @@ fn painted_sketched() -> Vec<GraphicStyle> {
             "Pastel Heather",
             vec![F(fill("#a78ca5"))],
             vec![fx(
-                "artistic.roughPastels",
-                json!({
-                    "strokeLength": 8.0,
-                    "strokeDetail": 9.0,
-                    "texture": "canvas",
-                    "scaling": 100.0,
-                    "relief": 45.0,
-                    "lightDirection": "topLeft",
-                    "invert": false
-                }),
+                "texture.texturizer",
+                json!({"texture": "burlap", "scaling": 60.0, "relief": 4.0, "lightDirection": "topLeft", "invert": false}),
             )],
         ),
         style(
             "Charcoal Shade",
-            vec![F(fill("#666666")), S(stroke("#1c1c1c", 6.0))],
-            vec![fx("sketch.charcoal", json!({"thickness": 3.0, "detail": 3.0, "lightDarkBalance": 55.0}))],
+            vec![F(fill("#666666"))],
+            vec![fx("sketch.graphicPen", json!({"strokeLength": 15.0, "lightDarkBalance": 50.0, "strokeDirection": "rightDiagonal"}))],
         ),
         style(
             "Ink Contour",
@@ -594,8 +594,8 @@ fn painted_sketched() -> Vec<GraphicStyle> {
         ),
         style(
             "Wet Ink",
-            vec![F(fill("#637b85")), S(stroke("#c4d2d4", 8.0))],
-            vec![fx("brushStrokes.sumiE", json!({"strokeWidth": 7.0, "strokePressure": 5.0, "contrast": 0.0}))],
+            vec![F(fill("#3a4b54"))],
+            vec![fx("artistic.smudgeStick", json!({"strokeLength": 6.0, "highlightArea": 0.0, "intensity": 6.0}))],
         ),
         style(
             "Fine Pen",
@@ -996,10 +996,10 @@ mod tests {
             [
                 "artistic.sponge",
                 "artistic.paintDaubs",
-                "artistic.roughPastels",
-                "sketch.charcoal",
+                "texture.texturizer",
+                "sketch.graphicPen",
                 "brushStrokes.inkOutlines",
-                "brushStrokes.sumiE",
+                "artistic.smudgeStick",
                 "sketch.graphicPen"
             ]
         );
