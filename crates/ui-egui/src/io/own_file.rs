@@ -23,6 +23,7 @@ pub(super) struct OwnTarget {
 pub(super) type Reached = (String, OwnFile);
 
 impl OwnTarget {
+    /// A target that compares `file`, as for a write that automation asked for.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn unasked_for_test(file: OwnFile) -> Self {
         let target = Self { unasked: true, ..Self::default() };
@@ -108,14 +109,15 @@ impl OwnTarget {
     /// Writes `bytes` to the file at `path` after [`Self::check`], with `write`. A file that is compared is
     /// written with `stream` when the host has it, and compared again once its bytes are staged.
     pub(super) fn write_bytes(&self, path: &str, bytes: &[u8], stream: Option<&SharedStreamFn>, write: Writer) -> Result<(), String> {
-        self.check(path).map_err(|e| e.to_string())?;
-        let written = match stream.filter(|_| self.guards(path)) {
+        let target = self.reaching(path);
+        target.check(path).map_err(|e| e.to_string())?;
+        let written = match stream.filter(|_| target.guards(path)) {
             Some(stream) => {
                 let mut refusal = None;
                 let written = stream(path, &mut |w| {
                     w.write_all(bytes)?;
                     w.flush()?;
-                    self.check(path).map_err(|e| {
+                    target.check(path).map_err(|e| {
                         let e = e.to_string();
                         refusal = Some(e.clone());
                         std::io::Error::other(e)
@@ -139,7 +141,7 @@ impl OwnTarget {
         let target = self.reaching(path);
         move |w| {
             fill(w)?;
-            target.check(path).map_err(|e| std::io::Error::other(e.to_string()))
+            target.check(path).map_err(std::io::Error::other)
         }
     }
 
@@ -187,7 +189,7 @@ pub(super) fn before_export(app: &mut VectorcraftApp, uid: Option<u64>, path: Op
 }
 
 /// The active document's own file, before an export is encoded that writes at once into the folders of `paths`
-/// ([`OwnTarget::reaching_beside`]). For automation it waits for the document's writes in the background.
+/// ([`OwnTarget::reaching_beside`]) and to those paths themselves. For automation it waits for the document's writes in the background.
 #[cfg_attr(target_arch = "wasm32", expect(clippy::needless_pass_by_ref_mut, reason = "the web writes no files in the background"))]
 pub(super) fn before_files(app: &mut VectorcraftApp, paths: &[String]) -> OwnTarget {
     let Some(uid) = app.session.active().map(|st| st.uid) else { return OwnTarget::default() };
@@ -196,7 +198,8 @@ pub(super) fn before_files(app: &mut VectorcraftApp, paths: &[String]) -> OwnTar
         super::background::wait_for_files_of(app, uid);
         super::background::bring_to_front(app, uid);
     }
-    OwnTarget::of_document(app, uid, false).reaching_beside(paths.iter().map(String::as_str))
+    let target = OwnTarget::of_document(app, uid, false).reaching_beside(paths.iter().map(String::as_str));
+    paths.iter().fold(target, |target, path| target.reaching(path))
 }
 
 /// [`OwnTarget::of`] for an export of document `uid` to `path` that is written at once. `reached` comes

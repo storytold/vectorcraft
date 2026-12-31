@@ -1485,6 +1485,7 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
+    super::fileio::check_own_file_among(targets.iter().map(String::as_str))?;
     let replaced = super::fileio::replaced(s.replace_check.as_ref(), targets.iter().map(String::as_str));
     if !replaced.is_empty() {
         return Ok(super::fileio::replaces_reply(&replaced));
@@ -1493,6 +1494,7 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(source) = &lossy {
         super::fileio::check_files_not_lossy_overwrite(source, targets.iter().map(String::as_str), C)?;
     }
+    // Another program can write a file while the replacement is asked about.
     super::fileio::check_own_file_among(targets.iter().map(String::as_str))?;
     let folder = files.iter().find_map(|f| f.name.split_once('/')).map(|(folder, _)| format!("{dir}{folder}"));
     let _images = folder.map(ImagesFolder::make).transpose()?;
@@ -1764,7 +1766,12 @@ fn save_color_table(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(P, "`path` is empty: give a file path, or leave it out for `dataBase64`"));
     }
     let path = path.map(|p| if std::path::Path::new(p).extension().is_none() { format!("{p}.{COLOR_TABLE_EXT}") } else { p.to_string() });
-    let Shown { o, warnings, .. } = shown(s, &settings, p, P, false)?;
+    super::fileio::over_own_file_at(s, &json!({ "path": path }), |s| write_color_table(s, p, &settings, path.as_deref()))
+}
+
+/// Writes the color table of `settings` to `path`, or returns it as `dataBase64` without one.
+fn write_color_table(s: &mut Session, p: &Value, settings: &WebSettings, path: Option<&str>) -> Result<Value> {
+    let Shown { o, warnings, .. } = shown(s, settings, p, "document.exportForWeb.saveColorTable", false)?;
     let bytes = act_bytes(&o.colors);
     let mut out = json!({
         "colors": o.colors.len().min(256),
@@ -1774,7 +1781,7 @@ fn save_color_table(s: &mut Session, p: &Value) -> Result<Value> {
     });
     match path {
         Some(path) => {
-            super::fileio::write_file(&path, &bytes)?;
+            super::fileio::write_file(path, &bytes)?;
             out["path"] = json!(path);
         }
         None => out["dataBase64"] = json!(vectorcraft_format::base64_encode(&bytes)),

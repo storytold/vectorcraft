@@ -47,7 +47,8 @@ pub type WriteFn = Box<dyn FnMut(&str, &[u8]) -> Result<(), String>>;
 /// A save writer that keeps typed filesystem failures, on either the UI or background thread.
 pub type SaveWriteFn = Arc<dyn Fn(&str, &[u8]) -> vectorcraft_engine::Result<()> + Send + Sync>;
 
-/// A typed save writer for native files encoded directly into the output.
+/// A typed save writer for native files encoded directly into the output, and for an automated save over the
+/// document's own file, which is compared again in the filler.
 pub type SaveStreamFn =
     Arc<dyn Fn(&str, &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> vectorcraft_engine::Result<()> + Send + Sync>;
 
@@ -154,7 +155,8 @@ pub struct Services {
     /// Writes a file from any thread with what a filler writes into it on desktop. Native saves and
     /// Export As encode directly into the writer, and so does Export Selection to a known path. A file
     /// encoded before its path is known, or before a question about replacing it, is copied into the
-    /// writer from a temporary file.
+    /// writer from a temporary file. A file encoded in memory is written with it too when automation's write
+    /// replaces the document's own file, which is compared again in the filler.
     /// Without this service, output is encoded in memory and written with `write` or `write_shared`.
     pub stream_shared: Option<background::SharedStreamFn>,
     /// Typed writers for document saves only. Without them the existing string writers are used

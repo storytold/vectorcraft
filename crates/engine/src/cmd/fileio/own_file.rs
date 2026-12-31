@@ -486,9 +486,43 @@ mod tests {
         assert!(!std::fs::exists(&page).unwrap(), "the page is not written");
         s.replace_check = None;
         std::fs::write(&own, OTHER).unwrap();
-        let r = s.execute("document.exportForWeb", &json!({"path": own}));
-        assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "{r:?}");
+        for id in ["document.exportForWeb", "document.exportForWeb.saveColorTable"] {
+            let r = s.execute(id, &json!({"path": own, "format": "gif"}));
+            assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "{id}: {r:?}");
+            assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{id}: {r:?}");
+        }
+        // The refusal comes before the question whether to replace the file.
+        s.replace_check = Some(Arc::new(|_| true));
+        let r = s.execute("document.exportForWeb", &json!({"path": own, "format": "gif"}));
         assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{r:?}");
+    }
+
+    /// Hard links and symbolic links to the file are found in the folders of the paths, other files are not.
+    #[cfg(unix)]
+    #[test]
+    fn links_beside_a_path_are_found_where_writing_is_allowed() {
+        let folder = vectorcraft_testkit::TempDir::new("own-file-links-beside");
+        let own = folder.join("own.svg");
+        for name in ["out", "in"] {
+            std::fs::create_dir(folder.join(name)).unwrap();
+        }
+        std::fs::write(&own, "own").unwrap();
+        std::fs::write(folder.join("out/other.svg"), "other").unwrap();
+        for link in ["out/symbolic.svg", "in/symbolic.svg"] {
+            std::os::unix::fs::symlink(&own, folder.join(link)).unwrap();
+        }
+        let file = OwnFile::now(own.to_str().unwrap()).unwrap();
+        let at = |name: &str| folder.join(name).to_string_lossy().to_string();
+        let paths = [at("out/sheet.png"), at("in/sheet.png")];
+        let links = || {
+            let mut links = file.links_beside(paths.iter().map(String::as_str));
+            links.sort();
+            links
+        };
+        assert_eq!(links(), [at("in/symbolic.svg"), at("out/symbolic.svg")]);
+        std::fs::hard_link(&own, folder.join("out/hard.svg")).unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[&folder.join("in")], &[&folder.join("out")]).unwrap();
+        assert_eq!(crate::file_access::confine(roots.as_ref(), links), [at("out/hard.svg"), at("out/symbolic.svg")]);
     }
 
     /// A hard link that is gone by the time it is written, and one that the command writes twice, are no

@@ -423,6 +423,7 @@ fn write(app: &mut VectorcraftApp, p: Value, path: String, destination: Destinat
         };
     }
     let step = crate::panels::actions::WrittenStep::new(app, "document.exportForWeb", p, snapshot)?;
+    batch.check_own_file(prepared.files.iter().map(|(target, _)| target.as_str()))?;
     for (target, bytes) in prepared.files {
         // As with the engine export, only companion images need a child directory.
         if target != path

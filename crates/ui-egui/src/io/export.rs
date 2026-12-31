@@ -1459,6 +1459,7 @@ impl StagedFiles {
     /// the file there kept, when `rules` ask about it as the writing starts or once it is copied.
     fn stream_over(&self, index: usize, stream: &SharedStreamFn, rules: &ReplaceRules, own_file: &OwnTarget) -> Result<bool, String> {
         let path = &self.entries[index].0;
+        let own_file = own_file.reaching(path);
         let asks = std::cell::Cell::new(false);
         let refused = std::cell::RefCell::new(None::<String>);
         let check = || {
@@ -2133,12 +2134,18 @@ impl OutputBatch {
         self.reply = reply;
     }
 
+    /// Refuses the export when one of its files at `paths` is a version of the document's file that another
+    /// program wrote.
+    pub(crate) fn check_own_file<'a>(&self, mut paths: impl Iterator<Item = &'a str>) -> Result<(), String> {
+        paths.try_for_each(|path| self.own_file.check(path)).map_err(|e| e.to_string())
+    }
+
     /// Checks all remaining files before the first write and returns `replaces` when one needs
     /// approval. A later call keeps the files already written.
     pub(crate) fn commit(&mut self, rules: &ReplaceRules, create: Option<&crate::services::WriteNewFn>, write: Writer) -> Result<Value, String> {
         let paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
         validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
-        paths[self.written..].iter().try_for_each(|path| self.own_file.check(path)).map_err(|e| e.to_string())?;
+        self.check_own_file(paths[self.written..].iter().map(String::as_str))?;
         let replaces = fileio::replaced(rules.check(), paths[self.written..].iter().map(String::as_str));
         if !replaces.is_empty() {
             return Ok(json!({"replaces": replaces}));
