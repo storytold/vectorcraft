@@ -87,7 +87,7 @@ impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
     fn render(&self, key: &SymbolThumb, request: &ThumbRequest) -> ThumbRender {
         #[cfg(any(test, feature = "testing"))]
         counters::RENDERED.with(|c| c.set(c.get() + 1));
-        let mut renderer = vectorcraft_render::Renderer::new();
+        let mut renderer = vectorcraft_render::Renderer::for_pictures();
         let img = match key {
             SymbolThumb::Symbol { .. } => render_thumb(&mut renderer, self.doc, self.name, request.side),
             SymbolThumb::Art { w, h, art, .. } => {

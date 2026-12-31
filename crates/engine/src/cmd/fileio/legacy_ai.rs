@@ -1105,7 +1105,7 @@ fn flattened(src: &Document, at: usize, id: NodeId, fonts: Option<&mut BTreeSet<
     with.layers = src.layers.iter().filter_map(|l| up_to(l, at, &mut i)).map(Arc::new).collect();
     let mut without = with.clone();
     without.remove(id)?;
-    let mut r = vectorcraft_render::Renderer::new();
+    let mut r = vectorcraft_render::Renderer::for_pictures();
     let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
     let shown = r.render_region_with(&with.without_template_sublayers(), region, scale, &opts);
     let under = r.render_region_with(&without.without_template_sublayers(), region, scale, &opts);
