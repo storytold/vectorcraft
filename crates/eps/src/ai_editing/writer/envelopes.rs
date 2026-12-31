@@ -26,6 +26,7 @@ use vectorcraft_doc::live::{
 use vectorcraft_doc::{Node, NodeKind};
 
 use super::styles::{StyledMap, styled_contents};
+use super::texts::own_contents_strokes;
 use super::{EnvelopeContents, MAX_NEST, Writer, Xy, hide};
 use crate::import::{
     DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, KEEP_STROKE_WEIGHT_KEY, envelope_outline, envelope_upright, holds_type, warp_number,
@@ -157,6 +158,19 @@ fn record(
         real(&mut keys, size.width(), "AIDeformArtWidthKey");
     }
     Some(Record { keys, style, grid, pages: 0 })
+}
+
+/// Does an envelope with `options` map from its contents' bounds with their strokes, whose size it saves
+/// ([`record`])?
+fn maps_from_strokes(options: &EnvelopeOptions) -> bool {
+    options.distort_appearance && options.bounds_margin != [0.0; 4]
+}
+
+/// Have the contents `a` and `b` the same bounds with their strokes?
+fn same_stroked_box(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
+    let stroked = |content: &[Arc<Node>]| envelope_content_boxes(content, Affine::IDENTITY).map(|(stroked, _)| stroked);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    stroked(a).zip(stroked(b)).is_some_and(|(a, b)| near(a.x0, b.x0) && near(a.y0, b.y0) && near(a.x1, b.x1) && near(a.y1, b.y1))
 }
 
 /// `rows` and `cols` as sizes, when the reader reads a grid of them.
@@ -427,7 +441,7 @@ impl Writer<'_> {
     /// as their average color, or some of it is left out for the object limit
     /// ([`Self::take_objects`]).
     pub(super) fn write_envelope(&mut self, record: &Record, n: &Node, xy: Xy) -> bool {
-        let NodeKind::Envelope { content, editing, .. } = &n.kind else { return false };
+        let NodeKind::Envelope { content, editing, options, .. } = &n.kind else { return false };
         // Its check is taken before the definitions its contents need, whose art may take checks too.
         let Some(checks) = self.checks_left.checked_sub(1).filter(|_| self.pages_left(record.pages)) else { return false };
         self.checks_left = checks;
@@ -449,7 +463,7 @@ impl Writer<'_> {
         let opened = self.open_group("u");
         if opened {
             if *editing {
-                self.contents(content, false);
+                self.contents(content, false, maps_from_strokes(options));
             } else {
                 self.grid(record.grid.as_ref());
             }
@@ -472,7 +486,7 @@ impl Writer<'_> {
             if self.in_symbol {
                 self.to_art = Affine::translate(self.canvas_origin) * to_art;
             }
-            self.contents(content, true);
+            self.contents(content, true, maps_from_strokes(options));
             self.to_art = to_art;
             self.end_group("U", Xy::PLAIN);
         }
@@ -520,9 +534,20 @@ impl Writer<'_> {
     /// An envelope's contents, where type may be written as type ([`Self::text`]): `copied` when
     /// they are in its dictionary, where the reader reads a copy of each text object. Outside symbols'
     /// art and large canvases, type with solid fills and strokes of its own is written with its art
-    /// style ([`styled_contents`]).
-    fn contents(&mut self, content: &[Arc<Node>], copied: bool) {
-        let lent = if self.in_symbol || !self.symbols_live { StyledMap::new() } else { styled_contents(content) };
+    /// style ([`styled_contents`]), and so is type whose characters have a stroke beside their outlines
+    /// ([`own_contents_strokes`]), unless the envelope maps from a box (`stroked`:
+    /// [`maps_from_strokes`]) that the moved stroke would change.
+    fn contents(&mut self, content: &[Arc<Node>], copied: bool, stroked: bool) {
+        let plain = self.in_symbol || !self.symbols_live;
+        let own = if plain { None } else { own_contents_strokes(content) };
+        let own = own.filter(|(made, _)| !stroked || same_stroked_box(content, made));
+        let (made, ids) = own.unzip();
+        // The type is bound to the variables of the object that it is written in place of.
+        let moved: Vec<_> = made.iter().flatten().map(Arc::as_ptr).zip(content.iter().map(Arc::as_ptr)).collect();
+        self.widened.extend(moved.iter().copied());
+        let content = made.as_deref().unwrap_or(content);
+        let own_strokes = std::mem::replace(&mut self.own_strokes, ids.unwrap_or_default());
+        let lent = if plain { StyledMap::new() } else { styled_contents(content) };
         let lent = self.lend_styles(lent);
         let previous = self.contents_level;
         let level = (self.hidden, self.nest);
@@ -532,6 +557,10 @@ impl Writer<'_> {
         }
         self.contents_level = previous;
         self.styles_back(lent);
+        self.own_strokes = own_strokes;
+        for (made, _) in moved {
+            self.widened.remove(&made);
+        }
     }
 
     /// An envelope's grid, when it has one, as a gray gradient mesh (`/Mesh X!` … `/End X!`): its

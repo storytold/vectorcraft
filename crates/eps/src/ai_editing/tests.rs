@@ -20217,6 +20217,163 @@ fn a_stroke_inside_characters_whose_art_style_does_not_fit_stays_on_them() {
     }
 }
 
+/// Fails unless `n` is type whose characters have no stroke and whose one paint of its own is a stroke
+/// `width` wide on side `align`.
+#[track_caller]
+fn assert_own_stroke(n: &Node, align: vectorcraft_doc::StrokeAlign, width: f64, what: &str) {
+    let NodeKind::Text(t) = &n.kind else { panic!("{what}: type, not {n:?}") };
+    let stroked = t.runs.iter().filter(|r| r.style.has_stroke()).count();
+    assert_eq!(stroked, 0, "{what}: the characters have no second stroke");
+    let [AppearanceItem::Stroke(stroke)] = n.appearance.items.as_slice() else { panic!("{what}: one stroke, not {:?}", n.appearance.items) };
+    assert_eq!(stroke.align, align, "{what}");
+    assert!((stroke.width - width).abs() < 1e-3, "{what}: {} is not {width}", stroke.width);
+}
+
+/// The type in the art of the first symbol of `doc`.
+fn symbol_type(doc: &Document) -> Vec<Arc<Node>> {
+    let mut out = vec![];
+    let mut add = |n: &Arc<Node>| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            out.push(n.clone());
+        }
+    };
+    let art = &doc.symbols[0].art;
+    add(art);
+    art.children().into_iter().flatten().for_each(add);
+    out
+}
+
+/// A stroke inside or outside the characters of type in a symbol's art stays on its side, as a stroke of
+/// the type object: in a group and as the whole art, with the instance live. Type on the layer that has the
+/// same id as the symbol's keeps the stroke that it has.
+#[test]
+fn a_stroke_beside_characters_in_a_symbols_art_stays_on_its_side() {
+    use vectorcraft_doc::StrokeAlign;
+    for (align, other) in [(StrokeAlign::Inside, StrokeAlign::Outside), (StrokeAlign::Outside, StrokeAlign::Inside)] {
+        for grouped in [true, false] {
+            let what = format!("{align:?}, grouped {grouped}");
+            let mut doc = layer_as_symbol(typed_with(sided_characters(align), |_, _| {}), grouped);
+            let mut same_id = (*symbol_type(&doc)[0]).clone();
+            let NodeKind::Text(t) = &mut same_id.kind else { panic!("type") };
+            t.runs[0].style = style(18.0, Color::BLACK);
+            same_id.appearance.items.push(AppearanceItem::Stroke(StrokeLayer { align: other, ..StrokeLayer::new(solid(LEAF), 2.0) }));
+            Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(same_id));
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(out.warnings.is_empty(), "{what}: {:?}", out.warnings);
+            let back = read_back(&doc);
+            let typed = symbol_type(&back);
+            assert_eq!(typed.len(), 1, "{what}: {:#?}", back.symbols);
+            assert_own_stroke(&typed[0], align, 1.5, &what);
+            let [placed, on_layer] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: two objects") };
+            assert!(matches!(placed.kind, NodeKind::SymbolInstance { .. }), "{what}: {placed:?}");
+            assert_own_stroke(on_layer, other, 2.0, &what);
+        }
+    }
+}
+
+/// Without room for the art style of type in a symbol's art, the stroke stays on its characters, centered,
+/// with the warning, and the symbol is defined.
+#[test]
+fn a_stroke_beside_characters_in_a_symbols_art_without_room_for_its_style_stays_on_them() {
+    use vectorcraft_doc::StrokeAlign;
+    let symbol = |align| layer_as_symbol(typed_with(sided_characters(align), |_, _| {}), true);
+    let plain = export_ai_editing(&symbol(StrokeAlign::Center), &opts()).unwrap();
+    let room = crate::import::objects_read(&plain.program).unwrap();
+    let out = export_within(&symbol(StrokeAlign::Inside), &opts(), room).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    let back = crate::ai_alone(&out.program).unwrap().0;
+    assert_eq!(back.symbols.len(), 1);
+    let typed = symbol_type(&back);
+    let [got] = typed.as_slice() else { panic!("one type object: {:#?}", back.symbols) };
+    let NodeKind::Text(t) = &got.kind else { panic!("type") };
+    assert_eq!(stroke_sides(got), []);
+    assert!(t.runs[0].style.has_stroke());
+    assert_eq!(t.runs[0].style.stroke_align, StrokeAlign::Center);
+}
+
+/// An instance at twice its symbol's size, written as the symbol's art, has type whose stroke is inside its
+/// characters and twice as wide, as the canvas draws it. The definition holds the stroke at its own width.
+#[test]
+fn a_stroke_beside_characters_in_an_instance_written_as_its_art_stays_on_its_side() {
+    use vectorcraft_doc::StrokeAlign;
+    let mut doc = layer_as_symbol(typed_with(sided_characters(StrokeAlign::Inside), |_, _| {}), true);
+    let second = instance(&mut doc, "Badge", Affine::translate((-20.0, -40.0)) * Affine::scale(2.0));
+    put(&mut doc, second);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::SYMBOL_ART]);
+    let back = read_back(&doc);
+    assert_own_stroke(&symbol_type(&back)[0], StrokeAlign::Inside, 1.5, "the definition");
+    let [live, scaled] = back.layers[0].children().unwrap().as_slice() else { panic!("two objects") };
+    assert!(matches!(live.kind, NodeKind::SymbolInstance { .. }), "{live:?}");
+    let mut typed = vec![];
+    scaled.walk(&mut |n| typed.extend(matches!(n.kind, NodeKind::Text(_)).then(|| n.clone())));
+    let [typed] = typed.as_slice() else { panic!("one type object: {scaled:#?}") };
+    assert_own_stroke(typed, StrokeAlign::Inside, 3.0, "the scaled instance");
+}
+
+/// Where the last object that fits is the text of such an instance's type, without its art style, the type is
+/// written with the stroke on its characters.
+#[test]
+fn type_in_an_instance_written_as_its_art_without_room_for_its_style_stays_type() {
+    use vectorcraft_doc::StrokeAlign;
+    let made = |align, scaled: bool| {
+        let mut doc = layer_as_symbol(typed_with(sided_characters(align), |_, _| {}), true);
+        if scaled {
+            let second = instance(&mut doc, "Badge", Affine::translate((-20.0, -40.0)) * Affine::scale(2.0));
+            put(&mut doc, second);
+        }
+        doc
+    };
+    let objects = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    // What an art style adds to type.
+    let style = objects(&made(StrokeAlign::Inside, false)) - objects(&made(StrokeAlign::Center, false));
+    let doc = made(StrokeAlign::Inside, true);
+    let out = export_within(&doc, &opts(), objects(&doc) - style).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    let back = crate::ai_alone(&out.program).unwrap().0;
+    assert_own_stroke(&symbol_type(&back)[0], StrokeAlign::Inside, 1.5, "the definition");
+    let mut stroked = vec![];
+    back.layers[0].children().unwrap()[1].walk(&mut |n| {
+        if let NodeKind::Text(t) = &n.kind {
+            stroked.push((t.runs[0].style.has_stroke(), n.appearance.items.len()));
+        }
+    });
+    assert_eq!(stroked, [(true, 0)]);
+}
+
+/// An instance of a dynamic symbol that gives the characters another stroke color is written as its art,
+/// where that color is inside them: the definition holds the stroke as the object's, which the change
+/// would leave. An instance that changes only their fill stays live.
+#[test]
+fn an_instance_that_changes_a_stroke_beside_characters_is_written_as_its_art() {
+    use vectorcraft_doc::{StrokeAlign, SymbolOverride};
+    let changes = [
+        ("fill", SymbolOverride { path: vec![0], fill: Some(solid(LEAF)), ..Default::default() }),
+        ("stroke", SymbolOverride { path: vec![0], stroke: Some(solid(LEAF)), ..Default::default() }),
+    ];
+    for (what, change) in changes {
+        // A second object keeps the art a group, whose first member the change names.
+        let mut doc = typed_with(sided_characters(StrokeAlign::Inside), |_, _| {});
+        let beside = square(&mut doc, Rect::new(120.0, 20.0, 140.0, 40.0), LEAF);
+        put(&mut doc, beside);
+        let mut doc = layer_as_symbol(doc, true);
+        doc.symbols[0].dynamic = true;
+        Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]).extras_mut().symbol_overrides = vec![change];
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let back = read_back(&doc);
+        assert_own_stroke(&symbol_type(&back)[0], StrokeAlign::Inside, 1.5, what);
+        let placed = &back.layers[0].children().unwrap()[0];
+        let live = matches!(placed.kind, NodeKind::SymbolInstance { .. });
+        assert_eq!(live, what == "fill", "{what}: {placed:#?}");
+        assert_eq!(out.warnings.iter().any(|w| w == writer::SYMBOL_ART), !live, "{what}: {:?}", out.warnings);
+        if !live {
+            let typed = &placed.children().unwrap()[0];
+            assert_own_stroke(typed, StrokeAlign::Inside, 1.5, what);
+            assert_eq!(typed.appearance.items[0].paint().color(), solid(LEAF).color(), "{what}");
+        }
+    }
+}
+
 /// Without room for its art style, type with a promoted stroke and a hidden fill of its own is
 /// written as outlines, with the warning about type.
 #[test]
@@ -41253,6 +41410,89 @@ fn type_in_an_envelope_keeps_fills_and_strokes_of_its_own() {
             envelope = (**back).clone();
         }
     }
+}
+
+/// A stroke inside or outside the characters of type in an envelope's contents stays on its side, as a
+/// stroke of the type object: the envelope opens live with that type, with Edit Contents and Distort
+/// Appearance off and on, and again when saved as it opened.
+#[test]
+fn a_stroke_beside_characters_in_an_envelope_stays_on_its_side() {
+    use vectorcraft_doc::StrokeAlign;
+    for (align, editing, distort) in [
+        (StrokeAlign::Inside, false, true),
+        (StrokeAlign::Inside, true, false),
+        (StrokeAlign::Outside, false, false),
+        (StrokeAlign::Outside, true, true),
+    ] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let NodeKind::Envelope { content, options, .. } = &mut envelope.kind else { unreachable_envelope() };
+        options.distort_appearance = distort;
+        let NodeKind::Text(t) = &mut Arc::make_mut(content.last_mut().unwrap()).kind else { panic!("type") };
+        let run = &mut t.runs[0].style;
+        (run.stroke, run.stroke_width, run.stroke_align) = (solid(Color::rgb(0.9, 0.2, 0.1)), 1.5, align);
+        for round in ["saved", "saved again"] {
+            let what = format!("{align:?}, editing {editing}, distort {distort}, {round}");
+            let doc = alone(envelope);
+            let (top, warnings, notes) = read_with_page(&doc);
+            let lost = [writer::ENVELOPES, writer::TYPE, writer::TYPE_ATTRIBUTES];
+            assert!(!warnings.iter().any(|w| lost.contains(&w.as_str())), "{what}: {warnings:?}");
+            let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+            let NodeKind::Envelope { content, .. } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
+            assert_eq!(type_in(content), [("Type".to_string(), true)], "{what}");
+            let typed: Vec<_> = content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).collect();
+            assert_own_stroke(typed[0], align, 1.5, &what);
+            envelope = (**back).clone();
+        }
+    }
+}
+
+/// Type with a stroke beside its characters in an envelope's contents keeps its text variable, with an art
+/// style and, for tracking that is rounded, without one.
+#[test]
+fn type_with_a_stroke_beside_its_characters_in_an_envelope_keeps_its_text_variable() {
+    use vectorcraft_doc::{StrokeAlign, Variable, VariableKind};
+    for (tracking, styled) in [(0.0, true), (20.5, false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), false);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        let typed = Arc::make_mut(content.last_mut().unwrap());
+        let id = typed.id;
+        let NodeKind::Text(t) = &mut typed.kind else { panic!("type") };
+        let run = &mut t.runs[0].style;
+        (run.stroke, run.stroke_width, run.stroke_align, run.tracking) = (solid(LEAF), 1.5, StrokeAlign::Inside, tracking);
+        let mut doc = alone(envelope);
+        doc.variables.variables.push(Variable { name: "name".into(), kind: VariableKind::Text });
+        doc.variables.bind(id, "name");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::BINDINGS || w == writer::ENVELOPES), "{tracking}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), !styled, "{tracking}: {:?}", out.warnings);
+        assert_eq!(own_styles(&shown(&out.program)), usize::from(styled), "{tracking}");
+    }
+}
+
+/// With Distort Appearance, an envelope that maps from its contents' bounds with their strokes saves the
+/// size of that box. A stroke outside the characters that would reach farther as the object's, by its miter
+/// joins, stays on them, with the warning, and the envelope is written live.
+#[test]
+fn a_stroke_beside_characters_stays_on_them_in_an_envelope_mapping_from_a_box_it_would_change() {
+    use vectorcraft_doc::StrokeAlign;
+    use vectorcraft_doc::live::{envelope_content_boxes, envelope_stroke_margin};
+    let mut doc = Document::new(200.0, 100.0);
+    let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), false);
+    let NodeKind::Envelope { content, options, .. } = &mut envelope.kind else { unreachable_envelope() };
+    content.retain(|c| matches!(c.kind, NodeKind::Text(_)));
+    let NodeKind::Text(t) = &mut Arc::make_mut(&mut content[0]).kind else { panic!("type") };
+    let run = &mut t.runs[0].style;
+    (run.stroke, run.stroke_width, run.stroke_align) = (solid(LEAF), 4.0, StrokeAlign::Outside);
+    let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY).unwrap();
+    options.distort_appearance = true;
+    options.bounds_margin = envelope_stroke_margin(stroked, plain).unwrap();
+    assert_ne!(options.bounds_margin, [0.0; 4]);
+    let out = export_ai_editing(&alone(envelope), &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::ENVELOPES), "{:?}", out.warnings);
+    assert_eq!(own_styles(&shown(&out.program)), 0);
 }
 
 /// Type with a stroke of its own in an envelope's contents keeps its text variable, and a visibility
