@@ -226,12 +226,8 @@ const MOJIKUMI_LIMITED: &str = "the file's version can't hold the Mojikumi sets 
 /// one for what lies beyond the canvas.
 fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
     let vectorcraft_format::Limited { beyond_canvas, pucker_bloat, halftone_radius, mojikumi } = limited;
-    let kinds = [
-        (beyond_canvas, BEYOND_CANVAS),
-        (pucker_bloat, PUCKER_BLOAT_LIMITED),
-        (halftone_radius, HALFTONE_LIMITED),
-        (mojikumi, MOJIKUMI_LIMITED),
-    ];
+    let kinds =
+        [(beyond_canvas, BEYOND_CANVAS), (pucker_bloat, PUCKER_BLOAT_LIMITED), (halftone_radius, HALFTONE_LIMITED), (mojikumi, MOJIKUMI_LIMITED)];
     kinds.into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect()
 }
 
