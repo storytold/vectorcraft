@@ -53,8 +53,9 @@ Once the draft is published, the workflow refuses to touch that version again: b
 **Test runs:** *Actions › Release › Run workflow* runs the whole pipeline by hand. The optional
 `version` input (such as `0.4.0-rc.1`) overrides `Cargo.toml` for that run only; each build job
 applies it with `cargo xtask version set` before building. Pick the `release` branch: on any other
-branch the run fails before it builds anything. The scheduled nightly run on `main` is a dry run: it
-builds everything except macOS, signs nothing and creates no draft release.
+branch the build fails before it starts. With the `flatpak-oci-tag` input, the run builds nothing and
+only publishes that release's Flatpaks. The scheduled run of the Release workflow on `main` is a dry
+run: it builds everything except macOS, signs nothing and creates no draft release.
 
 Flatpak permission repairs need one update through the existing host-side installation method.
 After that update, Help > Check for Updates can inspect and update standalone bundles.
@@ -94,8 +95,8 @@ embeds the `assets/fonts` faces, the UI font BIZ UDPGothic Regular and a few cha
 CJK SC for the language names. The site
 serves the faces listed in `crates/text/web-fonts.txt` from its `fonts` folder, each with its license
 beside it. The packages carry the craft-fonts fonts' licenses as `OFL-<family>.txt` and the licenses
-of the `assets/fonts` faces as `assets/fonts/OFL-<family>.txt`, or as `OFL-bundled-<family>.txt` in a
-nightly archive. Packaging fails when a font has no license (`packaging/env.sh`,
+of the `assets/fonts` faces as `assets/fonts/OFL-<family>.txt`, or as `OFL-bundled-<family>.txt` beside
+`NOTICE` in the flat nightly archives and the nightly macOS app. Packaging fails when a font has no license (`packaging/env.sh`,
 `packaging/windows/font-licenses.ps1`). Bump the pins deliberately, in every job at once.
 The build option is in
 [`docs/development.md`](development.md) › Fonts.
@@ -233,7 +234,7 @@ to the target triple, so host build scripts aren't affected.
   2. Azure Trusted Signing (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`,
      `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE`).
 
-  With neither, or with only some of the Azure values, it warns and leaves the files unsigned, so
+  With both, it uses the `.pfx`. Without a `.pfx` and with none or only some of the Azure values, it warns and leaves the files unsigned, so
   test builds still produce installers. With `CRAFT_ALLOW_UNSIGNED=1` the message is a notice.
   A `signtool` failure stops the packaging, and so does a protected `.pfx` without its password.
   It is the one place to adapt when the signing setup changes; `WINDOWS_TIMESTAMP_URL` and
@@ -336,9 +337,9 @@ the job fails and asks for a version bump (`cargo xtask version set`).
 
 ## Secrets
 
-The jobs that sign (macOS, Windows, Linux, Flatpak) and the draft-release job run in the `release`
-environment, which only the `release` branch can use today and which holds the signing secrets. The
-other jobs get no signing secrets.
+On the `release` branch, the Release workflow's signing jobs (macOS, Windows, Linux, Flatpak) and its
+draft-release job run in the `release` environment, which holds the signing secrets. The other jobs
+get no signing secrets.
 
 A run on `release` needs the macOS and Windows secrets:
 
@@ -346,8 +347,8 @@ A run on `release` needs the macOS and Windows secrets:
   missing.
 - **Windows:** the jobs fail before they build unless `WINDOWS_CERTIFICATE` and
   `WINDOWS_CERTIFICATE_PASSWORD` are both set, or all six `AZURE_*` secrets are.
-- **Linux:** without `LINUX_SIGNING_KEY` the job skips signing without a warning, and the packages
-  are unsigned.
+- **Linux:** without `LINUX_SIGNING_KEY` the packages and `SHA256SUMS.txt` are unsigned. The
+  draft-release job shows the warning; the packaging jobs do not.
 
 The packaging scripts accept less when you run them yourself:
 

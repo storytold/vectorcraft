@@ -23,19 +23,23 @@ class FontLicenses(unittest.TestCase):
         for name in ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md"):
             shutil.copy(ROOT / name, self.repo)
         # craft-fonts has an `inter` family too: OFL-inter.txt and OFL-Inter.txt are one file on some systems.
-        self.craft = self.base / "craft-fonts"
+        self.craft = self.base / "craft-fonts [local]"
         self.write(self.craft / "fonts/inter/Inter-Regular.ttf", "face")
         self.write(self.craft / "fonts/inter/OFL.txt", "the craft-fonts license of Inter")
+        self.write(self.craft / "fonts/no-faces/README.md", "a folder without a font needs no license")
         self.site = self.repo / "dist/web"
         self.write(self.site / "index.html", "<html></html>")
         self.write(self.site / "fonts/0123456789abcdef/Face-Regular.ttf", "face")
         self.write(self.site / "fonts/0123456789abcdef/OFL.txt", "license")
+        self.write(self.site / "fonts/fedcba9876543210/Other-Regular.ttf", "face")
+        self.write(self.site / "fonts/fedcba9876543210/LICENSE.txt", "license")
 
     def write(self, path, text):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
     def run_bash(self, *arguments):
+        """Run bash in the copied repository, without the packaging variables of the caller."""
         own = ("VECTORCRAFT_", "CARGO_", "CRAFT_")
         env = {name: value for name, value in os.environ.items() if not name.startswith(own)}
         env |= {"VECTORCRAFT_VERSION": "1.2.3", "CARGO_TARGET_DIR": str(self.base / "target"), "DIST": str(self.base / "dist"),
@@ -46,6 +50,7 @@ class FontLicenses(unittest.TestCase):
         return self.run_bash("packaging/web/package.sh", "--skip-build")
 
     def assert_refused(self, message):
+        """The web package stops with `message` and writes no zip."""
         done = self.web_package()
         self.assertNotEqual(done.returncode, 0, done.stdout)
         self.assertIn(message, done.stdout)
@@ -66,13 +71,32 @@ class FontLicenses(unittest.TestCase):
     def test_a_built_in_font_without_a_license_fails_the_package(self):
         (self.repo / "assets/fonts/OFL-JetBrainsMono.txt").unlink()
         self.assert_refused("JetBrainsMono-Regular.ttf has no license")
+        (self.repo / "assets/fonts/OFL-JetBrainsMono.txt").write_text("")
+        self.assert_refused("JetBrainsMono-Regular.ttf has no license")
 
     def test_a_craft_font_without_a_license_fails_the_package(self):
         (self.craft / "fonts/inter/OFL.txt").unlink()
         self.assert_refused("fonts/inter has no license")
+        (self.craft / "fonts/inter/OFL.txt").write_text("")
+        self.assert_refused("fonts/inter has no license")
+
+    def test_a_craft_fonts_folder_without_fonts_fails_the_package(self):
+        shutil.rmtree(self.craft / "fonts")
+        self.assert_refused("CRAFT_FONTS_DIR has no fonts folder")
+
+    def test_a_craft_fonts_folder_without_family_folders_packages_quietly(self):
+        fonts = self.craft / "fonts"
+        shutil.rmtree(fonts)
+        fonts.mkdir()
+        done = self.web_package()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertNotIn("No such file or directory", done.stdout)
 
     def test_a_font_file_of_the_site_without_a_license_fails_the_package(self):
-        (self.site / "fonts/0123456789abcdef/OFL.txt").write_text("")
+        family = self.site / "fonts/0123456789abcdef"
+        (family / "OFL.txt").write_text("")
+        self.assert_refused("Face-Regular.ttf has no license")
+        self.write(family / "README.txt", "about the font")
         self.assert_refused("Face-Regular.ttf has no license")
 
     def test_nightly_notices_hold_the_licenses_under_names_of_their_own(self):
