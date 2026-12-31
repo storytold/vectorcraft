@@ -1119,6 +1119,7 @@ With Smart Guides › Object Highlighting on, the canvas outlines the object tha
 `tag_name().name()` of `roxmltree` gives the local name of an element: `feFlood` for `<svg:feFlood>`. An offset that adds the length of it to the start of the element ends inside the written name when the element has a prefix.
 
 `local-tag-length` reads the code that ships and reports `len()` of `tag_name().name()`, also through locals. Measure the text after the `<`, up to whitespace, `/` or `>`. If the length is no offset into the text, write `// test-lint: allow local-tag-length <reason>` on the line above.
+
 ### Clickable areas without a name
 
 A screen reader finds no role and no name on the bare response of `ui.interact(rect, id, Sense::click())`. Use a component of `craft::ui`, such as `IconButton` or `choice::Swatch`, which sets both, or call `widget_info` on the response with the role and the translated name.

@@ -416,6 +416,7 @@
 //!
 //! `local-tag-length` also reads code that ships: the length of a local XML name taken for the length of the
 //! name with its prefix ([`local_tag_length`]).
+//!
 //! `unnamed-area` also reads code that ships: a part of a panel or a dialog that takes clicks, drags or the
 //! keyboard focus and gives a screen reader no role and no name ([`unnamed_area`]).
 //!
@@ -622,8 +623,8 @@ mod unheld_answer;
 mod unknown_command;
 mod unmade_folder;
 mod unmarked_paint;
-mod unnamed_snap;
 mod unnamed_area;
+mod unnamed_snap;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod unread_params;
@@ -1475,6 +1476,7 @@ impl Rule {
             }
             Rule::LocalTagLength => {
                 "measure the name as the file has it: the text after the `<`, up to whitespace, `/` or `>`. In `<svg:feFlood>` the local name is `feFlood`. If the length is no offset into the text, say so in an allow comment"
+            }
             Rule::UnnamedArea => {
                 "use a component of `craft::ui`, such as `IconButton` or `choice::Swatch`, or call `widget_info` on the response with the role and the translated name. If another control has the same action and a name, say so in an allow comment"
             }
