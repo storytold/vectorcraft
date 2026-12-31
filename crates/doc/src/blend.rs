@@ -7,15 +7,15 @@
 //!   has an anchor at the same position round it ([`contours`]). An open subpath paired with a closed one is closed with a straight segment
 //!   between its ends and matched as a closed one; one that lies on a straight line runs along itself and
 //!   back, and so does one whose saved match did. A key that is a single point takes the other key's
-//!   open or closed state. Only two open contours of different anchor counts that align by station
-//!   take the canonical blend in normalized arc length, `F_t(u) = (1 - t)·A(u) + t·B(u)`, every cubic
-//!   the Hermite interpolant of `F` between two stations, so the steps follow the curves rather than
-//!   the way they were cut into anchors; they take the union of the anchor fractions, refined until
-//!   the canonical handles follow the keys so a step reaches them at `t -> 0`/`t -> 1`. Every other
-//!   pair (a true corner, a point key, the same curve shifted, an equal-count open pair, a closed
-//!   position match or a fold) takes the plain control-point blend, which is exact at the keys and
-//!   rounds a corner. The
-//!   sharp corners an open subpath's ends open into are beveled where their miters would be long,
+//!   open or closed state. Two smooth open contours with different anchor counts can blend in
+//!   normalized arc length, `F_t(u) = (1 - t)·A(u) + t·B(u)`. Each cubic is the Hermite interpolant
+//!   of `F` between two stations. The stations start at the union of the anchor fractions and are
+//!   refined as needed so the steps follow the keys closely near `t = 0` and `t = 1`. A pair that
+//!   refinement cannot follow closely or that exceeds the shared refinement limit takes the plain
+//!   control-point blend. A true corner, a point key, a shifted copy of the same curve, an
+//!   equal-count open pair, a closed position match, or a fold also takes the plain control-point
+//!   blend, which is exact at the keys and rounds a corner. The sharp corners an open subpath's
+//!   ends open into are beveled where their miters would be long,
 //!   and width profiles and pen recordings follow the anchors between an open key and a closed
 //!   key with one subpath each.
 //! - **Paint**: colours, gradients (stops resampled to a common set when their counts differ),
@@ -2837,27 +2837,6 @@ fn common_stations(a: &SubPath, b: &SubPath) -> Option<Vec<f64>> {
     station_list(&anchor_fractions(a)?, &anchor_fractions(b)?)
 }
 
-/// The most stations [`common_stations`] can find for `p` and `q` over the ways preparation may turn
-/// them: turning a contour mirrors its anchor fractions. `None` when no turning of the two keys
-/// aligns them (or either has no length).
-fn open_station_union(p: &SubPath, q: &SubPath) -> Option<usize> {
-    let (fp, fq) = (anchor_fractions(p)?, anchor_fractions(q)?);
-    let turned = |f: &[f64], turn: bool| {
-        let mut out: Vec<f64> = f.iter().map(|&x| if turn { 1.0 - x } else { x }).collect();
-        out.sort_by(f64::total_cmp);
-        out
-    };
-    let mut most = None;
-    for &tp in &[false, true] {
-        for &tq in &[false, true] {
-            if let Some(stations) = station_list(&turned(&fp, tp), &turned(&fq, tq)) {
-                most = Some(most.map_or(stations.len(), |m: usize| m.max(stations.len())));
-            }
-        }
-    }
-    most
-}
-
 /// Whether a station-aligned pair is refined rather than left to the plain control-point blend: a
 /// true corner takes the plain blend, which rounds it. Turning a contour does not change its turns,
 /// so this holds whichever way preparation turns the keys.
@@ -2870,6 +2849,8 @@ fn refines_aligned(p: &SubPath, q: &SubPath) -> bool {
 /// `len/3·T` as its interval shrinks, which is exactly the canonical handle [`lerp_hermite`] uses,
 /// so refinement makes the steps approach the keys as `t -> 0` and `t -> 1`.
 const REFINE_HANDLE_TOL: f64 = 1e-4;
+/// The largest remaining error, as a fraction of the key's size, that refinement accepts.
+const REFINE_POOR: f64 = 1e-3;
 /// Rounds of station refinement, bounding how many anchors a Hermite pair can grow.
 const REFINE_ROUNDS: usize = 5;
 /// Refinement grows a pair's stations by at most this multiple of their first count, so preparing
@@ -2880,43 +2861,28 @@ const REFINE_GROWTH: usize = 32;
 /// to equal anchor counts and take the plain control-point blend.
 const MAX_REFINED: usize = contours::MAX_ANCHORS;
 
-/// The most anchors a step between two open contours can hold. Equal counts never align, so the
-/// step keeps that count. A curved pair with no corner holds the refined station union
-/// ([`REFINE_GROWTH`] rounds, always within the contour budget); this also covers a pair that is one
-/// curve split at another anchor count, which takes the plain blend only as drawn and may refine
-/// after a turn. A pair that takes the plain control-point blend for good (a true corner, or
-/// straight segments) holds the station union. Any other pair grows to the larger count.
-/// [`most_step_anchors`] reads it for the clipboard budget. It is a worst case that few pairs come
-/// near, so [`PairGrowth`] does not charge it.
-///
-/// Preparation may turn a key (a picked start, or the chord check in [`open_key_turns`]) before
-/// pairing, and turning mirrors its anchor fractions. The refined bound does not depend on that;
-/// the station-union bound takes the largest union over the ways the keys may be turned.
+/// Bound the anchors in a step between two open contours for the clipboard budget. Turning or
+/// stretching a key can change which anchor fractions coincide, so count both keys' interior
+/// anchors plus the two shared endpoints. Allow for refinement when either contour curves and
+/// neither has a true corner, even if the keys cannot align as drawn. Equal counts, point keys,
+/// and pairs past the contour budget use the larger key's count.
 fn open_step_anchors(p: &SubPath, q: &SubPath) -> usize {
     let (m, n) = (p.anchors.len(), q.anchors.len());
     let longer = m.max(n);
     // Equal counts never align, and a point or a pair past the contour budget grows or pads to the
     // larger count instead.
-    if m == n || m <= 1 || n <= 1 || m + n > contours::MAX_ANCHORS {
+    if m == n || m + n > contours::MAX_ANCHORS || point_of(p).is_some() || point_of(q).is_some() {
         return longer;
     }
-    let union = open_station_union(p, q);
+    let union = m + n - 2;
     if (has_unstraight_segment(p) || has_unstraight_segment(q)) && refines_aligned(p, q) {
-        // A pair that cannot align grows to the larger count; one that can align is refined. The
-        // union holds at most `m + n - 2` stations, so its `m + n - 3` intervals each split at most
-        // [`REFINE_GROWTH`] times over the rounds.
-        return match union {
-            Some(_) => REFINE_GROWTH.saturating_mul(m + n - 3).saturating_add(1).min(contours::MAX_ANCHORS).max(longer),
-            None => longer,
-        };
+        // Each interval can split into at most REFINE_GROWTH smaller intervals.
+        return (REFINE_GROWTH * (union - 1) + 1).min(contours::MAX_ANCHORS).max(longer);
     }
-    match union {
-        Some(union) => union.max(longer).min(contours::MAX_ANCHORS),
-        None => longer,
-    }
+    union
 }
 
-/// The diagonal of `sp`'s control hull: the scale its reconstruction error is measured against.
+/// The scale for reconstruction error, measured by the diagonal of the curve's tight bounding box.
 fn path_size(sp: &SubPath) -> f64 {
     match PathData::single(sp.clone()).bounds() {
         Some(r) => ((r.x1 - r.x0).powi(2) + (r.y1 - r.y0).powi(2)).sqrt(),
@@ -3036,65 +3002,67 @@ fn hermite_interval_errors(sp: &SubPath, stations: &[f64]) -> Option<Vec<f64>> {
 
 /// Split the station intervals whose canonical Hermite handles follow either key poorly, so the
 /// Hermite steps approach the keys as `t -> 0` and `t -> 1`. Both keys take every new station, so
-/// their correspondence along the length holds. Stops when every interval is within
-/// [`REFINE_HANDLE_TOL`], after [`REFINE_ROUNDS`] rounds, or once the pair has grown
-/// [`REFINE_GROWTH`] times (and always within the contour budget). `refined` tracks the shared limit
-/// across all contours of two keys. If the pair needs more stations than remain, set `refined` to
-/// [`MAX_REFINED`] and return `None`. Once the limit is spent, use [`has_unstraight_segment`] to
-/// reject pairs without measuring their error. Two straight contours keep their own stations.
+/// their correspondence along the length holds. Two straight contours keep their own stations.
+/// Refinement stops when every error is within [`REFINE_HANDLE_TOL`], errors cannot be measured, or
+/// no more stations can be added within the round and contour limits. If the final measured error
+/// exceeds [`REFINE_POOR`], return `None` without charging the shared limit. If a pair needs more
+/// stations than remain in that limit, spend the rest and return `None`.
 fn refine_stations(a: &SubPath, b: &SubPath, mut stations: Vec<f64>, refined: &mut usize) -> Option<Vec<f64>> {
+    if !has_unstraight_segment(a) && !has_unstraight_segment(b) {
+        return Some(stations);
+    }
     let left = MAX_REFINED.saturating_sub(*refined);
     if left == 0 {
-        if has_unstraight_segment(a) || has_unstraight_segment(b) {
-            *refined = MAX_REFINED;
-            return None;
-        }
-        return Some(stations);
+        return None;
     }
     let own = stations.len();
     let limit = (own * REFINE_GROWTH).min(contours::MAX_ANCHORS);
-    for _ in 0..REFINE_ROUNDS {
+    for round in 0..=REFINE_ROUNDS {
         let (Some(ea), Some(eb)) = (hermite_interval_errors(a, &stations), hermite_interval_errors(b, &stations)) else {
             break;
         };
-        let mut added: Vec<f64> = stations
-            .windows(2)
-            .zip(ea.iter().zip(&eb))
-            .filter(|(_, (ea, eb))| **ea > REFINE_HANDLE_TOL || **eb > REFINE_HANDLE_TOL)
-            .map(|(pair, _)| 0.5 * (pair[0] + pair[1]))
-            .collect();
-        if added.is_empty() {
-            break;
-        }
-        added.retain(|&m| m > ANCHOR_STATION_TOL && m < 1.0 - ANCHOR_STATION_TOL);
-        added.sort_by(f64::total_cmp);
-        // Never drop one of the pair's own stations: each may be the only station that lands on a
-        // key's anchor, and `align_anchors` keeps an original anchor only through its station. Drop
-        // a new midpoint that sits within the snap width of one already kept instead, which is what
-        // would make `align_anchors` emit the same anchor twice.
-        let mut kept = stations.clone();
-        for &m in &added {
-            let after = kept.partition_point(|&x| x < m);
-            let near = kept.get(after).is_some_and(|&n| n - m <= REFINE_DEDUP)
-                || after.checked_sub(1).and_then(|i| kept.get(i)).is_some_and(|&p| m - p <= REFINE_DEDUP);
-            if !near {
-                // Insert, not push: `partition_point` needs `kept` sorted, and a pushed midpoint
-                // would leave the tail ascending behind the stations and hide a later neighbour.
-                kept.insert(after, m);
+        let kept = if round < REFINE_ROUNDS { split_station_intervals(&stations, &ea, &eb, limit) } else { None };
+        let Some(kept) = kept else {
+            if ea.iter().chain(&eb).any(|&error| error > REFINE_POOR) {
+                return None;
             }
-        }
-        if kept.len() == stations.len() || kept.len() > limit {
             break;
-        }
+        };
         if kept.len() - own > left {
             *refined = MAX_REFINED;
             return None;
         }
-        kept.sort_by(f64::total_cmp);
         stations = kept;
     }
     *refined += stations.len() - own;
     Some(stations)
+}
+
+/// Add midpoints to intervals that exceed the handle tolerance, keeping the stations sorted.
+/// Skip midpoints near existing stations so alignment preserves every original anchor and
+/// adds each anchor only once. Return `None` if no midpoint fits or the result exceeds the limit.
+fn split_station_intervals(stations: &[f64], ea: &[f64], eb: &[f64], limit: usize) -> Option<Vec<f64>> {
+    let mut midpoints = stations
+        .windows(2)
+        .zip(ea.iter().zip(eb))
+        .filter(|(_, (ea, eb))| **ea > REFINE_HANDLE_TOL || **eb > REFINE_HANDLE_TOL)
+        .map(|(pair, _)| 0.5 * (pair[0] + pair[1]))
+        .filter(|&m| m > ANCHOR_STATION_TOL && m < 1.0 - ANCHOR_STATION_TOL)
+        .peekable();
+    midpoints.peek()?;
+    let mut kept = stations.to_vec();
+    for m in midpoints {
+        let after = kept.partition_point(|&x| x < m);
+        let near = kept.get(after).is_some_and(|&n| n - m <= REFINE_DEDUP)
+            || after.checked_sub(1).and_then(|i| kept.get(i)).is_some_and(|&p| m - p <= REFINE_DEDUP);
+        if !near {
+            kept.insert(after, m);
+            if kept.len() > limit {
+                return None;
+            }
+        }
+    }
+    (kept.len() > stations.len()).then_some(kept)
 }
 
 /// Insert an anchor into `sp` at every `stations` fraction it lacks, splitting its Béziers there,
@@ -5136,13 +5104,17 @@ impl PathPair {
     }
 }
 
-/// Interpolate two area type frames anchor by anchor with [`PathPair`]. Prepare with the refinement
-/// limit already spent, so a contour pair that would need refinement grows to equal anchor counts
-/// and takes the plain control-point blend. At an exact key, two closed contours with equal anchor
-/// counts recover their original anchors after splitting. Open contours keep their generated anchors.
-pub fn lerp_path(a: &PathData, b: &PathData, t: f64) -> PathData {
+/// Prepare an area type frame pair with the refinement limit already spent.
+fn area_frame_pair(a: &PathData, b: &PathData) -> PathPair {
     let mut matcher = Matcher { refined: MAX_REFINED, ..Matcher::default() };
-    let pair = PathPair::with_open_turns(a, b, (None, None), open_key_turns(a, b, None, None), None, &mut matcher);
+    PathPair::with_open_turns(a, b, (None, None), open_key_turns(a, b, None, None), None, &mut matcher)
+}
+
+/// Interpolate two area type frames anchor by anchor. At an exact key, two closed contours with
+/// equal anchor counts recover their original anchors after splitting. Open contours keep their
+/// generated anchors.
+pub fn lerp_path(a: &PathData, b: &PathData, t: f64) -> PathData {
+    let pair = area_frame_pair(a, b);
     let mut path = pair.at(t);
     if t == 0.0 || t == 1.0 {
         pair.restore_endpoint(&mut path, if t == 0.0 { a } else { b }, t, false);
@@ -8200,13 +8172,12 @@ impl Lerp {
         keys.into_iter().chain([shape, samples]).fold(64, usize::saturating_add)
     }
 
-    /// Objects a generated step carries from the nearer key, including descendant masks, and its
-    /// anchors where the placement budget counts them ([`crate::live::placement_counts_anchors`]).
-    fn step_objects(&self, first: bool) -> usize {
+    /// Objects a generated step carries from the nearer key, including descendant masks and,
+    /// when the placement budget counts them, anchors.
+    fn step_objects(&self, first: bool, counts_anchors: bool) -> usize {
         let base = if first { &self.a } else { &self.b };
-        let counts_anchors = crate::live::placement_counts_anchors();
         match &self.shape {
-            Shape::Group { children, .. } => children.iter().fold(1usize, |n, c| n.saturating_add(c.step_objects(first))),
+            Shape::Group { children, .. } => children.iter().fold(1usize, |n, c| n.saturating_add(c.step_objects(first, counts_anchors))),
             Shape::Path { pair, members, .. } => {
                 let compound = members.as_ref().filter(|_| pair.len() > 1).map_or(0, |(a, b)| {
                     let counts = if first { a } else { b };
@@ -8229,7 +8200,7 @@ impl Lerp {
                 };
                 match (frame(&self.a), frame(&self.b), frame(base)) {
                     (Some(a), Some(b), Some(kept)) => {
-                        let matched = PathPair::new(&a, &b, (None, None)).a.iter().map(|sp| sp.anchors.len()).fold(0, usize::saturating_add);
+                        let matched = area_frame_pair(&a, &b).a.iter().map(|sp| sp.anchors.len()).fold(0, usize::saturating_add);
                         own.saturating_sub(kept.anchor_count()).saturating_add(matched)
                     }
                     _ => own,
@@ -11239,7 +11210,7 @@ fn own_profiles_can_cost(a: &Node, b: &Node) -> bool {
 /// The most anchor points that a step between `a` and `b`, paths or compound paths, can have. Two
 /// closed contours each gain at most the anchors of the other ([`contours::fits`]), an open one
 /// closes when it is paired with a closed one ([`paired_with_closed`]), and two open ones are bounded
-/// by [`open_step_anchors`], which refines only the pairs that really take the arc-length blend.
+/// by [`open_step_anchors`], including any anchors that refinement can add.
 pub fn most_step_anchors(a: &Node, b: &Node) -> usize {
     let (a, b) = (contours(a), contours(b));
     let most = |i: usize| match (a.get(i), b.get(i)) {
@@ -11329,7 +11300,8 @@ impl CountedBlend {
             }
             let prepared = (!self.pairs.contains_key(&i)).then(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
             let Some(lerp) = prepared.as_ref().or_else(|| self.pairs.get(&i)) else { continue };
-            let costs = [lerp.step_objects(false), lerp.step_objects(true)];
+            let counts_anchors = crate::live::placement_counts_anchors();
+            let costs = [lerp.step_objects(false, counts_anchors), lerp.step_objects(true, counts_anchors)];
             for j in 1..=n {
                 let (t, _) = step_position(spec, self.rail.is_some(), j, n);
                 objects = objects.saturating_add(costs[usize::from(t < 0.5)]);
@@ -11631,7 +11603,10 @@ pub(crate) fn blend_expand_measured(
         }
         let prepared = pairs.remove(&i);
         let mut lerp = prepared.unwrap_or_else(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
-        let step_costs = reserve.map(|reserve| (reserve, [lerp.step_objects(false), lerp.step_objects(true)]));
+        let step_costs = reserve.map(|reserve| {
+            let counts_anchors = crate::live::placement_counts_anchors();
+            (reserve, [lerp.step_objects(false, counts_anchors), lerp.step_objects(true, counts_anchors)])
+        });
         for j in 1..=n {
             let (t, tc) = step_position(spec, rail.is_some(), j, n);
             if let Some((reserve, costs)) = step_costs
@@ -11904,15 +11879,18 @@ mod tests {
     fn open_area_type_frames_blend_without_refinement() {
         let (arc, line) = arc_and_line();
         let larger = arc.subpaths[0].anchors.len().max(line.subpaths[0].anchors.len());
-        let key = |frame| {
+        let key = |id, frame| {
             let mut text = crate::TextObject::point(Point::ZERO, "Hi", crate::CharStyle::default());
             text.kind = crate::TextKind::Area { frame };
-            text
+            Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
         };
-        let (a, b) = (key(arc), key(line));
-        let mut step = b.clone();
-        lerp_text(&mut step, &a, &b, 0.5, 0.5);
-        assert_eq!(step.area_frame().unwrap().subpaths[0].anchors.len(), larger);
+        let (a, b) = (key(1, arc), key(2, line));
+        let lerp = Lerp::new(&a, &b, (None, None));
+        for t in [0.25, 0.75] {
+            let step = lerp.at(t);
+            assert_eq!(step.own_anchors(), larger);
+            assert_eq!(lerp.step_objects(t < 0.5, true), 1 + step.own_anchors());
+        }
     }
 
     /// Shrink Text to Fit draws each step's type at the size its own frame needs, so a step between
@@ -12455,6 +12433,42 @@ mod tests {
         let mut refined = 0;
         let paired = pair_open_anchors(&mut arc.clone(), &mut split, 5, [4, 5], true, None, &mut refined);
         assert_eq!((paired.stations.map(|s| s.len()), refined), (Some(5), 0), "two keys that are one curve use the limit");
+    }
+
+    #[test]
+    fn poor_refinement_falls_back_without_spending_the_limit() {
+        let (start, end) = (Point::ZERO, Point::new(1000.0, 0.0));
+        let curve = SubPath::new(
+            vec![
+                Anchor { p: start, h_in: start, h_out: Point::new(0.0, 0.001), kind: AnchorKind::Smooth },
+                Anchor { p: end, h_in: Point::new(1000.0, 0.001), h_out: end, kind: AnchorKind::Smooth },
+            ],
+            false,
+        );
+        let line = SubPath::polyline(&[Point::new(0.0, 100.0), Point::new(500.0, 100.0), Point::new(1000.0, 100.0)], false);
+        let (mut a, mut b) = (curve.clone(), line.clone());
+        let mut refined = 0;
+        let paired = pair_open_anchors(&mut a, &mut b, 3, [2, 3], true, None, &mut refined);
+        assert!(paired.stations.is_none());
+        assert_eq!((a.anchors.len(), b.anchors.len()), (3, 3));
+        assert_eq!(refined, 0);
+
+        let curve = PathData::single(curve);
+        let pair = PathPair::new(&curve, &PathData::single(line), (None, None));
+        let drift = sample_distance(&pair.at(1e-6).subpaths[0], &curve.subpaths[0]);
+        assert!(drift <= 0.01, "the step next to the first key is {drift} pt away");
+    }
+
+    #[test]
+    fn a_tiny_straight_key_keeps_its_stations() {
+        let (mut a, mut b) = (
+            SubPath::polyline(&[Point::ZERO, Point::new(8e-10, 0.0)], false),
+            SubPath::polyline(&[Point::ZERO, Point::new(50.0, 0.0), Point::new(100.0, 0.0)], false),
+        );
+        let mut refined = 0;
+        let paired = pair_open_anchors(&mut a, &mut b, 3, [2, 3], true, None, &mut refined);
+        assert_eq!(paired.stations.map(|stations| stations.len()), Some(3));
+        assert_eq!(refined, 0);
     }
 
     /// A step next to a key approaches that key at both ends (#12166): refining the stations
@@ -15325,8 +15339,8 @@ mod tests {
         }
     }
 
-    /// An equal-count open pair never aligns, so its bound is that count and not a refinement; an
-    /// aligned pair with a true corner holds its station union (#12166).
+    /// The bound allows refinement for curved pairs without corners, even when the keys cannot
+    /// align as drawn. Equal-count pairs keep their count, and corner pairs use a station union.
     #[test]
     fn the_anchor_bound_counts_only_pairs_that_refine() {
         let many = zigzag(0.0, 512);
@@ -15366,8 +15380,7 @@ mod tests {
             let step = &pair.at(t).subpaths[0];
             assert!(step.anchors.len() <= most, "the turned step at {t} holds {} anchors, {most} counted", step.anchors.len());
         }
-        // A curved pair whose stations can never align grows to the larger count, so its bound holds
-        // no refinement.
+        // This curved pair cannot align as drawn. The bound still covers refinement after a stretch.
         let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
         let two =
             PathData::single(SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (0.0, 60.0)), anc((100.0, 0.0), (100.0, 60.0), (100.0, 0.0))], false));
@@ -15384,11 +15397,30 @@ mod tests {
         assert!(common_stations(&two.subpaths[0], &four.subpaths[0]).is_none(), "the pair cannot align");
         let (a, b) = (key(&two), key(&four));
         let most = most_step_anchors(&a, &b);
-        assert_eq!(most, 4, "an unalignable pair was charged refinement: {most}");
+        assert!(most > 2 + 4 - 2, "the bound leaves no room for refinement: {most}");
         let pair = PathPair::new(&two, &four, (None, None));
         for t in [0.1, 0.5, 0.9] {
             let step = &pair.at(t).subpaths[0];
-            assert!(step.anchors.len() <= most, "the unalignable step at {t} holds {} anchors, {most} counted", step.anchors.len());
+            assert_eq!(step.anchors.len(), 4, "the step at {t} grows to the larger key's count");
+            assert!(step.anchors.len() <= most, "the step at {t} exceeds the bound of {most}");
+        }
+    }
+
+    #[test]
+    fn the_anchor_bound_covers_an_unevenly_stretched_pair() {
+        let a = PathData::single(SubPath::polyline(&[Point::ZERO, Point::new(1.0, 0.0), Point::new(1.0, 1.0)], false));
+        let b = PathData::single(SubPath::polyline(&[Point::ZERO, Point::new(1.0, 0.0), Point::new(2.0, 0.0), Point::new(4.0, 0.0)], false));
+        let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
+        let most = most_step_anchors(&key(&a), &key(&b));
+        let stretched = a.transformed(Affine::scale_non_uniform(2.0, 1.0));
+        let original = PathPair::new(&a, &b, (None, None));
+        let stretched = PathPair::new(&stretched, &b, (None, None));
+        for t in [0.1, 0.5, 0.9] {
+            let (drawn, scaled) = (original.at(t).anchor_count(), stretched.at(t).anchor_count());
+            assert!(
+                drawn < scaled && scaled <= most,
+                "at {t}, the drawn pair has {drawn} anchors and the stretched pair has {scaled}, with a bound of {most}"
+            );
         }
     }
 
@@ -24282,10 +24314,8 @@ mod tests {
         }
     }
 
-    /// A station that is a cluster midpoint near an anchor must measure the interval the
-    /// reconstruction really builds. `hermite_interval_errors` snaps the endpoints to the anchor; if
-    /// it sampled between the unsnapped stations instead, a straight zigzag would report the snap as
-    /// error and refine far past its station union (#12166).
+    /// The station clusters align the zigzags at their anchors. Measuring between the snapped
+    /// endpoints gives the error for the intervals the reconstruction builds.
     #[test]
     fn a_cluster_midpoint_station_measures_the_snapped_interval() {
         let smooth = |p: Point| Anchor { p, h_in: p, h_out: p, kind: AnchorKind::Smooth };
@@ -24302,6 +24332,12 @@ mod tests {
         q_pts.insert(1, Point::new(0.5, 0.0));
         let poly = PathData::single(zig(&p_pts));
         let other = PathData::single(zig(&q_pts));
+        let (p, q) = (&poly.subpaths[0], &other.subpaths[0]);
+        let stations = common_stations(p, q).unwrap();
+        for contour in [p, q] {
+            let errors = hermite_interval_errors(contour, &stations).unwrap();
+            assert!(errors.iter().all(|&error| error <= REFINE_HANDLE_TOL));
+        }
         let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
         let (a, b) = (key(&poly), key(&other));
         let most = most_step_anchors(&a, &b);
@@ -24309,7 +24345,8 @@ mod tests {
         let pair = PathPair::new(&poly, &other, (None, None));
         for t in [0.1, 0.5, 0.9] {
             let step = &pair.at(t).subpaths[0];
-            assert_eq!(step.anchors.len(), most, "the step at {t} holds {} anchors, {most} counted", step.anchors.len());
+            assert_eq!(step.anchors.len(), 102, "the step at {t} keeps the clustered station union");
+            assert!(step.anchors.len() <= most, "the step at {t} exceeds the bound of {most}");
         }
     }
 
@@ -24345,9 +24382,8 @@ mod tests {
         }
     }
 
-    /// A segment a hair off straight is still refined: [`SubPath::segment_is_line`] accepts it, but
-    /// the canonical Hermite turns that hair into a full-length arm and `refine_stations` adds
-    /// anchors. The bound must treat it as curved.
+    /// A segment a hair off straight is eligible for refinement. The canonical Hermite can turn
+    /// that hair into a full-length arm, so the bound treats the segment as curved.
     #[test]
     fn a_pair_a_hair_off_straight_is_charged_the_refined_bound() {
         let at = |p: (f64, f64)| Point::new(p.0, p.1);
@@ -24366,9 +24402,8 @@ mod tests {
         }
     }
 
-    /// A cubic that doubles back along its chord has both cross products zero, so it is collinear but
-    /// not straight: the canonical Hermite is the chord while the key loops away from it, and
-    /// `refine_stations` adds anchors. The bound must treat it as curved (#12166).
+    /// A cubic that doubles back along its chord is eligible for refinement even when both cross
+    /// products are zero.
     #[test]
     fn a_pair_a_cubic_that_doubles_back_is_charged_the_refined_bound() {
         let at = |p: (f64, f64)| Point::new(p.0, p.1);
@@ -24387,9 +24422,8 @@ mod tests {
         }
     }
 
-    /// A segment whose ends coincide is a point only when its controls sit on it too; with controls
-    /// off the point it is a loop, which `refine_stations` splits while the canonical Hermite
-    /// replaces it by a point. The bound must treat it as curved (#12166).
+    /// A segment with coincident ends and controls off the endpoint is a loop. The bound counts
+    /// this segment as curved.
     #[test]
     fn a_pair_a_zero_chord_loop_is_charged_the_refined_bound() {
         let at = |p: (f64, f64)| Point::new(p.0, p.1);
