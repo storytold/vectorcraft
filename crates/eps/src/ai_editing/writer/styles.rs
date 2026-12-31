@@ -23,7 +23,7 @@ use vectorcraft_doc::live::MAX_HOOK_DEPTH;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, GraphicStyle, ImageObject, Knockout, Node, NodeId, NodeKind, PatternDef,
-    StrokeAlign, StrokeLayer, SymbolBoxes, TextKind, TextObject,
+    StrokeAlign, StrokeLayer, SymbolBoxes, TextKind, TextObject, random_transform,
 };
 
 use super::blends::LiveBlend;
@@ -2376,7 +2376,7 @@ impl Writer<'_> {
                 d.bool("ConvertCustom", true);
                 // The reader takes one after the stack without this text for one that an earlier version
                 // wrote there, which applies to the members.
-                if flag(p, vectorcraft_effects::PATHFINDER_AFTER_PAINT) == Some(true) && vectorcraft_effects::after_paint_matters(id) {
+                if random_transform::flag(p, vectorcraft_effects::PATHFINDER_AFTER_PAINT, false) && vectorcraft_effects::after_paint_matters(id) {
                     let (_, label, _) = vectorcraft_effects::PATHFINDER_EFFECTS.iter().find(|(listed, ..)| *listed == id)?;
                     d.text("DisplayString", label);
                 }
@@ -4000,7 +4000,8 @@ impl Writer<'_> {
     /// its style behind.
     fn dashed_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
         let effects = || orig.appearance.effects.iter().chain(orig.appearance.items.iter().flat_map(AppearanceItem::effects));
-        let outlined = |e: &Effect| e.id == "distort.zigZag" || (e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
+        let outlined =
+            |e: &Effect| e.id == "distort.zigZag" || (e.id == "distort.puckerBloat" && random_transform::number(&e.params, "amount") != Some(0.0));
         let unread = |e: &Effect| outlined(e) || (e.visible && !vectorcraft_effects::is_geometry(&e.id));
         if !dashed_path(orig) || !self.may_compare_dashes(orig) || effects().any(unread) {
             return None;
@@ -6122,7 +6123,7 @@ fn own_style_holds(n: &Node) -> bool {
     let panel_only = |e: &Effect| match e.id.as_str() {
         "distort.zigZag" if brushed => false,
         "distort.puckerBloat" if brushed && path => !crate::import::reshapes_whole(n, ap),
-        "blur.gaussian" if path => e.params["linear"].as_bool() == Some(true),
+        "blur.gaussian" if path => random_transform::flag(&e.params, "linear", false),
         id => ["warp.", "distort.", "blur."].iter().any(|p| id.starts_with(p)),
     };
     ap.items.iter().filter(|i| !i.paint().is_none()).all(|i| i.effects().is_empty()) && !ap.effects.iter().any(panel_only)
@@ -6256,7 +6257,7 @@ fn object_reads(
             }
         } else {
             // The pattern preflight checks only the style text.
-            for e in expected.to_mut().effects.iter_mut().filter(|e| measured(e) && e.params[key].as_bool() == Some(true)) {
+            for e in expected.to_mut().effects.iter_mut().filter(|e| measured(e) && random_transform::flag(&e.params, key, false)) {
                 e.params[key] = false.into();
             }
         }
@@ -6532,11 +6533,14 @@ fn normalized_params(e: &Effect, brushed: bool) -> Value {
     {
         m.remove("version");
     }
-    if vectorcraft_effects::takes_stroke_bounds(&e.id)
-        && let Value::Object(m) = &mut p
-        && m.get(vectorcraft_effects::STROKE_BOUNDS) != Some(&Value::Bool(true))
-    {
-        m.remove(vectorcraft_effects::STROKE_BOUNDS);
+    if vectorcraft_effects::takes_stroke_bounds(&e.id) {
+        let on = random_transform::flag(&p, vectorcraft_effects::STROKE_BOUNDS, false);
+        if let Value::Object(m) = &mut p {
+            m.remove(vectorcraft_effects::STROKE_BOUNDS);
+            if on {
+                m.insert(vectorcraft_effects::STROKE_BOUNDS.into(), true.into());
+            }
+        }
     }
     if e.id == "stylize.feather"
         && let Value::Object(m) = &mut p
@@ -7020,6 +7024,16 @@ mod tests {
             w.symbol_styled.insert("Held".into(), image.clone());
             w.styled = image;
             assert_eq!(w.warped_type_save().room(), all - kept, "{transforms} Transforms");
+        }
+    }
+
+    /// Stroke Bounds stored as a number is written as the switch that the Warp draws with.
+    #[test]
+    fn stroke_bounds_stored_as_a_number_is_written_as_the_switch() {
+        let key = vectorcraft_effects::STROKE_BOUNDS;
+        for (stored, written) in [(serde_json::json!(1), Some(true)), (serde_json::json!(true), Some(true)), (serde_json::json!(0), None)] {
+            let warp = Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 50.0, key: stored}), visible: true };
+            assert_eq!(normalized_params(&warp, false).get(key).and_then(Value::as_bool), written, "{stored}");
         }
     }
 

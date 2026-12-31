@@ -19,6 +19,7 @@ use craft::ui::text::NumberField;
 use craft_geom::Rect;
 use egui::{Ui, vec2};
 use serde_json::{Value, json};
+use vectorcraft_doc::random_transform::num;
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use crate::VectorcraftApp;
@@ -40,7 +41,8 @@ struct Standing {
 
 fn standing(n: &Node) -> Option<Standing> {
     let e = n.appearance.effects.iter().rev().find(|e| e.id == EFFECT)?;
-    let offset = e.params.get("offset").and_then(Value::as_f64).unwrap_or(0.0);
+    // An effect that stores no distance draws at 10.
+    let offset = num(&e.params, "offset", 10.0);
     let corners = match e.params.get("joins").and_then(Value::as_str) {
         Some("round") => ROUND,
         Some("bevel") => SQUARE,

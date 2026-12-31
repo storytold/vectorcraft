@@ -651,7 +651,7 @@ pub(crate) fn painted_plugin(e: &Effect) -> Option<&str> {
 /// object's effects it works on what the object's fills and strokes draw instead of on its path
 /// ([`art_pieces`], [`art_shape`]).
 pub(crate) fn works_on_art(e: &Effect) -> bool {
-    e.visible && crate::takes_on_art(&e.id) && e.params.get("onArt").and_then(serde_json::Value::as_bool) == Some(true)
+    e.visible && crate::takes_on_art(&e.id) && crate::util::flag(&e.params, vectorcraft_doc::appearance::ON_ART, false)
 }
 
 /// Is `n` a path or compound path with a live-effect plug-in that paints what it returns
@@ -13668,7 +13668,7 @@ fn art_pieces(
         return Some((vec![(path.clone(), rule, items.to_vec())], made));
     };
     // Outline Stroke's own weight, in place of the stroke's.
-    let weight = params.get("width").and_then(serde_json::Value::as_f64).filter(|w| id == "path.outlineStroke" && *w > 0.0);
+    let weight = crate::util::number(params, "width").filter(|w| id == "path.outlineStroke" && *w > 0.0);
     let area = |path: &PathData, s: &StrokeLayer| match weight {
         Some(width) => crate::geometry::live_outline_region(path, rule, &StrokeLayer { width, ..s.clone() }),
         None => crate::geometry::live_outline_region(path, rule, s),

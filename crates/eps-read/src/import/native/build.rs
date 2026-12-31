@@ -4767,7 +4767,7 @@ fn moved_by_effects(n: &Node) -> bool {
         if let Some(params) = plain.params.as_object_mut() {
             params.insert("patterns".into(), false.into());
         }
-        e.params["objects"].as_bool() == Some(false)
+        !vectorcraft_doc::random_transform::flag(&e.params, "objects", true)
             || vectorcraft_effects::transform_translation(&plain).is_some_and(|(by, _)| by == craft_geom::Vec2::ZERO)
     };
     let moves = |effects: &[vectorcraft_doc::Effect]| {

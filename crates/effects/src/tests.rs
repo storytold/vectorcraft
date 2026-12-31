@@ -2856,9 +2856,12 @@ fn outline_stroke_uses_context_stroke() {
     let out = apply_geometry_with(&[fx("path.outlineStroke", json!({}))], &square(), Rect::new(0.0, 0.0, 100.0, 100.0), &ctx);
     let b = out.bounds().unwrap();
     assert!(close(b.width(), 110.0, 0.1), "{b:?}");
-    // An explicit width overrides the weight; without a stroke a plain 1 pt one is outlined.
-    let out = apply_geometry_with(&[fx("path.outlineStroke", json!({"width": 4}))], &square(), Rect::new(0.0, 0.0, 100.0, 100.0), &ctx);
-    assert!(close(out.bounds().unwrap().width(), 104.0, 0.1));
+    // An explicit width overrides the weight, as text too; without a stroke a plain 1 pt one is outlined.
+    for width in [json!(4), json!("4 pt")] {
+        let effects = [fx("path.outlineStroke", json!({"width": width}))];
+        let out = apply_geometry_with(&effects, &square(), Rect::new(0.0, 0.0, 100.0, 100.0), &ctx);
+        assert!(close(out.bounds().unwrap().width(), 104.0, 0.1), "{width}");
+    }
     let out = run("path.outlineStroke", json!({}), &square());
     assert!(close(out.bounds().unwrap().width(), 101.0, 0.1));
 }
@@ -3299,9 +3302,25 @@ fn scribble_angle_is_stored_above_minus_180_and_up_to_180() {
     for (given, stored) in [(270.0, -90.0), (-180.0, 180.0), (180.0, 180.0), (540.0, 180.0), (-270.0, 90.0), (-200.0, 160.0)] {
         assert_eq!(new_effect("stylize.scribble", &json!({"angle": given})).unwrap().params["angle"].as_f64(), Some(stored), "{given}");
     }
+    assert_eq!(upgrade_params("stylize.scribble", &json!({"angle": "270 deg"})), json!({"angle": -90.0}));
     // An angle in range is kept as given; other effects' angles are not changed.
     assert_eq!(upgrade_params("stylize.scribble", &json!({"angle": 45})), json!({"angle": 45}));
     assert_eq!(upgrade_params("distort.twist", &json!({"angle": 270})), json!({"angle": 270}));
+}
+
+/// The earlier perspective and light of a 3D effect are upgraded from text as from numbers: a light 60°
+/// up in front of the eye, and the perspective of full strength.
+#[test]
+fn earlier_3d_values_stored_as_text_are_upgraded_as_numbers() {
+    for params in [
+        json!({"lightAzimuth": 0, "lightElevation": 60, "perspective": 100}),
+        json!({"lightAzimuth": "0", "lightElevation": "60 deg", "perspective": "100 %"}),
+    ] {
+        let p = upgrade_params(crate::REVOLVE, &params);
+        let read = |key: &str| p[key].as_f64().unwrap();
+        assert!(close(read("lightRotation"), 90.0, 1e-9) && close(read("lightHeight"), 30.0, 1e-9), "{p}");
+        assert!(close(read("perspectiveAngle"), 51.3178, 1e-3), "{p}");
+    }
 }
 
 /// A Warp or Twist with `strokeBounds` bends the path in the box of what its strokes paint, and one on

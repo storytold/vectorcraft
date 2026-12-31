@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Vec2};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::random_transform::number;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, NineSliceMap, Node, NodeId, NodeKind, Symbol, charge_symbol_art};
 use vectorcraft_effects::{BakedCopies, noting_incomplete_effects_as_drawn, with_copied_anchor_limit};
 
@@ -405,8 +406,7 @@ fn has_length(e: &Effect) -> bool {
     let params = vectorcraft_effects::merged_params(&e.id, &e.params);
     let mut scaled = Effect { params: params.clone(), ..e.clone() };
     vectorcraft_effects::scale_effect(&mut scaled, 2.0);
-    let number = |params: &serde_json::Value, key: &str| params[key].as_f64();
-    params[vectorcraft_effects::STROKE_BOUNDS] == true
+    vectorcraft_effects::flag(&params, vectorcraft_effects::STROKE_BOUNDS, false)
         || scaled.params.as_object().is_some_and(|all| all.keys().any(|key| number(&scaled.params, key) != number(&params, key)))
 }
 

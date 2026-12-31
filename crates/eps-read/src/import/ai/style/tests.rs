@@ -6,6 +6,24 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V]) {
     super::paint_op(f, op, vals, &mut Names::default());
 }
 
+/// An effect of a document can have its numbers as text and its switches as numbers. Each is taken as the
+/// effect draws it.
+#[test]
+fn a_path_row_takes_an_effect_as_it_draws() {
+    for (id, params, taken) in [
+        ("distort.transform", json!({"copies": 0, "random": false}), true),
+        ("distort.transform", json!({"copies": "0", "random": 0}), true),
+        ("distort.transform", json!({"copies": "2"}), false),
+        ("distort.transform", json!({"copies": 0, "random": 1}), false),
+        ("stylize.scribble", json!({"seed": "0"}), true),
+        ("stylize.scribble", json!({"seed": "3"}), false),
+        ("convertToShape.ellipse", json!({"relative": 0}), true),
+        ("convertToShape.ellipse", json!({"relative": 1}), false),
+    ] {
+        assert_eq!(path_row_takes(id, &params), taken, "{id} {params}");
+    }
+}
+
 /// The style `Tapered`: a 30 pt stroke whose beautiful-strokes dictionary holds `arrays`.
 fn width_style(arrays: &str) -> ArtStyle {
     let data = format!(

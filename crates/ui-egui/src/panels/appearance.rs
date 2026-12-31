@@ -1156,7 +1156,7 @@ fn effect_row<'r>(cx: &'r RowCx<'_>, key: RowKey, item: &mut ItemCx<'_, 'r, RowK
 fn row_values(app: &VectorcraftApp, mix: Option<&Mixed>, item: Option<usize>, k: usize, e: &Effect) -> serde_json::Map<String, Value> {
     let mut values = editor_params(e);
     if vectorcraft_effects::takes_on_art(&e.id) {
-        let on_art = |e: &Effect| e.params.get(ON_ART) == Some(&Value::Bool(true));
+        let on_art = |e: &Effect| vectorcraft_effects::flag(&e.params, ON_ART, false);
         let same = |i: usize, n: &Node| {
             mix.is_none_or(|mix| {
                 let other = mix.shared.effect_in(k, i).and_then(|at| n.appearance.effects.get(at));

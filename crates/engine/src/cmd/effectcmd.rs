@@ -14,6 +14,7 @@ use craft_geom::{FillRule, PathData};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::appearance::{MAX_ALIGNED, ON_ART, SharedStack, align_effects};
+use vectorcraft_doc::random_transform::number;
 use vectorcraft_doc::scribble::{SCRIBBLE, turn_params};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer, open_fills};
 use vectorcraft_render::addons::halftone::uncut_strokes;
@@ -355,7 +356,7 @@ impl Session {
                 if e.id != id {
                     return None;
                 }
-                e.params.get(ON_ART) == Some(&Value::Bool(true))
+                effects::flag(&e.params, ON_ART, false)
             } else {
                 true
             };
@@ -1668,7 +1669,7 @@ fn bakes(e: &Effect) -> bool {
 /// Can effect `e` close an open path when Expand Appearance [bakes] it into the path?
 fn can_close(e: &Effect) -> bool {
     // Offset Path by less than this leaves the path as it is.
-    let still = e.id == "path.offsetPath" && e.params.get("offset").and_then(Value::as_f64).is_some_and(|by| by.abs() < 1e-9);
+    let still = e.id == "path.offsetPath" && number(&e.params, "offset").is_some_and(|by| by.abs() < 1e-9);
     // Crop Marks adds art around the path.
     bakes(e) && !still && !open_fills::keeps_ends(&e.id) && e.id != effects::CROP_MARKS
 }

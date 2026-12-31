@@ -21,7 +21,7 @@ use crate::import::ai::envelope::{Shared, Spent, WeighedStroke, aligns_dashes, s
 use crate::import::ai::style::PartNames;
 use crate::import::ai::type_places::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
 use craft_geom::{PathData, Vec2};
-use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect, StrokeGradientMode};
+use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect, StrokeGradientMode, random_transform};
 use vectorcraft_effects::EffectWork;
 
 #[cfg(test)]
@@ -4728,7 +4728,7 @@ impl LookPaints {
 /// Is one of `effects` a shown Pucker & Bloat that moves the outline, read only on the objects
 /// [`reshapes_whole`] names?
 pub fn puckers_outline(effects: &[vectorcraft_doc::Effect]) -> bool {
-    effects.iter().any(|e| e.visible && e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0))
+    effects.iter().any(|e| e.visible && e.id == "distort.puckerBloat" && random_transform::number(&e.params, "amount") != Some(0.0))
 }
 
 /// Does everything `object` paints with `appearance` move with its outline under Zig Zag or Pucker &
@@ -5056,7 +5056,7 @@ impl Makes {
     /// bounded by the segments it is given counts as leaving their number.
     fn of(effects: &[Effect]) -> (Self, bool) {
         effects.iter().filter(|e| e.visible).fold((Self::NONE, true), |(made, known), e| {
-            let count = |key: &str, default: f64, max: f64| e.params[key].as_f64().unwrap_or(default).clamp(0.0, max) as usize;
+            let count = |key: &str, default: f64, max: f64| random_transform::num(&e.params, key, default).clamp(0.0, max) as usize;
             let times = |times| Self { times, kept: false, ..Self::NONE };
             let next = match e.id.as_str() {
                 "distort.zigZag" => times(count("ridges", 4.0, 100.0) + 1),
@@ -5064,7 +5064,7 @@ impl Makes {
                 "stylize.roundCorners" => times(2),
                 // Pieces a sixteenth of the diagonal long, shorter past half a turn.
                 "distort.twist" => {
-                    let turn = e.params["angle"].as_f64().unwrap_or(0.0).to_radians().abs();
+                    let turn = random_transform::num(&e.params, "angle", 0.0).to_radians().abs();
                     Self { split: Some((2.0 + 4.0 * turn).max(16.0)), ..times(1) }
                 }
                 "distort.freeDistort" => Self { split: Some(16.0), ..times(1) },

@@ -77,7 +77,7 @@ fn upgrade_light(id: &str, m: &mut Map<String, Value>) {
     if azimuth.is_none() && elevation.is_none() || m.contains_key("lightRotation") || m.contains_key("lightHeight") {
         return;
     }
-    let degrees = |v: Option<Value>, default: f64| v.and_then(|v| v.as_f64()).unwrap_or(default);
+    let degrees = |v: Option<Value>, default: f64| v.as_ref().and_then(util::read_number).unwrap_or(default);
     let (rotation, height, behind) = vectorcraft_three_d::light_from_azimuth_elevation(degrees(azimuth, -45.0), degrees(elevation, 45.0));
     m.insert("lightRotation".into(), json!(rotation));
     m.insert("lightHeight".into(), json!(height));
@@ -90,7 +90,7 @@ fn upgrade_perspective(id: &str, m: &mut Map<String, Value>) {
     }
     let Some(strength) = m.remove("perspective") else { return };
     if !m.contains_key("perspectiveAngle") {
-        let angle = vectorcraft_three_d::perspective_from_strength(strength.as_f64().unwrap_or(0.0) / 100.0);
+        let angle = vectorcraft_three_d::perspective_from_strength(util::read_number(&strength).unwrap_or(0.0) / 100.0);
         m.insert("perspectiveAngle".into(), json!(angle));
     }
 }
@@ -117,7 +117,7 @@ fn upgrade_scribble(id: &str, m: &mut Map<String, Value>) {
             m.entry(key).or_insert_with(|| variation.clone());
         }
     }
-    if let Some(angle) = m.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite() && (*a <= -180.0 || *a > 180.0)) {
+    if let Some(angle) = m.get("angle").and_then(util::read_number).filter(|a| *a <= -180.0 || *a > 180.0) {
         let wrapped = angle.rem_euclid(360.0);
         m.insert("angle".into(), json!(if wrapped > 180.0 { wrapped - 360.0 } else { wrapped }));
     }
