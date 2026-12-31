@@ -1856,7 +1856,63 @@ fn a_3d_effect_builds_the_faces_of_bent_type_once() {
     }
 }
 
-/// So does a 3D effect on a group or a symbol instance that holds the type in the envelope.
+/// Type with a 3D effect on one of its own fills bends as the one object it is outside an envelope: its
+/// other fill stays flat beside the faces, wherever its characters are listed, the paint of its
+/// characters is left out, and a Pathfinder effect of the type combines the flat fill with the faces. A
+/// flat envelope and Expand draw what the type draws on the page.
+#[test]
+fn a_3d_effect_on_a_fill_of_bent_type_keeps_its_other_fill() {
+    let doc = Document::new(400.0, 400.0);
+    let yellow = || Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+    let shows_yellow = |rows: &[(Rect, Paint)]| rows.iter().any(|(_, paint)| *paint == yellow());
+    let mut extruded = FillLayer::new(red());
+    extruded.effects.push(extrude());
+    let items = vec![AppearanceItem::Fill(extruded), AppearanceItem::Fill(FillLayer::new(yellow()))];
+    for below in [0, 1, 2] {
+        let mut object = two_run_type(102);
+        object.appearance = Appearance { items: items.clone(), ..Default::default() }.into();
+        object.appearance.set_contents_at(below);
+        for effects in [vec![], vec![fx("pathfinder.add", json!({}))]] {
+            let what = format!("{below} fills below the characters, {} effects", effects.len());
+            let one = with_effects(&as_one_object(&object), &effects);
+            let object = with_effects(&object, &effects);
+            let bent = |n: &Node| expand_live_deep(Some(&doc), &squeezed(on_a_page(n.clone()), EnvelopeOptions::default()));
+            let (art, whole) = (bent(&object), bent(&one));
+            let expected = face_colors(&doc, &whole);
+            assert_same_faces(&face_colors(&doc, &art), &expected, &what);
+            assert_same_faces(&face_colors(&doc, &settled(&doc, &art)), &expected, &format!("{what}, expanded"));
+            assert_same_faces(&colors(&art), &colors(&whole), &format!("{what}, all paint"));
+
+            let mut envelope = squeezed(on_a_page(object.clone()), EnvelopeOptions::default());
+            let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
+            **kind = EnvelopeKind::Warp { style: "squeeze".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+            let (flat, page) = (face_colors(&doc, &expand_live_deep(Some(&doc), &envelope)), face_colors(&doc, &object));
+            assert_eq!(shows_yellow(&flat), shows_yellow(&page), "{what}: {flat:?} and {page:?}");
+            assert!(shows_yellow(&page) || !effects.is_empty(), "{what}: {page:?}");
+        }
+    }
+}
+
+/// A gradient on a flat fill beside the faces is placed on the path that bends where it is on the page.
+#[test]
+fn a_gradient_beside_the_faces_of_bent_type_keeps_its_place() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let mut extruded = FillLayer::new(red());
+    extruded.effects.push(extrude());
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut object = two_run_type(102);
+    let items = vec![AppearanceItem::Fill(extruded), AppearanceItem::Fill(FillLayer::new(gradient.clone()))];
+    object.appearance = Appearance { items, ..Default::default() }.into();
+    let gradients = |rows: Vec<(Rect, Paint)>| -> Vec<Paint> {
+        rows.into_iter().map(|(_, paint)| paint).filter(|paint| matches!(paint, Paint::Gradient(_))).collect()
+    };
+    let page = gradients(face_colors(&Document::new(400.0, 400.0), &object));
+    assert_eq!(page.len(), 1, "{page:?}");
+    assert_ne!(page[0], gradient, "the page gives the gradient a place");
+    assert_eq!(gradients(colors(&crate::solids::type_as_path(&object).expect("outlines"))), page);
+}
+
+/// A 3D effect on a group or a symbol instance that holds the type in the envelope builds them once too.
 #[test]
 fn a_3d_effect_around_type_in_an_envelope_builds_its_faces_once() {
     let object = type_painted(102, true, false);
