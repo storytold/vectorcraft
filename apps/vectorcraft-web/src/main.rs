@@ -46,6 +46,8 @@ mod fonts;
 #[cfg(any(target_arch = "wasm32", test))]
 mod host;
 #[cfg(any(target_arch = "wasm32", test))]
+mod host_fonts;
+#[cfg(any(target_arch = "wasm32", test))]
 mod keys;
 #[cfg(any(target_arch = "wasm32", test))]
 mod locks;
