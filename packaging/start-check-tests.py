@@ -179,15 +179,24 @@ class StartCheck(unittest.TestCase):
         self.assertFalse(json.loads((self.folder / "seen.json").read_text())["settings"])
         self.assertEqual(saved.read_text(), 'recent = "/start-check/start-check.svg"\n', "without the temporary folder")
 
-    def test_a_linux_machine_that_cannot_show_the_window_skips_the_check_with_a_warning(self):
+    def test_a_linux_machine_that_cannot_show_the_window_skips_the_check_but_fails_on_github_actions(self):
         with patch.object(start_check, "display", DISPLAY), patch.object(start_check.sys, "platform", "linux"), \
                 patch.object(start_check.shutil, "which", return_value=None), \
-                patch.object(start_check.ctypes, "CDLL", side_effect=OSError("no such library")), \
+                patch.object(start_check.ctypes, "CDLL", side_effect=OSError("no such library")) as load, \
                 patch.object(start_check.sys, "argv", ["start-check.py", str(self.program)]), \
-                patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                patch.dict(os.environ), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
+            os.environ.pop("GITHUB_ACTIONS", None)
             start_check.main()
-            self.assertRegex(output.getvalue(), "^::warning::skipped the start check of .*Xvfb and libX11-xcb")
+            self.assertRegex(output.getvalue(), "^warning: skipped the start check of .*Xvfb and libX11-xcb")
+            os.environ["GITHUB_ACTIONS"] = "true"
+            with self.assertRaisesRegex(SystemExit, "^error: .*the start check can't run: Xvfb and libX11-xcb"):
+                start_check.main()
+            start_check.shutil.which.return_value = "/usr/bin/Xvfb"
+            load.side_effect = [OSError("no such library") if name == "libXi.so.6" else None for name in start_check.WINDOW_LIBRARIES]
+            with self.assertRaisesRegex(SystemExit, r"the start check can't run: libXi\.so\.6 not found$"):
+                start_check.main()
+            start_check.shutil.which.return_value = load.side_effect = None
             start_check.sys.argv += ["--save-settings", str(self.folder / "saved.toml")]
             with self.assertRaisesRegex(SystemExit, "no settings saved: Xvfb"):
                 start_check.main()
