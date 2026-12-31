@@ -7207,8 +7207,8 @@ fn turned_steps_box(
 /// visual boxes of the keys, and `measure` gives the geometric box of an object, or with `true` its visual
 /// box, in the same frame. When a key holds a blend, the box allows for steps anywhere between the keys.
 /// Otherwise it uses the counted step positions. Steps that the spine moves off the straight line between
-/// their keys count where it puts them, but pairs whose steps it moves and turns contribute no box: keys
-/// that already stand where the spine puts them would turn the steps twice. `frame` maps document
+/// their keys count where it puts them, but with Align to Path such pairs contribute no box: keys that
+/// already stand where the spine puts them would turn the steps twice. `frame` maps document
 /// coordinates to the measuring frame.
 pub(crate) fn uneven_reach(
     (keys, spec): (&[Arc<Node>], &BlendSpec),
