@@ -1850,9 +1850,7 @@ impl<'p> Builder<'p> {
     /// Does `n` paint past `page`? Type whose box reaches past it is measured by what it paints where that
     /// is known ([`LineFacts::painted`]), also in groups: the box has room round the letters.
     pub(super) fn paints_past(&self, page: Rect, n: &Node) -> bool {
-        if let NodeKind::Group { children, clip: false } = &n.kind
-            && n.appearance.outset() == 0.0
-        {
+        if let NodeKind::Group { children, clip: false } = &n.kind {
             return children.iter().any(|c| self.paints_past(page, c));
         }
         let past = |r: Rect| !contains(page, r);
@@ -1860,11 +1858,19 @@ impl<'p> Builder<'p> {
             && self.lines.get(&n.id).and_then(|line| line.painted).is_none_or(past)
     }
 
+    /// Does `n` show on `artboard`, or touch it? Type is measured by what it paints where that is known
+    /// ([`LineFacts::painted`]), and art without bounds counts as shown.
+    pub(super) fn shows_on(&self, artboard: Rect, n: &Node) -> bool {
+        let on = |r| touches(r, artboard);
+        crate::import_lines::page_art_bounds(n, &self.pages.round_strokes).is_none_or(on)
+            && self.lines.get(&n.id).and_then(|line| line.painted).is_none_or(on)
+    }
+
     /// The box of what a line of type paints ([`LineFacts::painted`]): `glyphs`, its painted glyphs with
-    /// their strokes, and `ink`, the ink of all its glyphs. A glyph whose stroke cannot reach past the
-    /// page's crop box is measured by how far it may reach. For stroked type that `xf` slants, the box
-    /// is measured only when `round_stroke` is present and the object's stroke keeps the file's round
-    /// pen. A character stroke's pen leans with the letters.
+    /// their strokes, and `ink`, the ink of all its glyphs, including invisible glyphs (text rendering
+    /// mode 3). A glyph whose stroke cannot reach past the page's crop box is measured by how far it
+    /// may reach. `None` for stroked type that `xf` slants, whose characters' pen leans with them,
+    /// unless the object has the stroke with the file's round pen (`round_stroke`).
     fn painted_box(&self, xf: Affine, glyphs: &[GlyphRun], ink: &[Rect], round_stroke: Option<Rect>) -> Option<Rect> {
         if round_stroke.is_none() && crate::import_lines::slants(xf) && glyphs.iter().any(|glyph| glyph.stroke.is_some()) {
             return None;

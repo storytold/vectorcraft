@@ -11,7 +11,7 @@ use vectorcraft_text::with_deep_stack;
 use super::cid::drawn_paths;
 use super::layer_clips::clip_layers;
 use super::reshaped::KeptFonts;
-use super::state::{Builder, OutlinedLines, touches};
+use super::state::{Builder, OutlinedLines};
 use super::turns::{GroupArt, Turns, paint_turns};
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
@@ -1009,12 +1009,12 @@ fn read_pages(
             drop_page_fill(&mut parts, xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop)));
             b.warn(OFF_ARTBOARD_NOTE);
         }
-        // A file with several artboards writes, on each page, the art of its neighbours that
+        // A file with several artboards writes, on each page, the art of its neighbors that
         // reaches into the page's box: art lying wholly outside this page is theirs (each page
         // draws it shifted by its own artboard spacing), so keep it only where it belongs.
         if picked.len() > 1 {
             for (_, art) in &mut parts {
-                art.retain(|n| crate::import_lines::page_art_bounds(n, &b.pages.round_strokes).is_none_or(|r| touches(r, ab)));
+                art.retain(|n| b.shows_on(ab, n));
             }
             parts.retain(|(_, art)| !b.only_unpainted_lines(art));
         }
@@ -1274,9 +1274,9 @@ fn shown_bounds(nodes: &[Arc<Node>], outlined: &OutlinedLines) -> Option<Rect> {
     bounds.reduce(|a, b| a.union(b))
 }
 
-/// `art`, the box of the art of a page that shows in `shown` with what paints past that clipped to it
-/// ([`clip_past_page`]), without what lies past it: type that paints nothing there has no clip, though
-/// its own box may reach past. `shown` when all of `art` does.
+/// The box of the art that shows on the page after clipping ([`clip_past_page`]). Art within the
+/// page edge tolerance keeps its box. Otherwise use the area shared by `art` and `shown`, or the
+/// page's box (`shown`) if they share no area.
 fn on_page(art: Rect, shown: Rect) -> Rect {
     if contains(shown.inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE), art) {
         return art;

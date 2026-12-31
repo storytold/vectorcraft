@@ -889,8 +889,9 @@ pub(crate) fn outlines_glyph(path: &BezPath, ink: Rect, area: &OutlineArea) -> b
 pub(crate) struct LineFacts {
     /// [`TextLine::ink`].
     pub ink: Vec<Rect>,
-    /// The box of what its glyphs and the strokes over them paint, those taken off the line
-    /// ([`TextLine::split_strokes`]) included. Of a glyph within the page's crop box it may tell more.
+    /// The box of what its glyphs and the strokes over them paint, including strokes taken off the line
+    /// ([`TextLine::split_strokes`]) and the ink of invisible glyphs (text rendering mode 3).
+    /// Of a glyph within the page's crop box it may tell more.
     /// `None` for a line whose text isn't all [drawn by outlines](TextLine::outlines_draw_text), for
     /// slanted type whose strokes stay on its characters, and for a line without ink.
     pub painted: Option<Rect>,

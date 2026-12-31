@@ -743,6 +743,18 @@ fn type_is_clipped_to_the_page_by_what_it_paints() {
     assert!((artboard.y1 - 100.0).abs() < 1e-6 && artboard.width() < 50.0, "{artboard:?}");
 }
 
+#[test]
+fn a_line_on_two_pages_is_kept_where_its_ink_reaches() {
+    // Both line boxes reach page 1, but only the higher baseline puts ink on it.
+    for (baseline, expected) in [(-8.5, vec!["HHH"]), (-3.0, vec!["HHH", "HHH"])] {
+        let first = format!("10 10 20 20 re f BT /F1 10 Tf 20 {baseline} Td (HHH) Tj ET");
+        let pages = [first.as_str(), "BT /F1 10 Tf 20 50 Td (HHH) Tj ET"]
+            .map(|content| PdfPage { resources: SOURCE_SANS_H.into(), ..PdfPage::new(100.0, 100.0, content) });
+        let d = import(&vectorcraft_testkit::pdf::pdf(&pages, None)).unwrap();
+        assert_eq!(plain(&texts(&d)), expected, "baseline on page 1: {baseline}");
+    }
+}
+
 /// Lines at the page's edge join as other lines do, in one clip to the page: where only the second
 /// reaches past the edge, and where see-through lines lie within the page but their strokes, drawn
 /// after both, reach past it.
