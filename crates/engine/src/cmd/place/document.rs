@@ -2316,8 +2316,8 @@ fn expand_copies(
         let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
         // The group, its clipping path and the art as read.
         let planned = 1 + usize::from(clip.is_some()) + fitted_objects;
-        let (mut art, strokes_kept) = vectorcraft_flatten::placed::place_art(d, id, art, placements[at])?;
-        vectorcraft_flatten::placed::note_strokes_kept(&mut passes.warnings, strokes_kept);
+        let (mut art, strokes) = vectorcraft_flatten::placed::place_art(d, id, art, placements[at])?;
+        vectorcraft_flatten::placed::note_strokes(&mut passes.warnings, &strokes);
         // Stretched strokes are outlines now, and paths whose effects can't follow the placement are the
         // art of the effects.
         charge(id, art.count_with_masks().saturating_sub(planned))?;

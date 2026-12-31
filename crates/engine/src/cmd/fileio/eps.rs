@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_doc::Document;
 use vectorcraft_eps::{EpsFile, EpsOptions, Level, Overprint, Preview, Raster, ReadError};
+use vectorcraft_flatten::gradient_inks::{MIXES_SHIFTED, SPOTS_TO_PROCESS};
 use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
@@ -587,7 +588,10 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         enc.warnings.push(GRADIENTS_RASTERIZED.into());
     }
     if flat_notes.spots {
-        enc.warnings.push(SPOTS_IN_PROCESS.into());
+        enc.warnings.push(if flat_notes.flattened_on_pages { SPOTS_IN_PROCESS } else { SPOTS_TO_PROCESS }.into());
+    }
+    if flat_notes.shifted {
+        enc.warnings.push(MIXES_SHIFTED.into());
     }
     // An image the flattener draws into a raster on the pages is not one the EPS writer checks.
     if flat_notes.undecoded {

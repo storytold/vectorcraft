@@ -2832,8 +2832,8 @@ fn placed_in(
     if !matches!(vector, Some("vectorcraft" | "template" | "pdf" | "ai" | "ait" | "eps" | "ps")) {
         return Ok(placed(node, m));
     }
-    let (node, strokes_kept) = vectorcraft_flatten::placed::place_new_art(d, (parent, clips), node, m)?;
-    vectorcraft_flatten::placed::note_strokes_kept(warnings, strokes_kept);
+    let (node, strokes) = vectorcraft_flatten::placed::place_new_art(d, (parent, clips), node, m)?;
+    vectorcraft_flatten::placed::note_strokes(warnings, &strokes);
     Ok(node)
 }
 

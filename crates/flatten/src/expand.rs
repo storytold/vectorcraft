@@ -14,6 +14,7 @@ use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::{PlacedImage, is_id_seeded as seeded};
 
 use crate::clipping::as_clipping_path;
+use crate::gradient_inks::in_one_set;
 use crate::outline::{
     assemble, node_path, outlinable, replace_leaves, stand_in, stand_in_once, stroke_brush, styled_copy, try_outline_strokes, with_transparency,
     without_paint,
@@ -1511,7 +1512,7 @@ fn prepare_masks(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut
 fn outline_brushed(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut Node) -> Option<()> {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         let brushed = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some()));
-        if brushed && let Some(o) = try_outline_strokes(d, brushes, n).ok()? {
+        if brushed && let Some(o) = in_one_set(|| try_outline_strokes(d, brushes, n)).ok()? {
             *n = o;
         }
         return Some(());
