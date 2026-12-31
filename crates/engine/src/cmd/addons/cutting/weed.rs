@@ -4,7 +4,6 @@
 //! off in pieces (<https://help.arlon.com/what-is-a-weeding-border>). The art is measured by the
 //! outlines a cutter cuts ([`geometry`]).
 
-mod geometry;
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +11,7 @@ use std::sync::Arc;
 
 use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
+use vectorcraft_addons::cutting::weed as geometry;
 use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};

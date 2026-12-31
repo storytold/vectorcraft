@@ -3,6 +3,7 @@ use std::cell::Cell;
 use super::build::segment_distance;
 use super::rings::{MAX_PLANE_POINTS, TOO_COMPLEX_SURFACE, left, rings, signed_area};
 use super::{FillRule, PathData, Point, Rect, Vec2};
+use crate::work::{charge, spend_boolean_work, spend_geometry_work};
 
 /// Most entries the edge index of one inflated shape holds: one for each bucket an edge's bounds
 /// cover (64 MiB).
@@ -74,6 +75,7 @@ impl Edges {
         if entries > MAX_EDGE_ENTRIES {
             return Err(TOO_COMPLEX_SURFACE.into());
         }
+        charge(entries)?;
         for (k, e) in edges.iter().enumerate() {
             let ((i0, i1), (j0, j1)) = spans(e);
             for j in j0..=j1 {
@@ -97,12 +99,24 @@ impl Edges {
     }
 
     /// Count `amount` more work; `false` once the budget is spent, when the work is not to be done.
+    /// Work that does not fit the steps left for all geometry ([`spend_geometry_work`]) spends it.
     pub(super) fn charge(&self, amount: usize) -> bool {
         if self.spent() {
             return false;
         }
-        self.work.set(self.work.get().saturating_add(amount));
+        let total = if spend_geometry_work(amount) { self.work.get().saturating_add(amount) } else { usize::MAX };
+        self.work.set(total);
         !self.spent()
+    }
+
+    /// Count one sweep of the solver over `nodes` nodes among the steps left for all geometry. It is
+    /// not counted against the index's own budget, but one that does not fit spends that too.
+    fn charge_sweep(&self, nodes: usize) -> bool {
+        let fits = spend_geometry_work(nodes);
+        if !fits {
+            self.work.set(usize::MAX);
+        }
+        fits
     }
 
     /// The edges filed in bucket (`i`, `j`), counted as work; none once the budget is spent.
@@ -357,6 +371,9 @@ impl Membrane {
         let mut phi = vec![0.0; nx * ny];
         let tolerance = 1e-9 * step * step * (nx * ny) as f64;
         for _ in 0..2000 {
+            if !edges.charge_sweep(nx * ny) {
+                break;
+            }
             let mut change: f64 = 0.0;
             for k in 0..nx * ny {
                 if !inside[k] {
@@ -385,7 +402,6 @@ impl Membrane {
                 if inside[k] {
                     continue;
                 }
-                let d_out = edges.distance(node(i, j));
                 let mut slopes = vec![];
                 for (di, dj) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
                     let (ni, nj) = (i as isize + di, j as isize + dj);
@@ -396,6 +412,9 @@ impl Membrane {
                     slopes.push(phi[idx(ni as usize, nj as usize)] / d_in);
                 }
                 if !slopes.is_empty() {
+                    // Measured for these nodes alone: finding the edge nearest to a node far from a
+                    // small shape searches all of the shape's buckets.
+                    let d_out = edges.distance(node(i, j));
                     ext[k] = -d_out * slopes.iter().sum::<f64>() / slopes.len() as f64;
                 }
             }
@@ -482,17 +501,15 @@ pub(super) fn cell_triangles(pieces: &[Vec<Point>]) -> Option<Vec<[Point; 3]>> {
 /// [`material_work`].
 pub(super) const MAX_MATERIAL_WORK: usize = 1 << 25;
 
-/// The work of [`material`] for a cell that `anchors` outline anchors lie near: each is read once
-/// and may cross the others, and the crossings are what the cell's boolean builds its topology
-/// from, so an outline that crosses itself costs about the square of its anchors in every cell it
-/// spans. A quarter of the squares are counted: 100 anchors cost 725, so an outline of ordinary
-/// cells never meets the limit, and 4000 crossing in every cell meet it in about thirty.
+/// Charge the nearby outline anchors and one sixteenth of their squared count.
+/// The squared term accounts for crossings when the cell builds the outline topology.
 pub(super) fn material_work(anchors: usize) -> usize {
     anchors.saturating_add(anchors.saturating_mul(anchors) / 16)
 }
 
 /// The part of `outline` (its rings, each with its bounds) inside `cell`, as rings (holes running
-/// the other way). Only the rings whose bounds meet the cell's go into the boolean.
+/// the other way). Only the rings whose bounds meet the cell's go into the boolean, which counts its
+/// steps before it is done ([`spend_boolean_work`]): `None` when they do not fit those left.
 pub(super) fn material(outline: &[(Rect, craft_geom::SubPath)], cell: Rect) -> Option<Vec<Vec<Point>>> {
     let r = PathData::single(craft_geom::SubPath::polyline(
         &[Point::new(cell.x0, cell.y0), Point::new(cell.x1, cell.y0), Point::new(cell.x1, cell.y1), Point::new(cell.x0, cell.y1)],
@@ -501,6 +518,9 @@ pub(super) fn material(outline: &[(Rect, craft_geom::SubPath)], cell: Rect) -> O
     let near = PathData::new(
         outline.iter().filter(|(b, _)| b.x0 <= cell.x1 && cell.x0 <= b.x1 && b.y0 <= cell.y1 && cell.y0 <= b.y1).map(|(_, s)| s.clone()).collect(),
     );
+    if !spend_boolean_work([&r, &near]) {
+        return None;
+    }
     let rule = FillRule::NonZero;
     let part = craft_pathops::try_boolean(&r, rule, &near, rule, craft_pathops::BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION).ok()?;
     rings(&part, rule, cell.width(), MAX_PLANE_POINTS).ok()

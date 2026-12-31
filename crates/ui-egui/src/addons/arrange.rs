@@ -136,7 +136,7 @@ fn grid_rows(lengths: LengthUnits) -> Vec<Param> {
     vec![
         choice("layout", "Layout:", &layouts, "grid"),
         Param::new("columns", tl!("Columns:"), ParamKind::int(Some(1), Some(10_000), 1)).enabled_when("layout", "grid"),
-        length("gapX", "H Spacing:", 10.0, GAPS, lengths),
+        length("gapX", "H Spacing:", 10.0, GAPS, lengths).beside_next(),
         length("gapY", "V Spacing:", 10.0, GAPS, lengths),
         check("centerOnArtboard", "Center on Artboard", false),
     ]
@@ -191,7 +191,7 @@ fn match_rows() -> Vec<Param> {
 }
 
 fn opacity_rows() -> Vec<Param> {
-    vec![percent("min", "Minimum:", 30.0), percent("max", "Maximum:", 100.0), seed()]
+    vec![percent("min", "Minimum:", 30.0).beside_next(), percent("max", "Maximum:", 100.0), seed()]
 }
 
 fn sort_rows() -> Vec<Param> {

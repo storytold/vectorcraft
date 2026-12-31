@@ -78,9 +78,17 @@ impl Guide {
         }
         let n = Vec2::new(-d.y, d.x) / d.hypot();
         let mut offset = n.dot(Vec2::new(tx, ty));
-        if !singular {
+        if !singular && (d.x == 0.0 || d.y == 0.0) {
             let linear = craft_geom::Affine::new([xx, xy, yx, yy, 0.0, 0.0]);
             offset += n.dot((linear * self.point_at(0.0)).to_vec2());
+        } else if !singular {
+            // The distance from the origin grows by the determinant over the direction's stretch. A mapped point of the
+            // line can lie so far along it that its distance from the origin is lost to rounding.
+            let side = self.direction().cross(self.normal());
+            // The shorter column over the stretch cannot overflow where the longer one could.
+            let first = xx.hypot(xy) <= yx.hypot(yy);
+            let stretch = if first { (xx / length) * yy - (xy / length) * yx } else { (yy / length) * xx - (yx / length) * xy };
+            offset += side * self.pos * stretch;
         }
         let (vertical, pos, angle) = line_along((n * offset).to_point(), d)?;
         Some(Self { angle, ..Self::new(vertical, pos) })
@@ -143,6 +151,30 @@ impl Guide {
             hi = hi.min(a.max(c));
         }
         (lo <= hi).then_some((lo, hi))
+    }
+
+    /// Does the guide's line run through the inside of `r`, with corners of `r` on both sides of it? A line
+    /// along an edge or through one corner alone, within a rounding error, does not.
+    pub fn crosses(&self, r: Rect) -> bool {
+        let n = self.normal();
+        let (mut positive, mut negative) = (false, false);
+        for (x, y) in [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)] {
+            let (nx, ny) = (n.x * x, n.y * y);
+            let offset = nx + ny - self.pos;
+            let bound = 4.0 * f64::EPSILON * (nx.abs() + ny.abs() + self.pos.abs());
+            positive |= offset > bound;
+            negative |= offset < -bound;
+        }
+        positive && negative
+    }
+
+    /// Where the guide's line runs across `r` ([`Self::within`]). A line that does not cross the inside of
+    /// `r` ([`Self::crosses`]) runs as far as the corners of `r` reach along it.
+    pub fn across(&self, r: Rect) -> (f64, f64) {
+        self.within(r).filter(|_| self.crosses(r)).unwrap_or_else(|| {
+            let ts = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)].map(|p| self.along(p));
+            (ts.into_iter().fold(f64::INFINITY, f64::min), ts.into_iter().fold(f64::NEG_INFINITY, f64::max))
+        })
     }
 }
 
@@ -243,5 +275,32 @@ impl RulerMode {
     /// The mode of a document saved before the choice existed: global, as its rulers measured.
     pub fn legacy() -> Self {
         Self::Global
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A transform can take a point of the line so far along it that its distance from the origin is lost to rounding.
+    #[test]
+    fn a_mapped_guide_keeps_its_offset_under_a_large_transform() {
+        let m = 2_f64.powi(62);
+        let guide = Guide { angle: 45.0, ..Guide::new(false, 100.0) };
+        let mapped = guide.mapped(craft_geom::Affine::new([m, m, 0.0, 1.0, 0.0, 0.0])).unwrap();
+        // The point (0, 141.42) of the guide stays where it is.
+        assert!(mapped.offset(Point::new(0.0, 100.0 * std::f64::consts::SQRT_2)).abs() < 1e-9, "{mapped:?}");
+        // One axis stretched near the largest number: (1e-308, 0) maps to (1, 0).
+        let far = Guide::new(true, 1e-308).mapped(craft_geom::Affine::new([1e308, 0.0, 0.1, 0.1, 0.0, 0.0])).unwrap();
+        assert!(far.offset(Point::new(1.0, 0.0)).abs() < 1e-9, "{far:?}");
+        // The other way round, and moved: the same line as its points give.
+        let xf = craft_geom::Affine::new([0.0, 2.0, 3.0, 0.5, 7.0, -4.0]);
+        for angle in [45.0, -30.0, 100.0] {
+            let guide = Guide { angle, ..Guide::new(false, 100.0) };
+            let mapped = guide.mapped(xf).unwrap();
+            for t in [-50.0, 80.0] {
+                assert!(mapped.offset(xf * guide.point_at(t)).abs() < 1e-9, "{angle}: {mapped:?}");
+            }
+        }
     }
 }

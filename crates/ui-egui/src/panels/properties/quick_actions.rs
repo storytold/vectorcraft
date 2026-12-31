@@ -21,7 +21,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::{ColorMode, NodeKind};
 use vectorcraft_engine::cmd::{selected_root_ids, selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
-use vectorcraft_tools::builder::{has_live_paint_outline, is_live_paint, live_paint_takes};
+use vectorcraft_tools::builder::{is_live_paint, live_paint_takes};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
 use crate::VectorcraftApp;
@@ -143,14 +143,14 @@ fn added(app: &VectorcraftApp, id: &str, lang: crate::i18n::Lang) -> Option<Show
 fn tool_shown(id: &str, lang: crate::i18n::Lang) -> Option<Shown> {
     let tool = vectorcraft_tools::catalog::tool_info(id.strip_prefix(TOOL)?)?;
     let run = CommandRef::with_params("tool.select", json!({ "tool": tool.id }));
-    Some(Shown { id: format!("{TOOL}{}", tool.id), label: crate::i18n::tr(lang, tool.label).to_string(), run, enabled: true })
+    Some(Shown { id: format!("{TOOL}{}", tool.id), label: crate::i18n::tool_name(lang, tool).into_owned(), run, enabled: true })
 }
 
 /// The tools the Tools submenu of Add to Quick Actions lists, under the headings of the Add Tool… menu of a toolbar
 /// made with New Toolbar ([`crate::edit_toolbar::sections`]), each with whether
 /// Add to Quick Actions can add it: not while the Quick Actions show it or the kind holds [`MAX_ACTIONS`].
-fn tool_rows(app: &VectorcraftApp, shown: &[Shown]) -> Vec<(&'static str, Vec<(Shown, Offer)>)> {
-    let full = kind(app).and_then(|kind| app.ui.quick_actions.get(kind)).is_some_and(|list| list.len() >= MAX_ACTIONS);
+fn tool_rows(app: &mut VectorcraftApp, shown: &[Shown]) -> Vec<(&'static str, Vec<(Shown, Offer)>)> {
+    let full = is_full(app);
     let lang = crate::i18n::current();
     crate::edit_toolbar::sections()
         .iter()
@@ -248,6 +248,9 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
     ("livePaint.expand", Without::Fails, has_live_paint),
     ("text.setStyle", Without::Fails, |app| has_selected_roots(app) && has_selected_text(app)),
     ("type.smartPunctuation", Without::Runs, has_selected_text),
+    ("type.bold", Without::Runs, has_text_style),
+    ("type.italic", Without::Runs, has_text_style),
+    ("type.highlightFontSize", Without::Runs, has_text_style),
     ("text.insertInline", Without::Fails, |app| {
         crate::panels::character::text_editing(app).is_some()
             && app.session.active().is_some_and(|st| vectorcraft_engine::cmd::current_symbol(&st.doc).is_some())
@@ -315,11 +318,12 @@ fn has_trace_target(app: &VectorcraftApp) -> bool {
 /// Whether Live Paint › Make takes every selected object and has something to make: one Live Paint group selected alone
 /// is made already.
 fn can_make_live_paint(app: &VectorcraftApp) -> bool {
+    let roots = selected_root_ids(&app.session);
     app.session.active().is_some_and(|st| {
-        let nodes: Vec<_> = selected_root_ids(&app.session).into_iter().filter_map(|id| st.doc.node(id)).collect();
+        let nodes: Vec<_> = roots.iter().filter_map(|id| st.doc.node(*id)).collect();
         let made_already = matches!(nodes.as_slice(), [only] if is_live_paint(only));
-        !made_already && nodes.iter().all(|n| live_paint_takes(n)) && nodes.into_iter().any(has_live_paint_outline)
-    })
+        !made_already && nodes.into_iter().all(live_paint_takes)
+    }) && super::shows_live_paint_outline(app, &roots)
 }
 
 /// Whether Live Paint › Release and Expand find a Live Paint group: one inside another selected object does not count.
@@ -352,6 +356,11 @@ fn has_selected_text(app: &VectorcraftApp) -> bool {
     crate::panels::character::first_selected_text(app).is_some()
 }
 
+/// Whether type is selected or edited: with none, Bold, Italic and Other… (Size) set new type.
+fn has_text_style(app: &VectorcraftApp) -> bool {
+    crate::panels::character::text_style(app).is_some()
+}
+
 /// Whether Add to Quick Actions can add a command of the More Quick Actions menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Offer {
@@ -382,7 +391,7 @@ pub(crate) enum MoreRow {
 /// Image Trace button runs counts as shown while the section shows that button.
 pub(crate) fn more_rows(app: &mut VectorcraftApp, shown: &[Shown]) -> Vec<MoreRow> {
     let has_type = has_selected_text(app);
-    let full = kind(app).and_then(|kind| app.ui.quick_actions.get(kind)).is_some_and(|list| list.len() >= MAX_ACTIONS);
+    let full = is_full(app);
     let addable = if full { Offer::Full } else { Offer::Addable };
     let mut seen = HashSet::new();
     let mut not_offered = HashSet::new();
@@ -578,13 +587,13 @@ fn action_icon(id: &str, tools: crate::icons::ToolIcons) -> Option<&'static str>
     }
     let icon = match id {
         "object.clippingMask.make" | "object.maskImage" => "dc-clipping-mask",
-        "object.isolate" => "frame",
+        "object.isolate" => "dc-isolate",
         "object.expandShape" => "dc-expand-shape",
         "livePaint.merge" => "dc-live-paint-merge",
         "ui.blendOptions" => "dc-blend",
         "object.repeat.options" => "dc-repeater",
         "ui.recolorDialog" => "dc-recolor-artwork",
-        "ui.retype" => "text-cursor-input",
+        "ui.retype" => "dc-retype",
         "ui.findAndReplace" => "search",
         "type.createOutlines" => "dc-outline-stroke",
         crate::panels::concept_vector::OPEN => "dc-concept-to-vector",
@@ -597,7 +606,14 @@ fn action_icon(id: &str, tools: crate::icons::ToolIcons) -> Option<&'static str>
 /// One Quick Actions button, the `place.0`th of `place.1`, with its context menu: Move Left, Move Right and Remove
 /// from Quick Actions. Unite is the Pathfinder panel's Shape Mode, which the caller runs: it returns whether Alt was
 /// held when Unite was clicked, and `None` for any other button or no click.
-pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool, tools: crate::icons::ToolIcons) -> Option<bool> {
+pub(super) fn button(
+    ui: &mut Ui,
+    action: &Shown,
+    unite_tip: Option<&str>,
+    place: (usize, usize),
+    rtl: bool,
+    tools: crate::icons::ToolIcons,
+) -> Option<bool> {
     let mut response = None;
     let mut unite = None;
     // A menu owned by a dimmed button takes no clicks, so the row around the button owns the menu and a right click
@@ -608,6 +624,10 @@ pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bo
                 if action.id == UNITE { Button::new(action.label.clone()) } else { Button::command(action.run.clone()).label(action.label.clone()) };
             let button = match action_icon(&action.id, tools) {
                 Some(icon) => button.icon(IconId::new(icon)),
+                None => button,
+            };
+            let button = match unite_tip.filter(|_| action.id == UNITE) {
+                Some(tip) => button.tooltip(tip.to_owned()),
                 None => button,
             };
             let out = button.enabled(action.enabled).show(ui);
@@ -627,6 +647,13 @@ pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bo
 
 /// The Unite Quick Action's command.
 pub(super) const UNITE: &str = "object.pathfinder.unite";
+
+/// The shortcut tooltip of the Unite Quick Action, when shown.
+pub(super) fn unite_tip(app: &VectorcraftApp, ctx: &egui::Context, actions: &[Shown]) -> Option<String> {
+    let unite = actions.iter().find(|action| action.enabled && action.id == UNITE)?;
+    let members = !vectorcraft_engine::cmd::selected_member_modes(&app.session).is_empty();
+    super::super::pathfinder::shape_mode_shortcut_tip(app, UNITE, &unite.label, members, ctx.input(|i| i.modifiers.alt))
+}
 
 /// Move Left, Move Right and Remove from Quick Actions for the Quick Action `action`, the `place.0`th of `place.1`.
 fn edit_items(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) {
@@ -656,11 +683,14 @@ pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]
     let mut unite = None;
     Menu::new(tl!("More Quick Actions")).opened_by(&opener, Trigger::Click).show(ui, |ui, _| {
         let rows = more_rows(app, shown);
-        more_menu_rows(ui, &rows, false, &mut unite);
+        let members = !vectorcraft_engine::cmd::selected_member_modes(&app.session).is_empty();
+        let alt = ui.input(|i| i.modifiers.alt);
+        let shortcuts = super::super::pathfinder::shape_mode_shortcuts(app, UNITE, members, alt);
+        more_menu_rows(ui, &rows, false, shortcuts.first().copied(), &mut unite);
         Divider::horizontal().show(ui);
         let tools = tool_rows(app, shown);
         Menu::submenu_row(ui, tl!("Add to Quick Actions"), |ui, _| {
-            more_menu_rows(ui, &rows, true, &mut unite);
+            more_menu_rows(ui, &rows, true, None, &mut unite);
             Divider::horizontal().show(ui);
             Menu::submenu_row(ui, tl!("Tools"), |ui, _| {
                 for (heading, rows) in &tools {
@@ -686,18 +716,23 @@ pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]
 /// Draws `rows` of the More Quick Actions menu: a click on a command runs it, or with `adding` adds it to the Quick
 /// Actions. A click on Unite sets `unite` to whether Alt was held at the click ([`activation_alt`]), for the caller to
 /// run.
-fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool, unite: &mut Option<bool>) {
+fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool, unite_shortcut: Option<craft::keymap::Chord>, unite: &mut Option<bool>) {
     for row in rows {
         match row {
             MoreRow::Menu(title, inner) => {
-                Menu::submenu_row(ui, title.clone(), |ui, _| more_menu_rows(ui, inner, adding, unite));
+                Menu::submenu_row(ui, title.clone(), |ui, _| more_menu_rows(ui, inner, adding, unite_shortcut, unite));
             }
             MoreRow::Item(entry, offer) if adding => {
                 let add = CommandRef::with_params(ADD, json!({ "command": entry.id }));
                 MenuItem::command(add).label(entry.label.clone()).enabled(*offer == Offer::Addable).show(ui);
             }
             MoreRow::Item(entry, _) if entry.id == UNITE => {
-                let out = MenuItem::new(entry.label.clone()).show(ui);
+                let item = MenuItem::new(entry.label.clone());
+                let item = match unite_shortcut {
+                    Some(chord) => item.shortcut(chord.display(crate::keymap::platform())),
+                    None => item,
+                };
+                let out = item.show(ui);
                 if out.ran {
                     *unite = Some(activation_alt(ui, &out.response));
                 }
@@ -792,6 +827,25 @@ fn arranged(app: &mut VectorcraftApp, kind: &str) -> Vec<String> {
     }
 }
 
+/// `list` without the commands that are gone, such as one of a removed plug-in. A default Quick Action that the
+/// selection does not offer stays.
+fn available(app: &mut VectorcraftApp, mut list: Vec<String>) -> Vec<String> {
+    let defaults = super::default_actions(app);
+    let lang = crate::i18n::current();
+    list.retain(|kept| {
+        let kept = button_id(kept);
+        defaults.iter().any(|(action, _)| action.command == kept) || added(app, &kept, lang).is_some()
+    });
+    list
+}
+
+/// Whether the Quick Actions of the selection's kind hold [`MAX_ACTIONS`] commands. The commands that are gone do not
+/// count, as adding a command to a full list drops them.
+fn is_full(app: &mut VectorcraftApp) -> bool {
+    let list = kind(app).and_then(|kind| app.ui.quick_actions.get(kind)).filter(|list| list.len() >= MAX_ACTIONS).cloned();
+    list.is_some_and(|list| available(app, list).len() >= MAX_ACTIONS)
+}
+
 /// Keeps `list` for `kind`: a list that equals the default one is not kept, so the kind shows the default Quick
 /// Actions again. Returns the result of the `ui.quickActions.*` command that changed it.
 fn keep(app: &mut VectorcraftApp, kind: &'static str, list: Vec<String>) -> Value {
@@ -838,6 +892,9 @@ fn add(app: &mut VectorcraftApp, id: &str) -> Result<Value, String> {
         return Err(format!("the Image Trace button already runs `{id}`"));
     }
     let mut list = arranged(app, kind);
+    if list.len() >= MAX_ACTIONS {
+        list = available(app, list);
+    }
     if list.len() >= MAX_ACTIONS {
         return Err(format!("the Quick Actions hold at most {MAX_ACTIONS} commands"));
     }
@@ -915,16 +972,18 @@ fn list(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// Reads the saved Quick Actions: for each kind of [`KINDS`], its commands as text, each once, at most
 /// [`MAX_ACTIONS`]. A kind, a list or a command that does not read is left out, so the rest of the preferences still
 /// read. A list whose entries all fail to read is left out too, so its kind shows the default Quick Actions. An empty
-/// list is kept: the user removed every button of its kind.
+/// list is kept: the user removed every button of its kind. The snapping presets' read-only Custom row, which could be
+/// added before, is dropped, and a list that held only that row stays as an empty one.
 pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Vec<String>>, D::Error> {
     let v = <Value as serde::Deserialize>::deserialize(d)?;
     let mut out = BTreeMap::new();
     for (kind, list) in v.as_object().into_iter().flatten() {
         let (Some(kind), Some(list)) = (KINDS.into_iter().find(|k| k == kind), list.as_array()) else { continue };
         let mut seen = HashSet::new();
-        let ids: Vec<String> =
+        let mut ids: Vec<String> =
             list.iter().filter_map(Value::as_str).filter(|id| !id.is_empty() && seen.insert(*id)).take(MAX_ACTIONS).map(str::to_string).collect();
         if list.is_empty() || !ids.is_empty() {
+            ids.retain(|id| !items::names_custom_preset(id));
             out.insert(kind.to_string(), ids);
         }
     }

@@ -34,8 +34,11 @@ use vectorcraft_engine::doc::Document;
 use super::cleanup::Positional;
 use crate::VectorcraftApp;
 use crate::edits::{EditPath, apply_edits};
+use crate::field_grid::controls_line;
 use crate::menus::{Sep, c, cp};
+use crate::panels::color::indicator_paint;
 use crate::panels::empty_state;
+use crate::panels::transform::selection_target;
 
 /// The panel's id (`window.panel {panel: "foldLines"}`).
 pub const ID: &str = "foldLines";
@@ -204,12 +207,15 @@ fn select_issue(app: &mut VectorcraftApp, checked: &Checked, n: usize) {
 /// clicking an issue, or Enter on it, selects its objects.
 fn show_check(app: &mut VectorcraftApp, ui: &mut Ui) {
     Divider::horizontal().show(ui);
-    if Button::new(tl!("Check").to_string()).show(ui).clicked() {
+    let (mut check, mut preview) = (false, false);
+    controls_line(ui, "fold-buttons", |ui| {
+        check |= Button::new(tl!("Check").to_string()).show(ui).clicked();
+        preview |= Button::new(tl!("Fold Preview").to_string()).show(ui).clicked();
+    });
+    if check {
         run_check(app, json!({}));
     }
-    if Button::new(tl!("Fold Preview").to_string()).show(ui).clicked()
-        && let Err(e) = app.run(PREVIEW, json!({}))
-    {
+    if preview && let Err(e) = app.run(PREVIEW, json!({})) {
         app.status(e);
     }
     let Some(checked) = last_check(app) else {
@@ -266,6 +272,8 @@ struct Rows {
     selection: bool,
     /// How many lines that fold (Crease, Partial Cut, Perforation) Set Fold Angle can change.
     fold_lines: u64,
+    /// How many of those lines keep an angle set on them.
+    settable: usize,
     /// The angle they all fold at (`None`: they differ, or there are none).
     angle: Option<f64>,
     /// How many of them hold a stored angle, readable or not: what Reset takes away.
@@ -280,6 +288,9 @@ fn read_rows(app: &mut VectorcraftApp) -> Rows {
         return app.addon_panels.fold.rows.clone();
     }
     let answer = app.session.execute("addon.packaging.roles", &json!({})).unwrap_or(Value::Null);
+    let selection = answer["scope"] == "selection";
+    let fold_lines = answer["foldLines"].as_u64().unwrap_or(0);
+    let settable = if selection && fold_lines > 0 { vectorcraft_engine::cmd::selection_fold_angles(&app.session).settable } else { 0 };
     let d = app.session.active().map(|st| st.doc.clone());
     let row = |r: &Value| {
         let swatch = r["swatch"].as_str()?.to_string();
@@ -289,8 +300,9 @@ fn read_rows(app: &mut VectorcraftApp) -> Rows {
     let kept = Rows {
         key: Some(key),
         rows: answer["roles"].as_array().into_iter().flatten().filter_map(row).collect(),
-        selection: answer["scope"] == "selection",
-        fold_lines: answer["foldLines"].as_u64().unwrap_or(0),
+        selection,
+        fold_lines,
+        settable,
         angle: answer["foldAngle"].as_f64(),
         stored_angles: answer["storedAngles"].as_u64().unwrap_or(0),
     };
@@ -312,10 +324,10 @@ fn rows(app: &mut VectorcraftApp) -> Vec<Row> {
 pub(crate) fn dialog_fields(app: &VectorcraftApp) -> Result<serde_json::Map<String, Value>, String> {
     let command = vectorcraft_engine::find_command(SET_FOLD_ANGLE).ok_or_else(|| format!("unknown command {SET_FOLD_ANGLE}"))?;
     (command.enabled)(&app.session)?;
-    let angle = vectorcraft_engine::cmd::selection_fold_angles(&app.session).angle.unwrap_or(90.0);
-    let ids: Vec<u64> = vectorcraft_engine::cmd::selection_fold_lines(&app.session).iter().map(|id| id.0).collect();
+    let (lines, angle) = vectorcraft_engine::cmd::selection_fold_lines(&app.session)?;
+    let ids: Vec<u64> = lines.iter().map(|id| id.0).collect();
     let doc = app.session.active().map(|st| st.uid);
-    match json!({ "angle": angle, "__params": { "ids": ids }, "__doc": doc }) {
+    match json!({ "angle": angle.unwrap_or(90.0), "__params": { "ids": ids }, "__doc": doc }) {
         Value::Object(fields) => Ok(fields),
         _ => Err("no fields".into()),
     }
@@ -329,20 +341,23 @@ pub(crate) fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// The Fold Angle row, while the selection holds lines that fold and can be changed: the angle
 /// they all fold at (empty when they differ), which sets theirs as it is typed, as one undo step
-/// that a cancel takes back, and Reset, which takes away the angles of their own.
+/// that Escape takes back, and Reset, which takes away the angles of their own. When the selection
+/// changes, the field drops an unfinished value, and the lines keep what typing has already set.
 fn show_angle(app: &mut VectorcraftApp, ui: &mut Ui, kept: &Rows) {
     if !kept.selection || kept.fold_lines == 0 {
         return;
     }
+    let target = selection_target(app);
     let mut edit = None;
     let mut reset = false;
     let _ = Line::new().fill_width().show(ui, |ui, _| {
         Field::new(tl!("Fold Angle")).show(ui, |ui, _| {
             let field = NumberField::new(tl!("Fold Angle"), Bind::given(kept.angle))
+                .enabled(kept.settable > 0)
                 .unit_kind(UnitKind::Degrees)
                 .range(FOLD_ANGLES)
                 .max_decimals(angle_places(kept.angle));
-            edit = Some(field.id_salt("fold-angle").show(ui).edit);
+            edit = Some(field.id_salt("fold-angle").edit_target(target).show(ui).edit);
         });
         reset = clicked(&Button::new(tl!("Reset")).enabled(kept.stored_angles > 0).show(ui));
     });
@@ -382,6 +397,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let rows = &kept.rows;
     let source = Positional { rows, label: |row| role_label(&row.0) };
     // The four roles: the list is as tall as its rows, so the Fold Angle row, Check and Fold Preview show under them.
+    // Each thumbnail shows its swatch as the document's other paint previews do ([`indicator_paint`]).
     let out = List::<usize>::new(tl!("Fold line roles").to_string())
         .natural_height(true)
         .select(SelectMode::None)
@@ -389,7 +405,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .enabled(selected)
         .show_items(ui, &source, &mut |key, icx| match rows.get(*key) {
             Some((role, swatch, paint, count)) => {
-                let paint = paint.clone().unwrap_or(vectorcraft_color::Paint::None);
+                let paint = paint.as_ref().map_or(vectorcraft_color::Paint::None, |paint| indicator_paint(app, paint));
                 let name = swatch.clone();
                 icx.tip(move |ui| {
                     Text::new(name).show(ui);

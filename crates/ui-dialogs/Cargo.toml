@@ -1,0 +1,56 @@
+[package]
+name = "vectorcraft-ui-dialogs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Dialogs of VectorCraft's egui frontend that reach the app through a trait, so they build apart from vectorcraft-ui-egui"
+
+[lints]
+workspace = true
+
+[features]
+# The counters and readers that the interface's tests use. Only dev-dependencies turn it on: this crate's,
+# and through vectorcraft-ui-egui's own `testing` (enforced by `cargo xtask layers`). No shipped app has it.
+testing = []
+
+[dependencies]
+craft = { workspace = true, features = ["ui", "automation", "color-ui", "draw", "imaging", "keymap", "layers", "menu", "platform", "text"] }
+craft-geom = { workspace = true }
+craft-pathops = { workspace = true }
+vectorcraft-brush = { workspace = true }
+vectorcraft-cad = { workspace = true }
+vectorcraft-color = { workspace = true }
+vectorcraft-doc = { workspace = true }
+vectorcraft-effects = { workspace = true }
+vectorcraft-engine = { workspace = true }
+vectorcraft-pdf = { workspace = true }
+vectorcraft-plugins = { workspace = true }
+vectorcraft-render = { workspace = true }
+vectorcraft-svg = { workspace = true }
+vectorcraft-text = { workspace = true }
+vectorcraft-three-d = { workspace = true }
+vectorcraft-tools = { workspace = true }
+egui = { workspace = true, features = ["bytemuck"] }
+# With egui's `bytemuck`: hands rendered rasters to egui images in their own buffers (`canvas::raster::color_image_owned`).
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# The same features as in a build of the whole workspace's tests (`cargo xtask shards`).
+vectorcraft-ui-dialogs = { path = ".", features = ["testing"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The local date in a settings file's suggested name (`io::dated_settings_filename`).
+chrono = { workspace = true, features = ["clock"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The same date in the browser, from the page's clock.
+web-time = "1"
+
+# The current user's id (`geteuid`): the previews' temporary folder is used only when that user owns it
+# (src/preview_folders.rs).
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["std", "process"] }

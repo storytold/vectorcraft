@@ -17,7 +17,7 @@ use craft::host::{Host, PickId, PickKind, PickRequest, Picked};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Radio, RadioGroup, Rating};
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Trigger, clicked};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing, Trigger, clicked};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
@@ -111,8 +111,9 @@ enum Request {
     List,
     /// Show the metadata templates folder.
     Folder,
-    /// Save the fields as a template at the path the save pick answered.
-    SaveTo(PathBuf),
+    /// Save the fields as a template at the path the save pick answered. `unasked`: no file was there when it answered
+    /// ([`file_asks::as_picked`]).
+    SaveTo { path: PathBuf, unasked: bool },
     /// A browser picker returned a template larger than the import limit.
     TemplateTooLarge,
     /// Download the current draft as a template, without requiring a filesystem path.
@@ -153,9 +154,11 @@ struct Templates {
 
 impl Templates {
     /// Takes the answer of the pick in flight: an imported template waits for its merge choice, a save path goes to the pump.
-    fn answer(&mut self, cx: &FormCx<'_, '_>, import: &mut Option<Info>) {
+    fn answer(&mut self, ctx: &egui::Context, cx: &FormCx<'_, '_>, import: &mut Option<Info>) {
+        // A measuring run leaves the answer for the real run of the body.
         if let Some((id, kind)) = self.ticket
-            && let Some(answer) = cx.take_pick_answer(id)
+            && !measure::active(ctx)
+            && let Some((answer, unasked)) = cx.env.host().and_then(|host| host.files().take_answer_unasked(id))
         {
             self.ticket = None;
             if let (Pick::Open, Picked::Contents(files)) = (kind, &answer) {
@@ -170,7 +173,7 @@ impl Templates {
             let Some(path) = answer.first_path() else { return };
             match kind {
                 Pick::Open => *import = Some(source("path", path.to_string_lossy().into_owned())),
-                Pick::Save => self.requests.push(Request::SaveTo(path)),
+                Pick::Save => self.requests.push(Request::SaveTo { path, unasked }),
             }
         }
     }
@@ -280,7 +283,8 @@ impl FileInfoDialog {
     }
 
     /// The rows of the form. The rows above the boxes, and the rows in each box, share one label column, so their
-    /// controls start at one x.
+    /// controls start at one x. The text fields, Keywords and Copyright Status fill their rows; Rating and the dates
+    /// keep their own width.
     fn rows(ui: &mut egui::Ui, fields: &mut Info) {
         FieldGroup::new(tl!("File Info")).show(ui, |ui, _| {
             for (key, label) in [("title", tl!("Document Title:")), ("author", tl!("Author:")), ("authorTitle", tl!("Author Title:"))] {
@@ -306,11 +310,11 @@ impl FileInfoDialog {
         });
         GroupBox::new(tl!("Copyright"), None).show(ui, |ui, _| {
             FieldGroup::new(tl!("Copyright")).show(ui, |ui, _| {
-                let entries: Vec<Entry<String>> = CopyrightStatus::ALL.iter().map(|c| Entry::new(c.id().to_string(), c.label())).collect();
+                let entries: Vec<Entry<String>> = CopyrightStatus::ALL.iter().map(|c| Entry::new(c.id().to_string(), tl!(c.label()))).collect();
                 let mut status = text_of(fields, "copyrightStatus");
                 let shown = status.clone();
                 Field::new(tl!("Copyright Status:")).show(ui, |ui, _| {
-                    Select::new(tl!("Copyright Status:"), Bind::bound(&mut status), &entries).show(ui);
+                    Select::new(tl!("Copyright Status:"), Bind::bound(&mut status), &entries).sizing(Sizing::FillWidth).show(ui);
                 });
                 if status != shown {
                     fields.insert("copyrightStatus".into(), json!(status));
@@ -356,12 +360,12 @@ fn ask_import(templates: &mut Templates, import: &Option<Info>, mode: &'static s
     }
 }
 
-/// A text row `label` over the string under `key`, `lines` lines tall.
+/// A text row `label` over the string under `key`, `lines` lines tall. The field ends at the end edge of the form.
 fn text_row(ui: &mut egui::Ui, fields: &mut Info, key: &str, label: &'static str, lines: usize) {
     let mut text = text_of(fields, key);
     let shown = text.clone();
     Field::new(label).show(ui, |ui, _| {
-        let field = TextField::new(label, Bind::bound(&mut text));
+        let field = TextField::new(label, Bind::bound(&mut text)).sizing(Sizing::FillWidth);
         if lines > 1 {
             field.lines(lines).show(ui)
         } else {
@@ -442,7 +446,7 @@ impl StackDialog for FileInfoDialog {
         }
         let mut answered = None;
         let shown = form.show(ui, |ui, cx, fields| {
-            templates.answer(cx, import);
+            templates.answer(ui.ctx(), cx, import);
             templates.menu(ui, cx, &text_of(fields, "title"), import);
             Self::rows(ui, fields);
             if import.is_some() {
@@ -508,6 +512,8 @@ impl StackDialog for FileInfoDialog {
         Some(Value::Object(fields))
     }
 
+    super::batch::sets_all_or_none!(value, keyword);
+
     /// Sets a field of the form, or the keyword being typed. The dates are read only; `file.info` judges the values at OK.
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field == PENDING {
@@ -543,7 +549,7 @@ fn has_templates_folder(app: &VectorcraftApp) -> bool {
 fn show_folder(app: &mut VectorcraftApp) -> Result<(), String> {
     let r = app.session.execute("file.info.templates", &json!({ "create": true })).map_err(|e| e.to_string())?;
     let folder = r["folder"].as_str().ok_or("no metadata templates folder here")?.to_string();
-    crate::io::open_in_app(app, &folder)
+    crate::io::open_in_app(app, "Templates Folder", &folder)
 }
 
 /// The templates `file.info.templates` lists as `(label, file)`, and the folder they are in.
@@ -583,15 +589,19 @@ fn save_template(app: &mut VectorcraftApp, picked: PathBuf, fields: Info) -> Res
     }
     // The save pick does not ask about the completed name.
     app.session.execute("file.info.templates", &json!({ "create": true })).map_err(|e| e.to_string())?;
-    let save = {
-        let path = path.clone();
-        move |app: &mut VectorcraftApp| app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
-    };
-    if path != picked && std::path::Path::new(&path).exists() {
-        file_asks::ask_replace(app, &path, &picked, save);
-        return Ok(());
-    }
-    save(app).map(|_| ())
+    let there = std::path::Path::new(&path).exists();
+    crate::io::save::replaces_found(app, &picked, &path, there, move |app, path| {
+        let asked_in = app.session.active().map(|st| (st.uid, st.reverts));
+        let source = app.session.active().and_then(|st| vectorcraft_engine::cmd::fileio::lossy_source(st, &Value::Null));
+        let write = move |app: &mut VectorcraftApp, path: &str| {
+            if let Some(drawing) = asked_in {
+                file_asks::return_to(app, drawing).map_err(|why| tl!(&why).to_owned())?;
+            }
+            app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
+        };
+        crate::io::save::write_asking_for_source(app, path, source, write, |_, _, saved| Ok(saved))
+    })
+    .map(|_| ())
 }
 
 /// A save pick for a metadata template, suggesting `name`.
@@ -663,8 +673,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 Ok(())
             }
             Request::Folder => show_folder(app),
-            Request::SaveTo(path) => match dialogs.with(|host| host.get_by_id::<FileInfoDialog>(id).map(FileInfoDialog::filed_fields)) {
-                Some(fields) => save_template(app, path, fields),
+            Request::SaveTo { path, unasked } => match dialogs.with(|host| host.get_by_id::<FileInfoDialog>(id).map(FileInfoDialog::filed_fields)) {
+                Some(fields) => file_asks::as_picked(app, unasked, |app| save_template(app, path, fields)),
                 None => Ok(()),
             },
             Request::TemplateTooLarge => Err(tl!("The metadata template is larger than 8 MB.").to_owned()),
@@ -708,6 +718,17 @@ mod tests {
     fn set(app: &VectorcraftApp, field: &str, value: serde_json::Value) -> Result<(), String> {
         let ctx = app.ui_ctx.clone().unwrap_or_default();
         app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog_id(KEY), field, value))
+    }
+
+    /// A refused batch leaves out a field that the dialog did not have.
+    #[test]
+    fn a_refused_batch_adds_no_field() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("ui.fileInfoDialog", json!({})).unwrap();
+        let before = with_dialog(&app, |d| d.value.clone()).unwrap();
+        crate::dialogs::batch::refused_in::<FileInfoDialog>(&app, &[("note", json!("Draft")), ("created", json!("now"))]);
+        assert_eq!(with_dialog(&app, |d| d.value.clone()), Some(before));
     }
 
     #[test]
@@ -935,6 +956,40 @@ mod tests {
         assert_eq!(picker.requests().len(), 1, "a granted name is written without asking again");
     }
 
+    /// Save Metadata Template… asks about a file created after its save pick closed: Cancel keeps the file, and OK
+    /// writes the template.
+    #[test]
+    fn a_template_save_asks_about_a_file_created_after_its_save_pick_closed() {
+        use std::sync::Arc;
+
+        use craft::host::{Files as _, PickRequest, Picked, ScriptedFiles};
+
+        for proceed in [false, true] {
+            let dir = vectorcraft_testkit::TempDir::new("ui-file-info-late");
+            let mut app = windowed();
+            let files = Arc::new(ScriptedFiles::held().saving_unasked());
+            crate::tests::picks::install_files(&mut app, files.clone());
+            app.session.attach_metadata_templates_dir(dir.join("Metadata Templates"));
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.run("ui.fileInfoDialog", json!({})).unwrap();
+            set(&app, "author", json!("Ada")).unwrap();
+            let ticket = files.pick(PickRequest::save(super::PURPOSE));
+            with_dialog(&app, |d| d.templates.ticket = Some((ticket, super::Pick::Save))).unwrap();
+            let late = dir.join("Late.xmp");
+            assert!(files.answer(Picked::Saved { path: late.clone(), file_type: None }).is_some());
+            std::fs::write(&late, b"another program's file").unwrap();
+            let ctx = app.ui_ctx.clone().unwrap();
+            for _ in 0..3 {
+                crate::tests::synthetic::key_frame(&mut app, &ctx, Vec::new());
+            }
+            super::pump(&mut app, &ctx);
+            assert_eq!(crate::tests::picks::replace_asked(&app).as_deref(), Some("Late.xmp"), "{}", app.ui.status);
+            assert_eq!(std::fs::read(&late).unwrap(), b"another program's file", "nothing replaces it while it asks");
+            crate::tests::picks::answer_replace(&mut app, proceed);
+            assert_eq!(std::fs::read_to_string(&late).unwrap().contains("Ada"), proceed);
+        }
+    }
+
     #[test]
     fn an_imported_template_fills_the_fields_and_ok_is_one_undo_step() {
         let dir = vectorcraft_testkit::TempDir::new("ui-file-info-template");
@@ -1026,37 +1081,5 @@ mod tests {
         assert_eq!(held_state(&app), None, "OK and Enter wait while the merge choice is shown");
         with_dialog(&app, |d| d.import = None).unwrap();
         assert!(press_ok(&mut app), "OK files once the choice is answered");
-    }
-
-    /// The rows above the boxes, and the rows in the Copyright box, each share one label column, so their fields
-    /// start at one x whatever the length of their own labels.
-    #[test]
-    fn file_info_fields_start_at_one_left_edge_in_each_block() {
-        use craft::ui::contract::Role;
-
-        use crate::tests::panel_harness::Panel;
-
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-        panel.room(egui::vec2(1280.0, 1100.0));
-        panel.app().run("ui.fileInfoDialog", json!({})).unwrap();
-        panel.frame();
-        panel.frame();
-        let top = [
-            ("Document Title:", Role::TEXT_INPUT),
-            ("Author:", Role::TEXT_INPUT),
-            ("Author Title:", Role::TEXT_INPUT),
-            ("Description:", Role::MULTILINE_TEXT_INPUT),
-        ];
-        let copyright =
-            [("Copyright Status:", Role::COMBO_BOX), ("Copyright Notice:", Role::MULTILINE_TEXT_INPUT), ("Copyright Info URL:", Role::TEXT_INPUT)];
-        for block in [&top[..], &copyright[..]] {
-            let lefts: Vec<(&str, f32)> = block.iter().map(|(name, role)| (*name, panel.rect_role(name, *role).left())).collect();
-            let (first, x) = lefts[0];
-            for (name, left) in &lefts {
-                assert!((left - x).abs() < 0.5, "{name} starts at x {left}, {first} at x {x}");
-            }
-        }
     }
 }

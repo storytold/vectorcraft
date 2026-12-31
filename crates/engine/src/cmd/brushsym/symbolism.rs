@@ -2,7 +2,7 @@
 //! Tools Options, what an instance shows of the values the tools change ([`Look`]), the mean of
 //! those values under the brush ([`mean`]), and `symbol.setDensity`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::symbols::{instance_center, is_symbol_set, stored_natural_size};
 use super::{
@@ -97,7 +97,7 @@ fn set_density_of(d: &Document, set: NodeId) -> Option<f64> {
 
 /// Record `density` as the Symbol Set Density of `sets`, and drop the records of ids that are no
 /// longer symbol sets.
-pub(super) fn record_set_density(d: &mut Document, sets: &[NodeId], density: f64) {
+pub(crate) fn record_set_density(d: &mut Document, sets: &[NodeId], density: f64) {
     let mut map = match d.unknown.get(SET_DENSITY_KEY) {
         Some(Value::Object(m)) => m.clone(),
         _ => serde_json::Map::new(),
@@ -361,12 +361,8 @@ pub(super) fn symbol_set_density(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other(format!("no object {}", missing.0)));
     }
     let editable = d.editable();
-    let mut sets: Vec<NodeId> = vec![];
-    for id in ids {
-        if d.node(id).is_some_and(is_symbol_set) && editable(id) && !sets.contains(&id) {
-            sets.push(id);
-        }
-    }
+    let mut seen = HashSet::new();
+    let sets: Vec<NodeId> = ids.into_iter().filter(|id| d.node(*id).is_some_and(is_symbol_set) && editable(*id) && seen.insert(*id)).collect();
     if sets.is_empty() {
         return Err(EngineError::Other("no symbol set selected".into()));
     }

@@ -24,6 +24,9 @@ use crate::{Result, Session};
 /// The most numbers (`-2`, `-3`…) tried after a timestamped name that is taken.
 const MAX_NUMBER: u32 = 999;
 
+/// The error of [`save_numbered`] for a document saved, not copied, when no name is left.
+const RESULT_NAMES_TAKEN: &str = "every numbered name for the result is taken";
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -31,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save a Timestamped Copy",
             ["Object", "Plug-ins", "Document Tools"],
             None,
-            "{folder? (default: the document's own folder; needed for a document never saved), format?: vectorcraft|pdf|svg|svgz|ai|eps (default: the document's own, else vectorcraft), time?: Unix seconds (default: now)} write a copy of the document named <name>_YYYY-MM-DD_HH-MM.<ext> (the date and time in UTC; -2, -3… added when that name is taken) as File › Save a Copy writes it: the document keeps its path, title and modified state, and no undo step is made. Off where there is no clock (the web) → {path, format, bytes, warnings}",
+            "{folder? (default: the document's own folder; needed for a document never saved), format?: vectorcraft|pdf|svg|svgz|ai|eps (default: the document's own, else vectorcraft), time?: Unix seconds (default: now)} write a copy of the document named <name>_YYYY-MM-DD_HH-MM.<ext> (the date and time in UTC; -2, -3… added when that name, or the name of an artboard file the copy writes beside it, is taken, so neither is replaced; an image that an SVG copy links to is named after its content instead) as File › Save a Copy writes it: the document keeps its path, title and modified state, and no undo step is made. Off where there is no clock (the web) → {path, format, bytes, warnings}",
             has_clock,
             save_timestamped_copy
         ),
@@ -98,26 +101,60 @@ fn has_clock(s: &Session) -> std::result::Result<(), String> {
     vectorcraft_doc::metadata::output_time().map(|_| ()).ok_or_else(|| "there is no clock here".into())
 }
 
-/// `<base>.<ext>`, then `<base>-2.<ext>`… in `folder`: the first that `taken` doesn't hold.
-fn free_name(folder: &str, base: &str, ext: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
-    (1..=MAX_NUMBER)
-        .map(|i| {
-            let name = if i == 1 { format!("{base}.{ext}") } else { format!("{base}-{i}.{ext}") };
-            std::path::Path::new(folder).join(name).to_string_lossy().into_owned()
-        })
-        .find(|path| !taken(path))
+/// Saves the active document in `mode` with `params` to `<base>.<ext>` in `folder`, or to
+/// `<base>-2.<ext>`, `<base>-3.<ext>`… when a file of the save is there by `taken`, or by the time it
+/// is written: no file is replaced ([`fileio::save_to_new_names`]) → the path and the save's reply.
+fn save_numbered(
+    s: &mut Session,
+    mode: SaveMode,
+    [folder, base, ext]: [&str; 3],
+    mut params: Value,
+    taken: &dyn Fn(&str) -> bool,
+) -> Result<(String, Value)> {
+    for i in 1..=MAX_NUMBER {
+        let name = if i == 1 { format!("{base}.{ext}") } else { format!("{base}-{i}.{ext}") };
+        let path = std::path::Path::new(folder).join(name).to_string_lossy().into_owned();
+        if taken(&path) {
+            continue;
+        }
+        params["path"] = json!(path);
+        let mut saved = None;
+        if mode == SaveMode::Copy {
+            saved = fileio::save_to_new_names(s, mode, &params, taken)?;
+        } else {
+            // Run as a command of its own: the date it stamps joins its journal entry, not the entry
+            // of the command running.
+            s.execute_with(mode.command(), &params, |s, _, p| {
+                saved = fileio::save_to_new_names(s, mode, p, taken)?;
+                Ok(saved.clone().unwrap_or_default())
+            })?;
+        }
+        if let Some(saved) = saved {
+            return Ok((path, saved));
+        }
+    }
+    Err(bad(mode.command(), if mode == SaveMode::Copy { "every numbered name for the copy is taken" } else { RESULT_NAMES_TAKEN }))
+}
+
+/// Checks whether the name is taken: by any directory entry, a link that leads nowhere included,
+/// when the path or its parent folder can be written. If neither can be written, the name counts as
+/// free without looking up the entry.
+fn is_taken(path: &str) -> bool {
+    let may_write = |path: &str| crate::file_access::check_write_unguarded(path).is_ok();
+    let at = std::path::Path::new(path);
+    (may_write(path) || at.parent().is_some_and(|folder| may_write(&folder.to_string_lossy()))) && std::fs::symlink_metadata(at).is_ok()
 }
 
 fn save_timestamped_copy(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.document.saveTimestampedCopy";
     let st = s.doc()?;
-    let format = match str_param(p, "format") {
+    let format = match crate::cmd::recorded_text(p, "format", C)? {
         Some(f) => fileio::save_format(Some(f), None),
         // A document opened from a format Save doesn't write (a picture, a drawing) copies as native.
         None => fileio::save_format(Some(st.format), None).or_else(|_| fileio::save_format(None, None)),
     }
     .map_err(|e| bad(C, e))?;
-    let folder = match str_param(p, "folder").filter(|f| !f.trim().is_empty()) {
+    let folder = match crate::cmd::recorded_text(p, "folder", C)?.filter(|f| !f.trim().is_empty()) {
         Some(f) => f.to_string(),
         None => st
             .path
@@ -132,10 +169,8 @@ fn save_timestamped_copy(s: &mut Session, p: &Value) -> Result<Value> {
     let t = clock_date(s, "time", given).ok_or_else(|| bad(C, "there is no clock here: give `time` (Unix seconds)"))?;
     let [y, mo, d, h, mi, _] = vectorcraft_doc::metadata::civil(t);
     let base = format!("{stem}_{y:04}-{mo:02}-{d:02}_{h:02}-{mi:02}");
-    // Only whether something is there: the write itself goes through the automation roots.
-    let path = free_name(&folder, &base, format.extensions[0], |p| std::path::Path::new(p).exists())
-        .ok_or_else(|| bad(C, "every numbered name for the copy is taken"))?;
-    fileio::save_document(s, SaveMode::Copy, &json!({ "path": path, "format": format.id }))
+    let (_, saved) = save_numbered(s, SaveMode::Copy, [&folder, &base, format.extensions[0]], json!({ "format": format.id }), &is_taken)?;
+    Ok(saved)
 }
 
 /// The save options of every copy, given in full so that no document's remembered options (linked
@@ -154,7 +189,8 @@ fn copy_options(format: &str) -> Value {
 
 fn export_all_open(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.document.exportAllOpen";
-    let format = fileio::save_format(Some(str_param(p, "format").unwrap_or("pdf")), None).map_err(|e| bad(C, e))?;
+    let format = crate::cmd::recorded_text(p, "format", C)?.unwrap_or("pdf");
+    let format = fileio::save_format(Some(format), None).map_err(|e| bad(C, e))?;
     let folder = str_param(p, "folder").map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| bad(C, "give `folder`"))?.to_string();
     let ext = format.extensions.first().copied().ok_or_else(|| bad(C, "the format has no file extension"))?;
     let (mut files, mut failed, mut written) = (vec![], vec![], Vec::<String>::new());
@@ -168,24 +204,13 @@ fn export_all_open(s: &mut Session, p: &Value) -> Result<Value> {
         let Ok(st) = s.doc() else { continue };
         let title = st.doc.title.clone();
         let stem = fileio::file_stem(st.path.as_deref().unwrap_or(&title));
+        let params = json!({ "format": format.id, "options": copy_options(format.id) });
         // Names the copies already took count as taken, as do files on disk.
-        let Some(path) = free_name(&folder, &stem, ext, |p| written.iter().any(|w| w == p) || std::path::Path::new(p).exists()) else {
-            failed.push(json!({ "title": title, "error": "every numbered name for the copy is taken" }));
-            continue;
-        };
-        let options = copy_options(format.id);
-        match fileio::save_document(s, SaveMode::Copy, &json!({ "path": path, "format": format.id, "options": options })) {
-            Ok(r) => {
-                written.push(path.clone());
-                // Any other file the save wrote is taken for the copies still to come.
-                for key in ["files", "linked"] {
-                    for f in r.get(key).and_then(Value::as_array).into_iter().flatten() {
-                        if let Some(f) = f.as_str().or_else(|| f.get("path").and_then(Value::as_str)) {
-                            written.push(f.to_string());
-                        }
-                    }
-                }
-                files.push(json!({ "title": title, "path": r.get("path").cloned().unwrap_or(json!(path)), "warnings": r.get("warnings").cloned().unwrap_or(json!([])) }));
+        let taken = |path: &str| written.iter().any(|w| w == path) || is_taken(path);
+        match save_numbered(s, SaveMode::Copy, [&folder, &stem, ext], params, &taken) {
+            Ok((path, r)) => {
+                files.push(json!({ "title": title, "path": r.get("path").unwrap_or(&json!(path)), "warnings": r.get("warnings").cloned().unwrap_or(json!([])) }));
+                written.push(path);
             }
             Err(e) => failed.push(json!({ "title": title, "error": e.to_string() })),
         }

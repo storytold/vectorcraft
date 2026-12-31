@@ -1,0 +1,1 @@
+- A gradient or pattern dropped into Libraries from another drawing uses the swatch and resources in that drawing.

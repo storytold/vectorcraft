@@ -10,13 +10,15 @@
 //! canvas in: hovering highlights the overlap area under the pointer (where three or more members
 //! overlap, the outline of the member nearest to the pointer, which the right-click menu
 //! arranges: [`menu_target`]), a click arranges it, a drag
-//! draws a path around overlap areas (Shift: a rectangle) and arranges every one inside it.
+//! draws a path around overlap areas (Shift: a rectangle) and arranges every one inside it. The
+//! pointer and the highlights follow the Transform effects of the group and of the groups and layers
+//! around it ([`drawn_map`]).
 //! Esc or Enter goes back to the tool chosen before. Behaviour:
 //! <https://helpx.adobe.com/illustrator/using/intertwine-objects.html>.
 
 use std::sync::Arc;
 
-use craft_geom::{FillRule, PathData, Point, Rect, SubPath, shapes};
+use craft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, shapes};
 use craft_pathops as po;
 use kurbo::BezPath;
 use serde_json::{Value, json};
@@ -30,8 +32,8 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 /// outlines; type by its outlines; groups by their visible members and their own fills and strokes
 /// (clip groups inside the region they clip to, with what the clipping path paints); other objects
 /// by the bounds they are drawn in. Geometry effects and the perspective that type is drawn in are
-/// applied. The 3D effects of paths, type and groups, and every raster effect, are left out.
-/// `symbols` measures the symbol instances of `n`'s document. Hidden objects contribute no area,
+/// applied. The 3D effects of paths, type and groups, every raster effect and Crop Marks are left
+/// out. `symbols` measures the symbol instances of `n`'s document. Hidden objects contribute no area,
 /// nor do objects, fills, or strokes at 0% opacity. Opacity masks and inline graphics in type do
 /// not change the areas. `None` when `n` paints nothing.
 pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
@@ -55,11 +57,16 @@ pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
                 _ => return None,
             }
         }
-        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. } => {
-            return members_area(symbols, effects::evaluate_container(doc, n).as_ref().unwrap_or(n));
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
+            return members_area(symbols, &effects::without_carried_marks(effects::evaluate_container_unprojected(doc, n).as_ref().unwrap_or(n)));
         }
+        // Without the crop marks that its copies and its members' copies carry.
+        NodeKind::Intertwine { .. } => return members_area(symbols, effects::preview::drawn_own_art(symbols, n).as_ref().unwrap_or(n)),
         // `reshape` gives none for type without geometry effects outside perspective.
-        NodeKind::Text(_) => return members_area(symbols, &effects::reshape(doc, n, None).or_else(|| effects::outline_text(n))?),
+        NodeKind::Text(_) => {
+            let art = effects::reshape(doc, n, None).or_else(|| effects::outline_text(n))?;
+            return members_area(symbols, &effects::without_carried_marks(&art));
+        }
         _ => return effects::preview::visual_bounds(symbols, n).map(shapes::rectangle),
     };
     let mut parts: Vec<PathData> = vec![];
@@ -73,23 +80,27 @@ pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
 }
 
 /// The area the members of `art`, plain art or a group without an appearance of its own, paint
-/// ([`painted_area`]), inside the region it clips to when it is a clip group.
+/// ([`painted_area`]), inside the region it clips to when it is a clip group. Art that crosses the
+/// region's outline too often to be cut is left out: what of it shows is not known.
 fn members_area(symbols: &SymbolBoxes, art: &Node) -> Option<PathData> {
     let children = art.children()?;
     if !art.clips() {
         return unite(children.iter().filter_map(|c| painted_area(symbols, c)).collect());
     }
-    let (first, rest) = children.split_first()?;
+    let (clip_path, rest) = vectorcraft_doc::split_clipping_path(children)?;
     // As the renderer draws it: a type background always, unclipped; with a region to clip by, the
     // clipping path's fill inside it with the clipped art, and its stroke over it, unclipped.
-    let paint = first.clip_paint();
+    let paint = clip_path.clip_paint();
     let own = |part: Option<Node>| part.and_then(|p| painted_area(symbols, &unclipped(p)));
     let background = own(paint.background);
-    let Some((clip, rule)) = effects::clip_outline(first) else {
+    let Some((clip, rule)) = effects::clip_outline(clip_path) else {
         return background;
     };
-    let clipped = unite(rest.iter().filter_map(|c| painted_area(symbols, c)).chain(own(paint.fill)).collect())
-        .and_then(|inside| nonempty(po::boolean(&inside, FillRule::NonZero, &PathData::from_bezpath(&clip), rule, po::BoolOp::Intersect)));
+    let clip = PathData::from_bezpath(&clip);
+    let shown = |inside: PathData| {
+        po::try_boolean(&inside, FillRule::NonZero, &clip, rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION).ok().and_then(nonempty)
+    };
+    let clipped = unite(rest.filter_map(|c| painted_area(symbols, c)).chain(own(paint.fill)).collect()).and_then(shown);
     unite(clipped.into_iter().chain(own(paint.stroke)).chain(background).collect())
 }
 
@@ -101,6 +112,8 @@ fn unclipped(mut n: Node) -> Node {
     n
 }
 
+/// The area `parts` cover together. A part that crosses itself too often to resolve is left out, and
+/// there is no area when the parts cross each other too often.
 fn unite(parts: Vec<PathData>) -> Option<PathData> {
     let parts: Vec<PathData> = parts.into_iter().filter(|p| !p.is_empty()).collect();
     match parts.len() {
@@ -113,9 +126,13 @@ fn unite(parts: Vec<PathData>) -> Option<PathData> {
 /// Areas smaller than this (pt²) are what a boolean leaves of an area taken from itself.
 pub const SLIVER: f64 = 1e-3;
 
-/// `p`, unless it is empty or a sliver.
+/// `p`, unless it is empty or a sliver. A path too complex to measure is neither.
 pub fn nonempty(p: PathData) -> Option<PathData> {
-    (!p.is_empty() && po::area(&p, FillRule::NonZero).abs() > SLIVER).then_some(p)
+    let shows = || match po::try_area(&p, FillRule::NonZero) {
+        Ok(area) => area.abs() > SLIVER,
+        Err(e) => e == po::PathOpsError::TooComplex,
+    };
+    (!p.is_empty() && shows()).then_some(p)
 }
 
 /// Does area `a` (filled non-zero) contain `p`?
@@ -185,23 +202,52 @@ pub fn drawn_order(children: &[Arc<Node>], face: &Face) -> Vec<usize> {
 /// The fewest members an overlap area needs for the right-click menu that arranges one of them.
 pub const MENU_MEMBERS: usize = 3;
 
-/// The member of `face` whose outline (what it paints, `areas` from [`painted_areas`]) is nearest
-/// to `p`.
-pub fn nearest_member(areas: &[Option<PathData>], face: &Face, p: Point) -> Option<usize> {
-    let dist = |i: usize| areas.get(i).and_then(Option::as_ref).map(|a| craft_geom::hit::distance_to_outline(&a.to_bezpath(), p));
+/// The member of `face` whose outline (what it paints, `areas` from [`painted_areas`]), drawn moved by
+/// `drawn` ([`drawn_map`]), is nearest to the place `p` on the canvas.
+pub fn nearest_member(areas: &[Option<PathData>], face: &Face, p: Point, drawn: Affine) -> Option<usize> {
+    let dist = |i: usize| areas.get(i).and_then(Option::as_ref).map(|a| craft_geom::hit::distance_to_outline(&(drawn * a.to_bezpath()), p));
     face.members.iter().filter_map(|i| Some((*i, dist(*i)?))).filter(|(_, d)| d.is_finite()).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
 }
 
-/// What a right-click at `p` arranges with the Intertwine tool: the Intertwine group of the
-/// selection, and the member nearest to `p` (by id) in the overlap area under `p`, when
-/// [`MENU_MEMBERS`] or more members overlap there.
-pub fn menu_target(doc: &Document, selected: &[NodeId], p: Point) -> Option<(NodeId, NodeId)> {
-    let g = selected_group(doc, selected)?;
-    let children = doc.node(g)?.children()?;
+/// The map from the overlap areas of Intertwine group `g` ([`faces`]) to where the canvas draws them: that
+/// of the Transform effects of the group and of the groups and layers around it
+/// ([`effects::preview::container_map`]). The identity in Outline view (`outline`) and in a layer whose
+/// Preview is off, which show the objects without effects, when one of these objects has another effect
+/// that reshapes its art or a Transform effect that makes copies, and when the map flattens the art.
+pub fn drawn_map(doc: &Document, g: NodeId, outline: bool) -> Affine {
+    let around = doc.ancestry(g).unwrap_or_default();
+    let shown: Vec<&Node> = around.iter().filter_map(|id| doc.node(*id)).collect();
+    if outline || shown.iter().any(|n| matches!(n.kind, NodeKind::Layer { preview: false, .. })) {
+        return Affine::IDENTITY;
+    }
+    let map = shown.iter().rev().try_fold(Affine::IDENTITY, |map, n| Some(effects::preview::container_map(doc, n)? * map));
+    map.filter(|map| !vectorcraft_doc::node::flattens(*map)).unwrap_or(Affine::IDENTITY)
+}
+
+/// What a right-click with the Intertwine tool arranges ([`menu_target`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuTarget {
+    /// The Intertwine group.
+    pub group: NodeId,
+    /// The place clicked, where the objects are without the effects of the group ([`drawn_map`]): the
+    /// `at` of `object.intertwine.arrange`.
+    pub at: Point,
+    /// The member to move.
+    pub member: NodeId,
+}
+
+/// What a right-click at the place `p` on the canvas arranges with the Intertwine tool: the Intertwine
+/// group of the selection, and the member nearest to `p` in the overlap area under `p`, when
+/// [`MENU_MEMBERS`] or more members overlap there. `outline`: the canvas is in Outline view.
+pub fn menu_target(doc: &Document, selected: &[NodeId], p: Point, outline: bool) -> Option<MenuTarget> {
+    let group = selected_group(doc, selected)?;
+    let children = doc.node(group)?.children()?;
+    let drawn = drawn_map(doc, group, outline);
+    let at = drawn.inverse() * p;
     let areas = painted_areas(doc, children);
-    let face = face_at(&faces_of(&areas), p).filter(|f| f.members.len() >= MENU_MEMBERS)?;
-    let m = nearest_member(&areas, &face, p)?;
-    Some((g, children.get(m)?.id))
+    let face = face_at(&faces_of(&areas), at).filter(|f| f.members.len() >= MENU_MEMBERS)?;
+    let member = children.get(nearest_member(&areas, &face, p, drawn)?)?.id;
+    Some(MenuTarget { group, at, member })
 }
 
 /// The Intertwine group the selection is in, or is (the innermost one around the first selected
@@ -218,16 +264,19 @@ pub fn is_intertwine(n: &Node) -> bool {
 /// Repeat, a graph or a Live Paint group (the help page's limits).
 pub fn refused_member(n: &Node) -> Option<&'static str> {
     let mut why = None;
-    n.walk(&mut |c| {
-        why = why.or(match &c.kind {
-            NodeKind::Intertwine { .. } => Some("an Intertwine group"),
-            NodeKind::Repeat(_) => Some("a Repeat"),
-            NodeKind::Group { .. } if c.extras().graph.is_some() => Some("a graph"),
-            NodeKind::Group { .. } if crate::builder::is_live_paint(c) => Some("a Live Paint group"),
-            _ => None,
-        });
-    });
+    n.walk(&mut |c| why = why.or_else(|| refused_kind(c)));
     why
+}
+
+/// What `n` itself is, without the objects in it, when it can't be in an Intertwine group.
+pub fn refused_kind(n: &Node) -> Option<&'static str> {
+    match &n.kind {
+        NodeKind::Intertwine { .. } => Some("an Intertwine group"),
+        NodeKind::Repeat(_) => Some("a Repeat"),
+        NodeKind::Group { .. } if n.extras().graph.is_some() => Some("a graph"),
+        NodeKind::Group { .. } if crate::builder::is_live_paint(n) => Some("a Live Paint group"),
+        _ => None,
+    }
 }
 
 /// Whether `id` is an Intertwine group or lies inside one.
@@ -246,19 +295,23 @@ fn inputs() -> Inputs {
     (crate::select::outside_inputs(), effects::stroke::trim_key())
 }
 
-/// What a highlight was found for: the document revision, the selection's Intertwine group and the [`Inputs`].
-type Seen = ((u64, u64), Option<NodeId>, Inputs);
+/// What a highlight was found for: the document revision, the selection's Intertwine group, the
+/// [`Inputs`] and whether the canvas is in Outline view.
+type Seen = ((u64, u64), Option<NodeId>, Inputs, bool);
 
 /// [`Seen`] as it is now in `cx`.
 fn seen(cx: &ToolContext) -> Seen {
-    (cx.revision, selected_group(cx.doc, &cx.selection.objects), inputs())
+    (cx.revision, selected_group(cx.doc, &cx.selection.objects), inputs(), cx.outline)
 }
 
-/// The overlap areas of an Intertwine group for a document revision and [`Inputs`].
+/// The overlap areas of an Intertwine group for a document revision, [`Inputs`] and view mode.
 struct Found {
     revision: (u64, u64),
     group: NodeId,
     inputs: Inputs,
+    outline: bool,
+    /// The map from the areas to where the canvas draws them ([`drawn_map`]).
+    drawn: Affine,
     /// What each member paints, by child index.
     areas: Arc<Vec<Option<PathData>>>,
     faces: Arc<Vec<Face>>,
@@ -282,33 +335,36 @@ pub struct IntertwineTool {
 }
 
 impl IntertwineTool {
-    fn faces(&mut self, cx: &ToolContext) -> Option<(NodeId, Arc<Vec<Face>>)> {
-        self.found(cx).map(|c| (c.group, c.faces.clone()))
+    /// The selection's group, its overlap areas and the map to where the canvas draws them ([`drawn_map`]).
+    fn faces(&mut self, cx: &ToolContext) -> Option<(NodeId, Arc<Vec<Face>>, Affine)> {
+        self.found(cx).map(|c| (c.group, c.faces.clone(), c.drawn))
     }
 
-    /// The overlap areas of the selection's group, found again when the document or [`inputs`] change.
+    /// The overlap areas of the selection's group, found again when the document, [`inputs`] or the
+    /// view mode change.
     fn found(&mut self, cx: &ToolContext) -> Option<&Found> {
         let g = selected_group(cx.doc, &cx.selection.objects)?;
-        let inputs = inputs();
-        if !self.cache.as_ref().is_some_and(|c| c.revision == cx.revision && c.group == g && c.inputs == inputs) {
+        let (inputs, outline) = (inputs(), cx.outline);
+        if !self.cache.as_ref().is_some_and(|c| c.revision == cx.revision && c.group == g && c.inputs == inputs && c.outline == outline) {
             let children = cx.doc.node(g)?.children()?;
             let areas = painted_areas(cx.doc, children);
             let faces = Arc::new(faces_of(&areas));
-            self.cache = Some(Found { revision: cx.revision, group: g, inputs, areas: Arc::new(areas), faces });
+            let drawn = drawn_map(cx.doc, g, outline);
+            self.cache = Some(Found { revision: cx.revision, group: g, inputs, outline, drawn, areas: Arc::new(areas), faces });
         }
         self.cache.as_ref()
     }
 
-    /// What hovering `p` highlights ([`IntertwineTool::hover`]).
+    /// What hovering `p` highlights ([`IntertwineTool::hover`]), where the canvas draws it.
     fn highlight(&mut self, cx: &ToolContext, p: Point) -> Option<BezPath> {
         let found = self.found(cx)?;
-        let face = face_containing(&found.faces, p)?;
+        let face = face_containing(&found.faces, found.drawn.inverse() * p)?;
         if face.members.len() >= MENU_MEMBERS
-            && let Some(a) = nearest_member(&found.areas, face, p).and_then(|m| found.areas.get(m)).and_then(Option::as_ref)
+            && let Some(a) = nearest_member(&found.areas, face, p, found.drawn).and_then(|m| found.areas.get(m)).and_then(Option::as_ref)
         {
-            return Some(a.to_bezpath());
+            return Some(found.drawn * a.to_bezpath());
         }
-        Some(face.path.to_bezpath())
+        Some(found.drawn * face.path.to_bezpath())
     }
 
     /// The closed path the drag drew.
@@ -362,10 +418,13 @@ impl Tool for IntertwineTool {
                 self.hover = None;
                 let start = self.points.first().copied().unwrap_or(p);
                 self.points.push(p);
-                let Some((g, faces)) = self.faces(cx) else { return vec![] };
+                let Some((g, faces, drawn)) = self.faces(cx) else { return vec![] };
+                // The command takes places on the objects as they are without the group's effects.
+                let back = drawn.inverse();
                 // A drag that never left the press is a click (a closed loop ends where it began).
                 let click = self.points.iter().all(|q| q.distance(start) < cx.tol(3.0));
-                let lasso = if click { None } else { self.lasso() };
+                let lasso = if click { None } else { self.lasso().map(|l| l.transformed(back)) };
+                let p = back * p;
                 self.points.clear();
                 let params = match lasso {
                     // Only where there is something to arrange: a miss changes nothing.
@@ -542,6 +601,34 @@ mod tests {
         let mut moved = Node::group(NodeId(3), vec![Arc::new(bar(1, 0.0, 10.0)), Arc::new(bar(2, 5.0, 20.0))]);
         moved.appearance.effects.push(moved_by(30.0));
         assert!(close(painted_bounds(&d, &moved), Rect::new(30.0, 0.0, 50.0, 10.0)), "{:?}", painted_bounds(&d, &moved));
+        let mut woven = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(bar(1, 0.0, 10.0)), Arc::new(bar(2, 5.0, 20.0))] });
+        assert!(close(painted_bounds(&d, &woven), Rect::new(0.0, 0.0, 20.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
+        woven.appearance.effects.push(moved_by(30.0));
+        assert!(close(painted_bounds(&d, &woven), Rect::new(30.0, 0.0, 50.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
+
+        // The 3D effect of a member in a group with an effect is left out of both.
+        let mut solid = bar(1, 0.0, 10.0);
+        let depth = json!({ "depth": 60, "position": "isometricTop" });
+        solid.appearance.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: depth, visible: true });
+        let mut held = Node::group(NodeId(5), vec![Arc::new(solid)]);
+        held.appearance.effects.push(moved_by(10.0));
+        let mut woven = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(held), Arc::new(bar(2, 45.0, 60.0))] });
+        assert!(close(painted_bounds(&d, &woven), Rect::new(10.0, 0.0, 60.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
+        woven.appearance.effects.push(moved_by(30.0));
+        assert!(close(painted_bounds(&d, &woven), Rect::new(40.0, 0.0, 90.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
+
+        // As on the canvas, an Intertwine group's effects run before the 3D effects of its own members, about
+        // the center of the members' flat paths.
+        let mut solid = bar(1, 0.0, 10.0);
+        let depth = json!({ "depth": 60, "position": "isometricTop" });
+        solid.appearance.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: depth, visible: true });
+        let mut woven = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(solid), Arc::new(bar(2, 45.0, 60.0))] });
+        woven.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({ "scaleH": 50, "scaleV": 100 }),
+            visible: true,
+        });
+        assert!(close(painted_bounds(&d, &woven), Rect::new(15.0, 0.0, 45.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
 
         // A path without paint of its own, painted by its group's fill.
         let mut bare = bar(1, 0.0, 10.0);
@@ -570,6 +657,23 @@ mod tests {
         let area = clipped(Node::new(NodeId(1), NodeKind::Compound { children: parts, rule: FillRule::NonZero }));
         assert!(contains(&area, Point::new(5.0, 5.0)) && contains(&area, Point::new(35.0, 5.0)));
         assert!(!contains(&area, Point::new(20.0, 5.0)));
+    }
+
+    /// Art that a clipping path is too complex to cut has no area, since a part of it that the path hides
+    /// must not count as an overlap. An area too complex to measure stays one.
+    #[test]
+    fn art_that_cannot_be_cut_to_its_clip_group_has_no_area() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = (0..1100)
+            .map(|i| f64::from(i) * 0.5)
+            .flat_map(|at| [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)])
+            .flat_map(|r| shapes::rectangle(r).subpaths)
+            .collect();
+        let bars = PathData::new(bars);
+        let clip = Node::path(NodeId(1), bars.clone(), Appearance::default());
+        let group = Node::new(NodeId(9), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bar(2, 0.0, 60.0))], clip: true });
+        assert!(painted_area(&Document::new(100.0, 100.0).symbol_boxes(), &group).is_none());
+        assert!(nonempty(bars.clone()) == Some(bars));
     }
 
     #[test]
@@ -732,18 +836,25 @@ mod tests {
             if let NodeKind::Path { clipping, .. } = &mut clip.kind {
                 *clipping = true;
             }
-            Arc::new(Node::new(NodeId(9), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bar(2, 0.0, 2.0))], clip: true }))
+            // The clipping path below the art it clips, and above it.
+            let children = vec![Arc::new(clip), Arc::new(bar(2, 0.0, 2.0))];
+            let above = children.iter().rev().cloned().collect();
+            [children, above].map(|children| Arc::new(Node::new(NodeId(9), NodeKind::Group { children, clip: true })))
         };
         // The fill paints inside the region it clips to.
-        let f = faces(&d, &[clip_group(bar(1, 0.0, 10.0)), Arc::new(bar(3, 5.0, 15.0))]);
-        assert_eq!(face_at(&f, Point::new(7.0, 5.0)).map(|f| f.members), Some(vec![0, 1]));
-        assert!(face_at(&f, Point::new(12.0, 5.0)).is_none(), "nothing paints outside the region");
+        for group in clip_group(bar(1, 0.0, 10.0)) {
+            let f = faces(&d, &[group, Arc::new(bar(3, 5.0, 15.0))]);
+            assert_eq!(face_at(&f, Point::new(7.0, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+            assert!(face_at(&f, Point::new(12.0, 5.0)).is_none(), "nothing paints outside the region");
+        }
         // The stroke paints over it, unclipped.
         let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
         let outline = Appearance::basic(vectorcraft_color::Paint::None, black, 4.0);
         let stroked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), outline);
-        let f = faces(&d, &[clip_group(stroked), Arc::new(bar(3, 11.0, 20.0))]);
-        assert_eq!(face_at(&f, Point::new(11.5, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+        for group in clip_group(stroked) {
+            let f = faces(&d, &[group, Arc::new(bar(3, 11.0, 20.0))]);
+            assert_eq!(face_at(&f, Point::new(11.5, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+        }
     }
 
     #[test]
@@ -809,15 +920,143 @@ mod tests {
         let face = face_at(&all, Point::new(14.0, 10.0)).unwrap();
         assert_eq!(face.members, [0, 1, 2]);
         // By the left edge of the third square, then by the right edge of the first one.
-        assert_eq!(nearest_member(&areas, &face, Point::new(8.5, 10.0)), Some(2));
-        assert_eq!(nearest_member(&areas, &face, Point::new(19.5, 10.0)), Some(0));
+        assert_eq!(nearest_member(&areas, &face, Point::new(8.5, 10.0), Affine::IDENTITY), Some(2));
+        assert_eq!(nearest_member(&areas, &face, Point::new(19.5, 10.0), Affine::IDENTITY), Some(0));
         let l = d.layers[0].id;
         let g = d.alloc_id();
         d.insert(Some(l), 0, Node::new(g, NodeKind::Intertwine { children: kids })).unwrap();
-        assert_eq!(menu_target(&d, &[g], Point::new(8.5, 10.0)), Some((g, NodeId(3))));
-        assert_eq!(menu_target(&d, &[g], Point::new(19.5, 10.0)), Some((g, NodeId(1))));
-        assert_eq!(menu_target(&d, &[g], Point::new(6.0, 10.0)), None, "only two overlap there");
-        assert_eq!(menu_target(&d, &[], Point::new(8.5, 10.0)), None, "no Intertwine group selected");
+        let target = |d: &Document, p: Point, outline: bool| menu_target(d, &[g], p, outline);
+        let picked = |at: Point, member: u64| Some(MenuTarget { group: g, at, member: NodeId(member) });
+        assert_eq!(target(&d, Point::new(8.5, 10.0), false), picked(Point::new(8.5, 10.0), 3));
+        assert_eq!(target(&d, Point::new(19.5, 10.0), false), picked(Point::new(19.5, 10.0), 1));
+        assert_eq!(target(&d, Point::new(6.0, 10.0), false), None, "only two overlap there");
+        assert_eq!(menu_target(&d, &[], Point::new(8.5, 10.0), false), None, "no Intertwine group selected");
+        // With a Transform effect on the group, the click is where the canvas draws the objects.
+        d.node_mut(g).unwrap().appearance.effects.push(moved_by(50.0));
+        assert_eq!(target(&d, Point::new(58.5, 10.0), false), picked(Point::new(8.5, 10.0), 3));
+        assert_eq!(target(&d, Point::new(8.5, 10.0), false), None, "nothing is drawn there");
+        assert_eq!(target(&d, Point::new(8.5, 10.0), true), picked(Point::new(8.5, 10.0), 3), "Outline view draws no effects");
+    }
+
+    /// A Transform effect with `params`.
+    fn transform(params: Value) -> vectorcraft_doc::Effect {
+        vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }
+    }
+
+    /// A document with an Intertwine group of two bars in a group, both with `effects`: the Intertwine
+    /// group and the group around it. The bars take up 0 to 15 across and overlap from 5 to 10.
+    fn woven_in_a_group(inner: Vec<vectorcraft_doc::Effect>, outer: Vec<vectorcraft_doc::Effect>) -> (Document, NodeId, NodeId) {
+        let mut d = Document::new(200.0, 200.0);
+        let (a, b) = (d.alloc_id().0, d.alloc_id().0);
+        let mut woven = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(bar(a, 0.0, 10.0)), Arc::new(bar(b, 5.0, 15.0))] });
+        woven.appearance.effects = inner;
+        let g = woven.id;
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(woven)]);
+        group.appearance.effects = outer;
+        let around = group.id;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        (d, g, around)
+    }
+
+    /// The Transform effects of the group and of those around it move the areas one after the other, each
+    /// about the box of the art it takes.
+    #[test]
+    fn the_areas_are_drawn_where_transform_effects_move_the_group() {
+        let near = |a: Point, b: Point| assert!(a.distance(b) < 1e-6, "{a:?}, not {b:?}");
+        // Twice as wide about the center at x = 7.5, then 100 down.
+        let inner = vec![transform(json!({"scaleH": 200})), transform(json!({"moveV": 100}))];
+        let (mut d, g, around) = woven_in_a_group(inner, vec![transform(json!({"rotate": 90}))]);
+        let map = drawn_map(&d, g, false);
+        // The group around it turns the art, from -7.5 to 22.5 across and 100 to 110 down, by a quarter
+        // about its center at (7.5, 105): the left edge goes to the bottom.
+        near(map * Point::new(7.5, 5.0), Point::new(7.5, 105.0));
+        near(map * Point::new(0.0, 5.0), Point::new(7.5, 120.0));
+        assert_eq!(drawn_map(&d, g, true), Affine::IDENTITY, "Outline view draws no effects");
+
+        // A layer whose Preview is off shows it in outline.
+        let layer = d.layers[0].id;
+        if let NodeKind::Layer { preview, .. } = &mut d.node_mut(layer).unwrap().kind {
+            *preview = false;
+        }
+        assert_eq!(drawn_map(&d, g, false), Affine::IDENTITY);
+        if let NodeKind::Layer { preview, .. } = &mut d.node_mut(layer).unwrap().kind {
+            *preview = true;
+        }
+
+        // A random Transform effect takes the values that the canvas draws with.
+        d.node_mut(around).unwrap().appearance.effects.clear();
+        d.node_mut(g).unwrap().appearance.effects = vec![transform(json!({"moveH": 80, "moveV": 60, "random": true}))];
+        let map = drawn_map(&d, g, false);
+        assert_ne!(map, Affine::IDENTITY);
+        let drawn = painted_bounds(&d, d.node(g).unwrap());
+        let moved = Rect::new(0.0, 0.0, 15.0, 10.0) + map.translation();
+        assert!(close(drawn, moved), "{drawn:?}, not {moved:?}");
+    }
+
+    /// Effects that no one map undoes leave the areas where the objects are without them, and so does one on
+    /// a group around an Intertwine group that moves.
+    #[test]
+    fn the_areas_stay_with_effects_other_than_one_transform() {
+        let moved = || vec![moved_by(50.0)];
+        let roughen = || vec![vectorcraft_doc::Effect { id: "distort.roughen".into(), params: json!({}), visible: true }];
+        let (d, g, _) = woven_in_a_group(moved(), vec![]);
+        assert_eq!(drawn_map(&d, g, false).translation(), craft_geom::Vec2::new(50.0, 0.0));
+        let copied = || vec![transform(json!({"moveH": 50, "copies": 1}))];
+        let flat = || vec![transform(json!({"scaleH": 0}))];
+        for (inner, outer) in [(copied(), vec![]), (roughen(), moved()), (moved(), roughen()), (moved(), copied()), (flat(), vec![])] {
+            let what = format!("{inner:?} in {outer:?}");
+            let (d, g, _) = woven_in_a_group(inner, outer);
+            assert_eq!(drawn_map(&d, g, false), Affine::IDENTITY, "{what}");
+        }
+    }
+
+    /// The pointer and the highlight follow the group's Transform effect, and the command gets places on the
+    /// objects as they are without it.
+    #[test]
+    fn the_tool_works_where_the_canvas_draws_the_group() {
+        use vectorcraft_doc::Selection;
+
+        use crate::testutil::{cx, paint};
+
+        let (d, g, _) = woven_in_a_group(vec![moved_by(100.0)], vec![]);
+        let selection = Selection { objects: vec![g], ..Default::default() };
+        let paint = paint();
+        let mut cx = cx(&d, &selection, &paint);
+        let _held = crate::testutil::hold_outside_inputs();
+        let mut tool = IntertwineTool::default();
+        let highlight = |tool: &IntertwineTool, cx: &ToolContext| match tool.overlays(cx).as_slice() {
+            [Overlay::Path { path, .. }] => PathData::from_bezpath(path).bounds(),
+            _ => None,
+        };
+        let at = |tool: &mut IntertwineTool, cx: &ToolContext, kind, x: f64, y: f64| tool.pointer(cx, &PointerEvent::new(kind, x, y));
+        at(&mut tool, &cx, PointerKind::Move, 107.0, 5.0);
+        let shown = highlight(&tool, &cx);
+        assert!(close(shown, Rect::new(105.0, 0.0, 110.0, 10.0)), "{shown:?}");
+        at(&mut tool, &cx, PointerKind::Move, 7.0, 5.0);
+        assert_eq!(highlight(&tool, &cx), None, "nothing is drawn there");
+
+        at(&mut tool, &cx, PointerKind::Down, 107.0, 5.0);
+        let clicked = at(&mut tool, &cx, PointerKind::Up, 107.0, 5.0);
+        let [Action::Exec(command, params)] = clicked.as_slice() else { panic!("{} actions", clicked.len()) };
+        assert_eq!((command.as_str(), params), ("object.intertwine.arrange", &json!({"id": g.0, "at": [7.0, 5.0]})));
+
+        // Round the area where it is drawn.
+        at(&mut tool, &cx, PointerKind::Down, 103.0, -5.0);
+        for (x, y) in [(112.0, -5.0), (112.0, 15.0), (103.0, 15.0)] {
+            at(&mut tool, &cx, PointerKind::Drag, x, y);
+        }
+        let dragged = at(&mut tool, &cx, PointerKind::Up, 103.0, 5.0);
+        let [Action::Exec(_, params)] = dragged.as_slice() else { panic!("{} actions", dragged.len()) };
+        assert_eq!(params["area"], json!([[3.0, -5.0], [12.0, -5.0], [12.0, 15.0], [3.0, 15.0], [3.0, 5.0]]));
+
+        // Outline view shows the objects without the effect.
+        at(&mut tool, &cx, PointerKind::Move, 107.0, 5.0);
+        cx.outline = true;
+        assert_eq!(highlight(&tool, &cx), None, "the old highlight goes before another pointer move");
+        at(&mut tool, &cx, PointerKind::Move, 7.0, 5.0);
+        let shown = highlight(&tool, &cx);
+        assert!(close(shown, Rect::new(5.0, 0.0, 10.0, 10.0)), "{shown:?}");
     }
 
     #[test]

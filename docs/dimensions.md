@@ -238,7 +238,10 @@ another document.
 - `dimension.applyToAll`: every dimension takes one dimension's style, in one undo step.
 - `tool.select {"tool":"dimension"}` and
   `tool.setOption {"tool":"dimension","values":{"mode":"linear","style":{"units":"mm","scale":"1:10"}}}`
-  (`mode`: `linear`, `angular` or `radial`).
+  (`mode`: `linear`, `angular` or `radial`). A `style` that omits `units`, `precision` and `scale` keeps the current
+  measurements and does not change the document. If per-document measurements are enabled and the saved style cannot be
+  read or fails validation, the document stores the measurements in use. A `style` with only one or two of these keys
+  uses the defaults for the others.
 - `tool.options {"tool":"dimension"}` opens the `dimensionOptions` dialog.
 
 Recipes live on ordinary groups (the node's `dimension` field); rendering and export use their

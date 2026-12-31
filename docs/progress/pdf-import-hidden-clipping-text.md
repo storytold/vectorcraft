@@ -1,0 +1,1 @@
+PDF import keeps hidden layers as layers when their content only clips with outline-font text (text rendering mode 7) or names a shading that the resources lack. Text of a Type 3 font or of an unknown font in that mode can paint, so its hidden art is still left out with a warning.

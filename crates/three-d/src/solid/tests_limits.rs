@@ -177,6 +177,17 @@ fn many_empty_contours_and_invalid_handles_are_refused_before_sampling() {
     assert_eq!(inflate(&bad, FillRule::NonZero, b, Inflate::default(), turned()), Err("The shape contains invalid coordinates".to_string()));
 }
 
+#[test]
+fn solid_outline_limits_ignore_unused_open_handles() {
+    let mut open = SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from), false);
+    let plain = PathData::single(open.clone());
+    open.anchors[0].h_in = Point::new(f64::INFINITY, 0.0);
+    open.anchors[2].h_out = Point::new(0.0, f64::INFINITY);
+    let handled = PathData::single(open);
+    assert_eq!(rings::check_outline(&handled, 10), Ok(()));
+    assert_eq!(rings::curve_pieces(&handled, 10.0, 1, 2), rings::curve_pieces(&plain, 10.0, 1, 2));
+}
+
 /// A comb of `teeth` teeth, 100 wide and 100 tall, on a strip along its foot: its outline
 /// crosses every cell of the grid Inflate fills.
 fn comb(teeth: usize) -> PathData {
@@ -220,6 +231,30 @@ fn the_edge_index_at_its_entry_limit_is_built_and_one_past_it_is_refused() {
     // A small triangle in one bucket: three entries more.
     rings.push(vec![Point::new(0.0, 0.0), Point::new(0.5, 0.0), Point::new(0.0, 0.5)]);
     assert_eq!(Edges::new(&rings).err(), Some(SURFACE.to_string()));
+}
+
+/// The part of a shape in a cell with holes counts each pair of sides whose bounds overlap, before
+/// the boolean: long diagonal holes side by side have far more of those than sides.
+#[test]
+fn a_mixed_cell_counts_the_pairs_of_its_outlines_before_they_are_cut() {
+    const HOLES: usize = 20;
+    let ring = |points: [(f64, f64); 4]| {
+        let ring = SubPath::polyline(&points.map(|(x, y)| Point::new(x, y)), true);
+        (PathData::single(ring.clone()).bounds().unwrap(), ring)
+    };
+    // Each hole runs the other way than the square around them, and crosses the whole cell.
+    let hole = |i: usize| {
+        let d = i as f64 * 0.5 - 5.0;
+        ring([(20.0, 20.25 + d), (80.0, 80.25 + d), (80.0, 80.0 + d), (20.0, 20.0 + d)])
+    };
+    let mut outline = vec![ring([(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)])];
+    outline.extend((0..HOLES).map(hole));
+    let part = || membrane::material(&outline, Rect::new(45.0, 45.0, 55.0, 55.0));
+    assert_eq!(part().map(|rings| rings.len()), Some(HOLES + 1), "the strips between the holes");
+    // The two long sides of every hole overlap each other and those of every other hole.
+    let long = 2 * HOLES;
+    let pairs = (long * (long - 1) / 2 * crate::work::PAIR) as u64;
+    assert_eq!(crate::within_geometry_work(pairs - 1, part), None);
 }
 
 #[test]

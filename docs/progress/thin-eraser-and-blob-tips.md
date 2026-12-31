@@ -1,0 +1,1 @@
+Narrow Eraser tips cut filled and open paths even when dragged along their long axis. A narrow Blob Brush stroke can merge into a touching blob of the same color and keep its width. The overlap check and resulting cut or merge use a tolerance that follows the tip width.

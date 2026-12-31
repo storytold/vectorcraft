@@ -220,6 +220,35 @@ fn edits_in_runs_of_segments_without_length_measure_as_when_the_path_is_made_aga
 }
 
 #[test]
+fn a_closed_subpath_of_one_curve_in_a_long_path_is_culled_by_the_miter_at_its_corner() {
+    // A loop of one curve above the zigzag, closed by a segment without length. Its corner at
+    // (12,000, -500) points up, and the miter of the 6 pt stroke ends 3 · √101 pt above it.
+    let at = Point::new(12_000.0, -500.0);
+    let curve = [Anchor::with_handles(at, at, at + Vec2::new(-10.0, 100.0)), Anchor::with_handles(at, at + Vec2::new(10.0, 100.0), at)];
+    let mut st = stroke(6.0, LineJoin::Miter, LineCap::Butt);
+    st.miter_limit = 20.0;
+    let mut d = Document::new(1000.0, 1000.0);
+    let path = PathData::new(vec![zigzag(3000, 0.0), SubPath::new(curve.to_vec(), true)]);
+    let n = Node::path(d.alloc_id(), path, look(vec![st]));
+    let id = add(&mut d, n);
+    let tip = -500.0 - 3.0 * 101.0_f64.sqrt();
+    let mut r = Renderer::new();
+    let mut top = |d: &Document, what: &str| {
+        check(&mut r, d, id, what);
+        r.geom[&(d.node(id).unwrap() as *const Node as usize)].bounds.unwrap().y0
+    };
+    let y0 = top(&d, "drawn first");
+    assert!((y0 - tip).abs() < 1e-6, "the box starts at {y0}, the miter's tip at {tip}");
+    // The segment that closes the loop gets a length and loses it again.
+    moved(&mut path_of(&mut d, id).subpaths[1].anchors[1], Vec2::new(30.0, 30.0));
+    let y0 = top(&d, "an anchor of the loop moved");
+    assert!(y0 > tip + 1.0, "the box starts at {y0}");
+    moved(&mut path_of(&mut d, id).subpaths[1].anchors[1], Vec2::new(-30.0, -30.0));
+    let y0 = top(&d, "the anchor moved back");
+    assert!((y0 - tip).abs() < 1e-6, "the box starts at {y0}, the miter's tip at {tip}");
+}
+
+#[test]
 fn a_long_path_draws_and_culls_after_anchors_are_added_or_deleted_as_when_its_path_is_made_again() {
     let mut d = Document::new(1000.0, 1000.0);
     let path = PathData::new(vec![
@@ -505,6 +534,58 @@ fn random_edits_of_a_long_path_keep_what_making_its_path_again_makes() {
         n = Arc::new(next);
         same_as_made_again(&mut k, &n, &st, &format!("step {step}, {what}"));
     }
+}
+
+/// Closing or opening the last subpath changes how far an outside stroke's miters reach along the other
+/// subpaths too, and closing or opening another one does not.
+#[test]
+fn closing_the_last_subpath_of_a_long_path_measures_an_outside_strokes_tips_again() {
+    let mut st = stroke(6.0, LineJoin::Miter, LineCap::Butt);
+    st.align = vectorcraft_doc::StrokeAlign::Outside;
+    let path = PathData::new(vec![zigzag(40, 11_800.0), zigzag(2000, 0.0), zigzag(3, 12_000.0)]);
+    let mut n = Arc::new(Node::path(NodeId(1), path, look(vec![st.clone()])));
+    let mut k = crate::kept_paths::KeptPath::new(&n, 0).unwrap();
+    let mut top = k.tips(&st).unwrap().y0;
+    for (i, closed, grows) in [(0, true, false), (2, true, true), (0, false, false), (2, false, false)] {
+        let mut next = (*n).clone();
+        next.path_data_mut().unwrap().subpaths[i].closed = closed;
+        n = Arc::new(next);
+        same_as_made_again(&mut k, &n, &st, &format!("subpath {i}, closed: {closed}"));
+        let now = k.tips(&st).unwrap().y0;
+        assert_eq!(now < top - 1.0, grows, "subpath {i}, closed: {closed}: from {top} to {now}");
+        top = now;
+    }
+}
+
+#[test]
+fn closing_a_long_subpath_measures_a_brushed_outside_strokes_tips_again() {
+    let mut st = stroke(6.0, LineJoin::Miter, LineCap::Butt);
+    st.align = vectorcraft_doc::StrokeAlign::Outside;
+    st.brush = Some("3 pt. Round".into());
+    let path = PathData::new(vec![zigzag(2000, 0.0), zigzag(3, 20_000.0)]);
+    let n = Arc::new(Node::path(NodeId(1), path, look(vec![st.clone()])));
+    let mut k = crate::kept_paths::KeptPath::new(&n, 0).unwrap();
+    let before = k.tips(&st).unwrap();
+    let mut next = (*n).clone();
+    next.path_data_mut().unwrap().subpaths[0].closed = true;
+    same_as_made_again(&mut k, &Arc::new(next), &st, "the first subpath closed");
+    assert!(k.tips(&st).unwrap().y0 < before.y0);
+}
+
+#[test]
+fn removing_a_brush_measures_an_outside_strokes_tips_again() {
+    let mut st = stroke(6.0, LineJoin::Miter, LineCap::Butt);
+    st.align = vectorcraft_doc::StrokeAlign::Outside;
+    st.brush = Some("3 pt. Round".into());
+    let path = PathData::new(vec![zigzag(2000, 0.0), ring(4, Point::new(20_000.0, 200.0), 30.0)]);
+    let n = Arc::new(Node::path(NodeId(1), path, look(vec![st.clone()])));
+    let mut k = crate::kept_paths::KeptPath::new(&n, 0).unwrap();
+    let brushed = k.tips(&st).unwrap();
+    st.brush = None;
+    let plain = k.tips(&st).unwrap();
+    let mut fresh = crate::kept_paths::KeptPath::new(&n, 0).unwrap();
+    assert_eq!(Some(plain), fresh.tips(&st));
+    assert!(plain.y0 < brushed.y0);
 }
 
 #[test]

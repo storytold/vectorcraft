@@ -25,11 +25,14 @@ pub mod distort;
 pub mod draw2;
 pub mod drawn;
 pub mod extra;
+pub mod fit_text;
 pub mod guides;
 pub mod intertwine;
+pub mod marks;
 pub mod meshblend;
 pub mod meshedit;
 pub mod mirror;
+pub mod mockupwidget;
 pub mod nineslice;
 pub mod objects_on_path;
 pub mod option_check;
@@ -38,17 +41,20 @@ pub mod pathtype;
 pub mod pen;
 pub mod pie;
 pub mod place;
+pub mod plugin_tool;
 pub mod printtiling;
 pub mod quickpen;
 pub mod repeat_grid;
 pub mod repeat_radial;
 pub mod repeater;
+pub mod rotation_step;
 pub mod rulerguide;
 pub mod select;
 pub mod select_by_path;
 pub mod settings;
 pub mod shape;
 pub mod shaperwidget;
+pub mod shared;
 pub mod sidewidget;
 pub mod slice;
 pub mod symbolism;
@@ -64,7 +70,7 @@ use std::collections::BTreeSet;
 
 use craft_geom::{BezPath, Point, Rect, SubPath, Vec2};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AnchorRef, Document, NodeId, Selection, Unit};
 
@@ -74,18 +80,21 @@ pub mod connector;
 mod context;
 mod cursor;
 mod input;
+mod join_ends;
 mod kept_patterns;
 mod readout;
+mod swatch_place;
 
 pub use context::{
-    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
-    nudge_step, ordinary_isolation,
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, RulerTicks, ScreenFrame, ToolContext, anchor_size_delta,
+    box_handle_side, in_isolation, nudge_step, ordinary_isolation,
 };
-pub use cursor::Cursor;
+pub use cursor::{BrushCircle, Cursor, TipRing};
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
 pub use readout::Readout;
+pub use swatch_place::{SwatchPlace, SwatchPlaces};
 
 /// Visual feedback drawn by the UI in screen space (coordinates here are document space).
 #[derive(Clone, Debug, PartialEq)]
@@ -114,8 +123,7 @@ pub enum Overlay {
     /// A line segment (smart guide, handle line).
     Line { a: Point, b: Point, color: [u8; 3], dashed: bool },
     /// An insertion caret or its direction tick, drawn in the canvas theme and blinked by the canvas.
-    /// `at` is the caret's byte offset in the text: carets among overflowing text that is not shown
-    /// share one place and differ only there.
+    /// `at` is the caret's byte offset in the text, which can change while the caret keeps its place.
     TextCaret { a: Point, b: Point, dashed: bool, at: usize },
     /// An anchor square: filled = selected.
     Anchor { p: Point, color: [u8; 3], filled: bool, size: f32 },
@@ -134,8 +142,10 @@ pub enum Overlay {
     /// A Distance Guides measurement: a line from `a` to `b` with a tick across each end, and
     /// `text` (its length) in a pill of `color` on its middle.
     Distance { a: Point, b: Point, text: String, color: [u8; 3] },
-    /// Translucent filled quad (text selection highlight), RGBA.
+    /// Translucent filled quad, RGBA.
     Highlight { quad: [Point; 4], color: [u8; 4] },
+    /// A quad over selected text, highlighted as the preferences ask: tinted, or with the colors under it inverted.
+    TextSelection { quad: [Point; 4] },
     /// A colour chip of fixed screen size (a gradient stop), RGBA; ringed when selected.
     Swatch { p: Point, color: [u8; 4], selected: bool },
     /// A hairline in a translucent colour (perspective gridlines), RGBA.
@@ -159,17 +169,32 @@ pub enum SurroundingUnit {
 /// What a click would act on ([`Tool::hover_object`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverTarget {
-    /// The object: what the Eyedropper reads or changes, or the path a Type tool uses.
+    /// The object: what the Eyedropper reads or changes, the type a Type tool edits or the path it
+    /// uses, the path the Scissors cut, or the object that the click of a transform tool, a drawing
+    /// tool or the Dimension tool snaps to.
     pub id: NodeId,
     /// An arrow (document units) from the path to the side of it that new type along it takes; None
     /// when the click sets no type along a path.
     pub arrow: Option<BezPath>,
 }
 
+impl HoverTarget {
+    /// The object `id`, with no arrow.
+    pub(crate) fn object(id: NodeId) -> Self {
+        Self { id, arrow: None }
+    }
+}
+
 /// A tool state machine.
 pub trait Tool: Send {
     fn id(&self) -> &'static str;
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action>;
+    /// The press `ev`, made on the document `shown` while an edit the press entered (a length typed in a panel) has
+    /// already made it `now`. The selection tools, Free Transform, Magic Wand and Eyedropper pick from `shown`, where the
+    /// press was aimed, and drag the art as it is `now`. Other tools press on the document as it is now.
+    fn press_shown(&mut self, _shown: &ToolContext, now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.pointer(now, ev)
+    }
     /// Cmd/Ctrl was released during the current press.
     fn pointer_cmd_released(&mut self) {}
     fn key(&mut self, _cx: &ToolContext, _key: ToolKey, _mods: Mods) -> Vec<Action> {
@@ -181,8 +206,28 @@ pub trait Tool: Send {
     fn drop_press(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.key(cx, ToolKey::Escape, Mods::default())
     }
+    /// Does a press of the tool, let go outside the app's window, sample the color on the screen
+    /// there ([`Self::screen_sample`])? The frontend then gives the tool the press only once it is
+    /// let go inside the window.
+    fn samples_screen(&self) -> bool {
+        false
+    }
+    /// Where a color sampled from the screen goes: the params of `paint.sampleColor` besides the
+    /// color. By default it becomes the active fill or stroke of the selection.
+    fn screen_sample(&self, _cx: &ToolContext) -> Value {
+        json!({})
+    }
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
         vec![]
+    }
+    /// Does the tool draw the measured page bounds during a deferred transform?
+    fn draws_deferred_square_box(&self) -> bool {
+        false
+    }
+    /// Does the drag in progress ask the host to show the outlines of the art as it was before the
+    /// drag, beside the tool's own overlays?
+    fn shows_original(&self) -> bool {
+        false
     }
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a
     /// long Blob Brush or Eraser drag, the band of a long smoothing drag outlined again after a
@@ -207,12 +252,32 @@ pub trait Tool: Send {
     }
     /// Replace the picked mesh points after a command renumbered some, during a drag too.
     fn keep_mesh_points(&mut self, _picked: meshedit::MeshPointSelection) {}
+    /// Were the held mesh points picked together with the selection (by a marquee or a Lasso loop), so
+    /// that Direct Selection moves both? The session hands this over with the points.
+    fn mesh_points_join_selection(&self) -> bool {
+        false
+    }
+    /// Take over what [`Tool::mesh_points_join_selection`] said of the points another tool held, after
+    /// [`Tool::keep_mesh_points`].
+    fn set_mesh_points_join_selection(&mut self, _join: bool) {}
     /// Move the pending selection restoration along with a Type or Eyedropper text range.
     fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         None
     }
+    /// Whether the text being edited is point type the tool made, which is discarded when it is
+    /// empty at the end of the edit.
+    fn edits_new_type(&self) -> bool {
+        false
+    }
+    /// Take the point type being edited as type the tool made ([`Self::edits_new_type`]), or as type
+    /// that stays when it is empty.
+    fn set_new_type(&mut self, _new_type: bool) {}
 
     fn set_option(&mut self, _key: &str, _value: &Value) {}
+    /// Set an option with the current document and selection.
+    fn set_option_on(&mut self, key: &str, value: &Value, _drawing: Option<(&Document, &Selection)>) {
+        self.set_option(key, value);
+    }
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
     /// option the tool doesn't have, a value of the wrong type or a number out of range
     /// (`tool.setOption` checks every option it is given with this before it sets any). A tool
@@ -227,6 +292,11 @@ pub trait Tool: Send {
     }
     /// Is an interaction in progress (drag, open pen path)?
     fn busy(&self) -> bool {
+        false
+    }
+    /// Is the pointer loaded with text from a port, with no press placing it? The tool is
+    /// [`Self::busy`] then, and commands still run.
+    fn holds_loaded_text(&self) -> bool {
         false
     }
     /// Can releasing the held press edit the document?
@@ -282,12 +352,26 @@ pub trait Tool: Send {
     fn drawing_end(&self, _cx: &ToolContext) -> Option<(Point, Option<Vec2>)> {
         None
     }
+    /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it
+    /// as part of the pointer, so the tool does not also draw it in [`Self::overlays`].
+    fn pointer_ring(&self, _cx: &ToolContext) -> Option<TipRing> {
+        None
+    }
+    /// The circle of the tool's brush while the tool shows one about the pointer. The canvas shows
+    /// it round the tool's own cursor as part of the pointer, and draws it itself for a finger or
+    /// a window with no painted pointer, so the tool does not also draw it in [`Self::overlays`].
+    /// Only the cursors the canvas knows as those of a tool with a brush take it (`takes_circle` in
+    /// the egui app).
+    fn pointer_circle(&self, _cx: &ToolContext) -> Option<BrushCircle> {
+        None
+    }
     /// Does the tool want typed text (Type tool editing)? Single-key shortcuts are suppressed.
     fn wants_text(&self) -> bool {
         false
     }
-    /// The tool a gradient stop's one-shot pick switches back to after its click (the Eyedropper
-    /// armed by the Gradient panel's eyedropper); None when no such pick is armed.
+    /// The tool a one-shot pick for a gradient stop, a freeform point or the active fill or stroke
+    /// switches back to after its click (the Eyedropper armed by the Gradient panel's or the Fill and
+    /// Stroke popover's eyedropper); None when no such pick is armed.
     fn returns_to(&self) -> Option<&str> {
         None
     }
@@ -295,6 +379,11 @@ pub trait Tool: Send {
     /// ([`Self::value_box_open`]), which takes only the characters a value can hold.
     fn text_input(&mut self, _cx: &ToolContext, _s: &str) -> Vec<Action> {
         vec![]
+    }
+    /// The text [`Self::text_input`] would insert for `s` now, such as a document's own quote for a
+    /// straight one; `None` when it would insert nothing.
+    fn text_as_inserted(&self, _cx: &ToolContext, _s: &str) -> Option<String> {
+        None
     }
     /// Is the tool's on-canvas value box ([`value_box::ValueBox`]) open? Digits, Backspace and Tab
     /// then go to it, ahead of the shortcuts, while every other key keeps its meaning.
@@ -355,15 +444,18 @@ pub trait Tool: Send {
         false
     }
     /// The object a click at `p` with `mods` would act on, which the canvas outlines while the
-    /// pointer is there: the Eyedropper's source, as Smart Guides › Object Highlighting says, and
-    /// the path a Type tool would set type in or along, whatever it says. None when a click there
-    /// acts on no object, or the tool does not name one.
+    /// pointer is there: the Eyedropper's source and the object whose anchor, center or path a
+    /// transform, drawing or Dimension tool's click snaps to or the Scissors cut, as Smart Guides ›
+    /// Object Highlighting says, and the type a Type tool would edit or the path it would set type in
+    /// or along, whatever it says.
+    /// A snapping tool answers from its last snap, which can come from a hover, a press, or a
+    /// dragged reference point. None when a click there acts on no object, or the tool does not name one.
     fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<HoverTarget> {
         None
     }
     /// Does a press at `p` with Cmd/Ctrl and `mods` held stay with the tool, instead of going to
     /// the selection tool the session lends for Cmd/Ctrl? Direct Selection keeps a press on a shown
-    /// direction handle, where Cmd/Ctrl mirrors the opposite handle.
+    /// direction handle, where Cmd/Ctrl mirrors or scales the opposite handle.
     fn keeps_cmd_press(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> bool {
         false
     }
@@ -388,17 +480,50 @@ pub trait Tool: Send {
     fn after_command(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
     }
+    /// Does the tool hold points that it names by number, which a command from outside it can change
+    /// ([`Self::after_command`])? Direct Selection holds the points it picked on a blend's spine, and the point or
+    /// segment of a spine it pressed or drags.
+    fn holds_numbered_points(&self) -> bool {
+        false
+    }
     /// The undo history moved outside the tool (an edit, Undo or Redo the tool did not make), or
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.
     fn history_moved(&mut self) {}
     /// The meshes and envelopes whose points the drag under way names by index, from its press on.
-    /// The session ends the drag when a command from outside the tool adds or removes their lines.
+    /// Points that only move along with the selection count once the drag has begun. The session ends the drag when a command from outside the tool adds or removes their lines.
     fn dragged_meshes(&self) -> Vec<NodeId> {
         vec![]
     }
-    /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
-    /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
+    /// The blend whose spine points or segments the drag under way names by index, once it has begun. The session
+    /// ends the drag when a command from outside the tool numbers them anew.
+    fn dragged_spine(&self) -> Option<NodeId> {
+        None
+    }
+    /// The paths, and the type on a path, whose anchors or segments the drag under way names by index,
+    /// once it has begun. Include paths whose selected anchors or segments the drag moves. The session
+    /// ends the drag when a command from outside the tool numbers them anew.
+    fn dragged_paths(&self) -> Vec<NodeId> {
+        vec![]
+    }
+    /// The paths, the type on a path and the blends (for their spines) whose points or segments the press under way
+    /// names by index, while its drag has not begun. When an edit from outside the tool numbers them anew, the
+    /// session drops the press ([`Self::drop_press`]) before the tool gets its next drag or release.
+    fn pressed_art(&self) -> Vec<NodeId> {
+        vec![]
+    }
+    /// The anchors of other paths that move with the direct-selected ones and the shapes selected whole when an
+    /// arrow key nudges them, and the curves that bend with a picked one, as the `with` of `object.nudge`.
+    fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
+        vec![]
+    }
+    /// The picked mesh points that an arrow key moves with the rest of the selection, instead of their whole
+    /// meshes, as the `meshPoints` of `object.nudge`.
+    fn nudged_mesh_points(&self, _cx: &ToolContext) -> Vec<Value> {
+        vec![]
+    }
+    /// A press on the canvas went to a view tool, the borrowed selection tool, or the Plane
+    /// Switching Widget. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
     /// Time passes while the pointer button is held (`dt` seconds since the last tick, whether or
     /// not the pointer moved): tools that keep working while the brush holds still (Twirl, Pucker,
@@ -422,6 +547,12 @@ pub trait Tool: Send {
     /// with Stylus Wheel variation)? A host that has to open a tablet interface of its own to read
     /// the wheel opens it only while this is so.
     fn reads_wheel(&self, _cx: &ToolContext) -> bool {
+        false
+    }
+    /// Does a stroke the tool draws now take anything a pen reports besides its place: its pressure,
+    /// tilt, bearing, rotation or finger wheel? A host that has to open a tablet interface of its own
+    /// to read a pen opens it only while this is so.
+    fn reads_pen(&self) -> bool {
         false
     }
     /// Is the tool waiting for work it runs on another thread (the planar map of a large selection
@@ -449,10 +580,21 @@ pub trait Tool: Send {
     fn finish_edit(&mut self, _cx: &ToolContext) -> Vec<Action> {
         vec![]
     }
+    /// Drops the edit [`Tool::editing`] reports without applying it (Escape), and tells whether
+    /// there was one to drop. A tool that cannot drop its edit returns false.
+    fn cancel_edit(&mut self) -> bool {
+        false
+    }
     /// The Shape Builder's planar map of the selection, with the outline edges, and the gap it
     /// closes, when the tool has one. `shapeBuilder.merge` uses it in place of a map of its own
     /// when the map's inputs are the merge's inputs.
     fn shape_builder_map(&self) -> Option<(std::sync::Arc<builder::BuilderMap>, f64)> {
+        None
+    }
+    /// The inputs of [`Tool::shape_builder_map`] with the art they were read from.
+    /// `shapeBuilder.merge` uses them in place of reading the same art again
+    /// ([`builder::ReadArt::leaves_in`]).
+    fn shape_builder_art(&self) -> Option<builder::ReadArt> {
         None
     }
     /// The Shape Builder merge the tool computed on another thread for its last gesture, which
@@ -469,6 +611,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         select_by_path::ID => Box::new(select_by_path::SelectByPathTool::default()),
         "directSelection" => Box::new(direct::DirectSelectionTool::new(false)),
         "groupSelection" => Box::new(direct::DirectSelectionTool::new(true)),
+        shared::ID => Box::new(direct::DirectSelectionTool::shared_points()),
         "pen" => Box::new(pen::PenTool::default()),
         "dimension" => Box::new(dimension::DimensionTool::default()),
         connector::ID => Box::new(connector::ConnectorTool::default()),
@@ -479,6 +622,8 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         quickpen::ID => Box::new(quickpen::QuickPenTool::default()),
         // Not in the toolbar: `file.place.queue` loads it.
         "place" => Box::new(place::PlaceTool::default()),
+        // Not in the toolbar: `type.fitTextToPath` loads it.
+        fit_text::ID => Box::new(fit_text::FitTextTool::default()),
         three_point_arc::ID => Box::new(three_point_arc::ThreePointArcTool::default()),
         other => symbolism::create(other)
             .or_else(|| builder::create(other))
@@ -496,6 +641,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
             .or_else(|| objects_on_path::create(other))
             .or_else(|| touchtype::create(other))
             .or_else(|| addons::create(other))
+            .or_else(|| plugin_tool::create(other))
             .unwrap_or_else(|| Box::new(NoopTool(tool_info(other).map(|t| t.id).unwrap_or("selection")))),
     }
 }
@@ -614,9 +760,26 @@ pub(crate) mod testutil {
         id
     }
 
+    /// What `t` draws in the color of the Smart Guides, in order.
+    pub fn drawn_smart_guides(t: &dyn Tool, cx: &ToolContext) -> Vec<Overlay> {
+        let guide = |o: &Overlay| match o {
+            Overlay::Path { color, .. }
+            | Overlay::SharedPath { color, .. }
+            | Overlay::Line { color, .. }
+            | Overlay::Anchor { color, .. }
+            | Overlay::CurvePoint { color, .. }
+            | Overlay::Handle { color, .. }
+            | Overlay::Label { color, .. }
+            | Overlay::Distance { color, .. }
+            | Overlay::GridSnapGuide { color, .. } => *color == cx.smart_guide_color,
+            _ => false,
+        };
+        t.overlays(cx).into_iter().filter(guide).collect()
+    }
+
     /// `c` with the guides hidden (View → Hide Guides).
     pub fn guides_hidden<'a>(c: &ToolContext<'a>) -> ToolContext<'a> {
-        ToolContext { guides: false, guides_visible: false, ..*c }
+        ToolContext { guides_pickable: false, guides_visible: false, ..*c }
     }
 
     /// Puts `key`, centered on (100, 100), in a blend on top of `d`'s first layer, aligned to a
@@ -761,6 +924,30 @@ pub(crate) mod testutil {
             Node::new(g, vectorcraft_doc::NodeKind::Group { children: vec![std::sync::Arc::new(path), std::sync::Arc::new(picture)], clip: true });
         d.insert(Some(l), 1, group).unwrap();
         (d, g, clip, art)
+    }
+
+    /// A clip group whose clipping path is a large letter O, over a filled path. `art` makes that path
+    /// from a point in the middle of the letter's hole and one on its left stroke. Returns the document,
+    /// the group, the path and the two points.
+    pub fn doc_masked_by_a_letter(art: impl Fn(Point, Point) -> craft_geom::PathData) -> (Document, NodeId, NodeId, [Point; 2]) {
+        use craft_geom::Shape as _;
+        use vectorcraft_doc::{CharStyle, NodeKind, TextObject};
+
+        let mut d = Document::new(500.0, 500.0);
+        let style = CharStyle { size: 200.0, ..Default::default() };
+        let letter = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(100.0, 300.0), "O", style))));
+        let (outline, rule) = vectorcraft_effects::clip_outline(&letter).expect("the letter has an outline");
+        let r = outline.bounding_box();
+        let (hole, ink) = (r.center(), Point::new(r.x0 + 0.02 * r.width(), r.center().y));
+        let outline = craft_geom::PathData::from_bezpath(&outline);
+        assert_eq!([hole, ink].map(|p| crate::builder::path_contains(&outline, rule, p)), [false, true], "the letter is a ring in {r:?}");
+        let path = Node::path(d.alloc_id(), art(hole, ink), Appearance::default_art());
+        let id = path.id;
+        let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(letter), std::sync::Arc::new(path)]);
+        let group_id = group.id;
+        group.set_clips(true);
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        (d, group_id, id, [hole, ink])
     }
 
     /// A document with the rectangle of [`doc_with_rect`] and a clip group whose clipping path,
@@ -927,23 +1114,68 @@ pub(crate) mod testutil {
         Some(ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(cs, -sn), down: Vec2::new(sn, cs), size: (800.0, 600.0), bars: (0.0, 0.0) })
     }
 
+    /// Where the measurement label `t` shows is.
+    fn measure_label(t: &dyn Tool, c: &ToolContext) -> Option<Point> {
+        t.overlays(c).iter().find_map(|o| if let Overlay::Measure { p, .. } = o { Some(*p) } else { None })
+    }
+
+    /// `drive` uses a tool in the view it is given and returns it with the point its measurement label
+    /// belongs to: the label shows right of and below that point on screen, by the same amount in views
+    /// turned 90° and 180° as in one that is not turned.
+    pub fn check_label_beside_point(what: &str, c: &ToolContext, drive: impl Fn(&ToolContext) -> (Box<dyn Tool>, Point)) {
+        let offset = |deg: f64| {
+            let c = ToolContext { screen: turned_view(deg), ..*c };
+            let (t, at) = drive(&c);
+            crate::select::screen_offset(&c, measure_label(&*t, &c).unwrap_or_else(|| panic!("{what} at {deg}: no label")) - at)
+        };
+        let straight = offset(0.0);
+        assert!(straight.0 > 0.0 && straight.1 > 0.0, "{what}: {straight:?}");
+        for deg in [90.0, 180.0] {
+            let turned = offset(deg);
+            assert!((turned.0 - straight.0).abs() < 0.01 && (turned.1 - straight.1).abs() < 0.01, "{what} at {deg}: {turned:?}, not {straight:?}");
+        }
+    }
+
+    /// `drive` uses a tool in the view it is given; the measurement label it shows for `r` is right of
+    /// and below every corner of `r` on screen, in views turned 90° and 180° too.
+    pub fn check_label_beside_box(what: &str, c: &ToolContext, r: Rect, drive: impl Fn(&ToolContext) -> Box<dyn Tool>) {
+        for deg in [0.0, 90.0, 180.0] {
+            let c = ToolContext { screen: turned_view(deg), ..*c };
+            let label = measure_label(&*drive(&c), &c).unwrap_or_else(|| panic!("{what} at {deg}: no label"));
+            for corner in [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)] {
+                let (x, y) = crate::select::screen_offset(&c, label - corner);
+                assert!(x > 0.0 && y > 0.0, "{what} at {deg}: {label:?} is ({x}, {y}) from {corner:?}");
+            }
+        }
+    }
+
     pub fn cx<'a>(d: &'a Document, s: &'a Selection, p: &'a PaintDefaults) -> ToolContext<'a> {
         ToolContext {
             doc: d,
             ruler_origin: d.ruler_origin_for(0),
+            ruler_ticks: None,
             revision: (0, 0),
+            undo_step: 0,
+            step_undone: None,
             deferred_text_preview: false,
             selection: s,
             cancel_selection: None,
+            fit_bounds: None,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
+            new_art_basic: true,
             isolation: None,
             paint: p,
             outline: false,
+            show_artboards: true,
+            show_transparency_grid: false,
+            mask_view: false,
             smart_guides: true,
             snap_size_reference: None,
-            guides: true,
+            snap_to_slices: false,
+            guides_pickable: true,
             guides_visible: true,
+            allow_snapping: true,
             hide_templates: false,
             snap_to_grid: false,
             force_snap_to_grid: true,
@@ -957,6 +1189,7 @@ pub(crate) mod testutil {
             snap_to_glyph: false,
             glyph_snap: GlyphSnap::default(),
             corner_widgets: true,
+            edges: true,
             shape_widgets: true,
             radial_repeat_center: false,
             fill_active: true,
@@ -971,6 +1204,8 @@ pub(crate) mod testutil {
             scale_strokes: false,
             scale_symbol_art_strokes: false,
             glyph_bounds: false,
+            square_box: false,
+            deferred_box: None,
             preview_memo: None,
             unit: Unit::Points,
             bare_numbers_are_points: true,
@@ -980,8 +1215,8 @@ pub(crate) mod testutil {
             slices_hidden: false,
             slices_locked: false,
             auto_add_delete: true,
+            ease_arc_ends: false,
             select_new_art: true,
-            scissors_cut_width_profile: false,
             select_width_edited_paths: false,
             width_start_arrow: false,
             selection_tolerance: 3.0,
@@ -1000,34 +1235,46 @@ pub(crate) mod testutil {
             highlight_nearest_scissors_cut: false,
             snap_tolerance: 2.0,
             handles_multiple: true,
+            cmd_drag_scales_handles: false,
+            arrow_keys_move_handles: false,
+            alt_drag_keeps_copy: false,
+            // The engine has shown each preview a tool asked for, copies included.
+            copy_shown: true,
+            reflect_drag_draws_axis: false,
             corner_widget_max_angle: 177.0,
             move_locked_with_artboard: false,
             pen_rubber_band: true,
             curvature_rubber_band: true,
             placeholder_text: false,
+            new_type_attrs: None,
             typed_lists: true,
             smart_guide_color: guides::MAGENTA,
             alignment_guides: true,
             anchor_path_labels: true,
             measurement_labels: true,
-            measure_curve_normals: false,
-            measure_curve_normal_divisions: 20,
+            measure_curve_normal_divisions: addons::measure_inspect::DIVISIONS,
             transform_tools_guides: true,
             spacing_guides: true,
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_ctrl_axis_lock: false,
+            rotation_tick_step: rotation_step::DEFAULT_TICK,
+            rotation_shift_step: rotation_step::DEFAULT_SHIFT,
             rotation_level_guides: false,
             snap_to_last_location: false,
+            snap_moved_nearest: true,
+            snap_moved_tangent: true,
+            snap_scope: Default::default(),
             snapping_tolerance: 4.0,
             construction_angles: guides::construction_angles(guides::DEFAULT_CONSTRUCTION_ANGLES),
             type_path_angle_ticks: false,
             screen: None,
             plane_widget: Some(Default::default()),
             plane_targets: distort::perspective::widget::PlaneTargets::ALL,
-            precise_cursors: false,
             global_edit: &[],
             interaction_doc: None,
+            interaction_base: None,
         }
     }
 
@@ -1070,6 +1317,9 @@ pub(crate) mod testutil {
         HeldOutsideInputs(())
     }
 }
+
+#[cfg(test)]
+mod label_place_tests;
 
 #[cfg(test)]
 mod widget_order_tests;
@@ -1123,6 +1373,12 @@ mod cursor_tests {
             ("symbolScreener", Cursor::SymbolScreener),
             ("symbolStyler", Cursor::SymbolStyler),
             ("mesh", Cursor::MeshAdd),
+            ("lineSegment", Cursor::LineSegment),
+            ("arc", Cursor::Arc),
+            (three_point_arc::ID, Cursor::ThreePointArc),
+            ("spiral", Cursor::Spiral),
+            ("rectangularGrid", Cursor::RectangularGrid),
+            ("polarGrid", Cursor::PolarGrid),
         ] {
             assert_eq!(cursor_of(id), c, "{id}");
             assert_eq!(c.precise(), Cursor::Crosshair, "{id}");

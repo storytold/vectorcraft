@@ -74,6 +74,35 @@ fn clicks_inside_and_outside_an_artboard_fit_the_visible_object_in_one_undo_step
     }
 }
 
+/// Beside and on the artboard's edge, away from its handles, a click on an object still fits it and
+/// opens no dialog. A drag from the same place resizes the artboard in one undo step, and one that
+/// ends where it began records none.
+#[test]
+fn an_object_across_an_artboards_edge_is_fitted_by_a_click_and_a_drag_there_resizes() {
+    for x in [498.0, 502.0] {
+        let (mut s, id) = fixture(450.0, 100.0);
+        let before = s.doc().unwrap().doc.artboards[0].rect;
+        let history = s.doc().unwrap().history.undo.len();
+        for (to, steps) in [(x, 0), (x + 60.0, 1)] {
+            pointer(&mut s, PointerKind::Down, x, 130.0);
+            pointer(&mut s, PointerKind::Drag, x + 60.0, 130.0);
+            pointer(&mut s, PointerKind::Drag, to, 130.0);
+            pointer(&mut s, PointerKind::Up, to, 130.0);
+            assert_eq!(s.doc().unwrap().history.undo.len(), history + steps, "dragged from {x} to {to}");
+        }
+        assert_eq!(s.doc().unwrap().doc.artboards.len(), 1);
+        assert!(s.doc().unwrap().doc.artboards[0].rect.x1 > before.x1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.artboards[0].rect, before);
+
+        let requests = double_click(&mut s, x, 130.0, true);
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc.artboards.len(), 2);
+        assert_eq!(Some(st.doc.artboards[1].rect), st.doc.bounds_of(&[id], true));
+        assert!(!requests.iter().any(is_dialog));
+    }
+}
+
 #[test]
 fn the_topmost_group_is_fitted_instead_of_the_selection_or_its_clicked_child() {
     let (mut s, bottom) = fixture(100.0, 100.0);
@@ -208,6 +237,67 @@ fn a_press_near_art_that_fills_an_artboard_moves_that_artboard_at_any_zoom() {
         let rects: Vec<_> = st.doc.artboards.iter().map(|a| a.rect).collect();
         assert_eq!(rects, vec![Rect::new(0.0, 0.0, 500.0, 500.0), Rect::new(800.0, 0.0, 1300.0, 500.0)], "zoom {zoom}");
         assert_eq!(st.doc.bounds_of(&[group], true), Some(Rect::new(800.0, 0.0, 1300.0, 500.0)), "zoom {zoom}: the art moves with it");
+    }
+}
+
+/// Art that fills an artboard but for the shadow that reaches past its edge: a click selects that
+/// artboard. Elsewhere a click fits a new artboard to the art with its shadow.
+#[test]
+fn a_press_on_art_with_a_shadow_takes_the_artboard_it_fills() {
+    let filled = Rect::new(95.0, 95.0, 205.0, 165.0);
+    for fills in [true, false] {
+        let (mut s, id) = fixture(100.0, 100.0);
+        let shadow = json!({"x": 30, "y": 0, "blur": 0});
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "stylize.dropShadow", "params": shadow})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.bounds_of(&[id], true), Some(filled));
+        if fills {
+            s.execute("artboard.new", &json!({"x": filled.x0, "y": filled.y0, "width": filled.width(), "height": filled.height()})).unwrap();
+        }
+        s.set_tool_option("active", &json!(0));
+        pointer(&mut s, PointerKind::Down, 140.0, 125.0);
+        pointer(&mut s, PointerKind::Up, 140.0, 125.0);
+        let boards = &s.doc().unwrap().doc.artboards;
+        assert_eq!(boards.len(), 2, "filled: {fills}");
+        if fills {
+            assert_eq!(boards[1].rect, filled);
+        } else {
+            // The object and its shadow, 30 pt to the right.
+            let (b, art) = (boards[1].rect.inflate(1e-6, 1e-6), filled.union(filled + craft_geom::Vec2::new(30.0, 0.0)));
+            assert!(b.x0 <= art.x0 && b.y0 <= art.y0 && b.x1 >= art.x1 && b.y1 >= art.y1, "the shadow counts: {:?}", boards[1].rect);
+        }
+        assert_eq!(s.tool_options()["active"], 1, "filled: {fills}");
+    }
+}
+
+/// An artboard fitted to art with its shadow and one that the art fills without it both match a
+/// click on the art: the click selects the one on top.
+#[test]
+fn a_press_on_art_with_a_shadow_takes_the_topmost_artboard_that_matches() {
+    let filled = Rect::new(95.0, 95.0, 205.0, 165.0);
+    for filled_on_top in [true, false] {
+        let (mut s, id) = fixture(100.0, 100.0);
+        let shadow = json!({"x": 30, "y": 0, "blur": 0});
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "stylize.dropShadow", "params": shadow})).unwrap();
+        let add_filled = |s: &mut Session| {
+            let board = json!({"x": filled.x0, "y": filled.y0, "width": filled.width(), "height": filled.height()});
+            s.execute("artboard.new", &board).unwrap();
+        };
+        if !filled_on_top {
+            add_filled(&mut s);
+        }
+        s.execute("artboard.new", &json!({"x": 700, "y": 700, "width": 50, "height": 50})).unwrap();
+        let fitted = s.doc().unwrap().doc.artboards.len() - 1;
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("artboard.fitToSelection", &json!({"index": fitted})).unwrap();
+        assert_ne!(s.doc().unwrap().doc.artboards[fitted].rect, filled);
+        if filled_on_top {
+            add_filled(&mut s);
+        }
+        s.set_tool_option("active", &json!(0));
+        pointer(&mut s, PointerKind::Down, 140.0, 125.0);
+        pointer(&mut s, PointerKind::Up, 140.0, 125.0);
+        assert_eq!(s.doc().unwrap().doc.artboards.len(), 3, "filled on top: {filled_on_top}");
+        assert_eq!(s.tool_options()["active"], 2, "filled on top: {filled_on_top}");
     }
 }
 
