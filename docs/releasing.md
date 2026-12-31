@@ -97,7 +97,10 @@ serves the faces listed in `crates/text/web-fonts.txt` from its `fonts` folder, 
 beside it. The packages carry the craft-fonts fonts' licenses as `OFL-<family>.txt` and the licenses
 of the `assets/fonts` faces as `assets/fonts/OFL-<family>.txt`, or as `OFL-bundled-<family>.txt` beside
 `NOTICE` in the flat nightly archives and the nightly macOS app. Packaging fails when a font has no license (`packaging/env.sh`,
-`packaging/windows/font-licenses.ps1`). Bump the pins deliberately, in every job at once.
+`packaging/windows/font-licenses.ps1`). The same two files put the other license files that `NOTICE` names,
+the `licenses` folder included, in each package at the paths that `NOTICE` gives. The flat nightly
+archives and the nightly macOS app have their texts at the end of their copy of `NOTICE`. A new
+license file goes in `licenses`; one in another folder also needs a line in the lists of both files. Bump the pins deliberately, in every job at once.
 The build option is in
 [`docs/development.md`](development.md) › Fonts.
 
