@@ -470,10 +470,10 @@ pub struct Session {
     /// [`Session::record_action_studio_after`] records them.
     pub(crate) step_origins: cmd::actionstudio::StepOrigins,
     /// The effects whose replacement a frontend asks about ([`Session::watches_effect`]).
-    watched_effects: Arc<std::collections::HashSet<EffectSlot>>,
-    /// The watched effects that the running preview replaced, until [`Session::preview`] keeps them in its
-    /// interaction.
-    preview_replaced_effects: Vec<EffectSlot>,
+    watched_effects: std::collections::HashSet<EffectSlot>,
+    /// The watched effects that the running command, its steps or a preview replaced, until
+    /// [`Session::note_replaced_effects`] stops watching them or [`Session::preview`] keeps them in its interaction.
+    replaced_effects: Vec<EffectSlot>,
     /// The documents closed last ([`Session::closed_documents`]).
     pub(crate) closed: session::closed::Closed,
     /// Selection commands to replay before a batch step switches documents. Present only

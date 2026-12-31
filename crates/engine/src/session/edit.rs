@@ -1918,10 +1918,8 @@ impl Session {
     ) {
         let mut direct = std::mem::take(&mut it.preview_commands);
         direct.retain(|(_, params)| params[cmd::fileio::PREVIEW_OUTPUT_RECORDED] != true);
-        let replaced = std::mem::take(&mut it.replaced_effects);
         it.clear_preview_commands();
         let Some(journal_start) = journal_start.filter(|_| !direct.is_empty()) else { return };
-        self.unwatch_effects(&replaced);
         let preview = it.preview.clone().unwrap_or_else(|| direct.remove(0));
         let mut entry = preview_with_direct(preview, direct);
         if entry.0 != "command.batch" {
@@ -2442,6 +2440,8 @@ impl Session {
         // A selected object's converted appearance must not replace the current paints while
         // this tentative color-mode preview is still cancellable.
         let color_mode_paint = matches!(cmd, "file.documentColorMode" | "object.convertDocumentColorMode").then(|| self.paint.clone());
+        // The command that this preview runs in, if any, keeps what its own steps replaced.
+        let replaced_before = self.replaced_effects.len();
         let outer = std::mem::replace(&mut self.previewing, true);
         let rewrite_failed = rewrite_error.is_some();
         let r = if let Some(error) = rewrite_error {
@@ -2484,7 +2484,7 @@ impl Session {
         let after_paint = r.is_ok().then(|| (base, self.paint.clone()));
         let after_item = self.active_appearance_item.clone();
         let origins = self.take_preview_origins(cmd, &params);
-        let replaced_effects = std::mem::take(&mut self.preview_replaced_effects);
+        let replaced_effects = self.replaced_effects.split_off(replaced_before);
         // A preview advances rollbacks when it discards an earlier preview that allocated node IDs, or
         // fails after discarding an earlier preview's document change, even when the command activates
         // another document.

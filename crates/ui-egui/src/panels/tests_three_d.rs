@@ -468,6 +468,40 @@ fn a_transferred_copy_keeps_the_3d_settings_of_its_source() {
     assert_eq!([source, target], [json!(70.0), json!(50.0)]);
 }
 
+/// A whole appearance put in the place of an object's own replaces its 3D effect also when the new effect is
+/// equal to it. The object that gives the appearance keeps its settings.
+#[test]
+fn a_3d_effect_replaced_by_an_equal_one_takes_the_default_settings() {
+    let effects = |app: &VectorcraftApp, id: u64| {
+        let doc = &app.session.active().unwrap().doc;
+        doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects.clone()
+    };
+    let depths = ["given", "transferred", "copied", "styled", "redefined"].map(|way| {
+        depth_after(|app| {
+            let (kept, other) = beside_a_rotated_square(app);
+            app.run("appearance.transfer", json!({"source": kept, "target": other, "copy": true})).unwrap();
+            app.run("select.set", json!({"ids": [kept]})).unwrap();
+            app.run("graphicStyle.new", json!({"name": "Flat"})).unwrap();
+            app.run("select.set", json!({"ids": [other]})).unwrap();
+            app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+            assert_eq!(effects(app, kept), effects(app, other), "{way}");
+            let (command, params) = match way {
+                "given" => ("appearance.transfer", json!({"source": kept, "target": other, "copy": true})),
+                "transferred" => ("appearance.transfer", json!({"source": other, "target": kept, "copy": true})),
+                "copied" => ("appearance.copyFrom", json!({"source": other, "ids": [kept]})),
+                "styled" => {
+                    app.run("graphicStyle.new", json!({"name": "Red"})).unwrap();
+                    ("graphicStyle.apply", json!({"name": "Red", "ids": [kept]}))
+                }
+                _ => ("graphicStyle.redefine", json!({"name": "Flat", "id": other})),
+            };
+            app.run(command, params).unwrap();
+            app.run("select.set", json!({"ids": [kept]})).unwrap();
+        })
+    });
+    assert_eq!(depths, [70.0, 50.0, 50.0, 50.0, 50.0].map(|depth| json!(depth)));
+}
+
 /// Redefining a graphic style leaves the 3D effects of the objects linked to another style in place.
 #[test]
 fn a_redefined_style_keeps_the_3d_settings_of_objects_with_another_style() {
@@ -563,6 +597,41 @@ fn a_3d_effect_replaced_for_a_while_keeps_its_remembered_settings() {
     });
     assert_eq!([canceled, canceled_beside, failed], [70.0; 3].map(|depth| json!(depth)));
     assert_eq!([committed, committed_beside], [50.0; 2].map(|depth| json!(depth)));
+}
+
+/// What other commands do beside the replacement in a preview: a copy leaves it to the preview, which Cancel
+/// takes back. A failed batch keeps the preview it commits first, and a selection step that a previewed batch
+/// skips leaves the replacement of the steps before it.
+#[test]
+fn a_3d_effect_replaced_in_a_preview_counts_only_with_its_commit() {
+    let steps = [
+        json!({"command": "effect.remove", "params": {"index": 0, "item": null}}),
+        json!({"command": "effect.apply", "params": {"effect": "threeD.rotate", "item": null}}),
+    ];
+    let copied = depth_after(|app| {
+        app.session.begin_interaction("Edit").unwrap();
+        app.session.active_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        app.session.preview("command.batch", &json!({"commands": steps})).unwrap();
+        app.session.execute("edit.copy", &json!({})).unwrap();
+        app.session.discard_dialog_preview().unwrap();
+    });
+    let committed_by_a_failed_batch = depth_after(|app| {
+        app.session.begin_interaction("Edit").unwrap();
+        app.session.preview("command.batch", &json!({"commands": steps})).unwrap();
+        let refused = json!({"command": "effect.remove", "params": {"index": 9, "item": null}});
+        app.session.execute("command.batch", &json!({"commands": [refused]})).unwrap_err();
+        assert!(!app.session.in_interaction());
+    });
+    let with_a_skipped_step = depth_after(|app| {
+        let id = app.session.active().unwrap().selection.objects[0].0;
+        let [remove, apply] = steps.clone();
+        let skipped = json!({"command": "select.typePath", "params": {"ids": [id]}, "restoredSelection": true});
+        app.session.begin_interaction("Edit").unwrap();
+        let reply = app.session.preview("command.batch", &json!({"commands": [remove, apply, skipped]})).unwrap();
+        assert_eq!(reply["results"][2]["skipped"], json!(true));
+        app.session.commit_interaction().unwrap();
+    });
+    assert_eq!([copied, committed_by_a_failed_batch, with_a_skipped_step], [70.0, 50.0, 50.0].map(|depth| json!(depth)));
 }
 
 /// Edits of one document leave the settings remembered for the object with the same id in another one,

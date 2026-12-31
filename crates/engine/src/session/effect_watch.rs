@@ -1,9 +1,6 @@
 //! The places of effects that a frontend keeps something for, as the 3D and Materials panel keeps the settings
 //! of each object type, and whether a command put another effect there.
 
-use std::collections::HashSet;
-use std::sync::Arc;
-
 use vectorcraft_doc::{Document, Effect, NodeId};
 
 use crate::Session;
@@ -42,39 +39,36 @@ fn replaces_effects(command: &str) -> bool {
     )
 }
 
-/// The watched places before a command runs, and the effects in them when it can replace one.
+/// The effects in the watched places before a command runs, when it can replace one, and how many places
+/// [`Session::replaced_effects`] held.
 pub(crate) struct CommandWatch {
-    watched: Arc<HashSet<EffectSlot>>,
     effects: Vec<(EffectSlot, Effect)>,
+    replaced: usize,
 }
 
 impl Session {
     /// Watches the effect at `slot` until a command puts another effect, or none, in its place
     /// ([`Session::watches_effect`]).
     pub fn watch_effect(&mut self, slot: EffectSlot) {
-        Arc::make_mut(&mut self.watched_effects).insert(slot);
+        self.replaced_effects.retain(|replaced| *replaced != slot);
+        self.watched_effects.insert(slot);
     }
 
     /// Whether the effect at `slot` is watched, and no command has replaced it since. A replacement in a
     /// preview counts once the preview is committed.
     pub fn watches_effect(&self, slot: &EffectSlot) -> bool {
-        self.watched_effects.contains(slot)
+        self.watched_effects.contains(slot) && !self.replaced_effects.contains(slot)
     }
 
     /// Stops watching the effects at the places that `keep` turns down.
     pub fn retain_watched_effects(&mut self, keep: impl Fn(&EffectSlot) -> bool) {
-        if !self.watched_effects.iter().all(&keep) {
-            Arc::make_mut(&mut self.watched_effects).retain(keep);
-        }
+        self.watched_effects.retain(keep);
     }
 
     /// Stops watching the effects at `slots`, which were replaced.
     pub(crate) fn unwatch_effects(&mut self, slots: &[EffectSlot]) {
-        if !slots.is_empty() {
-            let watched = Arc::make_mut(&mut self.watched_effects);
-            for slot in slots {
-                watched.remove(slot);
-            }
+        for slot in slots {
+            self.watched_effects.remove(slot);
         }
     }
 
@@ -82,30 +76,38 @@ impl Session {
         effect_at(&self.docs.iter().find(|st| st.uid == slot.0)?.doc, slot)
     }
 
+    /// Notes that the running command gave objects `ids` of the active document a whole appearance in place of
+    /// their own, whose effects can be equal to the ones it replaced.
+    pub(crate) fn note_replaced_looks(&mut self, ids: &[NodeId]) {
+        let Some(uid) = self.active().map(|st| st.uid) else { return };
+        let slots = self.watched_effects.iter().filter(|slot| slot.0 == uid && ids.contains(&NodeId(slot.1)));
+        self.replaced_effects.extend(slots.copied());
+    }
+
     /// What [`Session::note_replaced_effects`] compares with after `command` ran.
     pub(crate) fn watch_command(&self, command: &str) -> CommandWatch {
         let slots = self.watched_effects.iter().filter(|_| replaces_effects(command));
         let effects = slots.filter_map(|slot| Some((*slot, self.effect_in(slot)?.clone()))).collect();
-        CommandWatch { watched: self.watched_effects.clone(), effects }
+        CommandWatch { effects, replaced: self.replaced_effects.len() }
     }
 
-    /// Stops watching the effects that the command which just ran replaced. In a preview, that waits for the
-    /// commit. A command whose edits were not `kept` replaced none, nor did its steps.
+    /// Notes the effects that the command which just ran replaced, and stops watching them when it is not a step
+    /// of another command. In a preview, and for a command that runs beside one, that waits for the commit. A
+    /// command whose edits were not `kept` replaced none, nor did its steps.
     pub(crate) fn note_replaced_effects(&mut self, watch: CommandWatch, kept: bool) {
         if !kept {
-            self.watched_effects = watch.watched;
-            self.preview_replaced_effects.clear();
+            self.replaced_effects.truncate(watch.replaced);
             return;
         }
         let replaced = watch.effects.into_iter().filter(|(slot, effect)| self.effect_in(slot) != Some(effect));
         let replaced: Vec<EffectSlot> = replaced.map(|(slot, _)| slot).collect();
-        if self.previewing {
-            self.preview_replaced_effects.extend(replaced);
-        } else if self.depth == 0 && self.in_interaction() {
-            // A command that runs beside a preview is dropped with it.
-            if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
-                it.replaced_effects.extend(replaced);
-            }
+        self.replaced_effects.extend(replaced);
+        if self.previewing || self.depth > 0 {
+            return;
+        }
+        let replaced = std::mem::take(&mut self.replaced_effects);
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.replaced_effects.extend(replaced);
         } else {
             self.unwatch_effects(&replaced);
         }

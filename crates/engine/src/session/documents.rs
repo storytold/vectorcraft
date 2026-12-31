@@ -246,7 +246,7 @@ impl Session {
             rotate_pivot_rel: None,
             step_origins: Vec::new(),
             watched_effects: Default::default(),
-            preview_replaced_effects: Vec::new(),
+            replaced_effects: Vec::new(),
             closed: Default::default(),
             batch_step_prefix: None,
             restoring_selection: false,

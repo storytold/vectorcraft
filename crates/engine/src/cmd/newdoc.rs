@@ -1454,7 +1454,9 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         let new = GraphicStyle { appearance, ..look.clone() };
         match d.graphic_style_index(DEFAULT_GRAPHIC_STYLE) {
             Some(i) if d.graphic_styles[i].same_look(&new) => {}
-            Some(i) => super::style::redefine_in(d, &before, i, new, None, chars),
+            Some(i) => {
+                super::style::redefine_in(d, &before, i, new, None, chars);
+            }
             None => {
                 let id = d.next_graphic_style_id();
                 d.graphic_styles.insert(0, GraphicStyle { name: DEFAULT_GRAPHIC_STYLE.to_string(), id, ..new });
