@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use craft_geom::PathData;
 use regex::RegexBuilder;
+use regex_syntax::is_word_character as is_word;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::value::color_is_finite;
@@ -28,10 +29,11 @@ use crate::inspect::char_stroke_scale;
 use super::colorcmds::keeping_series_paint;
 use super::gradient::run_stroke_weight;
 use super::object::transform_node;
+use super::paint::restore_unpainted_stroke;
 use super::select::{on_artboard, select_whole, walk_selectable};
 use super::stroke::STROKE_WEIGHTS;
 use super::typecmd::{TYPE_SIZES, change_font, local_type_value, refresh_bounds};
-use super::typemenu::{is_word, replace_match};
+use super::typemenu::replace_match;
 use super::wand::{fill_of, similar_paint, stroke_of};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 
@@ -80,8 +82,11 @@ pub fn specs() -> Vec<CommandSpec> {
 #[serde(tag = "kind", content = "index", rename_all = "camelCase")]
 pub enum SearchScope {
     #[default]
+    /// Searches the active document.
     Document,
+    /// Searches the artboard at the given index.
     Artboard(usize),
+    /// Searches the selected artwork.
     Selection,
 }
 
@@ -90,7 +95,9 @@ pub enum SearchScope {
 #[serde(rename_all = "lowercase")]
 pub enum LogicOp {
     #[default]
+    /// Requires both adjacent conditions to match.
     And,
+    /// Separates alternatives in the query.
     Or,
 }
 
@@ -99,14 +106,23 @@ pub enum LogicOp {
 #[serde(rename_all = "camelCase")]
 pub enum ConditionField {
     #[default]
+    /// Compares the text content.
     Text,
+    /// Compares the fill color.
     FillColor,
+    /// Compares the stroke color.
     StrokeColor,
+    /// Compares the stroke weight.
     StrokeWeight,
+    /// Compares the object opacity.
     Opacity,
+    /// Compares the font family.
     Font,
+    /// Compares the font size.
     FontSize,
+    /// Compares the object kind or path properties.
     Type,
+    /// Compares the object name.
     Name,
 }
 
@@ -115,16 +131,27 @@ pub enum ConditionField {
 #[serde(rename_all = "camelCase")]
 pub enum ConditionOp {
     #[default]
+    /// Looks for the pattern anywhere in the value.
     Contains,
+    /// Looks for the pattern as the entire value.
     Equals,
+    /// Looks for the pattern at the beginning of the value.
     StartsWith,
+    /// Matches a regular expression.
     Regex,
+    /// Matches the requested attribute.
     Is,
+    /// Matches the negated attribute condition.
     IsNot,
+    /// Matches paint within the given tolerance.
     Near,
+    /// Matches an equal number.
     Eq,
+    /// Matches an unequal number.
     Ne,
+    /// Matches a greater number.
     Gt,
+    /// Matches a smaller number.
     Lt,
 }
 
@@ -133,17 +160,25 @@ pub enum ConditionOp {
 #[serde(rename_all = "camelCase")]
 pub enum ObjectKind {
     #[default]
+    /// Matches ordinary paths.
     Path,
+    /// Matches point text.
     PointText,
+    /// Matches area text.
     AreaText,
+    /// Matches groups.
     Group,
+    /// Matches images.
     Image,
+    /// Matches compound paths.
     CompoundPath,
 }
 
 impl ObjectKind {
+    /// Lists the searchable object kinds.
     pub const ALL: [Self; 6] = [Self::Path, Self::PointText, Self::AreaText, Self::Group, Self::Image, Self::CompoundPath];
 
+    /// Returns the label shown in the search panel.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Path => "Path",
@@ -155,6 +190,7 @@ impl ObjectKind {
         }
     }
 
+    /// Checks whether the node has this object kind.
     pub fn matches_node(self, n: &Node) -> bool {
         match (self, &n.kind) {
             (Self::Path, NodeKind::Path { guide: false, .. }) => true,
@@ -167,6 +203,7 @@ impl ObjectKind {
         }
     }
 
+    /// Returns the searchable kind for a supported node.
     pub fn from_node(n: &Node) -> Option<Self> {
         match &n.kind {
             NodeKind::Path { guide: false, .. } => Some(Self::Path),
@@ -188,16 +225,23 @@ impl ObjectKind {
 #[serde(rename_all = "camelCase")]
 pub enum PathFilter {
     #[default]
+    /// Uses no additional path filter.
     All,
+    /// Selects the open or closed path filter.
     OpenClosed,
+    /// Selects the compound or plain path filter.
     Compound,
+    /// Selects the point count filter.
     PointCount,
+    /// Selects the length filter.
     Length,
 }
 
 impl PathFilter {
+    /// Lists the available path filters.
     pub const ALL: [Self; 5] = [Self::All, Self::OpenClosed, Self::Compound, Self::PointCount, Self::Length];
 
+    /// Returns the label shown in the search panel.
     pub const fn label(self) -> &'static str {
         match self {
             Self::All => "All",
@@ -214,21 +258,45 @@ impl PathFilter {
 #[serde(tag = "mode", rename_all = "camelCase")]
 pub enum PathSubFilter {
     #[default]
+    /// Matches paths without checking their properties.
     All,
+    /// Checks whether a path is closed.
     OpenClosed {
+        /// Chooses closed paths when true and open paths otherwise.
         closed: bool,
     },
+    /// Checks whether a path is compound.
     Compound {
+        /// Chooses compound paths when true and plain paths otherwise.
         compound: bool,
     },
+    /// Checks the inclusive point count bounds.
     PointCount {
+        /// Sets the optional lower bound.
         min: Option<usize>,
+        /// Sets the optional upper bound.
         max: Option<usize>,
     },
+    /// Checks the inclusive path length bounds.
     Length {
+        /// Sets the optional lower bound.
         min: Option<f64>,
+        /// Sets the optional upper bound.
         max: Option<f64>,
     },
+}
+
+impl PathSubFilter {
+    fn validate(&self, cmd: &str) -> Result<()> {
+        match *self {
+            Self::Length { min, max } if min.into_iter().chain(max).any(|v| !v.is_finite() || v < 0.0) => {
+                Err(bad(cmd, "path length bounds must be finite non-negative numbers"))
+            }
+            Self::Length { min: Some(min), max: Some(max) } if min > max => Err(bad(cmd, "path range min must not exceed max")),
+            Self::PointCount { min: Some(min), max: Some(max) } if min > max => Err(bad(cmd, "path range min must not exceed max")),
+            _ => Ok(()),
+        }
+    }
 }
 
 mod opt_color_serde {
@@ -237,10 +305,12 @@ mod opt_color_serde {
     use vectorcraft_color::Color;
     use vectorcraft_color::value::{color_is_finite, stored_color_value};
 
+    /// Serializes an optional color.
     pub fn serialize<S: Serializer>(color: &Option<Color>, s: S) -> std::result::Result<S::Ok, S::Error> {
         color.serialize(s)
     }
 
+    /// Reads an optional color and rejects nonfinite components.
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Color>, D::Error> {
         let v = Value::deserialize(d)?;
         if v.is_null() {
@@ -257,32 +327,49 @@ mod opt_color_serde {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ConditionValue {
+    /// Supplies a pattern and text matching options.
     Text {
+        /// Holds the text or regular expression to match.
         pattern: String,
         #[serde(default, rename = "matchCase")]
+        /// Controls whether matching is case sensitive.
         match_case: bool,
         #[serde(default, rename = "wholeWord")]
+        /// Checks the characters before and after the match.
         whole_word: bool,
     },
+    /// Supplies paint and an optional matching tolerance.
     Color {
         #[serde(default, with = "opt_color_serde")]
+        /// Holds the color or represents no paint.
         color: Option<Color>,
         #[serde(default = "default_color_tolerance")]
+        /// Sets the largest distance accepted by Near.
         tolerance: f64,
     },
+    /// Supplies a numeric comparison value.
     Number {
+        /// The number to compare.
         value: f64,
     },
+    /// Supplies a font family to match.
     Font {
+        /// The font family to match.
         value: String,
     },
+    /// Supplies the kind of object to match.
     ObjectType {
+        /// The kind of object to match.
         value: ObjectKind,
     },
+    /// Supplies the path properties to match.
     Path {
+        /// The path filter to apply.
         value: PathSubFilter,
     },
+    /// Supplies an object name pattern.
     Name {
+        /// The object name pattern to match.
         value: String,
     },
 }
@@ -297,6 +384,7 @@ impl ConditionField {
     pub const ALL: [Self; 9] =
         [Self::Type, Self::FillColor, Self::Font, Self::FontSize, Self::Name, Self::Opacity, Self::StrokeColor, Self::StrokeWeight, Self::Text];
 
+    /// Returns the label shown in the search panel.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Text => "Text",
@@ -311,6 +399,7 @@ impl ConditionField {
         }
     }
 
+    /// Lists the comparison operators accepted by the field.
     pub const fn operators(self) -> &'static [ConditionOp] {
         match self {
             Self::Text => &[ConditionOp::Contains, ConditionOp::Equals, ConditionOp::StartsWith, ConditionOp::Regex],
@@ -321,10 +410,12 @@ impl ConditionField {
         }
     }
 
+    /// Returns the initial comparison operator for the field.
     pub const fn default_op(self) -> ConditionOp {
         self.operators()[0]
     }
 
+    /// Returns the initial condition value for the field.
     pub fn default_value(self) -> ConditionValue {
         match self {
             Self::Text => ConditionValue::Text { pattern: String::new(), match_case: false, whole_word: false },
@@ -339,6 +430,7 @@ impl ConditionField {
         }
     }
 
+    /// Returns the initial replacement action for the field.
     pub fn default_replace(self) -> ReplaceAction {
         match self {
             Self::Text => ReplaceAction::Text(String::new()),
@@ -355,6 +447,7 @@ impl ConditionField {
 }
 
 impl ConditionOp {
+    /// Returns the label shown in the search panel.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Contains => "contains",
@@ -375,8 +468,11 @@ impl ConditionOp {
 /// One condition row in a [`SearchQuery`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchCondition {
+    /// Selects the attribute to search.
     pub field: ConditionField,
+    /// Selects the comparison to apply.
     pub op: ConditionOp,
+    /// Holds the comparison value.
     pub value: ConditionValue,
 }
 
@@ -387,11 +483,12 @@ impl Default for SearchCondition {
 }
 
 impl SearchCondition {
+    /// Creates a condition with the defaults for the field.
     pub fn for_field(field: ConditionField) -> Self {
         Self { field, op: field.default_op(), value: field.default_value() }
     }
 
-    /// Clamps `op` and swaps `value` whenever `field` changes so invalid queries cannot be built.
+    /// Changes the field and resets the operator and value when they do not fit the new field.
     pub fn set_field(&mut self, field: ConditionField) {
         if self.field == field {
             return;
@@ -437,11 +534,7 @@ impl SearchCondition {
             ConditionValue::Number { value } if !value.is_finite() => {
                 return Err(bad(cmd, "condition number must be finite"));
             }
-            ConditionValue::Path { value: PathSubFilter::Length { min, max } }
-                if min.is_some_and(|v| !v.is_finite()) || max.is_some_and(|v| !v.is_finite()) =>
-            {
-                return Err(bad(cmd, "path length bounds must be finite"));
-            }
+            ConditionValue::Path { value } => value.validate(cmd)?,
             _ => {}
         }
         Ok(())
@@ -452,11 +545,15 @@ impl SearchCondition {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchQuery {
     #[serde(default)]
+    /// Selects the portion of the document to search.
     pub scope: SearchScope,
+    /// Lists the conditions in query order.
     pub conditions: Vec<SearchCondition>,
     #[serde(default)]
+    /// Connects adjacent conditions.
     pub joiners: Vec<LogicOp>,
     #[serde(default, rename = "includeLockedHidden")]
+    /// Includes locked and hidden artwork when enabled.
     pub include_locked_hidden: bool,
     /// Optional explicit root IDs for [`SearchScope::Selection`] so navigation does not shrink
     /// the original selected scope when selecting individual matches.
@@ -500,22 +597,37 @@ impl SearchQuery {
 #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 pub enum ReplaceAction {
     #[default]
+    /// Counts matches without editing them.
     None,
+    /// Replaces matched text.
     Text(String),
+    /// Replaces the fill with a color or no paint.
     FillColor(#[serde(with = "opt_color_serde")] Option<Color>),
+    /// Replaces the stroke with a color or no paint.
     StrokeColor(#[serde(with = "opt_color_serde")] Option<Color>),
+    /// Replaces the fill with a linked swatch.
     FillSwatch {
+        /// Names the linked swatch.
         swatch: String,
+        /// Overrides the swatch tint with a percentage.
         tint: Option<f64>,
     },
+    /// Replaces the stroke with a linked swatch.
     StrokeSwatch {
+        /// Names the linked swatch.
         swatch: String,
+        /// Overrides the swatch tint with a percentage.
         tint: Option<f64>,
     },
+    /// Replaces the stroke weight.
     StrokeWeight(f64),
+    /// Replaces the object opacity.
     Opacity(f64),
+    /// Replaces the font family.
     Font(String),
+    /// Replaces the font size.
     FontSize(f64),
+    /// Replaces the object name.
     Name(String),
     /// Replaces each matched object in place with a copy of the template node ID fitted to the
     /// target object's geometric bounds.
@@ -576,6 +688,7 @@ impl<'de> Deserialize<'de> for ReplaceAction {
 }
 
 impl ReplaceAction {
+    /// Reports whether the action only counts matches.
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
     }
@@ -605,8 +718,11 @@ impl ReplaceAction {
 /// Summary returned by structured Search & Replace execution.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchReplaceResult {
+    /// Counts the objects the query matched.
     pub matched: usize,
+    /// Counts the objects the action changed.
     pub updated: usize,
+    /// Counts the matched objects the action could not change.
     pub skipped: usize,
 }
 
@@ -677,7 +793,7 @@ fn compile_text_regex(pattern: &str, match_case: bool, whole_word: bool) -> std:
     if hir.properties().minimum_len().unwrap_or(0) == 0 {
         return Err("regex may match an empty string".into());
     }
-    let expr = if whole_word { format!(r"\b(?:{pattern})\b") } else { pattern.to_string() };
+    let expr = if whole_word { format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}") } else { pattern.to_string() };
     RegexBuilder::new(&expr).case_insensitive(!match_case).size_limit(REGEX_SIZE).build().map_err(|e| e.to_string())
 }
 
@@ -734,6 +850,10 @@ fn text_matches_eq(hay: &str, needle: &str, match_case: bool) -> bool {
     if match_case { hay == needle } else { hay.to_lowercase() == needle.to_lowercase() }
 }
 
+fn text_chars_eq(a: char, b: char, match_case: bool) -> bool {
+    a == b || !match_case && a.to_lowercase().eq(b.to_lowercase())
+}
+
 fn text_starts_with(hay: &str, needle: &str, match_case: bool, whole_word: bool) -> Option<usize> {
     let nc: Vec<char> = needle.chars().collect();
     if nc.is_empty() {
@@ -743,8 +863,7 @@ fn text_starts_with(hay: &str, needle: &str, match_case: bool, whole_word: bool)
     if hc.len() < nc.len() {
         return None;
     }
-    let eq = |a: char, b: char| if match_case { a == b } else { a == b || a.to_lowercase().eq(b.to_lowercase()) };
-    if !(0..nc.len()).all(|k| eq(hc[k].1, nc[k])) {
+    if !(0..nc.len()).all(|k| text_chars_eq(hc[k].1, nc[k], match_case)) {
         return None;
     }
     if whole_word && hc.get(nc.len()).is_some_and(|(_, c)| is_word(*c)) {
@@ -753,10 +872,40 @@ fn text_starts_with(hay: &str, needle: &str, match_case: bool, whole_word: bool)
     Some(hc.get(nc.len()).map_or(hay.len(), |(idx, _)| *idx))
 }
 
-/// Byte ranges in `t.plain_text()` matched by a `CompiledCond::Text`.
-///
-/// Scans the full plain text once in reading order so run-contained and run-spanning occurrences
-/// are both found cleanly without duplicates.
+/// Advances a prefix match, falling back to the longest prefix that still fits.
+fn advance_prefix(needle: &[char], prefixes: &[usize], mut matched: usize, ch: char, match_case: bool) -> usize {
+    while matched > 0 && !text_chars_eq(needle[matched], ch, match_case) {
+        matched = prefixes[matched - 1];
+    }
+    matched + usize::from(text_chars_eq(needle[matched], ch, match_case))
+}
+
+fn literal_hit_ranges(plain: &str, pattern: &str, match_case: bool, whole_word: bool) -> Vec<(usize, usize)> {
+    let needle: Vec<char> = pattern.chars().collect();
+    let mut prefixes = vec![0; needle.len()];
+    for (i, &ch) in needle.iter().enumerate().skip(1) {
+        prefixes[i] = advance_prefix(&needle, &prefixes, prefixes[i - 1], ch, match_case);
+    }
+
+    let chars: Vec<(usize, char)> = plain.char_indices().collect();
+    let mut hits = Vec::new();
+    let mut matched = 0;
+    for (i, &(_, ch)) in chars.iter().enumerate() {
+        matched = advance_prefix(&needle, &prefixes, matched, ch, match_case);
+        if matched == needle.len() {
+            let start = i + 1 - matched;
+            let prev = start.checked_sub(1).map(|j| chars[j].1);
+            let next = chars.get(i + 1);
+            if !whole_word || (!prev.is_some_and(is_word) && !next.is_some_and(|&(_, c)| is_word(c))) {
+                hits.push((chars[start].0, next.map_or(plain.len(), |&(byte, _)| byte)));
+            }
+            matched = prefixes[matched - 1];
+        }
+    }
+    hits
+}
+
+/// Finds byte ranges in the full plain text, including overlapping literal hits.
 fn text_hit_ranges(t: &TextObject, cond: &CompiledCond) -> Vec<(usize, usize)> {
     let CompiledCond::Text { op, pattern, match_case, whole_word, regex } = cond else { return vec![] };
     if pattern.is_empty() {
@@ -764,28 +913,7 @@ fn text_hit_ranges(t: &TextObject, cond: &CompiledCond) -> Vec<(usize, usize)> {
     }
     let plain = t.plain_text();
     match op {
-        ConditionOp::Contains => {
-            let mut hits = vec![];
-            let nc: Vec<char> = pattern.chars().collect();
-            let hc: Vec<(usize, char)> = plain.char_indices().collect();
-            let eq = |a: char, b: char| if *match_case { a == b } else { a == b || a.to_lowercase().eq(b.to_lowercase()) };
-            let mut i = 0;
-            while i + nc.len() <= hc.len() {
-                if (0..nc.len()).all(|k| eq(hc[i + k].1, nc[k])) {
-                    let prev = i.checked_sub(1).and_then(|j| hc.get(j).map(|x| x.1));
-                    let next = hc.get(i + nc.len()).map(|x| x.1);
-                    if !*whole_word || (!prev.is_some_and(is_word) && !next.is_some_and(is_word)) {
-                        let start = hc[i].0;
-                        let end = hc.get(i + nc.len()).map_or(plain.len(), |x| x.0);
-                        hits.push((start, end));
-                        i += nc.len();
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-            hits
-        }
+        ConditionOp::Contains => literal_hit_ranges(&plain, pattern, *match_case, *whole_word),
         ConditionOp::Equals => {
             if text_matches_eq(&plain, pattern, *match_case) {
                 vec![(0, plain.len())]
@@ -889,10 +1017,10 @@ impl CompiledCond {
         }
     }
 
-    /// Whether `n`, in whose text this condition has the hits `hits`, meets the condition.
-    fn matches(&self, n: &Node, hits: &[(usize, usize)], mode: ColorMode, in_compound: bool) -> bool {
+    /// Checks the condition against the object. Text content is checked separately.
+    fn matches_object(&self, n: &Node, mode: ColorMode, in_compound: bool) -> bool {
         match self {
-            Self::Text { .. } => !hits.is_empty(),
+            Self::Text { .. } => false,
             Self::FillColor { op, paint, tolerance } => match &n.kind {
                 NodeKind::Text(t) => {
                     if t.runs.is_empty() {
@@ -1075,6 +1203,27 @@ fn masked_ranges(spans: &[Range<usize>], mask: &[bool]) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// Keeps the first nonoverlapping hits within the allowed ranges for one condition.
+fn keep_text_hits(found: &[(usize, usize)], allowed: Option<&[(usize, usize)]>, hits: &mut Vec<(usize, usize)>) {
+    let mut end = 0;
+    let mut allowed = allowed.map(|ranges| ranges.iter().peekable());
+    for &(start, stop) in found {
+        if start < end {
+            continue;
+        }
+        if let Some(ranges) = &mut allowed {
+            while ranges.peek().is_some_and(|range| range.1 <= start) {
+                let _ = ranges.next();
+            }
+            if ranges.peek().is_none_or(|range| start < range.0 || range.1 < stop) {
+                continue;
+            }
+        }
+        hits.push((start, stop));
+        end = stop;
+    }
+}
+
 /// Matches runs and text hits in an `and` group that passed the object-level checks.
 /// Style conditions must hold together on one run. Every run a text hit touches must meet them.
 /// `group_hits` has the text hits of each condition.
@@ -1091,21 +1240,18 @@ fn match_text_group(t: &TextObject, group: &[CompiledCond], group_hits: &[Vec<(u
     if styled && !run_mask.contains(&true) {
         return None;
     }
+    let allowed = styled.then(|| masked_ranges(&spans, &run_mask));
     let mut hits = Vec::new();
     let mut has_text = false;
     for (_, found) in group.iter().zip(group_hits).filter(|(cond, _)| matches!(cond, CompiledCond::Text { .. })) {
         has_text = true;
         let before = hits.len();
-        hits.extend(found.iter().filter(|hit| !styled || touched_runs(&spans, **hit).all(|run| run_mask[run])));
+        keep_text_hits(found, allowed.as_deref(), &mut hits);
         if hits.len() == before {
             return None;
         }
     }
-    let ranges = match (has_text, styled) {
-        (true, _) => Some(hits),
-        (false, true) => Some(masked_ranges(&spans, &run_mask)),
-        (false, false) => None,
-    };
+    let ranges = if has_text { Some(hits) } else { allowed };
     if has_text && styled {
         let mut hit_runs = vec![false; run_mask.len()];
         for hit in ranges.iter().flatten() {
@@ -1243,6 +1389,35 @@ fn evaluate_query_for(s: &Session, query: &SearchQuery, cmd: &str) -> Result<Vec
     Ok(ids)
 }
 
+/// Whether `node` can match an `and` group. It checks the conditions on the object first, and only then calls `scan` for each
+/// Text condition and puts its hits in `hits`, which has one list for each condition of the group.
+fn collect_group_hits(
+    node: &Node,
+    group: &[CompiledCond],
+    has_text: bool,
+    mode: ColorMode,
+    in_compound: bool,
+    hits: &mut [Vec<(usize, usize)>],
+    mut scan: impl FnMut(&CompiledCond) -> Vec<(usize, usize)>,
+) -> bool {
+    let is_text = matches!(node.kind, NodeKind::Text(_));
+    let passes_object_checks = group.iter().all(|cond| {
+        matches!(cond, CompiledCond::Text { .. }) || (is_text && has_text && cond.is_per_run_style()) || cond.matches_object(node, mode, in_compound)
+    });
+    if !passes_object_checks {
+        return false;
+    }
+    for (cond, found) in group.iter().zip(hits) {
+        if matches!(cond, CompiledCond::Text { .. }) {
+            *found = scan(cond);
+            if found.is_empty() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Calls `found` in paint order for each matching object, including the matched runs and ranges for text.
 /// An error can end the search before all matches reach `found`.
 fn find_matches(s: &Session, query: &SearchQuery, cmd: &str, mut found: impl FnMut(NodeMatchInfo)) -> Result<()> {
@@ -1275,16 +1450,10 @@ fn find_matches(s: &Session, query: &SearchQuery, cmd: &str, mut found: impl FnM
         };
         slices.clear();
         hits.clear();
+        hits.resize_with(compiled.len(), Vec::new);
         for (slice, has_text) in &groups {
-            let mut matches_group = true;
-            for cond in &compiled[slice.clone()] {
-                let found = text.map_or_else(Vec::new, |t| text_hit_ranges(t, cond));
-                // The text hits determine which runs have to meet the style conditions.
-                let defer_style = text.is_some() && *has_text && cond.is_per_run_style();
-                matches_group &= defer_style || cond.matches(node, &found, mode, in_compound);
-                hits.push(found);
-            }
-            if matches_group {
+            let scan = |cond: &CompiledCond| text.map_or_else(Vec::new, |t| text_hit_ranges(t, cond));
+            if collect_group_hits(node, &compiled[slice.clone()], *has_text, mode, in_compound, &mut hits[slice.clone()], scan) {
                 slices.push(slice.clone());
             }
         }
@@ -1423,6 +1592,7 @@ fn replace_paint_on_node(n: &mut Node, paint: Paint, is_fill: bool, run_mask: Op
             if is_fill {
                 n.appearance.set_fill(paint);
             } else {
+                restore_unpainted_stroke(&mut n.appearance, None, &paint);
                 n.appearance.set_stroke(paint);
             }
             NodeReplaceOutcome::Updated
@@ -1656,11 +1826,17 @@ fn remap_copied_refs(node: &mut Node, renamed: &HashMap<NodeId, NodeId>) {
     }
 }
 
+fn is_graph_art(node: &Node) -> bool {
+    let extras = node.extras();
+    extras.graph.is_some() || extras.graph_design_art || extras.graph_axes
+}
+
 fn has_protected_descendant(node: &Node, locks: &LockedArtboards<'_>, guides_locked: bool) -> bool {
     node.children().into_iter().flatten().any(|child| {
         !child.visible
             || child.locked
             || child.is_template()
+            || is_graph_art(child)
             || (guides_locked && matches!(child.kind, NodeKind::Path { guide: true, .. }))
             || locks.holds_id(child.id)
             || has_protected_descendant(child, locks, guides_locked)
@@ -1724,20 +1900,33 @@ fn restore_fitted_links(source: &Node, replacement: &mut Node, source_ids: &Hash
     }
 }
 
+fn can_replace_shape(doc: &Document, id: NodeId, ancestry: &[NodeId], is_plain_path_template: bool, guides_locked: bool) -> bool {
+    let in_compound = ancestry
+        .iter()
+        .filter(|&&ancestor| ancestor != id)
+        .any(|&ancestor| doc.node(ancestor).is_some_and(|node| matches!(node.kind, NodeKind::Compound { .. })));
+    if in_compound && !is_plain_path_template {
+        return false;
+    }
+    !is_clipping_target(doc, id)
+        && !ancestry.iter().any(|&ancestor| doc.node(ancestor).is_some_and(is_graph_art))
+        && !doc.node(id).is_some_and(|n| has_protected_descendant(n, &doc.locked_artboards(), guides_locked))
+}
+
 fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], template_id: u64, cmd: &str) -> Result<SearchReplaceResult> {
-    let (template, template_bounds) = {
-        let doc = &s.doc()?.doc;
-        let symbols = doc.symbol_boxes();
-        let node = doc.node(NodeId(template_id)).ok_or_else(|| bad(cmd, format!("template object {template_id} not found")))?;
-        if !is_art_node(node) {
-            return Err(bad(cmd, "template object must be an art object"));
-        }
-        let bounds = node.geometric_bounds_with(&symbols).ok_or_else(|| bad(cmd, "template object has no bounds"))?;
-        (node.clone(), bounds)
-    };
+    let doc = &s.doc()?.doc;
+    let template = doc.node(NodeId(template_id)).ok_or_else(|| bad(cmd, format!("template object {template_id} not found")))?;
+    if !is_art_node(template) {
+        return Err(bad(cmd, "template object must be an art object"));
+    }
+    let template_bounds = template.geometric_bounds_with(&doc.symbol_boxes()).ok_or_else(|| bad(cmd, "template object has no bounds"))?;
+    let matched = matches.len();
+    if matched == 0 {
+        return Ok(SearchReplaceResult::default());
+    }
+    let template = template.clone();
     let is_plain_path_template = matches!(template.kind, NodeKind::Path { guide: false, .. });
 
-    let matched = matches.len();
     if exceeds_shape_replacement_limit(template.count_with_masks(), matched) {
         return Err(bad(cmd, format!("the replacements would hold more than {MAX_SHAPE_REPLACEMENT_OBJECTS} objects")));
     }
@@ -1754,39 +1943,12 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
             if info.id.0 == template_id {
                 continue;
             }
-            let target_ancestry = ancestries.get(&info.id).cloned().unwrap_or_default();
-            if target_ancestry.iter().any(|id| replaced_ancestors.contains(id)) {
-                skipped += 1;
-                continue;
-            }
-            if target_ancestry.contains(&NodeId(template_id)) || template_ancestry.contains(&info.id) {
-                skipped += 1;
-                continue;
-            }
-            let in_compound = d
-                .ancestry(info.id)
-                .into_iter()
-                .flatten()
-                .any(|aid| aid != info.id && d.node(aid).is_some_and(|a| matches!(a.kind, NodeKind::Compound { .. })));
-            if in_compound && !is_plain_path_template {
-                skipped += 1;
-                continue;
-            }
-            let protected = d.node(info.id).is_some_and(|n| has_protected_descendant(n, &d.locked_artboards(), guides_locked));
-            if protected {
-                skipped += 1;
-                continue;
-            }
-            if is_clipping_target(d, info.id) {
-                skipped += 1;
-                continue;
-            }
-            let graph_owned = d
-                .ancestry(info.id)
-                .into_iter()
-                .flatten()
-                .any(|id| d.node(id).is_some_and(|n| n.extras().graph.is_some() || n.extras().graph_design_art || n.extras().graph_axes));
-            if graph_owned {
+            let target_ancestry = ancestries.get(&info.id).map_or(&[][..], Vec::as_slice);
+            if target_ancestry.iter().any(|id| replaced_ancestors.contains(id))
+                || target_ancestry.contains(&NodeId(template_id))
+                || template_ancestry.contains(&info.id)
+                || !can_replace_shape(d, info.id, target_ancestry, is_plain_path_template, guides_locked)
+            {
                 skipped += 1;
                 continue;
             }
@@ -1845,7 +2007,7 @@ fn execute_search_replace_for(s: &mut Session, query: &SearchQuery, replace: &Re
     let mut matches = Vec::new();
     find_matches(s, query, cmd, |found| matches.push(found))?;
     let matched = matches.len();
-    if matched == 0 || replace.is_none() {
+    if replace.is_none() {
         return Ok(SearchReplaceResult { matched, updated: 0, skipped: 0 });
     }
 
@@ -1854,6 +2016,9 @@ fn execute_search_replace_for(s: &mut Session, query: &SearchQuery, replace: &Re
     }
 
     let paint = replacement_paint(s, replace, cmd)?;
+    if matched == 0 {
+        return Ok(SearchReplaceResult::default());
+    }
 
     let ids: Vec<NodeId> = matches.iter().map(|m| m.id).collect();
     let mut updated = 0usize;
@@ -3050,6 +3215,171 @@ mod tests {
 
     const RED: &str = "#ff0000";
     const BLUE: &str = "#0000ff";
+
+    #[test]
+    fn an_overlapping_hit_can_pass_the_style_filter() {
+        let (mut s, id) = text_of_runs(&[("a", BLUE, 12.0), ("a", RED, 12.0), ("a", RED, 20.0)]);
+        let query = joined(vec![contains("aa"), filled(RED)], LogicOp::And);
+        let mut ranges = None;
+        find_matches(&s, &query, "edit.search", |info| ranges = info.text_ranges).unwrap();
+        assert_eq!(ranges, Some(vec![(1, 3)]));
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::Text("X".into())).unwrap();
+        assert_eq!(result, SearchReplaceResult { matched: 1, updated: 1, skipped: 0 });
+        assert_eq!(plain_text(&s, id), "aX");
+    }
+
+    #[test]
+    fn text_only_contains_keeps_nonoverlapping_byte_ranges() {
+        for (text, pattern, expected) in [("aaaa", "aa", vec![(0, 2), (2, 4)]), ("🙂ÉK靴", "ék靴", vec![(4, 12)])] {
+            let (s, _) = text_of_runs(&[(text, RED, 12.0)]);
+            let query = joined(vec![contains(pattern)], LogicOp::And);
+            let mut ranges = None;
+            find_matches(&s, &query, "edit.search", |info| ranges = info.text_ranges).unwrap();
+            assert_eq!(ranges, Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_rejected_object_condition_prevents_text_scans_in_its_group() {
+        let (s, id) = text_of_runs(&[("aaa", RED, 12.0)]);
+        let doc = &s.doc().unwrap().doc;
+        let node = doc.node(id).unwrap();
+        let condition = SearchCondition { op: ConditionOp::Regex, ..contains("a") };
+        let budget = Rc::new(Cell::new(REGEX_TIME));
+        for conditions in [[condition.clone(), named("Other")], [named("Other"), condition.clone()]] {
+            let group: Vec<_> = conditions.iter().map(|cond| compile_condition(cond, &budget, "edit.search").unwrap()).collect();
+            let mut hits = [Vec::new(), Vec::new()];
+            let mut scans = 0;
+            let matched = collect_group_hits(node, &group, true, doc.color_mode, false, &mut hits, |_| {
+                scans += 1;
+                vec![(0, 1)]
+            });
+            assert!(!matched);
+            assert_eq!(scans, 0);
+        }
+    }
+
+    #[test]
+    fn whole_word_checks_only_characters_outside_a_hit() {
+        for (op, pattern) in [(ConditionOp::Regex, r"C\+\+"), (ConditionOp::Contains, "C++")] {
+            let value = ConditionValue::Text { pattern: pattern.into(), match_case: true, whole_word: true };
+            let query = joined(vec![SearchCondition { field: ConditionField::Text, op, value }], LogicOp::And);
+            let (s, _) = text_of_runs(&[("C++ code C++x xC++ C++\u{301}", RED, 12.0)]);
+            let mut ranges = None;
+            find_matches(&s, &query, "edit.search", |info| ranges = info.text_ranges).unwrap();
+            assert_eq!(ranges, Some(vec![(0, 3)]));
+            let (s, _) = text_of_runs(&[("C++x", RED, 12.0)]);
+            assert!(evaluate_query(&s, &query).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn replacing_an_unpainted_stroke_restores_the_set_stroke_width() {
+        let (mut s, target, reference, _, _) = setup_doc();
+        s.execute("paint.setStroke", &json!({"ids": [target.0, reference.0], "none": true})).unwrap();
+
+        let query = joined(vec![named("Hero Rect")], LogicOp::And);
+        let result = s.execute("edit.findReplace", &json!({"query": query, "replace": {"kind": "strokeColor", "value": RED}})).unwrap();
+        assert_eq!(result, json!({"matched": 1, "updated": 1, "skipped": 0}));
+        s.execute("paint.setStroke", &json!({"ids": [reference.0], "color": RED})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let (paint, width) = stroke_of(doc.node(target).unwrap());
+        assert!(width > 0.0);
+        assert_eq!((paint, width), stroke_of(doc.node(reference).unwrap()));
+    }
+
+    #[test]
+    fn shape_replacement_skips_a_group_containing_a_live_graph() {
+        let (mut s, template, sibling, _, _) = setup_doc();
+        let graph =
+            s.execute("graph.create", &json!({"type": "column", "x": 20, "y": 20, "width": 200, "height": 140})).unwrap()["id"].as_u64().unwrap();
+        s.execute("graph.setData", &json!({"id": graph, "rows": [[10], [20]]})).unwrap();
+        let group = s.execute("object.group", &json!({"ids": [graph, sibling.0]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.setProps", &json!({"ids": [group], "name": "Graph container"})).unwrap();
+
+        let query = joined(vec![named("Graph container")], LogicOp::And);
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(result, SearchReplaceResult { matched: 1, updated: 0, skipped: 1 });
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.parent_of(NodeId(graph)), Some(NodeId(group)));
+        assert!(doc.node(NodeId(graph)).unwrap().extras().graph.is_some());
+    }
+
+    #[test]
+    fn invalid_path_bounds_are_errors_for_both_operators() {
+        let (s, _, _, _, _) = setup_doc();
+        for op in [ConditionOp::Is, ConditionOp::IsNot] {
+            for filter in [
+                PathSubFilter::PointCount { min: Some(5), max: Some(2) },
+                PathSubFilter::Length { min: Some(30.0), max: Some(10.0) },
+                PathSubFilter::Length { min: Some(-1.0), max: None },
+                PathSubFilter::Length { min: None, max: Some(-1.0) },
+                PathSubFilter::Length { min: Some(f64::NAN), max: None },
+                PathSubFilter::Length { min: None, max: Some(f64::INFINITY) },
+            ] {
+                let condition = SearchCondition { field: ConditionField::Type, op, value: ConditionValue::Path { value: filter } };
+                let query = joined(vec![condition], LogicOp::And);
+                assert!(evaluate_query(&s, &query).is_err(), "{query:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_references_are_checked_even_when_nothing_matches() {
+        let (mut s, _, _, _, _) = setup_doc();
+        let query = joined(vec![named("No object by this name")], LogicOp::And);
+        let swatch = ReplaceAction::FillSwatch { swatch: "No swatch by this name".into(), tint: None };
+        let error = execute_search_replace(&mut s, &query, &swatch).unwrap_err();
+        assert!(error.to_string().contains("replacement swatch"));
+        let error = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(u64::MAX)).unwrap_err();
+        assert!(error.to_string().contains("template object"));
+    }
+
+    #[test]
+    fn replacement_none_returns_the_match_count_without_editing() {
+        let (mut s, _, _, _, _) = setup_doc();
+        let query = joined(vec![contains("hello")], LogicOp::And);
+        let before = s.doc().unwrap().history.undo.len();
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::None).unwrap();
+        assert_eq!(result, SearchReplaceResult { matched: 2, updated: 0, skipped: 0 });
+        assert_eq!(s.doc().unwrap().history.undo.len(), before);
+    }
+
+    #[test]
+    fn a_non_path_template_skips_a_member_of_an_isolated_compound() {
+        let (mut s, target, sibling, template, _) = setup_doc();
+        s.execute("select.set", &json!({"ids": [target.0, sibling.0]})).unwrap();
+        let compound = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.isolate", &json!({"id": compound})).unwrap();
+        let query = joined(vec![named("Hero Rect")], LogicOp::And);
+
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(result, SearchReplaceResult { matched: 1, updated: 0, skipped: 1 });
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.parent_of(target), Some(NodeId(compound)));
+        assert!(doc.node(target).unwrap().path_data().is_some());
+    }
+
+    #[test]
+    fn search_rejects_an_artboard_index_missing_from_the_document() {
+        let (mut s, _, _, _, _) = setup_doc();
+        let mut query = joined(vec![contains("hello")], LogicOp::And);
+        query.scope = SearchScope::Artboard(s.doc().unwrap().doc.artboards.len());
+        let error = s.execute("edit.search", &json!({"query": query})).unwrap_err();
+        assert!(error.to_string().contains("no artboard at index"));
+    }
+
+    #[test]
+    fn malformed_search_select_indices_leave_the_selection_unchanged() {
+        let (mut s, selected, _, _, _) = setup_doc();
+        s.execute("select.set", &json!({"ids": [selected.0]})).unwrap();
+        let query = joined(vec![contains("hello")], LogicOp::And);
+        for index in [json!(-1), json!(0.5), json!("0")] {
+            let error = s.execute("edit.searchSelect", &json!({"query": query, "index": index})).unwrap_err();
+            assert!(error.to_string().contains("non-negative integer"));
+            assert_eq!(s.doc().unwrap().selection.objects, vec![selected]);
+        }
+    }
 
     #[test]
     fn an_or_branch_that_matches_the_object_replaces_its_whole_text() {

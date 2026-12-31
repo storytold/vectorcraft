@@ -29030,20 +29030,23 @@ object is not accepted, so give RGB as a hex string, an array or a tagged `{"mod
 `{kind: "number"|"font"|"name"|"objectType"|"path", value}`. Type's `objectType` values are exactly `path`,
 `pointText`, `areaText`, `group`, `image` and `compoundPath`. For path filters, use `kind: "path"` with `value` set to
 `{"mode":"all"}`, `{"mode":"openClosed","closed":bool}`, `{"mode":"compound","compound":bool}`,
-`{"mode":"pointCount","min"?:n,"max"?:n}` or `{"mode":"length","min"?:pt,"max"?:pt}`. `replace` is
+`{"mode":"pointCount","min"?:n,"max"?:n}` or `{"mode":"length","min"?:pt,"max"?:pt}`.
+A path range with `min` above `max` is an error. Length bounds must be finite and non-negative. `replace` is
 `{kind: "none"}` or an action
 `{kind: "text"|"fillColor"|"strokeColor"|"strokeWeight"|"opacity"|"font"|"fontSize"|"name"|"shape", value}`, where
 `fillColor` and `strokeColor` also accept `value: {swatch, tint?}`, with `tint` a number from 0 to 100, to keep a global
 or spot swatch link. A `text` action replaces the text that the conditions match: the hits of the text conditions, the
-runs that meet the style conditions, or the whole text for an object that other conditions match. `shape`
+runs that meet the style conditions, or the whole text for an object that other conditions match. A query with only
+text conditions applies a style replacement to the whole text object. An `and` group that has both text and style
+conditions applies a style replacement only to the runs its accepted text hits touch. `shape`
 takes a template node id and fits a copy into each matched object's bounds; the template itself is left
 unchanged, and matches inside or containing the template are skipped and counted. Targets that are clipping paths,
-graph-owned marks, or groups with locked or hidden descendants are skipped and counted. Children of a compound path
-are skipped when the template is not a plain path. A request whose estimated copies exceed 250,000 objects is
-rejected before editing. Copies retain internal connector, clipping, mask, trace and fitted-type references. A regex
-that can match an empty string or that compiles to more than 2 MiB is rejected, and a search whose regexes run for more
-than 2 seconds ends with an error. Empty numeric condition and replacement fields are errors; the panel shows
-the error and disables Replace All until a number is entered.
+graphs, graph-owned marks, or groups with graphs or locked or hidden descendants are skipped and counted. Children of
+a compound path are skipped when the template is not a plain path. A request whose estimated copies exceed 250,000
+objects is rejected before editing. Copies retain internal connector, clipping, mask, trace and fitted-type references.
+An empty regular expression matches nothing. A nonempty regex that can match an empty string or compiles to more than
+2 MiB is rejected, and a search whose regexes run for more than 2 seconds ends with an error. Empty numeric condition
+and replacement fields are errors. The panel shows the error and disables Replace All until a number is entered.
 
 ```json
 {"name":"run_command","arguments":{"command":"edit.findNext","params":{"find":"colour","wholeWord":true}}}

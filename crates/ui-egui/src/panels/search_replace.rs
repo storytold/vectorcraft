@@ -43,7 +43,6 @@ use vectorcraft_engine::cmd::search_replace::{
     ConditionField, ConditionOp, ConditionValue, LogicOp, MAX_CONDITIONS, ObjectKind, PathFilter, PathSubFilter, ReplaceAction, SearchCondition,
     SearchQuery, SearchScope, evaluate_query, validate_text_regex,
 };
-use vectorcraft_engine::cmd::wand::color_tolerance_max;
 
 use crate::VectorcraftApp;
 use crate::canvas::stroke_lengths;
@@ -51,6 +50,8 @@ use crate::color_fields::{self, AreaOf, ColorField, ColorPick};
 use crate::i18n::{fmt as i18n_fmt, tn};
 use crate::paint_preview;
 use crate::panel_drag::PanelDrag;
+
+use super::magic_wand::color_max;
 
 /// The panel's id (`window.panel {panel: "advancedSearchReplace"}`).
 pub const ID: &str = "advancedSearchReplace";
@@ -73,8 +74,11 @@ const HEADER_COLS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0).giving_way(), Colu
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScopeChoice {
     #[default]
+    /// Searches the active document.
     Document,
+    /// Searches the active artboard.
     Artboard,
+    /// Searches the selected artwork.
     Selection,
 }
 
@@ -110,15 +114,25 @@ impl ScopeChoice {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReplaceField {
     #[default]
+    /// Selects matches without replacing them.
     None,
+    /// Replaces text content.
     Text,
+    /// Replaces the fill color.
     FillColor,
+    /// Replaces the stroke color.
     StrokeColor,
+    /// Replaces the stroke weight.
     StrokeWeight,
+    /// Replaces the object opacity.
     Opacity,
+    /// Replaces the font family.
     Font,
+    /// Replaces the font size.
     FontSize,
+    /// Replaces the object name.
     Name,
+    /// Replaces the object with a fitted template.
     Shape,
 }
 
@@ -151,6 +165,7 @@ impl ReplaceField {
         }
     }
 
+    /// Returns the replacement field corresponding to a search field.
     pub fn from_condition_field(field: ConditionField) -> Self {
         match field {
             ConditionField::Text => Self::Text,
@@ -169,25 +184,43 @@ impl ReplaceField {
 /// UI state for a single condition row (`[Field] [Operator] [Value]`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConditionRow {
+    /// Identifies the row across edits.
     pub id: u64,
+    /// Selects the attribute to search.
     pub field: ConditionField,
+    /// Selects how to compare the attribute.
     pub op: ConditionOp,
+    /// Holds the text search pattern.
     pub text: String,
+    /// Controls whether text matching is case sensitive.
     pub match_case: bool,
+    /// Requires a word boundary on each side of a text hit.
     pub whole_word: bool,
     /// Exact color stored directly (no lossy hex round-trip) so CMYK/Gray/Spot/RGB match identically.
     pub color: Option<Color>,
+    /// Stores the Near tolerance across documents.
     pub tolerance: f64,
+    /// Holds the optional numeric condition value.
     pub number: Option<f64>,
+    /// Holds the font family to search for.
     pub font: String,
+    /// Selects the object kind to search for.
     pub object_type: ObjectKind,
+    /// Selects the path properties to check.
     pub path_filter: PathFilter,
+    /// Selects closed paths when true and open paths otherwise.
     pub path_closed: bool,
+    /// Selects compound paths when true and plain paths otherwise.
     pub path_compound: bool,
+    /// Holds the optional minimum point count.
     pub path_points_min: Option<f64>,
+    /// Holds the optional maximum point count.
     pub path_points_max: Option<f64>,
+    /// Holds the optional minimum path length in points.
     pub path_len_min: Option<f64>,
+    /// Holds the optional maximum path length in points.
     pub path_len_max: Option<f64>,
+    /// Holds the object name search pattern.
     pub name: String,
     regex_check: Option<RegexCheck>,
 }
@@ -202,6 +235,7 @@ struct RegexCheck {
 }
 
 impl ConditionRow {
+    /// Creates a row with the default values for its field.
     pub fn new(id: u64, field: ConditionField) -> Self {
         let mut row = Self {
             id,
@@ -270,7 +304,7 @@ impl ConditionRow {
         }
     }
 
-    pub fn path_sub_filter(&self) -> PathSubFilter {
+    fn path_sub_filter(&self) -> PathSubFilter {
         match self.path_filter {
             PathFilter::All => PathSubFilter::All,
             PathFilter::OpenClosed => PathSubFilter::OpenClosed { closed: self.path_closed },
@@ -283,11 +317,11 @@ impl ConditionRow {
         }
     }
 
-    pub fn to_condition(&self) -> Result<SearchCondition, String> {
+    fn to_condition(&self, color_max: f64) -> Result<SearchCondition, String> {
         let value = match self.field {
             ConditionField::Text => ConditionValue::Text { pattern: self.text.clone(), match_case: self.match_case, whole_word: self.whole_word },
             ConditionField::FillColor | ConditionField::StrokeColor => {
-                ConditionValue::Color { color: self.color, tolerance: self.tolerance.max(0.0) }
+                ConditionValue::Color { color: self.color, tolerance: self.effective_tolerance(color_max) }
             }
             ConditionField::StrokeWeight | ConditionField::Opacity | ConditionField::FontSize => {
                 ConditionValue::Number { value: self.number.ok_or_else(|| tl!("Enter a number for this condition").to_string())? }
@@ -303,6 +337,10 @@ impl ConditionRow {
             ConditionField::Name => ConditionValue::Name { value: self.name.clone() },
         };
         Ok(SearchCondition { field: self.field, op: self.op, value })
+    }
+
+    fn effective_tolerance(&self, color_max: f64) -> f64 {
+        self.tolerance.clamp(0.0, color_max)
     }
 
     /// Compact human-readable clause for the live precedence summary.
@@ -433,23 +471,35 @@ struct MatchCache {
 /// Persistent UI state for the **Advanced Search & Replace** panel (not saved to disk).
 #[derive(Clone, Debug)]
 pub struct SearchReplaceUi {
+    /// Selects the portion of the document to search.
     pub scope: ScopeChoice,
+    /// Stores the condition rows in display order.
     pub conditions: Vec<ConditionRow>,
+    /// Stores the logical connectors between adjacent rows.
     pub joiners: Vec<LogicOp>,
     next_id: u64,
+    /// Selects the attribute to replace.
     pub replace_field: ReplaceField,
+    /// Holds the replacement text.
     pub replace_text: String,
     /// The Replace color, with its link to a swatch.
     pub(crate) replace_pick: ColorPick,
+    /// Holds the optional numeric replacement value.
     pub replace_number: Option<f64>,
+    /// Holds the replacement font family.
     pub replace_font: String,
+    /// Holds the replacement object name.
     pub replace_name: String,
+    /// Identifies the captured template object.
     pub replace_shape_id: Option<u64>,
+    /// Holds the display name of the captured template object.
     pub replace_shape_label: Option<String>,
     /// The uid and the revert count of the document the Shape capture came from. An object id names
     /// that object only there, and only until File > Revert.
     pub replace_shape_doc: Option<(u64, u64)>,
+    /// Tracks the index to use for Find Next.
     pub find_cursor: usize,
+    /// Identifies the last match reached by Find Next.
     pub last_found_id: Option<u64>,
     /// Selection captured when entering Selection scope (or when the user changes selection),
     /// kept separate from matches selected by Find Next / Select All.
@@ -465,6 +515,7 @@ pub struct SearchReplaceUi {
     pub highlighted_revision: u64,
     /// Matched node ids currently highlighted on the canvas.
     pub highlighted_ids: Arc<[u64]>,
+    /// Stores the message shown below the search controls.
     pub status: Option<(Tone, String)>,
     cache: Option<MatchCache>,
     /// The uid and the revert count of the document the panel showed last.
@@ -580,6 +631,7 @@ impl SearchReplaceUi {
         .unwrap_or(ConditionField::FillColor)
     }
 
+    /// Clears the canvas highlight and its recorded matches.
     pub fn clear_highlight(&mut self) {
         self.highlight_active = false;
         self.highlighted_doc = None;
@@ -587,6 +639,7 @@ impl SearchReplaceUi {
         self.highlighted_ids = Arc::default();
     }
 
+    /// Discards the cached search result.
     pub fn invalidate_cache(&mut self) {
         self.cache = None;
     }
@@ -682,10 +735,10 @@ impl SearchReplaceUi {
             .join(&or_sep)
     }
 
-    pub fn build_query(&self, active_artboard: usize) -> Result<SearchQuery, String> {
+    fn build_query(&self, active_artboard: usize, color_max: f64) -> Result<SearchQuery, String> {
         let mut conditions = Vec::with_capacity(self.conditions.len());
         for row in &self.conditions {
-            conditions.push(row.to_condition()?);
+            conditions.push(row.to_condition(color_max)?);
         }
         let roots = (self.scope == ScopeChoice::Selection).then(|| self.selection_roots.clone()).flatten();
         Ok(SearchQuery {
@@ -697,6 +750,7 @@ impl SearchReplaceUi {
         })
     }
 
+    /// Converts the replacement controls into an engine action.
     pub fn build_replace(&self) -> Result<ReplaceAction, String> {
         Ok(match self.replace_field {
             ReplaceField::None => ReplaceAction::None,
@@ -799,7 +853,7 @@ fn cached_matches(app: &mut VectorcraftApp, active_artboard: usize) -> Result<Ar
     let doc_key: DocStateKey = (st.uid, st.revision, st.isolation, app.session.guides_locked(), active_artboard);
     sync_selection_roots(app);
 
-    let query = app.ui.search_replace_panel.build_query(active_artboard)?;
+    let query = app.ui.search_replace_panel.build_query(active_artboard, color_max(app))?;
     if let Some(cached) = app.ui.search_replace_panel.cache.as_ref()
         && cached.query == query
         && (cached.doc_key == doc_key || app.session.in_interaction())
@@ -1098,18 +1152,7 @@ fn show_condition_value(
             let pick = row.color.map_or_else(ColorPick::none, ColorPick::color);
             show_color_well(ui, field, &pick, wells, &mut clicks.color_actions);
             if row.op == ConditionOp::Near {
-                let mut tol = Some(row.tolerance.min(color_max));
-                let out = NumberField::new(tl!("Tolerance"), Bind::bound(&mut tol))
-                    .size(ControlSize::Sm)
-                    .range(0.0..=color_max)
-                    .id_salt(("sr-tol", row.id))
-                    .show(ui);
-                if let Some(v) = tol {
-                    row.tolerance = v;
-                }
-                if out.submitted {
-                    clicks.find_next = true;
-                }
+                show_tolerance(ui, row, color_max, clicks);
             }
         }
         ConditionField::StrokeWeight => {
@@ -1189,6 +1232,26 @@ fn show_condition_value(
             .clicked()
     {
         clicks.remove_idx = Some(idx);
+    }
+}
+
+/// The tolerance of a Near condition. It shows the value that the search uses in this document, and an edit stores a new one.
+fn show_tolerance(ui: &mut Ui, row: &mut ConditionRow, color_max: f64, clicks: &mut BodyClicks) {
+    let shown = Some(row.effective_tolerance(color_max));
+    let mut tolerance = shown;
+    let out = NumberField::new(tl!("Tolerance"), Bind::bound(&mut tolerance))
+        .size(ControlSize::Sm)
+        .range(0.0..=color_max)
+        .id_salt(("sr-tol", row.id))
+        .show(ui);
+    if !out.events.is_empty()
+        && tolerance != shown
+        && let Some(value) = tolerance
+    {
+        row.tolerance = value;
+    }
+    if out.submitted {
+        clicks.find_next = true;
     }
 }
 
@@ -1555,7 +1618,7 @@ fn show_replace_value(ui: &mut Ui, panel: &mut SearchReplaceUi, ctx: &ReplaceSec
 
 fn run_find_next(app: &mut VectorcraftApp, active_artboard: usize) {
     sync_selection_roots(app);
-    match app.ui.search_replace_panel.build_query(active_artboard) {
+    match app.ui.search_replace_panel.build_query(active_artboard, color_max(app)) {
         Ok(query) => {
             let idx = app.ui.search_replace_panel.find_cursor;
             match app.run("edit.searchSelect", json!({ "query": query, "index": idx })) {
@@ -1589,7 +1652,7 @@ fn run_find_next(app: &mut VectorcraftApp, active_artboard: usize) {
 
 fn run_select_all(app: &mut VectorcraftApp, active_artboard: usize) {
     sync_selection_roots(app);
-    match app.ui.search_replace_panel.build_query(active_artboard) {
+    match app.ui.search_replace_panel.build_query(active_artboard, color_max(app)) {
         Ok(query) => match app.run("edit.searchSelect", json!({ "query": query })) {
             Ok(v) => {
                 let selected = v["selectedIds"].as_array().map_or(0, Vec::len) as u64;
@@ -1608,7 +1671,7 @@ fn run_select_all(app: &mut VectorcraftApp, active_artboard: usize) {
 
 fn run_replace_all(app: &mut VectorcraftApp, active_artboard: usize) {
     sync_selection_roots(app);
-    match (app.ui.search_replace_panel.build_query(active_artboard), app.ui.search_replace_panel.build_replace()) {
+    match (app.ui.search_replace_panel.build_query(active_artboard, color_max(app)), app.ui.search_replace_panel.build_replace()) {
         (Ok(query), Ok(replace)) => match app.run("edit.findReplace", json!({ "query": query, "replace": replace })) {
             Ok(v) => {
                 let matched = v["matched"].as_u64().unwrap_or(0).to_string();
@@ -1632,7 +1695,7 @@ fn run_replace_all(app: &mut VectorcraftApp, active_artboard: usize) {
     }
 }
 
-/// Shows the **Advanced Search & Replace** panel.
+/// Draws the Advanced Search & Replace panel and handles its actions.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     refresh_replace_swatch(app);
     let Some((doc_uid, doc_reverts, doc_revision)) = app.session.active().map(|st| (st.uid, st.reverts, st.revision)) else {
@@ -1644,7 +1707,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let sel_len = app.session.active().map_or(0, |st| st.selection.objects.len());
     let has_selection = sel_len > 0;
     let has_single_selection = sel_len == 1;
-    let color_max = color_tolerance_max(app.session.active().map(|d| d.doc.color_mode).unwrap_or_default());
+    let color_max = color_max(app);
     let lengths = stroke_lengths(app);
     let wells = WellState::of(app);
 
@@ -1925,6 +1988,7 @@ mod tests {
     use vectorcraft_engine::Session;
 
     use super::*;
+    use vectorcraft_engine::cmd::wand::color_tolerance_max;
 
     /// The Remove button ends each condition's row and the eyedropper ends the Replace row, so a row whose last control
     /// is inside the panel is not cut off.
@@ -2101,7 +2165,7 @@ mod tests {
         assert_eq!(ui.conditions[2].field, ConditionField::StrokeColor);
         assert_eq!(ui.conditions[2].color.map(format_color_hex).as_deref(), Some("#000000"));
         assert_eq!(ui.joiners, vec![LogicOp::And, LogicOp::And]);
-        assert_eq!(evaluate_query(&s, &ui.build_query(0).unwrap()).unwrap(), vec![id]);
+        assert_eq!(evaluate_query(&s, &ui.build_query(0, color_tolerance_max(s.doc().unwrap().doc.color_mode)).unwrap()).unwrap(), vec![id]);
 
         // Regression test: white-filled rectangle with default black stroke matches itself
         // in both RGB and CMYK documents (no lossy hex conversion!).
@@ -2114,7 +2178,11 @@ mod tests {
             let rect_node = doc_s.doc().unwrap().doc.node(rect_id).unwrap().clone();
             let mut r_ui = SearchReplaceUi::default();
             r_ui.populate_from_node(&rect_node);
-            assert_eq!(evaluate_query(&doc_s, &r_ui.build_query(0).unwrap()).unwrap(), vec![rect_id], "mode={mode}");
+            assert_eq!(
+                evaluate_query(&doc_s, &r_ui.build_query(0, color_tolerance_max(doc_s.doc().unwrap().doc.color_mode)).unwrap()).unwrap(),
+                vec![rect_id],
+                "mode={mode}"
+            );
         }
 
         // Live precedence summary parenthesizes AND groups at OR boundaries.
@@ -2146,6 +2214,29 @@ mod tests {
         q_ui.joiners = vec![LogicOp::Or, LogicOp::And];
         assert_eq!(q_ui.and_groups(), vec![0..1, 1..3]);
         assert_eq!(q_ui.live_summary(), "Fill #E53935 or (Stroke > 2 pt and Point Text)");
+    }
+
+    #[test]
+    fn drawing_in_cmyk_caps_near_for_search_without_lowering_the_stored_tolerance() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+        let mut app = VectorcraftApp::new(s, Default::default());
+        let panel = &mut app.ui.search_replace_panel;
+        panel.set_row_field(0, ConditionField::FillColor);
+        panel.conditions[0].op = ConditionOp::Near;
+        panel.conditions[0].tolerance = 180.0;
+        let mut panel = Panel::showing(app, show);
+        panel.frame();
+
+        let app = panel.app();
+        let panel = &app.ui.search_replace_panel;
+        assert_eq!(panel.conditions[0].tolerance, 180.0);
+        let ConditionValue::Color { tolerance, .. } = &panel.cache.as_ref().unwrap().query.conditions[0].value else {
+            panic!("expected a color condition");
+        };
+        assert_eq!(*tolerance, 100.0);
     }
 
     #[test]
@@ -2230,29 +2321,29 @@ mod tests {
 
         let mut row = ConditionRow::new(1, ConditionField::Type);
         row.object_type = ObjectKind::Path;
-        assert_eq!(row.to_condition().unwrap().value, ConditionValue::ObjectType { value: ObjectKind::Path });
+        assert_eq!(row.to_condition(255.0).unwrap().value, ConditionValue::ObjectType { value: ObjectKind::Path });
         assert_eq!(row.summary(), "Path");
 
         row.path_filter = PathFilter::OpenClosed;
         row.path_closed = true;
-        assert_eq!(row.to_condition().unwrap().value, ConditionValue::Path { value: PathSubFilter::OpenClosed { closed: true } });
+        assert_eq!(row.to_condition(255.0).unwrap().value, ConditionValue::Path { value: PathSubFilter::OpenClosed { closed: true } });
         assert_eq!(row.summary(), "Path (Closed)");
 
         row.path_filter = PathFilter::Compound;
         row.path_compound = false;
-        assert_eq!(row.to_condition().unwrap().value, ConditionValue::Path { value: PathSubFilter::Compound { compound: false } });
+        assert_eq!(row.to_condition(255.0).unwrap().value, ConditionValue::Path { value: PathSubFilter::Compound { compound: false } });
         assert_eq!(row.summary(), "Path (Non Compound)");
 
         row.path_filter = PathFilter::PointCount;
         row.path_points_min = Some(2.0);
         row.path_points_max = Some(8.0);
-        assert_eq!(row.to_condition().unwrap().value, ConditionValue::Path { value: PathSubFilter::PointCount { min: Some(2), max: Some(8) } });
+        assert_eq!(row.to_condition(255.0).unwrap().value, ConditionValue::Path { value: PathSubFilter::PointCount { min: Some(2), max: Some(8) } });
         assert_eq!(row.summary(), "Path (2-8 pts)");
 
         row.path_filter = PathFilter::Length;
         row.path_len_min = Some(50.0);
         row.path_len_max = None;
-        assert_eq!(row.to_condition().unwrap().value, ConditionValue::Path { value: PathSubFilter::Length { min: Some(50.0), max: None } });
+        assert_eq!(row.to_condition(255.0).unwrap().value, ConditionValue::Path { value: PathSubFilter::Length { min: Some(50.0), max: None } });
         assert_eq!(row.summary(), "Path (>= 50 pt)");
     }
 
@@ -2260,7 +2351,7 @@ mod tests {
     fn empty_numeric_fields_are_validation_errors() {
         let mut row = ConditionRow::new(1, ConditionField::StrokeWeight);
         row.number = None;
-        assert!(row.to_condition().unwrap_err().contains("number"));
+        assert!(row.to_condition(255.0).unwrap_err().contains("number"));
 
         let mut panel = SearchReplaceUi::default();
         panel.replace_field = ReplaceField::StrokeWeight;
@@ -2341,7 +2432,7 @@ mod tests {
         ui.populate_from_node(node);
         let [row] = ui.conditions.as_slice() else { panic!("one condition: {:?}", ui.conditions) };
         assert_eq!((row.field, row.number), (ConditionField::Opacity, Some(f64::from(node.opacity) * 100.0)));
-        assert_eq!(evaluate_query(&s, &ui.build_query(0).unwrap()).unwrap(), vec![id]);
+        assert_eq!(evaluate_query(&s, &ui.build_query(0, color_tolerance_max(s.doc().unwrap().doc.color_mode)).unwrap()).unwrap(), vec![id]);
     }
 
     #[test]
