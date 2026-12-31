@@ -588,17 +588,23 @@ impl<'a> Writer<'a> {
         Group { children: out, clip: if clip { ClipMode::Outline } else { ClipMode::None }, isolate, knockout }
     }
 
-    /// The image's pixels as an asset: PNG and JPEG as stored, other encodings as PNG, and a linked
+    /// The image's pixels as an asset: PNG and JPEG as stored, with the type that the bytes have when
+    /// the image is labeled as the other one, other encodings as PNG, and a linked
     /// image whose file can't be read as its preview. The image's size is the asset's.
     /// `embedded` as in [`repng`].
     fn image(&mut self, img: &vectorcraft_doc::ImageObject, embedded: bool) -> Option<CoKind> {
         let blob = img.pixels.clone().or_else(|| self.doc.images.get(&img.key).map(|b| Arc::new(b.clone())))?;
         let stored = match (blob.mime.as_str(), &blob.proxy) {
-            (_, Some(proxy)) if blob.bytes.is_empty() => Some(("image/png", proxy.as_ref())),
-            (mime @ ("image/png" | "image/jpeg"), _) => Some((mime, blob.bytes.as_ref())),
+            (_, Some(proxy)) if blob.bytes.is_empty() => Some(proxy.as_slice()),
+            ("image/png" | "image/jpeg", _) => Some(blob.bytes.as_slice()),
             _ => None,
-        };
-        let dimensions = |bytes: &[u8]| image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok();
+        }
+        .and_then(|bytes| match image::guess_format(bytes) {
+            Ok(image::ImageFormat::Png) => Some(("image/png", bytes)),
+            Ok(image::ImageFormat::Jpeg) => Some(("image/jpeg", bytes)),
+            _ => None,
+        });
+        let dimensions = |bytes: &[u8]| vectorcraft_doc::cmyk::image_reader(bytes)?.into_dimensions().ok();
         let (mime, bytes, (w, h)) = if let Some((mime, bytes)) = stored {
             let size = dimensions(bytes)?;
             if bytes.len() > self.offer_limit {
