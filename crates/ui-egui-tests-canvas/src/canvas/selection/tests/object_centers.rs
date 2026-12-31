@@ -100,6 +100,74 @@ fn trace_center_marks_follow_layer_outline_overrides() {
     assert!(centers_shown(&mut app, &ctx).is_empty(), "a visible template layer draws in Preview");
 }
 
+/// [`trace_art`] with Show Center on for its hidden source image, whose center is (70, 30), and the traced group.
+fn trace_art_with_source_center(view: &str) -> (VectorcraftApp, NodeId) {
+    let (mut app, source_side, _) = trace_art(view);
+    let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    let group = doc.parent_of(source_side).unwrap();
+    let source = doc.node(group).unwrap().children().unwrap()[0].id;
+    let attrs = vectorcraft_doc::ObjectAttributes { show_center: Some(true), ..Default::default() };
+    doc.node_mut(source).unwrap().extras_mut().attrs = Some(Box::new(attrs));
+    (app, group)
+}
+
+/// Source Image view marks the source alone. Split view marks it when its center is on the source's side.
+#[test]
+fn the_center_of_a_hidden_trace_source_is_marked_in_the_views_that_draw_it() {
+    let ctx = crate::testing::ui_context();
+    for (view, split, expected) in [
+        ("sourceImage", 0.5, BTreeSet::from([(70, 30)])),
+        ("split", 0.75, BTreeSet::from([(30, 90), (70, 30)])),
+        ("split", 0.25, BTreeSet::from([(30, 90), (65, 30), (90, 30)])),
+        ("split", 0.0, BTreeSet::from([(30, 90), (65, 30), (90, 30)])),
+        ("tracingResult", 0.5, BTreeSet::from([(30, 90), (65, 30), (90, 30)])),
+    ] {
+        let (mut app, group) = trace_art_with_source_center(view);
+        let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+        doc.node_mut(group).unwrap().extras_mut().trace = Some(Box::new(json!({"view": view, "split": split})));
+        assert_eq!(centers_shown(&mut app, &ctx), expected, "{view} at {split}");
+    }
+}
+
+/// Outline draws the traced shapes in place of the source image, for the whole window or for one layer.
+#[test]
+fn the_center_of_a_hidden_trace_source_is_not_marked_in_outline() {
+    let (mut app, _) = trace_art_with_source_center("outlinesWithSourceImage");
+    let ctx = crate::testing::ui_context();
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    let shapes = BTreeSet::from([(30, 90), (65, 30), (90, 30)]);
+    let with_source = BTreeSet::from([(30, 90), (65, 30), (70, 30), (90, 30)]);
+    assert_eq!(centers_shown(&mut app, &ctx), with_source, "Preview draws the image under the outlines");
+    app.run("layer.setProps", json!({"id": layer.0, "preview": false})).unwrap();
+    assert_eq!(centers_shown(&mut app, &ctx), shapes, "the layer draws in Outline");
+    app.run("layer.setProps", json!({"id": layer.0, "preview": true})).unwrap();
+    app.run("view.outline", json!({})).unwrap();
+    assert_eq!(centers_shown(&mut app, &ctx), shapes, "the window draws in Outline");
+}
+
+/// An Image Trace object among the shapes of another one that shows their outlines alone draws in Outline too.
+#[test]
+fn a_trace_inside_an_outline_view_marks_its_traced_shapes() {
+    let (mut app, group) = trace_art_with_source_center("sourceImage");
+    let ctx = crate::testing::ui_context();
+    let outer = id_of(&app.run("object.group", json!({"ids": [group.0]})).unwrap());
+    app.run("select.none", json!({})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    let mut source = (*doc.node(group).unwrap().children().unwrap()[0]).clone();
+    source.id = doc.alloc_id();
+    source.extras_mut().attrs = None;
+    doc.insert(Some(outer), 0, source).unwrap();
+    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::from([(70, 30)]), "the inner view shows its source image");
+    let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.node_mut(outer).unwrap().extras_mut().trace = Some(Box::new(json!({"view": "outlines"})));
+    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::from([(30, 90), (65, 30), (90, 30)]), "the outer view draws outlines");
+
+    let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.node_mut(outer).unwrap().extras_mut().trace = Some(Box::new(json!({"view": "tracingResultWithOutlines"})));
+    let both = BTreeSet::from([(30, 90), (65, 30), (70, 30), (90, 30)]);
+    assert_eq!(centers_shown(&mut app, &ctx), both, "the outer view draws the result and the outlines over it");
+}
+
 /// A rectangle around (30, 30), an ellipse around (100, 100) with Show Center off, a plain path around (220, 30) with
 /// Show Center on and a clipping group of rectangles around (320, 30) and (340, 60). Nothing is selected.
 fn mixed_art() -> (VectorcraftApp, NodeId) {
@@ -196,6 +264,16 @@ fn hidden_guides_have_no_center_marks() {
     assert_eq!(centers_shown(&mut app, &ctx), both, "Show Guides");
 }
 
+/// The number of centers that the canvas gives a screen reader.
+fn centers_told(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<String> {
+    canvas_frame(app, ctx, vec![]);
+    let nodes = canvas_frame(app, ctx, vec![]).platform_output.accesskit_update.expect("the canvas publishes accessibility nodes").nodes;
+    nodes.iter().find(|(_, node)| node.label() == Some("Object Centers")).map(|(_, node)| {
+        assert!(node.is_read_only());
+        node.value().unwrap().to_string()
+    })
+}
+
 /// A screen reader finds how many centers the canvas marks.
 #[test]
 fn canvas_accessibility_gives_the_number_of_object_centers() {
@@ -203,17 +281,27 @@ fn canvas_accessibility_gives_the_number_of_object_centers() {
     let (mut app, _) = mixed_art();
     let ctx = crate::testing::ui_context();
     ctx.enable_accesskit();
-    let count = |app: &mut VectorcraftApp| {
-        canvas_frame(app, &ctx, vec![]);
-        let nodes = canvas_frame(app, &ctx, vec![]).platform_output.accesskit_update.expect("the canvas publishes accessibility nodes").nodes;
-        nodes.iter().find(|(_, node)| node.label() == Some("Object Centers")).map(|(_, node)| {
-            assert!(node.is_read_only());
-            node.value().unwrap().to_string()
-        })
-    };
-    assert_eq!(count(&mut app), None, "off at first");
+    assert_eq!(centers_told(&mut app, &ctx), None, "off at first");
     app.ui.view.object_centers = true;
-    assert_eq!(count(&mut app).as_deref(), Some("4"));
+    assert_eq!(centers_told(&mut app, &ctx).as_deref(), Some("4"));
+}
+
+/// Two objects around one center are two centers, also in an isolated group.
+#[test]
+fn objects_with_one_center_count_each() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = blank();
+    app.ui.task_bar = false;
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let (a, b) = (rectangle(&mut app, 100, 20, 40), rectangle(&mut app, 110, 30, 20));
+    let group = id_of(&app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap());
+    app.run("select.none", json!({})).unwrap();
+    app.ui.view.object_centers = true;
+    assert_eq!(centers_told(&mut app, &ctx).as_deref(), Some("2"));
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(centers_told(&mut app, &ctx).as_deref(), Some("2"));
 }
 
 #[test]

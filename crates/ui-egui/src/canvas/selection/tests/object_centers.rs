@@ -120,7 +120,8 @@ fn tiled_windows_keep_the_center_marks_of_their_own_trace_view() {
     let color = c32(app.session.active().unwrap().doc.layer_color(group));
     let frame = |app: &mut VectorcraftApp, events| {
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0));
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.canvas_area(ui));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.canvas_area(ui));
+        out.textures_delta.clear();
         let painted = crate::tests::labels::flat_painted_shapes(&out.shapes);
         [live, pane].map(|win| {
             let (_, rect) = app.pane_rects().iter().find(|(shown, _)| *shown == win).unwrap();
