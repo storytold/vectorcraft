@@ -9873,8 +9873,9 @@ opacity masks. Changed line endings and changes in `<metadata>` do not count, un
 
 Groups are not isolated unless Isolate Blending is on: a blend mode inside a group with opacity, a blend mode, an
 opacity mask, knockout or a clip reaches the art below the group, on screen and in PDF (a knockout group's elements
-then composite against the art below it). This holds for the fills and strokes of the group itself and their brush art
-too. SVG isolates a group with any of these. SVG export writes a knockout group as
+then composite against the art below it). This holds for the fills and strokes of the group itself too, and for their
+brush art when a translucent brushed stroke paints several shapes; one that paints a single shape keeps its art isolated.
+SVG isolates a group with any of these. SVG export writes a knockout group as
 a plain group with masks, so that its elements blend with the art below it, when all of these are true:
 
 - the group is at full opacity in the Normal blend mode, and Isolate Blending is off;
