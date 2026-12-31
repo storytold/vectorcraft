@@ -137,10 +137,13 @@ const CANCELED_INTERACTIONS_KEPT: usize = 32;
 /// What an edit gives the undo step it records, besides the document as it was.
 #[derive(Clone, Debug)]
 pub(crate) struct EditStep {
+    /// The name shown in the undo history.
     pub(crate) label: String,
     /// The selection before the edit.
     pub(crate) selection: Arc<Selection>,
+    /// The selected gradient stop, midpoint and freeform point before the edit.
     pub(crate) gradient_marks: cmd::gradient::GradientMarks,
+    /// Whether to skip inferring which objects the edit acted on.
     pub(crate) suppress_subject: bool,
     /// The active Appearance row before the edit.
     pub(crate) appearance_item: Option<cmd::appearance::ActiveItem>,
@@ -162,6 +165,8 @@ pub struct DocState {
     /// The document as last saved (or opened). Structural sharing makes "unchanged" a pointer
     /// comparison, and undoing back to the saved state counts as clean.
     pub(crate) saved_doc: Arc<Document>,
+    /// The first and last dates stamped by saves in the current script run.
+    pub(crate) script_save_dates: Option<(i64, i64)>,
     /// The documents that changes that are not edits to save replaced ([`DocState::same_content`]).
     unsaved_changes: SameContent,
     /// The layer new art goes into (the "current layer" in the Layers panel).
@@ -739,19 +744,20 @@ impl RecalledSelection {
         self.versions.retain(|(v, _)| v.strong_count() > 0 && !v.ptr_eq(&version));
         self.versions.push((version, ids));
     }
-    /// Keep the known ids of `from` as the ids of the equal list `to`.
-    pub(crate) fn carry_ids(
-        &mut self,
-        from: &vectorcraft_doc::Shared<Vec<vectorcraft_doc::SavedSelection>>,
-        to: &vectorcraft_doc::Shared<Vec<vectorcraft_doc::SavedSelection>>,
-    ) {
-        if vectorcraft_doc::Shared::ptr_eq(from, to) {
-            return;
+    /// Whether both lists have known ids and those ids differ.
+    fn ids_differ(
+        &self,
+        a: &vectorcraft_doc::Shared<Vec<vectorcraft_doc::SavedSelection>>,
+        b: &vectorcraft_doc::Shared<Vec<vectorcraft_doc::SavedSelection>>,
+    ) -> bool {
+        if vectorcraft_doc::Shared::ptr_eq(a, b) {
+            return false;
         }
-        let version = vectorcraft_doc::Shared::downgrade(from);
-        if let Some((_, ids)) = self.versions.iter().find(|(v, _)| v.ptr_eq(&version)) {
-            self.remember(to, ids.clone());
-        }
+        let known = |list| {
+            let version = vectorcraft_doc::Shared::downgrade(list);
+            self.versions.iter().find(|(v, _)| v.ptr_eq(&version)).map(|(_, ids)| ids)
+        };
+        known(a).zip(known(b)).is_some_and(|(a, b)| a != b)
     }
     /// Recall the saved selection at `index` in `list`.
     pub(crate) fn recall(&mut self, list: &vectorcraft_doc::Shared<Vec<vectorcraft_doc::SavedSelection>>, index: usize) {
@@ -894,6 +900,7 @@ impl DocState {
         let doc = Arc::new(doc);
         Self {
             saved_doc: doc.clone(),
+            script_save_dates: None,
             unsaved_changes: SameContent::default(),
             doc,
             selection: Selection::default(),
@@ -1228,9 +1235,20 @@ impl DocState {
     /// and the document before counts as having the content of the one now
     /// ([`DocState::same_content`]).
     pub(crate) fn stamp_dates(&mut self, f: impl FnOnce(&mut Arc<Document>)) {
+        if let Some(it) = &self.interaction
+            && self.interaction_is_unchanged(it)
+        {
+            let baseline = it.doc.clone();
+            self.restore_equivalent_document(&baseline);
+        }
         // A weak pointer, so a document nothing else holds gets its dates without a copy.
         let before = Arc::downgrade(&self.doc);
         f(&mut self.doc);
+        if crate::file_access::in_script_command()
+            && let Some(at) = self.doc.metadata.modified
+        {
+            self.script_save_dates.get_or_insert((at, at)).1 = at;
+        }
         if std::ptr::eq(before.as_ptr(), Arc::as_ptr(&self.doc)) {
             return;
         }
@@ -1269,20 +1287,34 @@ impl DocState {
 
     /// When what interaction `it` (taken from this document) did left the document as it was, the document is
     /// the one `it` began with again, so [`DocState::keep_interaction`] records no undo step. A save made during
-    /// the interaction still counts as a save of it. An interaction that changed the paints or the stroke weight
-    /// of new art, or the names of swatches, keeps its step.
+    /// the interaction still counts as a save of it. Changes to new-art paints or weight, swatch names or
+    /// saved selection IDs keep the step.
     pub(crate) fn settle_unchanged_interaction(&mut self, it: &Interaction) {
-        let keeps_more = it.color_mode_paints.is_some() || it.new_art_weight.is_some() || !it.swatch_edits.is_empty();
-        if keeps_more || Arc::ptr_eq(&it.doc, &self.doc) {
-            return;
+        if self.interaction_is_unchanged(it) {
+            self.restore_equivalent_document(&it.doc);
         }
+    }
+
+    /// Whether the interaction replaced the document without changing anything its undo step keeps.
+    fn interaction_is_unchanged(&self, it: &Interaction) -> bool {
+        !Arc::ptr_eq(&it.doc, &self.doc)
+            && !it.color_mode_paints.as_ref().is_some_and(|(before, after)| before != after)
+            && !it.new_art_weight.is_some_and(|(before, after)| before != after)
+            && it.swatch_edits.is_empty()
+            && self.unchanged_for_history(&it.doc)
+    }
+
+    /// Whether the document and its saved selection IDs match the earlier state.
+    pub(crate) fn unchanged_for_history(&self, before: &Arc<Document>) -> bool {
+        !self.recalled_selection.ids_differ(&before.saved_selections, &self.doc.saved_selections) && self.doc.unchanged_since(before)
+    }
+
+    /// Restore an equivalent history baseline and keep saves of the document it replaces.
+    pub(crate) fn restore_equivalent_document(&mut self, before: &Arc<Document>) {
         let dropped = Arc::downgrade(&self.doc);
-        let saved_selections = self.doc.saved_selections.clone();
-        if self.settle_unchanged(&it.doc) {
-            self.recalled_selection.carry_ids(&saved_selections, &self.doc.saved_selections);
-            self.unsaved_changes.replaced(dropped, &self.doc);
-            self.revision += 1;
-        }
+        self.restore_document(before);
+        self.unsaved_changes.replaced(dropped, &self.doc);
+        self.revision += 1;
     }
 
     /// Keep what interaction `it` (taken from this document) changed, as one undo step.
@@ -1430,9 +1462,14 @@ impl DocState {
         if self.interaction.is_some() || !self.doc.unchanged_since(before) {
             return false;
         }
+        self.restore_document(before);
+        true
+    }
+
+    /// Restore the document and keep inline measurements made for it.
+    fn restore_document(&mut self, before: &Arc<Document>) {
         self.doc = before.clone();
         self.inline_resolved = self.inline_resolved.take().filter(|(measured, _)| Arc::ptr_eq(measured, &self.doc));
-        true
     }
 
     /// Record the undo step `step` of an edit of `before`. For an `unchanged` edit

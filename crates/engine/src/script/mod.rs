@@ -820,6 +820,29 @@ fn note_ids(s: &mut Session) {
     }
 }
 
+/// Settle a run whose document matches the starting state, with any dates stamped by a save.
+fn script_changed_document(st: &mut crate::DocState, start: &crate::DocState, recorded: bool, save_dates: Option<(i64, i64)>) -> bool {
+    if st.same_content(&start.doc) || (!recorded && cmd::distortcmds::only_grid_view_changed(&st.doc, &start.doc)) {
+        return false;
+    }
+    let mut baseline = st.saved_from(&start.doc);
+    if let Some((created, modified)) = save_dates
+        && (baseline.metadata.created.is_none() || baseline.metadata.modified != Some(modified))
+    {
+        let metadata = &mut Arc::make_mut(&mut baseline).metadata;
+        metadata.created.get_or_insert(created);
+        metadata.modified = Some(modified);
+    }
+    if !st.unchanged_for_history(&baseline) {
+        return true;
+    }
+    st.restore_equivalent_document(&baseline);
+    if recorded {
+        st.history_transform_again = Some(crate::history::TransformAgain::at(start));
+    }
+    false
+}
+
 /// Runs command `id` inside a slice. A command that fails puts everything back it had done.
 /// → its result, the objects it added, the bytes of document data it added and the state before
 /// it, for a result that cannot cross to the script.
@@ -2182,6 +2205,7 @@ impl Session {
         self.swatch_renames.append(notifications);
         let mut changed_names = Vec::new();
         for st in &mut self.docs {
+            let save_dates = st.script_save_dates.take();
             let Some(b) = start.iter_mut().find(|b| b.uid == st.uid) else {
                 // A document the script opened or made starts with no undo steps.
                 st.history = crate::History {
@@ -2198,9 +2222,26 @@ impl Session {
             // The working copy starts with no undo steps (`World::working`), so any step it holds now
             // was recorded in the run.
             let recorded = !st.history.undo.is_empty();
-            let changed = !st.same_content(&b.doc) && (recorded || !cmd::distortcmds::only_grid_view_changed(&st.doc, &b.doc));
             let mut swatch_edits = st.history.take_swatch_prefix();
             swatch_edits.extend(st.history.undo.iter_mut().flat_map(|e| std::mem::take(&mut e.swatch_edits)));
+            let paints = st
+                .history
+                .undo
+                .iter()
+                .filter_map(|e| e.color_mode_paints.as_ref())
+                .map(|(before, after)| (before, after))
+                .reduce(|(before, _), (_, after)| (before, after))
+                .filter(|(before, after)| before != after)
+                .map(|(before, after)| (before.clone(), after.clone()));
+            let weight = st
+                .history
+                .undo
+                .iter()
+                .filter_map(|e| e.new_art_weight)
+                .reduce(|(before, _), (_, after)| (before, after))
+                .filter(|(before, after)| before != after);
+            let keeps_more = paints.is_some() || weight.is_some() || !swatch_edits.is_empty();
+            let changed = keeps_more || script_changed_document(st, b, recorded, save_dates);
             // Only retained edits count: a row edit the script undid must not restore a row.
             let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
             let symbol_edit_return = std::mem::take(&mut st.history.symbol_edit_return);
@@ -2220,10 +2261,15 @@ impl Session {
                 // A step of the run's own goes back to what Transform Again repeated before the run.
                 let repeat = crate::history::TransformAgain::at(b);
                 let after = st.history_transform_again.replace(repeat);
+                if Arc::ptr_eq(&before, &st.doc) {
+                    st.change_unsaved(|doc| *doc = Arc::new(crate::Document::clone(doc)));
+                }
                 st.push_undo(STEP_LABEL.to_string(), before, Arc::new(b.selection.clone()), Some(gradient_marks), false);
                 st.history_transform_again = after;
                 if let Some(e) = st.history.undo.last_mut() {
                     e.swatch_edits.extend(swatch_edits);
+                    e.color_mode_paints = paints;
+                    e.new_art_weight = weight;
                     e.recost_paints();
                     if row_remaps > 0 {
                         e.appearance_item = Some(c.active_appearance_item.clone());

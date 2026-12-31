@@ -105,12 +105,37 @@ fn a_save_in_a_batch_that_changes_nothing_leaves_the_document_saved() {
     let mut s = session();
     let square = rect(&mut s, 10.0);
     select(&mut s, &[square]);
-    run(&mut s, "file.saveAs", json!({"path": path, "modified": null}));
+    run(&mut s, "file.saveAs", json!({"path": path, "modified": 100}));
     let count = steps(&s);
     let corner = json!({"command": "path.convertAnchors", "params": {"to": "corner"}});
-    let save = json!({"command": "file.saveAs", "params": {"path": path, "modified": null}});
+    let save = json!({"command": "file.saveAs", "params": {"path": path, "modified": 200}});
     run(&mut s, "command.batch", json!({ "commands": [corner, save] }));
     assert_eq!((steps(&s), s.doc().unwrap().is_dirty()), (count, false));
+    assert_eq!(s.doc().unwrap().doc.metadata.modified, Some(200));
+}
+
+/// Switching color modes without conversion and then switching back keeps the redo step.
+#[test]
+fn a_batch_that_switches_color_modes_back_keeps_redo() {
+    let mut s = session();
+    let square = rect(&mut s, 10.0);
+    select(&mut s, &[square]);
+    run(&mut s, "object.move", json!({"dx": 3, "dy": 0}));
+    run(&mut s, "edit.undo", json!({}));
+    let (before, count) = (s.doc().unwrap().doc.clone(), steps(&s));
+    assert_eq!(count.1, 1);
+    run(
+        &mut s,
+        "command.batch",
+        json!({"commands": [
+            {"command": "file.documentColorMode", "params": {"mode": "cmyk", "convert": false}},
+            {"command": "file.documentColorMode", "params": {"mode": "rgb", "convert": false}},
+        ]}),
+    );
+    assert!(s.doc().unwrap().same_content(&before));
+    assert_eq!(steps(&s), count);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(steps(&s), (count.0 + 1, 0));
 }
 
 /// In a batch, a command that changes nothing leaves the step to the commands that do.
@@ -132,13 +157,12 @@ fn a_batch_records_its_step_for_the_command_that_changes_the_document() {
     assert!(s.doc().unwrap().same_content(&before));
 }
 
-/// Update Selection still finds the saved selection that a batch deleted, saved again and recalled, when the
-/// batch left the document as it was.
+/// Replacing a saved selection with the same objects records its new identity. Update Selection finds it until
+/// Undo restores the earlier saved selection.
 #[test]
 fn a_recalled_selection_can_be_updated_after_an_unchanged_batch() {
     let mut s = session();
     let first = rect(&mut s, 10.0);
-    let other = rect(&mut s, 60.0);
     select(&mut s, &[first]);
     run(&mut s, "select.save", json!({"name": "Saved"}));
     let count = steps(&s);
@@ -151,21 +175,26 @@ fn a_recalled_selection_can_be_updated_after_an_unchanged_batch() {
             {"command": "select.recall", "params": {"name": "Saved"}},
         ]}),
     );
-    assert_eq!(steps(&s), count);
+    assert_eq!(steps(&s), (count.0 + 1, 0));
 
-    select(&mut s, &[other]);
-    run(&mut s, "select.update", json!({}));
-    assert_eq!(s.doc().unwrap().doc.saved_selections[0].objects, [other]);
+    assert_eq!(run(&mut s, "select.update", json!({})), json!({"name": "Saved"}));
+    assert_eq!(steps(&s), (count.0 + 1, 0));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc.saved_selections[0].objects, [first]);
+    let error = s.execute("select.update", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("no saved selection recalled"), "{error}");
 }
 
-/// A move too small for the pixel grid leaves the path where it was and records no undo step. Transform Again
-/// repeats it, whether it was dragged or run as a command.
+/// A move too small for the pixel grid updates Transform Again without an undo step. Undo and redo with
+/// Transform Again Follows Undo History restore the earlier recorded move.
 #[test]
 fn a_move_that_snaps_back_sets_transform_again_without_an_undo_step() {
     let mut s = session();
     let path = made(&mut s, "path.create", json!({"d": "M 10 10 H 30 V 30 H 10 Z"}));
     select(&mut s, &[path]);
     run(&mut s, "object.setPixelAligned", json!({"on": true}));
+    run(&mut s, "object.move", json!({"dx": 4, "dy": 0}));
+    let recorded_repeat = s.doc().unwrap().last_transform.clone();
     let (before, count) = (s.doc().unwrap().doc.clone(), steps(&s));
     let params = json!({"matrix": [1, 0, 0, 1, 0.25, 0], "copy": false, "typeAreas": false, "patterns": false, "objects": true});
 
@@ -176,9 +205,13 @@ fn a_move_that_snaps_back_sets_transform_again_without_an_undo_step() {
     assert_eq!(steps(&s), count);
     let preview_repeat = s.doc().unwrap().last_transform.clone();
     assert!(preview_repeat.is_some());
+    assert_ne!(preview_repeat, recorded_repeat);
 
     run(&mut s, "object.transform", params);
     assert!(s.doc().unwrap().doc.unchanged_since(&before));
     assert_eq!(steps(&s), count);
     assert_eq!(s.doc().unwrap().last_transform, preview_repeat);
+    run(&mut s, "edit.undo", json!({"transformAgainFollowsHistory": true}));
+    run(&mut s, "edit.redo", json!({"transformAgainFollowsHistory": true}));
+    assert_eq!(s.doc().unwrap().last_transform, recorded_repeat);
 }

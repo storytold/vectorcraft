@@ -42,6 +42,58 @@ fn a_run_that_changes_nothing_leaves_no_step_no_mark_and_no_journal_entry() {
     }
 }
 
+/// Moving a path back to its starting point in a script keeps redo. A save after the moves still saves the document.
+#[test]
+fn a_run_with_canceling_moves_keeps_redo_and_preserves_a_save() {
+    let dir = fresh_folder("canceling-moves");
+    let path = dir.join("moves.vectorcraft");
+    let moves = "vc.run('object.move', {dx: 8, dy: 0}); vc.run('object.move', {dx: -8, dy: 0});";
+    for save in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("path.create", &json!({"d": "M 10 10 H 30 V 30 Z"})).unwrap();
+        s.execute("object.move", &json!({"dx": 4, "dy": 0})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let st = s.active().unwrap();
+        let before = st.doc.clone();
+        let undo = st.history.undo.len();
+        let result = if save {
+            let source = format!("{moves} vc.run('file.saveAs', {{path: {:?}, modified: 123}});", path.to_string_lossy());
+            run_allowed(&mut s, &dir, &source)
+        } else {
+            run(&mut s, moves)
+        };
+        assert_eq!(result.unwrap()["changed"], json!([]));
+        let st = s.active().unwrap();
+        assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo, 1));
+        assert_eq!(st.doc.layers, before.layers);
+        if save {
+            assert!(path.exists());
+            assert_eq!(st.doc.metadata.modified, Some(123));
+            assert!(!st.is_dirty());
+        }
+    }
+}
+
+/// A script that restores the selected stroke's weight still records the change to new art's stroke weight.
+#[test]
+fn a_run_keeps_a_change_to_new_art_weight_when_the_document_matches() {
+    let mut s = two_docs();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 3})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 1, "defaultsOnly": true})).unwrap();
+    let st = s.active().unwrap();
+    let (before, undo) = (st.doc.clone(), st.history.undo.len());
+    run(&mut s, "vc.run('stroke.weightUp'); vc.run('stroke.weightDown');").unwrap();
+    let st = s.active().unwrap();
+    assert!(st.doc.unchanged_since(&before));
+    assert_eq!(st.history.undo.len(), undo + 1);
+    assert_eq!(st.history.undo.last().unwrap().label, "Run Script");
+    assert_eq!(s.paint.stroke_width, 3.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.paint.stroke_width, 1.0);
+}
+
 #[test]
 fn a_caught_command_failure_leaves_nothing_behind_and_the_script_goes_on() {
     let mut s = two_docs();
