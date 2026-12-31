@@ -616,17 +616,19 @@ fn params(d: &BulletsDialog) -> Map<String, Value> {
 /// `text.setFormat` gives a paragraph joining a list does not replace them. For paragraphs in a
 /// list and paragraphs in none, an indent left as it was is not sent, and `text.setFormat` gives
 /// each paragraph that joins the list its hanging indent. With `list: "none"`, only the indents
-/// set in the dialog go, and `text.setFormat` changes the others.
+/// set in the dialog go, one still being typed included, and `text.setFormat` changes the others.
 /// When assigning a list, an explicitly set indent is sent even if it matches its opening value.
 fn add_indent_params(d: &BulletsDialog, p: &mut Map<String, Value>, listing: bool) {
     let uniform = d.initial.contains_key("list");
     let leaving = p.get("list").and_then(Value::as_str) == Some("none");
-    for (key, set) in [("leftIndent", d.left_indent_set), ("firstLineIndent", d.first_line_indent_set)] {
+    for (key, set, none_indent) in
+        [("leftIndent", d.left_indent_set, d.none_indents.0), ("firstLineIndent", d.first_line_indent_set, d.none_indents.1)]
+    {
         let Some(value) = d.fields.get(key) else { continue };
         // A length typed with its unit ("6 mm") is sent in points.
         let v = value.as_f64().unwrap_or(0.0);
         let changed = d.initial.get(key).and_then(Value::as_f64) != Some(v);
-        let sent = if leaving { set } else { changed || (listing && (uniform || set)) };
+        let sent = if leaving { set || none_indent != Some(v) } else { changed || (listing && (uniform || set)) };
         if sent {
             p.insert(key.into(), json!(v));
         }
@@ -1356,6 +1358,31 @@ mod tests {
             assert!(!p.contains_key(other), "{label}");
             ok(&mut app);
             assert_eq!(first(&app, id), (None, left, first_line), "{label}");
+        }
+    }
+
+    /// After None, an indent goes to the preview while it is typed.
+    #[test]
+    fn an_indent_being_typed_after_none_is_previewed() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        for (label, key, other) in [("Left Indent:", "leftIndent", "firstLineIndent"), ("First Line Indent:", "firstLineIndent", "leftIndent")] {
+            let (mut app, _) = app();
+            app.run("text.setFormat", json!({"list": "bullet"})).unwrap();
+            let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1800.0));
+            panel.app().run("ui.bulletsAndNumbering", json!({})).unwrap();
+            pick_preset(&mut panel.app(), "none", None);
+            panel.frame();
+            panel.frame();
+            panel.click_role(label, Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("5 pt");
+            let typed = sent(&panel.app());
+            assert_eq!(typed.get(key).and_then(Value::as_f64), Some(5.0), "{label}");
+            assert_eq!(typed.get("list"), Some(&json!("none")), "{label}");
+            assert!(!typed.contains_key(other), "{label}");
         }
     }
 
