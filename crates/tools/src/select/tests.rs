@@ -6266,6 +6266,31 @@ fn selection_edge_raster_margin_follows_a_placed_image() {
     }
 }
 
+#[test]
+fn selection_edge_raster_margin_scales_group_and_layer_image_padding() {
+    use vectorcraft_doc::{Appearance, Effect};
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    for layer in [false, true] {
+        let mut d = Document::new(400.0, 400.0);
+        let id = d.alloc_id();
+        let child = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+        let mut n = if layer { Node::layer(id, "Image layer", vectorcraft_doc::LayerColor::Preset(0)) } else { Node::group(id, vec![]) };
+        n.children_mut().unwrap().push(std::sync::Arc::new(child));
+        n.appearance.effects = vec![
+            effect("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 16})),
+            effect("distort.transform", json!({"scaleH": 200, "scaleV": 200})),
+        ];
+        let parent = (!layer).then_some(d.layers[0].id);
+        d.insert(parent, 0, n).unwrap();
+        let (mut s, paint) = (Selection::default(), paint());
+        s.set([id]);
+        let c = cx(&d, &s, &paint);
+        // The scaled art ends at x = 250. The image adds 32 points of padding.
+        assert!(over_raster_margin(&c, Point::new(274.0, 150.0)), "layer {layer}: inside the scaled padding");
+        assert!(!over_raster_margin(&c, Point::new(290.0, 150.0)), "layer {layer}: outside the image");
+    }
+}
+
 /// The Drop Shadow of an object falls from the moved image of one fill and from the other fill where it
 /// is, and the space between them and between their shadows is no margin.
 #[test]

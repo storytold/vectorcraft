@@ -3274,7 +3274,8 @@ fn bake_own_mask(d: &mut Document, n: &Node, out: &mut Option<Node>) {
 /// characters together, and the Pathfinder effects of `n` combine its faces. When it builds none, the
 /// group leaves those Pathfinder effects out. Type with a 3D effect has its solid built here to find
 /// out, apart from the build that draws it and from the room for its copies
-/// ([`vectorcraft_doc::live::with_copy_room`]).
+/// ([`vectorcraft_doc::live::with_copy_room`]). The Transform effects of type that places no Rasterize image
+/// move the art in the image that the group's effects make too.
 pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
     if vectorcraft_doc::live::without_copy_room(|| crate::three_d_bounds_art_in(Some(doc), n)).is_some() {
         return None;
@@ -3290,6 +3291,9 @@ pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
     if group.extras().object_pieces {
         group.appearance.effects.retain(Effect::goes_on_art);
         group.extras_mut().object_pieces = false;
+    }
+    if crate::reshape::places_no_image(n) {
+        crate::reshape::keep_moving_art(&mut group);
     }
     Some(group)
 }
