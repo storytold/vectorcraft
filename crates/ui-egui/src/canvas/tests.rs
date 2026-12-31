@@ -143,6 +143,49 @@ fn selection_cursor_keeps_cmd_and_no_ctrl_on_windows() {
     assert!(mods.cmd && !mods.ctrl, "Selection keeps Cmd and no physical Ctrl for the cursor: {mods:?}");
 }
 
+/// On Windows a fast Rotate drag with Ctrl held, whose button comes up in the pass that starts the drag, reports its
+/// release in the next pass. Letting go of Ctrl before that pass must still commit the locked turn: the release keeps
+/// the Ctrl the button came up with, not the keyboard's state when the release reaches the tool.
+#[test]
+fn a_fast_ctrl_locked_rotate_drag_commits_the_locked_turn_after_ctrl_is_let_go() {
+    use craft::keymap::Platform;
+    use egui::{Event, Modifiers};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.select_tool("rotate");
+    app.ui.view.smart_guides = true;
+    app.session.prefs.rotation_ctrl_axis_lock = true;
+    let ctx = crate::testing::ui_context();
+    craft::ui::testing::windows::set_os(&ctx, Platform::Windows);
+    let frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), events, ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw);
+    };
+    frame(&mut app, vec![]);
+    let view = app.canvas_view().unwrap();
+    // The rectangle turns about its centre (150, 130); press level to its right and drag 80° down.
+    let from = view.to_screen(Point::new(250.0, 130.0));
+    let (dx, dy) = (80.0_f64.to_radians().cos(), 80.0_f64.to_radians().sin());
+    let to = view.to_screen(Point::new(150.0 + 100.0 * dx, 130.0 + 100.0 * dy));
+    let button = |pos, pressed, modifiers| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+    // Press with Ctrl held.
+    frame(&mut app, vec![Event::ModifiersChanged(Modifiers::CTRL), Event::PointerMoved(from), button(from, true, Modifiers::CTRL)]);
+    // Move and let go of the button in one frame: the canvas starts the drag in this pass and gets the release in the next.
+    frame(&mut app, vec![Event::PointerMoved(to), button(to, false, Modifiers::CTRL)]);
+    // Let go of Ctrl before the pass that reports the release.
+    frame(&mut app, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+    let bounds = node.geometric_bounds().unwrap();
+    assert!(
+        (bounds.width() - 60.0).abs() < 1e-3 && (bounds.height() - 100.0).abs() < 1e-3,
+        "the turn locks upright at 90°, not the free 80° angle: {bounds:?}"
+    );
+    assert!(bounds.center().distance(Point::new(150.0, 130.0)) < 1e-3, "the turn keeps the centre: {bounds:?}");
+}
+
 #[test]
 fn the_perspective_hide_grid_button_is_a_named_button_that_keys_and_screen_readers_press() {
     let ctx = crate::testing::ui_context();
