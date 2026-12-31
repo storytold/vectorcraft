@@ -77,10 +77,13 @@ fn a_damaged_document_names_the_copies_a_save_left() {
     let named = open();
     let roots = AutomationRoots::new(&[&*dir], &[]).unwrap();
     let confined = confine(roots.as_ref(), open);
+    std::fs::remove_file(&path).unwrap();
+    let missing = open();
     std::fs::remove_file(&elsewhere).unwrap();
     let names = |message: &str| [&beside, &elsewhere].map(|copy| message.contains(copy.to_str().unwrap()));
     assert!(named.starts_with(&plain), "{named}");
     assert_eq!((names(&named), names(&confined)), ([true, true], [true, false]), "{named}\n{confined}");
+    assert_eq!(names(&missing), [true, true], "{missing}");
 }
 
 #[cfg(unix)]

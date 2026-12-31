@@ -8,7 +8,6 @@
 //! `ReplaceFileW` gave it, and one rename puts it in place. Where the volume or the file takes no
 //! hard link, [`put`] calls `ReplaceFileW` on the file itself, with a backup name.
 
-use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
@@ -16,7 +15,7 @@ use std::time::Duration;
 
 use winsafe::co;
 
-use crate::atomic::{create_private, held_by_other, temp_path, verbatim_if_long};
+use crate::atomic::{RecoveryError, create_private, held_by_other, keep_whole, temp_path, verbatim_if_long};
 
 /// How often [`replace_file`] tries a file that another program holds open. A virus scanner opens a
 /// new file for a moment, and `ReplaceFileW` shares the replacement with nobody.
@@ -40,13 +39,15 @@ pub fn keep_permissions(target: &Path, tmp: &Path) -> io::Result<()> {
         return if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) };
     }
     writable(target)?;
+    // The documentation of `ReplaceFileW` does not list the hidden attribute.
+    let attributes = winsafe::GetFileAttributes(&text(target)?).map_err(os_error)?;
+    let set_attributes = |file: &Path| winsafe::SetFileAttributes(&text(file)?, attributes).map_err(os_error);
     if !has_access_lists(target) {
-        let attributes = winsafe::GetFileAttributes(&text(target)?).map_err(os_error)?;
-        return winsafe::SetFileAttributes(&text(tmp)?, attributes).map_err(os_error);
+        return set_attributes(tmp);
     }
     let other = temp_path(target)?;
     std::fs::hard_link(target, &other)?;
-    let kept = replace_file(&other, tmp, None).and_then(|()| std::fs::rename(&other, tmp));
+    let kept = replace_file(&other, tmp, None).and_then(|()| std::fs::rename(&other, tmp)).and_then(|()| set_attributes(tmp));
     if kept.is_err() {
         // Best effort: the second name of a file that is whole under its own name.
         let _ = std::fs::remove_file(&other);
@@ -55,14 +56,13 @@ pub fn keep_permissions(target: &Path, tmp: &Path) -> io::Result<()> {
 }
 
 /// A new file `tmp` that is about to replace `target`, with what [`keep_permissions`] keeps, so that
-/// a private document is not readable beside `target` while it is written. `kept` is set to whether
-/// it has them; a file that can't is a plain new file.
-pub(crate) fn create_like(tmp: &Path, target: &Path, kept: &Cell<bool>) -> io::Result<File> {
+/// a private document is not readable beside `target` while it is written. A file that can't have them
+/// is a plain new file, with the permissions its folder gives it until [`put`].
+pub(crate) fn create_like(tmp: &Path, target: &Path) -> io::Result<File> {
     drop(create_private(tmp)?);
     if keep_permissions(target, tmp).is_ok()
         && let Ok(file) = OpenOptions::new().write(true).open(tmp)
     {
-        kept.set(true);
         return Ok(file);
     }
     // Best effort: `create_private` reports a file that is still there.
@@ -70,26 +70,38 @@ pub(crate) fn create_like(tmp: &Path, target: &Path, kept: &Cell<bool>) -> io::R
     create_private(tmp)
 }
 
-/// Put `tmp` in place of `target`, with what [`keep_permissions`] keeps; `kept` is whether it has them
-/// already. A `target` that denies writing is not replaced. An error leaves `target` as it was.
-pub(crate) fn put(tmp: &Path, target: &Path, kept: bool) -> io::Result<()> {
+/// Put the closed file `tmp` in place of `target`, with what [`keep_permissions`] keeps as `target` has
+/// it now: its access control list may have changed while `tmp` was written. A `target` that denies
+/// writing is not replaced. An error leaves `target` as it was, or names where both contents are kept.
+pub fn put(tmp: &Path, target: &Path) -> io::Result<()> {
     writable(target)?;
-    if kept || keep_permissions(target, tmp).is_ok() { std::fs::rename(tmp, target) } else { put_with_backup(tmp, target) }
+    if keep_permissions(target, tmp).is_ok() { std::fs::rename(tmp, target) } else { put_with_backup(tmp, target) }
 }
 
 /// [`put`] by `ReplaceFileW` on `target` itself. The old file has the backup's name in between, so a
-/// process that ends right then leaves both files whole, under other names.
+/// process that ends right then leaves both files whole, under names that differ in their extension
+/// only.
 fn put_with_backup(tmp: &Path, target: &Path) -> io::Result<()> {
-    let backup = temp_path(target)?.with_extension("old");
-    let replaced = replace_file(target, tmp, Some(&backup));
-    if replaced.is_ok() {
-        // Best effort: the file is saved.
-        let _ = std::fs::remove_file(&backup);
-    } else if !target.exists() {
-        // `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`: the old file has the backup's name.
-        let _ = std::fs::rename(&backup, target);
+    let attributes = winsafe::GetFileAttributes(&text(target)?).map_err(os_error)?;
+    let mut backup = tmp.with_extension("old");
+    // `ReplaceFileW` replaces a file at the backup's name: an earlier process with the same id may have
+    // left one.
+    while std::fs::symlink_metadata(&backup).is_ok() {
+        backup = temp_path(target)?.with_extension("old");
     }
-    replaced
+    let Err(e) = replace_file(target, tmp, Some(&backup)) else {
+        // Best effort: the file is saved.
+        let _ = winsafe::SetFileAttributes(&text(target)?, attributes);
+        let _ = std::fs::remove_file(&backup);
+        return Ok(());
+    };
+    // `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`: the old file has the backup's name.
+    let moved = std::fs::symlink_metadata(target).is_err() && std::fs::symlink_metadata(&backup).is_ok();
+    if moved && std::fs::rename(&backup, target).is_err() {
+        let why = format!("{e} (the new content is kept in {}, the file as it was in {})", keep_whole(tmp).display(), backup.display());
+        return Err(io::Error::new(e.kind(), RecoveryError(why)));
+    }
+    Err(e)
 }
 
 /// `ReplaceFileW`: `replacement` takes the place of `replaced`, which gets the name `backup` when one
@@ -204,6 +216,23 @@ mod tests {
             assert_eq!(std::fs::read(zone_mark(&path)).unwrap(), ZONE, "{content}");
             assert_eq!(names(&dir), ["doc.vectorcraft"], "{content}");
         }
+    }
+
+    /// The access control list a document gets while it is saved is the one that the saved file has.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn a_list_changed_during_the_save_is_kept() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-list-changed");
+        let path = dir.join("doc.vectorcraft");
+        std::fs::write(&path, b"old").unwrap();
+        let mut own = String::new();
+        write_atomic_with(&path, |f| {
+            make_private(&path);
+            own = access(&path);
+            f.write_all(b"new")
+        })
+        .unwrap();
+        assert_eq!((std::fs::read(&path).unwrap(), access(&path)), (b"new".to_vec(), own));
     }
 
     /// The temporary file has the private list of the document while the document is written.

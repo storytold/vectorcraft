@@ -2239,24 +2239,15 @@ fn xmp_write(host: &Host, a: &[Data]) -> Result<Data, HostError> {
         if r.is_ok() {
             let _ = vectorcraft_format::keep_permissions(&target, &temp);
         }
-        let replace = || {
-            // On Windows the sidecar's access control list, attributes and streams. A sidecar that
-            // denies writing stays as it is.
-            #[cfg(windows)]
-            vectorcraft_format::keep_permissions(&target, &temp)?;
-            std::fs::rename(&temp, &target)
-        };
-        let r = r.and_then(|()| {
-            let replaced = replace();
-            // Where the temporary file can't take the sidecar's place with them, the writer of saved
-            // documents has other ways that keep them.
-            #[cfg(windows)]
-            let replaced = if safely { replaced } else { replaced.or_else(|_| vectorcraft_format::write_atomic(&target, &packet)) };
-            replaced
-        });
-        if r.is_err() || cfg!(windows) {
+        // On Windows the sidecar's access control list, attributes and streams. A sidecar that denies
+        // writing stays as it is.
+        #[cfg(windows)]
+        let r = r.and_then(|()| vectorcraft_format::replace_keeping_permissions(&temp, &target));
+        #[cfg(not(windows))]
+        let r = r.and_then(|()| std::fs::rename(&temp, &target));
+        let r = r.inspect_err(|_| {
             let _ = std::fs::remove_file(&temp);
-        }
+        });
         let changed = r.is_ok();
         (r, changed)
     } else {

@@ -94,6 +94,8 @@ use stream::{Counted, Out};
 #[cfg(not(target_arch = "wasm32"))]
 pub use unfinished::{copies_left_by_a_save, remove_unfinished};
 use unpack::Limits;
+#[cfg(windows)]
+pub use windows_replace::put as replace_keeping_permissions;
 
 /// The newest version VectorCraft writes and opens. The shared envelope crate also accepts version 7,
 /// for live hearts, arrows and gears, which this document model does not hold: such a file is

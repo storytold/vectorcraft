@@ -97,7 +97,7 @@ impl std::error::Error for WrittenError {
 
 /// Marks the existing recovery message without changing its text or the returned error kind.
 #[derive(Debug)]
-struct RecoveryError(String);
+pub(crate) struct RecoveryError(pub(crate) String);
 
 impl std::fmt::Display for RecoveryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -153,9 +153,8 @@ fn write_keeping(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>, ch
     let target = resolve_link(path)?.target;
     writable(&target)?;
     let replacing = target.exists();
-    let kept = std::cell::Cell::new(false);
-    let create = |tmp: &Path| if replacing { create_like(tmp, &target, &kept) } else { create_new(tmp) };
-    write_atomic_staged(path, fill, create, check, |tmp, target| put(tmp, target, kept.get()))
+    let create = |tmp: &Path| if replacing { create_like(tmp, &target) } else { create_new(tmp) };
+    write_atomic_staged(path, fill, create, check, put)
 }
 
 fn create_new(path: &Path) -> io::Result<File> {
@@ -675,6 +674,10 @@ fn write_atomic_staged(
             #[cfg(not(windows))]
             let _ = keep_permissions(target, &tmp);
             let Err(e) = rename(&tmp, target) else { return sync_written_parent(target) };
+            // Both contents are kept under other names, and nothing is at the target's.
+            if e.get_ref().is_some_and(|e| e.is::<RecoveryError>()) {
+                return Err(e);
+            }
             e
         }
     };
@@ -722,7 +725,7 @@ fn write_over(tmp: &Path, target: &Path, refused: io::Error, check: &dyn Fn() ->
 }
 
 /// Renames `tmp`, which holds whole content, to the extension `new`: [`Over::keep_tmp`].
-fn keep_whole(tmp: &Path) -> PathBuf {
+pub(crate) fn keep_whole(tmp: &Path) -> PathBuf {
     let whole = tmp.with_extension("new");
     let free = std::fs::symlink_metadata(&whole).is_err();
     if free && std::fs::rename(tmp, &whole).is_ok() { whole } else { tmp.to_path_buf() }
@@ -1393,6 +1396,7 @@ fn still_leads_to(path: &Path, began: &Resolved) -> io::Result<()> {
 }
 
 /// A fresh hidden name beside `target` (the same folder, so the rename stays on one volume).
+/// The `w` after the counter marks a temporary file that cleanup can consider for removal.
 pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if target.file_name().is_none() {
@@ -1400,7 +1404,7 @@ pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
     }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = temp_stem(target).unwrap_or_else(|| SHORT_STEM.to_owned());
-    Ok(target.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id())))
+    Ok(target.with_file_name(format!(".{name}.{}-{n}w.tmp", std::process::id())))
 }
 
 /// What [`temp_path`] writes for the name of a file whose own name is too long.
@@ -2794,7 +2798,7 @@ mod tests {
         let mut left = leftovers(&d, "doc.vectorcraft");
         left.sort();
         let [tmp, old] = left.as_slice() else { panic!("the new content and the old: {left:?}") };
-        assert!(old.ends_with(".old") && tmp.ends_with(".new"), "{left:?}");
+        assert!(old.ends_with("w.old") && tmp.ends_with("w.new"), "{left:?}");
         assert!(message.contains(tmp.as_str()) && message.contains(old.as_str()), "{message}");
         assert_eq!((std::fs::read(d.join(old)).unwrap(), std::fs::read(d.join(tmp)).unwrap()), (b"original".to_vec(), b"new".to_vec()));
         // A new file has nothing to keep, and a save that works leaves neither copy.

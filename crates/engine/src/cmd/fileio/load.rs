@@ -4506,7 +4506,10 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let stamp = given_path.and_then(source_stamp);
     // A file only an importer plug-in reads is read up to the importer's input limit.
     let (name, input) = match given_path {
-        Some(path) => (path, reader::input_to_open(path, p, || super::importer::read_path(path, p))?),
+        Some(path) => {
+            let read = reader::input_to_open(path, p, || super::importer::read_path(path, p));
+            (path, read.map_err(|e| super::naming_kept_copies(Some(path), e))?)
+        }
         None => {
             super::importer::check_data(p)?;
             let src = source(p, "document.open")?;
