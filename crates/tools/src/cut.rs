@@ -205,6 +205,9 @@ impl Tool for CutTool {
         self.reset();
         if began { vec![Action::Commit] } else { vec![] }
     }
+    fn hover_object(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Option<crate::HoverTarget> {
+        self.snap.hover_object(cx, p)
+    }
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.snap.clear();
     }

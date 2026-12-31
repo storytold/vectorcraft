@@ -56,6 +56,21 @@ const PIXELS_PER_INCH: f64 = 72.0;
 /// Dialogs (in General › Preferences File) turns each of them back on.
 pub(super) const WARNING_DIALOGS: &[&str] = &["showExternalScriptWarning"];
 
+/// The on/off rows that a pick in the command search opens the window at instead of changing: the rows that
+/// [`Live::enabled`] can dim, those that act only after the app starts again, whose notes say so, and Enable Touch
+/// Workspace, which changes the whole layout.
+pub(super) const OPENS_AT_ROW: &[&str] = &[
+    "numbersWithoutUnitsArePoints",
+    "showToolCards",
+    "animatedZoom",
+    "fontSamplesOnWhite",
+    "warichuPreview",
+    "systemTitleBar",
+    "invertTextSelection",
+    "lowLatencyDrawing",
+    "touchWorkspace",
+];
+
 /// The row key of the Reset All Warning Dialogs button.
 const RESET_WARNINGS_KEY: &str = "resetWarningDialogs";
 const TRANSPARENCY_GRID_PREVIEW: &str = "transparencyGridPreview";
@@ -302,7 +317,7 @@ fn counted(unit: &str) -> Option<UnitKind> {
 const UNREAD: [&str; 4] = ["scratchPrimary", "scratchSecondary", "copyAicb", "aicbMode"];
 
 /// The note under a setting the desktop app reads once, when it starts.
-fn applies_at_start() -> String {
+pub(super) fn applies_at_start() -> String {
     tl!("Applies the next time VectorCraft starts.").to_string()
 }
 
@@ -453,7 +468,8 @@ impl Live<'_> {
             || ["unitsGeneral", "unitsStroke", "unitsType", "unitsAsianType"].iter().any(|k| self.text_of(k) == Unit::Picas.key())
     }
 
-    /// Whether the row `key` acts now: a setting that works only while another allows it is dimmed otherwise.
+    /// Whether the row `key` acts now: a setting that works only while another allows it is dimmed otherwise. An on/off
+    /// row with a condition here is also in [`OPENS_AT_ROW`].
     fn enabled(&self, key: &str) -> bool {
         match key {
             // Only tells points from picas: dimmed unless a unit is Picas.

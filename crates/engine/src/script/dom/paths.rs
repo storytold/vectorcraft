@@ -426,18 +426,15 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
                 kept = None;
             }
         }
-        // The document as the edit's step keeps it, read after the switch to it, which can measure
-        // its type again.
-        let doc = keeping_paths(h, item, || {
-            super::edit_item_with(h, item, |h| {
-                let doc = h.session.borrow().active().map(|st| st.doc.clone());
-                super::command(h, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))?;
-                Ok(doc)
-            })
+        // The step under the edit's own, by its number: before the command runs, the document can be
+        // replaced by one that only has a higher next id.
+        let under = h.session.borrow_mut().document_mut(item.doc.uid).and_then(|st| st.history.undo.last().map(crate::HistoryEntry::serial));
+        keeping_paths(h, item, || {
+            super::edit_item_with(h, item, |h| super::command(h, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths})))
         })?;
-        if let Some((doc, selection)) = doc.zip(kept)
+        if let Some(selection) = kept
             && let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid)
-            && let Some(step) = st.history.undo.last_mut().filter(|step| Arc::ptr_eq(&step.doc, &doc))
+            && let Some(step) = st.history.undo.last_mut().filter(|step| Some(step.serial()) != under)
         {
             step.selection = Arc::new(selection);
         }
@@ -793,6 +790,9 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
             REMOVE_ALL_VISITS.with(|v| v.set(v.get() + 1));
             nodes.push(n);
             next.extend(n.children().into_iter().flatten());
+        }
+        if !nodes.is_empty() {
+            h.charge_call(nodes.len() as u64)?;
         }
         let mut going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
         let mut affected: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
@@ -1653,7 +1653,7 @@ fn set_color(h: &super::Host, a: &[Data], fill: bool) -> Answer {
     let color = colors::assigned(arg(a, 1), if fill { "fillColor" } else { "strokeColor" })?;
     let (item, look) = this_look(h, a)?;
     let now = if fill { &look.fill } else { &look.stroke };
-    if !colors::unchanged(arg(a, 1), color, now, |c| c) {
+    if !colors::unchanged(arg(a, 1), color, now, |c| super::resources::stored_in(h, item.doc, c)) {
         set_paint(h, item, fill, color)?;
     }
     Ok(Data::Undefined)
@@ -1952,13 +1952,24 @@ thread_local! {
 
 /// The node of `id` in `d`, as the document holds it.
 fn node_arc(d: &crate::Document, id: NodeId) -> Option<&Arc<crate::doc::Node>> {
-    let at = d.index_path(id)?;
+    node_at(d, &d.index_path(id)?)
+}
+
+/// The node at index path `at` in `d`.
+fn node_at<'a>(d: &'a crate::Document, at: &[usize]) -> Option<&'a Arc<crate::doc::Node>> {
     let (first, rest) = at.split_first()?;
     let mut cur = d.layers.get(*first)?;
     for &i in rest {
         cur = cur.children()?.get(i)?;
     }
     Some(cur)
+}
+
+/// The object whose art can move when the one at index path `at` in `d` is edited: the outermost Objects
+/// on Path group that holds it, or else the object itself.
+fn moves_with<'a>(d: &'a crate::Document, at: &[usize]) -> Option<&'a Arc<crate::doc::Node>> {
+    let holders = (1..at.len()).filter_map(|n| node_at(d, &at[..n]));
+    holders.into_iter().find(|n| vectorcraft_doc::objects_on_path::is_objects_on_path(n)).or_else(|| node_at(d, at))
 }
 
 /// Keeps the path of document uid and path id `key` as it is now, the first time the run reads its
@@ -2027,20 +2038,13 @@ pub(super) fn see_all_points(h: &super::Host) -> std::result::Result<(), HostErr
             // node is searched for through the whole document.
             let mut todo: Vec<_> = match h.dom.editing.get().filter(|item| item.doc.uid == *uid) {
                 Some(item) => {
-                    let root = |id: NodeId| {
-                        before
-                            .ancestry(id)
-                            .and_then(|a| a.into_iter().find(|g| before.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path)))
-                            .unwrap_or(id)
-                    };
                     let members = state.and_then(|st| st.global_edit.as_ref()).map(|ge| ge.members.iter().map(|(id, _)| *id)).into_iter().flatten();
-                    let mut roots = std::collections::HashSet::new();
-                    std::iter::once(item.id)
-                        .chain(members)
-                        .map(root)
-                        .filter(|id| roots.insert(*id))
-                        .filter_map(|id| node_arc(before, id).map(|n| (n, after.and_then(|d| node_arc(d, id)))))
-                        .collect()
+                    // Looked up together: a member that is gone costs no walk of its own.
+                    let places = before.index_paths(std::iter::once(item.id).chain(members));
+                    let roots: std::collections::HashMap<_, _> =
+                        places.values().filter_map(|at| moves_with(before, at)).map(|root| (root.id, root)).collect();
+                    let now = after.map(|d| (d, d.index_paths(roots.keys().copied())));
+                    roots.into_iter().map(|(id, root)| (root, now.as_ref().and_then(|(d, places)| node_at(d, places.get(&id)?)))).collect()
                 }
                 None => paired(&before.layers, after.map(|d| &d.layers), &mut looked_at),
             };

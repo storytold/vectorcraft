@@ -17,6 +17,12 @@ use crate::interaction::MeshPickSnapshot;
 use crate::session::TextAffinity;
 use crate::{EngineError, Prefs, Result, Session};
 
+/// Whether Smart Guides are active for the tools and for the canvas's modifier contract: both read
+/// the same condition so a Ctrl press's meaning agrees with what the tools see.
+pub fn smart_guides_active(prefs: &Prefs, view: &ViewInfo) -> bool {
+    prefs.allow_snapping && view.smart_guides && !view.pixel_preview
+}
+
 /// A document as the canvas showed it ([`Session::shown_document`]).
 #[derive(Clone, Debug)]
 pub struct ShownDocument {
@@ -1131,7 +1137,7 @@ impl Session {
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
         let (unit, stroke_unit) = (self.general_unit(), self.stroke_unit());
         let allow_snapping = self.prefs.allow_snapping;
-        let smart_guides = allow_snapping && view.smart_guides && !view.pixel_preview;
+        let smart_guides = smart_guides_active(&self.prefs, &view);
         let (pick_stop, armed_for_tool) = self.pick_stop();
         let menu = &self.menu;
         let cancel_selection = st.interaction.as_ref().map(|it| {
@@ -1260,6 +1266,7 @@ impl Session {
             drawing_spacing_guides: self.prefs.drawing_spacing_guides,
             distance_guides: self.prefs.distance_guides,
             rotation_angle_ticks: self.prefs.rotation_angle_ticks,
+            rotation_ctrl_axis_lock: self.prefs.rotation_ctrl_axis_lock,
             rotation_tick_step: self.prefs.tick_step(),
             rotation_shift_step: self.prefs.shift_step(),
             rotation_level_guides: self.prefs.rotation_level_guides,

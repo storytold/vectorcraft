@@ -411,6 +411,16 @@ pub fn run_at_launch(app: &mut VectorcraftApp) {
     }
 }
 
+/// Shows why the print jobs of a script were not sent. While other runs wait, which are those of the
+/// startup scripts' round, the message also stays in the round's notes ([`end_round`]).
+pub(crate) fn prints_not_sent(app: &mut VectorcraftApp, error: String) {
+    app.status(error);
+    if app.session.script_running() {
+        app.ui.startup_notes.push(app.ui.status.clone());
+        app.ui.startup_note_text.push(None);
+    }
+}
+
 /// Shows why a run ended without its changes ([`failed`]). When the run was a startup script
 /// (`startup`), the message also stays in the round's notes, so the message of the run that ends
 /// the round does not hide it ([`end_round`]).

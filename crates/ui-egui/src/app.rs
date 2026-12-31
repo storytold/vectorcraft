@@ -182,6 +182,7 @@ impl VectorcraftApp {
                 selection_descriptions: Default::default(),
                 selection_document_uid: None,
                 selection_marks: None,
+                object_centers: None,
                 pane_memos: Default::default(),
                 window_memos: Default::default(),
                 content_bounds: Vec::new(),
@@ -253,6 +254,7 @@ impl VectorcraftApp {
                 attributes_info: None,
                 repeater_info: None,
                 repeater_make: None,
+                repeater_sources: Default::default(),
                 svg_info: None,
                 css_shown: None,
                 svg_code: None,
@@ -271,6 +273,7 @@ impl VectorcraftApp {
                 map_surfaces: None,
                 palette: None,
                 palette_options: None,
+                palette_prefs: None,
             }),
             display_profile: Default::default(),
             perf: Perf::default(),
@@ -970,6 +973,7 @@ impl VectorcraftApp {
         panels::asset_export::drop_deleted_presets(self);
         // Interface state loaded or merged from another window this frame brings its workspace's units and options.
         crate::workspaces::sync_options(self);
+        panels::transform::sync_size_units(self);
         // Last, so the messages of this frame count as the start's while its work goes on.
         crate::start_notices::poll(self);
     }
