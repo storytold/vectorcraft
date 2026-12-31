@@ -225,7 +225,8 @@ impl<'a> Unpacked<'a> {
     /// Open bytes, with a compressed file that lacks the marker after its JSON (unpacked
     /// whole) capped at `max_whole` bytes instead of [`MAX_UNPACKED`], the entries after the JSON
     /// at `max_blobs` bytes together instead of [`MAX_BLOBS`], and the bytes unpacked to find them
-    /// at `max_json` and `max_blobs` together instead of [`MAX_WORK`]. A streamed file whose data
+    /// at `max_json` and `max_blobs` together instead of [`MAX_WORK`], which also counts the
+    /// compressed bytes that a restart reads again. A streamed file whose data
     /// after the JSON unpacks to more than `max_blobs` bytes is refused when its entries are read.
     pub(crate) fn within_capped(bytes: &'a [u8], max_json: u64, max_whole: u64, max_blobs: u64) -> Result<Self, FormatError> {
         let (json, tail) = Self::split(Source::Borrowed(bytes), Most::of(max_json), Most::of(max_whole))?;
@@ -592,12 +593,13 @@ impl Stream<'_> {
         Ok(skipped == prefix)
     }
 
-    /// Unpack up to `remaining` more bytes, so the stream's checksum is verified. A capped file's
-    /// data must end within them.
+    /// Unpack up to `remaining` more bytes. The stream's checksum is verified when its data ends
+    /// within them, as a capped file's data must.
     fn finish(mut self, remaining: u64, capped: bool) -> Result<(), FormatError> {
         let r: &mut dyn Read = match &mut self.replay {
             Some(dec) => {
-                // The final pass cannot restart. Allow all remaining encoded bytes, including the footer.
+                // The final pass runs once and cannot restart, so the file's length bounds it. Allow
+                // all remaining encoded bytes, including the footer.
                 let input = dec.get_mut();
                 input.left = input.remaining;
                 dec
@@ -625,7 +627,7 @@ impl Stream<'_> {
         let n = usize::try_from(len).map_err(|_| FormatError::TooBig)?;
         let most = n.min(usize::try_from(self.left.saturating_add(1)).unwrap_or(usize::MAX));
         let first = most.min(RESERVE_MAX);
-        bytes.try_reserve_exact(first).map_err(|_| FormatError::TooBig)?;
+        bytes.try_reserve_exact(first).map_err(|_| SourceError::Memory)?;
         let got = self.read_with(most as u64, |r| {
             let mut got = (&mut *r).take(first as u64).read_to_end(&mut bytes)?;
             while (RESERVE_MAX..most).contains(&got) {
@@ -722,6 +724,8 @@ mod tests {
         let mut file = gzip(&body);
         assert_eq!(read(&file).unwrap(), vec![Some(Arc::new(vec![7, 7])), Some(Arc::new(vec![7])), Some(Arc::new(vec![7]))]);
         let checksum = file.len() - 8;
+        // The file ends within its footer.
+        assert!(matches!(read(&file[..checksum + 4]), Err(FormatError::NotVectorcraft(_))));
         file[checksum] ^= 1;
         assert!(matches!(read(&file), Err(FormatError::NotVectorcraft(_))));
         body.push(7);
@@ -729,34 +733,58 @@ mod tests {
     }
 
     /// A compressed file on disk, longer than the bytes held from its start, gives an entry inside
-    /// the one before it, and the restart counts against the work budget.
+    /// the one before it, and the compressed bytes read again count against the work budget.
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn an_entry_on_disk_reads_back_after_a_restart() {
         use vectorcraft_doc::source::{HEAD, OpenFile};
-        // Bytes that do not compress.
-        let mut x = 1u32;
-        let tail: Vec<u8> = (0..200_000)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                x as u8
-            })
-            .collect();
-        let file = gzip(&[&b"{}"[..], crate::BLOB_MAGIC, &tail].concat());
+        // 200,000 bytes that unpack to nothing come before the data.
+        let file = after_empty_blocks(40_000, &[&b"{}"[..], crate::BLOB_MAGIC, &[0, 7, 8]].concat());
         assert!(file.len() > 2 * HEAD);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("art.vectorcraft");
         std::fs::write(&path, &file).unwrap();
         let open = OpenFile::open(&path).unwrap();
-        // The first entry ends at 170,000. The second starts the stream over and ends there too.
-        let wanted = [[150_000, 20_000], [160_000, 10_000]];
-        let read = |work| Unpacked::of(Source::File(&open)).unwrap().entries_within(&wanted, work);
-        let expected = vec![Some(Arc::new(tail[150_000..170_000].to_vec())), Some(Arc::new(tail[160_000..170_000].to_vec()))];
-        assert_eq!(read(MAX_WORK).unwrap(), expected);
-        assert!(matches!(read(250_000), Err(FormatError::TooBig)));
+        let read = |work| Unpacked::of(Source::File(&open)).unwrap().entries_within(&[[1, 2], [2, 1]], work);
+        assert_eq!(read(MAX_WORK).unwrap(), vec![Some(Arc::new(vec![7, 8])), Some(Arc::new(vec![8]))]);
+        assert!(matches!(read(100_000), Err(FormatError::TooBig)));
         assert!(!open.is_held_whole());
+    }
+
+    /// A restart counts the bytes that were read from the file and not unpacked. Here they come
+    /// after the end of the compressed data.
+    #[test]
+    fn a_restart_counts_the_input_left_in_its_buffer() {
+        let mut file = gzip(&[1, 2]);
+        file.resize(file.len() + 4000, 0);
+        let mut stream = Stream { r: Box::new(io::empty()), replay: None, pos: 3, file: Source::Borrowed(&file), at: 0, left: 3000 };
+        assert_eq!(stream.entry(0, 2).unwrap(), Some(vec![1, 2]));
+        assert!(matches!(stream.entry(0, 2), Err(FormatError::TooBig)));
+    }
+
+    /// A gzip header without a name.
+    const GZIP_HEAD: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+
+    /// `data` as one deflate block that is not compressed.
+    fn stored_block(data: &[u8], last: bool) -> Vec<u8> {
+        let n = u16::try_from(data.len()).unwrap();
+        let mut block = vec![u8::from(last), n as u8, (n >> 8) as u8, !n as u8, (!n >> 8) as u8];
+        block.extend(data);
+        block
+    }
+
+    /// A compressed file of `body` with `blocks` blocks of no data before it, 5 bytes each.
+    fn after_empty_blocks(blocks: usize, body: &[u8]) -> Vec<u8> {
+        let mut file = GZIP_HEAD.to_vec();
+        for _ in 0..blocks {
+            file.extend(stored_block(&[], false));
+        }
+        file.extend(stored_block(body, true));
+        let mut crc = flate2::Crc::new();
+        crc.update(body);
+        file.extend(crc.sum().to_le_bytes());
+        file.extend((body.len() as u32).to_le_bytes());
+        file
     }
 
     /// Entries that start the stream again each read the compressed bytes before them again, which
@@ -764,27 +792,8 @@ mod tests {
     /// costs its compressed length on every restart.
     #[test]
     fn restarting_the_stream_is_charged_for_the_compressed_bytes_it_reads() {
-        let stored = |data: &[u8], last: bool| {
-            let n = u16::try_from(data.len()).unwrap();
-            let mut block = vec![u8::from(last), n as u8, (n >> 8) as u8, !n as u8, (!n >> 8) as u8];
-            block.extend(data);
-            block
-        };
-        let mut body = b"{}".to_vec();
-        body.extend(crate::BLOB_MAGIC);
-        let tail = [0u8, 7, 8];
-        let mut file = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
-        // 4000 blocks of no data, 20,000 bytes that unpack to nothing.
-        for _ in 0..4000 {
-            file.extend(stored(&[], false));
-        }
-        file.extend(stored(&body, false));
-        file.extend(stored(&tail, true));
-        let all: Vec<u8> = body.iter().chain(&tail).copied().collect();
-        let mut crc = flate2::Crc::new();
-        crc.update(&all);
-        file.extend(crc.sum().to_le_bytes());
-        file.extend((all.len() as u32).to_le_bytes());
+        // 20,000 bytes that unpack to nothing come before the data.
+        let file = after_empty_blocks(4000, &[&b"{}"[..], crate::BLOB_MAGIC, &[0, 7, 8]].concat());
         let read = |wanted: &[[u64; 2]], work: u64| {
             let u = Unpacked::new(&file).unwrap();
             assert!(matches!(u.tail, Tail::Stream { .. }), "read as a stream");
@@ -797,12 +806,12 @@ mod tests {
         assert!(matches!(read(&wanted, 8000), Err(FormatError::TooBig)));
 
         // Empty blocks after the first replayed byte also count, whether in a gap or an entry.
-        let mut after = file[..10].to_vec();
-        after.extend(stored(&[1], false));
+        let mut after = GZIP_HEAD.to_vec();
+        after.extend(stored_block(&[1], false));
         for _ in 0..4000 {
-            after.extend(stored(&[], false));
+            after.extend(stored_block(&[], false));
         }
-        after.extend(stored(&[2], true));
+        after.extend(stored_block(&[2], true));
         for gap in [0, 1] {
             let mut stream = Stream { r: Box::new(io::empty()), replay: None, pos: 3, file: Source::Borrowed(&after), at: 0, left: 8000 };
             assert_eq!(stream.entry(0, 1).unwrap(), Some(vec![1]));

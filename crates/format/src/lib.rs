@@ -844,7 +844,10 @@ pub fn load_file_from(file: Source<'_>) -> Result<NativeFile, FormatError> {
 
 /// [`load_file`] with a compressed file refused when its JSON, or the data after it (images,
 /// profiles, the preview), unpacks to more than `max` bytes (at most [`MAX_JSON`] and
-/// [`MAX_BLOBS`]), or, when it lacks the marker after its JSON, when all of it does.
+/// [`MAX_BLOBS`]), or, when it lacks the marker after its JSON, when all of it does. Entries that
+/// overlap make it read the data again from the start: a file is also refused when finding its
+/// entries unpacks more bytes, or reads more compressed bytes again, than the limits of the JSON
+/// and the data together. The last pass to the end of the file, which checks it, isn't counted.
 pub fn load_file_capped(bytes: &[u8], max: u64) -> Result<NativeFile, FormatError> {
     let caps = Limits::capped(max);
     let file = unpack::Unpacked::within_capped(bytes, caps.json, caps.whole, caps.blobs)?;
