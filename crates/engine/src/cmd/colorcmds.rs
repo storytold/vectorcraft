@@ -549,7 +549,7 @@ impl<'a> Recolor<'a> {
             d.images.entry(k).or_insert(b);
         }
         for mut def in self.new_patterns {
-            def.art = d.reid_connector_parts(&def.art).into_iter().map(Arc::new).collect();
+            def.art = d.reid_stored_parts(&def.art).into_iter().map(Arc::new).collect();
             super::patterncmds::add_pattern(d, def);
         }
         Ok(self.changed)

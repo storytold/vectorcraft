@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use vectorcraft_doc::Document;
+use vectorcraft_engine_base::params::given;
 use vectorcraft_tools::meshedit::{EditPoints, MeshPointSelection};
 
 use super::{
@@ -116,7 +117,8 @@ fn buffer_preview_command(
     it.preview_commands.push((id.to_string(), params));
 }
 
-/// IDs of picked objects whose point layouts differ between the two documents, or that are missing from either.
+/// IDs of picked objects whose points have other numbers in the second document ([`EditPoints::keeps_numbers`]), or that
+/// are missing from either.
 pub(crate) fn renumbered_mesh_picks(before: &Document, after: &Document, picked: &MeshPointSelection) -> Vec<NodeId> {
     if std::ptr::eq(before, after) {
         return Vec::new();
@@ -127,10 +129,13 @@ pub(crate) fn renumbered_mesh_picks(before: &Document, after: &Document, picked:
         Some(paths) => paths.get(&id).and_then(|p| before.node_at(p)),
         None => before.node_uncached(id),
     };
-    let layout = |n| EditPoints::of(n).map(|points| points.layout());
+    let renumbered = |old, new| match (EditPoints::of(old), EditPoints::of(new)) {
+        (Some(old), Some(new)) => !old.keeps_numbers(&new),
+        (old, new) => old.is_some() != new.is_some(),
+    };
     ids.into_iter()
         .filter(|id| match (old_node(*id), after.node(*id)) {
-            (Some(old), Some(new)) => old != new && layout(old) != layout(new),
+            (Some(old), Some(new)) => old != new && renumbered(old, new),
             _ => true,
         })
         .collect()
@@ -282,7 +287,10 @@ impl Session {
         {
             self.restore_font_selection_after_failed_history_poll(poll);
         }
-        if let Some((uid, doc, picks)) = points_before {
+        // Each step of a batch that ran has unpicked what it renumbered itself, and the steps together say less: a
+        // point moved to where another one was looks like that one.
+        let steps_checked = id == "command.batch" && r.is_ok() && !self.previewing;
+        if let Some((uid, doc, picks)) = points_before.filter(|_| !steps_checked) {
             for (slot, picked) in picks.into_iter().enumerate() {
                 if let Some(picked) = picked {
                     self.keep_valid_mesh_picks(uid, &doc, picked, r.is_err(), slot);
@@ -462,7 +470,7 @@ impl Session {
     pub(crate) fn names_its_target(&self, id: &str, params: &Value, has_given_ids: bool) -> bool {
         let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
         match id {
-            "edit.clear" => params.get("ids").is_some() || has("points") || has("meshPoints"),
+            "edit.clear" => params.get("ids").is_some() || ["points", "meshPoints"].iter().any(|key| given(params, key).is_some()),
             "edit.copy" | "edit.cut" => params.get("selectedArtboards").is_some(),
             "type.changeCase" => !has_given_ids && has("selectedText"),
             "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" | "object.mockup.release" => has("id"),

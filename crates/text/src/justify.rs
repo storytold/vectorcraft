@@ -48,6 +48,25 @@ impl Flex {
     }
 }
 
+/// The [`Flex`] of glyph `index` of `sg` on a line that takes `taken` off its advance: its glyph
+/// scaling and its letter spacing together take no more than the advance it has left. A format
+/// control and a glyph after the first of its cluster or Tate-chu-yoko block carry the gap after a
+/// character that is drawn before them, so only their glyph scaling has the limit.
+pub(crate) fn flex_within(flex: &[Flex], sg: &[SGlyph], index: usize, taken: f64) -> Flex {
+    let mut value = flex.get(index).copied().unwrap_or_default();
+    let Some(g) = sg.get(index) else { return value };
+    let advance = (g.adv - taken).max(0.0);
+    if !advance.is_finite() {
+        return value;
+    }
+    value.glyph.1 = value.glyph.1.min(advance);
+    let follows = index.checked_sub(1).and_then(|before| sg.get(before)).is_some_and(|before| before.byte == g.byte);
+    if !follows && !g.continues_tcy() && !is_format_control(g.ch) {
+        value.letter.1 = value.letter.1.min(advance - value.glyph.1.max(0.0));
+    }
+    value
+}
+
 /// A glyph justification spreads space over as a word space (tabs keep their stops). The
 /// zero-width space is a line break opportunity but not a word separator, so it takes none.
 pub(crate) fn is_word_space(g: &SGlyph) -> bool {
@@ -156,6 +175,7 @@ pub(crate) fn apply_desired(sg: &mut [SGlyph], j: &JustificationOptions, scale_g
         if g.wari.is_some() {
             continue;
         }
+        g.spacing_em *= g_des;
         if carries_gap {
             if let Some(space) = space_gap {
                 g.adv += space * l_des;

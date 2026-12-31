@@ -1,5 +1,5 @@
-//! The images that an export makes of symbols and pattern tiles that show other symbols: the same for
-//! any order of the symbol definitions, and with the limit on nested placed images that the canvas has.
+//! The images that an export makes of symbols and pattern tiles that show other symbols and patterns: the same
+//! for any order of the definitions, and with the limit on nested placed images that the canvas has.
 
 use std::sync::Arc;
 
@@ -136,4 +136,39 @@ fn a_shadow_in_a_scaled_nested_symbol_exports_at_the_size_it_is_drawn_in_any_ord
         assert!(instance.0 >= 80 && object.0 >= 80, "{} and {} pixels wide at 72 ppi", instance.0, object.0);
     }
     assert!(first == last, "the same images in both orders");
+}
+
+/// The image of a raster effect in a pattern tile that another pattern paints shows the raster effects in the
+/// tile of that pattern as the canvas draws them, also when the other pattern comes first in the list.
+#[test]
+fn a_shadow_in_a_tile_painted_with_another_pattern_exports_the_same_in_any_order_of_the_patterns() {
+    let shadow = |offset: f64| effect("stylize.dropShadow", json!({"x": offset, "y": offset, "blur": 1.5, "opacity": 75}));
+    let painted = |d: &mut Document, pattern: &str, side: f64, xf: Affine, effects: Vec<Effect>| {
+        let fill = Paint::Pattern { pattern: pattern.into(), xf };
+        let outline = shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+        let mut n = Node::path(d.alloc_id(), outline, Appearance::basic(fill, Paint::None, 0.0));
+        n.appearance.effects = effects;
+        n
+    };
+    let made = |dot_effects: Vec<Effect>, dots_first: bool| {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, dot_effects);
+        // Half of the tile is empty each way, so the shadow of the dot shows in it.
+        let mut dots = PatternDef::new("Dots", vec![Arc::new(dot)]);
+        dots.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let cover = painted(&mut d, "Dots", 40.0, Affine::scale(3.0), vec![shadow(6.0)]);
+        let cover = PatternDef::new("Cover", vec![Arc::new(cover)]);
+        d.patterns.extend(if dots_first { [dots, cover] } else { [cover, dots] });
+        let shown = painted(&mut d, "Cover", 100.0, Affine::IDENTITY, vec![]);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, shown).unwrap();
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        ["Cover", "Dots"].map(|name| images(&flat, &flat.pattern(name).unwrap().art))
+    };
+    let (first, last) = (made(vec![shadow(4.0)], true), made(vec![shadow(4.0)], false));
+    assert_eq!([first[0].len(), first[1].len()], [1, 1], "the shadow in each tile is an image");
+    assert!(first == last, "the same images in both orders");
+    let plain = made(vec![], true);
+    assert_eq!([plain[0].len(), plain[1].len()], [1, 0], "the dot has no shadow");
+    assert!(plain[0] != first[0], "the image in the outer tile shows the shadow of the dot");
 }

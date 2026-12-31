@@ -891,6 +891,52 @@ fn rows_move_above_below_and_into_layers_and_groups() {
     assert_eq!(parent(&s, sub), Some(layer));
 }
 
+/// A move that leaves every row where it is, also one that the layer's ruler guides push back, makes no undo step and
+/// keeps Redo.
+#[test]
+fn rows_moved_to_their_own_place_make_no_undo_step() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let top_layer = id(&run(&mut s, "layer.new", json!({"top": true})));
+    run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+    let (a, b, c) = (rect(&mut s, 0.0), rect(&mut s, 30.0), rect(&mut s, 60.0));
+    run(&mut s, "guide.add", json!({"layer": layer.0, "vertical": true, "pos": 120}));
+    let guide = *children(&s, layer).last().unwrap();
+    rect(&mut s, 90.0);
+    run(&mut s, "edit.undo", json!({}));
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undos(&s);
+    for p in [
+        json!({"ids": [top_layer.0], "target": layer.0, "place": "above"}),
+        json!({"ids": [c.0], "target": guide.0, "place": "above"}),
+        json!({"ids": [c.0], "target": layer.0}),
+        json!({"ids": [c.0, b.0], "target": guide.0, "place": "below"}),
+        json!({"ids": [a.0], "target": b.0, "place": "below"}),
+    ] {
+        let moved = ids(&run(&mut s, "layer.move", p.clone()));
+        assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before), "{p}");
+        assert_eq!((undos(&s), &s.doc().unwrap().layer_rows), (steps, &moved), "{p}");
+    }
+    assert!(s.doc().unwrap().doc.layers.iter().map(|l| l.id).eq([layer, top_layer]));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(children(&s, layer).len(), 5, "Redo is kept");
+    // Rows that lie apart come together, which is a move.
+    run(&mut s, "layer.move", json!({"ids": [a.0, c.0], "target": b.0, "place": "above"}));
+    assert_eq!(children(&s, layer)[..3], [b, a, c]);
+    assert_eq!(undos(&s), steps + 2);
+    // A copy on top of the layer is new art, also of the top object.
+    let top = children(&s, layer)[3];
+    let copy = ids(&run(&mut s, "layer.move", json!({"ids": [top.0], "target": layer.0, "copy": true})))[0];
+    assert_eq!(children(&s, layer), [b, a, c, top, copy, guide]);
+    assert_eq!(undos(&s), steps + 3);
+    // The guide is on its layer already.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "guide.setLayer", json!({"index": 0, "layer": layer.0})), json!({"count": 1}));
+    assert_eq!(undos(&s), steps + 2);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(children(&s, layer).len(), 6, "Redo is kept");
+}
+
 #[test]
 fn moves_are_validated() {
     let mut s = session();
@@ -923,6 +969,23 @@ fn moves_are_validated() {
     assert!(s.execute("node.move", &json!({"id": layer.0, "parent": sub.0, "index": 0})).is_err());
     run(&mut s, "node.move", json!({"id": sub.0, "index": 5}));
     assert_eq!(parent(&s, sub), None);
+}
+
+/// A move to the place the object has already, also by an index past the top, changes nothing and
+/// leaves no undo step.
+#[test]
+fn a_move_to_the_place_it_has_is_no_undo_step() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0), rect(&mut s, 30.0));
+    let layer = parent(&s, a).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "node.move", json!({"id": a.0, "parent": layer.0, "index": 0}));
+    run(&mut s, "node.move", json!({"id": b.0, "parent": layer.0, "index": 99}));
+    assert_eq!(children(&s, layer), [a, b]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    run(&mut s, "node.move", json!({"id": b.0, "parent": layer.0, "index": 0}));
+    assert_eq!(children(&s, layer), [b, a]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
 }
 
 /// Moving ordinary art or the mask by index keeps the mask until it leaves the group.
