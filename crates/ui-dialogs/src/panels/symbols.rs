@@ -107,6 +107,8 @@ fn symbol_thumbs(ctx: &egui::Context) -> Thumbnails<SymbolThumb> {
 thread_local! {
     /// The symbol's art for each [`Thumbs`] key painted, for [`forget_dropped_symbols`].
     static PAINTED_ART: RefCell<HashMap<u64, Weak<Node>>> = RefCell::new(HashMap::new());
+    /// The lists that showed symbol pictures since [`forget_dropped_symbols`] last dropped one ([`note_list`]).
+    static PICTURE_LISTS: RefCell<HashSet<egui::Id>> = RefCell::new(HashSet::new());
 }
 
 impl SymbolThumb {
@@ -129,13 +131,21 @@ fn note_art(doc: &Document, name: &str, thumb: &SymbolThumb) {
     });
 }
 
-/// Drops thumbnails whose art is gone and keeps notes only for symbols with pictures in the store.
+/// Notes that the list `list` shows symbol pictures, for [`forget_dropped_symbols`].
+pub fn note_list(list: egui::Id) {
+    PICTURE_LISTS.with_borrow_mut(|lists| lists.insert(list));
+}
+
+/// Drops thumbnails whose art is gone and keeps notes only for symbols with pictures in the store. The kept drawings of
+/// the lists that showed one go too, as they hold its picture.
 pub fn forget_dropped_symbols(ctx: &egui::Context) {
+    let mut dropped = false;
     PAINTED_ART.with_borrow_mut(|painted| {
         let mut kept = HashSet::new();
         symbol_thumbs(ctx).retain(ctx, |thumb| {
             let key = thumb.symbol();
             if painted.get(&key).is_some_and(|art| art.strong_count() == 0) {
+                dropped = true;
                 return false;
             }
             kept.insert(key);
@@ -143,6 +153,11 @@ pub fn forget_dropped_symbols(ctx: &egui::Context) {
         });
         painted.retain(|key, _| kept.contains(key));
     });
+    if dropped {
+        for list in PICTURE_LISTS.take() {
+            craft::ui::runtime::invalidate_owner(ctx, list);
+        }
+    }
 }
 
 /// Paints the picture `key` of symbol `name` of `doc`, whose keys are `keys`, into `rect`, on white paper.
