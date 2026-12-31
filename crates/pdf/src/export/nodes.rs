@@ -18,7 +18,7 @@ use super::clip::ArtClip;
 use super::exporter::{
     UNDECODED, address, blend, color, constant_mask, cover, covers, ctm, in_range, norm, rects_overlap, rects_share_area, rule, to_path, writable, xf,
 };
-use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT, process_ink};
+use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT, SliceSpots, process_ink};
 use super::parts::{Whole, in_quadrants};
 use super::tile_inks::TileInks;
 use super::transparency::{draws_members, isolates};
@@ -4105,25 +4105,31 @@ impl Exporter<'_> {
         paint
     }
 
-    /// Fill the slices of a gradient along or across a stroke below 100% opacity (`translucent`) or not,
-    /// inside the current clip: in the process inks `inks` of the whole gradient where it overprints, and
-    /// otherwise in the inks of each slice. `shown` is as in [`Self::art_path`].
+    /// Fill the slices `ws` of a gradient along or across a stroke below 100% opacity (`translucent`) or not,
+    /// inside the current clip: in the process inks `inks` of the whole gradient where it overprints, in the
+    /// inks `spots` of one with a spot ink, and otherwise in the inks of each slice. `shown` is as in
+    /// [`Self::art_path`].
     fn gradient_slices(
         &mut self,
         s: &mut Surface,
-        slices: &[(BezPath, Paint)],
-        (inks, translucent): (Option<[bool; 4]>, bool),
+        ws: &stroke::WrittenSlices,
+        (inks, mut spots, translucent): (Option<[bool; 4]>, Option<SliceSpots>, bool),
         page: Rect,
         shown: Option<Rect>,
     ) {
         let outer = std::mem::replace(&mut self.shown_colors, true);
         self.slice_inks = inks.unwrap_or_default();
-        for (shape, slice) in slices {
+        for ((shape, slice), span) in ws.slices.iter().zip(&ws.spans) {
             let b = shape.bounding_box();
             let Some(p) = self.art_path(s, shape, 0.0, shown) else { continue };
             let outer_overprint = self.tiles_overprint;
-            self.slice_overprint(slice, inks.is_none(), translucent);
-            if let Some(paint) = self.paint(s, slice, b) {
+            let stops = spots.as_mut().and_then(|spots| self.slice_stops(spots, *span));
+            self.slice_overprint(slice, inks.is_none() && stops.is_none(), translucent);
+            let paint = match stops {
+                Some(stops) => self.slice_shading(s, slice, stops),
+                None => self.paint(s, slice, b),
+            };
+            if let Some(paint) = paint {
                 let fill = Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero };
                 self.fill_path(s, (shape, &p), fill, opaque_paint(slice), page);
             } else {
@@ -4212,10 +4218,11 @@ impl Exporter<'_> {
 
     /// Draw stroke `st` of `bp`, whose gradient `g` runs along or across it: slices clipped to its
     /// `outlines`, under the stroke's opacity as a group. Where a gradient of process colors overprints,
-    /// every slice is written in the inks of the whole gradient ([`Self::slice_inks`]). One with a spot
-    /// ink overprints in the slices that print that ink; its other slices are in process colors and
-    /// knock out the process inks below them, with a warning. `overprints` is whether the stroke does
-    /// ([`Self::overprints_on`]).
+    /// every slice is written in the inks of the whole gradient ([`Self::slice_inks`]), and so is every
+    /// slice of one with a spot ink ([`Self::slice_spots`]). When one color space can't hold those, each
+    /// slice is written in the inks of its own piece, and one without a spot ink is in process colors and
+    /// knocks out the process inks below it, with a warning. `overprints` is whether the stroke
+    /// overprints ([`Self::overprints_on`]).
     fn stroke_slices(
         &mut self,
         s: &mut Surface,
@@ -4251,6 +4258,7 @@ impl Exporter<'_> {
             if let Some(inks) = &mut inks {
                 self.union_slice_inks(inks, &ws.slices);
             }
+            let mut spots = if inks.is_none() { self.slice_spots(&g.gradient) } else { None };
             let mut masked = false;
             if translucent {
                 let mask_area = opaque_paint(&st.paint).then_some(page);
@@ -4259,14 +4267,19 @@ impl Exporter<'_> {
             let several = ws.slices.len() > 1;
             let mut pushes = if several { self.push_whole(s, page, self.in_overprint()) } else { 0 };
             self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
-            // Opaque slices overlap, in color spaces of their own, and would add their inks there.
-            let opaque = overprints && !translucent && inks.is_none() && self.holds_groups() && opaque_paint(&st.paint);
-            if several && (masked || (opaque && self.slices_differ_in_inks(&ws.slices))) {
+            // Opaque slices overlap and would add their inks there, unless they share one color space.
+            let one_space = inks.is_some() || spots.as_ref().is_some_and(SliceSpots::share_a_space);
+            let opaque = overprints && !translucent && !one_space && self.holds_groups() && opaque_paint(&st.paint);
+            let different_inks = several
+                && !masked
+                && opaque
+                && (spots.as_mut().is_some_and(|spots| self.parts_differ(spots, &ws.spans)) || self.slices_differ_in_inks(&ws.slices));
+            if several && (masked || different_inks) {
                 s.push_group(krilla::blend::GroupOptions { isolated: false, knockout: true });
                 self.masked = true;
                 pushes += 1;
             }
-            self.gradient_slices(s, &ws.slices, (inks, translucent), page, shown);
+            self.gradient_slices(s, &ws, (inks, spots, translucent), page, shown);
             for _ in 0..pushes {
                 s.pop();
             }

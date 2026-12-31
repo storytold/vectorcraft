@@ -4939,8 +4939,9 @@ across strokes use process colors with a warning. So does an image whose own spo
 forbids the calculator functions used by DeviceN. In opacity mask art and composite print jobs, a Perceptual gradient
 that mixes a spot color with a stop other than paper white that the file writes in RGB or Lab, or with a tint of a spot
 swatch of one of those four names, also uses a process-color image. Along or
-across a stroke, the gradient is written as slices of linear gradients, not as an image. The points a slice needs
-between the gradient's stops are process colors. A slice leaves the spot ink out when it has a color other than paper
+across a stroke, the gradient is written as slices of linear gradients, not as an image. The slices are in the spot and
+process inks of the whole gradient, also between its stops. When one color space can't hold those, each slice is in the
+inks of the stops around its own piece. A slice leaves the spot ink out when one of those stops has a color other than paper
 white that the file writes in RGB or Lab, or mixes a tint of a spot swatch of one of those four names with another ink, and in a PDF/A export when it has any other color than the ink and paper
 white. A legacy `.ai` file gets the colors between a Perceptual gradient's stops as stops
 of their own, in process colors (at most 256, with a warning).
@@ -13066,9 +13067,10 @@ to RGB colors along or across a stroke and in a composite print job, and to the 
 color space (8 inks up to PDF 1.4, with the four process inks) or image holds.
 After conversion to a CMYK destination, PDF export uses DeviceCMYK when colors are written without profile tags or
 when PDF/X carries the destination's CMYK profile as its output intent.
-A gradient with a spot color along a stroke is written in process colors where the stroke has no
-spot ink of its own, between two stops or around a process stop, and knocks out the process inks below it there, with a
-warning. The parts in other inks than the ones they overlap knock out those parts instead of adding their inks to them.
+A gradient with a spot color along or across a stroke is written in its spot and process inks over the whole stroke.
+Where one color space can't hold them, each part is in the inks of the stops around it. The parts that can't keep a spot
+ink are in process colors and knock out the process inks below them, with a warning. The parts in other inks than the
+ones they overlap knock out those parts instead of adding their inks to them.
 Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning unless their CMYK
 colors use all four process inks. In other files, solid colors that are written in RGB or Lab, grays in an RGB document,
 and CMYK colors and grays that are written with a color profile (`output.profiles: "all"`) knock out the process inks
@@ -16787,16 +16789,16 @@ over the amount a stop has there already, and a gradient of that swatch alone is
 so it shows in the plate's color. Other spot inks beside it keep their plates. When that swatch has no solid color, it is
 no ink: a gradient with it is written in the colors its stops store, without the other spot inks. A PDF/A export, opacity mask art and a
 composite print job write a gradient of that swatch alone as a Separation shading, in the swatch's own color, and so is
-each slice of one along or across a stroke that needs no points between the stops. A flat fill in it is a Separation too. The inks that a gradient draws with share one DeviceN
+each slice of one along or across a stroke. A flat fill in it is a Separation too. The inks that a gradient draws with share one DeviceN
 space, which holds at most 8 in PDF 1.3 and 1.4 files and 32 in later versions, process inks included; a gradient that
-draws with more is written in process colors, with a warning. Each slice of a gradient along or across a stroke has a
-space of its own. RGB and Lab stops of a DeviceN shading are written in
+draws with more is written in process colors, with a warning. The slices of a gradient along or across a stroke share one
+space when it holds the inks of the whole gradient. Otherwise each slice has a space for the inks of the stops around it. RGB and Lab stops of a DeviceN shading are written in
 their CMYK amounts, with a warning where the export writes other colors in RGB or Lab. In opacity mask art
 and in a composite print job, a gradient with a stop other than paper white that the file writes in RGB or Lab keeps
 the colors it shows and is written without the spot ink, with a warning. The same goes for a gradient that mixes a
 spot swatch with one of those four names, at a tint above 0 % or with process `plates` above 0, with other inks, also when no stop is RGB or Lab: one from
-`Gold` to `Black` has no Gold ink there. So is each slice with such a color or mix of a
-gradient along or across a stroke, where the points added between the gradient's stops are process colors. A PDF/A export writes no DeviceN shadings: there
+`Gold` to `Black` has no Gold ink there. So is each slice of a gradient along or
+across a stroke when a stop around it has such a color or mix. A PDF/A export writes no DeviceN shadings: there
 a gradient or gradient mesh that mixes a spot ink with colors other than paper white is written in process colors, with a warning. Dithered fills, diamond gradients
 with a translucent stop, and conic gradients with more than 97 stops on their curve can export as images in the spot and
 process inks. Spot gradient images use process colors with a warning in PDF/A, opacity mask art, composite print jobs,
