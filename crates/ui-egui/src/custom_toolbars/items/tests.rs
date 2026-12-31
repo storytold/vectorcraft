@@ -689,6 +689,7 @@ fn dividers_and_headings_stay_only_with_entries() {
         (&["a", "-", "#x", "b", "#y"], &["a", "-", "#x", "b"]),
         (&["a", "-", "#x", "-", "b"], &["a", "-", "b"]),
         (&["a", "#x", "b"], &["a", "#x", "b"]),
+        (&["#x", "#y", "b"], &["#y", "b"]),
     ];
     for (rows, kept) in cases {
         assert_eq!(grouped(rows.to_vec(), part), kept, "{rows:?}");
@@ -734,6 +735,22 @@ fn add_menu_item_draws_the_dividers() {
     let [center, bottom, selection, key] = rows.map(|row| panel.menu_item_center(row).y);
     assert!(selection - bottom > bottom - center + 1.0, "a divider is between the groups: {center} {bottom} {selection}");
     assert!((key - selection - (bottom - center)).abs() < 1.0, "none is inside a group: {center} {bottom} {selection} {key}");
+}
+
+/// The Effect menu in Add Menu Item has the menu bar's Vector Effects heading over the effects, as a heading and not a
+/// row to click.
+#[test]
+fn add_menu_item_draws_the_headings() {
+    let mut panel = shown(&[], draw);
+    panel.click("Add Tool…");
+    for row in ["Add Menu Item", "Effect"] {
+        panel.click_menu_item(row);
+        panel.frame();
+    }
+    let heading = panel.rect_role("Vector Effects", craft::ui::contract::Role::HEADING);
+    let above = panel.menu_item_center("Document Raster Effects Settings…").y;
+    let below = panel.menu_item_center("Color Adjustments").y;
+    assert!(above < heading.center().y && heading.center().y < below, "{above} {heading:?} {below}");
 }
 
 /// The button of Settings' first page shows the shortcut its menu item shows.

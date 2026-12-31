@@ -132,7 +132,7 @@ pub(crate) enum Part {
 }
 
 /// `rows` without the dividers and headings that have lost their entries: no divider is first, last or next to another,
-/// and a heading has an entry after it in its group. Rows with no entry give an empty list.
+/// and a heading has an entry before the next heading or divider. Rows with no entry give an empty list.
 pub(crate) fn grouped<T>(rows: Vec<T>, part: impl Fn(&T) -> Part) -> Vec<T> {
     let mut out = Vec::new();
     let (mut divider, mut heading) = (None, None);
