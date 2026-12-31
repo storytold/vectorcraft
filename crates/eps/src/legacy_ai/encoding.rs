@@ -121,9 +121,10 @@ pub(super) fn shown_text(r: &TextRun) -> String {
 }
 
 /// Is run text `text` ([`shown_text`]) set in its font's Japanese form ([`japanese_code`]), as any
-/// character outside Windows-1252 makes it?
+/// character outside Windows-1252 makes it? A forced line break (U+2028) is written as a control
+/// byte in either form.
 pub(super) fn in_japanese(text: &str) -> bool {
-    text.chars().any(|c| latin::encode(c).is_none())
+    text.chars().any(|c| c != '\u{2028}' && latin::encode(c).is_none())
 }
 
 /// Can the strings of a run in style `st` hold its characters `text`? Each is in Windows-1252, or
@@ -136,10 +137,12 @@ fn encodable(text: &str, st: &CharStyle, japanese_family: bool) -> bool {
     if !in_japanese(text) {
         return true;
     }
-    if !with_selectors(text).all(|(c, selector)| (selector.is_none() && latin::encode(c).is_some()) || japanese_code(c, selector).is_some()) {
+    if !with_selectors(text)
+        .all(|(c, selector)| c == '\u{2028}' || (selector.is_none() && latin::encode(c).is_some()) || japanese_code(c, selector).is_some())
+    {
         return false;
     }
-    let mut others = with_selectors(text).map(|(c, _)| c).filter(|&c| latin::encode(c).is_none());
+    let mut others = with_selectors(text).map(|(c, _)| c).filter(|&c| c != '\u{2028}' && latin::encode(c).is_none());
     match named_face(st) {
         Some(face) => (face.covers('あ') || face.covers('ア')) && others.all(|c| c.is_whitespace() || face.covers(c)),
         None => japanese_family,

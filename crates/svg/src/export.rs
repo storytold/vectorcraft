@@ -60,7 +60,9 @@ enum StrokeSpace {
     Text,
 }
 
-const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_-";
+/// Stands for the prefix of Unique ids until it is known. It is replaced wherever it is in the file,
+/// so it is a string that no name, class or text of a drawing holds by chance.
+const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_8c1f5e0b27d94a63_-";
 
 /// The source used by an emitted SVG image.
 pub enum ImageSource<'a> {
@@ -79,25 +81,28 @@ pub fn source_path_data(path: &PathData) -> String {
 pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
     let _profiles = vectorcraft_render::keep_cmyk_profiles();
     let (mut out, fallback) =
-        stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe).0));
+        stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe, None).0));
     if fallback {
         out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
     }
     out
 }
 
-pub(crate) fn source_projection(doc: &Document, opts: &ExportOptions) -> crate::source::Projection {
+/// `doc` as SVG Source with `opts`, and whether objects were left out because it passed `limit` bytes.
+pub(crate) fn source_projection(doc: &Document, opts: &ExportOptions, limit: Option<usize>) -> (crate::source::Projection, bool) {
     let _lent = FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    let (output, assigned_ids) = vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, None, None));
-    crate::source::Projection { source: output.svg, assigned_ids }
+    let (output, assigned_ids, stopped) = vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, None, None, limit));
+    (crate::source::Projection { source: output.svg, assigned_ids }, stopped)
 }
 
+/// The file, the ids its objects got, and whether it stopped at `limit` bytes ([`write`]).
 fn export_scoped(
     doc: &Document,
     opts: &ExportOptions,
     native: Option<&[u8]>,
     observe: Option<&ImageSourceObserver<'_>>,
-) -> (Output, HashMap<NodeId, String>) {
+    limit: Option<usize>,
+) -> (Output, HashMap<NodeId, String>, bool) {
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
@@ -114,7 +119,10 @@ fn export_scoped(
     let unique = opts.object_ids == ObjectIds::Unique;
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
-    let (mut out, ids) = write(doc, source, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, observe);
+    let (mut out, ids, stopped) = write(doc, source, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, observe, limit);
+    if stopped {
+        return (out, ids, stopped);
+    }
     if unique {
         let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
         out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
@@ -126,7 +134,7 @@ fn export_scoped(
     if (unique || knockouts.is_some()) && opts.preserve_editing && native.is_some() {
         update_editing_hash(&mut out.svg);
     }
-    (out, ids)
+    (out, ids, false)
 }
 
 /// The XML of `svg`, an exported file. (However deep its elements nest: import may read them deeper
@@ -213,7 +221,8 @@ fn physical_num(v: f64) -> String {
 }
 
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
-/// ids starting with `id_prefix`. `source` is the document before its effects were baked.
+/// ids starting with `id_prefix`. `source` is the document before its effects were baked. No object is
+/// written once the file has more than `limit` bytes; the answer's last value says whether that happened.
 fn write(
     doc: &Document,
     source: &Document,
@@ -221,7 +230,8 @@ fn write(
     native: Option<&[u8]>,
     id_prefix: &str,
     observe_image: Option<&ImageSourceObserver<'_>>,
-) -> (Output, HashMap<NodeId, String>) {
+    limit: Option<usize>,
+) -> (Output, HashMap<NodeId, String>, bool) {
     let rect = opts
         .artboard
         .and_then(|i| doc.artboards.get(i))
@@ -289,6 +299,8 @@ fn write(
         written_type: crate::WrittenType::default(),
         outlined_type: false,
         id_prefix,
+        limit,
+        stopped: false,
         linked: Vec::new(),
         observe_image,
         instance_xf: Affine::IDENTITY,
@@ -478,7 +490,7 @@ fn write(
     out.push_str(nl);
     w.warn_converted_colors();
     let output = Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, written_type: w.written_type, encoding };
-    (output, w.names)
+    (output, w.names, w.stopped)
 }
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the
@@ -873,6 +885,10 @@ struct Writer<'a> {
     outlined_type: bool,
     /// Prepended to every id and class name ([`ObjectIds::Unique`]).
     id_prefix: &'a str,
+    /// No object is written once the file has more bytes than this.
+    limit: Option<usize>,
+    /// Whether an object was left out at `limit`.
+    stopped: bool,
     /// Image files the SVG links to ([`ImageMode::Link`]).
     linked: Vec<LinkedImage>,
     observe_image: Option<&'a ImageSourceObserver<'a>>,

@@ -977,6 +977,8 @@ fn closing_tabs_after_a_canvas_press_keeps_the_moved_stop_picked() {
     });
     assert_eq!(app.session.active().unwrap().selection.objects, selected);
     assert_eq!(undo_steps(&app), steps + 1);
+    let pick = app.ui.tabs_panel.recovered_pick.as_ref().map(|pick| (pick.at, pick.stops.len()));
+    assert_eq!(pick, Some((1, 3)), "the pick belongs to the stop list, so a list made again does not inherit it");
 
     app.begin_interaction("Paragraph").unwrap();
     app.session.preview("text.setFormat", &json!({"id": id, "spaceBefore": 8})).unwrap();
@@ -1074,6 +1076,148 @@ fn clearing_and_recreating_stops_does_not_revive_the_recovered_pick() {
         assert_eq!(current(&panel.app()).unwrap().1, moved);
         tab_command(&mut panel.app(), DELETE_TAB);
         assert_eq!(led_stops(&panel, id), led(&[(35.0, "a"), (60.0, "c")]), "{clear}");
+    }
+}
+
+/// A batch that clears the stops and makes the same list again retires the pick. One that is rolled back or discarded,
+/// or that clears the stops of other text, also of text that an earlier step selects, keeps it.
+#[test]
+fn a_batch_that_recreates_the_stops_retires_the_recovered_pick() {
+    for (case, picked) in [
+        ("recreated", false),
+        ("recreated in the selection", false),
+        ("rolled back", true),
+        ("discarded", true),
+        ("other text", true),
+        ("other text selected first", true),
+    ] {
+        let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+        let other = panel.app().session.execute("text.create", &json!({"x": 20, "y": 180, "text": "other"})).unwrap()["id"].clone();
+        panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+        panel.frame();
+        panel.wheel_field("X:", 5);
+        panel.app().run("edit.clearHistory", json!({})).unwrap();
+        panel.end_wheel();
+        let moved = current(&panel.app()).unwrap().1;
+        let target = match case {
+            "other text" => json!({"ids": [other]}),
+            "recreated in the selection" | "other text selected first" => json!({}),
+            _ => json!({"ids": [id]}),
+        };
+        let mut set = target.clone();
+        set["stops"] = stops_json(&moved);
+        let mut commands = vec![json!({"command": "text.tabs.clear", "params": target}), json!({"command": "text.tabs.set", "params": set})];
+        if case == "rolled back" {
+            commands.push(json!({"command": "text.tabs.set", "params": {"stops": [{"position": 200000}]}}));
+        }
+        if case == "other text selected first" {
+            commands.insert(0, json!({"command": "select.set", "params": {"ids": [other]}}));
+            commands.push(json!({"command": "select.set", "params": {"ids": [id]}}));
+        }
+        let ran = panel.app().run("command.batch", json!({"commands": commands, "discard": case == "discarded"})).is_ok();
+        assert_eq!(ran, case != "rolled back", "{case}");
+        assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (35.0, "a"), (60.0, "c")]), "{case}");
+        tab_command(&mut panel.app(), DELETE_TAB);
+        let left = if picked { [(32.0, "b"), (60.0, "c")] } else { [(35.0, "a"), (60.0, "c")] };
+        assert_eq!(led_stops(&panel, id), led(&left), "{case}");
+    }
+}
+
+/// Which document the steps of a batch leave in front, of `1` in front and `2` behind it. A command that shows a document
+/// that may be open already leaves that open until a later step shows one by its tab.
+#[test]
+fn the_steps_of_a_batch_tell_which_document_is_in_front() {
+    let step = |command: &str, params: Value| json!({"command": command, "params": params});
+    let show = |index: u64| step("document.activate", json!({"index": index}));
+    let either = || step("stroke.arrowheads.edit", json!({}));
+    let cases: [(&str, Vec<Value>, [bool; 2]); _] = [
+        ("no step", vec![], [true, false]),
+        ("shown", vec![show(1)], [false, true]),
+        ("moved past the end", vec![step("document.move", json!({"to": u64::MAX})), show(0)], [false, true]),
+        ("closed", vec![step("file.close", json!({}))], [false, true]),
+        ("opened", vec![step("file.newProfiles.edit", json!({}))], [false, false]),
+        ("opened and moved first", vec![step("file.new", json!({})), step("document.move", json!({"to": 0})), show(1)], [true, false]),
+        ("all closed", vec![either(), step("file.closeAll", json!({})), step("file.new", json!({}))], [false, false]),
+        ("may be open", vec![either()], [true, true]),
+        ("may be open, then shown", vec![either(), show(1)], [false, true]),
+        ("may be open, then a tab after both shown", vec![either(), show(2)], [false, false]),
+        ("may be open, then moved", vec![either(), step("document.move", json!({"to": 0})), show(1)], [true, true]),
+    ];
+    for (case, steps, front) in cases {
+        let mut documents = BatchDocuments::new([1, 2], Some(0));
+        let followed: Vec<bool> = steps.iter().map(|step| documents.follow(step)).collect();
+        assert_eq!(followed, vec![true; steps.len()], "{case}");
+        assert_eq!([1, 2].map(|uid| documents.may_be_front(uid)), front, "{case}");
+    }
+    assert!(!BatchDocuments::new([1, 2], Some(0)).follow(&step("text.tabs.clear", json!({}))));
+}
+
+/// A batch that clears the stops of the text with the same id in another document keeps the recovered pick, also when it
+/// switches, moves, closes or opens documents. One that clears the pick's own text retires it, whichever document was in
+/// front before.
+#[test]
+fn a_batch_retires_the_recovered_pick_only_for_its_own_document() {
+    let show = |index: u64| json!({"command": "document.activate", "params": {"index": index}});
+    let run = |command: &str, params: Value| json!({"command": command, "params": params});
+    // The pick's document is the first tab and another one the second. `front` is the one in front before the batch.
+    let cases = [
+        ("the other in front", 1, vec![], vec![], true),
+        ("switched to the other", 0, vec![show(1)], vec![], true),
+        ("switched to the pick's", 1, vec![show(0)], vec![], false),
+        ("a new one closed", 1, vec![run("file.new", json!({})), run("file.close", json!({}))], vec![], true),
+        ("the other closed", 1, vec![run("file.close", json!({}))], vec![], false),
+        ("tabs swapped", 0, vec![run("document.move", json!({"to": 1})), show(0)], vec![run("document.move", json!({"to": 1}))], true),
+        ("tabs swapped and back in front", 1, vec![run("document.move", json!({"to": 0})), show(1)], vec![], false),
+    ];
+    for (case, front, before, after, picked) in cases {
+        let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+        panel.wheel_field("X:", 5);
+        panel.app().run("edit.clearHistory", json!({})).unwrap();
+        panel.end_wheel();
+        let owner = panel.app().session.active().unwrap().uid;
+        let stops = stops_json(&current(&panel.app()).unwrap().1);
+        {
+            let mut app = panel.app();
+            app.run("file.new", json!({})).unwrap();
+            let area = json!({"x": 10, "y": 20, "text": "a\t1.5", "area": {"width": 300, "height": 60}});
+            assert_eq!(app.run("text.create", area).unwrap()["id"], id, "{case}: the other document's text has the same id");
+            app.run("text.tabs.set", json!({"ids": [id], "stops": stops})).unwrap();
+            app.run("document.activate", json!({"index": front})).unwrap();
+            assert!(app.ui.tabs_panel.recovered_pick.is_some(), "{case}");
+            let clear = [run("text.tabs.clear", json!({"ids": [id]})), run("text.tabs.set", json!({"ids": [id], "stops": stops}))];
+            let commands = [before, clear.to_vec(), after].concat();
+            app.run("command.batch", json!({"commands": commands})).unwrap();
+            let index = app.session.documents().iter().position(|st| st.uid == owner).unwrap();
+            app.run("document.activate", json!({"index": index})).unwrap();
+        }
+        assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (35.0, "a"), (60.0, "c")]), "{case}");
+        tab_command(&mut panel.app(), DELETE_TAB);
+        let left = if picked { [(32.0, "b"), (60.0, "c")] } else { [(35.0, "a"), (60.0, "c")] };
+        assert_eq!(led_stops(&panel, id), led(&left), "{case}");
+    }
+}
+
+/// A kept X edit that the panel has not ended yet follows the same rules as a recovered pick: clearing the stops and
+/// making the same list again drops it, and Undo of another edit keeps it.
+#[test]
+fn a_pending_pick_follows_the_stops_that_commands_replace() {
+    for (replaced, left) in [(true, [(35.0, "a"), (60.0, "c")]), (false, [(32.0, "b"), (60.0, "c")])] {
+        let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+        panel.wheel_field("X:", 5);
+        let gesture = position_gesture(&panel.app()).expect("the wheel opened a preview");
+        panel.app().run("edit.clearHistory", json!({})).unwrap();
+        let moved = current(&panel.app()).unwrap().1;
+        if replaced {
+            panel.app().run("text.tabs.clear", json!({"ids": [id]})).unwrap();
+            panel.app().run("text.tabs.set", json!({"ids": [id], "stops": stops_json(&moved)})).unwrap();
+        } else {
+            panel.app().run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 1, "fill": "#20965f"})).unwrap();
+            panel.app().run("edit.undo", json!({})).unwrap();
+        }
+        crate::edits::end_removed(&mut panel.app(), &[gesture]);
+        assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (35.0, "a"), (60.0, "c")]));
+        tab_command(&mut panel.app(), DELETE_TAB);
+        assert_eq!(led_stops(&panel, id), led(&left), "replaced: {replaced}");
     }
 }
 

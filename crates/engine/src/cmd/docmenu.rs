@@ -172,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Guides",
             ["View", "Guides"],
             Some("Cmd+Alt+5"),
-            "{index?: a ruler guide's index, ids?: [guide path id…]} turn guides into paths: index releases that ruler guide and ids release those guide paths (and the guide paths inside them); otherwise the selected guide paths and ruler guides are released, and with no guide selected every guide path is released; a ruler guide becomes a straight path with no fill or stroke, across its artboard or, for a canvas guide, across the bounds of all the artboards; an angled artboard guide that misses its artboard or touches only one of its corners stays a ruler guide, counted in skipped, and an error says so when nothing else is released; index and ids need guides unlocked; one undo step, the released paths selected, without those that are hidden or locked or that isolation mode leaves out → {count, skipped}",
+            "{index?: a ruler guide's index, ids?: [guide path id…]} turn guides into paths: index releases that ruler guide and ids release those guide paths (and the guide paths inside them); otherwise the selected guide paths and ruler guides are released, and with no guide selected every guide path is released; a ruler guide becomes a straight path with no fill or stroke, across its artboard or, for a canvas guide, across the bounds of all the artboards; an angled artboard guide that misses its artboard or touches only one of its corners stays a ruler guide, counted in skipped, and an error says so when nothing else is released; an error while guides are locked; one undo step, the released paths selected, without those that are hidden or locked or that isolation mode leaves out → {count, skipped}",
             has_doc,
             release_guides
         ),
@@ -696,11 +696,11 @@ fn guide_paths(d: &vectorcraft_doc::Document) -> Vec<NodeId> {
 }
 
 /// Turn guides into paths: ruler guide `index` and the guide paths in `ids`, else the selected
-/// guide paths and ruler guides, else every guide path, in one undo step.
+/// guide paths and ruler guides, else every guide path, in one undo step. Locked guides are refused.
 fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "view.guides.release";
     let (index, ids) = (p.get("index"), p.get("ids"));
-    if (index.is_some() || ids.is_some()) && s.menu.guides_locked {
+    if s.menu.guides_locked {
         return Err(EngineError::Other("guides are locked".into()));
     }
     let (rulers, paths): (Vec<NodeId>, Vec<NodeId>) = if index.is_some() || ids.is_some() {
@@ -727,11 +727,8 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.doc()?;
         let all = guide_paths(&st.doc);
         let sel: Vec<NodeId> = all.iter().copied().filter(|id| st.selection.contains(*id)).collect();
-        let rulers: Vec<NodeId> = if s.menu.guides_locked {
-            vec![]
-        } else {
-            st.selection.guides.iter().copied().filter(|id| st.doc.ruler_guide(*id).is_some_and(|g| st.doc.guide_editable(&g))).collect()
-        };
+        let rulers: Vec<NodeId> =
+            st.selection.guides.iter().copied().filter(|id| st.doc.ruler_guide(*id).is_some_and(|g| st.doc.guide_editable(&g))).collect();
         let editable = st.doc.editable();
         if sel.is_empty() && rulers.is_empty() { (vec![], all.into_iter().filter(|id| editable(*id)).collect()) } else { (rulers, sel) }
     };

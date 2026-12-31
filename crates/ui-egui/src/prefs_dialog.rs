@@ -990,6 +990,7 @@ fn apply_prefs_resets_to(app: &mut VectorcraftApp, mut w: Option<&mut PrefsWindo
             w.read_external(key, &json!(value));
         }
     }
+    let window_open = w.is_some();
     // And the reset preferences, the groups with a reset of every category; Units ▸ General then leaves the open
     // document's units alone on OK.
     if let Some(w) = w {
@@ -1010,7 +1011,7 @@ fn apply_prefs_resets_to(app: &mut VectorcraftApp, mut w: Option<&mut PrefsWindo
     // The Edit Original row shows the app's Edit Original choice.
     if spec("editOriginalSystemDefaults").is_some_and(|s| in_reset(s.category)) {
         let before = app.ui.original_editor.clone();
-        crate::original_editor::reset_saved(app);
+        crate::original_editor::reset_saved(app, window_open);
         app.prefs_changed |= before != app.ui.original_editor;
     }
     true

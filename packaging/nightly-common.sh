@@ -79,6 +79,8 @@ nightly_copy_notices() {
     [[ -f "$ROOT/$required" && ! -L "$ROOT/$required" ]] || nightly_die "missing regular app notice: $required"
     cp "$ROOT/$required" "$destination/"
   done
+  # The archive is flat, and craft-fonts can have a family of the same name.
+  copy_bundled_font_licences "$destination/OFL-bundled-"
   copy_font_licences "$destination"
 }
 
