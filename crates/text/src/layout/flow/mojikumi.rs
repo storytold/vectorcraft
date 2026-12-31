@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use vectorcraft_doc::{Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing, ParaStyle};
 
-use crate::justify::{Flex, is_format_control};
+use crate::justify::is_format_control;
 use crate::shape::{Punct, SGlyph, is_cjk, punct};
 
 use super::super::vertical::is_japanese_letter;
@@ -152,11 +152,18 @@ fn mark_em(left: &SGlyph, right: &SGlyph, vertical: bool) -> Option<f64> {
     dots.or_else(|| dot(left)).or_else(|| dot(right)).or_else(|| bracket(left, Punct::Closing)).or_else(|| bracket(right, Punct::Opening))
 }
 
+/// The em a custom set's space beside `glyph` at a line's start or end is measured in: the one the
+/// own space of a mark is measured in ([`em_along`]), else the em of the glyph's spacing.
+/// `vertical`: the type is vertical.
+fn edge_em(glyph: &SGlyph, vertical: bool) -> f64 {
+    if glyph.ch == '・' || punct(glyph.ch).is_some() { em_along(glyph, vertical) } else { glyph.spacing_em }
+}
+
 /// Removes the difference between the glyph's remaining leading space and the custom line-start gap.
 /// `vertical`: the line is a column of vertical type ([`punct_half`]).
 pub(super) fn start_credit(set: &MojikumiSet, glyph: &SGlyph, vertical: bool) -> Option<f64> {
     let rule = set.spacing(MojikumiClass::LineStart, class(glyph)?)?;
-    let desired = rule.ems()[1] * glyph.spacing_em;
+    let desired = rule.ems()[1] * edge_em(glyph, vertical);
     let credit = leading_space(glyph, vertical) - desired;
     credit.is_finite().then(|| credit.min(glyph.adv.max(0.0)))
 }
@@ -185,11 +192,13 @@ pub(super) fn pair_before(pairs: Option<&[Option<PairSpacing>]>, index: usize) -
     pairs?.get(index.checked_sub(1)?).copied().flatten()
 }
 
-/// Adjustment ranges for a line boundary already measured at its desired spacing.
-pub(super) fn edge_spacing(set: &MojikumiSet, glyph: &SGlyph, start: bool, advance: f64) -> Option<PairSpacing> {
+/// Adjustment ranges for a line boundary already measured at its desired spacing. `vertical`: the
+/// line is a column of vertical type.
+pub(super) fn edge_spacing(set: &MojikumiSet, glyph: &SGlyph, start: bool, advance: f64, vertical: bool) -> Option<PairSpacing> {
     let class = class(glyph)?;
     let rule = if start { set.spacing(MojikumiClass::LineStart, class)? } else { set.spacing(class, MojikumiClass::LineEnd)? };
-    let [minimum, desired, maximum] = rule.ems().map(|value| value * glyph.spacing_em);
+    let em = edge_em(glyph, vertical);
+    let [minimum, desired, maximum] = rule.ems().map(|value| value * em);
     [minimum, desired, maximum, advance].into_iter().all(f64::is_finite).then(|| PairSpacing {
         change: 0.0,
         stretch: (maximum - desired).max(0.0),
@@ -208,14 +217,7 @@ pub(super) fn edge_spacing(set: &MojikumiSet, glyph: &SGlyph, start: bool, advan
 /// In a left-to-right paragraph (`rtl` false) the space before an opening bracket or a middle dot
 /// comes off that mark, once the space after the character before it is used up: each keeps its ink
 /// in its own advance, where the caret and the selection are.
-pub(super) fn space_pairs(
-    rules: PairRules<'_>,
-    sg: &mut [SGlyph],
-    compressed: &[bool],
-    wakan: &[f64],
-    flex: &[Flex],
-    rtl: bool,
-) -> Vec<Option<PairSpacing>> {
+pub(super) fn space_pairs(rules: PairRules<'_>, sg: &mut [SGlyph], compressed: &[bool], wakan: &[f64], rtl: bool) -> Vec<Option<PairSpacing>> {
     let vertical = rules.vertical;
     let mut pairs = vec![None; sg.len()];
     for (index, pair) in pairs.iter_mut().enumerate().take(sg.len().saturating_sub(1)) {
@@ -225,12 +227,10 @@ pub(super) fn space_pairs(
             continue;
         }
         let Some((spacing, preset)) = rules.spacing(left, right) else { continue };
-        // A preset's space scales with the Desired glyph scaling, as the space of a mark does.
-        let scale = flex.get(index).filter(|_| preset).map_or(1.0, |flex| flex.scale);
-        let em = match mark_em(left, right, vertical).filter(|_| preset) {
+        let em = match mark_em(left, right, vertical) {
             Some(em) => em,
-            None if is_cjk(right.ch) && !is_cjk(left.ch) => right.spacing_em * scale,
-            None => left.spacing_em * scale,
+            None if is_cjk(right.ch) && !is_cjk(left.ch) => right.spacing_em,
+            None => left.spacing_em,
         };
         let before_right = leading_space(right, vertical);
         let after_left = trailing_space(left, compressed.get(index).copied().unwrap_or(false), vertical) + wakan.get(index).copied().unwrap_or(0.0);
@@ -349,7 +349,8 @@ pub(super) fn end_credit(
     vertical: bool,
 ) -> f64 {
     let desired = set.zip(class(glyph)).and_then(|(set, class)| set.spacing(class, MojikumiClass::LineEnd));
-    let edge_credit = desired.map_or(existing_credit, |spacing| trailing_space(glyph, lost, vertical) + wakan - spacing.ems()[1] * glyph.spacing_em);
+    let edge_credit =
+        desired.map_or(existing_credit, |spacing| trailing_space(glyph, lost, vertical) + wakan - spacing.ems()[1] * edge_em(glyph, vertical));
     (edge_credit + pair_change).min(glyph.adv.max(0.0))
 }
 

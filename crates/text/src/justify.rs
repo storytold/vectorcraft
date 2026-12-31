@@ -156,6 +156,7 @@ pub(crate) fn apply_desired(sg: &mut [SGlyph], j: &JustificationOptions, scale_g
         if g.wari.is_some() {
             continue;
         }
+        g.spacing_em *= g_des;
         if carries_gap {
             if let Some(space) = space_gap {
                 g.adv += space * l_des;
