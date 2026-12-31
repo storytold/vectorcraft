@@ -2794,6 +2794,26 @@ fn a_chosen_color_recolors_the_stop_of_each_selected_ramp() {
     assert_eq!(ramps_of(&app, ids), expected, "an applied swatch makes each stop opaque");
 }
 
+/// A recolor takes the place of an open preview that names another object, whose stop keeps its color.
+#[test]
+fn a_panel_recolor_replaces_a_preview_targeting_another_object() {
+    let (mut app, ids) = two_ramps();
+    let [first, second] = ids;
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let mut expected = ramps_of(&app, ids);
+
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"id": second.0, "stop": {"index": 1, "color": "#ff8000"}})).unwrap();
+    assert_ne!(ramps_of(&app, ids)[1], expected[1], "the preview changes the unselected object's ramp");
+
+    let red = Color::from_hex("#c00000").unwrap();
+    assert_eq!(recolor_selected(&mut app, red, &json!({})), Ok(true));
+    expected[0][1].set_color(red, None);
+    expected[0][1].opacity = 1.0;
+    assert_eq!(ramps_of(&app, ids), expected);
+}
+
 /// A Color Wheel opacity drag on the stop a Location gesture moved past its neighbor inside another edit's preview
 /// changes that stop on every update, and the panel's passes between the updates keep finding the changed stop.
 #[test]
