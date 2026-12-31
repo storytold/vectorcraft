@@ -36,8 +36,8 @@ impl<'a> Typed<'a> {
     /// one code keep their order: they are a ligature's, as it is typed. So do a letter and the marks that
     /// the codes after it show over it.
     pub fn of(shown: &'a str, codes: &'a [(u32, usize)], vertical: bool) -> Self {
-        let turned = if vertical { None } else { vectorcraft_text::logical_order(shown) };
-        // Text of several paragraphs stays as it is.
+        // Text with a paragraph break stays as it is, as each paragraph has an order of its own.
+        let turned = if vertical || shown.contains(breaks_paragraph) { None } else { vectorcraft_text::logical_order(shown) };
         let Some((order, rtl)) = turned.filter(|(order, _)| order.len() == shown.chars().count()) else {
             let text = shown.to_string();
             return Self { shown, codes, text, order: None, right_to_left: vec![], direction: None, in_place: true, mirrors: false };
@@ -151,6 +151,11 @@ impl<'a> Typed<'a> {
     }
 }
 
+/// Does `c` end a paragraph for the order of right-to-left text (bidirectional class B)?
+fn breaks_paragraph(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{1C}'..='\u{1E}' | '\u{85}' | '\u{2029}')
+}
+
 /// Visit each group at the first occurrence of any of its characters.
 fn groups_in_order(order: Vec<usize>, groups: &[u32]) -> impl Iterator<Item = Range<usize>> + '_ {
     let mut placed = vec![false; groups.len()];
@@ -235,6 +240,9 @@ mod tests {
         // The number after a Hebrew letter is drawn before it, next to the Latin one.
         assert!(!Typed::of("Aא1", &[(0, 1), (0, 1), (0, 1)], false).in_place);
         assert_eq!(Typed::of("אב", &[(0, 1), (0, 1)], true).text, "אב", "a column is typed from its top");
+        let paragraphs = "\u{5D1}\u{5D0}\u{2029}\u{5D3}\u{5D2}";
+        let typed = Typed::of(paragraphs, &[(0, 1); 5], false);
+        assert_eq!((typed.text.as_str(), typed.is_turned()), (paragraphs, false), "several paragraphs");
     }
 
     /// A ligature's characters stay in the order they are typed in, and values follow their characters.

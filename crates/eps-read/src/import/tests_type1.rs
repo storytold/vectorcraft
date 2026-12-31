@@ -293,6 +293,26 @@ fn right_to_left_stringwidth_agrees_with_show() {
     ));
 }
 
+/// Letters that join between a Latin letter and a number, which are drawn one code at a time, are measured
+/// as they join, by `stringwidth`, `charpath` and `show`.
+#[test]
+fn joined_letters_in_mixed_text_measure_as_they_show() {
+    static FONT: std::sync::Once = std::sync::Once::new();
+    FONT.call_once(|| {
+        let font = vectorcraft_text::test_fonts::joining_alternates_font().unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    });
+    // Teh and beh, as they are drawn from the left: beh is typed first.
+    let setup = named_font_setup("JointestSans-Regular", "dup 200 /uni062A put dup 201 /uni0628 put");
+    let shown = "gsave nulldevice 10 20 moveto (A\\310\\3111) show currentpoint pop grestore 10 sub";
+    let outlined = "newpath 10 20 moveto (A\\310\\3111) true charpath currentpoint pop 10 sub";
+    for moved in [shown, outlined] {
+        check(&format!("{setup} {moved} (A\\310\\3111) stringwidth pop sub abs 0.01 lt"));
+    }
+    let alone = "(A) stringwidth pop (\\310) stringwidth pop add (\\311) stringwidth pop add (1) stringwidth pop add";
+    check(&format!("{setup} {alone} (A\\310\\3111) stringwidth pop sub abs 0.1 gt"));
+}
+
 /// Start a stretch at a mark that tracking cannot reach in either writing direction.
 #[test]
 fn a_mark_beyond_tracking_starts_a_stretch() {

@@ -872,6 +872,11 @@ impl NamedCode {
     }
 }
 
+/// What `encodings` say of code `b`: the first of them that names it, also when its name says no letter.
+fn named_code(encodings: &[&[NamedCode]], b: u8) -> NamedCode {
+    encodings.iter().filter_map(|names| names.get(usize::from(b)).copied()).find(|n| *n != NamedCode::Unnamed).unwrap_or_default()
+}
+
 /// The modal type attributes of the legacy format, which last from one text object to the next.
 #[derive(Debug)]
 pub(super) struct TypeState {
@@ -1044,7 +1049,7 @@ impl TypeState {
                 if b == b'\r' {
                     return '\n';
                 }
-                let named = encodings.iter().find_map(|names| names.get(usize::from(b))?.letter());
+                let named = named_code(&encodings, b).letter();
                 // A 0x03 that no encoding names is a forced line break.
                 named.unwrap_or_else(|| if b == 3 { '\u{2028}' } else { latin::decode(b) })
             })
@@ -1069,8 +1074,7 @@ impl TypeState {
             return false;
         }
         let encodings = self.encodings();
-        let named = |b: u8| encodings.iter().filter_map(|names| names.get(usize::from(b))).find(|n| **n != NamedCode::Unnamed);
-        bytes.iter().any(|&b| b != b'\r' && named(b) == Some(&NamedCode::Unread))
+        bytes.iter().any(|&b| b != b'\r' && named_code(&encodings, b) == NamedCode::Unread)
     }
 
     /// How strings in a font with predefined CMap `cmap` decode; `None` when the CMap can't be read.
