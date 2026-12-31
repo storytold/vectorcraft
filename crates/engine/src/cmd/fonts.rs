@@ -760,9 +760,10 @@ pub(super) enum EffectImages {
 }
 
 impl EffectImages {
-    /// Whether an image or a halftone of an export of `d` draws the members of `n`.
+    /// Whether an image or a halftone of an export of `d` draws the members of `n`, or its own fills and
+    /// strokes.
     fn sample(self, d: &Document, n: &Node) -> bool {
-        use super::rasterfx::{bakes_whole, raster_fx, tiny_svg_image};
+        use super::rasterfx::{bakes_whole, raster_fx, tiny_svg_image, tiny_svg_paint_image};
 
         if vectorcraft_render::effects::addons::halftone::has_halftone(n) {
             return true;
@@ -776,10 +777,12 @@ impl EffectImages {
                 vectorcraft_render::effects::clip_paints(n) && !raster_fx(&paint).is_empty()
             }
             Self::RasterEffects => !raster_fx(n).is_empty(),
-            Self::SvgTiny if n.visible => tiny_svg_image(d, n, bakes_whole(n)),
+            Self::SvgTiny if !n.visible => self.sample(d, &Node { visible: true, ..n.clone() }),
+            // The fills and strokes of a group can get an image without its members
+            // ([`Printed::paint_drawn_as_image`]).
             Self::SvgTiny => {
-                let shown = Node { visible: true, ..n.clone() };
-                tiny_svg_image(d, &shown, bakes_whole(&shown))
+                let paint_alone = matches!(&n.kind, NodeKind::Group { children, .. } if children.is_empty());
+                tiny_svg_image(d, n, bakes_whole(n)) || paint_alone && tiny_svg_paint_image(d, n).is_some()
             }
         }
     }
@@ -1645,6 +1648,17 @@ impl<'a> Printed<'a> {
     /// Whether the output draws `n` into an image with its raster effects ([`Printed::makes_image`]).
     fn drawn_as_image(&self, n: &Node) -> bool {
         self.images.is_some() && self.makes_image.map_or_else(|| !super::rasterfx::raster_fx(n).is_empty(), |makes| makes(n))
+    }
+
+    /// Whether an image holds the fills and strokes of `n`, for a group or layer also one without its members.
+    fn paint_drawn_as_image(&self, n: &Node) -> bool {
+        let alone = || {
+            let mut paint = Node::group(n.id, vec![]);
+            paint.visible = n.visible;
+            paint.appearance.items = n.appearance.items.clone();
+            self.drawn_as_image(&paint)
+        };
+        self.drawn_as_image(n) || self.images.is_some() && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && alone()
     }
 
     /// Whether that image holds the members of `n` too. An export turns the fills and strokes that a
@@ -2576,7 +2590,7 @@ impl<'a> Printed<'a> {
         let in_effect = self.in_effect;
         if !paint.is_empty() {
             // The fills and strokes of a group or layer can have raster effects that leave its members out.
-            self.in_effect |= self.drawn_as_image(n);
+            self.in_effect |= self.paint_drawn_as_image(n);
             self.paint_art(paint);
             self.in_effect = in_effect;
         }
@@ -2594,7 +2608,7 @@ impl<'a> Printed<'a> {
             self.in_effect = in_effect;
         }
         if paint.brushed {
-            self.in_effect |= self.drawn_as_image(n);
+            self.in_effect |= self.paint_drawn_as_image(n);
             let bare = frame.brushed.then(|| without_brush_art(n, true));
             let n = bare.as_ref().unwrap_or(n);
             self.brush_art(n, n, layout, areas, self.around, room);
