@@ -135,7 +135,7 @@ impl VectorcraftApp {
     /// After the final filter, the progress timer no longer schedules the deferred font check.
     pub(super) fn wake_deferred_fonts(&self, ctx: &egui::Context, filter_was_running: bool) {
         if filter_was_running
-            && !plugin_runs::any_running(self)
+            && !crate::plugin_runs::any_running(self)
             && (self.fonts_changed.load(std::sync::atomic::Ordering::Acquire) || self.session_fonts_seen != crate::session_fonts::changes())
         {
             ctx.request_repaint();
