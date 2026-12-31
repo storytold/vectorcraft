@@ -2884,7 +2884,7 @@ fn open_step_anchors(p: &SubPath, q: &SubPath) -> usize {
         return longer;
     }
     let union = open_station_union(p, q);
-    if (has_curve(p) || has_curve(q)) && refines_aligned(p, q) {
+    if (has_unstraight_segment(p) || has_unstraight_segment(q)) && refines_aligned(p, q) {
         // A pair that cannot align grows to the larger count; one that can align is refined. The
         // union holds at most `m + n - 2` stations, so its `m + n - 3` intervals each split at most
         // [`REFINE_GROWTH`] times over the rounds.
@@ -6012,9 +6012,17 @@ fn sharing_fits(a: &Node, b: &Node, pairs: &MemberPairs) -> bool {
     weight.saturating_add(growth.anchors) <= limit && growth.work.saturating_sub(growth.largest) <= MAX_SHARED_GROWTH
 }
 
-/// Whether `sp` has a segment that is not a straight line.
-fn has_curve(sp: &SubPath) -> bool {
-    (0..sp.segment_count()).any(|i| !sp.segment_is_line(i))
+/// Whether `sp` has a segment the canonical Hermite would reconstruct differently: a segment
+/// whose controls lie exactly on its chord is straight and adds no station, while any other
+/// segment can make [`refine_stations`] add one. This is deliberately stricter than
+/// [`SubPath::segment_is_line`], which accepts handles off the chord within its own epsilon; a
+/// hair off the chord still turns the derivative into a full-length arm in the reconstruction.
+fn has_unstraight_segment(sp: &SubPath) -> bool {
+    (0..sp.segment_count()).any(|i| {
+        let c = sp.segment(i);
+        let chord = c.p3 - c.p0;
+        chord.hypot() > 1e-12 && ((c.p1 - c.p0).cross(chord) != 0.0 || (c.p2 - c.p0).cross(chord) != 0.0)
+    })
 }
 
 /// What [`PathPair`] adds to the paths of members that blend to each other.
@@ -24100,6 +24108,27 @@ mod tests {
         for t in [0.1, 0.5, 0.9] {
             let step = &pair.at(t).subpaths[0];
             assert_eq!(step.anchors.len(), 3, "the straight step at {t} gained an anchor: {step:?}");
+        }
+    }
+
+    /// A segment a hair off straight is still refined: [`SubPath::segment_is_line`] accepts it, but
+    /// the canonical Hermite turns that hair into a full-length arm and `refine_stations` adds
+    /// anchors. The bound must treat it as curved.
+    #[test]
+    fn a_pair_a_hair_off_straight_is_charged_the_refined_bound() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let bent =
+            PathData::single(SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (0.0, 5e-10)), anc((100.0, 0.0), (100.0, 5e-10), (100.0, 0.0))], false));
+        let line = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((50.0, 0.0)), at((100.0, 0.0))], false));
+        let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
+        let (a, b) = (key(&bent), key(&line));
+        let most = most_step_anchors(&a, &b);
+        assert!(most >= REFINE_GROWTH * (2 + 3 - 3) + 1, "the hair-off pair was bounded by its station union: {most}");
+        let pair = PathPair::new(&bent, &line, (None, None));
+        for t in [0.25, 0.5, 0.75] {
+            let step = &pair.at(t).subpaths[0];
+            assert!(step.anchors.len() <= most, "the hair-off step at {t} holds {} anchors, {most} counted", step.anchors.len());
         }
     }
 
