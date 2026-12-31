@@ -13,7 +13,8 @@
 #
 # Cross-compiling (release.yml's linux-riscv64 job): set CROSS_ARCH (riscv64), CROSS_TARGET (the Rust
 # target), CROSS_COMPILE (the binutils prefix, for strip) and EMULATOR (e.g. qemu-riscv64, to
-# smoke-test the CLI), and pass --formats tar.
+# smoke-test the CLI), and pass --formats "deb rpm tar". GLIBC_FLOOR is the oldest glibc the .deb and
+# .rpm accept: by default 2.39 for riscv64 (built on Ubuntu 24.04) and 2.35 for the others.
 #
 # Needs: cargo; nfpm for deb/rpm (https://nfpm.goreleaser.com); appimagetool for the AppImage
 # (downloaded into $CARGO_TARGET_DIR if missing). Build on an old distro (CI: Ubuntu 22.04,
@@ -40,7 +41,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --stage) stage_select "${2:-}"; shift 2 ;;
-    -h | --help) sed -n '2,21p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -48,10 +49,17 @@ done
 
 ARCH="${CROSS_ARCH:-$(uname -m)}"
 case "$ARCH" in
-  riscv64) DEB_ARCH=riscv64 ;;
+  riscv64) DEB_ARCH=riscv64; GLIBC_FLOOR="${GLIBC_FLOOR-2.39}" ;;
   x86_64) DEB_ARCH=amd64 ;;
   aarch64 | arm64) ARCH=aarch64; DEB_ARCH=arm64 ;;
   *) echo "unsupported architecture $ARCH" >&2; exit 2 ;;
+esac
+GLIBC_FLOOR="${GLIBC_FLOOR-2.35}"
+# The .rpm asks for the symbol version of this name, and not every glibc release has one (2.37 has none).
+case "$ARCH:$GLIBC_FLOOR" in
+  riscv64:2.39 | x86_64:2.35 | x86_64:2.39 | aarch64:2.35 | aarch64:2.39) ;;
+  riscv64:*) echo "error: GLIBC_FLOOR must be 2.39 for $ARCH (got '$GLIBC_FLOOR')" >&2; exit 2 ;;
+  *) echo "error: GLIBC_FLOOR must be 2.35 or 2.39 for $ARCH (got '$GLIBC_FLOOR')" >&2; exit 2 ;;
 esac
 export VECTORCRAFT_MAINTAINER="${VECTORCRAFT_MAINTAINER:-VectorCraft maintainers <vectorcraft@storyteller.ai>}"
 IS_NIGHTLY=0
@@ -210,12 +218,13 @@ CLI_WRAPPER
     # with the stable package's own /usr/bin/vectorcraft-cli.
     rm -f "$NFPM_STAGE/usr/bin/vectorcraft-cli"
   fi
-  # nfpm expands env vars in fields like `version` and `arch`, but not in `contents[].src`.
+  # nfpm expands env vars in fields like `version` and `arch`, but not in `contents[].src`. The glibc
+  # version in the dependencies is filled in here too.
   DROP_LIB_TREE=
   # shellcheck disable=SC2016
   [[ -d "$NFPM_STAGE/usr/lib" ]] || DROP_LIB_TREE='\|^  - src: \${STAGE}/usr/lib/|,+2d;'
   # shellcheck disable=SC2016
-  sed "${DROP_LIB_TREE}s|\${STAGE}|$NFPM_STAGE|g;s|\${NFPM_BIN}|$NFPM_BIN|g;s|\${NFPM_CLI}|$NFPM_CLI|g" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
+  sed "${DROP_LIB_TREE}s|\${STAGE}|$NFPM_STAGE|g;s|\${NFPM_BIN}|$NFPM_BIN|g;s|\${NFPM_CLI}|$NFPM_CLI|g;s|\${GLIBC_FLOOR}|$GLIBC_FLOOR|g" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
   # RPM gives a scriptlet a count, not a package name. Stamp only the staged install
   # hook. The removal hook and direct, unstamped RPM builds refresh desktop caches only.
   if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$VERSION" =~ (^|\.)0[0-9] ]]; then
