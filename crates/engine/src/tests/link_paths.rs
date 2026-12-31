@@ -227,6 +227,72 @@ fn a_save_tells_which_document_refused_the_new_version_of_a_placed_file() {
     assert_eq!(updated, [false, false, false, false, true, true]);
 }
 
+/// Update Links and Relink refuse a file that would make an object reach past the canvas, whether or not
+/// that object is selected, and every object keeps what it showed.
+#[test]
+fn a_file_too_large_for_an_unselected_placement_is_refused() {
+    let dir = Folder::new("placed-unselected");
+    let (badge, wide) = (dir.file("badge.vectorcraft"), dir.file("wide.vectorcraft"));
+    let save = |path: &str, width: u32| {
+        let mut s = session();
+        s.execute("artboard.setProps", &json!({"index": 0, "width": width, "height": 100})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+        s.execute("document.save", &json!({"path": path})).unwrap();
+    };
+    save(&badge, 100);
+    save(&wide, 1200);
+    let mut s = session();
+    let large = place(&mut s, &badge);
+    let small = place(&mut s, &badge);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::PlacedDocument(p)) = doc.node_mut(large).map(|node| &mut node.kind) else { panic!("not a placed document") };
+    p.xf = craft_geom::Affine::scale(10_000.0);
+    p.placement.preserve = vectorcraft_doc::links::Preserve::Transforms;
+    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [small]);
+    let before = [large, small].map(|id| placed_key(&s, 0, id).to_owned());
+
+    let ids = [large.0, small.0];
+    let relink = json!({"ids": ids, "path": wide, "preserve": "transforms"});
+    let refused = s.execute("links.relink", &relink).unwrap_err();
+    assert_eq!(refused.to_string(), crate::session::OUT_OF_RANGE);
+    assert_eq!([large, small].map(|id| placed_key(&s, 0, id).to_owned()), before);
+
+    std::fs::copy(&wide, &badge).unwrap();
+    let refused = s.execute("links.update", &json!({"ids": ids})).unwrap_err();
+    assert_eq!(refused.to_string(), crate::session::OUT_OF_RANGE);
+    assert_eq!([large, small].map(|id| placed_key(&s, 0, id).to_owned()), before);
+
+    // The one that stays on the canvas takes the file.
+    s.execute("links.update", &json!({"ids": [small.0]})).unwrap();
+    assert_ne!(placed_key(&s, 0, small), before[1]);
+}
+
+/// A Relink that is refused because an unselected image would reach past the canvas leaves no copy of the
+/// file in the document's folder.
+#[test]
+fn a_refused_relink_removes_its_copy() {
+    let (dir, other) = (Folder::new("relink-refused"), Folder::new("relink-refused-from"));
+    let (pic, wide) = (dir.file("pic.png"), other.file("wide.png"));
+    write(&pic, &png(10, 10, RED));
+    write(&wide, &png(120, 10, BLUE));
+    let mut s = session();
+    let large = place(&mut s, &pic);
+    let small = place(&mut s, &pic);
+    let st = s.doc_mut().unwrap();
+    st.path = Some(dir.file("doc.vectorcraft"));
+    let Some(NodeKind::Image(im)) = std::sync::Arc::make_mut(&mut st.doc).node_mut(large).map(|node| &mut node.kind) else { panic!("not an image") };
+    im.xf = craft_geom::Affine::scale(100_000.0);
+    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [small]);
+
+    let relink = |id: NodeId| json!({"ids": [id.0], "path": wide, "copy": true, "preserve": "transforms"});
+    let refused = s.execute("links.relink", &relink(large)).unwrap_err();
+    assert_eq!(refused.to_string(), crate::session::OUT_OF_RANGE);
+    let copy = dir.file("wide.png");
+    assert!(!std::path::Path::new(&copy).exists(), "nothing links to a copy");
+    s.execute("links.relink", &relink(small)).unwrap();
+    assert!(std::path::Path::new(&copy).exists(), "CONTROL: a Relink that succeeds keeps its copy");
+}
+
 /// The warnings of the documents a save could not update follow what the file itself loses.
 #[test]
 fn the_warnings_of_documents_not_updated_follow_those_of_the_file() {
