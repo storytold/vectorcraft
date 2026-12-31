@@ -294,6 +294,8 @@ fn turning_the_setting_off_ends_the_access_of_running_work() {
     let (mut app, mut client) = serving(&base);
     super::set_files_outside_folders(&mut app, true).unwrap();
     any_file(&mut app, &mut client, "agent.folders", json!({})).unwrap();
+    let folders = app.agent_folders().unwrap();
+    assert!(!folders.grants_any_file() && folders.folders(file_access::Access::Read).next().is_some(), "an Apple event keeps the folders");
     let running = file_access::confine(app.automation_roots.as_ref(), file_access::ScopeHandle::capture);
     let file = s(base.join("outside/b.svg"));
     assert_eq!(running.clone().run(|| file_access::check_read(&file)), Ok(()));
@@ -361,7 +363,8 @@ fn the_access_ends_with_the_saved_setting_and_when_off_is_not_saved() {
     super::set_files_outside_folders(&mut app, true).unwrap();
     assert!(any.grants_any_file());
     fails.store(true, Ordering::SeqCst);
-    assert_eq!(super::set_files_outside_folders(&mut app, false), Err("the disk is full".into()));
+    let off = super::set_files_outside_folders(&mut app, false);
+    assert_eq!(off, Err(format!("the disk is full. {}", super::STILL_ON_ELSEWHERE)));
     assert!(!any.grants_any_file() && app.files_outside_folders());
     fails.store(false, Ordering::SeqCst);
     super::set_files_outside_folders(&mut app, false).unwrap();
@@ -416,6 +419,25 @@ fn folder_access_used_before_preferences_open_keeps_any_file_out() {
     app.run_control(&ctx);
     assert_eq!(reply.try_recv().unwrap()["error"], crate::control::ANY_FILE_HELD);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+// A request that isn't wrapped as `{method, params?}` runs nothing.
+#[test]
+fn a_wrong_any_file_request_stays_wrapped() {
+    for (params, taken) in [
+        (json!({"method": "agent.folders", "params": {}}), true),
+        (json!({"method": "agent.folders"}), true),
+        (json!({"method": "agent.folders", "params": "all"}), false),
+        (json!({"method": "agent.folders", "other": 1}), false),
+        (json!({"method": file_access::ANY_FILE_METHOD, "params": {}}), false),
+        (json!({"params": {}}), false),
+        (json!([]), false),
+    ] {
+        let (mut request, _reply) = ControlRequest::new(file_access::ANY_FILE_METHOD, params.clone());
+        assert_eq!(crate::control::take_any_file(&mut request), taken, "{params}");
+        let (method, inner) = if taken { ("agent.folders", json!({})) } else { (file_access::ANY_FILE_METHOD, params) };
+        assert_eq!((request.method.as_str(), &request.params), (method, &inner));
+    }
 }
 
 #[test]

@@ -513,6 +513,12 @@ impl VectorcraftApp {
         }
     }
 
+    /// The roots of everything but a request that may use any file: the agent folders, or what the launch options of
+    /// `--control` grant.
+    pub(crate) fn agent_folders(&self) -> Option<std::sync::Arc<AutomationRoots>> {
+        if self.outside.active { self.outside.folders.clone() } else { self.automation_roots.clone() }
+    }
+
     /// Whether a request that may use any file left work to a later pass, which an Apple event waits for.
     pub(crate) fn any_file_work_waits(&self, ctx: &egui::Context) -> bool {
         let host = WindowHost::of(ctx);

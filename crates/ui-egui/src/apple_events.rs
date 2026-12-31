@@ -327,7 +327,10 @@ fn finish_script(app: &mut VectorcraftApp) {
     let report = if let Access::Refused(e) = access {
         Err(e)
     } else if same_run {
-        app.with_control_origin(|app| app.session.shown_script_report()).unwrap_or_default().ok_or_else(no_report).and_then(|r| script_answer(&r))
+        // The report names files as the event that started the script may see them, whatever a request since may use.
+        let roots = app.agent_folders();
+        let report = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| app.session.shown_script_report()));
+        report.unwrap_or_default().ok_or_else(no_report).and_then(|r| script_answer(&r))
     } else {
         Err(no_report())
     };

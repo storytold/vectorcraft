@@ -1828,6 +1828,8 @@ mod tests {
         assert!(any.is_any_file());
         assert!(!folders.is_any_file());
         assert!(!both.is_any_file());
+        #[cfg(windows)]
+        assert!(any.check("CON", Access::Read).is_err_and(|e| e.contains("reserved device names")));
         let captured = confine(Some(&any), || {
             assert_eq!((check_read(&secret), check_write(&new)), (Ok(()), Ok(())));
             assert!(current().is_some_and(|roots| roots.grants_any_file()));

@@ -150,11 +150,13 @@ pub(crate) fn take_any_file(req: &mut ControlRequest) -> bool {
     if req.method != ANY_FILE_METHOD {
         return false;
     }
-    let Some(method) = req.params.get("method").and_then(Value::as_str).filter(|method| *method != ANY_FILE_METHOD).map(str::to_owned) else {
+    let Some(given) = req.params.as_object() else { return false };
+    let known = given.keys().all(|key| matches!(key.as_str(), "method" | "params")) && given.get("params").is_none_or(Value::is_object);
+    let Some(method) = given.get("method").and_then(Value::as_str).filter(|method| known && *method != ANY_FILE_METHOD).map(str::to_owned) else {
         return false;
     };
     req.method = method;
-    req.params = req.params.get_mut("params").map(Value::take).unwrap_or_default();
+    req.params = req.params.get_mut("params").map_or_else(|| json!({}), Value::take);
     true
 }
 

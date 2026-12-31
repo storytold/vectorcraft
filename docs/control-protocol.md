@@ -58,7 +58,7 @@ token never crosses the wire, or `auth {token}`. Every request on it runs inside
 Preferences › AI Integrations, as with `--automation-read-root` and `--automation-write-root`, and
 `prefs.agents` refuses to change them from there. While *Let agents use files outside their folders* is on, a request sent
 as `agent.anyFile {method, params}` runs `method` with any file instead; while it is off, the answer is an error and
-nothing runs, except `engine.execute` with `edit.undoGroup.end`, which runs in the agent folders. An app started with
+nothing runs, except `engine.execute` with `edit.undoGroup.end`, which still closes an open undo group. An app started with
 `--control` runs it in its own folders, or with any file when it has none. See [Agents in the open window](mcp.md#agents-in-the-open-window).
 
 ## AppleScript

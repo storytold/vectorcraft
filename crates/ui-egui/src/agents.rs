@@ -374,11 +374,15 @@ pub(crate) fn set_files_outside_folders(app: &mut VectorcraftApp, on: bool) -> R
     if !on {
         agents.ended.store(true, Ordering::SeqCst);
     }
-    let saved = agents.save_outside.as_ref().map_or(Ok(on), |save| save(on))?;
+    let saved = agents.save_outside.as_ref().map_or(Ok(on), |save| save(on));
+    let saved = saved.map_err(|e| if on { e } else { format!("{e}. {STILL_ON_ELSEWHERE}") })?;
     agents.files_outside_folders.store(saved, Ordering::SeqCst);
     agents.ended.store(false, Ordering::SeqCst);
     Ok(())
 }
+
+/// What turning the setting off reports when it couldn't be saved.
+const STILL_ON_ELSEWHERE: &str = "Agents in this window keep to their folders now. Other windows and sessions without a window can still use all your files: turn the setting off again.";
 
 /// The key of “Let agents use files outside their folders” in the answer of `prefs.agents`, which does not take it.
 pub(crate) const FILES_OUTSIDE_FOLDERS: &str = "filesOutsideFolders";
