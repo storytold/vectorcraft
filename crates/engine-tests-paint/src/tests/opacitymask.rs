@@ -974,6 +974,67 @@ fn discarded_batches_of_entering_and_leaving_a_mask_keep_the_history() {
     assert!(dirty(&s), "the ellipse is back");
 }
 
+/// Leaving an unchanged mask inside something that is then rolled back (a canceled undo group, a batch
+/// that fails) brings mask editing back with the undo and redo steps it had, and leaving again gives
+/// back what it gave before.
+#[test]
+fn rolling_back_the_exit_from_a_mask_keeps_the_history() {
+    let stop = "transparency.stopEditingOpacityMask";
+    let refused = json!({"command": "layer.setProps", "params": {"id": u64::MAX, "name": "None"}});
+    let begin = |s: &mut Session| s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    let cancel = |s: &mut Session| s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+    let failing = |s: &mut Session| s.execute("command.batch", &json!({"commands": [{"command": stop}, refused]})).unwrap_err();
+    for case in ["group", "batch", "batch in a group", "batch, then a canceled group"] {
+        let (mut s, obj) = saved_with_a_mask();
+        draw(&mut s);
+        s.execute("edit.undo", &json!({})).unwrap();
+        let before = steps(&s);
+        enter(&mut s, obj);
+        let inside = steps(&s);
+        match case {
+            "group" => {
+                begin(&mut s);
+                leave(&mut s);
+                assert!(doc(&s).mask_edit.is_none());
+                cancel(&mut s);
+            }
+            "batch" => {
+                failing(&mut s);
+            }
+            "batch in a group" => {
+                begin(&mut s);
+                failing(&mut s);
+                s.execute("edit.undoGroup.end", &json!({})).unwrap();
+            }
+            _ => {
+                begin(&mut s);
+                s.execute("command.batch", &json!({"commands": [{"command": stop}]})).unwrap();
+                cancel(&mut s);
+            }
+        }
+        assert_eq!((steps(&s), doc(&s).mask_edit.is_some()), (inside, true), "{case}");
+        leave(&mut s);
+        assert_eq!(steps(&s), before, "{case}");
+        assert!(!dirty(&s), "{case}");
+    }
+}
+
+/// Entering and leaving a mask inside one undo group leaves no step, whether the group ends or is canceled.
+#[test]
+fn a_visit_to_a_mask_inside_an_undo_group_leaves_no_step() {
+    for cancel in [false, true] {
+        let (mut s, obj) = saved_with_a_mask();
+        draw(&mut s);
+        s.execute("edit.undo", &json!({})).unwrap();
+        let before = steps(&s);
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        enter(&mut s, obj);
+        leave(&mut s);
+        s.execute("edit.undoGroup.end", &json!({"cancel": cancel})).unwrap();
+        assert_eq!((steps(&s), doc(&s).mask_edit.is_some(), dirty(&s)), (before, false, false), "cancel: {cancel}");
+    }
+}
+
 /// An edit joined to the entering step (in an undo group) stays when mask editing is left, and a
 /// batch that edits a mask is one step.
 #[test]

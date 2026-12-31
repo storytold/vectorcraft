@@ -223,8 +223,13 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     let saved_here = st.saved_doc.mask_edit == Some(me) && st.same_content(&st.saved_doc);
     let modified = st.doc.metadata.modified;
     // Inside an interaction (a preview, a discarded batch) the entering step stays: canceling the
-    // interaction puts the document back, not the steps.
-    let back = if unchanged && !saved_here && st.interaction.is_none() { super::symboledit::take_entering_back(st) } else { None };
+    // interaction puts the document back, not the steps. An open undo group can put back only its
+    // own step, so an entering step from before the group stays too.
+    let own_step = |group: &crate::UndoGroup| {
+        group.first.as_ref().zip(st.history.undo.last()).is_some_and(|(first, last)| std::sync::Arc::ptr_eq(first, &last.doc))
+    };
+    let can_take_back = st.interaction.is_none() && st.undo_group.as_ref().is_none_or(own_step);
+    let back = if unchanged && !saved_here && can_take_back { super::symboledit::take_entering_back(st) } else { None };
     if let Some(outer) = back {
         st.history.symbol_edit_return = outer;
         // We restored the exact document we entered from. Keep any date
