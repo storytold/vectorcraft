@@ -311,12 +311,15 @@ it fetches from beside the wasm, `startup` (before the app starts), `background`
 (only when the interface's text needs the face's script):
 
 - `crates/text/build.rs` turns the list into `vectorcraft_text::WEB_FONTS` (URL
-  `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest).
-- `cargo xtask web-fonts` (`xtask/src/web_fonts.rs`), the Trunk `post_build` hook, copies the files
-  there, checking each one's SHA-256. A listed face the checkout lacks is skipped with a warning, as
-  in `build.rs`, so an older craft-fonts just means fewer fonts.
-- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, logging `web font …` for any
-  that fail.
+  `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest) and `SERVED_FONTS` (the
+  `startup` and `demand` faces, with their URLs in `fonts/ui/`).
+- `cargo xtask web-fonts` (`xtask/src/web_fonts.rs`), the Trunk `post_build` hook, copies the files,
+  checking each one's SHA-256. The `startup` and `background` faces go to `fonts/<sha16>/`, and the
+  `startup` and `demand` faces to `fonts/ui/`. A listed face the checkout lacks is skipped with a
+  warning, as in `build.rs`, so an older craft-fonts just means fewer fonts.
+- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, for documents from the URLs in
+  `WEB_FONTS` (without the `demand` faces) and for the interface from those in `SERVED_FONTS`. It logs
+  `web font …` for any document font that fails.
 
 Try it: `cd apps/vectorcraft-web && CRAFT_FONTS_DIR=$PWD/../../../craft-fonts trunk serve`. To serve
 another craft-fonts face on the web, add a line to `web-fonts.txt`.
