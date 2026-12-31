@@ -374,13 +374,12 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                         late.set(true);
                     }
                     if !late.get() {
-                        if streamed.is_ok() {
-                            own_file.written(&path, || hash.map(|hash| hash.finalize().into()));
-                        }
+                        own_file.written_after(&path, streamed.is_ok(), || hash.map(|hash| hash.finalize().into()));
                         return streamed.map(|(enc, _)| enc).map_err(|e| e.to_string());
                     }
                     // Staged for the question's OK, which writes the document as this export has it.
                     let mut batch = OutputBatch::streaming(stream);
+                    batch.own_file = own_file.clone();
                     let enc = checking_type_edges(type_edges, || {
                         with_trim_inner_lobes(trim_inner_lobes, || {
                             batch.push_with(&path, |w| {
@@ -429,8 +428,8 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                         late = Some((at, p));
                         break;
                     }
+                    own_file.written_after(p, done.is_ok(), || Some(content_digest(bytes)));
                     done?;
-                    own_file.written(p, || Some(content_digest(bytes)));
                 }
                 Ok::<(), String>(())
             })?;
@@ -441,7 +440,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                 out["files"] = json!(files);
             }
             if let Some((at, p)) = late {
-                let mut batch = OutputBatch { written: at, ..OutputBatch::default() };
+                let mut batch = OutputBatch { written: at, own_file, ..OutputBatch::default() };
                 for (p, bytes) in &named {
                     batch.push(p, bytes)?;
                 }
@@ -1444,7 +1443,7 @@ impl StagedFiles {
 
     /// Copies the staged file number `index` over the one at its path through `stream` → false, with
     /// the file there kept, when `rules` ask about it as the writing starts or once it is copied.
-    fn stream_over(&self, index: usize, stream: &SharedStreamFn, rules: &ReplaceRules) -> Result<bool, String> {
+    fn stream_over(&self, index: usize, stream: &SharedStreamFn, rules: &ReplaceRules, own_file: &OwnTarget) -> Result<bool, String> {
         let path = &self.entries[index].0;
         let asks = std::cell::Cell::new(false);
         let check = || {
@@ -1453,15 +1452,18 @@ impl StagedFiles {
             }
             if asks.get() { Err(std::io::Error::other("the file has to be asked about first")) } else { Ok(()) }
         };
-        let written = stream(path, &mut |w| {
+        let mut fill = |w: &mut dyn std::io::Write| {
             check()?;
             self.copy_to(index, w)?;
             w.flush()?;
             check()
-        });
+        };
+        let mut hash = None;
+        let written = if own_file.is_at(path) { stream(path, &mut digesting_fill(&mut fill, &mut hash)) } else { stream(path, &mut fill) };
         if asks.get() {
             return Ok(false);
         }
+        own_file.written_after(path, written.is_ok(), || hash.map(|hash| hash.finalize().into()));
         written.map_err(|e| export_write_error(path, e))?;
         fileio::settle_new(path);
         Ok(true)
@@ -2068,6 +2070,7 @@ pub(crate) struct OutputBatch {
     reply: Value,
     written: usize,
     engine_fallback: bool,
+    own_file: OwnTarget,
     /// The host's streaming writer, for files that are replaced without being read back whole.
     stream: Option<SharedStreamFn>,
 }
@@ -2108,23 +2111,26 @@ impl OutputBatch {
             let path = &paths[self.written];
             vectorcraft_engine::file_access::check_write(path)?;
             if let Some(stream) = self.stream.as_ref().filter(|_| !rules.creates(path)) {
-                if !self.files.stream_over(self.written, stream, rules)? {
+                if !self.files.stream_over(self.written, stream, rules, &self.own_file)? {
                     return Ok(json!({"replaces": [path]}));
                 }
                 self.written += 1;
                 continue;
             }
             let bytes = self.files.read(self.written)?;
-            if rules.creates(path) {
+            let written = if rules.creates(path) {
                 let create = create.ok_or("the export writer cannot create files without replacing them")?;
-                if !create(path, &bytes).map_err(|e| export_write_error(path, e))? {
-                    return Ok(json!({"replaces": [path]}));
+                match create(path, &bytes) {
+                    Ok(false) => return Ok(json!({"replaces": [path]})),
+                    written => written.map(|_| ()),
                 }
             } else if rules.asks(path) {
                 return Ok(json!({"replaces": [path]}));
             } else {
-                write(path, &bytes).map_err(|e| export_write_error(path, e))?;
-            }
+                write(path, &bytes)
+            };
+            self.own_file.written_after(path, written.is_ok(), || Some(content_digest(&bytes)));
+            written.map_err(|e| export_write_error(path, e))?;
             self.written += 1;
         }
         Ok(self.reply.clone())
@@ -2277,7 +2283,7 @@ mod staging_tests {
         fileio::expect_new(&path);
         std::fs::write(&path, b"another program's file").unwrap();
 
-        let (written, taken) = fileio::asking_if_taken(|| output.write(&mut app, &path, None));
+        let (written, taken) = fileio::asking_if_taken(|| output.write(&mut app, &path, None, &OwnTarget::default()));
         assert!(taken && written.is_err(), "{written:?}");
         assert_eq!(std::fs::read(&path).unwrap(), b"another program's file");
         let Output::Native(staged, _, Some(reply)) = &output else { panic!("the selection was not encoded before the question") };
@@ -2285,7 +2291,7 @@ mod staging_tests {
         assert_eq!(reply["bytes"], json!(size));
 
         fileio::settle_new(&path);
-        assert_eq!(output.write(&mut app, &path, None).unwrap(), Some(reply));
+        assert_eq!(output.write(&mut app, &path, None, &OwnTarget::default()).unwrap(), Some(reply));
         assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
         assert!(vectorcraft_format::load(&std::fs::read(&path).unwrap()).is_ok(), "the staged bytes are a whole document");
     }

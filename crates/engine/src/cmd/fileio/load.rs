@@ -3424,7 +3424,7 @@ fn read_source_for_open(
         format: loaded.format.id.to_owned(),
         stamp,
     });
-    let own_file = path.as_deref().filter(|_| SAVE_FORMATS.contains(&loaded.format.id)).and_then(|path| super::OwnFile::read(path, stamp));
+    let own_file = path.as_deref().and_then(|path| own_file_for_open(path, loaded.format.id, stamp, replaced));
     let mut file = ReadFile {
         loaded,
         as_template: false,
@@ -3457,6 +3457,33 @@ fn read_source_for_open(
     }
     file.finish_read()?;
     Ok(file)
+}
+
+/// The version the document keeps when it opens with its own file.
+fn own_file_for_open(path: &str, format: &str, stamp: Option<crate::SourceStamp>, replaced: bool) -> Option<super::OwnFile> {
+    if !SAVE_FORMATS.contains(&format) {
+        return None;
+    }
+    if replaced { Some(super::OwnFile::changed_during_read(path)) } else { super::OwnFile::read(path, stamp) }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn opening_bytes_of_a_different_size_keeps_the_file_changed() {
+    let dir = vectorcraft_testkit::TempDir::new("own-file-open");
+    let path = dir.join("art.svg").to_string_lossy().into_owned();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="20" height="10"/></svg>"#;
+    let on_disk = format!("{svg}\n");
+    std::fs::write(&path, &on_disk).unwrap();
+    for (bytes, stamp, changed) in [(svg, None, true), (svg, source_stamp(&path), true), (on_disk.as_str(), None, false)] {
+        let from = ReadFrom { path: Some(path.clone()), stamp };
+        let file = read_stamped_for_open("art.svg", FileBytes::Borrowed(bytes.as_bytes()), from, &json!({}), false, false, false).unwrap();
+        let mut session = Session::new();
+        open_read(&mut session, file).unwrap();
+        let own = session.doc().unwrap().own_file().unwrap();
+        assert_eq!(own.path(), path);
+        assert_eq!(own.changed(), changed);
+    }
 }
 
 /// The preferences [`read_for_template`] reads a file with.
@@ -4178,6 +4205,7 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     let own_file = file.own_file.take();
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
     let st = s.doc_mut()?;
+    // A file that changed during the read already has a version that records the change.
     st.own_file.set(st.path.as_deref().and_then(|path| own_file.or_else(|| super::OwnFile::now(path))));
     // A document that Save writes back to its file has that file as its own.
     if st.path.is_none() {

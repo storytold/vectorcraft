@@ -687,6 +687,19 @@ fn exports_over_the_documents_file_are_the_apps_own_version() {
     }
 }
 
+#[test]
+fn a_canceled_save_returns_an_event_error() {
+    let mut w = Window::new();
+    let uid = w.drawn();
+    w.app.services.save_write = Some(std::sync::Arc::new(|_, _| Err(vectorcraft_engine::EngineError::Cancelled)));
+    let name = "out/canceled.svg";
+    let file = w.file(name);
+    let reply = w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)]);
+    assert_eq!(number(reply), EventError::failed("").number);
+    assert_eq!(w.app.ui.status, crate::io::save::SAVE_CANCELED);
+    assert!(!w.folder.path().join(name).exists());
+}
+
 /// `save` writes the drawing without an SVG Source edit that can't be applied, and its error says so.
 #[test]
 fn a_save_without_the_svg_source_edit_is_an_error() {

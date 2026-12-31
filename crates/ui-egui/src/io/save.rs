@@ -844,7 +844,7 @@ type Wrote = (FileStamp, Option<[u8; 32]>);
 /// Whether the file at `path` holds the bytes `digest` was taken of. A file that the file access in force may not read, that
 /// cannot be read or that is replaced before it is opened does not.
 #[cfg(not(target_arch = "wasm32"))]
-fn holds(path: &Path, digest: [u8; 32]) -> bool {
+pub(super) fn holds(path: &Path, digest: [u8; 32]) -> bool {
     let read = || {
         vectorcraft_engine::file_access::check_read(&path.to_string_lossy()).ok()?;
         let before = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
@@ -3920,10 +3920,11 @@ fn write_claimed(
         };
         // The digest of the bytes written to the document's file, taken as they are written.
         let mut digest = None::<[u8; 32]>;
-        let mut note = |p: &str, d: Option<[u8; 32]>| {
+        let mut note = |p: &str, success, d: Option<[u8; 32]>| {
             if own_path.as_deref() == Some(p) {
                 digest = d;
             }
+            own_file.written_after(p, success, || d);
         };
         let r = match (save_stream, save_write, stream) {
             (Some(stream), _, _) => job.write_streamed(&mut |p, fill| {
@@ -3931,15 +3932,16 @@ fn write_claimed(
                     let mut hash = None;
                     let r = stream(p, &mut digesting_fill(&mut own_file.checking_fill(p, &mut *fill), &mut hash));
                     let digest = hash.map(|h| h.finalize().into());
-                    note(p, digest);
-                    observed(p, r.inspect(|()| own_file.written(p, || digest)))
+                    note(p, r.is_ok(), digest);
+                    observed(p, r)
                 })
             }),
             (_, Some(write), _) => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {
                     let digest = Some(content_digest(b));
-                    note(p, digest);
-                    observed(p, write(p, b).inspect(|()| own_file.written(p, || digest)))
+                    let r = write(p, b);
+                    note(p, r.is_ok(), digest);
+                    observed(p, r)
                 })
             }),
             (_, _, Some(stream)) => job.write_streamed(&mut |p, fill| {
@@ -3947,15 +3949,16 @@ fn write_claimed(
                     let mut hash = None;
                     let r = stream(p, &mut digesting_fill(&mut own_file.checking_fill(p, &mut *fill), &mut hash));
                     let digest = hash.map(|h| h.finalize().into());
-                    note(p, digest);
-                    r.inspect(|()| own_file.written(p, || digest)).map_err(writer_error)
+                    note(p, r.is_ok(), digest);
+                    r.map_err(writer_error)
                 })
             }),
             _ => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {
                     let digest = Some(content_digest(b));
-                    note(p, digest);
-                    write(p, b).inspect(|()| own_file.written(p, || digest)).map_err(writer_error)
+                    let r = write(p, b);
+                    note(p, r.is_ok(), digest);
+                    r.map_err(writer_error)
                 })
             }),
         };

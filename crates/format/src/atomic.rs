@@ -472,7 +472,9 @@ pub fn write_atomic_checked(
     write_atomic_checked_with(path, fill, allowed, || Ok(()))
 }
 
-/// See the Unix version.
+/// Checks the path before staging and before putting the file in place. Runs `before_replace`
+/// right before renaming the staged file or writing in place. Removes the staged file after a
+/// refusal when possible.
 #[cfg(not(unix))]
 pub fn write_atomic_checked_with(
     path: &Path,

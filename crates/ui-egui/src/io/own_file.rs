@@ -28,6 +28,11 @@ impl OwnTarget {
         self.file.get().filter(|file| file.is_at(path))
     }
 
+    /// Whether `path` names the document's own file.
+    pub(super) fn is_at(&self, path: &str) -> bool {
+        self.file_at(path).is_some()
+    }
+
     /// Whether the file at `path` may be written now.
     pub(super) fn check(&self, path: &str) -> vectorcraft_engine::Result<()> {
         if !self.unasked {
@@ -57,6 +62,21 @@ impl OwnTarget {
             self.file.set(OwnFile::just_written(file.path(), digest));
         }
     }
+
+    /// Records a successful write or verifies the file after a writer reports an error.
+    pub(super) fn written_after(&self, path: &str, success: bool, digest: impl FnOnce() -> Option<[u8; 32]>) {
+        self.written(path, || digest().filter(|digest| success || holds(path, *digest)));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn holds(path: &str, digest: [u8; 32]) -> bool {
+    super::save::holds(std::path::Path::new(path), digest)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn holds(_: &str, _: [u8; 32]) -> bool {
+    false
 }
 
 /// [`OwnTarget::of`] for an export of document `uid` to `path` that is written at once.

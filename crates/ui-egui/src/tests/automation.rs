@@ -1634,6 +1634,44 @@ fn requests_keep_another_programs_version_of_the_documents_file() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn a_streamed_save_keeps_a_version_written_during_encoding() {
+    use std::io::Write;
+
+    const OTHER: &[u8] = b"another program's version";
+
+    struct ChangesDestination<'a> {
+        destination: Option<&'a str>,
+        staged: &'a mut std::fs::File,
+    }
+
+    impl Write for ChangesDestination<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(path) = self.destination.take() {
+                std::fs::write(path, OTHER)?;
+            }
+            self.staged.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.staged.flush()
+        }
+    }
+
+    let (mut app, tx, base) = confined("streamed-other-version");
+    let path = base.join("out/doc.vectorcraft");
+    changed_document(&mut app, &path);
+    app.services.stream_shared = Some(std::sync::Arc::new(|path, fill| {
+        vectorcraft_format::write_atomic_with(Path::new(path), |staged| fill(&mut ChangesDestination { destination: Some(path), staged }))
+            .map_err(|e| e.to_string())
+    }));
+    let reply = request(&mut app, &tx, "app.save", json!({"wait": true}));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{reply}");
+    assert_eq!(std::fs::read(path).unwrap(), OTHER);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
 /// A dialog request that has nothing to do with the person's save does not make the save the request's: when the pump
 /// after the request starts the write and the location refuses it, the person is still asked where to save instead.
 #[test]
