@@ -2470,8 +2470,7 @@ fn same_curve_shifted(a: &SubPath, b: &SubPath) -> bool {
     let (da, db) = (da.to_vec2(), db.to_vec2());
     a.anchors.len() == b.anchors.len()
         && a.anchors.iter().zip(&b.anchors).all(|(x, y)| {
-            x.kind == y.kind
-                && close(x.p.to_vec2() - da, y.p.to_vec2() - db)
+            close(x.p.to_vec2() - da, y.p.to_vec2() - db)
                 && close(x.h_in.to_vec2() - da, y.h_in.to_vec2() - db)
                 && close(x.h_out.to_vec2() - da, y.h_out.to_vec2() - db)
         })
@@ -12284,6 +12283,22 @@ mod tests {
         assert!(paired.stations.is_some(), "the counts differ, so the pair still aligns");
         assert_eq!(sa.anchors.len(), sb.anchors.len());
         assert_eq!(sa.anchors.len(), 3, "refinement grew a same-curve pair to {} anchors", sa.anchors.len());
+        // The same pair with the inserted anchor marked Corner: `align_anchors` inserts a Smooth
+        // anchor on the two-anchor key, so the kinds differ, but the points and handles are one
+        // curve and the plain blend still applies (#12166 review).
+        let mut sa = SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (0.0, 100.0)), anc((100.0, 0.0), (100.0, 100.0), (100.0, 0.0))], false);
+        let mut sb = SubPath::new(
+            vec![
+                anc((0.0, 0.0), (0.0, 0.0), (0.0, 50.0)),
+                Anchor { p: at((50.0, 75.0)), h_in: at((25.0, 75.0)), h_out: at((75.0, 75.0)), kind: AnchorKind::Corner },
+                anc((100.0, 0.0), (100.0, 50.0), (100.0, 0.0)),
+            ],
+            false,
+        );
+        let paired = pair_open_anchors(&mut sa, &mut sb, 3, [2, 3], false, true, None);
+        assert!(paired.stations.is_some(), "the counts differ, so the pair still aligns");
+        assert_eq!(sa.anchors.len(), sb.anchors.len());
+        assert_eq!(sa.anchors.len(), 3, "the Corner variant was refined to {} anchors", sa.anchors.len());
     }
 
     /// Refinement drops a new midpoint that would collide with a station already kept, but never one
