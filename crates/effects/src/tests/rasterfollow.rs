@@ -3718,26 +3718,48 @@ fn a_group_moves_the_copies_of_a_masked_member_with_their_shadows() {
     }
 }
 
-/// Under a linked opacity mask, the shadow of an object with Crop Marks is measured around its copies,
-/// also while the marks are left out. The object that is drawn inside the marks has no mask, and each of
-/// its copies carries the shadow.
+/// The Crop Marks of an object with a linked opacity mask go around all its copies, and each copy in the
+/// object that is drawn inside them carries the shadow. Use Preview Bounds measures the object so, a path
+/// and a group: the copy at 200 % is 75..175 across, and its shadow is 20 pt to its right.
 #[test]
-fn crop_marks_keep_the_shadow_of_a_masked_object_around_its_copies_where_it_is_measured() {
+fn each_copy_of_a_masked_object_with_crop_marks_is_drawn_and_measured_with_the_shadow() {
     let copying = || transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}));
-    let lists = [vec![crop_marks(), shadow(10.0, 0.0, 4.0), copying()], vec![shadow(10.0, 0.0, 4.0), copying(), crop_marks()]];
+    let lists = [vec![crop_marks(), shadow(10.0, 0.0, 0.0), copying()], vec![shadow(10.0, 0.0, 0.0), copying(), crop_marks()]];
     for (i, effects) in lists.into_iter().enumerate() {
-        let n = masked_by_square(square(266, effects), true);
-        assert!(!crate::copies_carry_raster(&n), "list {i}");
-        let unmarked = crate::without_outer_crop_marks(&n);
-        assert!(!crate::has_crop_marks(&unmarked), "list {i}");
-        assert!(!crate::copies_carry_raster(&unmarked), "list {i} without its marks");
-        let art = crate::crop_marks_art(None, &n).unwrap();
-        assert_eq!(mask_bounds(&art), mask_bounds(&n), "list {i}: the mask is around the object and its marks");
-        let object = art.children().and_then(|members| members.first()).unwrap();
-        assert!(object.extras().mask.is_none(), "list {i}");
-        let drawn = shadows_in(&crate::reshape(None, object, None).unwrap());
-        assert!(near(&drawn, &[(20.0, 0.0), (10.0, 0.0)]), "list {i}: {drawn:?}");
+        for n in [square(266, effects.clone()), group(266, vec![square(267, vec![])], effects)] {
+            let what = format!("list {i}, group {}", n.children().is_some());
+            let n = masked_by_square(n, true);
+            assert!(!crate::copies_carry_raster(&n), "{what}: the marks are around all the copies");
+            let unmarked = crate::without_outer_crop_marks(&n);
+            assert!(!crate::has_crop_marks(&unmarked), "{what}");
+            assert!(crate::copies_carry_raster(&unmarked), "{what} without its marks");
+            let art = crate::crop_marks_art(None, &n).unwrap();
+            assert_eq!(mask_bounds(&art), mask_bounds(&n), "{what}: the mask is around the object and its marks");
+            let object = art.children().and_then(|members| members.first()).unwrap();
+            assert!(object.extras().mask.is_none(), "{what}");
+            let drawn = shadows_in(&evaluated(object));
+            assert!(near(&drawn, &[(20.0, 0.0), (10.0, 0.0)]), "{what}: {drawn:?}");
+            let mut d = Document::new(800.0, 800.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, n).unwrap();
+            let seen = crate::preview::bounds_of(&d, &[NodeId(266)], true).unwrap();
+            assert!(rects_close(&[seen], &[Rect::new(0.0, -25.0, 195.0, 75.0)]), "{what}, measured: {seen:?}");
+        }
     }
+}
+
+/// Crop Marks after the copies of a group with a linked opacity mask go around the group's own fill as its
+/// own turn draws it on each copy: 0..50 across, and 75..175 across and -25..75 down.
+#[test]
+fn crop_marks_of_a_masked_group_go_around_its_reshaped_fill_on_each_copy() {
+    let copying = transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}));
+    let effects = vec![shadow(10.0, 0.0, 0.0), copying, crop_marks()];
+    let n = with_row(group(268, vec![square(269, vec![])], effects), false, vec![transform(json!({"rotate": 45}))]);
+    let (first, second) = (25.0 * std::f64::consts::SQRT_2, 50.0 * std::f64::consts::SQRT_2);
+    let all = Rect::new(25.0 - first, 25.0 - second, 125.0 + second, 25.0 + second);
+    let d = Document::new(800.0, 800.0);
+    let marks = marks_in(&crate::crop_marks_art(Some(&d), &masked_by_square(n, true)).unwrap());
+    assert!(rects_close(&marks, &[framed(all, 1.0)]), "{marks:?}, not around {all:?}");
 }
 
 /// The evaluated art of a Shaper group with no raster effect holds only what is drawn and is no
@@ -7592,6 +7614,21 @@ fn each_copy_of_a_path_with_a_reshaped_fill_carries_the_shadow() {
     }
 }
 
+/// Each copy of a path whose stroke has a Transform effect of its own carries the shadow listed before the
+/// copies, and that effect moves the stroke of each copy after the copy is placed: drawn and baked.
+#[test]
+fn each_copy_of_a_path_with_a_reshaped_stroke_carries_the_shadow() {
+    let effects = vec![shadow(10.0, 0.0, 0.0), transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}))];
+    let n = one_row(square(507, effects), true, vec![transform(json!({"moveH": 5}))]);
+    assert!(crate::copies_carry_raster(&n));
+    let b = baked(n.clone());
+    for (how, art) in [("drawn", crate::reshape(None, &n, None).unwrap()), ("baked", b.clone())] {
+        assert!(near(&shadows_in(&art), &[(20.0, 0.0), (10.0, 0.0)]), "{how}: {:?}", shadows_in(&art));
+    }
+    let boxes = painted_boxes(&b);
+    assert!(rects_close(&boxes, &[Rect::new(5.0, 0.0, 55.0, 50.0), Rect::new(80.0, -25.0, 180.0, 75.0)]), "{boxes:?}");
+}
+
 /// The own Transform effect of a fill turns each copy that carries a shadow after the copy is stretched,
 /// with and without Transform Patterns or Scale Strokes & Effects.
 #[test]
@@ -7885,7 +7922,8 @@ fn each_copy_of_type_an_image_or_a_symbol_instance_carries_its_fills_shadow() {
 
 /// The copies of an object's solids carry its shadow or SVG filter when a Transform effect listed
 /// after both the 3D effect and the shadow or filter makes them, and the object's effects tell what
-/// its built solids do. Crop Marks are drawn above all the solids, so the copies have none.
+/// its built solids do, with a linked opacity mask too. Crop Marks are drawn above all the solids, so the
+/// copies have none.
 #[test]
 fn an_objects_effects_tell_whether_its_copied_solids_carry_its_shadow() {
     let solid = || fx("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0}));
@@ -7913,7 +7951,8 @@ fn an_objects_effects_tell_whether_its_copied_solids_carry_its_shadow() {
         let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
         let path = Node::path(NodeId(7), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
         let group = Node::group(NodeId(8), vec![Arc::new(path.clone())]);
-        for (kind, mut n) in [("a path", path), ("a group", group)] {
+        let masked = masked_by_square(path.clone(), true);
+        for (kind, mut n) in [("a path", path), ("a group", group), ("a path with a linked opacity mask", masked)] {
             n.appearance.effects = effects.clone();
             assert_eq!(crate::solids_may_carry_raster(&n), carries, "{kind}, {what}");
             let (art, around) = crate::finish_solids(None, crate::solid_art(&n).unwrap_or_else(|| Node::group(NodeId(9), vec![])));

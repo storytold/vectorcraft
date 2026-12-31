@@ -2085,6 +2085,25 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if self.skips_paint(n) {
             return Painted::default();
         }
+        if whole && let Some(art) = crop_marks_art(Some(self.symbols.document()), n) {
+            let measure = |c: &Node| self.bounds_in(c, a);
+            return self.paint(&art, a, &mut || measure(&art), &measure, whole);
+        }
+        match crate::reshape::carrying_without_marks(n) {
+            Some(object) => self.paint_unmarked(&object, a, own_box, measure, whole),
+            None => self.paint_unmarked(n, a, own_box, measure, whole),
+        }
+    }
+
+    /// [`Self::paint`] of `n` without the crop marks around its whole art.
+    fn paint_unmarked(
+        &self,
+        n: &Node,
+        a: Affine,
+        own_box: &mut dyn FnMut() -> Option<Rect>,
+        measure: &dyn Fn(&Node) -> Option<Rect>,
+        whole: bool,
+    ) -> Painted {
         let doc = self.symbols.document();
         // A path in the art can still have a fill or stroke with geometry effects, such as the
         // Convert to Shape effect of an image's fill, which its raster effects spread from.
@@ -2093,10 +2112,6 @@ impl<'s, 'd> Drawn<'s, 'd> {
             _ => self.with_shown_brushes(c, a, c.transform_bounds_in(self.symbols, a, true)),
         };
         let leaf = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-        if whole && let Some(art) = crop_marks_art(Some(doc), n) {
-            let measure = |c: &Node| self.bounds_in(c, a);
-            return self.paint(&art, a, &mut || measure(&art), &measure, whole);
-        }
         if (whole || self.has_raster_reach(n))
             && let Some((solids, around)) = self.solids_of(n)
         {

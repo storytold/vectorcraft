@@ -46,14 +46,14 @@ pub(crate) fn has_carried_crop_marks(n: &Node) -> bool {
 
 /// `n` without the Crop Marks effects whose marks go around its whole art
 /// ([`has_outer_crop_marks`]). Those that its copies carry stay among its effects, as they count
-/// against the limits on copied art ([`without_carried_marks`] takes them out of the art). Under a
-/// linked opacity mask, or with a painted fill or stroke that has geometry effects of its own, the copies
-/// carry no raster effects, as with the marks
+/// against the limits on copied art ([`without_carried_marks`] takes them out of the art). With
+/// a painted fill or stroke that has geometry effects of its own, the copies of an object other than a
+/// group or layer carry no raster effects, as with the marks
 /// ([`vectorcraft_doc::NodeExtras::copies_together`]).
 pub fn without_outer_crop_marks(n: &Node) -> Node {
     let from = outer_marks(n).map_or(usize::MAX, |(_, from)| from);
     let mut object = n.clone();
-    if crate::reshape::marks_outside_mask(n) || crate::reshape::rows_hold_copies(n) {
+    if crate::reshape::rows_hold_copies(n) {
         object.extras_mut().copies_together = true;
     }
     let mut listed = 0..;

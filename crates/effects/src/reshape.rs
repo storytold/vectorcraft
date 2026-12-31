@@ -324,14 +324,15 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
     (carried && !excluded).then_some(t)
 }
 
-/// Has `n`, an object other than a group or layer, a fill or stroke that paints with geometry effects of
-/// its own, which keeps the raster effects around all the copies? Each copy of a path or compound path,
-/// and of type without inline graphics and perspective, has its own fills and strokes with their effects,
-/// so those carry the raster effects. With Crop Marks they do not, nor without the marks of such an object
-/// ([`crate::without_outer_crop_marks`]): the marks go around the art of that fill or stroke in all the
-/// copies.
+/// Has `n` a fill or stroke that paints with geometry effects of its own, which keeps the raster effects
+/// around all the copies? `false` for a group or layer ([`copied_container_raster_at`]). Each copy of a
+/// path or compound path, and of type without inline graphics and perspective, has its own fills and
+/// strokes with their effects, so those carry the raster effects. With Crop Marks they do not, nor
+/// without the marks of such an object ([`crate::without_outer_crop_marks`]): the marks go around the art
+/// of that fill or stroke in all the copies.
 pub(crate) fn rows_hold_copies(n: &Node) -> bool {
-    if !n.appearance.items.iter().any(|i| crate::marks::draws_or_measured(i) && crate::has_geometry(i.effects())) {
+    let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    if container || !n.appearance.items.iter().any(|i| crate::marks::draws_or_measured(i) && crate::has_geometry(i.effects())) {
         return false;
     }
     let own_rows = match &n.kind {
@@ -342,12 +343,11 @@ pub(crate) fn rows_hold_copies(n: &Node) -> bool {
     !own_rows || crate::has_crop_marks(n) || n.extras().copies_together
 }
 
-/// Has `n` a linked opacity mask and visible Crop Marks, or is it such an object without its marks
-/// ([`crate::without_outer_crop_marks`])? The marks are drawn outside the mask, so under it
-/// the copies carry no marks, nor raster effects. What [`crate::crop_marks_art`] draws has the mask
-/// around it, and the copies of the object in it carry their raster effects.
-pub(crate) fn marks_outside_mask(n: &Node) -> bool {
-    n.extras().mask.as_ref().is_some_and(|m| m.linked) && (crate::has_crop_marks(n) || n.extras().copies_together)
+/// Has `n` a linked opacity mask and visible Crop Marks? The marks are drawn outside the mask, so under
+/// it the copies carry no marks, and the marks go around all of them. The copies of the object that
+/// [`crate::crop_marks_art`] draws inside the marks carry their raster effects.
+fn marks_outside_mask(n: &Node) -> bool {
+    n.extras().mask.as_ref().is_some_and(|m| m.linked) && crate::has_crop_marks(n)
 }
 
 /// Has type or symbol instance `n` a raster effect that follows a Transform effect
@@ -383,7 +383,24 @@ fn has_copied_image_rows(n: &Node) -> bool {
 /// layer, [`outer_effects`]), or those on the shapes that an image's fills and strokes paint
 /// ([`has_copied_image_rows`])? For the fills and strokes of a path, see [`has_copied_row_raster`].
 pub fn copies_carry_raster(n: &Node) -> bool {
-    copied_raster_at(n).or_else(|| copied_container_raster_at(n)).is_some() || has_copied_image_rows(n)
+    splits_at_copies(n) || has_copied_image_rows(n)
+}
+
+/// Do the own effects of `n` split at a Transform effect whose copies carry those before it
+/// ([`copied_raster_at`], [`copied_container_raster_at`])?
+fn splits_at_copies(n: &Node) -> bool {
+    copied_raster_at(n).or_else(|| copied_container_raster_at(n)).is_some()
+}
+
+/// `n` without its Crop Marks when only its copies without them carry its raster effects, as those of the
+/// object that [`crate::crop_marks_art`] draws inside the marks do: with a linked opacity mask, and for a
+/// live object. `None` for any other object.
+pub(crate) fn carrying_without_marks(n: &Node) -> Option<Node> {
+    if !crate::has_crop_marks(n) || splits_at_copies(n) {
+        return None;
+    }
+    let object = crate::without_outer_crop_marks(n);
+    splits_at_copies(&object).then_some(object)
 }
 
 /// Where the own effects of `n`, a group or layer, split so that each copy of a Transform effect
@@ -10001,6 +10018,21 @@ pub(crate) fn instance_effects_art(doc: &Document, n: &Node) -> Option<Node> {
     Some(art)
 }
 
+/// Make each path under `art`, the copies of [`copied_raster_art`], whose fills or strokes place images of
+/// their own the art with those images ([`crate::member_images::placed_images_art`]), where a container
+/// keeps their places. The other paths stay as they are, and so does one with a fill that paints only some
+/// of its subpaths until [`finish_parts`].
+fn place_row_images(doc: Option<&Document>, art: &mut Node) {
+    for_each_leaf(art, &mut |leaf| {
+        if has_item_image(leaf)
+            && !leaf.appearance.items.iter().any(crate::geometry::paints_part)
+            && let Some(placed) = crate::member_images::placed_images_art(doc, leaf)
+        {
+            *leaf = placed;
+        }
+    });
+}
+
 /// Apply the geometry effects that the fills and strokes of the paths under `art`, which
 /// [`as_art`] makes of an image or [`copied_raster_art`] of a path, still have, such as the Convert to
 /// Shape that gives those of an image a shape.
@@ -10407,6 +10439,7 @@ pub(crate) fn applied_own_effects(doc: Option<&Document>, n: &Node) -> Option<No
     if let Some(t) = copied_raster_at(n) {
         let (mut art, _) = copied_raster_art(doc, n, t, false, &|_| None, None)?;
         if takes_rows {
+            place_row_images(doc, &mut art);
             transform_items(&mut art, doc);
         }
         finish_parts(&mut art, doc, parts_budget);
