@@ -95,7 +95,9 @@ impl OwnFile {
         if now.size != stamp.size {
             return true;
         }
-        if let Some((digest, contents)) = self.digest.and_then(|digest| Some((digest, file_sha256(&self.path)?))) {
+        // Automation may write to a folder that it may not read: only the comparison leaves this function.
+        let contents = |digest| Some((digest, crate::file_access::unconfined(|| file_sha256(&self.path))?));
+        if let Some((digest, contents)) = self.digest.and_then(contents) {
             return digest != contents;
         }
         // The contents are not known: another file has another device or inode.
