@@ -11962,7 +11962,9 @@ already walks Image Trace. Short agent entry points:
   `key` the action's function key as `{"key": 1 to 15, "cmd"?, "shift"?}` and `color` its Button Mode color (`red`, `orange`,
   `yellow`, `green`, `blue`, `violet` or `gray`; an empty name or `null` is none), each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
-  `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
+  `{message, allowContinue}`. A missing or `null` `key` means no function key. The reader also accepts
+  `[key, cmd, shift]`. A key object with any field besides `key`, `cmd` and `shift` counts as an unknown key.
+  A Select Object step is the command `select.byNote` with `{note, caseSensitive,
   wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View or Window
   menu step is the id of a View or Window menu command that the app runs itself (`view.outline`, `view.zoomIn`,
   `window.panel`, `window.workspace` and the others `ui.action.insertMenuItem` takes) with the item's params.
@@ -12002,7 +12004,9 @@ already walks Image Trace. Short agent entry points:
   a picked one, or the file's text `data`, as `ui.actionSet.load` does, with the same formats (`.vcactions` and `.aia`),
   limits, errors and reports of left-out steps, unknown commands, and unknown function keys and colors, and replaces every set in the panel, the built-in
   Default Actions set included, with the file's set, which keeps its name. It returns `{changed, set: 0, name,
-  actions}` with `unknownCommands`, `unknownCount`, `unknownOptions` and `unknownOptionCount`, or `skipped` and `leftOut`, as a load does. The set becomes
+  actions}`. Like a load, it includes `unknownCommands` and `unknownCount` only when there are unknown commands,
+  and `unknownOptions` and `unknownOptionCount` only when there are unknown function keys or colors.
+  It also reports `skipped` and `leftOut` as a load does. The set becomes
   current and selected, the panel's selected action and step and its expanded actions are cleared, and an open Set
   Options, New Action, Batch or step dialog that names a set closes; when the panel already holds only a set that saves
   alike, in that state, nothing changes, the set keeps its ids and `changed` is false. Omitted params count as `{}`.

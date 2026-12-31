@@ -419,13 +419,13 @@ fn load_and_replace_actions_report_unknown_function_keys_and_colors() {
         {"name": "Known", "steps": [], "key": {"key": 5, "shift": true}, "color": "green"},
         {"name": "None", "steps": [], "key": null, "color": null},
         {"name": "Empty", "steps": [], "color": ""},
-        {"name": "Both", "steps": [], "key": {"key": 16}, "color": "teal"},
+        {"name": "Both", "steps": [], "key": {"key": 16}, "color": "te\nal"},
         {"name": "Types", "steps": [], "key": "F5", "color": 3},
     ]));
     let want = |both: &str, types: &str| {
         json!([
             {"action": both, "actionIndex": 3, "option": "key", "value": "{\"key\":16}"},
-            {"action": both, "actionIndex": 3, "option": "color", "value": "teal"},
+            {"action": both, "actionIndex": 3, "option": "color", "value": "te\u{fffd}al"},
             {"action": types, "actionIndex": 4, "option": "key", "value": "F5"},
             {"action": types, "actionIndex": 4, "option": "color", "value": "3"},
         ])
@@ -444,6 +444,14 @@ fn load_and_replace_actions_report_unknown_function_keys_and_colors() {
 
     let r = app.run(LOAD_SET, json!({"data": odd})).unwrap();
     assert_eq!(r["unknownOptions"], want("Both 2", "Types 2"), "the actions under the names they got");
+    let files = with_files(&mut app, "/sets/Print.vcactions");
+    files.borrow_mut().insert("/sets/Print.vcactions".into(), odd.clone().into_bytes());
+    app.run(LOAD_SET, json!({})).unwrap();
+    poll_picks(&mut app);
+    assert_eq!(
+        app.ui.status, "Loaded “Print 3”: 4 unknown function keys and colors were left out; the first: “Both 3”",
+        "a picked file is reported once its dialog answers"
+    );
     let r = app.run(REPLACE_SET, json!({"data": odd})).unwrap();
     assert_eq!((r["unknownOptions"].clone(), r["unknownOptionCount"].clone()), (want("Both", "Types"), json!(4)));
     assert_eq!(options(&app, 0), loaded);

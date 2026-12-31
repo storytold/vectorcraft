@@ -404,6 +404,8 @@ struct UnknownOption {
 
 /// The set in the text of an action set file: its name (`name` when the file gives none) and its
 /// actions, which are in no set yet: the caller places them.
+/// An action with an unknown function key or color comes back without that value.
+/// [`read_set_file`] also returns the unknown values.
 pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String> {
     read_set_file(text, name).map(|(name, actions, _)| (name, actions))
 }
