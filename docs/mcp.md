@@ -34057,7 +34057,15 @@ lands where it was drawn.
 - `addon.cleanup.replaceFonts {font?}` replaces unavailable font families and retained PostScript names that differ
   from the face the text displays in. It uses `font` (Source Sans 3 by default) in the closest available style. The
   type in the art of the document's symbols, pattern swatches and graph designs and in opacity masks is replaced too,
-  including hidden or locked type and the type in disabled masks. The command fails when `font` is not available, and the error
+  including hidden or locked type and the type in disabled masks. Type drawn in a composite font part whose font is
+  unavailable stays in the composite font. When a missing part family draws type, the replacement goes into every
+  part where that family is unavailable, keeping the part's size, baseline and scales. When the replacement is a
+  composite font, the type is set in it instead. Only a composite replacement can return warnings. They cover
+  unavailable part fonts and styles used by all type set in that composite font. `warning` combines the warnings,
+  and `warningDetails` lists them individually.
+  `runs` counts the style runs changed and those drawn in a changed part. The command fails when no fonts are
+  missing, when the only missing fonts in use are parts of the replacement composite font, when a composite font
+  hides the replacement's stored family, or when the replacement is unavailable. An unavailable replacement error
   includes any font folder problems.
 
 In the panel, the Text row (which the panel can hide) runs them: Shift-click Lines to break into paragraphs, and
