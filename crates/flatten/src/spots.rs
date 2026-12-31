@@ -82,8 +82,7 @@ impl FlattenedSpots {
         let conflicting_plates = *conflict;
         let registration = conflicting_plates || !separated.is_empty();
         let on_process_plates = registration.then(|| REGISTRATION.to_owned()).into_iter().collect();
-        let step_objects_left = Rc::new(Cell::new(MAX_STEP_NODES));
-        let mut found = Found { converted: Some(converted), on_process_plates, step_objects_left, ..Default::default() };
+        let mut found = Found { converted: Some(converted), on_process_plates, ..Default::default() };
         if !found.visit(d, art, true) {
             // The visit stopped before it saw all of the art.
             let mixed = paints_spots(d, art, Some(converted), !separated.is_empty());
@@ -354,8 +353,7 @@ impl Spots {
         let on_process_plates: BTreeSet<String> = separate.into_iter().flatten().filter(|name| spot_color(d, name).is_none()).cloned().collect();
         let definitions = (!on_process_plates.is_empty()).then(|| Definitions::new(d));
         let any_mode = separate.is_some_and(|s| !s.is_empty());
-        let step_objects_left = Rc::new(Cell::new(MAX_STEP_NODES));
-        let mut found = Found { separate, any_mode, on_process_plates, definitions, step_objects_left, ..Default::default() };
+        let mut found = Found { separate, any_mode, on_process_plates, definitions, ..Default::default() };
         found.visit(d, art, true).then_some(())?;
         let mut other_spots: Vec<String> = vec![];
         if found.registration {
@@ -739,6 +737,16 @@ struct Copied {
     names: BTreeSet<String>,
 }
 
+/// How many more objects [`Found::members`] looks at in the steps of blends.
+#[derive(Clone)]
+struct StepObjectsLeft(Rc<Cell<usize>>);
+
+impl Default for StepObjectsLeft {
+    fn default() -> Self {
+        Self(Rc::new(Cell::new(MAX_STEP_NODES)))
+    }
+}
+
 /// What [`Spots::of`] and [`FlattenedSpots::of`] find in some art.
 #[derive(Default)]
 struct Found<'a> {
@@ -771,8 +779,7 @@ struct Found<'a> {
     needs_plates: bool,
     /// Whether a fill, stroke, character or image color overprints.
     overprints: bool,
-    /// How many more objects [`Self::members`] looks at in the steps of blends.
-    step_objects_left: Rc<Cell<usize>>,
+    step_objects_left: StepObjectsLeft,
 }
 
 impl Found<'_> {
@@ -881,7 +888,7 @@ impl Found<'_> {
         if !matches!(n.kind, NodeKind::Blend { .. }) {
             return n.children().is_none_or(|ch| ch.iter().all(|c| self.visit(d, c, false)));
         }
-        let left = Rc::clone(&self.step_objects_left);
+        let StepObjectsLeft(left) = self.step_objects_left.clone();
         let found = RefCell::new(self);
         !any_drawn_member(n, |c| !found.borrow_mut().visit(d, c, false), &left)
     }
@@ -1383,5 +1390,34 @@ fn colorize(n: &mut Node, paint: &Paint) {
     }
     for c in n.children_mut().into_iter().flatten() {
         colorize(Arc::make_mut(c), paint);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId};
+
+    use super::*;
+
+    /// The blends in some art share the limit on the objects in the steps that they make from hidden keys.
+    /// Art past it is not drawn ink by ink.
+    #[test]
+    fn blends_share_the_limit_on_step_objects() {
+        let blend = |id: u64| {
+            let key = |id| {
+                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let mut key = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+                key.visible = false;
+                Arc::new(key)
+            };
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+            Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: vec![key(id + 1), key(id + 2)], spec: Box::new(spec) }))
+        };
+        let (d, art) = (Document::new(20.0, 20.0), Node::group(NodeId(1), vec![blend(10), blend(20)]));
+        let visits = |step_objects_left| Found { step_objects_left, ..Default::default() }.visit(&d, &art, true);
+        let left = |count| StepObjectsLeft(Rc::new(Cell::new(count)));
+        assert_eq!([visits(left(2)), visits(left(1))], [true, false]);
+        assert!(visits(StepObjectsLeft::default()), "a new search");
     }
 }

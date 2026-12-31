@@ -606,6 +606,24 @@ fn placed_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<Rec
     }
 }
 
+/// The symbols that `n` draws, also those in the steps of blends, which show hidden keys. The symbols in
+/// opacity masks are left out. `None` when the steps hold more than `left` objects.
+fn drawn_symbols(n: &Node, left: &Cell<usize>) -> Option<HashSet<String>> {
+    let names = std::cell::RefCell::new(HashSet::new());
+    let note = |n: &Node| {
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => names.borrow_mut().extend([symbol.clone()]),
+            NodeKind::Text(t) => names.borrow_mut().extend(t.runs.iter().filter_map(|run| Some(run.inline.as_ref()?.symbol.clone()))),
+            _ => {}
+        }
+        false
+    };
+    if any_shown(n, &note, left) {
+        return None;
+    }
+    Some(names.into_inner())
+}
+
 /// Add to `incomplete` those of `roots`, objects of `d` whose effects apply in full on their own, that are
 /// past a limit that the objects of one bake share. Objects that show transparency take the limit first,
 /// then those that flatten with them ([`flatten_groups`]), since other opaque objects stay, and last those
@@ -617,21 +635,7 @@ fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<R
         n.appearance.items.iter_mut().for_each(|row| row.effects_mut().retain(|e| effects::is_raster(&e.id)));
         n.children_mut().into_iter().flatten().for_each(|c| keep_raster_effects(Arc::make_mut(c)));
     }
-    // The symbols that `n` draws, also those in the steps of blends, which show hidden keys. An object with an
-    // opacity mask shows transparency whatever its mask holds.
-    fn symbols_in(n: &Node) -> HashSet<String> {
-        let names = std::cell::RefCell::new(HashSet::new());
-        let note = |n: &Node| {
-            match &n.kind {
-                NodeKind::SymbolInstance { symbol, .. } => names.borrow_mut().extend([symbol.clone()]),
-                NodeKind::Text(t) => names.borrow_mut().extend(t.runs.iter().filter_map(|run| Some(run.inline.as_ref()?.symbol.clone()))),
-                _ => {}
-            }
-            false
-        };
-        any_shown(n, &note, &Cell::new(MAX_STEP_NODES));
-        names.into_inner()
-    }
+    let symbols_in = |n: &Node| drawn_symbols(n, &Cell::new(MAX_STEP_NODES));
     let shows_transparency = |n: &Node| {
         let mut n = n.clone();
         keep_raster_effects(&mut n);
@@ -645,10 +649,13 @@ fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<R
     let symbols: Vec<_> = d.symbols.iter().map(|s| (s.name.as_str(), vectorcraft_doc::symbol_overrides::root_shown(&s.art))).collect();
     let holds: Vec<_> = symbols.iter().map(|(name, art)| (*name, symbols_in(art))).collect();
     let mut clear: HashSet<&str> = symbols.iter().filter(|(_, art)| shows_transparency(art)).map(|(name, _)| *name).collect();
+    // Art with too many objects in the steps of its blends to look at counts as see-through.
+    let any_clear =
+        |names: Option<&HashSet<String>>, clear: &HashSet<&str>| names.is_none_or(|names| names.iter().any(|name| clear.contains(name.as_str())));
     loop {
         let before = clear.len();
         for (name, inner) in &holds {
-            if inner.iter().any(|symbol| clear.contains(symbol.as_str())) {
+            if any_clear(inner.as_ref(), &clear) {
                 clear.insert(*name);
             }
         }
@@ -656,7 +663,7 @@ fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<R
             break;
         }
     }
-    let shows_clear = |n: &Node| symbols_in(n).iter().any(|symbol| clear.contains(symbol.as_str()));
+    let shows_clear = |n: &Node| any_clear(symbols_in(n).as_ref(), &clear);
     let see_through = |(n, reach): (&Arc<Node>, &Option<Rect>)| reach.is_some() && (shows_transparency(n) || shows_clear(n));
     let see_through: Vec<bool> = roots.iter().zip(reaches).map(see_through).collect();
     let mut flattened = see_through.clone();
@@ -7608,6 +7615,24 @@ mod tests {
             effects::with_repeater_allowance(cost, note);
             assert_eq!(incomplete, expected, "{what}");
         }
+    }
+
+    /// Two blends in a group share the limit on the objects in their steps. Past it, the symbols are unknown.
+    #[test]
+    fn symbols_of_hidden_blend_keys_are_unknown_past_the_limit_on_step_objects() {
+        let blend = |id: u64, symbol: &str| {
+            let key = |id| {
+                let mut key = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+                key.visible = false;
+                Arc::new(key)
+            };
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+            Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: vec![key(id + 1), key(id + 2)], spec: Box::new(spec) }))
+        };
+        let group = Node::group(NodeId(1), vec![blend(10, "First"), blend(20, "Second")]);
+        let both = HashSet::from(["First", "Second"].map(String::from));
+        assert_eq!(drawn_symbols(&group, &Cell::new(2)), Some(both));
+        assert_eq!(drawn_symbols(&group, &Cell::new(1)), None);
     }
 
     /// A symbol instance is measured by its placed art, and a hidden member of a group is left out.
