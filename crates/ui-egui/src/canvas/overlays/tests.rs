@@ -522,8 +522,10 @@ fn the_blink_starts_over_for_a_move_between_offsets_at_one_place() {
     let caret = |at| [Overlay::TextCaret { a: Point::new(20.0, 80.0), b: Point::new(20.0, 100.0), dashed: false, at }];
     let (before, after) = (caret(3), caret(4));
     let mut frames = MarkFrames::new();
+    let shown = frames.show(&before, 1);
+    assert!(!shown.is_empty(), "the caret is on before the move");
     frames.turn_off(&before, 1);
-    assert!(!frames.show(&after, 1).is_empty(), "the move turns the caret on");
+    assert_eq!(frames.show(&after, 1), shown, "the move turns the caret on");
 }
 
 /// While the keys go to another window or to another control, or with motion off, the caret stays on and asks for no
