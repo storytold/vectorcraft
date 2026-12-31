@@ -55,6 +55,11 @@ coreldraw_cdr.ksy (https://github.com/kaitai-io/coreldraw_cdr.ksy, MIT License) 
 Wolfe (https://github.com/filestar/coreldraw_cdr.ksy, branch new_stuff, MIT License) describe. No part
 of either specification is copied into the crate; the license text is in crates/cdr/LICENSE-kaitai.txt.
 
+The material graph crates (crates/material-core, crates/material-nodes, crates/material-eval and
+crates/material) contain source files copied from https://github.com/storytold/materialcraft at
+commit 29729439b0f7a36e7d367449c1f80b66ed5268db, with changes. Copyright (c) 2026 ArtCraft Team and
+the MaterialCraft contributors, MIT OR Apache-2.0.
+
 Builds made with craft-fonts (the CRAFT_FONTS_DIR build option; all official releases) embed the
 fonts listed in https://github.com/storytold/craft-fonts/blob/main/ATTRIBUTION.md (BIZ UDPGothic,
 Shippori Mincho, BIZ UDMincho, Noto Sans CJK SC and Noto Sans Arabic in the current manifest;

@@ -1,0 +1,14 @@
+[package]
+name = "vectorcraft-material-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The material graph document: graphs, nodes, packages and their resources"
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-material-document = { workspace = true }
+serde = { workspace = true }

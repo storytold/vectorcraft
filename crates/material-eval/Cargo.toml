@@ -1,0 +1,19 @@
+[package]
+name = "vectorcraft-material-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Evaluates a material graph node by node on the CPU, with a cache and limits"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The names these crates have in MaterialCraft, which the sources are copied from (NOTICE).
+materialcraft-core = { package = "vectorcraft-material-core", path = "../material-core" }
+materialcraft-nodes = { package = "vectorcraft-material-nodes", path = "../material-nodes" }
+craft-texture = { workspace = true }
+half = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
