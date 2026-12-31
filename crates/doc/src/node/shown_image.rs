@@ -118,31 +118,33 @@ impl Node {
     /// Is this object an image that shows, or does it hold one at any depth? A clipping path around an
     /// image is compared by its box, so an image beside the path but inside its box counts. The art of
     /// symbols and placed documents counts as `doc` shows it, so a file that shows its saved preview is
-    /// an image. Art past the limits and a missing symbol count as one, inside a clipping path or not: the
-    /// 3D effects refuse them too. A missing symbol also counts in a group whose Pathfinder effect an
+    /// an image. Art past the limits, more objects than a 3D effect takes
+    /// ([`Node::passes_solid_members`]) and a missing symbol count as one, inside a clipping path or not:
+    /// the 3D effects refuse them too. A missing symbol also counts in a group whose Pathfinder effect an
     /// envelope with Distort Appearance runs first, and in such a compound shape, although that operation
     /// leaves the instance out. A file that is not read yet is left out, because an export can ask before
     /// it reads the files. Without `doc` all symbols and placed documents are left out.
     pub(crate) fn shows_image_in(&self, doc: Option<&Document>) -> ShownImage {
         let mut search = Search::default();
         let place = doc.map(|d| Place { host: d, symbols: d, file: None, xf: Affine::IDENTITY });
-        let shows = search.shows(self, place, None, 0);
+        // The search comes first: the count reads the art that it keeps in `looked`.
+        let shows = search.shows(self, place, None, 0) || self.passes_solid_members(doc);
         ShownImage { shows, looked: search.looked }
     }
 }
 
 /// Is `n` a compound shape with paint of its own, which a 3D effect builds from the area of its members?
 /// The members of one without paint count as those of a group.
-fn builds_area(n: &Node) -> bool {
+pub(super) fn builds_area(n: &Node) -> bool {
     n.is_compound_shape() && n.appearance.items.iter().any(paints)
 }
 
 /// Does `i` paint: is it visible, with a paint, and a stroke of a weight above 0?
-fn paints(i: &AppearanceItem) -> bool {
+pub(super) fn paints(i: &AppearanceItem) -> bool {
     i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
 }
 
-fn has_visible_effects(n: &Node) -> bool {
+pub(super) fn has_visible_effects(n: &Node) -> bool {
     n.appearance.effects.iter().any(|e| e.visible)
 }
 

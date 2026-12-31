@@ -923,8 +923,7 @@ pub(crate) fn union_bounds(shapes: &[Profile]) -> Option<Rect> {
     shapes.iter().filter_map(|s| s.path.bounds()).reduce(|a, c| a.union(c))
 }
 
-/// The most members a 3D effect on a group, or on an object whose art it resolves, builds solids from.
-pub const MAX_THREE_D_MEMBERS: usize = 4096;
+pub use vectorcraft_doc::MAX_THREE_D_MEMBERS;
 const MAX_MEMBERS: usize = MAX_THREE_D_MEMBERS;
 
 /// The most triangles the meshes of one 3D effect hold together (about 290 MB of corners and

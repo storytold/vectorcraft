@@ -3451,7 +3451,7 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
 #[test]
 fn the_objects_counted_before_an_envelope_is_evaluated_are_the_fewest_it_leaves() {
     let d = document();
-    let counted = |n: Node| source::fewest_objects(Some(&d), &[Arc::new(n)], 0, false).0;
+    let counted = |n: Node| vectorcraft_doc::fewest_solid_members(Some(&d), &[Arc::new(n)], 0, false).0;
     let fewest = |spec: &RepeatSpec| counted(repeat(spec.clone()));
     let smooth = || {
         let mut n = blend(30, 3);
