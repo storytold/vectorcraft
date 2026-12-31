@@ -1468,13 +1468,15 @@ pub(super) fn own_fonts_only() -> vectorcraft_text::LentCompositeFonts<'static> 
 
 /// Wait for the installed fonts when opening native document `d` settles something by them that
 /// laying its type out again would not: the text each frame of a thread holds, which fonts the file
-/// carries draw, and the note about composite fonts named like installed ones.
-pub(crate) fn wait_for_native_type_fonts(d: &Document) {
+/// carries draw, and the note about composite fonts named like installed ones. An error when the work
+/// around it is canceled while it waits.
+pub(crate) fn wait_for_native_type_fonts(d: &Document) -> Result<()> {
     let mut carried = false;
     vectorcraft_text::for_each_text(d, |t| carried |= t.file_fonts.is_some());
     if carried || !d.text_threads.is_empty() || !d.composite_fonts.is_empty() {
-        FontDb::global().wait_for_installed();
+        FontDb::global().wait_for_installed_or_cancel()?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

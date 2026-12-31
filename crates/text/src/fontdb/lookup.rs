@@ -504,11 +504,11 @@ impl FontDb {
 
     /// Load the installed files of `family` once (other versions of faces already loaded from
     /// elsewhere); a no-op on wasm, where no fonts are installed.
-    fn load_family_files(&self, family: &str) {
+    pub(super) fn load_family_files(&self, family: &str) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             // The family's files are not known yet: a later lookup loads them.
-            if self.answers_without_installed() {
+            if self.lacks_installed() {
                 return;
             }
             let key = family.to_ascii_lowercase();
@@ -916,6 +916,9 @@ impl FontDb {
             if !sys.enabled || sys.misses.contains(&c) {
                 return false;
             }
+        }
+        if self.lacks_installed() {
+            return false;
         }
         let scans = self.sys.lock().unwrap_or_else(|e| e.into_inner()).scans;
         let covered = |db: &FontDb| {

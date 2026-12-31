@@ -164,7 +164,7 @@ pub(super) struct Extras {
 /// Reads a native file: its JSON, then each image and profile after it into a buffer of its own.
 pub(super) fn read(file: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
     let (mut doc, info, mut warnings) = super::load::decode_native(file)?;
-    super::wait_for_native_type_fonts(&doc);
+    super::wait_for_native_type_fonts(&doc)?;
     warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
     let native = Native {
         pdf_compatible: info.pdf_compatible,
