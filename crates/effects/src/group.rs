@@ -3257,10 +3257,22 @@ fn operand_shapes(
 }
 
 /// What `op` leaves of `shapes`. The shape that Unite makes has the key of the front shape in it. Fails when
-/// Unite is refused by the path operations. The other operations leave nothing then.
+/// the path operations refuse `op`. A refused Divide leaves nothing instead ([`refused_divide`]). When the
+/// sweep cannot outline some of the pieces, the others stand and the effect is incomplete.
 fn combine_shapes(op: PathfinderOp, shapes: &[po::Shape], weaves: &[po::Weave], precision: f64) -> Result<Vec<po::Shape>, po::PathOpsError> {
-    let Some(front) = shapes.last().filter(|_| op == PathfinderOp::Unite) else {
+    if op == PathfinderOp::Divide {
         return Ok(po::pathfinder_woven(op, shapes, weaves, precision));
+    }
+    let Some(front) = shapes.last().filter(|_| op == PathfinderOp::Unite) else {
+        let pieces = po::try_pathfinder_woven(op, shapes, weaves, precision);
+        if matches!(pieces, Err(po::PathOpsError::Degenerate)) {
+            let found = po::pathfinder_woven(op, shapes, weaves, precision);
+            if !found.is_empty() {
+                crate::note_incomplete_effect();
+                return Ok(found);
+            }
+        }
+        return pieces;
     };
     let refs: Vec<(&PathData, FillRule)> = shapes.iter().map(|s| (&s.path, s.rule)).collect();
     let (united, used) = unite_usable(&refs, precision)?;
@@ -3548,7 +3560,7 @@ pub(crate) fn within_budget_anywhere(leaves: impl IntoIterator<Item = Node>, pie
 /// Evaluate the visible Pathfinder effects of `group` in order: the resulting child objects.
 /// `None` when the group has no Pathfinder effect. Past the budget ([`PATHFINDER_MAX_SEGMENTS`],
 /// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) for
-/// each effect), or when the path operations refuse to unite its shapes, it returns the children as
+/// each effect), or when the path operations refuse to combine its shapes, it returns the children as
 /// they are ([`leaves_members_apart`]), and a Trap effect with too many shapes near each
 /// other or too complex ones ([`crate::trap::try_traps`]) adds no traps; both fail an evaluation that requires whole
 /// effects ([`crate::try_whole_effects`]). The geometry effects that all the fills and strokes of a
@@ -3698,14 +3710,14 @@ impl Drop for Mixing {
 }
 
 /// The shapes that the visible Pathfinder effects of `group`, a group of plain paths, leave, or `None`
-/// past the budget of [`pathfinder_children`] or when the path operations refuse to unite its shapes.
+/// past the budget of [`pathfinder_children`] or when the path operations refuse to combine its shapes.
 pub(crate) fn combined_paths(group: &Node) -> Option<Vec<Arc<Node>>> {
     let _refused = RefusedScope::enter(None);
     pathfinder_pieces(None, group, None, None)
 }
 
 /// The shapes the visible Pathfinder effects of `group` leave ([`pathfinder_children`]). `None` past the
-/// budget or when the path operations refuse to unite the shapes. With `shared`, the symbol art is counted
+/// budget or when the path operations refuse to combine the shapes. With `shared`, the symbol art is counted
 /// there instead of afresh for each effect. A refused group is kept for [`refused_before`], which finds it
 /// when its members are drawn or take part in an operation around it.
 fn pathfinder_pieces(doc: Option<&Document>, group: &Node, hook: Option<OutlineHook>, shared: Option<&SymbolNodes>) -> Option<Vec<Arc<Node>>> {
