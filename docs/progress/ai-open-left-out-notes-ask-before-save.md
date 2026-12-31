@@ -7,6 +7,9 @@ When a `.ai` or EPS file opens with a warning that something was left out, a sav
 - images, shadings, patterns, 9-slice guides and older text that can't be read;
 - swatch names that were shortened, and links of gradient meshes and placed PDFs to swatches past a limit;
 - a PDF or picture in placed art that can't be read;
+- type that opens in black because its pattern can't be read, type used as a mask that doesn't clip because its characters can't be read, and type that changes its writing direction;
+- graphs that open as plain art or without some of their patterns, graphic styles that can't be read, and variables or their bindings that aren't all read;
+- images of more than 67 million pixels, which open at a lower resolution, and images whose spot inks aren't kept;
 - a `.ai` file that was read up to an error, that opens as its preview, or whose editing data is damaged or older than its artwork, as for EPS.
 
 A tab definition of older type with more than 1,024 stops now gives the warning about tab stops. This is VectorCraft's own rule.

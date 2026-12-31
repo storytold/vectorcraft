@@ -49,8 +49,8 @@ const PARTS_LEFT_OUT: [&str; 4] = [
 ];
 
 /// The other notes of the page's program, the text document, the symbols and the text frames that say
-/// something of the file is left out ([`is_loss`]).
-const READER_LOSSES: [&str; 10] = [
+/// something of the file is left out or opens changed ([`is_loss`]).
+const READER_LOSSES: [&str; 12] = [
     ai::SWATCH_NAMES_SHORTENED,
     crate::symbol_guides::UNREAD,
     super::build::CLIPPING_FRAME_UNPAINTED,
@@ -58,6 +58,8 @@ const READER_LOSSES: [&str; 10] = [
     crate::import::ate::KINSOKU_SETS_LEFT_OUT,
     crate::import::ate::MOJIKUMI_SETS_LEFT_OUT,
     crate::import::data::IMAGE_UNREAD,
+    crate::import::data::LOST_INKS,
+    crate::import::data::REDUCED,
     crate::import::data::TOO_LARGE,
     crate::import::shading::TOO_MANY_PATCHES,
     graphics::UNKNOWN_SHADINGS,
@@ -70,7 +72,8 @@ const READER_LOSSES: [&str; 10] = [
 /// read, graphic styles or parts of them, the look of type whose art style wasn't read, an effect that
 /// isn't read and has no drawing, glyphs of a font it carries that aren't drawn, characters in a CMap
 /// VectorCraft doesn't have, which can be other ones in the document, characters left out of the document,
-/// brushes left out or without some of their settings, the included bytes of placed files that come in as
+/// brushes left out or without some of their settings, the data of graphs that come in as plain art,
+/// variables, the spot inks or the full size of images, the included bytes of placed files that come in as
 /// links, or the page's type that no text object takes or may not take)?
 /// Writing the document over the file would lose it for good.
 pub fn is_loss(note: &str) -> bool {
@@ -1060,10 +1063,19 @@ mod tests {
     use super::*;
 
     /// What the notes of something left out for a limit, or for a part that isn't read, say.
-    const LEFT_OUT: [&str; 6] = ["left out", "cut short", "were shortened", "past VectorCraft's", "past the first", "past its limits"];
+    const LEFT_OUT: [&str; 8] = [
+        "left out",
+        "cut short",
+        "were shortened",
+        "past VectorCraft's",
+        "past the first",
+        "past its limits",
+        "couldn't be read",
+        "could not be read",
+    ];
 
     /// The texts of the reader's sources with one of [`LEFT_OUT`] that aren't notes of a loss, and why.
-    const NO_LOSS: [&str; 5] = [
+    const NO_LOSS: [&str; 7] = [
         // The document has that type as the outlines the page draws.
         crate::import::native::build::UNSEEN_TEXT,
         // A kind of art, which the note of the art left out names.
@@ -1072,7 +1084,10 @@ mod tests {
         "the space at the start of a paragraph's first line was left out",
         // What a PostScript error means. The note it is in says the file is read up to an error.
         "data the program reads is damaged or cut short, or the program asks for a position in a file that has none",
-        // The format of the opened file decides about this one: Save asks for EPS and `.ai`.
+        // Why a file opens as its preview or is read up to an error. The note it is in is one of the two below.
+        "1; its layers couldn't be read either (1)",
+        // The format of the opened file decides about these two: Save asks for EPS and `.ai`.
+        "this file's PostScript couldn't be read (1): 1",
         "the file was read up to an error (1): what follows it was left out",
     ];
 
@@ -1125,9 +1140,11 @@ mod tests {
             for entry in std::fs::read_dir(&folder).unwrap() {
                 let path = entry.unwrap().path();
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                // test-lint: allow reads-source the test checks the notes in the reader's sources
+                let source = name.ends_with(".rs") && !name.starts_with("tests");
                 if path.is_dir() {
                     folders.push(path);
-                } else if name.ends_with(".rs") && !name.starts_with("tests") {
+                } else if source {
                     notes.extend(notes_in(&std::fs::read_to_string(&path).unwrap()));
                 }
             }

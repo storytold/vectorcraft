@@ -267,23 +267,31 @@ pub(super) use types::{blend_mode, blend_name};
 #[path = "legacy_text.rs"]
 mod legacy_text;
 
-/// The notes of this reader that say something of the file is left out, besides those that
-/// [`crate::is_loss`] names on their own.
-pub(crate) const READ_LOSSES: [&str; 14] = [
+/// The notes of this reader that say something of the file is left out or opens changed, besides those
+/// that [`crate::is_loss`] names on their own.
+pub(crate) const READ_LOSSES: [&str; 22] = [
     art::IMAGE_CUT_SHORT,
     art::MESH_LINKS_LIMIT,
     assets::CUT,
     containers::GROUPED_TYPE_TAGS,
     containers::SYMBOL_FRAME_PATTERN,
+    document::BINDINGS_UNREAD,
     document::TYPED_TILES_LEFT_OUT,
+    document::VARIABLES_UNREAD,
     legacy_object::LEGACY_MASK_LEFT_OUT,
     legacy_object::LEGACY_TEXT_LEFT_OUT,
+    legacy_text::DIRECTION_CHANGE_LEFT_OUT,
     legacy_text::JAPANESE_LAYOUT_LEFT_OUT,
     legacy_text::LINE_BREAKING_LEFT_OUT,
     legacy_text::TYPE_PATH_PATTERN_LEFT_OUT,
+    legacy_text::TYPE_PATTERN_BLACK,
+    legacy_text::UNREAD_MASK_NOT_CLIPPED,
+    types::GRAPH_PATTERN_UNREAD,
+    types::GRAPH_PLAIN,
     types::IMAGE_TOO_LARGE,
     types::IMAGE_UNREAD,
     types::NON_NATIVE_ART_UNREAD,
+    types::STYLES_UNREAD,
 ];
 
 #[cfg(test)]

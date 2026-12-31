@@ -68,7 +68,7 @@ const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
 /// A pattern on the frame or path of type that isn't read: that fill or stroke is left out.
 pub(super) const TYPE_PATH_PATTERN_LEFT_OUT: &str = "pattern fills on the frame or path of type were left out";
 /// Characters are filled or stroked with a pattern that isn't read: that fill or stroke is black.
-const TYPE_PATTERN_BLACK: &str = "type painted with a pattern that couldn't be read opens in black";
+pub(super) const TYPE_PATTERN_BLACK: &str = "type painted with a pattern that couldn't be read opens in black";
 /// Most values read before one operator in a re-encoding section.
 const MAX_ENCODING_VALUES: usize = 1024;
 /// Most text paths read in one text object (its linked areas); the frames of others are left out,
@@ -120,7 +120,8 @@ const MAX_STYLES: usize = MAX_CHARS * 64;
 const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links of type past VectorCraft's limits were left out";
 /// The warning when `Tv` changes inside a text object and a horizontal block of it doesn't open as
 /// Tate-chu-yoko: the object keeps the direction of its first character.
-const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
+pub(super) const DIRECTION_CHANGE_LEFT_OUT: &str =
+    "type that changes writing direction inside a text object opens in the direction of its first character";
 
 /// The notes for text that a definition keeps with reduced attributes or without its last characters.
 pub(super) const DEFINITION_TEXT_NOTES: [&str; 4] = [FONT_NAMES_CUT, TABS_LEFT_OUT, STYLES_LEFT_OUT, TYPE_CUT];
@@ -1893,9 +1894,6 @@ impl Reader<'_> {
             })
             .collect();
         let areas_left_out = t.kind == 1 && (t.past_limit || all_areas > placed.len());
-        if areas_left_out {
-            self.warn(LINKED_AREAS_LEFT_OUT);
-        }
         let (vertical, direction_left_out) = settle_direction(&mut t.runs, &t.directions, &mut self.type_state.totals);
         // Horizontal type set before the file's first `TV` has no mark for upright Roman characters.
         if !vertical && !t.rotation_set {
@@ -1903,13 +1901,12 @@ impl Reader<'_> {
                 run.style.standard_vertical_roman = false;
             }
         }
-        if direction_left_out {
-            self.warn(DIRECTION_CHANGE_LEFT_OUT);
-        }
         if shows {
             let line_breaking = self.type_state.line_breaking
                 && t.runs.iter().any(|run| (t.clips || run_paints(run)) && run.text.chars().any(vectorcraft_text::is_east_asian_character));
             let notes = [
+                (areas_left_out, LINKED_AREAS_LEFT_OUT),
+                (direction_left_out, DIRECTION_CHANGE_LEFT_OUT),
                 (line_breaking, LINE_BREAKING_LEFT_OUT),
                 (t.japanese_layout, JAPANESE_LAYOUT_LEFT_OUT),
                 (t.transparency_changes, TRANSPARENCY_CHANGE_LEFT_OUT),
@@ -1974,8 +1971,8 @@ impl Reader<'_> {
             nodes.push((node, unread));
         }
         let notes = [(t.tabs_left_out, TABS_LEFT_OUT), (t.styles_left_out, STYLES_LEFT_OUT), (t.uses_cut_font_name, FONT_NAMES_CUT)];
-        for (_, note) in notes.into_iter().filter(|(applies, _)| *applies) {
-            self.warn(note);
+        for (_, note) in notes.into_iter().filter(|(applies, _)| *applies && shows) {
+            self.warn_once_shown(note);
         }
         let frames: Vec<NodeId> = nodes.iter().map(|(n, _)| n.id).collect();
         self.no_linked_type_in_tile(frames.len() > 1 || areas_left_out);

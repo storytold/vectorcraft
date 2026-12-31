@@ -136,10 +136,10 @@ pub(crate) const TOO_LARGE: &str = "images too large to read were left out";
 /// The warning for an image whose pixels make no picture.
 pub(crate) const IMAGE_UNREAD: &str = "an image that couldn't be read was left out";
 /// Why an image is at a lower resolution than the file's.
-const REDUCED: &str = "images of more than 67 million pixels were read at a lower resolution";
+pub(crate) const REDUCED: &str = "images of more than 67 million pixels were read at a lower resolution";
 
 /// Why an image in several inks has none of its spot inks.
-const LOST_INKS: &str = "images that mix spot inks came in as RGB where their inks couldn't be kept as plates";
+pub(crate) const LOST_INKS: &str = "images that mix spot inks came in as RGB where their inks couldn't be kept as plates";
 
 /// Most distinct colours an image converts through a tint transform.
 const MAX_TINTS: usize = 1 << 16;

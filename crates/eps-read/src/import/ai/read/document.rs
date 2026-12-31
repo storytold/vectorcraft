@@ -1588,6 +1588,11 @@ pub fn bindings_note(skipped: usize) -> Option<String> {
     })
 }
 
+/// What the note of [`bindings_note`] starts with.
+pub(super) const BINDINGS_UNREAD: &str = "the file's variable bindings weren't all read";
+/// What both notes of [`VariableRead::note`] start with.
+pub(super) const VARIABLES_UNREAD: &str = "the file's variable library";
+
 impl VariableRead {
     /// The import's note about what of the library wasn't read: nothing when all of it was.
     pub fn note(&self) -> Option<String> {

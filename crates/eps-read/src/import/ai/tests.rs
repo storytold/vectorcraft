@@ -9990,6 +9990,17 @@ fn mixed_directions(attrs: &str, text: &str, warns: bool) -> (vectorcraft_doc::T
     (t, runs)
 }
 
+/// Saving over a file asks first when type of it opens in one writing direction, and not for a copy of the type on
+/// `%_` lines, which the document doesn't show.
+#[test]
+fn a_changed_writing_direction_is_a_loss_only_for_type_that_shows() {
+    let art = point_type("1 Tv\n(A) Tx\n0 Tv\n(12) Tx\n1 Tv\n(B) Tx\n0 Tv", "nine char");
+    let shown = legacy_read(&art).warnings;
+    assert_eq!(shown, [DIRECTION_CHANGE_LEFT_OUT]);
+    assert!(crate::is_loss(&shown[0]));
+    assert_eq!(legacy_read(&on_hidden_lines(&art)).warnings, Vec::<String>::new());
+}
+
 /// A text object whose writing direction (`Tv`, §15.3.4) changes opens vertical, with its short
 /// horizontal blocks set across the column as a Kumi block (`Ty`) is.
 #[test]
@@ -10572,6 +10583,7 @@ fn legacy_tab_definitions_skipped_capped_and_left_open() {
     let over = format!("36 1100 Xb\n{many}XB");
     for (art, warned) in [
         (point_type(&over, "C"), true),
+        (on_hidden_lines(&point_type(&over, "C")), false),
         (format!("{}{}", point_type(&over, ""), point_type("", "C")), true),
         (point_type(&format!("{over}\n36 1 Xb\n0 0 1 72 Xe\nXB"), "C"), false),
         (point_type(&format!("36 1024 Xb\n{full}XB"), "C"), false),
@@ -21291,7 +21303,9 @@ fn a_list_with_no_style_that_is_read_names_its_styles() {
     let library = graphic_styles(stream(&body).as_bytes(), false, &[], ColorMode::Rgb, None, true, &mut Names::default());
     assert_eq!(library.warning.as_deref(), Some(read::STYLES_UNREAD));
     let file = read_ok(&format!("{body}{}", layer("")));
-    let named: Vec<&String> = file.warnings.iter().filter(|n| crate::is_loss(n)).collect();
+    let (unread, named): (Vec<&String>, Vec<&String>) =
+        file.warnings.iter().filter(|n| crate::is_loss(n)).partition(|n| n.as_str() == read::STYLES_UNREAD);
+    assert_eq!(unread, [read::STYLES_UNREAD]);
     assert_eq!(named, library.notes.iter().collect::<Vec<_>>());
     assert!(matches!(named.as_slice(), [note] if note.ends_with(": `Lost`, `Gone`")), "{named:?}");
 }
