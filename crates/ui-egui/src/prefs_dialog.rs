@@ -3,11 +3,15 @@
 //! `ui.dialog.set` any of them) and OK applies the rows changed in it through `prefs.set`. Also: persistence of engine prefs inside
 //! `UiState` and the per-frame application of the UI-side preferences ([`runtime`]).
 
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
 // PLAN: assumed import paths of the framework items below through the `craft_ui` facade (it re-exports the dialog
 // host, the standard prompt, the colour picker dialog, `Bind`, `SaveKey` and the preferences pattern).
 use craft::automation::{dialogs, protocol::Params};
 use craft::color_ui::ui::ColorPickerDialog;
 use craft::host::{PickRequest, Picked};
+use craft::keymap::CommandRef;
 use craft::ui::contract::Bind;
 use craft::ui::dialog::{DialogHost, DialogId, PromptChoice, StandardPrompt};
 use craft::ui::patterns::preferences::{PreferencesDraft as _, PreferencesState, PreferencesWindow, SettingsDraft};
@@ -72,19 +76,54 @@ pub(crate) fn page_search_words(app: &VectorcraftApp, lang: crate::i18n::Lang, e
     })
 }
 
-/// Every setting the pages show in `app`, page by page: the page's English name, then the setting's name in English and
-/// in `lang`.
-pub(crate) fn setting_names(app: &VectorcraftApp, lang: crate::i18n::Lang) -> impl Iterator<Item = (&'static str, String, String)> {
+/// A setting on a page of the window.
+pub(crate) struct SettingName {
+    /// The page's English name.
+    pub(crate) page: &'static str,
+    /// The key of its row; `None` for one of the buttons that share a row, and for a setting that a page of the
+    /// framework or of the language packs draws.
+    pub(crate) key: Option<&'static str>,
+    pub(crate) english: String,
+    /// Its name in the language asked for.
+    pub(crate) shown: String,
+}
+
+/// Every setting the pages show in `app`, page by page, with its name in English and in `lang`.
+pub(crate) fn setting_names(app: &VectorcraftApp, lang: crate::i18n::Lang) -> impl Iterator<Item = SettingName> {
     let placed = placement::PREF_PLACEMENT.iter().flat_map(move |page| {
-        page.keys()
-            .flat_map(move |key| model::row_names(app, lang, key))
-            .map(move |(english, shown)| (page.id, english.to_string(), shown.to_string()))
+        page.keys().flat_map(move |key| {
+            let names = model::row_names(app, lang, key);
+            let key = (names.len() == 1).then_some(key);
+            names.into_iter().map(move |(english, shown)| SettingName { page: page.id, key, english: english.to_string(), shown: shown.to_string() })
+        })
     });
     let packs = crate::language_packs::setting_names().iter().map(move |english| {
         let shown = crate::i18n::tr(lang, english);
-        (crate::language_packs::PAGE, english.to_string(), shown.to_string())
+        SettingName { page: crate::language_packs::PAGE, key: None, english: english.to_string(), shown: shown.to_string() }
     });
-    placed.chain(packs).chain(agent_names(app, lang))
+    let agents = agent_names(app, lang).into_iter().map(|(page, english, shown)| SettingName { page, key: None, english, shown });
+    placed.chain(packs).chain(agents)
+}
+
+/// The command of the command search result for the row `key` of the window: a check box that [`flips`] is turned on or
+/// off, and any other row opens the window at it.
+pub(crate) fn setting_command(key: &str) -> CommandRef {
+    if flips(key) {
+        return CommandRef::with_params(crate::shortcuts::switches::TOGGLE, json!({ "key": key }));
+    }
+    CommandRef::with_params("edit.preferences", json!({ moved::SETTING: key }))
+}
+
+/// Whether a pick of the setting `key` in the command search turns it on or off: an on/off preference that has an
+/// effect in the app on this platform and is not one of [`model::OPENS_AT_ROW`].
+fn flips(key: &str) -> bool {
+    static KEYS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    KEYS.get_or_init(|| switches().map(|(spec, ..)| spec.key).filter(|key| !model::OPENS_AT_ROW.contains(key)).collect()).contains(key)
+}
+
+/// The name of the row of the on/off preference `key` in English and in `lang`; `None` where the window hides the row.
+pub(crate) fn switch_name(app: &VectorcraftApp, lang: crate::i18n::Lang, key: &str) -> Option<(&'static str, &'static str)> {
+    model::row_names(app, lang, spec(key)?.key).into_iter().next()
 }
 
 /// The settings of the AI Integrations page as it shows them now ([`launcher_decides`]), for [`setting_names`]: the
@@ -527,12 +566,28 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
 /// Opens the window on the page of the setting `key` and picks the setting there as a search result is picked.
 /// A window that is open keeps its edits. The key must name a setting visible in this window.
 pub(crate) fn open_at(app: &mut VectorcraftApp, key: &str) -> Result<(), String> {
+    locate(app, key, PreferencesState::pick_result)
+}
+
+/// Runs `edit.preferences`: opens the window on the page `category`, or at the row `setting`, as [`open_at`] does, with
+/// the keyboard focus on its control.
+pub(crate) fn open_command(app: &mut VectorcraftApp, category: Option<&str>, setting: Option<&str>) -> Result<Value, String> {
+    match (category, setting) {
+        (Some(_), Some(_)) => return Err("give `category` or `setting`, not both".into()),
+        (None, Some(key)) => locate(app, key, PreferencesState::focus_result)?,
+        (category, None) => open(app, category),
+    }
+    Ok(Value::Null)
+}
+
+/// Opens the window and has `pick` show the row `key` on its page.
+fn locate(app: &mut VectorcraftApp, key: &str, pick: fn(&mut PreferencesState, &str, &str)) -> Result<(), String> {
     let (page, _) = placement::place(key).filter(|_| model::shown_here(app, key)).ok_or_else(|| format!("Preferences has no setting {key}"))?;
     if app.prefs.is_none() {
         open(app, Some(page.id));
     }
     if let Some(w) = app.prefs.as_deref_mut() {
-        w.state.pick_result(page.id, key);
+        pick(&mut w.state, page.id, key);
     }
     Ok(())
 }

@@ -19,7 +19,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showToolCards", "Shows a card with what a toolbar tool does and what its keys do instead of its tip; it needs Show Tool Tips."),
     (
         "searchFindsSettings",
-        "Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it.",
+        "Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it, or turns a Preferences check box on or off.",
     ),
     ("showExternalScriptWarning", "Shows a warning before a script you choose runs."),
     (

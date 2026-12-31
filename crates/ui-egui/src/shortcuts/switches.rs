@@ -211,13 +211,24 @@ fn say_state(app: &VectorcraftApp, label: &str, on: bool) {
     }
 }
 
+/// The preference that `command` turns on or off ([`TOGGLE`]).
+pub(crate) fn toggled(command: &CommandRef) -> Option<&str> {
+    (command.id == TOGGLE).then(|| command.params.get("key")?.as_str()).flatten()
+}
+
 /// Whether the on/off preference `key` is on.
 fn preference(app: &VectorcraftApp, key: &str) -> Option<bool> {
-    // Every session of the process draws with one value of this setting.
-    if key == "trimInnerStrokeLobes" {
-        return Some(vectorcraft_render::effects::stroke::trims_inner_lobes_globally());
+    preferences(app)(key)
+}
+
+/// Whether each on/off preference is on now, by its key. The preferences are read once.
+pub(crate) fn preferences(app: &VectorcraftApp) -> impl Fn(&str) -> Option<bool> + use<> {
+    let values = app.session.prefs.to_json();
+    move |key| match key {
+        // Every session of the process draws with one value of this setting.
+        "trimInnerStrokeLobes" => Some(vectorcraft_render::effects::stroke::trims_inner_lobes_globally()),
+        _ => values.get(key).and_then(Value::as_bool),
     }
-    app.session.prefs.to_json().get(key).and_then(Value::as_bool)
 }
 
 // ---------- held keys ----------

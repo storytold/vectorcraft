@@ -227,7 +227,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} shows the Home screen (new file presets, Open) over the open documents, and choosing a document tab returns to it. While Home covers the active document, menus, shortcuts, and the command palette disable commands that require the document to be visible. File and Window commands remain available, and an edit to the covered document (from a File command, a panel, a script, a placed file, or an automation call) closes the Home screen",
     ),
-    ("edit.preferences", "Preferences…", "Cmd+K", "{category?} open Preferences (engine: prefs.get / prefs.set / prefs.list)"),
+    (
+        "edit.preferences",
+        "Preferences…",
+        "Cmd+K",
+        "{category?, setting?} open Preferences, on the page `category` or at the row of the preference key `setting`, whose control takes the focus unless it is dimmed (engine: prefs.get / prefs.set / prefs.list)",
+    ),
     (
         "prefs.agents",
         "AI Integrations",

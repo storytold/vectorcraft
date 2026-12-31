@@ -20910,7 +20910,12 @@ the tool does and the keys its hint-bar text lists, for the tools that have a de
 modifier key, scroll or pinch puts the card away),
 `searchFindsSettings` (off by default: Help › Search Commands… also lists settings of the Preferences pages,
 main panels, dialogs and effect dialogs, each as "Setting, in Window", and choosing one runs the command that opens its window; a search
-lists each window or Preferences page once, as the window itself or as the setting that matches best),
+lists each panel or dialog once, as the window itself or as the setting that matches best. A check box of Preferences shows
+"On" or "Off" after its name, and choosing it runs `ui.preferences.toggle {key}`. Any other Preferences setting runs
+`edit.preferences {setting}`, and so do the check boxes that another setting can dim, those that apply at the next start,
+Enable Touch Workspace, and the check boxes that are not on/off preferences: Smart Guides, Snap to Grid, Enable Contextual
+Task Bar and Automatic Render Threads. The buttons of Preferences File and the settings of AI Integrations and Language
+Packs run `edit.preferences {category}`),
 `anchorSize` (1–7), `highlightNearestScissorsCut` (off by default: while hovering with the Scissors tool, the
 nearest point a click could cut is highlighted even while the pointer is not on it),
 `hideAnchorsWithSelectionAndShapeTools` (on by default: with the Selection, Rectangle, Rounded Rectangle, Ellipse,
@@ -21884,7 +21889,10 @@ OK or Apply leaves Render Threads as it was, including any count set by a comman
 already changed the row in the dialog, for example with Reset Section. The box is not a dialog field of its own:
 `ui.dialog.set` sets `renderThreads` to -1 or a count.
 The web version always renders without worker threads, whatever `renderThreads` holds.
-`edit.preferences {category?}` opens the Preferences dialog (`preferences`) with its search field focused. Its
+`edit.preferences {category?, setting?}` opens the Preferences dialog (`preferences`) with its search field focused. With
+`setting`, the key of a preference that has a row in the dialog, it opens the page of that row, scrolls to it and focuses
+its control instead; a dimmed row is shown and takes no focus. A dialog that is already open keeps its edits. A key
+without a row is an error, and so is `setting` together with `category`. The dialog's
 `__search` field (`ui.dialog.set`) holds the search text. The category list shows pages whose title or keywords match
 or that have a matching visible row. A row matches on its label, keywords, key, help text, or tooltip. A row's keywords
 include its English label, key, section title in the interface language and in English, and other search terms. A listed

@@ -445,6 +445,9 @@ pub struct CanvasCache {
     /// The revision of the menus' states that `palette` has the panels' options from; none while the palette is closed,
     /// so each opening reads the options again.
     pub(crate) palette_options: Option<craft::tracked::Revision>,
+    /// The preferences that `palette` has the states of its Preferences check boxes from; none while the palette is
+    /// closed or lists no settings.
+    pub(crate) palette_prefs: Option<Box<vectorcraft_engine::Prefs>>,
 }
 
 #[derive(Default)]

@@ -359,6 +359,53 @@ fn opening_at_a_setting_scrolls_to_its_row() {
     assert!(panel.in_view(label), "the row is in view");
 }
 
+/// `edit.preferences` with a setting shows its page with the keyboard focus on its control, which the search field has
+/// otherwise.
+#[test]
+fn the_command_opens_at_a_setting_with_the_focus_on_its_control() {
+    use craft::ui::contract::Role;
+    let mut panel = crate::tests::panel_harness::Panel::showing(app(), show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    panel.app().run("edit.preferences", json!({"setting": "keyboardIncrement"})).unwrap();
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert_eq!(page(&panel.app()), Some("General"));
+    assert!(panel.focused_role("Keyboard Increment", Role::SPIN_BUTTON));
+}
+
+#[test]
+fn the_command_refuses_a_setting_it_cannot_show() {
+    let mut a = app();
+    for params in
+        [json!({"setting": "nothing"}), json!({"setting": "hostSaveInPlace"}), json!({"setting": "keyboardIncrement", "category": "General"})]
+    {
+        assert!(a.run("edit.preferences", params.clone()).is_err(), "{params}");
+        assert!(!is_open(&a), "{params}");
+    }
+}
+
+/// A pick in the command search turns on or off only check boxes that no other setting dims and that act at once. With
+/// every check box off and no unit in picas, each check box that is dimmed, or whose help says that it applies at the
+/// next start, is one that opens its page instead.
+#[test]
+fn a_check_box_that_may_not_act_does_not_flip_from_the_search() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let off: Vec<(String, Value)> = switches().map(|(spec, ..)| (spec.key.to_string(), json!(false))).collect();
+    set_fields(&mut a, &off).unwrap();
+    let next_start = model::applies_at_start();
+    let mut waits = |key: &str| row_state(&mut a, key).is_some_and(|(enabled, help)| !enabled || help.is_some_and(|help| help.contains(&next_start)));
+    let waiting: Vec<&str> = switches().map(|(spec, ..)| spec.key).filter(|key| waits(key)).collect();
+    for key in ["showToolCards", "invertTextSelection", "lowLatencyDrawing"] {
+        assert!(waiting.contains(&key), "{key}: {waiting:?}");
+    }
+    let flipped: Vec<&&str> = waiting.iter().filter(|key| flips(key)).collect();
+    assert!(flipped.is_empty(), "{flipped:?}");
+    assert!(flips("showToolTips") && !flips("touchWorkspace") && !flips("keyboardIncrement"));
+}
+
 /// Each number row shows the decimals its setting needs, with its own step and unit. A value saved with more decimals
 /// than its field shows is kept exactly when the field takes and loses the keyboard focus and Apply runs. A value out
 /// of range from `ui.dialog.set`, `prefs.set` or `prefs.import` changes nothing, with another edit pending too.
