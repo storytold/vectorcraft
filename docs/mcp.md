@@ -32127,6 +32127,9 @@ It scales with the envelope, counts with and without `distortAppearance`, and st
 edited later. On leaving Edit Contents, the margins hold how far strokes reach past that box. A `.ai` has no
 place for the difference, so such an envelope is saved there as its art.
 
+An envelope also keeps its box when an image in it is traced, when the view of the tracing changes and when the tracing is
+released: `imageTrace.make`, `imageTrace.makeAndExpand`, `imageTrace.setView` and `imageTrace.release`.
+
 With `keepStrokeWeight`, which needs `distortAppearance` and goes off with it, the strokes of paths in an envelope
 paint along the distorted paths at their own weight, as those of type do, and geometry effects still bend. An envelope
 opened from a `.ai` that draws its strokes so has it on. `object.envelope.options` sets it, and `object.envelope.info`
