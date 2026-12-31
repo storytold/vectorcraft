@@ -22,6 +22,12 @@ fn pattern(mark: u8) -> Vec<u8> {
     encoded(image::DynamicImage::ImageRgb8(img), image::ImageFormat::Png)
 }
 
+/// The PNG `file` with an alpha channel: its rows take enough bytes for the last saved place to be in its lower half.
+fn with_alpha(file: &[u8]) -> Vec<u8> {
+    let img = image::load_from_memory(file).unwrap().to_rgba8();
+    encoded(image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png)
+}
+
 /// A document of the image `file`, a point for each of its pixels.
 fn document(file: Vec<u8>) -> Document {
     document_of(file, (SIDE, SIDE))
@@ -1072,7 +1078,7 @@ fn a_later_read_of_tiles_starts_below_the_top_of_the_file() {
         let tiles = || paint::decode_tiles(file, &[(0, tile)], &[], None).expect("read");
         rows_read(|| with_allowance(ALLOWANCE, || paint::with_decode_room(room, tiles)))
     };
-    let file = Arc::new(pattern(41));
+    let file = Arc::new(with_alpha(&pattern(41)));
     let (all, _) = read(&file, tight, (0, 1));
     assert_eq!(all, u64::from(SIDE));
     let (again, from_top) = read(&file, roomy, (1, 1));
@@ -1083,7 +1089,7 @@ fn a_later_read_of_tiles_starts_below_the_top_of_the_file() {
     // Tiles above every place are read from the top.
     let (top, _) = read(&file, roomy, (0, 0));
     assert_eq!(top, u64::from(images::TILE));
-    assert_eq!(read(&Arc::new(pattern(41)), roomy, (1, 1)).0, all, "another buffer");
+    assert_eq!(read(&Arc::new(with_alpha(&pattern(41))), roomy, (1, 1)).0, all, "another buffer");
 }
 
 /// Tiles below rows that can't be read, or that a cancel stops the read at, aren't made.
@@ -1108,7 +1114,7 @@ fn tiles_below_rows_that_are_not_read_are_not_made() {
 fn a_bilevel_scan_keeps_places_for_the_tiles() {
     let rows_after = |room, mark| {
         let img = image::RgbImage::from_fn(SIDE, SIDE, |x, y| image::Rgb([if is_black(x, y, mark) { 0 } else { 255 }; 3]));
-        let file = Arc::new(encoded(image::DynamicImage::ImageRgb8(img), image::ImageFormat::Png));
+        let file = Arc::new(with_alpha(&encoded(image::DynamicImage::ImageRgb8(img), image::ImageFormat::Png)));
         let scan = || paint::rows_bilevel(&file, &[], paint::Stencil::Opaque, None);
         assert_eq!(with_allowance(ALLOWANCE, || paint::with_decode_room(room, scan)), Some(true));
         let tiles = || paint::decode_tiles(&file, &[(0, (1, 1))], &[], None).expect("read");
@@ -1205,7 +1211,7 @@ fn tiles_with_rows_between_them_are_read_together() {
 /// charged for the rows below them. A read without room for the places keeps none.
 #[test]
 fn a_later_read_of_a_stack_starts_below_the_top_of_its_files() {
-    let files = [42, 43].map(|mark| paint::StackFile { bytes: Arc::new(pattern(mark)), recolor: Vec::new() });
+    let files = [42, 43].map(|mark| paint::StackFile { bytes: Arc::new(with_alpha(&pattern(mark))), recolor: Vec::new() });
     let tint = |rgb| images::Tint { rgb, conversion: None, direct: false, plates: None, paper: None };
     let tints = [tint([255, 0, 0]), tint([0, 0, 255])];
     let read = |room| {

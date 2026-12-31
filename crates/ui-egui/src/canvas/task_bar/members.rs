@@ -59,12 +59,9 @@ impl Shown {
         let (fill, stroke, fill_mixed, stroke_mixed) = paints;
         let mixed = (fill_mixed, stroke_mixed);
         let palettes = app.session.prefs.task_bar_paint_popover;
-        // The Lock button is on while Object › Lock › Selection is. Its tip names the key that command has on this
-        // platform, as the menus write it.
-        let name = match crate::menus::shortcut_of(app, "object.lock") {
-            Some(chord) => format!("{} ({})", tl!("Lock"), chord.display(crate::keymap::platform())),
-            None => tl!("Lock").to_string(),
-        };
+        // The Lock button is on while Object › Lock › Selection is. Its tip names every key that command has on
+        // this platform, as the menus write one.
+        let name = crate::keymap::with_keys(tl!("Lock"), &crate::menus::all_shortcuts_of(app, "object.lock"));
         let lock = (name, crate::menus::enabled(app, "object.lock"));
         let join = offer.actions.iter().any(|(_, _, cmd, _)| *cmd == "path.join") && crate::menus::enabled(app, "path.join");
         let type_shown = if offer.fonts { type_shown(app, ctx) } else { None };
