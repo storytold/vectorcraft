@@ -93,7 +93,7 @@ fn the_setup_follows_the_saved_folders() {
     use crate::agents::Agents;
     use craft::automation::agents::{AgentSettings, AgentSwitch};
     let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
+    let base = vectorcraft_engine::cmd::findfiles::real_path(dir.path()).unwrap();
     let folder = |name: &str| {
         let folder = base.join(name);
         std::fs::create_dir(&folder).unwrap();
@@ -123,6 +123,22 @@ fn the_setup_follows_the_saved_folders() {
     let in_flatpak = || setup("/app/bin/vectorcraft", &[("FLATPAK_ID", "ai.storyteller.vectorcraft")]).unwrap();
     let mut agents = agents.with_setup(Ok(in_flatpak()));
     assert_eq!(agents.setup(), in_flatpak().with_folders(Path::new(&settings.read_root), Path::new(&settings.write_root)));
+}
+
+#[test]
+fn the_flatpak_setup_leaves_default_folder_creation_to_the_tool() {
+    use crate::agents::Agents;
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    let dir = tempfile::tempdir().unwrap();
+    let default = dir.path().join("agent-files");
+    let flatpak = || setup("/app/bin/vectorcraft", &[("FLATPAK_ID", "ai.storyteller.vectorcraft")]).unwrap();
+    let mut agents =
+        Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), AgentSettings::default(), Box::new(|_, _| Ok(())))
+            .with_default_folder(Some(default.clone()))
+            .with_connect_agents(true)
+            .with_setup(Ok(flatpak()));
+    assert_eq!(agents.setup(), flatpak().with_folders(&default, &default));
+    assert!(!default.exists());
 }
 
 /// A program inherits the variables of the Flatpak or AppImage that started it, such as a terminal's.
@@ -182,7 +198,7 @@ fn an_app_on_its_disk_image_has_no_command() {
 fn links_lead_to_the_install() {
     let dir = tempfile::tempdir().unwrap();
     // The temporary folder can itself be behind a link (macOS).
-    let base = dir.path().canonicalize().unwrap();
+    let base = vectorcraft_engine::cmd::findfiles::real_path(dir.path()).unwrap();
     let install = base.join("install");
     std::fs::create_dir(&install).unwrap();
     let (exe, cli) = (install.join("vectorcraft"), install.join("vectorcraft-cli"));

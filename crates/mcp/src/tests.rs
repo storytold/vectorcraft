@@ -1319,6 +1319,57 @@ fn remote_does_not_replay_when_edit_reply_is_lost() {
 }
 
 #[test]
+fn remote_checks_the_replacement_apps_folders_before_sending_a_call() {
+    use vectorcraft_engine::file_access::AutomationRoots;
+
+    let dir = TempFolder::new("remote-reconnect-folders");
+    let (given, other) = (dir.file("given"), dir.file("other"));
+    std::fs::create_dir(&given).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let roots = AutomationRoots::new(&[&given], &[&given]).unwrap().unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (remote, first) = signed_in(&listener);
+    let answer_folders = |reader: &mut BufReader<&std::net::TcpStream>, mut out: &std::net::TcpStream, folder: &std::path::Path| {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let question: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(question["method"], "agent.folders");
+        let folder = folder.to_string_lossy();
+        let result = json!({"read_folder": folder, "write_folder": folder});
+        writeln!(out, "{}", json!({"id": question["id"], "ok": true, "result": result})).unwrap();
+    };
+    let app = std::thread::spawn(move || answer_folders(&mut BufReader::new(&first), &first, &given));
+    let mut remote = remote.within(roots).unwrap();
+    app.join().unwrap();
+    wait_until_unusable(&remote);
+
+    listener.set_nonblocking(true).unwrap();
+    let app = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + WAIT;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::yield_now(),
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, &stream);
+        answer_folders(&mut reader, &stream, &other);
+        let mut line = String::new();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0, "the replacement app received {line}");
+    });
+    let pending = remote.call("document.inspect", json!({}));
+    drop(remote);
+    app.join().unwrap();
+    let error = pending.unwrap_err();
+    assert!(error.contains("uses other folders") && error.contains("`document.inspect`: nothing was sent"), "{error}");
+}
+
+#[test]
 fn remote_file_tools_send_absolute_paths() {
     let (addr, h) = fake_app();
     let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));

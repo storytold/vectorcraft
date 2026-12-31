@@ -1,11 +1,16 @@
 //! The words of a command line that a person copies into a terminal: their quoting, and the option that opens a folder
 //! to a Flatpak.
 
-/// The option of `flatpak run` that lets the program it starts open and save files in `folder`, which is made when it
-/// isn't there: a Flatpak sees only the folders it is granted. `None` for a folder under `/run`, where Flatpak puts the
-/// folders a person chose in a file dialog: every run of the app sees those, and the option doesn't take them.
+/// The option of `flatpak run` that lets the program open and save files in `folder` and creates it if needed.
+/// Document portal folders are already available to the app, so they need no option.
 pub fn flatpak_folder(folder: &str) -> Option<String> {
-    let shared = std::path::Path::new(folder).starts_with("/run");
+    let path = std::path::Path::new(folder);
+    let shared = path.starts_with("/run/flatpak/doc")
+        || path.strip_prefix("/run/user").is_ok_and(|rest| {
+            let mut parts = rest.iter();
+            parts.next().and_then(|uid| uid.to_str()).is_some_and(|uid| uid.bytes().all(|b| b.is_ascii_digit()))
+                && parts.next().is_some_and(|part| part == "doc")
+        });
     (!shared).then(|| format!("--filesystem={}:create", folder.replace('\\', r"\\").replace(':', r"\:")))
 }
 
@@ -44,5 +49,19 @@ impl Shell {
             }
             Self::Windows => format!("\"{word}\""),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flatpak_grants_folders_outside_the_document_portal() {
+        assert_eq!(flatpak_folder("/run/media/user/drive").as_deref(), Some("--filesystem=/run/media/user/drive:create"));
+        assert_eq!(flatpak_folder("/run/user/1000/doc/abcd/out"), None);
+        assert_eq!(flatpak_folder("/run/flatpak/doc/abcd/out"), None);
+        assert_eq!(flatpak_folder("/run/user/1000/documents").as_deref(), Some("--filesystem=/run/user/1000/documents:create"));
+        assert_eq!(flatpak_folder(r"/work/a\b:c").as_deref(), Some(r"--filesystem=/work/a\\b\:c:create"));
     }
 }

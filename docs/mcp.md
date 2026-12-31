@@ -68,7 +68,8 @@ error that asks to open VectorCraft. `--when-closed
 launch|headless|error` overrides the choice for one server. A session that went headless stays headless, so
 documents don't move under the agent. While agents may not use VectorCraft, plain `mcp` runs headless.
 A session without a window opens and saves files only in the folders on the command line, also when the window was
-closed, or the person stopped letting agents in, after `mcp` started.
+closed, or the person stopped letting agents in, after `mcp` started. It has no stores for the user's fonts, PDF presets,
+installed scripts, plug-ins, workspaces, color profiles, or custom dictionary.
 
 A UI-only tool returns the window-required message when the session is headless. This includes when the
 closed-app policy selects headless mode, such as `--when-closed headless` with a stale connection file
@@ -90,9 +91,9 @@ the window serves that channel for the whole run instead, and the page says so.
 
 `command_list` / `list_commands` / `vectorcraft://commands` return the live catalogue for the backend in use:
 
-- **Headless:** engine and plug-in commands, plus the desktop menu catalogue (`UI_COMMANDS`) marked `"ui": true` so agents can discover ids such as `view.fitArtboard`, `file.newDialog` and `window.*`. Running a UI-only command that the headless host does not implement returns an error that asks for the open window.
+- **Headless:** engine commands, plus the desktop menu catalogue (`UI_COMMANDS`) marked `"ui": true` so agents can discover ids such as `view.fitArtboard`, `file.newDialog` and `window.*`. Running a UI-only command that the headless host does not implement returns an error that asks for the open window.
   The catalogue is mirrored in `crates/mcp/src/ui_catalog.rs` (mcp does not depend on ui-egui). Regenerate with `cargo xtask ui-commands`; `cargo xtask ci` runs `ui-commands --check` so the mirror cannot drift.
-- **Remote:** the same lists, with each UI entry's `enabled` taken from the live app. Run UI commands with `command_run` / `run_command` or `invoke_menu`.
+- **Remote:** engine, installed plug-in, and desktop menu commands, with each UI entry's `enabled` taken from the live app. Run UI commands with `command_run` / `run_command` or `invoke_menu`.
 
 Effect ids from `effect.list` / `apply_effect` / `vectorcraft://effect/{id}` (for example `warp.arc`, `blur.gaussian`, `threeD.revolve`, `adjust.hueSaturation`, `addon.path.dashes`, `addon.color.halftone`) are not command ids. Apply one with `effect.apply` or the `apply_effect` tool; do not pass an effect id to `command_run`. Path Effects keep the `addon.path.*` effect ids; the Path Tools add-on's *commands* are `addon.pathtools.*`.
 
@@ -5167,7 +5168,7 @@ file's results. `--commands` may be given more than once (standard input once). 
 must be UTF-8 (a byte order mark is skipped), at most 64 MiB and 100,000 steps, and a malformed step stops the run
 before anything runs, with the step's number and its entry (`entry 3`) or line (`line 3`) in the message.
 
-### What a headless session remembers
+### What `vectorcraft-cli run` remembers
 
 `vectorcraft-cli run` keeps these between runs, in folders and files next to the
 preferences (the folder the desktop app uses, so both see the same ones; `VECTORCRAFT_CONFIG_DIR` moves it):
@@ -5392,11 +5393,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   keep RGB colors in RGB, and a linked placed document or page keeps its file's colors.
 
 Not remembered: the document, anything else. Nothing is read or written when
-`VECTORCRAFT_NO_PREFS` is set, and the `mcp` server keeps nothing without a window either (the folders are outside its
-roots). A file that is damaged, too large
+`VECTORCRAFT_NO_PREFS` is set. An `mcp` session without a window has none of these stores. A file that is damaged, too large
 (a profile over 32 MB, a presets file over 1 MB) or not a valid preset or profile is skipped and logged. When the
 desktop app starts, the presets it kept in its preferences file before this folder existed are moved into it; after
-that the folder is the one place they live, so a preset deleted by `vectorcraft-cli` is gone in the app too.
+that the folder is the one place they live, so a preset deleted by `vectorcraft-cli run` is gone in the app too.
 
 ### Reproducible output
 
@@ -9649,7 +9649,7 @@ The rest of this section is VectorCraft's own rules:
   them runs nothing and shows `the script is no longer in the Scripts folder` in the status bar, and they run the
   script again once a file with that path is back. Holding the shortcut's key down runs the script once. A script
   whose saved id is longer than 256 bytes has no row and cannot be a button.
-- The web build has no Scripts folder, and neither has a run with `VECTORCRAFT_NO_PREFS` set.
+- The web build, runs with `VECTORCRAFT_NO_PREFS` set, and `mcp` sessions without a window have no Scripts folder.
 
 `script.listInstalled {}` returns the same listing: `{folder, scripts: [{path, label, folders}], truncated,
 unreadable}`, with the scripts in menu order and `folders` the labels of the subfolders a script is in. `folder` is
@@ -9703,7 +9703,7 @@ The rest of this section is VectorCraft's own rules:
 - Running the startup scripts is itself a `script.*` command, which a script cannot run, so a startup script cannot
   start another round of them. `script.run` called from automation runs alone.
 - The web build has no Startup Scripts folder, and neither has a run with `VECTORCRAFT_NO_PREFS` set.
-  `vectorcraft-cli` uses the same folder and runs it only through `script.startup.run`.
+  `vectorcraft-cli run` uses the same folder and runs it only through `script.startup.run`.
 
 `script.startup.run {reason: launch|menu, then?, maxFuel?}` runs the folder now. `then` holds `script.run`'s
 parameters for a script that runs after the startup scripts. A `then` that `script.run` would refuse, such as a
@@ -22250,8 +22250,8 @@ and fill. A `font`, `style`, `size` or `color` given to `text.create` still wins
 
 The profiles are `.vectorcraft` files named after their category in the `New Document Profiles` folder next to the
 preferences (VectorCraft's own place and form). A category without a file has the shipped profile, which holds the
-defaults. Runs without preferences (`VECTORCRAFT_NO_PREFS`) and the web build have no folder, so every document starts
-with the defaults.
+defaults. Runs without preferences (`VECTORCRAFT_NO_PREFS`), `mcp` sessions without a window, and the web build
+start every document with the defaults.
 
 - `file.newProfiles` lists `{profiles: [{name, customized?, unusable?, path?}], folder?}`. `customized` is true when the
   category has a file. `unusable` is `"not a plain file"` when that file is a link or a folder: `file.new` does not
@@ -24041,7 +24041,7 @@ presets (names in use get a number unless `replace`). A preset that takes over 1
 and `import`. Saved presets work as `preset`
 in `document.exportPdf`, `document.pdfSettings`, `document.export`/`serialize` with format `pdf` and `.ai` saves.
 They are kept across restarts, in the desktop app and in `vectorcraft-cli` alike (see
-[What a headless session remembers](#what-a-headless-session-remembers)).
+[What `vectorcraft-cli run` remembers](#what-vectorcraft-cli-run-remembers)).
 
 ```json
 {"name":"run_command","arguments":{"command":"pdf.preset.save","params":{"name":"Web","preset":"Smallest File Size","compatibility":"1.5"}}}
@@ -28580,9 +28580,9 @@ The custom dictionary holds words every check takes as right, in every language.
 adds one (Check Spelling's Add; one word of at most 64 characters, kept in lower case) and says whether it was new;
 `text.spelling.removeWord {word}` deletes one and `text.spelling.changeWord {word, to}` replaces one (Edit Custom
 Dictionary's Delete and Change; an error when `word` isn't there); `text.spelling.dictionary` lists them, sorted. The
-desktop app and `vectorcraft-cli` (its `mcp` and `run` sessions) keep them in `Custom Dictionary.txt` next to the
-preferences, one word per line; without preferences (`VECTORCRAFT_NO_PREFS`, the web app) they last until the app
-closes. `text.spelling.ignoreAll {word}` is Ignore All: the active document's checks skip the word, in
+desktop app and `vectorcraft-cli run` keep them in `Custom Dictionary.txt` next to the preferences, one word per line.
+In an `mcp` session without a window, the web app, or a run with `VECTORCRAFT_NO_PREFS`, the words last for that
+session. `text.spelling.ignoreAll {word}` is Ignore All: the active document's checks skip the word, in
 any case, while the document is open. It is not saved and not an undo step.
 
 In the app, Edit › Edit Custom Dictionary… (`text.spelling.dictionary` with no params, from the menus) opens a dialog of
@@ -31031,8 +31031,8 @@ panels as they are.
 
 ## Plug-ins
 
-WebAssembly plug-ins ([plugins.md](plugins.md)) are reached through commands; the desktop app and an unconfined
-`vectorcraft-cli` keep the ones `plugin.install` installs in a `Plug-ins` folder next to the preferences and install
+WebAssembly plug-ins ([plugins.md](plugins.md)) are reached through commands; the desktop app and
+`vectorcraft-cli run` keep the ones `plugin.install` installs in a `Plug-ins` folder next to the preferences and install
 them again at startup (`plugin.remove` deletes them there). A window or process locks `disabled.lock` in that folder
 while it changes it, so installs, removals, grants and plug-in settings from two of them do not mix; when the file can't
 be locked, `plugin.install` and `plugin.remove` fail and change nothing:
@@ -31432,16 +31432,16 @@ folders; Linux and BSD: `/usr/share/fonts`,
 Flatpak sandbox the host's fonts, and the folders fontconfig's configuration lists (`<dir>` in `/etc/fonts/fonts.conf`
 and the files it includes: where packages add theirs, such as TeX fonts under `/usr/share/texmf/fonts`)). Faces without outlines VectorCraft draws (no `glyf`, `CFF`, `CFF2` or `VARC` table, such
 as bitmap-only fonts) are left out. The scan also reads the folder the `fontsFolder` preference names (Preferences › Type ›
-Additional Fonts Folder) with its subfolders and, in the desktop app and `vectorcraft-cli`, VectorCraft's own `Fonts` folder
+Additional Fonts Folder) with its subfolders. The desktop app and `vectorcraft-cli run` also read VectorCraft's own `Fonts` folder
 next to the preferences: `~/Library/Application Support/VectorCraft/Fonts` on macOS, `%APPDATA%\VectorCraft\Fonts` on
 Windows, and `$XDG_CONFIG_HOME/vectorcraft/Fonts` or `~/.config/vectorcraft/Fonts` on Linux and BSD. `text.addFontFiles`
 copies fonts into that folder. The installed fonts are cataloged once per session (in the background when the app starts, else on the first lookup
 by family name), so opening, placing, pasting and importing files find them whatever ran before. The desktop app and
-`vectorcraft-cli` each save a list of the fonts found, so the first scan of the next launch reads only new and changed font
+`vectorcraft-cli run` each save a list of the fonts found, so the first scan of the next launch reads only new and changed font
 files, and those that gave no fonts. The first launch of another build reads every file. The lists are in the folder `Font List` in `~/Library/Caches/VectorCraft` on macOS, `%LOCALAPPDATA%\VectorCraft` on
 Windows, and `$XDG_CACHE_HOME/vectorcraft` or `~/.cache/vectorcraft` on Linux and BSD, or next to the preferences in a
 portable copy, a nightly build or with `VECTORCRAFT_CONFIG_DIR`. They can be deleted: the next launch reads every font
-file and saves the list again. With `VECTORCRAFT_NO_PREFS` no list is read or saved. `text.fontList`
+file and saves the list again. With `VECTORCRAFT_NO_PREFS` or in an `mcp` session without a window, no list is read or saved. `text.fontList`
 lists the active document's composite fonts first, then
 every other family available, the installed ones included, each by its English (canonical) name — the same string
 `text.setStyle {font}` and documents use — without the system's hidden families, whose names start with "."

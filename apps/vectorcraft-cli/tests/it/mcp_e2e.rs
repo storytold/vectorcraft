@@ -1,7 +1,7 @@
 //! End-to-end MCP over stdio against the built `vectorcraft-cli mcp --headless` binary.
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
 use vectorcraft_testkit::raster::Image;
@@ -15,12 +15,11 @@ struct Mcp {
 
 impl Mcp {
     fn spawn() -> Self {
-        let mut child = crate::headless_mcp(&vectorcraft_testkit::temp_dir("cli-mcp-e2e"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn vectorcraft-cli");
+        Self::start(&mut crate::headless_mcp(&vectorcraft_testkit::temp_dir("cli-mcp-e2e")))
+    }
+
+    fn start(command: &mut Command) -> Self {
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("spawn vectorcraft-cli");
         let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         Self { child, stdin, stdout, next: 1 }
@@ -97,6 +96,35 @@ impl Drop for Mcp {
 
 fn tmp(name: &str) -> String {
     vectorcraft_testkit::temp_dir("cli-mcp-e2e").join(name).to_string_lossy().to_string()
+}
+
+#[test]
+fn plain_mcp_without_a_settings_folder_uses_the_given_folders() {
+    let read = tempfile::tempdir().unwrap();
+    let write = tempfile::tempdir().unwrap();
+    let command = || {
+        let mut cmd = Command::new(crate::bin());
+        cmd.arg("mcp")
+            .arg("--automation-read-root")
+            .arg(read.path())
+            .arg("--automation-write-root")
+            .arg(write.path())
+            .env("VECTORCRAFT_CONFIG_DIR", "");
+        cmd
+    };
+    let mut m = Mcp::start(&mut command());
+    m.initialize();
+    let folders = m.tool_json("agent_folders", json!({}));
+    for (key, expected) in [("read_folder", read.path()), ("write_folder", write.path())] {
+        assert_eq!(std::fs::canonicalize(folders[key].as_str().unwrap()).unwrap(), std::fs::canonicalize(expected).unwrap(), "{folders}");
+    }
+    m.close();
+
+    let out = command().args(["--when-closed", "error"]).stdin(Stdio::null()).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("VectorCraft's settings folder can't be found"), "{err}");
+    assert!(!err.contains("MCP server on stdio"), "{err}");
+    assert!(out.stdout.is_empty());
 }
 
 #[test]

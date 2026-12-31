@@ -18,6 +18,8 @@ use crate::agents::AgentSetup;
 /// What the last press of a copy button did: the line that says what was copied, in English, or the clipboard's error.
 pub(super) type Copied = Result<&'static str, String>;
 
+type CopySetup = (fn(&AgentSetup) -> String, &'static str);
+
 /// Shows the section. A copy reaches the clipboard at once, and the line that says so scrolls into view; one an agent's
 /// input asks for is dropped, and says nothing.
 pub(super) fn show(app: &mut VectorcraftApp, w: &mut PrefsWindow, ui: &mut egui::Ui) {
@@ -45,7 +47,7 @@ pub(super) fn show(app: &mut VectorcraftApp, w: &mut PrefsWindow, ui: &mut egui:
         }
         let command = setup.command();
         SelectableText::new(tl!("Setup Command"), &command).mono().multiline().show(ui);
-        let mut copy: Option<(fn(&AgentSetup) -> String, &'static str)> = None;
+        let mut copy: Option<CopySetup> = None;
         Row::new().wrap(true).show(ui, |ui, _| {
             if Button::new(tl!("Copy Setup Command")).show(ui).clicked() {
                 copy = Some((AgentSetup::command, tl_later!("Setup command copied.")));

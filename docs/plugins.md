@@ -331,7 +331,7 @@ to be installed at once. When the desktop app starts, its window shows while the
 finish. Plug-in commands, commands that edit a document, exports, File › Open, control-channel requests and files
 opened at launch wait for them first; view commands and queries chosen from a menu do not. Until then a live effect
 whose plug-in is still loading is drawn as if it weren't there, and another window's `plugin.list` reports the folder
-as `{"folder", "loading": true}`. A folder set later in Preferences, `vectorcraft-cli` and `plugin.reload` wait for
+as `{"folder", "loading": true}`. A folder set later in Preferences, `vectorcraft-cli run` and `plugin.reload` wait for
 the loads before they go on. A module whose load panics is skipped with a log record and listed as one that
 [didn't load](#plug-ins-that-didnt-load), and the others install. So is a module whose read and load take 10 s or longer (VectorCraft's own limit), also one that would have
 finished later, such as a module on a slow network share. The launch marker names every module still loading, so when
@@ -992,7 +992,7 @@ capability model proposed for PhotoCraft plug-ins
   if the other plug-in would need `replace: true` or the changed grant no longer approves the module. A
   `plugin.remove` in another session waits until the install has written the `Plug-ins` folder, and then removes the
   module and its grant. Loading the `Plug-ins` folder or a plug-ins folder in another session waits for it too.
-  Another process using the same `Plug-ins` folder, for example `vectorcraft-cli` beside the app, waits as well: each
+  Another process using the same `Plug-ins` folder, for example `vectorcraft-cli run` beside the app, waits as well: each
   window or process locks `disabled.lock` in the folder while it reads and changes the stored modules, `grants.json`,
   `disabled.json` and the plug-ins' settings and caches. An install therefore keeps a module with its own grant, and a
   grant or setting written in one process does not undo one written in another. When `disabled.lock` can't be
@@ -1013,7 +1013,7 @@ capability model proposed for PhotoCraft plug-ins
   stops counting in either of these cases
   does not count for any session in the same process that uses the same `Plug-ins` folder, by any path to it, until
   `grants.json` can be written for that plug-in, as when the plug-in is granted again. Another process on the same
-  folder, for example `vectorcraft-cli` beside the app, still reads `grants.json` as it is written. A grant for the
+  folder, for example `vectorcraft-cli run` beside the app, still reads `grants.json` as it is written. A grant for the
   same id kept in another `Plug-ins` folder counts. In Safe Mode, and for a stored module that the user disabled,
   VectorCraft does not read the module, and `grants.json` keeps the grant for its id. The Additional Plug-ins Folder
   and `plugin.reload` do not change the `Plug-ins` folder: when they leave a module that lists no permissions under an
@@ -1255,7 +1255,7 @@ the run waits for it. A live effect runs while the art draws, so keep the entrie
   automatic eviction: a write past a cap fails with `-4`, and the plug-in or the user clears entries. A cache write
   also fails with `-4` when the `cache` folder holds more than 8,192 items; clearing the cache removes every file in
   it.
-- The desktop app and `vectorcraft-cli` keep them in a folder named from the id under `storage/` in the `Plug-ins`
+- The desktop app and `vectorcraft-cli run` keep them in a folder named from the id under `storage/` in the `Plug-ins`
   folder (ids that differ only in case get two folders): `settings.json` and a `cache` folder with one file per entry,
   named by the host. A settings file that is too large or doesn't parse is moved to `settings.unreadable.json`,
   replacing an earlier one there, and the settings start empty. A link in that folder is refused (`-5`). Writes go to a

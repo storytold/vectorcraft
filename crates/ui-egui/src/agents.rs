@@ -11,7 +11,7 @@
 //! folders: those set in Preferences › AI Integrations, or `Documents/ArtCraft/Agents/VectorCraft`
 //! for an empty one. Without a folder of a kind, that kind of access is refused.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use craft::automation::ControlChannel;
@@ -105,9 +105,10 @@ impl Agents {
         let setup = self.setup.get_or_insert_with(AgentSetup::of_this_install).clone()?;
         if setup.in_flatpak() {
             // The window may not see a folder that `flatpak run --filesystem` shows to the tool, or makes for it.
-            let folders = self.settings.folders_with(self.default_folder.as_deref());
-            let (Some(read), Some(write)) = (&folders.read, &folders.write) else { return Err(SetupProblem::NoFolders) };
-            return setup.with_folders(read, write);
+            let [read, write] = [&self.settings.read_root, &self.settings.write_root].map(|setting| {
+                if setting.trim().is_empty() { self.default_folder.as_deref().ok_or(SetupProblem::NoFolders) } else { Ok(Path::new(setting)) }
+            });
+            return setup.with_folders(read?, write?);
         }
         let (read, write) = self.setup_folders()?;
         setup.with_folders(read, write)

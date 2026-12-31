@@ -78,8 +78,8 @@ fn text(path: PathBuf) -> Result<String, SetupProblem> {
 }
 
 impl AgentSetup {
-    /// The setup of the install this process runs from.
-    pub fn of_this_install() -> Result<Self, SetupProblem> {
+    /// The setup of this install. Complete it with [`Self::with_folders`] before running it.
+    pub(crate) fn of_this_install() -> Result<Self, SetupProblem> {
         let exe = std::env::current_exe().map_err(|e| {
             log::warn!("agents: couldn't find the running program: {e}");
             SetupProblem::NoCli

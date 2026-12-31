@@ -394,14 +394,6 @@ fn accepting_grants(mut h: Headless, allow: bool) -> Headless {
 /// The stderr line `mcp --connect` prints: the flag works for one more release.
 const CONNECT_DEPRECATED: &str = "vectorcraft-cli: --connect is deprecated and will be removed in a later release; plain `vectorcraft-cli mcp` finds the open VectorCraft window while agents may use it (Preferences › AI Integrations)";
 
-/// The command line that starts this install's `mcp` with the default agent folder to read and to write,
-/// for the error when a folder is missing.
-fn mcp_example() -> String {
-    let folder = vectorcraft_mcp::agents::default_folder().unwrap_or_else(|| "agent-files".into());
-    let exe = std::env::current_exe().unwrap_or_else(|_| "vectorcraft-cli".into());
-    mcp_args::example(&exe, |key| std::env::var_os(key), &folder, &folder)
-}
-
 /// `mcp`: the open VectorCraft window while the person lets agents use it (its own “Let AI agents use this window”, or
 /// the ArtCraft Launcher's switch with the `AI-MCP` flag), found through its connection file on every tool call, otherwise a headless session
 /// (`vectorcraft_mcp::agents`). `--headless` and `--safe-mode` (`safe_mode`: a running app loads its own
@@ -412,7 +404,7 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
     if help_requested(args, &mcp_args::VALUED) {
         return help();
     }
-    let McpArgs { mode, roots } = mcp_args::parse(args, safe_mode, mcp_example)?;
+    let McpArgs { mode, roots } = mcp_args::parse(args, safe_mode)?;
     // Every thread of this process, not only the server's: nothing reaches past the roots.
     file_access::confine_process(Arc::clone(&roots));
     errln!("vectorcraft-cli: files confined: {}", roots.describe());
