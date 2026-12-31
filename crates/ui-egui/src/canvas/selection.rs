@@ -314,7 +314,7 @@ fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides) -> Vec
 /// each square of the page as big as a mark, so that the marks painted are limited by the size of the canvas. The
 /// squares stay in place on the page while the view pans.
 fn centers_in_view(centers: &[(Point, Color32)], view: &CanvasView, side: f32) -> Vec<(Point, Color32)> {
-    let near = view.rect.expand(side);
+    let near = view.rect.expand(side / 2.0);
     let to_screen = view.affine();
     let in_view = |at: Point| {
         let on_screen = to_screen * at;

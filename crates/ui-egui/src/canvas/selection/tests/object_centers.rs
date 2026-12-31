@@ -1,106 +1,10 @@
-//! View › Show Object Centers: which objects' centers the canvas marks, where, and how big the marks are.
+//! View › Show Object Centers: which centers [`object_centers`] finds, where, and which of them are painted. The
+//! canvas test crate has the tests of the marks on the canvas.
 
 use super::*;
 
-/// The squares in the first layer's color that the canvas paints: the center of each in whole document points, and
-/// the side of the marks on the screen.
-fn marks_shown(app: &mut VectorcraftApp, ctx: &egui::Context) -> (BTreeSet<(i64, i64)>, Option<f32>) {
-    let color = {
-        let doc = &app.session.active().unwrap().doc;
-        c32(doc.layer_color(doc.layers[0].id))
-    };
-    canvas_frame(app, ctx, vec![]);
-    let out = canvas_frame(app, ctx, vec![]);
-    let view = app.canvas_view().unwrap();
-    let squares: Vec<Rect> = crate::tests::labels::flat_painted_shapes(&out.shapes)
-        .into_iter()
-        .filter_map(|shape| match shape {
-            Shape::Rect(square) if square.fill == color && (square.rect.width() - square.rect.height()).abs() < 0.01 => Some(square.rect),
-            _ => None,
-        })
-        .collect();
-    let at = |square: &Rect| {
-        let at = view.to_doc(square.center());
-        (at.x.round() as i64, at.y.round() as i64)
-    };
-    (squares.iter().map(at).collect(), squares.first().map(Rect::width))
-}
-
-fn centers_shown(app: &mut VectorcraftApp, ctx: &egui::Context) -> BTreeSet<(i64, i64)> {
-    marks_shown(app, ctx).0
-}
-
 fn rectangle(app: &mut VectorcraftApp, x: i32, y: i32, side: i32) -> NodeId {
     id_of(&app.run("shape.rectangle", json!({"x": x, "y": y, "width": side, "height": side})).unwrap())
-}
-
-/// A rectangle around (30, 30), an ellipse around (100, 100) with Show Center off, a plain path around (220, 30) with
-/// Show Center on and a clipping group of rectangles around (320, 30) and (340, 60). Nothing is selected.
-fn mixed_art() -> (VectorcraftApp, NodeId) {
-    let mut app = blank();
-    app.ui.task_bar = false;
-    let first = rectangle(&mut app, 20, 20, 20);
-    let opted_out = id_of(&app.run("shape.ellipse", json!({"x": 80, "y": 80, "width": 40, "height": 40})).unwrap());
-    let opted_in = id_of(&app.run("path.create", json!({"d": "M200 10 L240 10 L240 50 L200 50 Z"})).unwrap());
-    app.run("attributes.set", json!({"ids": [opted_out.0], "showCenter": false})).unwrap();
-    app.run("attributes.set", json!({"ids": [opted_in.0], "showCenter": true})).unwrap();
-    let clipped = rectangle(&mut app, 310, 30, 60);
-    let clip = rectangle(&mut app, 300, 10, 40);
-    app.run("select.set", json!({"ids": [clip.0, clipped.0]})).unwrap();
-    app.run("object.clippingMask.make", json!({})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    (app, first)
-}
-
-#[test]
-fn the_view_option_marks_the_centers_of_deselected_objects() {
-    let (mut app, first) = mixed_art();
-    let ctx = crate::testing::ui_context();
-    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::new(), "off at first");
-    assert_eq!(app.run("view.objectCenters", json!({"on": true})), Err("view.objectCenters takes no parameters".to_string()));
-    assert!(!app.ui.view.object_centers, "a refused call leaves it off");
-    let steps = app.session.active().unwrap().history.undo.len();
-    assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(true));
-    assert_eq!(app.session.active().unwrap().history.undo.len(), steps, "no undo step");
-    let all = BTreeSet::from([(30, 30), (220, 30), (320, 30), (340, 60)]);
-    assert_eq!(centers_shown(&mut app, &ctx), all);
-    app.run("select.all", json!({})).unwrap();
-    assert!(centers_shown(&mut app, &ctx).is_superset(&all), "a selection leaves the marks");
-    app.run("select.none", json!({})).unwrap();
-
-    app.run("object.move", json!({"ids": [first.0], "dx": 25, "dy": 5})).unwrap();
-    let moved = BTreeSet::from([(55, 35), (220, 30), (320, 30), (340, 60)]);
-    assert_eq!(centers_shown(&mut app, &ctx), moved, "the mark goes with an object moved while nothing is selected");
-    app.run("edit.undo", json!({})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    assert_eq!(centers_shown(&mut app, &ctx), all, "after an undo");
-
-    app.run("view.presentation", json!({})).unwrap();
-    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::new(), "Presentation Mode");
-    app.run("view.presentation", json!({})).unwrap();
-    app.ui.view.edges = false;
-    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::new(), "Hide Edges");
-    app.ui.view.edges = true;
-    assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(false));
-    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::new(), "off again");
-}
-
-/// The marks grow with Selection & Anchor Display › Size as the center of a selected object does, and not with the zoom.
-#[test]
-fn object_center_marks_have_the_anchor_size_at_every_zoom() {
-    let (mut app, first) = mixed_art();
-    app.ui.view.object_centers = true;
-    let ctx = crate::testing::ui_context();
-    let side = |app: &mut VectorcraftApp| marks_shown(app, &ctx).1.expect("a mark");
-    let at_default = side(&mut app);
-    app.session.prefs.anchor_size = 7;
-    let largest = side(&mut app);
-    assert!((largest - at_default - grow(&app.session.prefs)).abs() < 0.01, "{at_default} and {largest}");
-    app.view_mut().unwrap().zoom *= 1.5;
-    assert!((side(&mut app) - largest).abs() < 0.01, "the zoom leaves the size");
-    app.ui.view.object_centers = false;
-    app.run("select.set", json!({"ids": [first.0]})).unwrap();
-    assert_eq!(dots(&app, app.session.active().unwrap()).grow, grow(&app.session.prefs), "a selected object's mark grows as much");
 }
 
 #[test]
@@ -152,26 +56,6 @@ fn a_traces_shapes_have_no_center_marks_while_only_the_source_image_shows() {
     assert_eq!(count("sourceImage"), 0);
 }
 
-/// A screen reader finds how many centers the canvas marks.
-#[test]
-fn canvas_accessibility_gives_the_number_of_object_centers() {
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let (mut app, _) = mixed_art();
-    let ctx = crate::testing::ui_context();
-    ctx.enable_accesskit();
-    let count = |app: &mut VectorcraftApp| {
-        canvas_frame(app, &ctx, vec![]);
-        let nodes = canvas_frame(app, &ctx, vec![]).platform_output.accesskit_update.expect("the canvas publishes accessibility nodes").nodes;
-        nodes.iter().find(|(_, node)| node.label() == Some("Object Centers")).map(|(_, node)| {
-            assert!(node.is_read_only());
-            node.value().unwrap().to_string()
-        })
-    };
-    assert_eq!(count(&mut app), None, "off at first");
-    app.ui.view.object_centers = true;
-    assert_eq!(count(&mut app).as_deref(), Some("4"));
-}
-
 /// The center of an object in the turned key of a blend is marked where the blend draws the object, which is where a
 /// selected one has its mark.
 #[test]
@@ -192,58 +76,33 @@ fn a_center_in_a_turned_blend_key_is_marked_where_it_is_drawn() {
 }
 
 #[test]
-fn isolation_and_pattern_editing_mark_only_the_edited_art() {
+fn pattern_editing_marks_only_the_centers_in_the_tile() {
     let mut app = blank();
     app.ui.task_bar = false;
-    let ctx = crate::testing::ui_context();
-    rectangle(&mut app, 20, 20, 20);
+    let page = rectangle(&mut app, 20, 20, 20);
     let (a, b) = (rectangle(&mut app, 100, 20, 20), rectangle(&mut app, 140, 20, 20));
-    let group = id_of(&app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap());
-    app.run("select.none", json!({})).unwrap();
-    app.ui.view.object_centers = true;
-    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::from([(30, 30), (110, 30), (150, 30)]));
-    app.run("object.isolate", json!({"id": group.0})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::from([(110, 30), (150, 30)]), "in isolation");
-    app.run("object.exitIsolation", json!({"all": true})).unwrap();
-
-    app.run("select.set", json!({"ids": [group.0]})).unwrap();
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
     app.run("object.pattern.make", json!({"name": "Dots", "edit": false})).unwrap();
     app.run("object.pattern.edit", json!({"name": "Dots"})).unwrap();
     app.run("select.none", json!({})).unwrap();
+    app.ui.view.object_centers = true;
+    let ctx = crate::testing::ui_context();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let out = canvas_frame(&mut app, &ctx, vec![]);
     let doc = &app.session.active().unwrap().doc;
     let layer = doc.pattern_edit.as_ref().unwrap().layer;
     let tile = object_centers(doc, Some(layer), ViewHides::default());
     assert_eq!(tile.len(), 2, "the tile's two rectangles");
-    assert_eq!(object_centers(doc, None, ViewHides::default()).len(), 5, "and the page's three, which the mode does not draw");
-    let color = c32(doc.layer_color(layer));
-    assert_ne!(color, c32(doc.layer_color(group)), "the page's layer has another color");
-    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::new(), "the page's art has no marks");
-    canvas_frame(&mut app, &ctx, vec![]);
-    let out = canvas_frame(&mut app, &ctx, vec![]);
+    let (tile_color, page_color) = (c32(doc.layer_color(layer)), c32(doc.layer_color(page)));
+    assert_ne!(tile_color, page_color);
     let view = app.canvas_view().unwrap();
     let painted = crate::tests::labels::flat_painted_shapes(&out.shapes);
-    let marked = |at: Point| {
-        painted.iter().any(|shape| matches!(shape, Shape::Rect(mark) if mark.fill == color && mark.rect.center().distance(view.to_screen(at)) < 0.01))
+    let marks = |color: Color32, at: Point| {
+        let at = view.to_screen(at);
+        painted.iter().filter(|shape| matches!(shape, Shape::Rect(mark) if mark.fill == color && mark.rect.center().distance(at) < 0.01)).count()
     };
-    assert_eq!(tile.iter().filter(|(at, _)| marked(*at)).count(), 2);
-}
-
-#[test]
-fn trim_view_marks_only_the_centers_on_an_artboard() {
-    let mut app = blank();
-    app.ui.task_bar = false;
-    let ctx = crate::testing::ui_context();
-    rectangle(&mut app, 100, 100, 20);
-    rectangle(&mut app, -30, 100, 20);
-    app.run("select.none", json!({})).unwrap();
-    app.ui.view.object_centers = true;
-    // The first frames fit the artboard to the window; at 100% the art beside it is in view too.
-    centers_shown(&mut app, &ctx);
-    app.view_mut().unwrap().zoom = 1.0;
-    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::from([(-20, 110), (110, 110)]));
-    app.ui.view.trim_view = true;
-    assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::from([(110, 110)]));
+    assert_eq!(tile.iter().map(|(at, _)| marks(tile_color, *at)).collect::<Vec<_>>(), [1, 1]);
+    assert_eq!(marks(page_color, Point::new(30.0, 30.0)), 0, "the page's art is not drawn");
 }
 
 /// A large document paints the marks in view alone, and of a crowd of them no more than cover the canvas, the same ones

@@ -551,7 +551,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "view.objectCenters",
         "Show Object Centers",
         "",
-        "{} toggle marking the center of every visible object that shows one (Attributes › Show Center, on by default for live rectangles, ellipses and polygons), selected or not, while edges show: in the layer color, at the size of Selection & Anchor Display › Size, locked objects and the art in clipping groups included, the content of envelopes and repeats left out; only the art being edited in isolation and in Pattern Editing Mode; only centers on an artboard in Trim View; none in Presentation Mode; a view setting, not saved in the document and not an undo step → true when on",
+        "{} toggle marking the center of every visible object that shows one (Attributes › Show Center, on by default for live rectangles, ellipses, polygons and stars), selected or not, while edges show: in the layer color, at the size of Selection & Anchor Display › Size, locked objects and the art in clipping groups included, the content of envelopes and repeats left out; only the art being edited in isolation and in Pattern Editing Mode; only centers on an artboard in Trim View; none in Presentation Mode; a view setting, not saved in the document and not an undo step → true when on",
     ),
     (
         "type.hiddenCharacters",

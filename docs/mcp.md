@@ -18464,13 +18464,15 @@ the document and makes no undo step.
 
 `view.objectCenters` (View › Show Object Centers, or Hide Object Centers while it is on) marks the center of every
 visible object that shows its center, selected or not, while edges show. It is off by default. Live rectangles,
-ellipses and polygons show their center unless Attributes › Show Center is off for them, and that setting turns the
-center on for any other object. A mark is a square in the color of the object's layer, and Selection & Anchor Display ›
-Size sets its size. Locked objects and the art in clipping groups have marks. Hidden art and the content of envelopes
-and repeats have none. In isolation and in Pattern Editing Mode, only the art being edited has marks. Trim View shows only the
-centers on an artboard, and Presentation Mode shows none. When more than 20,000 centers are in view, only one mark is
-drawn where several would cover the same spot. The command takes no parameters and replies with the new state (`true`
-when on). The setting belongs to the view: it is not saved in the document and makes no undo step.
+ellipses, polygons and stars show their center unless Attributes › Show Center is off for them, and that setting turns
+the center on for any other object. A mark is a square in the color of the object's layer, and Selection & Anchor
+Display › Size sets its size. Locked objects and the art in clipping groups have marks. Hidden art, the content of
+envelopes and repeats, and the shapes of an Image Trace object that shows its source image alone have none. In
+isolation and in Pattern Editing Mode, only the art being edited has marks. Trim View shows only the centers on an
+artboard, and Presentation Mode shows none. When more than 20,000 centers are in view, the page is divided into squares
+as big as a mark and one center in each square is marked. The centers of selected objects are marked with the
+selection, with this setting on or off. The command takes no parameters and replies with the new state (`true` when
+on). The setting belongs to the view: it is not saved in the document and makes no undo step.
 
 The Curvature Circle tool, available in the Circle tool's flyout in the shipped toolbars, draws with `shape.curvatureCircle`. The
 pointer snaps to the nearest path that is not a guide within the tool's Snap Tolerance (`snapTolerance` below, 5
