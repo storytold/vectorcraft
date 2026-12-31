@@ -1523,14 +1523,15 @@ pub fn read_in_turn(p: &PlacedDocument, blob: &ImageBlob, waits: impl FnOnce()) 
 }
 
 /// The most pairs of buffers [`same_bytes`] remembers.
-const SAME_BYTES_KEPT: usize = 64;
+const SAME_BYTES_KEPT: usize = 4096;
 
 /// Whether `a` and `b` hold the same bytes. Two buffers found equal are remembered while both are
 /// in use, so a large file held by two documents is not compared again in each frame.
 fn same_bytes(a: &Arc<Vec<u8>>, b: &Arc<Vec<u8>>) -> bool {
     type Pair = [std::sync::Weak<Vec<u8>>; 2];
-    static SAME: Mutex<Vec<Pair>> = Mutex::new(Vec::new());
-    // Entries are only pushed and removed: a panic while held leaves it whole.
+    // By the addresses of the two, the lower one first.
+    static SAME: std::sync::LazyLock<Mutex<HashMap<[usize; 2], Pair>>> = std::sync::LazyLock::new(Default::default);
+    // Entries are only added and removed: a panic while held leaves it whole.
     let same = || SAME.lock().unwrap_or_else(PoisonError::into_inner);
     if Arc::ptr_eq(a, b) {
         return true;
@@ -1539,19 +1540,20 @@ fn same_bytes(a: &Arc<Vec<u8>>, b: &Arc<Vec<u8>>) -> bool {
         return false;
     }
     // A buffer's address is not used again while a weak reference to it is kept.
-    let is = |[x, y]: &Pair, a: &Arc<Vec<u8>>, b: &Arc<Vec<u8>>| std::ptr::eq(x.as_ptr(), Arc::as_ptr(a)) && std::ptr::eq(y.as_ptr(), Arc::as_ptr(b));
-    if same().iter().any(|pair| is(pair, a, b) || is(pair, b, a)) {
+    let mut key = [a, b].map(|buffer| Arc::as_ptr(buffer) as usize);
+    key.sort_unstable();
+    if same().contains_key(&key) {
         return true;
     }
     if a != b {
         return false;
     }
     let mut kept = same();
-    kept.retain(|pair| pair.iter().all(|buffer| buffer.strong_count() > 0));
+    kept.retain(|_, pair| pair.iter().all(|buffer| buffer.strong_count() > 0));
     if kept.len() >= SAME_BYTES_KEPT {
-        kept.remove(0);
+        kept.clear();
     }
-    kept.push([Arc::downgrade(a), Arc::downgrade(b)]);
+    kept.insert(key, [Arc::downgrade(a), Arc::downgrade(b)]);
     true
 }
 
@@ -2767,6 +2769,14 @@ impl Cache {
         own.into_iter().map(|x| x.e.clone()).collect()
     }
 
+    /// The full reads of `p`'s file, from any bytes, that show what the calling thread's own read would
+    /// ([`Entry::shows`]).
+    fn files(&self, p: &PlacedDocument) -> Vec<Arc<ReadDocument>> {
+        let Some(kept) = self.entries.get(&(p.key.clone(), false)) else { return vec![] };
+        let now: LazyCell<Arc<Cms>> = LazyCell::new(cms::active);
+        kept.iter().filter(|x| x.shows(Some(p), &now)).map(|x| x.e.clone()).collect()
+    }
+
     /// Mark `read` used, so that it is the one [`Self::last`] gives.
     fn mark_used(&mut self, read: &Arc<ReadDocument>) {
         self.clock += 1;
@@ -3309,6 +3319,20 @@ fn is_read_of(kept: &ReadDocument, by_path: Option<&PlacedDocument>, blob: &Imag
 /// stored in their own document when this lookup misses, rather than reuse an unchecked preview.
 pub fn read_cached_file(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
     prepared_read(&p.key, Some(bytes)).or_else(|| cache().get(&p.key, false, bytes, Some(p)))
+}
+
+/// [`read_cached_file`], else a read made from another buffer that holds the same bytes, for the canvas
+/// and what samples it: a file placed in a document and also in another file placed there has a buffer
+/// in each, and only one read of the two is kept.
+pub fn read_cached_same_file(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
+    if let Some(read) = read_cached_file(p, bytes) {
+        return Some(read);
+    }
+    // Compared without the lock.
+    let kept = cache().files(p);
+    let read = kept.into_iter().find(|read| same_bytes(&read.bytes, bytes))?;
+    cache().mark_used(&read);
+    Some(read)
 }
 
 /// Keep `read` (what [`Loader`] gives), just read from `bytes` for `p` (when it was placed), so
@@ -9885,6 +9909,13 @@ pub(crate) mod tests {
             assert!(Arc::ptr_eq(&read(p, &bytes).unwrap(), own), "{}: kept", p.link.path);
             assert!(Arc::ptr_eq(&read_cached(p).unwrap(), own), "{}: found", p.link.path);
         }
+        // For the canvas, also from another buffer with the same bytes.
+        let copy = Arc::new(bytes.to_vec());
+        assert!(read_cached_file(&here, &copy).is_none(), "another buffer");
+        for (p, own) in [(&here, &first), (&there, &second), (&beside, &first)] {
+            assert!(Arc::ptr_eq(&read_cached_same_file(p, &copy).unwrap(), own), "{}: the same bytes", p.link.path);
+        }
+        assert!(read_cached_same_file(&here, &Arc::new(b"leaf: other files".to_vec())).is_none(), "other bytes");
 
         // The resources mounted in a document are those of the file it places, not those read last.
         for (p, own) in [(&there, &second), (&here, &first)] {

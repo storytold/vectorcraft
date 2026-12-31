@@ -2585,6 +2585,34 @@ fn a_file_that_places_itself_is_measured_past_its_crop() {
     assert!(bounds.contains_rect(Rect::new(10.0, 10.0, 118.0, 70.0)), "{bounds:?}");
 }
 
+/// On screen, a file placed in the document and in another file placed there has a buffer in each. Both
+/// placements draw past their boxes as in output, and later frames read neither file again.
+#[test]
+fn on_screen_a_file_placed_directly_and_in_another_file_is_drawn_as_output_in_both() {
+    let _serial = serial();
+    let (outer, inner) = ("both-outer", "inner-shadowed");
+    let crop = |mut n: Node| {
+        let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("expected a placed document") };
+        p.bounding = true;
+        n
+    };
+    let mut d = remade(doc_with(outer, b"nested-extent shadowed"), |_, placed| crop(Arc::unwrap_or_clone(placed)));
+    d.images.insert(inner.into(), ImageBlob::new("application/json", b"shadowed".to_vec()));
+    let l = d.layers[0].id;
+    d.insert(Some(l), 1, crop(placed_node(51, inner, 40.0, 20.0, Affine::translate((50.0, 70.0))))).unwrap();
+    // Each point is below the box of a placement, in the shadow.
+    let dark = |r: &Rendered| [(60, 60), (75, 95)].map(|(x, y)| r.pixel(x, y)[0] < 64);
+    assert_eq!(dark(&render(&d, false)), [true, true], "output");
+    render(&d, true);
+    settle();
+    let revision = vectorcraft_doc::placed_document::reads_revision();
+    for frame in 0..4 {
+        assert_eq!(dark(&render(&d, true)), [true, true], "frame {frame}");
+        settle();
+    }
+    assert_eq!(vectorcraft_doc::placed_document::reads_revision(), revision, "nothing is read again");
+}
+
 /// A file placed in a file that an effect shows is read in the background as well, also when the
 /// outer file was read when it was placed, and its read tells the screen to draw the outer file.
 #[test]

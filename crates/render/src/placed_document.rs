@@ -1519,7 +1519,7 @@ fn read_placed(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<vectorcraft_d
 }
 
 fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> Option<Arc<vectorcraft_doc::placed_document::ReadDocument>> {
-    use vectorcraft_doc::placed_document::{full_bytes, full_bytes_cached, read, read_cached_file};
+    use vectorcraft_doc::placed_document::{full_bytes, full_bytes_cached, read, read_cached_same_file};
     if depth >= MAX_DEPTH {
         return None;
     }
@@ -1534,7 +1534,7 @@ fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
     if depth == 0 {
         bytes.as_ref()?;
     }
-    if let Some(read) = bytes.as_ref().and_then(|bytes| read_cached_file(p, bytes)) {
+    if let Some(read) = bytes.as_ref().and_then(|bytes| read_cached_same_file(p, bytes)) {
         return Some(read);
     }
     read_meanwhile(p, blob, &read_later(p, blob, false), bytes)
@@ -1546,13 +1546,13 @@ fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
 /// defer its reads ([`reads_later`]). A read that ended meanwhile, or was made here because no worker
 /// started, is given at once.
 fn read_linked_later(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDocument>> {
-    use vectorcraft_doc::placed_document::{full_bytes_cached, read_cached_file};
+    use vectorcraft_doc::placed_document::{full_bytes_cached, read_cached_same_file};
     if !reads_later() {
         return None;
     }
     // A worker was asked to parse bytes at hand ([`read_placed_at_depth`]).
     if let Some(bytes) = full_bytes_cached(p, blob) {
-        return read_cached_file(p, &bytes);
+        return read_cached_same_file(p, &bytes);
     }
     read_meanwhile(p, blob, &read_later(p, blob, false), None)
 }
@@ -1561,10 +1561,10 @@ fn read_linked_later(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDoc
 /// answer: the read made here where no worker started, or one made now of `bytes`, those at hand, when
 /// workers read the file too often. `None` shows its preview.
 fn read_meanwhile(p: &PlacedDocument, blob: &ImageBlob, later: &Later, bytes: Option<Arc<Vec<u8>>>) -> Option<Arc<ReadDocument>> {
-    use vectorcraft_doc::placed_document::{full_bytes_cached, read, read_cached_file};
+    use vectorcraft_doc::placed_document::{full_bytes_cached, read, read_cached_same_file};
     let found = match later {
         Later::Unreadable => return None,
-        Later::Asked => full_bytes_cached(p, blob).and_then(|bytes| read_cached_file(p, &bytes)),
+        Later::Asked => full_bytes_cached(p, blob).and_then(|bytes| read_cached_same_file(p, &bytes)),
         Later::ReadTooOften => bytes.and_then(|bytes| read(p, &bytes)),
     };
     if found.is_none() {
@@ -2261,8 +2261,8 @@ fn read_at_hand(f: &Frame, p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
 
 /// [`read_at_hand`] for `p` as an object of `doc`.
 fn read_in(doc: &Document, p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
-    use vectorcraft_doc::placed_document::{full_bytes_cached, read_cached_file};
-    read_cached_file(p, &full_bytes_cached(p, doc.images.get(&p.key)?)?)
+    use vectorcraft_doc::placed_document::{full_bytes_cached, read_cached_same_file};
+    read_cached_same_file(p, &full_bytes_cached(p, doc.images.get(&p.key)?)?)
 }
 
 /// The most objects in a file ([`few_objects`]) that a frame draws exactly because its bitmap would look
@@ -2297,6 +2297,8 @@ impl PastBitmap {
 thread_local! {
     /// The files whose art this thread is measuring ([`measured_past_crop`]): a file can place itself.
     static MEASURED: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
+    /// How many times this thread left out the art of a file because it was being measured.
+    static LEFT_OUT: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The key of a file in [`MEASURED`] while its art is measured.
@@ -2307,6 +2309,9 @@ impl Measuring {
     fn begin(key: &str) -> Option<Self> {
         MEASURED.with_borrow_mut(|files| {
             let new = !files.iter().any(|k| k == key);
+            if !new {
+                LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
+            }
             new.then(|| {
                 files.push(key.to_owned());
                 Self
@@ -2380,9 +2385,12 @@ fn past_bitmap(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
     }
     let few = few_objects(read);
     let blends = few && read.art_blends(vectorcraft_brush::is_brush);
+    let left_out = LEFT_OUT.get();
     let measured = if few && p.bounding { measured_past_crop(p, read) } else { Some(None) };
     let found = PastBitmap { read: source, inputs, blends, frame: read.frame, painted: measured.flatten() };
-    if measured.is_none() || crate::effects::render_allowance::refused() {
+    // Measured inside a file that it shows, which was left out, it can lack what it paints by itself.
+    let lacks = LEFT_OUT.get() != left_out && MEASURED.with_borrow(|files| !files.is_empty());
+    if lacks || crate::effects::render_allowance::refused() {
         return found;
     }
     let mut known = lock(&PAST_BITMAPS);
@@ -2395,16 +2403,15 @@ fn past_bitmap(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
 
 /// Whether drawing `read` draws at most [`MOST_EXACT_OBJECTS`] objects: its own
 /// ([`ReadDocument::object_count`]) and, for each place that shows one, those of the files placed in it
-/// that are read already.
+/// that are read already, up to [`MAX_DEPTH`] deep as they are drawn: a file can place itself.
 fn few_objects(read: &Arc<ReadDocument>) -> bool {
     let mut room = MOST_EXACT_OBJECTS;
-    let mut left = vec![read.clone()];
-    while let Some(read) = left.pop() {
-        // Art without an object takes one, so that a file that places itself comes to an end.
+    let mut left = vec![(read.clone(), 1)];
+    while let Some((read, files)) = left.pop() {
         let Some(rest) = room.checked_sub(read.object_count().max(1)) else { return false };
         room = rest;
-        if read.places_files() {
-            read.visit_placed(|p| left.extend(read_in(&read.doc, p)));
+        if files < MAX_DEPTH && read.places_files() {
+            read.visit_placed(|p| left.extend(read_in(&read.doc, p).map(|inner| (inner, files + 1))));
         }
     }
     true
@@ -3111,8 +3118,53 @@ mod tests {
         assert_eq!([frame(), frame()], [[0, 0, 255, 255], [0, 0, 0, 255]], "the bitmap, then the file");
     }
 
-    /// The objects of the files placed in a file count for each place that shows them. A file that places
-    /// itself is counted to an end.
+    /// The art of a file is not measured again while it is being measured, so that a file whose art shows
+    /// the file itself is measured to an end.
+    #[test]
+    fn art_is_not_measured_again_while_it_is_measured() {
+        let _serial = serial();
+        let d = crate::tests::placed_document::doc_with("measured-once", b"shadowed");
+        let NodeKind::PlacedDocument(p) = &d.node(vectorcraft_doc::NodeId(50)).unwrap().kind else { panic!("expected a placed document") };
+        let read = vectorcraft_doc::placed_document::read(p, &d.images[&p.key].bytes).expect("the read");
+        let measured = || measured_past_crop(p, &read).map(|painted| painted.is_some());
+        let within = {
+            let _measuring = Measuring::begin(&p.key).expect("nothing is measured yet");
+            measured()
+        };
+        assert_eq!([within, measured()], [None, Some(true)], "while it is measured, then after");
+    }
+
+    /// Of two files that place each other, each is found to paint past the box it is cropped to, whichever
+    /// is measured first.
+    #[test]
+    fn files_that_place_each_other_are_both_measured_past_their_crops() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let _serial = serial();
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let cropped = |key: &str| PlacedDocument { bounding: true, ..linked_placement(key, "/art/mutual.vectorcraft") };
+        let place = |key: &str| Arc::new(Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(cropped(key)))));
+        // The layer that casts a shadow past the page is in one file only.
+        let page = Node::path(NodeId(3), craft_geom::shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut layer = Node::group(NodeId(4), vec![Arc::new(page)]);
+        let params = serde_json::json!({"x": 14, "y": 10, "blur": 1, "opacity": 100});
+        layer.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        let keys = ["mutual-shadow", "mutual-plain"];
+        let blobs = keys.map(|key| ImageBlob::new("application/json", key.as_bytes().to_vec()));
+        let mut host = Document::new(100.0, 100.0);
+        host.images.extend(keys.map(String::from).into_iter().zip(blobs.clone()));
+        let arts = [vec![Arc::new(layer), place(keys[1])], vec![place(keys[0])]];
+        for ((key, blob), art) in keys.iter().zip(&blobs).zip(arts) {
+            let mut file = Document::new(40.0, 20.0);
+            file.images.clone_from(&host.images);
+            vectorcraft_doc::placed_document::prime(&cropped(key), blob.bytes.clone(), (file, Node::group(NodeId(1), art), frame));
+        }
+        assert_eq!(keys.map(|key| painted_past_crop(&host, &cropped(key)).is_some()), [true, true]);
+    }
+
+    /// The objects of the files placed in a file count for each place that shows them, also when a file
+    /// was read from another buffer with the same bytes. A file that places itself counts as deep as it is drawn.
     #[test]
     fn the_objects_of_nested_files_count_for_each_place() {
         use vectorcraft_doc::placed_document::{prime, read_cached_file};
@@ -3134,8 +3186,11 @@ mod tests {
         let half = read_as("counted-half", vec![object; MOST_EXACT_OBJECTS / 2], &[]);
         let once = read_as("counted-once", vec![place("counted-half")], &["counted-half"]);
         let twice = read_as("counted-twice", vec![place("counted-half"); 2], &["counted-half"]);
+        assert_eq!([&half, &once, &twice].map(few_objects), [true, true, false]);
+        // Each level of the second file shows four times as many as the one around it.
         let itself = read_as("counted-itself", vec![place("counted-itself")], &["counted-itself"]);
-        assert_eq!([&half, &once, &twice, &itself].map(few_objects), [true, true, false, false]);
+        let often = read_as("counted-often", vec![place("counted-often"); 4], &["counted-often"]);
+        assert_eq!([&itself, &often].map(few_objects), [true, false], "files that place themselves");
     }
 
     /// A preview whose color settings were dropped for those of others is not taken for a new one, which would
