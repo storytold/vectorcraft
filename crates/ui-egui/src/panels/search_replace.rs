@@ -624,7 +624,7 @@ impl SearchReplaceUi {
 
         if rows.is_empty() {
             let mut r = alloc(ConditionField::Opacity);
-            r.number = Some((f64::from(node.opacity) * 100.0).round());
+            r.number = Some(f64::from(node.opacity) * 100.0);
             rows.push(r);
         }
 
@@ -2120,7 +2120,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn captured_shape_is_cleared_after_document_switch() {
         use crate::tests::panel_harness::Panel;
 
@@ -2146,6 +2145,20 @@ mod tests {
         assert_eq!(state.replace_shape_label, None);
         assert_eq!(state.replace_shape_doc, None);
         assert!(!panel.enabled("Replace All"));
+    }
+
+    #[test]
+    fn from_selection_keeps_fractional_opacity_exact() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let id = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap());
+        s.execute("paint.setFill", &json!({"ids": [id.0], "none": true})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "none": true})).unwrap();
+        s.execute("object.setProps", &json!({"ids": [id.0], "opacity": 0.425})).unwrap();
+        let mut ui = SearchReplaceUi::default();
+        ui.populate_from_node(s.doc().unwrap().doc.node(id).unwrap());
+        let opacity = ui.conditions.iter().find(|row| row.field == ConditionField::Opacity).unwrap();
+        assert_eq!(opacity.number, Some(42.5));
     }
 
     #[test]

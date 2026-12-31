@@ -200,7 +200,7 @@ impl PathFilter {
 }
 
 /// Typed path sub-filter payload used when `ConditionField::Type` targets `ObjectKind::Path`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(tag = "mode", rename_all = "camelCase")]
 pub enum PathSubFilter {
     #[default]
@@ -510,6 +510,55 @@ pub enum ReplaceAction {
     /// Replaces each matched object in place with a copy of the template node ID fitted to the
     /// target object's geometric bounds.
     Shape(u64),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+enum ReplaceActionSerde {
+    None,
+    Text(String),
+    FillColor(#[serde(with = "opt_color_serde")] Option<Color>),
+    StrokeColor(#[serde(with = "opt_color_serde")] Option<Color>),
+    FillSwatch { swatch: String, tint: Option<f64> },
+    StrokeSwatch { swatch: String, tint: Option<f64> },
+    StrokeWeight(f64),
+    Opacity(f64),
+    Font(String),
+    FontSize(f64),
+    Name(String),
+    Shape(u64),
+}
+
+impl<'de> Deserialize<'de> for ReplaceAction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if let Some(kind) = value.get("kind").and_then(Value::as_str)
+            && matches!(kind, "fillColor" | "strokeColor")
+            && let Some(swatch) = value.get("value").and_then(|v| v.get("swatch")).and_then(Value::as_str)
+        {
+            let tint = value.get("value").and_then(|v| v.get("tint")).and_then(Value::as_f64);
+            return Ok(if kind == "fillColor" {
+                Self::FillSwatch { swatch: swatch.to_owned(), tint }
+            } else {
+                Self::StrokeSwatch { swatch: swatch.to_owned(), tint }
+            });
+        }
+        let parsed: ReplaceActionSerde = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(match parsed {
+            ReplaceActionSerde::None => Self::None,
+            ReplaceActionSerde::Text(v) => Self::Text(v),
+            ReplaceActionSerde::FillColor(v) => Self::FillColor(v),
+            ReplaceActionSerde::StrokeColor(v) => Self::StrokeColor(v),
+            ReplaceActionSerde::FillSwatch { swatch, tint } => Self::FillSwatch { swatch, tint },
+            ReplaceActionSerde::StrokeSwatch { swatch, tint } => Self::StrokeSwatch { swatch, tint },
+            ReplaceActionSerde::StrokeWeight(v) => Self::StrokeWeight(v),
+            ReplaceActionSerde::Opacity(v) => Self::Opacity(v),
+            ReplaceActionSerde::Font(v) => Self::Font(v),
+            ReplaceActionSerde::FontSize(v) => Self::FontSize(v),
+            ReplaceActionSerde::Name(v) => Self::Name(v),
+            ReplaceActionSerde::Shape(v) => Self::Shape(v),
+        })
+    }
 }
 
 impl ReplaceAction {
@@ -947,9 +996,31 @@ fn matching_text_slices(t: &TextObject, compiled: &[CompiledCond], slices: Vec<R
     slices
         .into_iter()
         .filter(|slice| {
-            let style_conds = compiled[slice.clone()].iter().filter(|c| c.is_per_run_style());
-            let style_conds: Vec<&CompiledCond> = style_conds.collect();
-            style_conds.is_empty() || t.runs.iter().any(|run| style_conds.iter().all(|c| c.matches_run(t, run, mode)))
+            let group = &compiled[slice.clone()];
+            let style_conds: Vec<&CompiledCond> = group.iter().filter(|c| c.is_per_run_style()).collect();
+            if style_conds.is_empty() {
+                return true;
+            }
+            let matching_runs: Vec<bool> = t.runs.iter().map(|run| style_conds.iter().all(|c| c.matches_run(t, run, mode))).collect();
+            group
+                .iter()
+                .filter(|c| matches!(c, CompiledCond::Text { .. }))
+                .all(|cond| !text_ranges_in_runs(t, text_hit_ranges(t, cond), &matching_runs).is_empty())
+        })
+        .collect()
+}
+
+fn text_ranges_in_runs(t: &TextObject, ranges: Vec<(usize, usize)>, run_mask: &[bool]) -> Vec<(usize, usize)> {
+    ranges
+        .into_iter()
+        .filter(|(start, end)| {
+            let mut offset = 0usize;
+            t.runs.iter().enumerate().any(|(index, run)| {
+                let run_end = offset + run.text.len();
+                let contained = *start >= offset && *end <= run_end && run_mask.get(index).copied().unwrap_or(false);
+                offset = run_end;
+                contained
+            })
         })
         .collect()
 }
@@ -1508,11 +1579,11 @@ fn reuse_replacement_ids(
     }
     if let (Some(source_children), Some(replacement_children), Some(target_children)) =
         (source.children(), replacement.children_mut(), target.children())
+        && source_children.len() == replacement_children.len()
+        && source_children.len() == target_children.len()
     {
-        if source_children.len() == replacement_children.len() && source_children.len() == target_children.len() {
-            for ((source, replacement), target) in source_children.iter().zip(replacement_children).zip(target_children) {
-                reuse_replacement_ids(source, std::sync::Arc::make_mut(replacement), target, copied_ids, source_ids);
-            }
+        for ((source, replacement), target) in source_children.iter().zip(replacement_children).zip(target_children) {
+            reuse_replacement_ids(source, std::sync::Arc::make_mut(replacement), target, copied_ids, source_ids);
         }
     }
     if let (Some(source_mask), Some(replacement_mask), Some(target_mask)) =
@@ -1693,15 +1764,7 @@ fn execute_search_replace_for(s: &mut Session, query: &SearchQuery, replace: &Re
                                     offset = end;
                                 }
                             } else {
-                                group_ranges.retain(|(start, end)| {
-                                    let mut offset = 0usize;
-                                    t.runs.iter().enumerate().any(|(index, run)| {
-                                        let run_end = offset + run.text.len();
-                                        let contained = *start >= offset && *end <= run_end && group_mask.get(index).copied().unwrap_or(false);
-                                        offset = run_end;
-                                        contained
-                                    })
-                                });
+                                group_ranges = text_ranges_in_runs(t, group_ranges, &group_mask);
                             }
                         }
                         ranges.extend(group_ranges);
@@ -1909,8 +1972,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        let result = execute_search_replace(&mut s, &query, &ReplaceAction::FillSwatch { swatch: "Spot Green".into(), tint: None }).unwrap();
-        assert_eq!(result.updated, 1);
+        let result =
+            s.execute("edit.findReplace", &json!({"query": query, "replace": {"kind": "fillColor", "value": {"swatch": "Spot Green"}}})).unwrap();
+        assert_eq!(result["updated"], 1);
         let fill = s.doc().unwrap().doc.node(target).unwrap().appearance.fill_paint();
         assert!(matches!(fill, Paint::Solid { swatch: Some(name), .. } if name == "Spot Green"));
     }
@@ -2687,9 +2751,44 @@ mod tests {
         assert_eq!(evaluate_query(&s, &query).unwrap(), vec![id]);
         s.menu.guides_locked = true;
         assert!(evaluate_query(&s, &query).unwrap().is_empty());
+        let artboard_query = SearchQuery { scope: SearchScope::Artboard(0), ..query.clone() };
+        assert!(evaluate_query(&s, &artboard_query).unwrap().is_empty());
         let result = execute_search_replace(&mut s, &query, &ReplaceAction::Name("Changed".into())).unwrap();
         assert_eq!(result.matched, 0);
         assert_eq!(s.doc().unwrap().doc.node(id).unwrap().name.as_deref(), Some("Guide path"));
+    }
+
+    #[test]
+    fn shape_replacement_respects_lock_guides_for_group_descendants() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let guide = NodeId(s.execute("shape.line", &json!({"x1": 20, "y1": 20, "x2": 80, "y2": 20})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Mark guide", |d, _| {
+            if let NodeKind::Path { guide, .. } = &mut d.node_mut(guide).unwrap().kind {
+                *guide = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let target = NodeId(s.execute("object.group", &json!({"ids": [guide.0]})).unwrap()["id"].as_u64().unwrap());
+        s.execute("object.setProps", &json!({"ids": [target.0], "name": "Guide holder"})).unwrap();
+        let template = NodeId(s.execute("shape.rectangle", &json!({"x": 100, "y": 20, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap());
+        let query = SearchQuery {
+            conditions: vec![SearchCondition {
+                field: ConditionField::Name,
+                op: ConditionOp::Equals,
+                value: ConditionValue::Name { value: "Guide holder".into() },
+            }],
+            ..Default::default()
+        };
+        s.menu.guides_locked = true;
+        let locked = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(locked.skipped, 1);
+        assert!(matches!(s.doc().unwrap().doc.node(target).unwrap().kind, NodeKind::Group { .. }));
+        s.menu.guides_locked = false;
+        let unlocked = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(unlocked.updated, 1);
+        assert!(matches!(s.doc().unwrap().doc.node(target).unwrap().kind, NodeKind::Path { .. }));
     }
 
     #[test]
@@ -2961,7 +3060,7 @@ mod tests {
         };
         let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
         assert_eq!(result, SearchReplaceResult { matched: 2, updated: 1, skipped: 1 });
-        assert_eq!(s.doc().unwrap().doc.node(protected_child).unwrap().visible, false);
+        assert!(!s.doc().unwrap().doc.node(protected_child).unwrap().visible);
 
         let undo_before_repeat = s.doc().unwrap().history.undo.len();
         let repeated = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
