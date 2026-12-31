@@ -288,6 +288,25 @@ fn marks_go_outside_a_clipping_sublayer_but_stay_in_a_clipping_top_layer() {
     assert_eq!(stack.iter().position(|id| *id == mark), stack.iter().position(|id| *id == art).map(|i| i + 1), "{stack:?}");
 }
 
+/// The visual mark on a repeat of a brushed line ends with the brush art.
+#[test]
+fn visual_bounds_of_a_repeat_end_with_its_brush_art() {
+    let mut s = session();
+    let line = NodeId(s.execute("shape.line", &json!({"x1": 50, "y1": 50, "x2": 150, "y2": 50})).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[line]);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+    s.execute("brush.apply", &json!({"name": "3 pt. Round"})).unwrap();
+    let r = s.execute("object.repeat.grid", &json!({"ids": [line.0], "rows": 1, "cols": 1})).unwrap();
+    let repeat = NodeId(r["id"].as_u64().unwrap());
+    select(&mut s, &[repeat]);
+    let r = s.execute(COMMAND, &json!({"style": "rectangle", "bounds": "visual"})).unwrap();
+    let mark = marks_bounds(&s, ids_of(&r)[0]);
+    // The 3 pt nib paints 1.5 pt around the line.
+    let off = [mark.x0 - 48.5, mark.y0 - 48.5, mark.x1 - 151.5, mark.y1 - 51.5];
+    assert!(off.iter().fold(0.0_f64, |most, d| most.max(d.abs())) < 0.1, "the mark is on the brush art: {mark:?}");
+}
+
 #[test]
 fn marks_on_envelope_sources_follow_the_drawn_bounds_once_per_live_object() {
     for nested in [false, true] {
