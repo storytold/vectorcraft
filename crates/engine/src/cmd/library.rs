@@ -2423,6 +2423,7 @@ fn graphic_to_place(mut doc: Document) -> (Clipboard, bool) {
 fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.use";
     super::switch_or(p, "defaultsOnly", false, C)?;
+    super::paint::check_selection_mesh_points(s, p, fills_with_color(p, C)?, C)?;
     match (Kind::of(p, C)?, p.get("place").and_then(Value::as_str)) {
         (Kind::Graphic, _) => match super::text_param(p, "place", C)? {
             Some("linked") => return linked::use_linked(s, p),
@@ -2432,7 +2433,6 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
         (_, Some("linked")) => return Err(bad(C, "only a graphic can be placed linked")),
         _ => {}
     }
-    super::paint::check_selection_mesh_points(s, p, fills_with_color(p, C)?, C)?;
     // A replay (the journal) carries what the item was, so it doesn't depend on the library.
     let recorded = p.get("recorded").cloned();
     let (kind, data) = match recorded {

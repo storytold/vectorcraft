@@ -549,7 +549,10 @@ fn a_journaled_library_color_on_mesh_points_colors_the_same_points() {
     // A list that the command can't use is refused before a swatch comes into the document.
     let before = s.doc().unwrap().history.undo.len();
     let points = json!([{"id": m.0, "points": [1]}]);
+    let placed = json!({"path": "missing.svg", "name": "Mark"});
     for (command, params) in [
+        ("library.use", json!({"kind": "graphic", "place": "linked", "recorded": placed, "meshPoints": points})),
+        ("library.use", json!({"library": lib, "kind": "fillColor", "item": plain_color, "meshPoints": [{"id": m.0, "index": 1, "anchors": [2]}]})),
         ("library.use", json!({"library": lib, "kind": "fillColor", "item": plain_color, "to": "stroke", "meshPoints": points})),
         ("library.use", json!({"library": lib, "kind": "fillColor", "item": plain_color, "meshPoints": [{"id": m.0, "points": [9]}]})),
         ("swatch.library.add", json!({"library": "web-safe-216", "names": ["#FF6600"], "meshPoints": points})),
