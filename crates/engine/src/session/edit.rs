@@ -449,8 +449,9 @@ pub(crate) struct Settled {
     /// The Global Edit members the edit reached besides the selection.
     spread: Propagation,
     snapped: bool,
-    /// Type kept wrap shapes that no longer fit ([`cmd::textwrap::WrapRefreshBudget::warning`]).
-    pub(crate) wrap_warning: Option<&'static str>,
+    /// Released clips lost text wrap options ([`cmd::fit_released_clips`]), and type kept wrap shapes that no
+    /// longer fit ([`cmd::textwrap::WrapRefreshBudget::warning`]).
+    pub(crate) wrap_warnings: Vec<&'static str>,
     /// The inline graphics' cache for the settled document.
     pub inline: Option<cmd::inline::Resolved>,
 }
@@ -481,12 +482,13 @@ pub(crate) fn settle(
             restore_peer_profiles(before, Arc::make_mut(doc), &spread.edited);
         }
     }
+    cmd::globaledit::settle_expanded_art(before, doc, mesh_effect, &selection.objects, &spread.edited)?;
     // After Global Edit, which can take the Pathfinder effect around a copy from the other members too.
     cmd::intertwine::settle_moved_copies(before, doc);
     // The whole key moves, with the objects in it that the edit did not name. A clipping
     // group measures as its mask, so each object inside the key is checked on its own.
     let held_ids = held_keys.map(|keys| keys.hold(Arc::make_mut(doc))).unwrap_or_default();
-    let (inline, snapped, wrap_warning) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
+    let (inline, snapped, wrap_warnings) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
     // Art made again above can leave a Template Repeater without the source the edit kept.
     doc.recheck_template_sources()?;
     // A later edit that commits a changed copy of this document is not checked for these Repeaters.
@@ -505,11 +507,14 @@ pub(crate) fn settle(
     {
         return Err(out_of_range());
     }
-    Ok(Settled { spread, snapped, wrap_warning, inline })
+    Ok(Settled { spread, snapped, wrap_warnings, inline })
 }
 
+/// The error of an edit whose result reaches past the canvas or places a pattern at coordinates that are not finite.
+pub(crate) const OUT_OF_RANGE: &str = "result would exceed the canvas (coordinates out of range)";
+
 fn out_of_range() -> EngineError {
-    EngineError::Other("result would exceed the canvas (coordinates out of range)".into())
+    EngineError::Other(OUT_OF_RANGE.into())
 }
 
 fn refresh_after_edit(
@@ -519,9 +524,11 @@ fn refresh_after_edit(
     selection: &mut Selection,
     inline_resolved: Option<&cmd::inline::Resolved>,
     placed_backdrops: &HashSet<NodeId>,
-) -> Result<(Option<cmd::inline::Resolved>, bool, Option<&'static str>)> {
+) -> Result<(Option<cmd::inline::Resolved>, bool, Vec<&'static str>)> {
     // Clips keep their clipping paths, or stop clipping without them.
     cmd::refresh_clips(before, Arc::make_mut(doc))?;
+    // Placed documents forget what Transform effects that are gone from around them did to their art.
+    vectorcraft_render::effects::drop_stale_around(before, Arc::make_mut(doc));
     // The variants of an edited symbol take its options before their instances go on the pixel grid,
     // and its art as snapped before anything measures them.
     let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
@@ -538,6 +545,8 @@ fn refresh_after_edit(
     snapped |= refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
     let bound_art = bound_art.into_iter().map(|id| (id, bound_node(doc, id))).collect::<Vec<_>>();
     let (rebuilt, rebuilt_snap) = refresh_rebuilt_art(before, Arc::make_mut(doc))?;
+    // The edit, the first step above or a rebuilt Shaper Group can have released a clip.
+    let wrap_dropped = cmd::fit_released_clips(before, doc)?;
     refresh_blend_matches(before, doc);
     snapped |= rebuilt_snap;
     let mut resolved = None;
@@ -585,7 +594,8 @@ fn refresh_after_edit(
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
         cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     }
-    Ok((resolved, snapped, wrap.warning()))
+    let warnings = wrap_dropped.then_some(vectorcraft_flatten::wraps::WRAPS_DROPPED).into_iter().chain(wrap.warning()).collect();
+    Ok((resolved, snapped, warnings))
 }
 
 impl Session {
@@ -989,7 +999,7 @@ impl Session {
         // The Global Edit members the edit reached besides the selection.
         let mut spread = Propagation::default();
         let mut snapped = false;
-        let mut wrap_warning = None;
+        let mut wrap_warnings = vec![];
         let mut commit = true;
         // Generated Repeaters whose placed samples belong to this edit.
         let mut placed_backdrops = HashSet::new();
@@ -1039,7 +1049,7 @@ impl Session {
             })?;
             if commit {
                 st.inline_resolved = settled.inline;
-                wrap_warning = settled.wrap_warning;
+                wrap_warnings = settled.wrap_warnings;
             }
             Ok(v)
         });
@@ -1120,9 +1130,7 @@ impl Session {
                 Err(e)
             }
         };
-        if let Some(warning) = wrap_warning {
-            self.note_settled_warning(warning);
-        }
+        wrap_warnings.into_iter().for_each(|warning| self.note_settled_warning(warning));
         if !previewing {
             self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         }
@@ -1411,6 +1419,21 @@ impl Session {
         {
             kept.push(warning.to_string());
         }
+    }
+
+    /// Collect a preview's individual warnings, falling back to its warning text.
+    pub(crate) fn note_settled_preview_warnings(&mut self, reply: &Value) {
+        for warning in Self::reply_warnings(reply) {
+            self.note_settled_warning(warning);
+        }
+    }
+
+    /// Read the warnings from `warningDetails`, skipping entries that are empty or are not text.
+    /// Use `warning` when no entry remains.
+    pub(crate) fn reply_warnings(reply: &Value) -> Vec<&str> {
+        let details: Vec<_> =
+            reply["warningDetails"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|warning| !warning.is_empty()).collect();
+        if details.is_empty() { reply["warning"].as_str().into_iter().collect() } else { details }
     }
 
     /// Run `f`, and → its result with the warnings of the edits and of the previews that settling an
@@ -2108,9 +2131,7 @@ impl Session {
                 if tool_preview {
                     self.mark_pen_endpoint(cmd);
                 }
-                if let Some(w) = v.get("warning").and_then(Value::as_str) {
-                    self.note_settled_warning(w);
-                }
+                self.note_settled_preview_warnings(&v);
             }
             Err(e) => self.note_settled_warning(&e.to_string()),
         }
@@ -2163,6 +2184,8 @@ impl Session {
         // so the snapshot the interaction previews from and goes back to holds it.
         if !self.in_interaction() {
             self.finish_tool_edit_later()?;
+            // Those of an interaction that ended without a commit or a cancel.
+            self.preview_effect_origins.clear();
         }
         self.clear_deferred_overlay_cache();
         let paint = self.paint.clone();
@@ -2273,7 +2296,12 @@ impl Session {
         let place = self.preview_text_place();
         let had_place = self.has_preview_text_place();
         self.move_dialog_text_place_to_base();
+        self.preview_effect_origins.clear();
         let r = self.apply_preview(cmd, params, stored_snap_warning);
+        if r.is_err() {
+            // A failed preview is taken off, with what its steps noted.
+            self.preview_effect_origins.clear();
+        }
         if let Some(it) = self.active_mut().and_then(|st| {
             let shown = &st.doc;
             st.interaction.as_mut().filter(|it| Arc::ptr_eq(shown, &it.doc))
@@ -2528,6 +2556,9 @@ impl Session {
         // Plug-in events wait for an open interaction only: a commit with none open ends nothing.
         let open = self.in_interaction() || self.holds_interaction();
         let r = self.commit_interaction_unwatched();
+        if !self.in_interaction() {
+            self.preview_effect_origins.clear();
+        }
         if let Some(before) = before {
             self.reveal_since(&before);
         }
@@ -2748,7 +2779,7 @@ impl Session {
         // The Action Studio list records the committed edit too: the journal block in
         // `execute` was skipped while the preview's interaction was open.
         let outer = self.set_drawn_by_hand(self.drawn_by_hand | by_tool);
-        let live = self.record_action_studio_after(&entry.0, &entry.1, stroke_before, stroke_art);
+        let live = self.record_action_studio_after(&entry.0, &entry.1, stroke_before, stroke_art, &art_before, Vec::new());
         self.set_drawn_by_hand(outer);
         self.keep_take_back(live);
         self.journal_in_undo_groups(doc, &grouped, journal);
@@ -2902,6 +2933,7 @@ impl Session {
         if journal_dropped {
             self.journal_dropped_preview_commands();
         }
+        self.preview_effect_origins.clear();
         self.restore_preview_appearance_item();
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
@@ -4024,6 +4056,15 @@ mod tests {
     use serde_json::json;
 
     use super::Session;
+
+    #[test]
+    fn reply_warnings_skips_empty_and_non_string_details() {
+        let reply = json!({"warning": "Fallback", "warningDetails": ["", 42, "First", null, "Second"]});
+        assert_eq!(Session::reply_warnings(&reply), ["First", "Second"]);
+
+        let reply = json!({"warning": "Fallback", "warningDetails": ["", false]});
+        assert_eq!(Session::reply_warnings(&reply), ["Fallback"]);
+    }
 
     /// A paint chosen again as a swatch, with only its place changed, is taken whole: its place does not go to
     /// the other paint that the target has.

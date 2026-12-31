@@ -29,6 +29,37 @@ fn selected(ids: &[NodeId]) -> Selection {
     s
 }
 
+/// The area where a press looks for selected art holds a line with a round 40 pt nib by its 1 pt
+/// stroke, where a click finds the line, and not by its brush art. The line runs down x = 100 from
+/// y = 70 to y = 130, as a plain object and as a turned blend key.
+#[test]
+fn the_painted_box_of_a_brushed_line_holds_its_stroke() {
+    for turned in [false, true] {
+        let mut d = Document::new(500.0, 500.0);
+        let mut brushes = vectorcraft_brush::library(&d);
+        let round = brushes.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = round else { panic!("the 3 pt. Round brush") };
+        nib.size = 40.0;
+        vectorcraft_brush::store(&mut d, &brushes);
+        let id = d.alloc_id();
+        let mut look = Appearance::default_art();
+        look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let line = |from: (f64, f64), to: (f64, f64)| Node::path(id, craft_geom::shapes::line(from.into(), to.into()), look);
+        if turned {
+            add_turned_blend_key(&mut d, line((70.0, 100.0), (130.0, 100.0)));
+        } else {
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, line((100.0, 70.0), (100.0, 130.0))).unwrap();
+        }
+        let (s, p) = (selected(&[id]), paint());
+        let c = ToolContext { isolation: d.parent_of(id), ..cx(&d, &s, &p) };
+        let painted = painted_bounds(&c).unwrap();
+        assert!(painted.contains_rect(Rect::new(99.6, 70.0, 100.4, 130.0)), "turned {turned}: {painted:?}");
+        // The nib paints 20 pt past the line on every side.
+        assert!(Rect::new(88.0, 58.0, 112.0, 142.0).contains_rect(painted), "turned {turned}: {painted:?}");
+    }
+}
+
 #[track_caller]
 fn assert_rect(got: Rect, want: Rect, why: &str) {
     let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];

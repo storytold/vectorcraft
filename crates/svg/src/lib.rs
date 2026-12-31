@@ -434,9 +434,13 @@ pub struct Output {
     /// Notes on the options: one the export didn't apply or applied another way (an encoding, a
     /// font embedded whole).
     pub setting_notes: Vec<String>,
+    /// How the type was written.
+    pub written_type: WrittenType,
     /// The encoding [`Self::bytes`] writes.
     pub encoding: Encoding,
 }
+
+pub use vectorcraft_text::WrittenType;
 
 impl Output {
     /// The file: the SVG in its encoding (UTF-16 after a byte order mark).

@@ -853,6 +853,7 @@ const STEP_REFERENCES: &[&str] = &[
     "to",
     "toItem",
     "typePath",
+    "typeSelection",
     "uid",
     "version",
 ];

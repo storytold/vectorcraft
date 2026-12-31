@@ -37,7 +37,7 @@ use super::artboards;
 use super::grid::pref_color;
 use super::outline::OVERLAY_MAX_ANCHORS;
 use crate::VectorcraftApp;
-use crate::caches::PrintTilingInputs;
+use crate::caches::{PrintTilingInputs, first_paper};
 use crate::doc_windows::Win;
 
 #[cfg(test)]
@@ -367,10 +367,12 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
             vectorcraft_text::shared_layout_inputs(),
         ];
         let key = (key, stamp, inputs);
-        let kept = app.canvas.print_tiling.as_mut().filter(|(kept, _)| kept.key == key).and_then(|(kept, pages)| {
+        let first_paper = first_paper(&app.session, &st.doc);
+        let same_inputs = |kept: &PrintTilingInputs| kept.key == key && kept.first_paper == first_paper;
+        let kept = app.canvas.print_tiling.as_mut().filter(|(kept, _)| same_inputs(kept)).and_then(|(kept, pages)| {
             let reads = reads_revision();
             // A process-wide change only prompts a comparison of this document's held reads.
-            if reads != kept.checked_reads && printtiling::held_reads(&st.doc) != kept.placed_reads {
+            if reads != kept.checked_reads && printtiling::held_reads(&app.session, &st.doc) != kept.placed_reads {
                 return None;
             }
             kept.checked_reads = reads;
@@ -379,12 +381,12 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
         let pages = kept.unwrap_or_else(|| {
             // Sample before scanning so changes during a scan still prompt a later comparison.
             let mut checked_reads = reads_revision();
-            let placed_reads = printtiling::held_reads(&st.doc);
-            let result = printtiling::pages(&st.doc);
+            let placed_reads = printtiling::held_reads(&app.session, &st.doc);
+            let result = printtiling::pages(&app.session, &st.doc);
             app.canvas.print_tiling_failed = (ppd.is_some() && result.is_err()).then_some(now);
             let after = reads_revision();
             if after != checked_reads {
-                if printtiling::held_reads(&st.doc) == placed_reads {
+                if printtiling::held_reads(&app.session, &st.doc) == placed_reads {
                     checked_reads = after;
                 } else if let Some(ctx) = &app.ui_ctx {
                     // The layout may have missed the new read. Keep the earlier snapshot for the retry.
@@ -392,7 +394,7 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
                 }
             }
             let pages = Arc::new(result.unwrap_or_default());
-            app.canvas.print_tiling = Some((PrintTilingInputs { key, checked_reads, placed_reads }, Arc::clone(&pages)));
+            app.canvas.print_tiling = Some((PrintTilingInputs { key, first_paper, checked_reads, placed_reads }, Arc::clone(&pages)));
             pages
         });
         if ppd.is_some()

@@ -861,7 +861,7 @@ fn errors_say_what_the_postscript_error_means() {
 /// `undefined`, which the warning words on its own.
 #[test]
 fn every_postscript_error_the_reader_raises_has_a_meaning() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("import");
+    let dir = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("src").join("import");
     let mut raised = std::collections::BTreeSet::new();
     let mut stack = vec![dir];
     while let Some(d) = stack.pop() {

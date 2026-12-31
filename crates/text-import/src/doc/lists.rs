@@ -341,7 +341,7 @@ impl Items {
             0x840F | 0x845E | 0x8411 | 0x8460 if keeps_indent => {}
             0x840F | 0x845E => {
                 // What was added to the indent before is replaced with it.
-                (para.nest80, para.nest) = (None, None);
+                para.forget_added();
                 para.set(sprm, op);
             }
             0x840E | 0x845D | 0x8411 | 0x8460 | 0x2403 | 0x2461 | 0xA413 | 0xA414 => para.set(sprm, op),
@@ -445,12 +445,14 @@ impl Reader<'_> {
         let mut open = self.fields.open();
         loop {
             let segment = text.get(paragraph.clone()).unwrap_or_default();
+            // The formatting of the paragraph's mark is known, and counted, already.
+            let of_mark = segment.last().map(|last| (formats.key(last), mark.deleted));
             let mut read = None;
             for (at, ch) in (paragraph.start..).zip(segment).filter(|(_, ch)| ch.0 == '\u{13}') {
                 let key = formats.key(ch);
-                let deleted = match read {
-                    Some((of, deleted)) if of == key => deleted,
-                    _ => self.chars(key, &base, formats, prl_left, cmd)?.deleted,
+                let deleted = match read.iter().chain(&of_mark).find(|(of, _)| *of == key) {
+                    Some(&(_, deleted)) => deleted,
+                    None => self.chars(key, &base, formats, prl_left, cmd)?.deleted,
                 };
                 read = Some((key, deleted));
                 if !deleted {

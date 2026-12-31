@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use craft::i18n::{CatalogSource, Han, I18n, fmt_plain};
 use vectorcraft_engine::cmd::library::TEXT_ITEM_LOSSES;
+use vectorcraft_eps::{UNKNOWN_OPERATORS, UNKNOWN_PART, UNREAD_KINDS};
 
 pub use craft::i18n::Lang;
 
@@ -655,6 +656,7 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
     }
     // The hook sees only values that are not between quotes; a quoted value stays as written.
     catalog.message_with(lang, s, &|m, key, value| match key {
+        key if key != "n" && lists_unread_kinds(m.english) => unread_kinds(catalog, lang, value, m.captures.iter().any(|(name, _)| *name == "n")),
         "kinds" => left_out_kinds(lang, s, m.captures),
         "lost" if TEXT_ITEM_LOSS_WARNINGS.contains(&m.english) => text_item_losses(catalog, lang, value),
         "first" if crate::sysclip::PASTED_WITH_LOSSES.contains(&m.english) => Some(note_in(catalog, lang, value)),
@@ -866,6 +868,76 @@ fn text_item_losses(catalog: &I18n, lang: Lang, value: &str) -> Option<String> {
     let Some((head, last)) = value.rsplit_once(" and ") else { return translate(value) };
     let entries: Option<Vec<_>> = head.split(", ").chain(std::iter::once(last)).map(translate).collect();
     localized_list(catalog, lang, &entries?, "{0} and {1}")
+}
+
+/// The catalog context of [`UNREAD_KINDS`], [`UNKNOWN_OPERATORS`] and [`UNKNOWN_PART`].
+const UNREAD_KIND_CONTEXT: &str = "unread-kind";
+
+/// Whether the message template `english` lists kinds of art that the reader of `.ai` and EPS files leaves out or stops
+/// at: its error (`unread_error` in `crates/eps-read/src/import/ai.rs`), or a note on left-out art
+/// (`crates/eps-read/src/import/native/slots.rs`).
+fn lists_unread_kinds(english: &str) -> bool {
+    (english.starts_with("it has {") && english.ends_with("}, which VectorCraft doesn't read from it yet"))
+        || english.starts_with("hidden layers have art this can't read ({")
+        || english.starts_with("art VectorCraft can't read from the file yet is left out ({")
+}
+
+/// Translates a list of [`UNREAD_KINDS`] and operators in backticks, whose entries are separated by `, ` and, before the
+/// last one, ` and `. A kind is shown by its `unread-kind` row, operators and the names of unknown parts stay as written; the entries are joined with
+/// the `variable-list-*` rows. `shortened` says that a count of further kinds follows the list, so all its entries join as
+/// those in the middle of a list do. `None` for a list with any other entry.
+fn unread_kinds(catalog: &I18n, lang: Lang, list: &str, shortened: bool) -> Option<String> {
+    let mut entries = Vec::new();
+    let mut end = "{0}, {1}";
+    let mut rest = list;
+    loop {
+        let (entry, after) = unread_kind(catalog, lang, rest)?;
+        entries.push(entry);
+        rest = if after.is_empty() {
+            break;
+        } else if let Some(last) = after.strip_prefix(" and ") {
+            end = "{0} and {1}";
+            last
+        } else {
+            after.strip_prefix(", ")?
+        };
+    }
+    if shortened {
+        let row = catalog.get(lang, "variable-list-middle", "{0}, {1}").unwrap_or("{0}, {1}");
+        return entries.into_iter().reduce(|list, entry| fmt_plain(row, &[("0", &list), ("1", &entry)]));
+    }
+    localized_list(catalog, lang, &entries, end)
+}
+
+/// The entry at the start of `list` in `lang`, and the text after it ([`unread_kinds`]).
+fn unread_kind<'a>(catalog: &I18n, lang: Lang, list: &'a str) -> Option<(String, &'a str)> {
+    let row = |name: &'static str| catalog.get(lang, UNREAD_KIND_CONTEXT, name).unwrap_or(name);
+    if let Some(operator) = list.strip_prefix('`') {
+        let (entry, after) = list.split_at(unread_kind_end(operator, "`")? + 1);
+        return Some((entry.to_string(), after));
+    }
+    for (entry, name) in [(UNKNOWN_OPERATORS, "ops"), (UNKNOWN_PART, "type")] {
+        let (before, close) = entry.split_once(&format!("{{{name}}}"))?;
+        if let Some(value) = list.strip_prefix(before) {
+            let end = unread_kind_end(value, "`)")?;
+            return Some((fmt_plain(row(entry), &[(name, &value[..end - close.len()])]), &value[end..]));
+        }
+    }
+    UNREAD_KINDS.iter().find_map(|kind| {
+        let after = list.strip_prefix(kind)?;
+        unread_kind_boundary(after).then(|| (row(kind).to_string(), after))
+    })
+}
+
+/// Where the entry that `value` starts with ends: after the first `close` at an [`unread_kind_boundary`]. The name of an
+/// operator can hold a backtick.
+fn unread_kind_end(value: &str, close: &str) -> Option<usize> {
+    value.match_indices(close).map(|(start, mark)| start + mark.len()).find(|&end| unread_kind_boundary(&value[end..]))
+}
+
+/// Whether an entry of [`unread_kinds`]'s list can end before `after`.
+fn unread_kind_boundary(after: &str) -> bool {
+    after.is_empty() || after.starts_with(", ") || after.starts_with(" and ")
 }
 
 /// The catalog context of the page box names in a Crop To menu. The plain rows of "Crop", "Trim" and

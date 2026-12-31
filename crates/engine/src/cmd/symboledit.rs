@@ -17,7 +17,9 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TypeFragment};
+use vectorcraft_doc::{
+    Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TransformedMasks, TypeFragment,
+};
 
 use super::brushsym::{fit_parts, natural_size, place_xf};
 use super::{EngineError, Result, Session, bad, number_or, object_param, ok};
@@ -807,6 +809,8 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             continue;
         };
         let targets: Vec<_> = ids.iter().map(|id| stored[id]).collect();
+        // A frame of the definition has the text space of its copy on the editing layer.
+        let spaces: Vec<_> = source.iter().map(|t| t.xf).collect();
         // Fonts the file carries that the editing layer's frames keep measure and draw the definition's.
         let (fitted, fonts) = super::fileio::fit_in_edited_fonts(doc, &source, |fonts| {
             let mut runs = vectorcraft_text::thread::story(&source);
@@ -821,7 +825,7 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             };
             ids.iter()
                 .zip(&targets)
-                .zip(super::threads::with_own_runs(super::threads::fitted_slices(&targets, &fragment, &source), own))
+                .zip(super::threads::with_own_runs(super::threads::fitted_slices(&targets, &fragment, &source, (&source, &spaces)), own))
                 .filter_map(|((id, t), (part, lead))| Some((*id, super::threads::fitted_frame(t, part, lead, t.optical_margin, t.vertical)?)))
                 .collect()
         });
@@ -895,21 +899,42 @@ fn put_guides_back(from: &Node, to: &mut Arc<Node>) {
 /// the art still has. Leaves the mode when the symbol or the layer is gone. Refuses art that holds
 /// an instance of the symbol itself. Reports whether pixel alignment moved geometry or rounded a painted stroke.
 pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwrap::WrapRefreshBudget) -> Result<bool> {
-    let Some(se) = d.symbol_edit.clone() else { return Ok(false) };
+    let Some(snapped) = write_back(before, d, wrap)? else { return Ok(false) };
+    // Before connectors, wrapped type and dimensions measure the instances of the symbol's variants.
+    super::brushsym::derive_variants(d, wrap)?;
+    Ok(snapped)
+}
+
+/// The symbol being edited in `d` when [`sync`] has yet to write the art of its editing layer back: the
+/// layer's art changed since `before`, and the symbol's own art did not.
+pub(super) fn waits_for_sync(before: &Document, d: &Document) -> Option<String> {
+    let edit = d.symbol_edit.as_ref()?;
+    before.symbol_edit.as_ref().filter(|b| b.layer == edit.layer)?;
+    let art = |d: &Document| d.symbols.iter().find(|s| s.name == edit.symbol).map(|s| s.art.clone());
+    if !Arc::ptr_eq(&art(before)?, &art(d)?) {
+        return None;
+    }
+    let (old, new) = (before.edit_layer_art(edit.layer)?, d.edit_layer_art(edit.layer)?);
+    (!same_art(&old, &new)).then(|| edit.symbol.clone())
+}
+
+/// [`sync`] without the art of the symbol's variants. `None` when it writes nothing back.
+pub(super) fn write_back(before: &Document, d: &mut Document, wrap: &mut super::textwrap::WrapRefreshBudget) -> Result<Option<bool>> {
+    let Some(se) = d.symbol_edit.clone() else { return Ok(None) };
     // The layer's art: ruler guides on it and on its sublayers are not part of the symbol.
     let art = d.edit_layer_art(se.layer);
     let (Some(art), Some(index)) = (art, d.symbols.iter().position(|x| x.name == se.symbol)) else {
         d.symbol_edit = None;
         let _ = d.remove_edit_layer(se.layer);
-        return Ok(false);
+        return Ok(None);
     };
     // Entering, and edits that left the layer's art alone, write nothing.
     let (old, old_group) = match before.symbol_edit.as_ref().filter(|b| b.layer == se.layer) {
-        None => return Ok(false),
+        None => return Ok(None),
         Some(b) => match before.edit_layer_art(se.layer) {
             // Turning on Align to Pixel Grid writes the art back too, so the layer shows it snapped.
             Some(old) if same_art(&old, &art) && (before.symbol_pixel_aligned(&se.symbol) || !d.symbol_pixel_aligned(&se.symbol)) => {
-                return Ok(false);
+                return Ok(None);
             }
             old => (old.unwrap_or_default(), b.group),
         },
@@ -918,11 +943,12 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
     }
     let inv = se.xf.inverse();
+    let mut masks = TransformedMasks::default();
     let parts: Vec<Arc<Node>> = art
         .iter()
         .map(|n| {
             let mut n = (**n).clone();
-            n.transform(inv, false);
+            n.transform_with(inv, false, &mut masks);
             Arc::new(n)
         })
         .collect();
@@ -952,7 +978,7 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         let snapped: Vec<Arc<Node>> = if group { stored.children().map(|c| c.to_vec()).unwrap_or_default() } else { vec![stored.clone()] };
         let mut snapped = snapped.into_iter().map(|n| {
             let mut n = (*n).clone();
-            n.transform(se.xf, false);
+            n.transform_with(se.xf, false, &mut masks);
             Arc::new(n)
         });
         if let Some(ch) = d.node_mut(se.layer).and_then(Node::children_mut) {
@@ -972,9 +998,7 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         e.changed = true;
         e.group = group;
     }
-    // Before connectors, wrapped type and dimensions measure the instances of the symbol's variants.
-    super::brushsym::derive_variants(d, wrap)?;
-    Ok(snapped)
+    Ok(Some(snapped))
 }
 
 #[cfg(test)]

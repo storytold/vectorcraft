@@ -84,7 +84,6 @@ impl VectorcraftApp {
         // Every entry point (desktop, web, tests) makes the app before its first pass.
         super::dialogs::install_catalogs();
         super::icons::register();
-        craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
         // The font menus and the first file opened need the installed fonts: catalog them now.
         vectorcraft_text::FontDb::global().scan_in_background();
@@ -307,7 +306,7 @@ impl VectorcraftApp {
             clipboard_in: None,
             clipboard_publishing: Default::default(),
             pending_url: None,
-            titlebar_from_env: false,
+            titlebar_from_env: None,
             desktop_keeps_frame: false,
             frame: Default::default(),
             graphics_adapter: None,
@@ -931,8 +930,10 @@ impl VectorcraftApp {
         // Type measured before the fonts changed is laid out again once nothing is under way in
         // its document. What it waits for ends with input or a command, each of which brings a
         // frame, so a wait asks for none.
-        if let (_, Some(warning)) = self.session.poll_fonts_with_warning() {
-            self.status(warning);
+        let (_, selection) = self.session.poll_fonts_with_warning();
+        let warnings: Vec<&str> = selection.into_iter().chain(self.session.take_type_wrap_warning()).collect();
+        if !warnings.is_empty() {
+            self.status_with_command_warnings(&warnings);
         }
         // Repeaters whose boundary draws a plug-in effect follow a plug-in installed or removed the
         // same way. One that installs below is followed in the frame it asks for.
@@ -1149,7 +1150,8 @@ impl VectorcraftApp {
         panels::plugin_panel::tidy(self);
         chrome::note_status_before_work(self);
         let given = application_frame::shell_mode(self);
-        let mut control_bar_place = chrome::control_bar_place(&self.ui);
+        let control_bar_drawn = chrome::control_bar_place(&self.ui);
+        let mut control_bar_place = control_bar_drawn;
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
         let shell = AppShell::new(WindowKey::main())
@@ -1202,7 +1204,7 @@ impl VectorcraftApp {
         // had there.
         chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
-        chrome::set_control_bar_place(&mut self.ui, control_bar_place);
+        chrome::keep_control_bar_place(&mut self.ui, &ctx, control_bar_drawn, control_bar_place);
         chrome::close_hidden_bar_popovers(self);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);

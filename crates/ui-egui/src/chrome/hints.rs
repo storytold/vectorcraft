@@ -973,12 +973,14 @@ pub(crate) fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Co
             let held = crate::canvas::held_mods(ctx);
             let tool = app.session.shown_tool_id(&held);
             let modified = held.cmd || held.ctrl || held.alt;
+            let rotating_objects =
+                tool == "rotate" && app.session.tool_rotating_selection() && app.session.active().is_some_and(|d| !d.selection.objects.is_empty());
             let hint = match tool {
                 "zoom" if crate::canvas::animated_zoom(&app.session.prefs) => ANIMATED_ZOOM_HINT,
                 "selection" if !modified && crate::canvas::repeater_handles_shown(app, tool) => REPEATER_HANDLES_HINT,
                 "reflect" if app.session.prefs.reflect_drag_draws_axis => REFLECT_AXIS_HINT,
-                "rotate" if app.session.tool_busy() && app.session.tool_rotating_box_only() => ROTATE_DRAG_BOX_HINT,
-                "rotate" if app.session.tool_busy() => ROTATE_DRAG_HINT,
+                "rotate" if rotating_objects && app.session.tool_rotating_box_only() => ROTATE_DRAG_BOX_HINT,
+                "rotate" if rotating_objects => ROTATE_DRAG_HINT,
                 _ => tool,
             };
             hint_segments(app, hint)

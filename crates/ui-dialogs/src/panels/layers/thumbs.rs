@@ -46,9 +46,9 @@ pub fn link_thumbnails(ctx: &egui::Context) -> Thumbnails<NodeThumb> {
     Thumbnails::in_context(ctx, LINK_THUMBS, ThumbnailOptions::new())
 }
 
-/// Forget every thumbnail of document `uid`'s Layers panel, when it closes.
+/// Remove document `uid`'s [`layer_thumbnails`] and their store, when it closes.
 pub fn forget(ctx: &egui::Context, uid: u64) {
-    layer_thumbnails(ctx, uid).retain(ctx, |_| false);
+    Thumbnails::<LayerThumb<RowId>>::remove(ctx, layer_store(uid));
 }
 
 /// Keep the Links panel's thumbnails of the documents in `uids`, the open ones.

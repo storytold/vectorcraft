@@ -115,6 +115,9 @@ const EVERYWHERE: Rect = Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX);
 /// Overlaps no other area, and is nothing in a union.
 const NOWHERE: Rect = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
 
+/// Round every page, with room to be made larger or turned.
+const PAST_ANY_PAGE: Rect = Rect::new(-1e9, -1e9, 1e9, 1e9);
+
 impl TypeStroke {
     /// How far the stroke of glyphs whose ink is `ink` may reach (document space): around it, half the
     /// stroke's width, times the miter limit where its corners are mitered. [`EVERYWHERE`] when the pen
@@ -888,6 +891,8 @@ pub(crate) struct LineFacts {
     pub ink: Vec<Rect>,
     /// [`TextLine::turned_ink`].
     pub ink_turned: Vec<OrientedBox>,
+    /// [`TextLine::undrawn_ink`].
+    pub undrawn_ink: Vec<Rect>,
     /// [`TextLine::ink_areas`].
     pub ink_areas: Vec<OutlineArea>,
     /// Horizontal point type: it ended in a space (as a line an editor wrapped in a frame does), or
@@ -979,8 +984,12 @@ impl LineStrokes {
     /// ([`DrawnLine::place`]). Where one of them can't be, those of its layer are one object with
     /// all the text of the line, which is set as the line is: each layer makes at most one.
     pub fn finish(self, t: &TextObject, facts: &LineFacts) -> Vec<(TextObject, f32, LineFacts)> {
-        let Some(of) = self.of else { return self.lines.into_iter().filter_map(|(_, line)| line.finish()).collect() };
+        // Only type of a text object with text knockout on is compared by its undrawn ink.
+        let compared = facts.knockout_object.is_some();
+        let Some(of) = self.of else { return self.lines.into_iter().filter_map(|(_, line)| line.finish_told(compared)).collect() };
         let (of, layers) = *of;
+        // The line knows which of its text the glyphs draw and where it is laid out, which its pieces don't.
+        let undrawn = if compared { of.undrawn_text() } else { vec![] };
         let line = DrawnLine::of(t, facts);
         // The layer that is one object, and where the objects of the layer finished last start.
         let mut whole = None;
@@ -995,20 +1004,23 @@ impl LineStrokes {
             }
             let opacity = stroke.opacity;
             let Some(from) = stroke.over_from else {
-                finished.extend(stroke.finish());
+                finished.extend(stroke.finish_told(compared));
                 continue;
             };
+            let to = stroke.runs.iter().fold(from, |to, (.., text)| to.saturating_add(text.chars().count()));
             let Some((mut stroke, _, mut told)) = stroke.finish() else { continue };
             if let Some(back) = line.place(&mut stroke, from) {
                 if let Some(spacing) = &mut told.respace {
                     spacing.back = back;
                 }
                 told.over_from = Some(from);
+                let first = undrawn.partition_point(|(chars, _)| chars.end <= from);
+                told.undrawn_ink = undrawn.iter().skip(first).take_while(|(chars, _)| chars.start < to).map(|(_, ink)| *ink).collect();
                 finished.push((stroke, opacity, told));
                 continue;
             }
             finished.truncate(last.1);
-            finished.extend(of.stroked_whole(&layers, layer).finish());
+            finished.extend(of.stroked_whole(&layers, layer).finish_told(compared));
             whole = Some(layer);
         }
         finished
@@ -1910,6 +1922,30 @@ impl TextLine {
         self.runs.iter().enumerate().map(run_ink).collect()
     }
 
+    /// The ink of each painted run of replacement text that the file's glyphs don't draw, as the type is
+    /// [laid out](Self::laid_inks): [`PAST_ANY_PAGE`] where that isn't known.
+    pub fn undrawn_ink(&self) -> Vec<Rect> {
+        self.undrawn_text().into_iter().map(|(_, ink)| ink).collect()
+    }
+
+    /// [`Self::undrawn_ink`], each with the characters of the line that the run holds.
+    fn undrawn_text(&self) -> Vec<(std::ops::Range<usize>, Rect)> {
+        let painted = |look: &Look| look.fill.is_some() || look.stroke.is_some();
+        let mut end = 0usize;
+        let run = |(undrawn, (look, _, text)): (bool, &(Look, f64, String))| {
+            let start = end;
+            end = end.saturating_add(text.chars().count());
+            (undrawn && painted(look) && !text.chars().all(is_space)).then_some(start..end)
+        };
+        let undrawn: Vec<Option<std::ops::Range<usize>>> = self.undrawn_runs().into_iter().zip(&self.runs).map(run).collect();
+        if undrawn.iter().all(Option::is_none) {
+            return vec![];
+        }
+        let laid = self.laid_inks();
+        let ink = |i: usize| laid.get(i).copied().filter(|ink| *ink != EVERYWHERE).unwrap_or(PAST_ANY_PAGE);
+        undrawn.into_iter().enumerate().filter_map(|(i, chars)| Some((chars?, ink(i)))).collect()
+    }
+
     /// Which runs hold replacement text that the file's glyphs don't draw.
     fn undrawn_runs(&self) -> Vec<bool> {
         let mut replaced = self.replaced.iter().peekable();
@@ -2598,6 +2634,12 @@ impl TextLine {
         }
         (look.stroke, look.overprint_stroke) = (Some(stroke), overprint);
         true
+    }
+
+    /// [`Self::finish`], with its [`Self::undrawn_ink`] where type is `compared` by it.
+    pub fn finish_told(self, compared: bool) -> Option<(TextObject, f32, LineFacts)> {
+        let undrawn_ink = if compared { self.undrawn_ink() } else { vec![] };
+        self.finish().map(|(t, opacity, facts)| (t, opacity, LineFacts { undrawn_ink, ..facts }))
     }
 
     /// The point type object, its opacity and what else the line tells.
@@ -4303,6 +4345,46 @@ mod tests {
                 let inks = [ink(0.0), ink(8.0), ink(8.0 + gap)];
                 assert_eq!(line.layers_that_touch(&layers, &inks), [touch], "ink {gap} points apart, round pen: {round_pen}");
             }
+        }
+    }
+
+    /// Strokes taken off apart from each other have the ink of their own replacement text alone, and those with
+    /// all the text of the line have the ink of all of it.
+    #[test]
+    fn strokes_apart_have_the_ink_of_their_own_undrawn_text() {
+        use TextContent::{Actual, Divided};
+        let at = |x: f64| Placement { origin: Point::new(x, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        for (drawn, stroked, want) in [
+            (false, vec![0.0, 40.0], vec![("a", Some(0), 0..1), ("c", Some(2), 2..3)]),
+            (false, vec![0.0, 20.0, 40.0], vec![("abc", None, 0..3)]),
+            // The glyphs draw their text, so its own ink tells where the strokes are.
+            (true, vec![0.0, 40.0], vec![("a", Some(0), 0..0), ("c", Some(2), 0..0)]),
+        ] {
+            let (look, stroke) = filled_and_stroke();
+            let mut line = TextLine::new(at(0.0), 1.0);
+            for (x, content) in [(0.0, Actual("a")), (20.0, Divided("b")), (40.0, Divided("c"))] {
+                assert!(line.push_content(&look, at(x), 1.0, 20.0, content), "the glyph at {x}");
+                if drawn {
+                    line.note_span_glyph(content.text(), content.text());
+                }
+            }
+            for x in &stroked {
+                assert!(line.stroke_actual(1, at(*x), 0.5, stroke.clone(), false), "the stroke at {x}");
+            }
+            line.flush_stroke();
+            let all = line.undrawn_text();
+            let strokes = line.split_strokes();
+            let (t, _, facts) = line.finish().unwrap();
+            let facts = LineFacts { knockout_object: Some(0), ..facts };
+            let told: Vec<(String, Option<usize>, Vec<Rect>)> =
+                strokes.finish(&t, &facts).into_iter().map(|(t, _, told)| (t.plain_text(), told.over_from, told.undrawn_ink)).collect();
+            let of = |chars: std::ops::Range<usize>| -> Vec<Rect> {
+                all.iter().filter(|(own, _)| own.start < chars.end && own.end > chars.start).map(|(_, ink)| *ink).collect()
+            };
+            let want: Vec<(String, Option<usize>, Vec<Rect>)> =
+                want.into_iter().map(|(text, from, chars)| (text.to_string(), from, of(chars))).collect();
+            assert_eq!(all.is_empty(), drawn, "{all:?}");
+            assert_eq!(told, want, "strokes at {stroked:?}, drawn: {drawn}");
         }
     }
 

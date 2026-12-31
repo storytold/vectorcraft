@@ -7,8 +7,8 @@ use super::profile::{Foreign, ForeignColors};
 use super::raster::{self, Limits, Shape};
 use super::types::{
     EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_PATTERNS, MAX_PIXELS,
-    MAX_PLACED_ELSEWHERE, MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_CROP, PLACED_PAGE, Place, PlacedEps, PlacedPage,
-    PlacedTail, UNSET_BLACK,
+    MAX_PLACED_ELSEWHERE, MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_COPIES_LEFT_OUT, PLACED_CROP, PLACED_PAGE, Place,
+    PlacedEps, PlacedPage, PlacedTail, UNSET_BLACK,
 };
 use super::{
     Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
@@ -626,7 +626,9 @@ impl<'a> Reader<'a> {
         if let Some(i) = self.instance.take() {
             self.set_instance(&i);
         }
-        let (fill_paint, stroke_paint) = (self.pending_fill.take(), self.pending_stroke.take());
+        let (fill_gradient, stroke_gradient) = (self.pending_fill.take(), self.pending_stroke.take());
+        let unread_gradient = (fill_gradient.as_ref().is_some_and(Result::is_err), stroke_gradient.as_ref().is_some_and(Result::is_err));
+        let (fill_paint, stroke_paint) = (fill_gradient.and_then(Result::ok), stroke_gradient.and_then(Result::ok));
         let missing = self.symbol.as_mut().map_or((false, false), |h| (std::mem::take(&mut h.missing_fill), std::mem::take(&mut h.missing_stroke)));
         let (fill, stroke) = match op.to_ascii_lowercase().as_str() {
             "f" => (true, false),
@@ -703,6 +705,7 @@ impl<'a> Reader<'a> {
         let unread_bounds = unread.then(|| node.visual_bounds()).flatten();
         let unread_id = node.id;
         self.add(node, hidden)?;
+        self.partly_read.extend((unread || (fill && unread_gradient.0) || (stroke && unread_gradient.1)).then_some(unread_id));
         if unread {
             self.skip();
         }
@@ -832,6 +835,7 @@ impl<'a> Reader<'a> {
         }
         let st = self.stroke_layer(if unread { Paint::None } else { gs.stroke.clone() }, &gs);
         let Some(n) = self.frames.last_mut().and_then(|f| f.children.last_mut()) else { return };
+        self.partly_read.extend(self.pending_unread_stroke.then_some(n.id));
         if close_path
             && let NodeKind::Path { path, .. } = &mut n.kind
             && let Some(subpath) = path.subpaths.last_mut()
@@ -889,10 +893,11 @@ impl<'a> Reader<'a> {
             let missing = if i.stroke { &mut head.missing_stroke } else { &mut head.missing_fill };
             *missing = paint.is_none();
         }
+        let pending = if i.stroke { &mut self.pending_stroke } else { &mut self.pending_fill };
         match paint {
-            Some(p) if i.stroke => self.pending_stroke = Some(p),
-            Some(p) => self.pending_fill = Some(p),
+            Some(p) => *pending = Some(Ok(p)),
             None => {
+                pending.get_or_insert(Err(()));
                 let name = i.name.as_deref().map(super::obj::paint_text).unwrap_or_default();
                 self.warn(&format!("gradient “{name}” isn't defined in the file: a plain colour stands in for it"));
             }
@@ -1462,9 +1467,12 @@ impl<'a> Reader<'a> {
 
     /// `~`: the placed file read since `%AI5_BeginPlace` becomes a linked image in its place that
     /// shows the preview the data keeps of it, as a linked image whose file is missing does. An EPS
-    /// file whose bytes the data includes becomes a placed document of them ([`Self::placed_eps`]).
-    /// One that a legacy program only names shows a placeholder ([`Self::place_without_pixels`]). Any
-    /// other without a preview or those bytes, and one without a path or a matrix, isn't read.
+    /// file whose bytes the data includes becomes a placed document when it can be read as one
+    /// ([`Self::placed_eps`]); one with a preview is a linked image until the importer has settled where
+    /// placed files go ([`PlacedEps`]). A named file in a legacy program with no preview or retained bytes
+    /// shows a placeholder ([`Self::place_without_pixels`]). Any other file without a preview or
+    /// readable bytes, and one without a path or a matrix, isn't read. Included bytes that a link
+    /// doesn't keep are noted ([`PLACED_COPIES_LEFT_OUT`]).
     pub(super) fn end_place(&mut self, hidden: bool) -> Result<(), String> {
         self.skip();
         // Where a symbol's art puts a placed file's pixels isn't known.
@@ -1474,6 +1482,7 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         let mut deferred = None;
+        let included = self.place.as_ref().is_some_and(|p| p.included);
         let (m, b, path, png, w, h, folder) = match self.place.take() {
             Some(Place { broken: true, .. }) => {
                 self.unread_object("placed files", hidden);
@@ -1499,8 +1508,8 @@ impl<'a> Reader<'a> {
             {
                 let Some((placed, blob)) = self.placed_eps(m, path.clone(), eps, folder.clone(), hidden) else { return Ok(()) };
                 if let Some((png, w, h)) = preview {
-                    // No image variable binds pattern or brush art, which a reader of its own
-                    // reads: there the placed document goes in at once.
+                    // A reader of its own reads pattern and brush art, whose placed files stay
+                    // where they are: there the placed document goes in at once.
                     if self.pattern.is_some() {
                         return self.add_placed_eps(placed, blob, hidden);
                     }
@@ -1513,16 +1522,13 @@ impl<'a> Reader<'a> {
             Some(Place { matrix: Some(m), bounds: Some(b), path, preview: Some((png, w, h)), folder, .. }) if !path.is_empty() => {
                 (m, b, path, png, w, h, folder)
             }
-            // The page of a legacy program has no art of a file that the program only names.
+            // The page of a legacy program has no art for this named file.
             Some(Place { matrix: Some(m), bounds: Some(b), path, document: None, named: true, raster, folder, .. })
                 if self.legacy_program && !path.is_empty() && sane(b) && b.width() > 0.0 && b.height() > 0.0 =>
             {
                 let mut link = LinkInfo::new(path);
                 link.relative = folder.and_then(|f| relative_path(&f, link.name()));
-                if !self.place_without_pixels(m, b, raster, link, hidden)? {
-                    self.unreadable("placed files", hidden);
-                }
-                return Ok(());
+                return self.place_legacy_placeholder(m, b, raster, link, hidden, included);
             }
             other => {
                 let boxed = other.as_ref().and_then(|p| Some((p.matrix?, p.bounds?))).filter(|(_, b)| sane(*b) && b.area() > 0.0);
@@ -1584,11 +1590,13 @@ impl<'a> Reader<'a> {
         let key = linked_key(&blob, &path);
         let fresh = !self.doc.images.contains_key(&key);
         self.doc.images.entry(key.clone()).or_insert(blob);
-        // An included EPS file shows its preview only when an image variable binds it, which the
-        // importer notes then.
+        // An included EPS file shows its preview only until the importer puts its placed document there.
         if deferred.is_none() {
             self.mixed_inks = true;
             self.warn(LINKED_PREVIEWS);
+            if included {
+                self.warn(PLACED_COPIES_LEFT_OUT);
+            }
         }
         let id = NodeId(self.doc.peek_next_id());
         let shift = elsewhere.filter(|_| self.placed_elsewhere.len() < MAX_PLACED_ELSEWHERE);
@@ -1602,6 +1610,16 @@ impl<'a> Reader<'a> {
         }
         if let Some((placed, blob)) = deferred {
             self.placed_eps.push(PlacedEps { id, placed, blob });
+        }
+        Ok(())
+    }
+
+    /// Places a legacy placeholder and notes any included copy it leaves out.
+    fn place_legacy_placeholder(&mut self, m: Affine, b: Rect, raster: bool, link: LinkInfo, hidden: bool, included: bool) -> Result<(), String> {
+        if !self.place_without_pixels(m, b, raster, link, hidden)? {
+            self.unreadable("placed files", hidden);
+        } else if included {
+            self.warn(PLACED_COPIES_LEFT_OUT);
         }
         Ok(())
     }

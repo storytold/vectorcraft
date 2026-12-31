@@ -271,7 +271,10 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let item_docs = start.iter().filter(|st| s.libraries.opened(st)).map(|st| st.uid).collect();
     let outer_stash = s.batch_stash.replace(BatchStash { remembers_each_paint, item_docs, ..BatchStash::of(&start) });
     let mut grouped = Vec::new();
-    let mut live_cmds = (!s.previewing && !keep_shape_selection && s.action_studio_recording()).then(Vec::new);
+    if s.previewing && outer_stash.is_none() {
+        s.preview_effect_origins.clear();
+    }
+    let mut live_cmds = (!s.previewing && !keep_shape_selection && s.action_studio_recording()).then(LiveSteps::default);
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
     let options = StepOptions { artboard, require_save_path, keep_shape_selection };
@@ -444,16 +447,17 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry.clone()));
-        s.note_entry_art(&crate::action_art::next_ids(&start), s.journal.len() - 1);
-        let live = if let Some(live_cmds) = live_cmds {
+        let art_before = crate::action_art::next_ids(&start);
+        s.note_entry_art(&art_before, s.journal.len() - 1);
+        let live = if let Some(LiveSteps { commands, made }) = live_cmds {
             let mut e = entry;
             if let Some(o) = e.as_object_mut() {
-                o.insert("commands".into(), Value::Array(live_cmds));
+                o.insert("commands".into(), Value::Array(commands));
             }
             let stroke_before = s.active().and_then(|st| start.iter().find(|before| before.uid == st.uid)).and_then(|before| {
                 crate::cmd::actionstudio::StrokeSelectionSnapshot::capture(before, &before.doc, &before.selection, "command.batch")
             });
-            s.record_action_studio_after("command.batch", &e, stroke_before, None)
+            s.record_action_studio_after("command.batch", &e, stroke_before, None, &art_before, made)
         } else {
             None
         };
@@ -795,6 +799,14 @@ fn name_artboards(s: &Session, id: &str, params: &mut Value, artboard: Option<u6
     fit_unnamed
 }
 
+/// The steps of a batch as the Action Studio list records them.
+#[derive(Default)]
+struct LiveSteps {
+    commands: Vec<Value>,
+    /// The type that steps made, when a later step can name it ([`crate::action_art::links_own_steps`]).
+    made: Vec<vectorcraft_doc::MadeArt>,
+}
+
 /// Run the steps → their results. Each runs inside an interaction of the document active when it
 /// starts (one for all the steps in that document), so a step may open, switch or close documents.
 /// A step that acts on the active artboard ([`crate::ON_ACTIVE_ARTBOARD`]) and names none gets
@@ -819,7 +831,7 @@ fn run_steps(
     options: StepOptions,
     cmds: &mut Vec<Value>,
     grouped: &mut Vec<BatchStepGroups>,
-    mut live_cmds: Option<&mut Vec<Value>>,
+    mut live_cmds: Option<&mut LiveSteps>,
     mut hook: impl FnMut(Step<'_>),
 ) -> Result<Vec<Value>> {
     let StepOptions { artboard, require_save_path, keep_shape_selection } = options;
@@ -832,6 +844,7 @@ fn run_steps(
     // An action that plays in several batches gives each one the art of the steps before it.
     let (mut art, paced) = s.begin_action_batch();
     s.begin_step_art();
+    let links_steps = live_cmds.is_some() && crate::action_art::links_own_steps(cmds);
     let mut results = Vec::with_capacity(cmds.len());
     let mut resolved: Vec<(Value, BatchStepGroups)> = Vec::with_capacity(cmds.len());
     for mut c in std::mem::take(cmds) {
@@ -883,7 +896,14 @@ fn run_steps(
         // Record restoration before a tab switch when the step can run after the departing
         // selection is restored. New Document from State reads art and history, but no selection.
         s.batch_step_prefix = opens_or_activates(&id).then(Vec::new);
-        let pre_effect_rel = live_cmds.as_ref().and_then(|_| crate::cmd::actionstudio::relative_effect_params(s, &id, &params));
+        // Taken before the step runs: it, or a later step, can select other art.
+        let relative = |s: &Session| crate::cmd::actionstudio::relative_effect_params(s, &id, &params);
+        let pre_effect_rel = live_cmds.as_ref().and_then(|_| relative(s));
+        if s.previewing
+            && let Some(relative) = relative(s)
+        {
+            s.preview_effect_origins.push((results.len(), c["params"].clone(), relative));
+        }
         s.restoring_selection = restored;
         let step = crate::file_access::confine(no_files.as_ref(), || {
             if s.replaying() && c[PREVIEW_OUTPUT_RECORDED] == true {
@@ -977,7 +997,7 @@ fn run_steps(
             let groups = selection_step_group(&command, group);
             let step = json!({ "command": command, "params": params, (RESTORED_SELECTION): true });
             if let Some(live) = live_cmds.as_deref_mut() {
-                live.push(step.clone());
+                live.commands.push(step.clone());
             }
             resolved.push((step, groups));
         }
@@ -1003,7 +1023,10 @@ fn run_steps(
         }
         // A restoration that was skipped left the selection alone, so Action Studio has nothing of it to play.
         if step_succeeded && let Some(live) = live_cmds.as_deref_mut() {
-            push_live_step(live, &id, &c, rotate_rel, pre_effect_rel);
+            if links_steps {
+                live.made.extend(s.step_made_type(&step_art, live.commands.len()));
+            }
+            push_live_step(&mut live.commands, &id, &c, rotate_rel, pre_effect_rel);
         }
         resolved.push((c, groups));
         results.push(v);

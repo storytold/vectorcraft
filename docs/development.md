@@ -115,7 +115,7 @@ The desktop app writes its `log` records to standard error and to `logs/vectorcr
 
 By default VectorCraft's own crates log at `info` and everything else at `warn`. `RUST_LOG` replaces that with env_logger-style directives, for example `RUST_LOG=debug`, `RUST_LOG=warn,vectorcraft_render=trace` or `RUST_LOG=info,wgpu_core=warn`; a directive ending in `*` covers every target starting with it (`vectorcraft*=debug`). The logger is `apps/vectorcraft/src/logging.rs`. `vectorcraft-cli mcp` has its own logger, which sends records to the MCP client (`docs/mcp.md`).
 
-When the interface thread stays in one part of a frame for 3 s (VectorCraft's own value), a watching thread writes a hang report to the log and to `logs/hang-report-<process id>.txt`, which the process keeps locked. The report gives the part of the frame (the input hook, the app's logic, the interface, or the renderer after a frame in which any window had input), a system clipboard read or write in progress, a file dialog that macOS is still opening, the last 8 different command ids (a command run again moves to the end of the list), the times of the last 16 frames, the platform, the window system (Wayland, X11, AppKit, Win32, other or unknown), `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, whether the app runs in a Flatpak, the graphics adapter, the present mode and frame latency the app asks the window surface for, the session's running time and how many documents are open. It holds no document contents, file paths or command parameters, and no native stack. The time after a frame that minimizes or hides the main window, or starts moving or resizing it, is not timed, and neither is an in-line file dialog (Windows and Linux) or an open menu of the macOS menu bar. On macOS the time the system takes to open a file dialog is timed, and the time the dialog then stays open is not. When the interface answers again, the log records after how long and the file is removed. A file that no process holds locked at a later launch was left by a session that was closed while it did not answer (a locked one belongs to another instance and is left alone): that launch writes the report to the log, moves the file to `logs/hang-report.1.txt` (older abandoned reports beyond the newest 16 are removed) and, unless another start-up message is showing, says so in the status bar. Help › Copy Troubleshooting Info (`help.copyTroubleshootingInfo`) copies the platform facts, the recent commands and frame times, and the hang reports of this session and the last one, for a bug report. The watch is `apps/vectorcraft/src/hang_watch.rs`; the marks it reads are `crates/ui-egui/src/hang_beacon.rs`.
+When the interface thread stays in one part of a frame for 3 s (VectorCraft's own value), a watching thread writes a hang report to the log and to `logs/hang-report-<process id>.txt`, which the process keeps locked. The report gives the part of the frame (the input hook, the app's logic, the interface, or the renderer after a frame in which any window had input), a system clipboard read or write in progress, a file dialog that macOS is still opening, the last 8 different command ids (a command run again moves to the end of the list), the times of the last 16 frames (the app's work, the work and drawing without the wait for the display, and the time from the end of a main window frame with input to the start of the next, which includes that wait; floating windows are drawn within the app's work), whether the last drawn frame built the accessibility tree for a screen reader or another program, whether the graphics device was lost, the platform, the window system (Wayland, X11, AppKit, Win32, other or unknown), `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, whether the app runs in a Flatpak, the graphics adapter, the present mode and frame latency the app asks the window surface for, the session's running time and how many documents are open. It holds no document contents, file paths or command parameters, and no native stack. The time after a frame that minimizes or hides the main window, or starts moving or resizing it, is not timed, and neither is an in-line file dialog (Windows and Linux) or an open menu of the macOS menu bar. On macOS the time the system takes to open a file dialog is timed, and the time the dialog then stays open is not. When the interface answers again, the log records after how long and the file is removed. A file that no process holds locked at a later launch was left by a session that was closed while it did not answer (a locked one belongs to another instance and is left alone): that launch writes the report to the log, moves the file to `logs/hang-report.1.txt` (older abandoned reports beyond the newest 16 are removed) and, unless another start-up message is showing, says so in the status bar. Help › Copy Troubleshooting Info (`help.copyTroubleshootingInfo`) copies the platform facts, the recent commands and frame times, and the hang reports of this session and the last one, for a bug report. The watch is `apps/vectorcraft/src/hang_watch.rs`; the marks it reads are `crates/ui-egui/src/hang_beacon.rs`.
 
 ## Environment variables (desktop app)
 
@@ -149,7 +149,7 @@ A file opened from the file manager (double-click, Open With, a drop on the exec
 
 ## Linux: Wayland and X11
 
-On GNOME/Wayland, enable **Preferences › User Interface › System Title Bar** and restart to use winit's font-free Adwaita window controls (`wayland-csd-adwaita-notitle`); the app bar is the title bar by default only on a Wayland compositor that leaves the window's frame to the app, such as GNOME's, in a window not opened through XWayland (see the drop and pen items below). On X11, on a Wayland compositor that draws server-side decorations such as KDE Plasma, and in a window opened through XWayland, enable **Preferences › User Interface › VectorCraft Title Bar on Every Desktop** and restart to use the app bar as the title bar instead of the desktop's frame. `VECTORCRAFT_TITLEBAR=app`, `=system` or `=desktop` chooses the frame for one run and takes precedence over System Title Bar and VectorCraft Title Bar on Every Desktop. The variable is case-sensitive and surrounding spaces are ignored; any other value, such as `unknown`, is ignored and does not override System Title Bar.
+On GNOME/Wayland, set **Preferences › User Interface › Title Bar** to **System** and restart to use winit's font-free Adwaita window controls (`wayland-csd-adwaita-notitle`); the app bar is the title bar by default only on a Wayland compositor that leaves the window's frame to the app, such as GNOME's, in a window not opened through XWayland (see the drop and pen items below). On X11, on a Wayland compositor that draws server-side decorations such as KDE Plasma, and in a window opened through XWayland, set **Title Bar** to **VectorCraft** and restart to use the app bar as the title bar instead of the desktop's frame. `VECTORCRAFT_TITLEBAR=app`, `=system` or `=desktop` chooses the frame for one run and takes precedence over Title Bar. The variable is case-sensitive and surrounding spaces are ignored; any other value, such as `unknown`, is ignored and does not override Title Bar.
 
 The window runs natively on Wayland (eframe's `wayland` feature) and on X11. On machines with two GPUs it renders on the one the desktop runs on unless Preferences say otherwise; see [Desktop graphics processor](#desktop-graphics-processor) (#502). The system clipboard (`apps/vectorcraft/src/clipboard.rs`) is craft-libs' `SystemClipboard` (`craft::platform::clipboard`):
 
@@ -397,6 +397,11 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   own value is one. When a list that the step reads moves, the error names the file and the path to correct.
   For a new command, draw `assets/icons/dc-<name>.svg`, list it in `ASSETS.md`, and add it to `COMMAND_DRAWINGS` and
   `ICONS` in `crates/ui-egui/src/custom_toolbars/icons.rs`. Drawings for other buttons belong in `icon_data.rs`.
+  The step also renders every drawing in `assets/icons` at 10 pixels per unit. It fails when a drawing other than
+  `dc-blank` has no ink, when the ink goes past the box of 24 units, or when the longer side of the ink is under
+  20 units. Line widths count. It also fails on a filter, which it does not measure, and on a shape that reaches more
+  than 12 units past the box, even when it is clipped. A symbol that is small by design, such as a chevron, is an
+  entry of `SMALL` in `xtask/src/test_lint/icons/ink.rs` with its reason.
   A command whose button shows text by design, such as a size, is an entry of
   `crates/ui-egui/src/custom_toolbars/text_buttons.txt` with its reason, and an
   option button that shows a word is an entry of `WORD_BUTTONS` in `xtask/src/test_lint/icons.rs`. The source scan can
@@ -432,13 +437,17 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   message literals the scan finds, and the phrases a parameter schema's error builds at run time
   (`SCHEMA_PHRASES`), that one of them has no row for. The scan covers the crates in `MESSAGE_CRATES`, the
   effects and the crates whose errors the engine passes on included. It reads `Err("…")`, `Other(…)`,
-  `#[error(…)]` and `status(…)` messages, the tools' `Action::Status(…)` messages, messages given to an error enum's variant (`PsError::Limit(…)`, the reason
+  `#[error(…)]` and `status(…)` or `status_first(…)` messages, the texts of `io::Error::other(…)`, the tools' `Action::Status(…)` messages, messages given to an error enum's variant (`PsError::Limit(…)`, the reason
   in `EngineError::Disabled(id, …)`), to the engine's `bad(cmd, …)`, `err(…)` or `error(…)`, and to the PDF writer's
   `bad(…)` or `failed(…)`, and the messages a `.map_err(|e| …)` closure returns (from each `if` branch,
   `match` arm and statement of a block) or the handler a `.map_err(name)` names returns (a closure bound with `let name = |e| …;` or a
   function `fn name(…)`), and skips calls inside comments. A second scan (`i18n/tests/warnings.rs`) reads the warnings
-  that files and commands report: what is added to a list named `…warnings` or `…notes`, given to `warn(…)` or
-  `note(…)`, or returned by a function whose name ends in `warning`, `warnings`, `note` or `notes`. Two sentences written
+  that files and commands report: what is added to a list named `…warnings` or `…notes`, given to `warn(…)`,
+  `note(…)` or a function's `warning`, `note` or `notice` parameter, set in a `note` field, or returned by a function
+  whose name ends in `warning`, `warnings`, `note` or `notes`. It also reads the text that a function returns for an
+  error (`Err(too_large(n))`). The same scan reads the statuses that `apps/vectorcraft` and `apps/vectorcraft-web` set,
+  the notices that the browser app shows on its page, and the errors of the desktop app's clipboard, file and print services. The kinds of art that messages about `.ai` and EPS files list
+  (`UNREAD_KINDS`) need rows with the context `unread-kind`, and the report lists the missing ones. Two sentences written
   separately in the source are listed separately. A `@msgplural` row that contains both covers them
   (`VECTORCRAFT_I18N_DUMP_MESSAGES=messages.txt cargo test -p vectorcraft-ui-egui dump_source_strings -- --ignored` lists them
   all). A missing row shows the English message. Other languages show messages in English until they add `@msg`
@@ -610,8 +619,9 @@ The rule does not report a run that the test expects to be refused, a run whose 
 
 ### Waits and memory bounds
 
-The lint also fails on a hit of these three rules:
+The lint also fails on a hit of these four rules:
 
+- `short-limit`: a test gives the code under test a real time limit below 5 seconds, and then needs it to succeed: `fetch(url, Timeouts { read: Duration::from_millis(500) }).unwrap()` against a server of the test. A busy runner can need longer than that for a few requests. Give the code a clock that the test controls, or a limit that no runner reaches (10 seconds or more), and let a handshake end the wait. The rule reads a duration, a constant or a local in a field, an argument or an assignment whose name means a limit (`timeout`, `deadline`, `retry`, `wait` and the like), in a type named `…Limits`, `…Timeouts` or `…Budget`, and a whole number in a field such as `wall_time_ms`. It follows the value to an `unwrap()`, a `?`, an `assert!(….is_ok())` or an `Ok(…)` that a test compares it with. It does not report a test that expects the time to run out, a pace (`poll`, `debounce`), a function that mentions a clock, or one where no socket, thread, program or file lock is used. A hit on an unchanged line also fails the lint when the base did not have it, for example after the local with the time gets a shorter one. When the short limit does no harm, write `// test-lint: allow short-limit <reason>` on the line above.
 - `timed-gate`: a fake, in a method of an `impl Trait for Fake`, holds a thread until the test lets it go on, and fails when a time limit runs out: `gate.recv_timeout(WAIT).expect("the test goes on")`. The limit runs while the test works on its own thread, so a busy runner fails the test. Wait with `gate.recv()`. It also ends when the test fails, because the test then drops the sender. It does not end when the test's own thread waits for the held one: nextest then names the test as `SLOW` and ends it as failed after 30 minutes, and `cargo test` does not end it. When the test is about code that must not wait, let the fake go on after a limit, `let _ = gate.recv_timeout(WAIT);`, and assert what the test saw. The rule does not report that form, a wait of the test itself (`started.recv_timeout(WAIT)`), which needs its limit, a value that the fake uses, or a `Drop`.
 - `unbounded-wait`: a `while` or `loop` in test code calls `yield_now`, `sleep` or `spin_loop` until another thread has done something, with no time limit. When that never happens, the test hangs until nextest ends it after 30 minutes (`cargo test` does not end it), and the log does not say what it waited for. Use `vectorcraft_testkit::wait_until("the export to be written", || written(&file).len() == 2)`, which panics with its text after two minutes. In a crate that does not have the testkit, panic in the loop once a deadline has passed. A loop that compares the time with a limit, or that adds a number to a count in each pass and compares the count, is not reported. Neither is a loop on a thread that the test starts with `spawn(|| …)`, or a helper or a fake that holds a thread until the test sets a flag (`while !go.load(…)`), unless the test calls that helper itself.
 - `fixed-bytes`: a test asserts that `Document::retained_bytes`, `retained_bytes_each` or the `bytes` of an undo step is below a number written in digits, as in `kept < 4096`. The count holds the size of `Document` and `Node`, so a new field of one of them breaks the test. Compute the bound from `size_of::<Node>()`, or compare with `d.retained_bytes(&d.clone())`, which is what an unchanged copy keeps. A lower bound and a difference of two counts are not reported.
@@ -660,7 +670,19 @@ The lint also fails on a hit of these seven rules:
 
 A guard that no local holds, such as the `RefMut` of `panel.app()`, lives to the end of its statement. In `assert_eq!((text_at(&panel.app(), into), undo_steps(&panel.app())), wanted)` the second `app()` panics with `RefCell already mutably borrowed` each time the test runs, and with a `Mutex` the test hangs. It compiles, so only a run of the test shows it. The lint also fails on a hit of `double-borrow`, which reports the second of two guards of the same value (`app()`, `borrow_mut()`, `borrow()`, `lock()`, `write()`, `read()`) when at least one of them is exclusive and the first is still held. That can be in one statement, in the block of a `match`, an `if let`, a `while let` or a `for` that takes the first guard in its head, or in the block after `let app = panel.app();`. Bind the guard once and use it for both: `let app = panel.app();` in a block of its own, or `drop(app)` before the next one.
 
-The rule does not report a guard that is gone by then: one in the condition of an `if` or an `assert!`, on the other side of `&&` or `||`, or in a block or a closure that has ended. It does not report a second guard in a closure that runs later, two fields of a struct literal, the arguments of a macro that it does not know, or a guard that a helper takes for itself.
+The rule does not report a guard that is gone by then: one in the condition of an `if` or an `assert!`, on the other side of `&&` or `||`, or in a block or a closure that has ended. It does not report a second guard in a closure that runs later, two fields of a struct literal, the arguments of a macro that it does not know, or a guard that a helper takes for itself. The lock of the image store in `crates/render` is the one exception: `images::store().remove(&blobs::blob_key(&blob).0)` is reported, because `blob_key` locks the store too and the test hangs. Take the key in a statement of its own first.
+
+### Tests that another change breaks
+
+These tests pass when they are written. A change to something else then breaks them, or takes away what they check. The lint also fails on a hit of these five rules:
+
+- `unwalked-chunk`: a function of the test goes through the shapes of a frame, opens each `Shape::Vec` and passes over `Shape::PaintChunk`, which holds what a part of the window painted in an earlier frame. As soon as that part is painted from its chunk, the test no longer finds its text there, or passes a check that something is absent. Take the shapes from `painted_shapes` or `text_shapes` in `crates/ui-egui/src/testing/labels.rs`, or add an arm for the chunk. The rule reports a `match` that calls its own function for the `Vec`, when the function gets the `shape` of a `ClippedShape`. It does not report a walk of `Fixture::frame_shapes()`, which holds neither, or a `match` whose last arm panics.
+- `role-pick`: `fixture.by_role(Role::TAB).into_iter().next()`, `tree.with_role(Role::ROW).last()` or `dialogs[0]` takes a control by its place among all controls of its role. One more control in the window changes what the test clicks. Find it by its name, or keep the list in a local and assert how many there are: `assert_eq!(tabs.len(), 1)`. The rule does not report a list that the test filters or sorts, a local whose `len()` the test reads, an index that is not a number, or a check with `first().is_some()` or `first().is_none()`.
+- `next-version`: a test of a file from a later version writes the number of the next one, as in `Err(FormatError::TooNew(7))` while the format is at version 6, or `(json!({"version": 2}), "newer")`. The change that adds the version breaks it. Write `VERSION + 1` with the constant of the format, or add 1 to the version of a file that the app writes in the test. A number such as 99 stays right too, but no longer checks the first version that is refused. The rule reads a number from 2 to 19 in an expected `Err(…TooNew(…))`, and in a `"version": …` next to a text that says `newer version`, `later version` or only `newer`. It does not report a `TooNew` that the test makes itself.
+- `inverted-rect`: `Rect::new(200.0, 0.0, 100.0, 100.0)` takes two corners, so it is not a square of 100 at x = 200. It has a width of -100, and `contains` holds for no point. Write the corners in order, or use `Rect::from_origin_size`. The rule does not report a rectangle that `.abs()` puts in order, a `Rect` that the file declares, or one that the test means so: the name of the test or of the local, a text in the same brackets, or a comment on the line above has a word such as `negative`, `inverted` or `flipped`.
+- `undeclared-read` reads all code: a crate reads a file from the folder of another member of the workspace, with `include_str!("../../other/src/list.rs")`, `#[path = "…"]` or `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps")`, and the `reads` under `[package.metadata.craft]` in its `Cargo.toml` do not name it. CI then leaves the crate's tests out of a pull request that changes the file, and the main branch fails after the merge. Add the file or its folder to `reads`. The rule does not report a file of a crate that the crate depends on, also through others, a folder of which `reads` names a part, a file outside every member, such as a font in `assets`, or a path that a local or a function gives. It checks the changed lines of the sources, so it does not find an entry that a change takes out of `reads`.
+
+When the test needs it so, write `// test-lint: allow <rule> <reason>` on the line above.
 
 ### Maximums of an empty list
 
@@ -741,6 +763,12 @@ A test that looks for `"keep the colors they were read with"` repeats a part of 
 
 The rule does not find a raw string (`r"…"`), a message that the code makes with `format!` or writes where it gives it, or a constant of another crate. When the wording is what the test is about, write `// test-lint: allow copied-message <reason>` on the line above.
 
+### Members told by an id
+
+`member-id` reads the code of `crates/effects` and `crates/render/src/fx` that ships. It reports a closure that compares the id of each member of an object with an id from outside, whatever the name of that id is: `members.iter().filter(|c| c.id == group.id)`. The art that an effect makes of an object has the id of that object, but every object that a live object makes, such as a step of a blend, has the id 0, and so does each object in it. The comparison is then true for all of the members. Use `is_own_paint_art`, `painted_clip_inner` or `is_piece_of`, which also tell the art with the id 0. The rule does not report a function that has `NodeId(0)` in it or a closure in that function, nor an id that is written out.
+
+When the art always has an id of its own, write `// test-lint: allow member-id <reason>` on the line above.
+
 ### Inexact turns and silent limits
 
 Two rules read the code that ships instead of the tests.
@@ -794,6 +822,12 @@ A Transform effect with Random on takes its values by the id of its object. `set
 When drawn art takes the place of an object, it needs the opacity mask of that object. A mask on one object in the art hides only that object.
 
 - `nested-mask` reports a walk in the code that ships that only looks for a mask, such as `look.walk(&mut |n| masked |= n.extras().mask.is_some())`, when a later statement uses the result to decide about the mask of the whole object, such as `whole.extras().mask.clone().filter(|_| !masked)` or `if !masked { look.extras_mut().mask = Some(mask); }`. Check that the masks in the art cover all of its pieces. The rule does not follow the result into another function or another local. Where the art is always one object, write `// test-lint: allow nested-mask <reason>` on the line above.
+
+### The box of a clipping path that an effect empties
+
+An effect such as Offset Path can shrink a clipping path to nothing. `clip_outline` then gives an outline without segments, and `bounding_box` gives a point at the origin of the page for it. Code that takes that box for the region counts art over the origin as shown, though the clip group hides all of it.
+
+- `empty-clip-box` reports `bounding_box` or `curve_bounds` in the code that ships when the outline comes from a call of `clip_outline` or one of its variants in the same chain of calls, as in `clip_outline(path).map(|(outline, _)| outline.bounding_box())`. A chain that asks `elements().is_empty()` of that outline before the box is not reported, whatever it does with the answer. Use `clip_region_box` in `crates/effects/src/preview.rs`, or `craft_geom::path::drawn_curve_bounds(&outline, false)` for an outline you already have: both give `None` when the clip group shows nothing. The rule does not follow an outline through a `let`, a `match` arm, another function or a closure that changes it. When the outline cannot be empty, write `// test-lint: allow empty-clip-box <reason>` on the line above.
 
 ### Shapes a boolean operation refuses
 
@@ -927,6 +961,26 @@ if n == 1 { format!("{n} page was left out") } else { format!("{n} pages were le
 
 The rule follows locals and, within the same file, only functions and closures whose body is one expression. It skips a value when both forms have at least three words and the format string has no letters outside its placeholders, as in `format!("{path}: {detail}")` with a complete message in `detail`. Doubled braces count as literal text. The rule does not find a form that comes from a tuple, a field or a method, and it does not read a text without a space. When no person reads the text, write `// test-lint: allow spliced-plural <reason>` on the line above.
 
+### Art of a symbol that an instance or a line of type shows
+
+Two rules read the code that ships for art that loses a mark or a size when code takes it apart or copies it.
+
+- `unmarked-clip-paint` reports code in `crates/effects/src` that takes what a clipping path paints from it, with `clip_paint()`, `separate_clip` or one of its variants, and does not name `mark_clip_paint`. The effects on the fill and stroke of a symbol instance leave the paint of clipping type as it is only while that paint has the mark. The rule reads `reshape.rs` and each function that names `RowTransfer`, `MarkedStrokes`, `MarkedCharacterStrokes` or `TypeRows`. A function that gives each part to a `visit` of its caller is not reported. The rule does not check that every part gets the mark.
+- `lost-symbol-size` reports a local copy of a document whose symbols get other art, in a function that does not call `keep_inline_sizes_of` on that copy. The box of that art gives a symbol in a line of type its size, so another box moves the characters after it. Call `copy.keep_inline_sizes_of(source)` with the document as it was. The rule does not follow a document that a function gets as a parameter, art that is changed through a reference to it, or a new list of symbols.
+
+When no instance is around the art, or the new art has the same box, write `// test-lint: allow <rule> <reason>` on the line above.
+
+### Several warnings in one reply
+
+The interface translates the entries of a reply's `warningDetails` one by one. Without that list it looks up the whole text of `warning`, and no catalog has a row for two joined warnings. A command with several warnings joins them in `warning` and lists them in `warningDetails`.
+
+`joined-warning` reads the code of `crates/engine` that ships and reports two things:
+
+- A `warning` made with `join("; ")` or `join(". ")`, also through one local, when neither the same block nor a block around it sets `warningDetails` of that reply.
+- A function that returns such a joined text as `Option<String>`. Return a `Vec<String>`, so the caller can list the warnings.
+
+The rule does not report a list inside a `format!`, which is a part of one sentence. It does not find warnings that `format!` puts together (`format!("{first}; {second}")`), a separator that is not a literal, a joined text that a function returns through a local or as another type, or a `return` that leaves the function after `warning` is set and before `warningDetails` is. When the texts are parts of one sentence, write `// test-lint: allow joined-warning <reason>` on the line above.
+
 ### Methods that code has to go through
 
 `shared-method` reports code that does by itself what a shared method does. `ROWS` in `xtask/src/test_lint/shared_method.rs` lists the methods:
@@ -946,10 +1000,13 @@ The rule follows locals and, within the same file, only functions and closures w
 | `d.reid(node)` in the commands of the engine and in `crates/addons`, `crates/effects`, `crates/flatten` and `crates/graph` | `d.reid_with_connectors(node)`, `d.reid_connector_parts(parts)` for objects copied together or `d.reid_drawn(art)` for drawn art, which attach the connectors in the copy to the objects copied with them. Copies of one path, image or type object are in `keeps` |
 | `LinkBase::default()`, and the encoders of `fileio` without a base: `encode`, `encode_all`, `encode_with_notes`, `encode_with_warnings` and `pdf::encode` | `encode_all_with_base` and the others that take a base, with `LinkBase::of(st)`, or with `LinkBase::file(path)` for a file that is not open. Without a base, a linked file is not looked for beside the document, and the output gets its preview |
 | `craft_pathops::area` in shipped code; tests may use it | `craft_pathops::try_area`, which gives an error for a path it cannot measure, where `area` gives 0. Decide what the error means at the call: a check that must not lose art takes the path to have an area |
+| `n.extras().clip_intersect` and `n.clips_by_overlap()` of a clipping path | `n.holds_clip_overlap()`, which also finds an overlap in a group inside the clipping path, or `n.clip_area(…)` for the area it clips to |
+| A read of `doc.page_knockout` | `doc.in_knockout_page(id)`, or `doc.layers_in_knockout_page()` to ask about each top-level layer. Both leave out the art of an opacity mask or a pattern that is being edited, since it is drawn apart from the page. A setting of the page itself, and a document that has no such layer, are in `keeps` |
+| `vectorcraft_render::encode::held_placed_keys` in the engine | `placed_links(part)`, which also gives the links of equal files placed from other folders. Their keys have a copy number |
 
 The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
 
-To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, `.name(_, _)` for such a call with two arguments, `Type::new(caption) before its control` for a caption, `a.b` for any use of a field, or `a.b =` for an assignment to a field. `.a.b` and `.a.b =`, with a dot at the start, leave out a local named `a`, and `.b =` takes that field of any value. List each path that a function has, because the rule does not follow a name that another file exports again. Write the shared item between backticks with its full path in `instead`. The rule then knows that name in a `*` import of its module, and an import around that block does not count.
+To add a method, add a row with the calls that go around it, the folders the row applies to, the method and the reason. A call is written as `a::b::name` for a function or a constant, `.name()` for a method of any type, `.name(_, _)` for such a call with two arguments, `Type::new(caption) before its control` for a caption, `a.b` for any use of a field, `.b` for a use of that field of any value that is no assignment, or `a.b =` for an assignment to a field. `.a.b` and `.a.b =`, with a dot at the start, leave out a local named `a`, and `.b =` takes that field of any value. `.a().b` is any use of the field `b` of what a call of `a` gives, and the rule does not follow a local that holds it. List each path that a function has, because the rule does not follow a name that another file exports again. Write the shared item between backticks with its full path in `instead`. The rule then knows that name in a `*` import of its module, and an import around that block does not count.
 
 The rule scans the whole repository and the normal run fails on every hit, including hits on unchanged lines. `--all` lists the hits and does not fail on them. A `// test-lint: allow` comment does not exempt a hit. A function that has to keep the direct call goes into `keeps` of the row with the reason. An entry in `keeps` is reported if its function no longer has the call.
 
@@ -959,7 +1016,7 @@ A caption counts when the next statement that uses the same `ui` gives the same 
 
 The rule checks shipped code by default. A row with `tests: true` includes test code and looks up names with the imports of all builds together.
 
-A method row matches the name on every type, and so does a field assignment row: `.layers =` reports a field `layers` of another type too. A field row does not find a field whose owner has another name, such as `let host = &mut app.services; host.reveal`, or a field taken out by a pattern, such as `let Services { reveal, .. } = services`. A field assignment row does not find changes through a method, such as `app.ui.status.push_str(…)`, through a reference, such as `std::mem::replace(&mut d.layers, …)`, or fields assigned in a destructuring pattern, such as `(app.ui.status, other) = pair`.
+A method row matches the name on every type, and so does a row with `.b` or `.b =`: `.layers =` reports a field `layers` of another type too. A field row with an owner does not find a field whose owner has another name, such as `let host = &mut app.services; host.reveal`, or a field taken out by a pattern, such as `let Services { reveal, .. } = services`. A field assignment row does not find changes through a method, such as `app.ui.status.push_str(…)`, through a reference, such as `std::mem::replace(&mut d.layers, …)`, or fields assigned in a destructuring pattern, such as `(app.ui.status, other) = pair`. A row with `.b` also reports a field assigned through a struct pattern, such as `Flags(doc.b) = flags`.
 
 ### Clicks that fail without a message
 
@@ -1093,8 +1150,8 @@ crate counts as changed when it owns a changed file, or reads one that `[package
 
 - Every push to a pull request, from a fork too, starts them as the check
   `light tests / changed crates (ubuntu-24.04)`. The summary of the run says how many tests passed, or names the
-  ones that failed. The label that starts the full tests skips them, and the check is then called
-  `light tests (not started)`.
+  ones that failed. For a documentation test it says only that one failed, and the log of the run has its name. The
+  label that starts the full tests skips them, and the check is then called `light tests (not started)`.
 - A push whose last commit message has `[skip ci]` starts nothing. A person who can start workflows then runs the lint
   checks and the light tests by hand. The results are the commit statuses `lint` and `tests` of the head commit:
 
@@ -1115,9 +1172,10 @@ crate counts as changed when it owns a changed file, or reads one that `[package
   had an error. A test that hangs fails when it reaches nextest's own limit of 30 minutes before that; otherwise the
   full CI finds it.
 
-`cargo xtask ci changed upstream/main` runs the same tests on your computer, for the committed and the uncommitted
-changes of tracked files. With `list` after it, the command only prints the crates. It needs
-[cargo-nextest](https://nexte.st).
+`cargo xtask ci changed origin/main` runs the same tests on your computer, for the committed and the uncommitted
+changes of tracked files. Run `git fetch origin main` first, so that it compares with the newest base. In a clone of
+your fork, where a remote named `upstream` is this repository, use `git fetch upstream main` and `upstream/main`. With
+`list` after it, the command only prints the crates. It needs [cargo-nextest](https://nexte.st).
 
 ## Tests
 

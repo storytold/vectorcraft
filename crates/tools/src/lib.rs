@@ -89,7 +89,7 @@ pub use context::{
     DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, RulerTicks, ScreenFrame, ToolContext, anchor_size_delta,
     box_handle_side, in_isolation, nudge_step, ordinary_isolation,
 };
-pub use cursor::{Cursor, TipRing};
+pub use cursor::{BrushCircle, Cursor, TipRing};
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
@@ -267,6 +267,10 @@ pub trait Tool: Send {
     fn set_new_type(&mut self, _new_type: bool) {}
 
     fn set_option(&mut self, _key: &str, _value: &Value) {}
+    /// Set an option with the current document and selection.
+    fn set_option_on(&mut self, key: &str, value: &Value, _drawing: Option<(&Document, &Selection)>) {
+        self.set_option(key, value);
+    }
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
     /// option the tool doesn't have, a value of the wrong type or a number out of range
     /// (`tool.setOption` checks every option it is given with this before it sets any). A tool
@@ -285,6 +289,10 @@ pub trait Tool: Send {
     }
     /// Is a Rotate tool press currently in bounding-box-only mode (`B`)?
     fn rotating_box_only(&self) -> bool {
+        false
+    }
+    /// Is a Rotate tool drag currently transforming the selection (not moving the reference point)?
+    fn rotating_selection(&self) -> bool {
         false
     }
     /// Is the pointer loaded with text from a port, with no press placing it? The tool is
@@ -348,6 +356,14 @@ pub trait Tool: Send {
     /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it
     /// as part of the pointer, so the tool does not also draw it in [`Self::overlays`].
     fn pointer_ring(&self, _cx: &ToolContext) -> Option<TipRing> {
+        None
+    }
+    /// The circle of the tool's brush while the tool shows one about the pointer. The canvas shows
+    /// it round the tool's own cursor as part of the pointer, and draws it itself for a finger or
+    /// a window with no painted pointer, so the tool does not also draw it in [`Self::overlays`].
+    /// Only the cursors the canvas knows as those of a tool with a brush take it (`takes_circle` in
+    /// the egui app).
+    fn pointer_circle(&self, _cx: &ToolContext) -> Option<BrushCircle> {
         None
     }
     /// Does the tool want typed text (Type tool editing)? Single-key shortcuts are suppressed.
@@ -1253,7 +1269,6 @@ pub(crate) mod testutil {
             screen: None,
             plane_widget: Some(Default::default()),
             plane_targets: distort::perspective::widget::PlaneTargets::ALL,
-            precise_cursors: false,
             global_edit: &[],
             interaction_doc: None,
             interaction_base: None,

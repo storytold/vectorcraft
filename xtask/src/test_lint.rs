@@ -206,6 +206,8 @@
 //!   ([`tag_count`]).
 //! - `unbounded-wait`: a loop that waits for another thread with no time limit, so the test hangs when
 //!   what it waits for does not happen ([`unbounded_wait`]).
+//! - `short-limit`: a short real time limit for the code under test, which the test then needs to
+//!   succeed, so a busy runner fails it ([`short_limit`]).
 //! - `timed-gate`: a fake that holds a thread for the test and fails when a time limit runs out, so a
 //!   slow test fails ([`timed_gate`]).
 //! - `fixed-bytes`: an upper bound in fixed bytes on the memory a document keeps, which a new field of
@@ -261,10 +263,25 @@
 //!   change to the crate's manifest that takes the feature away counts for every hit in the crate.
 //!   A change to a parent module declaration counts if the file had no hit at the base.
 //!
+//! - `unwalked-chunk`: a test looks for shapes in a frame and passes over the ones in a `Shape::PaintChunk`
+//!   ([`unwalked_chunk`]).
+//! - `role-pick`: a test takes a control by its place among the controls of its role, so one more control
+//!   changes what the test clicks ([`role_pick`]).
+//! - `next-version`: a test of a file from a later version writes the number of the next one, so the change
+//!   that adds the version breaks it ([`next_version`]).
+//! - `inverted-rect`: a rectangle in a test whose second corner is left of or above the first
+//!   ([`inverted_rect`]).
+//!
+//! `undeclared-read` reads all code: a file that a crate reads from another crate's folder and does not
+//! declare, so CI leaves its tests out of a change to that file ([`undeclared_read`]).
+//!
 //! Two rules read code that ships, for results that are not exact or not complete:
 //! - `inexact-turn`: a rotation by an angle in degrees that is made from radians, which leaves a
 //!   quarter turn a little off ([`inexact_turn`]).
 //! - `silent-cut`: a reader of files that stops at a limit and does not say so ([`silent_cut`]).
+//!
+//! `member-id` also reads code that ships: a member of evaluated art that is told from the others by its id,
+//! which is 0 for every object that a live object makes ([`member_id`]).
 //!
 //! Three rules read code that ships, for work that grows with the square of what a file holds:
 //! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
@@ -277,7 +294,7 @@
 //! `joined-values` reads code that ships for a message that stays in English: its text has two values side
 //! by side, and no row of a catalog can match it ([`joined_values`]).
 //!
-//! Nine read code that ships for a wrong answer:
+//! Ten read code that ships for a wrong answer:
 //! - `default-extras`: the rarely set parts of an object compared with their default, which a path that was
 //!   scaled or turned never equals ([`default_extras`]).
 //! - `bent-closing-edge`: open subpaths that are closed for their fill by setting `closed`, so the handles
@@ -297,9 +314,17 @@
 //!   depend on its id ([`unsettled`]).
 //! - `unsettled-members`: a command that moves objects out of their containers and leaves on them what the
 //!   container gave them ([`unsettled`]).
+//! - `empty-clip-box`: the box of the outline of a clipping path that an effect can empty, which is a
+//!   point at the origin of the page ([`empty_clip_box`]).
 //!
 //! `clamped-param` also reads code that ships: a command param outside its range that is moved into it,
 //! so the command does something other than it was asked and gives no error ([`clamped_param`]).
+//!
+//! Two read code that ships for a mark or a size that art loses on the way to a symbol instance or a file:
+//! - `unmarked-clip-paint`: what a clipping path paints, taken from it without the mark that keeps the
+//!   effects of a symbol instance off it ([`unmarked_paint`]).
+//! - `lost-symbol-size`: a copy of a document whose symbols get other art, without the sizes that the type
+//!   showing them has in the document ([`symbol_size`]).
 //!
 //! Two more rules read code that ships, for memory:
 //! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
@@ -345,6 +370,9 @@
 //!
 //! `untargeted-field` also reads code that ships: a number field that shows a value of the selection and
 //! keeps a value typed for one object when another is selected ([`untargeted_field`]).
+//!
+//! `joined-warning` also reads code that ships: several warnings of a command that reach the interface as one
+//! text, which it cannot translate ([`joined_warning`]).
 //!
 //! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
 //! the typing in progress ([`param_in_edit`]).
@@ -450,6 +478,7 @@ mod dropped_parse;
 mod dropped_range;
 mod dropped_refusal;
 mod effect_params;
+mod empty_clip_box;
 mod empty_maximum;
 mod english_label;
 mod exact_rounding;
@@ -470,7 +499,9 @@ pub mod icons;
 mod idle_frame;
 mod ignored_type;
 mod inexact_turn;
+mod inverted_rect;
 mod joined_values;
+mod joined_warning;
 mod kept_renderer;
 mod last_by_name;
 mod link_on_ui;
@@ -478,6 +509,7 @@ mod link_time;
 mod loaded;
 mod loops;
 mod lost_setting;
+mod member_id;
 mod memo;
 mod message_borrow;
 mod missing_field;
@@ -487,6 +519,7 @@ mod moved_frame;
 mod name_scan;
 mod name_scopes;
 mod nested_mask;
+mod next_version;
 mod os_paths;
 mod paired_search;
 mod panel_dialog;
@@ -502,6 +535,7 @@ mod refused_boolean;
 mod render_origin;
 mod repeat_scan;
 mod replaced_window;
+mod role_pick;
 mod section_name;
 mod session_fonts;
 mod set_compare;
@@ -510,10 +544,12 @@ mod shared_method;
 mod shared_process;
 mod shared_state;
 mod shared_test;
+mod short_limit;
 mod silent_cut;
 mod spliced_plural;
 mod split_canvas;
 mod subset;
+mod symbol_size;
 mod tag_count;
 mod test_only_fn;
 mod thread_limit;
@@ -523,9 +559,11 @@ mod types;
 mod unbounded_wait;
 mod unchecked_row;
 mod uncut_outline;
+mod undeclared_read;
 mod unheld_answer;
 mod unknown_command;
 mod unmade_folder;
+mod unmarked_paint;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod unread_params;
@@ -533,6 +571,7 @@ mod unseeded_random;
 mod unseen_move;
 mod unsettled;
 mod untargeted_field;
+mod unwalked_chunk;
 mod value_skip;
 mod whole_file;
 mod written_id;
@@ -634,6 +673,7 @@ pub enum Rule {
     FontVersion,
     TagCount,
     UnboundedWait,
+    ShortLimit,
     TimedGate,
     FixedBytes,
     DroppedParse,
@@ -655,6 +695,7 @@ pub enum Rule {
     CountedRows,
     CopiedMessage,
     InexactTurn,
+    MemberId,
     SilentCut,
     SharedTest,
     PluginTime,
@@ -674,6 +715,7 @@ pub enum Rule {
     NestedMask,
     UnsettledLook,
     UnsettledMembers,
+    EmptyClipBox,
     UnseededRandom,
     CopiedFile,
     KeptRenderer,
@@ -690,6 +732,7 @@ pub enum Rule {
     ParamInEdit,
     DroppedEdit,
     DroppedNotes,
+    JoinedWarning,
     ForeignHref,
     SplicedPlural,
     EnglishLabel,
@@ -697,6 +740,8 @@ pub enum Rule {
     LinkOnUi,
     IdleFrame,
     UntargetedField,
+    UnmarkedClipPaint,
+    LostSymbolSize,
     ComplexType,
     FixedChunks,
     TestOnlyFn,
@@ -705,6 +750,11 @@ pub enum Rule {
     MissingParam,
     MissingField,
     UnloadedFile,
+    UnwalkedChunk,
+    RolePick,
+    NextVersion,
+    InvertedRect,
+    UndeclaredRead,
 }
 
 impl Rule {
@@ -760,6 +810,7 @@ impl Rule {
         Rule::FontVersion,
         Rule::TagCount,
         Rule::UnboundedWait,
+        Rule::ShortLimit,
         Rule::TimedGate,
         Rule::FixedBytes,
         Rule::DroppedParse,
@@ -781,6 +832,7 @@ impl Rule {
         Rule::CountedRows,
         Rule::CopiedMessage,
         Rule::InexactTurn,
+        Rule::MemberId,
         Rule::SilentCut,
         Rule::SharedTest,
         Rule::PluginTime,
@@ -800,6 +852,7 @@ impl Rule {
         Rule::NestedMask,
         Rule::UnsettledLook,
         Rule::UnsettledMembers,
+        Rule::EmptyClipBox,
         Rule::UnseededRandom,
         Rule::CopiedFile,
         Rule::KeptRenderer,
@@ -816,6 +869,7 @@ impl Rule {
         Rule::ParamInEdit,
         Rule::DroppedEdit,
         Rule::DroppedNotes,
+        Rule::JoinedWarning,
         Rule::ForeignHref,
         Rule::SplicedPlural,
         Rule::EnglishLabel,
@@ -823,6 +877,8 @@ impl Rule {
         Rule::LinkOnUi,
         Rule::IdleFrame,
         Rule::UntargetedField,
+        Rule::UnmarkedClipPaint,
+        Rule::LostSymbolSize,
         Rule::ComplexType,
         Rule::FixedChunks,
         Rule::TestOnlyFn,
@@ -831,6 +887,11 @@ impl Rule {
         Rule::MissingParam,
         Rule::MissingField,
         Rule::UnloadedFile,
+        Rule::UnwalkedChunk,
+        Rule::RolePick,
+        Rule::NextVersion,
+        Rule::InvertedRect,
+        Rule::UndeclaredRead,
     ];
 
     pub fn id(self) -> &'static str {
@@ -886,6 +947,7 @@ impl Rule {
             Rule::FontVersion => "font-version",
             Rule::TagCount => "tag-count",
             Rule::UnboundedWait => "unbounded-wait",
+            Rule::ShortLimit => "short-limit",
             Rule::TimedGate => "timed-gate",
             Rule::FixedBytes => "fixed-bytes",
             Rule::DroppedParse => "dropped-parse",
@@ -907,6 +969,7 @@ impl Rule {
             Rule::CountedRows => "counted-rows",
             Rule::CopiedMessage => "copied-message",
             Rule::InexactTurn => "inexact-turn",
+            Rule::MemberId => "member-id",
             Rule::SilentCut => "silent-cut",
             Rule::SharedTest => "shared-test",
             Rule::PluginTime => "plugin-time",
@@ -926,6 +989,7 @@ impl Rule {
             Rule::NestedMask => "nested-mask",
             Rule::UnsettledLook => "unsettled-look",
             Rule::UnsettledMembers => "unsettled-members",
+            Rule::EmptyClipBox => "empty-clip-box",
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
             Rule::KeptRenderer => "kept-renderer",
@@ -942,6 +1006,7 @@ impl Rule {
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedEdit => "dropped-edit",
             Rule::DroppedNotes => "dropped-notes",
+            Rule::JoinedWarning => "joined-warning",
             Rule::ForeignHref => "foreign-href",
             Rule::SplicedPlural => "spliced-plural",
             Rule::EnglishLabel => "english-label",
@@ -949,6 +1014,8 @@ impl Rule {
             Rule::LinkOnUi => "link-on-ui",
             Rule::IdleFrame => "idle-frame",
             Rule::UntargetedField => "untargeted-field",
+            Rule::UnmarkedClipPaint => "unmarked-clip-paint",
+            Rule::LostSymbolSize => "lost-symbol-size",
             Rule::ComplexType => "complex-type",
             Rule::FixedChunks => "fixed-chunks",
             Rule::TestOnlyFn => "test-only-fn",
@@ -957,6 +1024,11 @@ impl Rule {
             Rule::MissingParam => "missing-param",
             Rule::MissingField => "missing-field",
             Rule::UnloadedFile => "unloaded-file",
+            Rule::UnwalkedChunk => "unwalked-chunk",
+            Rule::RolePick => "role-pick",
+            Rule::NextVersion => "next-version",
+            Rule::InvertedRect => "inverted-rect",
+            Rule::UndeclaredRead => "undeclared-read",
         }
     }
 
@@ -1073,6 +1145,9 @@ impl Rule {
             Rule::UnboundedWait => {
                 "wait with `vectorcraft_testkit::wait_until(what, || …)`, which fails with `what` when the wait takes too long, or panic in the loop once a deadline has passed"
             }
+            Rule::ShortLimit => {
+                "give the code a clock that the test controls, or a limit that no runner reaches (10 seconds or more) and let a handshake end the wait: a busy runner needs longer than the short one"
+            }
             Rule::TimedGate => "wait with `recv()`: the time runs while the test works, and a test that fails drops its sender, which ends the wait",
             Rule::FixedBytes => "compute the bound from `size_of`, or compare with what an unchanged copy keeps: a new field changes the count",
             Rule::DroppedParse => {
@@ -1132,6 +1207,9 @@ impl Rule {
             Rule::InexactTurn => {
                 "use `craft_geom::rotate_deg(degrees)`, between two `Affine::translate` for a turn about a point: it is exact at a quarter turn, and gives the same transform as before at every other angle"
             }
+            Rule::MemberId => {
+                "use `is_own_paint_art`, `painted_clip_inner` or `is_piece_of` of `crates/effects`, which also tell the art with the id 0, or handle `NodeId(0)` in the function. If the art always has an id of its own, say so in an allow comment"
+            }
             Rule::SilentCut => {
                 "add a warning, a note or an error where the rest is left out. If the function that calls this one gives it, or if nothing is lost, say so in an allow comment"
             }
@@ -1164,6 +1242,9 @@ impl Rule {
             }
             Rule::UnsettledMembers => {
                 "call `intertwine::settle_members` after the objects are in place: an object that leaves an Intertwine group, a live object or a compound path otherwise keeps its raised areas there and loses its text wrap options or its look. If the objects cannot come from such a container, say so in an allow comment"
+            }
+            Rule::EmptyClipBox => {
+                "use `clip_region_box` in crates/effects/src/preview.rs, or `craft_geom::path::drawn_curve_bounds(&outline, false)` for an outline you already have: both give `None` for a clipping path that an effect shrinks to nothing, and the clip group then shows nothing. If the outline cannot be empty, say why in an allow comment"
             }
             Rule::PairedSearch => {
                 "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
@@ -1237,6 +1318,9 @@ impl Rule {
             Rule::DroppedNotes => {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
+            Rule::JoinedWarning => {
+                "set `warningDetails` to the list whose texts `warning` joins, or return the list itself: the interface translates each entry, and no catalog has the joined text. If the texts are parts of one sentence, say so in an allow comment"
+            }
             Rule::ForeignHref => {
                 "take the link from `link` or `link_of` in `crates/svg/src/import/budget.rs`, or look for an `href` whose `namespace()` is `None` first and for the XLink one after it"
             }
@@ -1256,6 +1340,12 @@ impl Rule {
             Rule::UntargetedField => {
                 "add `.edit_target(selection_target(app))`, or `shape_edit_target(app)` where the edit clears the selected anchors. If the value is no value of the selection, say so in an allow comment"
             }
+            Rule::UnmarkedClipPaint => {
+                "call `mark_clip_paint` on each part before anything reads its strokes, so the effects of an instance's fill and stroke leave it as it is. If no instance is around the art here, or the art is only counted, say so in an allow comment"
+            }
+            Rule::LostSymbolSize => {
+                "call `keep_inline_sizes_of(source)` on the copy, where `source` is the document as it was, so type that shows the symbol keeps its layout. If the new art has the same box, say so in an allow comment"
+            }
             Rule::ComplexType => {
                 "give a part of the type a name, with a `type` alias or a struct: Clippy fails the build on a type this complex (`type_complexity`)"
             }
@@ -1274,6 +1364,21 @@ impl Rule {
             Rule::MissingParam => "give the command the parameter, or check the refusal with `unwrap_err()`",
             Rule::MissingField => "write the field, after a merge of the main branch when the field is only there",
             Rule::UnloadedFile => "load the file with a `mod`, or delete it when its code is not needed",
+            Rule::UnwalkedChunk => {
+                "take the shapes from `painted_shapes` in `vectorcraft_ui_egui::testing::labels`, which opens both, or add an arm for `Shape::PaintChunk(shapes)` that goes through the `shape` of each"
+            }
+            Rule::RolePick => {
+                "find the control by its name, `.find(|t| tree.name_of(t.node) == Some(\"OK\"))`, or keep the list in a local and assert how many there are, `assert_eq!(tabs.len(), 1)`"
+            }
+            Rule::NextVersion => {
+                "write `VERSION + 1` with the constant of the format, or add 1 to the version of a file that the app writes in the test: the test then keeps to the first version that is refused"
+            }
+            Rule::InvertedRect => {
+                "`Rect::new` takes two corners, `(x0, y0, x1, y1)`: write them in order, or give a size with `Rect::from_origin_size((x, y), (width, height))`. If the test needs the corners the other way round, say so in the name of the local or in a comment, with a word such as `inverted`"
+            }
+            Rule::UndeclaredRead => {
+                "add the file or its folder to `reads` under `[package.metadata.craft]` in the `Cargo.toml` of the crate that reads it"
+            }
         }
     }
 
@@ -1333,8 +1438,9 @@ impl Hit {
 /// titles of the collapsible sections with whether each starts open, the parameters that commands and
 /// effects take with the functions of other files that run a command, by crate the limits of a thread
 /// with the functions that work on another one, by crate the messages that a constant holds, the
-/// crates whose tests give plug-in events no more time than the app does, and the lints that the
-/// files above a file turn off for it.
+/// crates whose tests give plug-in events no more time than the app does, the manifests of the
+/// crates, by crate the durations in constants with the functions that take a time limit, and the
+/// lints that the files above a file turn off for it.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
@@ -1347,6 +1453,8 @@ pub struct Ctx {
     pub threads: thread_limit::Threads,
     pub messages: copied_message::Messages,
     pub short_crates: HashSet<String>,
+    pub manifests: undeclared_read::Manifests,
+    pub limits: short_limit::Limits,
     lints_off: loaded::LintsOff,
 }
 
@@ -1379,16 +1487,18 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `bent-closing-edge`, `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `unsettled-look`,
-/// `unsettled-members`, `kept-renderer`, `random-source`, `path-slash`, `data-link`, `lost-setting`,
-/// `param-in-edit`, `dropped-edit`, `dropped-notes`, `foreign-href`, `spliced-plural`,
-/// `english-label` and `link-on-ui`, and of `cleared-cache` when the function starts to make textures, which
-/// read the code that ships too, of `hex-alpha`, whose check or caller can be on another line, and of
-/// `unchecked-row` and `dropped-range`, whose hit is on the row or the field while a later call or statement
-/// can lead to it.
+/// `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `data-link`,
+/// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `joined-warning`, `foreign-href`,
+/// `spliced-plural`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and `lost-symbol-size`, and of
+/// `cleared-cache` when the function starts to make textures, which read the code that ships too, of
+/// `hex-alpha`, whose check or caller can be on another line, and of `unchecked-row` and `dropped-range`,
+/// whose hit is on the row or the field while a later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
 /// An `unmade-folder` hit also counts if the test lost the line that made the folder.
 /// `joined-values` and `default-extras` read the code that ships as well.
+/// A `short-limit` hit also counts if the local or the constant that it reads got a shorter time, or if
+/// the test starts to need the outcome.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
@@ -1405,6 +1515,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::NestedMask
             | Rule::UnsettledLook
             | Rule::UnsettledMembers
+            | Rule::EmptyClipBox
             | Rule::CopiedFile
             | Rule::KeptRenderer
             | Rule::ThreadSpawn
@@ -1418,6 +1529,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ParamInEdit
             | Rule::DroppedEdit
             | Rule::DroppedNotes
+            | Rule::JoinedWarning
             | Rule::ForeignHref
             | Rule::SplicedPlural
             | Rule::EnglishLabel
@@ -1426,6 +1538,9 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::IdleFrame
             | Rule::UntargetedField
             | Rule::UnmadeFolder
+            | Rule::UnmarkedClipPaint
+            | Rule::LostSymbolSize
+            | Rule::ShortLimit
     )
 }
 
@@ -1499,8 +1614,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let messages = copied_message::messages(&sources, &module_cfgs);
         let short_crates = plugin_time::short_crates(&files.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
         let alternate_modules = alternate_modules(&overrides, sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
-        let helpers = asserting_helpers(&sources);
-        let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, lints_off };
+        let (helpers, limits) = (asserting_helpers(&sources), short_limit::limits(&sources));
+        let manifests = undeclared_read::Manifests::of(&files, &read_work);
+        let ctx =
+            Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
         hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
@@ -1615,7 +1732,10 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let short_crates = plugin_time::short_crates(&gated.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
     let alternate_modules = discover_alternate_modules(root, None, &read_work, &overrides);
     let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
-    let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, lints_off };
+    let manifests = undeclared_read::Manifests::of(files, &read_work);
+    let limits = short_limit::limits(&beside);
+    let ctx =
+        Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
     // The files that code moved out of can be gone from the work tree.
@@ -1629,6 +1749,8 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         module_cfgs: base_cfgs,
         alternate_modules: discover_alternate_modules(root, Some(base), &read_base, &base_overrides),
         short_crates: plugin_time::short_crates(&base_crates, &read_base),
+        // As they are now, so a read that moved is not a new one.
+        manifests: ctx.manifests.clone(),
         lints_off: ctx.lints_off.clone(),
         ..Ctx::default()
     };
@@ -1716,7 +1838,9 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     } else {
         command_params::Known::default()
     };
-    let base_ctx = if asked.iter().all(|(_, hit)| counts_unchanged(hit) || hit.rule == Rule::NeverRun) {
+    // `short-limit` also reads what the other files of the crate declare.
+    let reads_file = |hit: &Hit| (counts_unchanged(hit) && hit.rule != Rule::ShortLimit) || hit.rule == Rule::NeverRun;
+    let base_ctx = if asked.iter().all(|(_, hit)| reads_file(hit)) {
         base_ctx
     } else {
         // Only the crates that a hit was in, the test kits and the helpers that every engine test can call.
@@ -1728,7 +1852,8 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         let beside: Vec<(String, String)> = kept.chain(before).collect();
         let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
         let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_base, &base_overrides));
-        Ctx { helpers: asserting_helpers(&beside), sections, params, threads, messages, ..base_ctx }
+        let limits = short_limit::limits(&beside);
+        Ctx { helpers: asserting_helpers(&beside), sections, params, threads, messages, limits, ..base_ctx }
     };
     let paths = asked.iter().filter_map(|(origin, _)| Some(origin.as_ref()?.path.as_str())).collect();
     let base_hits = base_hits(paths, &read_verbatim, &base_ctx);
@@ -3865,6 +3990,18 @@ fn names_with_path(m: &[u8]) -> HashSet<&[u8]> {
     out
 }
 
+/// Where the `use` declarations of the masked code start. The `use<…>` of a return type, which says what it
+/// captures, is none.
+fn imports(m: &[u8]) -> Vec<usize> {
+    words(m, b"use", 0, m.len()).into_iter().filter(|&at| m.get(skip_ws(m, at + "use".len())) != Some(&b'<')).collect()
+}
+
+/// The value of a number that is written out: `-2.5`, `1_000.0`, `3f64`.
+fn float_value(text: &str) -> Option<f64> {
+    let text = text.replace('_', "");
+    text.strip_suffix("f64").or_else(|| text.strip_suffix("f32")).unwrap_or(&text).parse().ok().filter(|value: &f64| value.is_finite())
+}
+
 /// Whether the masked text at `at` is inside a `use` declaration, its groups (`use a::{b, c}`)
 /// included.
 fn in_use(m: &[u8], at: usize) -> bool {
@@ -4140,6 +4277,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(font_version::hits(&file));
     hits.extend(tag_count::hits(&file));
     hits.extend(unbounded_wait::hits(&file));
+    hits.extend(short_limit::hits(&file, &ctx.limits));
     hits.extend(timed_gate::hits(&file));
     hits.extend(fixed_bytes::hits(&file));
     hits.extend(dropped_parse::hits(&file));
@@ -4162,6 +4300,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
     hits.extend(copied_message::hits(&file, inherited_cfgs, &ctx.messages));
     hits.extend(inexact_turn::hits(&file, inherited_cfgs));
+    hits.extend(member_id::hits(&file, inherited_cfgs));
     hits.extend(silent_cut::hits(&file, inherited_cfgs));
     hits.extend(shared_test::hits(&file));
     hits.extend(plugin_time::hits(&file, inherited_cfgs, &ctx.short_crates));
@@ -4180,6 +4319,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(settled_copies::hits(&file, inherited_cfgs));
     hits.extend(nested_mask::hits(&file, inherited_cfgs));
     hits.extend(unsettled::hits(&file, inherited_cfgs));
+    hits.extend(empty_clip_box::hits(&file, inherited_cfgs));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(kept_renderer::hits(&file, inherited_cfgs));
@@ -4194,6 +4334,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(data_link::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
+    hits.extend(joined_warning::hits(&file, inherited_cfgs));
     hits.extend(foreign_href::hits(&file, inherited_cfgs));
     hits.extend(spliced_plural::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
@@ -4203,8 +4344,15 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(link_on_ui::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.extend(untargeted_field::hits(&file, inherited_cfgs));
+    hits.extend(unmarked_paint::hits(&file, inherited_cfgs));
+    hits.extend(symbol_size::hits(&file, inherited_cfgs));
     hits.extend(complex_type::hits(&file, &ctx.lints_off));
     hits.extend(fixed_chunks::hits(&file));
+    hits.extend(unwalked_chunk::hits(&file));
+    hits.extend(role_pick::hits(&file));
+    hits.extend(next_version::hits(&file));
+    hits.extend(inverted_rect::hits(&file));
+    hits.extend(undeclared_read::hits(&file, &ctx.manifests));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)

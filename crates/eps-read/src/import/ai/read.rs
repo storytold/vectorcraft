@@ -46,6 +46,8 @@
 //!   drawn tracing, and the plug-in's `XP`, read by [`trace`].
 //! - Live Paint: the source paths on `%_` lines, the painted faces and edges, and the plug-in's
 //!   `XP`, read by [`live_paint`].
+//! - Brushed paths of version 8 files: the path on `%_` lines, what its brush drew, and the brush
+//!   tool's `XP` with a record of the brush's settings, read by [`brushed_path`].
 //! - Perspective: the grid in the `/Document` dictionary and the plane an object's dictionary puts it
 //!   on, read by [`perspective`].
 //! - Images: `%AI5_BeginRaster`, the colour space `XN`, `[matrix] bounds w h bits type alpha …`
@@ -130,8 +132,8 @@
 //!
 //! - Graphic styles: the style list (`%AI9_BeginArtStyleList`), one `(name)` per style in the
 //!   panel's order, each the name of an art style. The listed styles whose appearance reads
-//!   ([`appearance_from_art_style`](ops::appearance_from_art_style)) replace the default graphic
-//!   styles, and an object read as itself with a listed style (`1 (name) XW`) that has the
+//!   ([`appearance_from_art_style`](ops::appearance_from_art_style), or in part
+//!   [`part_of_art_style`](ops::part_of_art_style)) replace the default graphic styles, and an object read as itself with a listed style (`1 (name) XW`) that has the
 //!   style's appearance and transparency is linked to it. A `1` naming a style the list doesn't
 //!   have is the object's own appearance, not a link.
 //!
@@ -185,6 +187,7 @@ use crate::ps;
 
 mod art;
 mod assets;
+mod brushed_path;
 mod compound_looks;
 mod containers;
 mod directives;
@@ -217,8 +220,8 @@ pub(crate) use document::{free_swatch_name, link_copies, linked_styles, program_
 use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
-pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legacy_data_lines};
-pub(crate) use legacy_text::{NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT};
+pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, kept_looks, legacy_data_lines};
+pub(crate) use legacy_text::{FONT_NAMES_CUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_CUT, TYPE_MASK_LEFT_OUT, font_name};
 #[cfg(test)]
 pub(crate) use masks::PER_LAYER;
 #[cfg(test)]
@@ -229,20 +232,20 @@ pub(crate) use ops::LOOKS_LIMIT;
 pub use ops::MAX_OUTLINE_LINES;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
-pub use ops::outlines_countable;
 pub(super) use ops::same_place;
 pub use ops::{
     MAX_FILE_LOOK_PAIRS, ParsedStyle, measure_with_strokes, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient,
     parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style, read_style_list, reshapes_whole,
 };
-pub(crate) use ops::{show_look_members, take_attributes};
+pub use ops::{compared_in_mask, outlines_countable};
+pub(crate) use ops::{mask_for_look, put_mask, show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::MAX_PLACED_ELSEWHERE;
 pub use types::MAX_SIDE as MAX_AI_ART_COORD;
 pub(crate) use types::default_black;
-pub(crate) use types::{APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
+pub(crate) use types::{APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub use types::{BLEND_BUDGET, MAX_NODES, MAX_PATTERNS};
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, LockOrigins, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope,
@@ -250,7 +253,9 @@ use types::{
 };
 #[cfg(test)]
 pub use types::{GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
-pub use types::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain};
+pub use types::{
+    LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PLACED_COPIES_LEFT_OUT, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain,
+};
 #[cfg(test)]
 pub(crate) use types::{blend_looks, unread_lookups};
 pub(super) use types::{blend_mode, blend_name};
@@ -508,6 +513,31 @@ pub(crate) fn read_program(data: &[u8], page_art: bool, ai_file: bool, names: Na
 
 fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     with_known_black(|mode| Reader::read_as(large_canvas, page_art, || Reader::boxed(data, names, &[], mode)))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_PLACED_DOCUMENT_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with a test limit for the bytes of an included placed file.
+#[cfg(test)]
+pub(crate) fn with_placed_document_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    TEST_PLACED_DOCUMENT_LIMIT.with(|budget| {
+        let previous = budget.replace(Some(limit));
+        let out = f();
+        budget.set(previous);
+        out
+    })
+}
+
+/// The most bytes the reader keeps for an included placed file.
+fn placed_document_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_PLACED_DOCUMENT_LIMIT.get() {
+        return limit;
+    }
+    MAX_PLACED_DOCUMENT
 }
 
 /// What `read` reads, given the color mode to take for a header that doesn't give one. Without
@@ -1051,8 +1081,9 @@ struct Reader<'a> {
     global_names: ShownNames,
     gradient_def: Option<GradientDef>,
     instance: Option<Instance>,
-    pending_fill: Option<Paint>,
-    pending_stroke: Option<Paint>,
+    /// The next fill or stroke gradient, with an error for an instance whose paint was unreadable.
+    pending_fill: Option<Result<Paint, ()>>,
+    pending_stroke: Option<Result<Paint, ()>>,
     /// The named colors defined by color operators and image separation inks.
     spots: Vec<Named>,
     /// The named colors used by mesh corners, after color operators and image inks.
@@ -1173,6 +1204,8 @@ struct Reader<'a> {
     blend_roles: super::blend::Roles,
     /// A blend's record being read from the `%` lines after its `XP`: its length and hex digits.
     blend_record: Option<(usize, Vec<u8>)>,
+    /// The brushed path of a version 8 file whose record is being read from the `%` lines after its `XP`.
+    brushed_path: Option<brushed_path::PendingBrushedPath>,
     /// How many more objects blends may lay out in this import ([`super::blend::live_blend`]).
     blend_budget: usize,
     /// The blends that wait for the type of their key objects ([`super::blend::TypedBlend`]).
@@ -1280,10 +1313,14 @@ struct Reader<'a> {
     /// type with some of those put back in them, may hold in all, as a copy of each would count toward the
     /// objects read ([`types::NodeRoom`]).
     looks_room: usize,
-    /// The drawn looks of parts of compound paths on the layers that came in with their appearance, by the
-    /// parts' ids, for the compound path to be compared with when it ends ([`Reader::take_parts_look`]).
+    /// The drawn looks of parts that came in with their appearance, by the parts' ids, except for those
+    /// kept in [`Reader::masked_looks`]. Used when the compound path ends ([`Reader::take_parts_look`],
+    /// [`Reader::parts_beside_drawn`]).
     /// Each took one of the import's checks. Those of parts that no compound path took go unused.
     part_looks: BTreeMap<NodeId, compound_looks::PartLook>,
+    /// The drawn looks in the places of parts of compound paths, for the compound path not to paint them as its
+    /// live parts ([`Reader::parts_beside_drawn`]).
+    drawn_parts: HashSet<NodeId>,
     /// The last compound path in an opacity mask that its parts' looks took the place of, until the marker of
     /// an object with a drawn look of its own ([`Reader::put_compound_back`]).
     replaced_compound: Option<compound_looks::Replaced>,
@@ -1344,7 +1381,8 @@ struct Reader<'a> {
     /// themselves (a placed PDF's art, the drawn art of a blend or an envelope, another plug-in's
     /// group), that have an opacity mask that is on and isn't read whole, or that type will clip
     /// ([`Self::type_clips`]). A group's own fills and strokes paint its members' outlines, so
-    /// one of these keeps its drawn look when its style has any ([`Self::style_marker`]).
+    /// one of these keeps its drawn look when its style has any ([`Self::style_marker`]). Also
+    /// records paths with a fill or stroke that couldn't be read, for version 8 brushed paths.
     partly_read: HashSet<NodeId>,
     /// Straight `(N) *` guide paths painted directly on a layer, by id: their two points in art
     /// space. [`Reader::finish`] makes the ruler guides among them guides of their layer.
@@ -1491,7 +1529,8 @@ struct Reader<'a> {
     type_paints: HashMap<NodeId, containers::TypePaint>,
     /// The paths of each compound path that is a group with type that doesn't clip, and the type painted
     /// with their transparency, by the group's id, while no transparency was written after it
-    /// ([`Self::replace_paths_transparency`]).
+    /// ([`Self::replace_paths_transparency`]). The parts of one that is a group with drawn looks of some
+    /// ([`Self::keep_part_states`]) as well.
     paths_beside_type: HashMap<NodeId, containers::PathStates>,
     /// The entry of `paths_beside_type` that the transparency written last took out, with its group.
     paths_undo: Option<(NodeId, containers::PathStates)>,
@@ -1853,6 +1892,7 @@ impl<'a> Reader<'a> {
             hidden_ids: HashSet::new(),
             blend_roles: HashMap::new(),
             blend_record: None,
+            brushed_path: None,
             blend_budget: BLEND_BUDGET,
             typed_blends: Vec::new(),
             drawn_steps: Default::default(),
@@ -1896,6 +1936,7 @@ impl<'a> Reader<'a> {
             #[cfg(test)]
             looks_room: ops::LOOKS_LIMIT.get(),
             part_looks: BTreeMap::new(),
+            drawn_parts: HashSet::new(),
             replaced_compound: None,
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
@@ -2078,7 +2119,11 @@ impl<'a> Reader<'a> {
                     let sep = d.and_then(|d| self.line_end_before(d));
                     if let Some(p) = self.place.as_mut() {
                         p.broken |= d.is_none();
-                        p.document = d.filter(|d| d.len() <= MAX_PLACED_DOCUMENT).map(|d| included_document(d, hidden, sep));
+                        if let Some(body) = d.filter(|d| !d.is_empty()) {
+                            p.broken |= p.included;
+                            p.included = true;
+                            p.document = (body.len() <= placed_document_limit()).then(|| included_document(body, hidden, sep));
+                        }
                     }
                 }
             }

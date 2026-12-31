@@ -12,7 +12,7 @@ use vectorcraft_color::{
 use vectorcraft_doc::appearance::stroke_paint_bounds;
 use vectorcraft_doc::node::flattens;
 use vectorcraft_doc::{Document, GraphicStyle, Node, NodeKind, StrokeGradientMode, TextObject};
-pub(crate) use vectorcraft_engine_art::{unplaced, unplaced_in_shape};
+pub(crate) use vectorcraft_engine_art::{fitted_to_labels, unplaced, unplaced_in_shape};
 use vectorcraft_tools::SwatchPlace;
 use vectorcraft_tools::params::color_json;
 
@@ -1621,11 +1621,11 @@ fn keep_label_gradient(d: &mut Document, id: NodeId, stroke: bool) -> bool {
     let paint = |st: &vectorcraft_doc::CharStyle| if stroke { st.stroke.clone() } else { st.fill.clone() };
     let mut styles = t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
     let Some(first) = styles.next() else { return false };
-    let (kept, weight) = (paint(first), first.stroke_width * crate::inspect::char_stroke_scale(t));
+    let (kept, weight) = (paint(first), super::textedit::shown_stroke_weight(d, id).unwrap_or_default());
     if !matches!(kept, Paint::Gradient(_)) || styles.any(|st| paint(st) != kept) {
         return false;
     }
-    let kept = unplaced_in_shape(&kept);
+    let kept = fitted_to_labels(&kept);
     super::graph::capture_label_styles(d, &[id], &|st| {
         if stroke {
             if st.stroke_width == 0.0 {

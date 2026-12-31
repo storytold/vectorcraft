@@ -327,8 +327,8 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let roomy = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0e4, 1.0e4));
     let clear = clear_of_scroll_bars(app, ui, roomy);
     app.canvas.scroll_bar_strips = (roomy.right() - clear.right(), roomy.bottom() - clear.bottom());
-    // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows the precise
-    // cursors the tools are told about.
+    // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows precise
+    // cursors while `precise_cursors` is on.
     let precise = app.precise_cursors() != host_caps_lock;
     let before_wheel = cv;
     // The framework uses one target for scrolling and fitting. Fit All and the Hand overview use the content bounds.

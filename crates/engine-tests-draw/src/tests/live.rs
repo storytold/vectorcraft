@@ -2350,6 +2350,29 @@ fn mesh_global_edit_transforms_linked_peer_masks() {
     }
 }
 
+/// The meshes that take a move through Global Edit go on sharing their opacity mask.
+#[test]
+fn mesh_global_edit_peers_go_on_sharing_an_opacity_mask() {
+    use std::sync::Arc;
+
+    let mut s = session();
+    let [model, peers @ ..] = [0.0, 200.0, 400.0].map(|x| rect(&mut s, x, 0.0, 100.0, 100.0));
+    sel(&mut s, &[model]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 3);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    let art = rect(&mut s, 225.0, 25.0, 50.0, 50.0);
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mask = vectorcraft_doc::OpacityMask::new((*d.remove(art).unwrap()).clone(), true);
+    for id in peers {
+        d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask.clone()));
+    }
+    sel(&mut s, &[model]);
+    s.execute("object.move", &json!({"dx": 20, "dy": 10})).unwrap();
+    let [a, b] = peers.map(|id| node(&s, id).extras().mask.clone().unwrap().art);
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(a.geometric_bounds(), Some(Rect::new(245.0, 35.0, 295.0, 85.0)));
+}
+
 #[test]
 fn mesh_global_edit_replaced_lines_do_not_restore_correspondence() {
     let mut s = session();

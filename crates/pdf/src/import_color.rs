@@ -601,6 +601,8 @@ pub(crate) struct Colors<'p> {
     /// The 0-based pages that are imported (`None`: all of them), which decide whether the document
     /// takes that profile.
     pub picked: Option<Vec<usize>>,
+    /// The art of layers that are off is imported too.
+    pub all_layers: bool,
     /// The color settings with that profile ([`crate::import_profile::cmyk_settings`]; read once).
     cmyk_settings: Option<Option<Arc<Cms>>>,
 }
@@ -700,6 +702,7 @@ impl<'p> Colors<'p> {
             rgb_numbers: RgbNumbers::default(),
             icc_cmyk: false,
             picked: None,
+            all_layers: false,
             cmyk_settings: None,
         }
     }
@@ -718,8 +721,8 @@ impl<'p> Colors<'p> {
         if !inks {
             return None;
         }
-        let (pdf, pages, painted) = (self.pdf, self.picked.as_deref(), self.icc_cmyk);
-        let own = self.cmyk_settings.get_or_insert_with(|| crate::import_profile::cmyk_settings(pdf, pages, painted)).clone();
+        let (pdf, pages, all_layers, painted) = (self.pdf, self.picked.as_deref(), self.all_layers, self.icc_cmyk);
+        let own = self.cmyk_settings.get_or_insert_with(|| crate::import_profile::cmyk_settings(pdf, pages, all_layers, painted)).clone();
         if own.is_none() {
             cmyk_source(None);
         }

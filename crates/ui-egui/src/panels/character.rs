@@ -42,6 +42,7 @@ use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, RubyAlign, RubyPosition, RubySpan, Selection, SymbolPart, TextKind, TextObject};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::clipboard::Clipboard;
+use vectorcraft_engine::cmd::type_selection::{CARET_KERNING, TYPE_SELECTION};
 use vectorcraft_tools::{Mods, ToolKey};
 
 // PLAN: assumed crate::edits::{apply_event, EditPath} (wg.A16, widgets-w13).
@@ -576,6 +577,7 @@ pub(crate) fn format_command(target: &FormatTarget, mut p: Value) -> (&'static s
         FormatTarget::Objects(ids, part) => {
             if part.is_none() && !ids.is_empty() {
                 p["ids"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
+                p[TYPE_SELECTION] = json!(true);
             }
             ("text.setFormat", p)
         }
@@ -583,11 +585,13 @@ pub(crate) fn format_command(target: &FormatTarget, mut p: Value) -> (&'static s
             if let Some(first) = frames.first() {
                 p["id"] = json!(first.0);
                 p["story"] = json!(true);
+                p[TYPE_SELECTION] = json!(true);
             }
             ("text.setRangeStyle", p)
         }
         FormatTarget::Range(id, a, b) => {
             p["id"] = json!(id.0);
+            p[TYPE_SELECTION] = json!(true);
             if b > a {
                 p["start"] = json!(a);
                 p["end"] = json!(b);
@@ -665,11 +669,15 @@ fn set_kerning(app: &mut VectorcraftApp, value: Value) {
     }
     let Some(NodeKind::Text(t)) = app.session.active().and_then(|st| command_text_doc(st).node(id)).map(|n| &n.kind) else { return };
     let Some((target, before)) = vectorcraft_text::edit::caret_kerning_target(&t.plain_text(), a) else { return };
-    let params = if before {
-        json!({"id": id.0, "start": target.start, "end": target.end, "kerningBefore": value.as_f64().unwrap_or(0.0)})
+    let mut params = json!({"id": id.0, "start": target.start, "end": target.end});
+    if before {
+        params["kerningBefore"] = json!(value.as_f64().unwrap_or(0.0));
+        if value.is_string() {
+            params[CARET_KERNING] = value;
+        }
     } else {
-        json!({"id": id.0, "start": target.start, "end": target.end, "kerning": value})
-    };
+        params["kerning"] = value;
+    }
     run_on_text(app, "text.setRangeStyle", params).ok();
 }
 
@@ -1026,8 +1034,10 @@ pub(crate) fn command_text_doc(st: &DocState) -> &Document {
 }
 
 /// Runs `cmd` with `params` on the text the Type tool edits: as the preview of the gesture whose value
-/// [`apply_text_event`] applies, else as a command, whose result it returns.
-pub(crate) fn run_on_text(app: &mut VectorcraftApp, cmd: &str, params: Value) -> Result<Value, String> {
+/// [`apply_text_event`] applies, else as a command, whose result it returns. An action that records the command changes
+/// the text selected when it plays ([`TYPE_SELECTION`]).
+pub(crate) fn run_on_text(app: &mut VectorcraftApp, cmd: &str, mut params: Value) -> Result<Value, String> {
+    params[TYPE_SELECTION] = json!(true);
     if std::mem::take(&mut app.text_preview) {
         return super::try_live_run(app, GESTURE_LABEL, cmd, params, Live::Dragging).map(|()| Value::Null);
     }
@@ -1390,6 +1400,7 @@ pub(crate) fn target_selected_stories(app: &VectorcraftApp, p: &mut Value) {
         && !ids.is_empty()
     {
         params.insert("ids".into(), json!(ids.iter().map(|id| id.0).collect::<Vec<_>>()));
+        params.insert(TYPE_SELECTION.into(), json!(true));
     }
 }
 
@@ -1399,6 +1410,7 @@ fn story_style(app: &mut VectorcraftApp, first: NodeId, mut p: Value) -> Result<
     end_typing(app);
     p["id"] = json!(first.0);
     p["story"] = json!(true);
+    p[TYPE_SELECTION] = json!(true);
     app.run("text.setRangeStyle", p)
 }
 
@@ -1454,8 +1466,9 @@ pub(crate) fn copy_or_cut_text(app: &mut VectorcraftApp, cut: bool) -> Result<bo
     {
         match app.session.preview(&cmd, &p) {
             Ok(v) => {
-                if let Some(warning) = v.get("warning").and_then(Value::as_str) {
-                    app.status(warning);
+                let warnings = super::primary_warnings(&v);
+                if !warnings.is_empty() {
+                    app.status_with_command_warnings(&warnings);
                 }
             }
             Err(e) => {
@@ -1550,7 +1563,7 @@ pub(crate) fn type_paste_into(params: &Value) -> Value {
 /// edited.
 fn type_paste_params(app: &VectorcraftApp, answers: &Map<String, Value>) -> Option<Value> {
     let (id, start, end) = text_editing_shown(app)?;
-    let selection = picked_keys(&app.session.tool_options(), &TYPE_SELECTION);
+    let selection = picked_keys(&app.session.tool_options(), &SELECTION_OPTIONS);
     let mut params = json!({"id": id.0, "start": start, "end": end, "clear": [], "asked": {"selection": selection}});
     // After Select All in threaded text, the other frames' text goes too.
     let doc = &app.session.active()?.doc;
@@ -1565,7 +1578,7 @@ fn type_paste_params(app: &VectorcraftApp, answers: &Map<String, Value>) -> Opti
 }
 
 /// The tool options that hold the Type tool's selection, as its `textSelection` option takes them.
-const TYPE_SELECTION: [&str; 4] = ["editing", "anchor", "caret", "story"];
+const SELECTION_OPTIONS: [&str; 4] = ["editing", "anchor", "caret", "story"];
 
 /// The plain text of each type object of `doc` that the paste with `params` changes; null for one that is gone.
 fn type_paste_texts(doc: &Document, params: &Value) -> Value {
@@ -1592,7 +1605,7 @@ pub(crate) fn answered_type_paste(app: &mut VectorcraftApp, params: &Value) -> R
     if app.session.active().is_none_or(|st| type_paste_texts(&st.doc, params) != params["asked"]["texts"]) {
         return Err(changed());
     }
-    if Value::Object(picked_keys(&options, &TYPE_SELECTION)) != *selection {
+    if Value::Object(picked_keys(&options, &SELECTION_OPTIONS)) != *selection {
         app.session.set_tool_option("textSelection", selection);
     }
     let mut answers = picked_keys(params, &PASTE_ANSWERS);
@@ -1808,6 +1821,7 @@ fn set_anti_alias(app: &mut VectorcraftApp, m: TypeAntiAlias) {
     if let Some((id, _, _)) = text_editing(app) {
         end_typing(app);
         p["ids"] = json!([id.0]);
+        p[TYPE_SELECTION] = json!(true);
     } else {
         target_selected_stories(app, &mut p);
     }
@@ -2244,7 +2258,7 @@ fn ruby_visible(app: &VectorcraftApp) -> bool {
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !has_text(app) {
         app.character_focus = None;
-        super::empty_state(ui, "type", tl!("No text selected"), tl!("Select a text object to edit its character attributes."));
+        super::empty_state(ui, "dc-character-panel", tl!("No text selected"), tl!("Select a text object to edit its character attributes."));
     } else {
         controls(app, ui, rows(app));
         // The Highlight commands' request is a signal the framework resolves once the field exists.
@@ -3193,7 +3207,7 @@ fn ruby_sync_key(uid: u64, reverts: u64, id: NodeId, a: usize, b: usize, span: O
 
 /// The `type.ruby` params of the section: set the reading over `a..b`, or `remove` it.
 fn ruby_params(id: NodeId, a: usize, b: usize, f: &RubyFields, remove: bool) -> Value {
-    let mut p = json!({"id": id.0, "start": a, "end": b});
+    let mut p = json!({"id": id.0, "start": a, "end": b, TYPE_SELECTION: true});
     if remove {
         p["remove"] = json!(true);
         return p;
@@ -3209,7 +3223,7 @@ fn ruby_params(id: NodeId, a: usize, b: usize, f: &RubyFields, remove: bool) -> 
 /// The `type.ruby` params of an option edit: the one option changed and `optionsOnly`, so every
 /// reading under `a..b` takes it without a reading being replaced or merged into another.
 fn ruby_option_params(id: NodeId, a: usize, b: usize, option: RubyOption) -> Value {
-    let mut p = json!({"id": id.0, "start": a, "end": b, "optionsOnly": true});
+    let mut p = json!({"id": id.0, "start": a, "end": b, "optionsOnly": true, TYPE_SELECTION: true});
     match option {
         RubyOption::Position(value) => p["position"] = json!(value),
         RubyOption::Align(value) => p["align"] = json!(value),

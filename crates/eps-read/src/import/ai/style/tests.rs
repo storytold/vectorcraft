@@ -793,7 +793,7 @@ fn a_path_takes_a_style_with_geometry_effects_on_its_fills() {
             let st = style_of(vec![], vec![compound("Chain Style Filter", &[filter, red()])]);
             let on_rows: Vec<_> = st.looks.iter().flat_map(|l| &l.effects).map(|e| (e.id.as_str(), e.visible)).collect();
             assert_eq!(on_rows, [(id, visible)], "{id}");
-            // Type and the Graphic Styles panel read a plain style.
+            // Type reads a plain style.
             let plain = !id.starts_with("convertToShape.");
             assert_eq!((st.path_warp, st.plain, st.simple, st.stacked), (true, plain, false, false), "{id}, shown {visible}");
         }
@@ -991,6 +991,142 @@ fn a_style_with_an_unread_effect_on_the_object_reads_without_it() {
     let rest = st.without_unread.as_deref().expect("the rest of the style");
     let ids: Vec<_> = rest.effects.iter().map(|e| e.id.as_str()).collect();
     assert_eq!((rest.plain, rest.items.len(), ids), (true, 1, vec!["path.offsetPath"]));
+}
+
+/// Filter `filter` with the title `title`.
+fn titled(filter: &str, title: &str) -> String {
+    filter.replacen("1 /Visible ,\n", &format!("1 /Visible ,\n({title}) /Title ,\n"), 1)
+}
+
+/// A style that isn't plain is also read without what isn't read, which is named: effects by their
+/// title, a fill or stroke of its own, and effects that aren't read beside the others. The rest is as
+/// it is in the style without them.
+#[test]
+fn a_style_that_is_not_plain_is_read_in_part() {
+    let blue = || fill("0 0 0 0 0 0 1 Xa");
+    let chain = |kids: &[String]| compound("Chain Style Filter", kids);
+    let odd = |title: &str| titled(&basic("Unknown Effect", ""), title);
+    let scaled = || basic("Adobe Transform", "2 /Real (scaleH_Factor) ,\n2 /Real (scaleV_Factor) ,\n"); // brand-ok: the filter's name in the files
+    let brushed = titled(&basic("Unknown Brush", ""), "Spray");
+    let stroke =
+        basic("Stroke Style Filter", "/StrokeStyle : 0 1 0 0 0 Xy\n0 J 0 j 2 w 10 M []0 d0 XR\n0 0 0 1 0 0 0 XA\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n");
+    let glow = titled(&basic("Adobe Inner Glow", "1 /Int (blnd) ,\n0.5 /Real (opac) ,\n5 /Real (blur) ,\n1 /Int (gtyp) ,\n"), "Inner Glow"); // brand-ok: the filter's name in the files
+    let marks = titled(&basic("Adobe Trim Marks", "0 /Int (styl) ,\n"), "Marks"); // brand-ok: the filter's name in the files
+    let add = titled(&pathfinder(&pathfinder_keys("0", "0.5")), "Add");
+    let long = "Long".repeat(40);
+    let cases = [
+        ("on the object", vec![odd("Relief"), offset(3.0, 2, 4.0)], vec![blue()], vec!["Relief"], (vec![offset(3.0, 2, 4.0)], vec![blue()])),
+        ("no title", vec![basic("Unknown Effect", "")], vec![blue()], vec!["an effect"], (vec![], vec![blue()])),
+        ("a long title", vec![odd(&long)], vec![blue()], vec![&long[..MAX_TITLE]], (vec![], vec![blue()])),
+        ("the same twice", vec![odd("Relief"), odd("Relief")], vec![blue()], vec!["Relief"], (vec![], vec![blue()])),
+        ("on a fill", vec![], vec![chain(&[blue(), odd("Noise")])], vec!["Noise"], (vec![], vec![chain(&[blue()])])),
+        // The Transform doesn't say whether it scales the distances of other effects, and has none left beside it.
+        ("beside a scale", vec![], vec![chain(&[blue(), odd("Noise"), scaled()])], vec!["Noise"], (vec![], vec![chain(&[blue(), scaled()])])),
+        ("an unread brush", vec![], vec![brushed, blue()], vec!["Spray"], (vec![], vec![blue()])),
+        ("two paints in one row", vec![], vec![chain(&[blue(), blue()]), blue()], vec!["a fill or stroke"], (vec![], vec![blue()])),
+        ("a glow over a stroke", vec![glow.clone()], vec![stroke.clone(), blue()], vec!["Inner Glow"], (vec![], vec![stroke.clone(), blue()])),
+        ("marks beside an unread glow", vec![marks.clone(), glow], vec![stroke.clone()], vec!["Inner Glow"], (vec![marks.clone()], vec![stroke])),
+        ("marks beside an effect", vec![marks, offset(3.0, 2, 4.0)], vec![blue()], vec!["Marks"], (vec![offset(3.0, 2, 4.0)], vec![blue()])),
+        ("an outline after an effect", vec![offset(3.0, 2, 4.0), add], vec![blue()], vec!["Add"], (vec![offset(3.0, 2, 4.0)], vec![blue()])),
+    ];
+    for (what, on_object, rows, left_out, (rest_on_object, rest_rows)) in cases {
+        let st = style_of(on_object, rows);
+        assert!(!st.plain, "{what}: {st:?}");
+        let part = st.partial.as_deref().unwrap_or_else(|| panic!("{what}: {st:?}"));
+        assert_eq!(part.left_out, left_out, "{what}");
+        let rest = style_of(rest_on_object, rest_rows);
+        assert!(rest.plain && rest.partial.is_none(), "{what}: {rest:?}");
+        let read = |st: &ArtStyle| (st.plain, st.items.clone(), st.looks.clone(), st.effects.clone(), st.contents_index);
+        assert_eq!(read(&part.style), read(&rest), "{what}");
+    }
+}
+
+/// A stroke with unread brush settings keeps its plain paint and geometry.
+#[test]
+fn a_stroke_is_read_in_part_without_its_unread_brush() {
+    let paint = "/StrokeStyle : 0 1 0 0 0 Xy\n1 J 2 j 3 w 7 M\n0 0 0 1 0 0 0 XA\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n";
+    let plain = style_of(vec![], vec![basic(STROKE, paint)]);
+    let named = |filter| format!("/GObjRef : (Ink) ({filter}) /PluginObject ; (Brush) ,\n");
+    for (filter, entries, title, left_out) in [
+        (CALLIGRAPHIC, named(CALLIGRAPHIC) + "1 /Int (AngleRelativeTo) ,\n", "", "brush `Ink`"),
+        (ART_BRUSH, named(ART_BRUSH) + "1 /Int (UnknownSetting) ,\n", "", "brush `Ink`"),
+        (ART_BRUSH, String::new(), "Ink Brush", "Ink Brush"),
+        (ART_BRUSH, String::new(), "", "a brush"),
+    ] {
+        let row = |paint: &str| titled(&basic(filter, &format!("{paint}{entries}")), title);
+        let st = style_of(vec![], vec![row(paint)]);
+        assert!(!st.plain && st.items.is_empty(), "{st:?}");
+        let part = st.partial.as_deref().expect("the readable stroke");
+        assert_eq!(part.style.items, plain.items);
+        assert_eq!(part.left_out, [left_out]);
+        assert!(!part.paint_left_out);
+
+        let st = style_of(vec![], vec![row(&paint.replace("0 0 0 1 0 0 0 XA", "XA"))]);
+        let part = st.partial.as_deref().expect("the readable part");
+        assert!(part.style.items.is_empty() && part.paint_left_out, "{part:?}");
+        assert_eq!(part.left_out, [A_STROKE]);
+    }
+}
+
+/// A stroke gradient leaves a malformed pattern fill marked as a pattern.
+#[test]
+fn a_stroke_gradient_leaves_the_pattern_fill_marked() {
+    let data = b"/KnownStyle :\n(S) /Name ,\n/SimpleStyle :\n\
+        (Dots) 0 0 1 1 0 0 0 0 0 [1 0 0] p\n1 Bb\n2 (Fade) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n1 1 Xd\n/Paint ;\n/Def ;\n";
+    let styles = art_styles(data);
+    let part = styles["S"].partial.as_deref().expect("the readable stroke");
+    assert_eq!(part.left_out, [A_FILL]);
+    assert!(part.pattern_left_out);
+}
+
+/// A stroke with an arrowhead whose settings aren't read is read with the head of its other end, and
+/// with neither beside an entry that may change how they draw.
+#[test]
+fn a_stroke_is_read_in_part_without_the_arrowheads_that_are_not_read() {
+    let stroke = |entries: &str| {
+        let style = "/StrokeStyle : 0 1 0 0 0 Xy\n0 J 0 j 2 w 10 M []0 d0 XR\n0 0 0 1 0 0 0 XA\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n";
+        basic("Stroke Style Filter", &format!("{entries}{style}"))
+    };
+    let head = |end: &str, scale: f64| format!("{scale} /Real (BSArrow{end}Scale) ,\n/GObjRef : (Wedge) /SymbolArt ; (BSArrow{end}Symbol) ,\n");
+    let kept = Some(("Wedge".to_string(), 50.0));
+    let other = "1 /Int (BSArrowSomethingElse) ,\n";
+    for (what, entries, start) in [
+        ("a scale out of range", head("Begin", 50.0) + &head("End", 5000.0), kept),
+        ("an entry of another name", head("Begin", 50.0) + &head("End", 50.0) + other, None),
+    ] {
+        let st = style_of(vec![], vec![stroke(&entries)]);
+        assert!(!st.plain, "{what}: {st:?}");
+        let part = st.partial.as_deref().unwrap_or_else(|| panic!("{what}: {st:?}"));
+        assert_eq!((part.left_out.as_slice(), part.paint_left_out), ([AN_ARROWHEAD.to_string()].as_slice(), false), "{what}");
+        let [StyleItem::Stroke { width, arrows, .. }] = part.style.items.as_slice() else { panic!("{what}: {part:?}") };
+        let arrows = arrows.as_deref().cloned().unwrap_or_default();
+        assert_eq!((*width, arrows.start, arrows.end), (2.0, start, None), "{what}");
+    }
+}
+
+/// The title of an effect is read in the encoding the file's names are read in.
+#[test]
+fn a_title_is_read_in_the_encoding_of_the_names() {
+    let mut data = b"/KnownStyle :\n(S) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n".to_vec();
+    data.extend(titled(&basic("Unknown Effect", ""), "Caf#").bytes().map(|b| if b == b'#' { 0x8E } else { b }));
+    data.extend(fill("0 0 0 1 0 0 0 Xa").bytes().chain(*b";\n"));
+    let mut names = Names::new(obj::NameEncoding::Macintosh);
+    let st = art_styles_in(&data, &mut names, DEFAULT_PPI, StyleWriter::default()).remove("S").expect("the style");
+    let part = st.partial.expect("the readable part");
+    assert_eq!(part.left_out, ["Caf\u{e9}"]);
+}
+
+/// Convert to Shape on a fill keeps the style from being plain, and nothing of its readable part is
+/// missing.
+#[test]
+fn a_shape_on_a_fill_leaves_nothing_out_of_the_part() {
+    let keys = "0 /Int (Shape) ,\n0 /Real (Absolute) ,\n30 /Real (AbsWidth) ,\n20 /Real (AbsHeight) ,\n4 /Real (RelWidth) ,\n3 /Real (RelHeight) ,\n";
+    let shape = basic("Adobe Shape Effects", keys); // brand-ok: the filter's name in the files
+    let st = style_of(vec![], vec![compound("Chain Style Filter", &[fill("0 0 0 0 0 0 1 Xa"), shape])]);
+    assert!(!st.plain, "{st:?}");
+    let part = st.partial.as_deref().expect("the readable part");
+    assert_eq!((part.left_out.len(), part.paint_left_out), (0, false));
+    assert_eq!(part.style.looks.iter().map(|l| ids(&l.effects)).collect::<Vec<_>>(), [["convertToShape.rectangle"]]);
 }
 
 /// The dictionary of an Effect › Pathfinder filter with `Command` `command` and `Mix` `mix`, and
@@ -1681,8 +1817,63 @@ fn a_distort_entry_this_cant_read_keeps_the_drawn_look_and_unknown_ones_are_igno
         assert_eq!(read_effect(name, keys), None, "{name}: {keys}");
     }
     assert_eq!(read_effect("Adobe Twirl", "37 /Real (angle) ,\n9 /Real (futureKey) ,\n"), Some(json!({"angle": 37.0})));
-    // The last of a repeated entry stands.
-    assert_eq!(read_effect("Adobe Twirl", "37 /Real (angle) ,\n12 /Real (angle) ,\n"), Some(json!({"angle": 12.0})));
+}
+
+#[test]
+fn an_effect_with_a_setting_written_twice_keeps_the_drawn_look() {
+    // GUARDS: the last of the two entries was read as the setting.
+    let glow = format!("1 /Int (blnd) ,\n0.5 /Real (opac) ,\n5 /Real (blur) ,\n{}", color_entry("sclr", "1 0 0"));
+    let (shadow, blue) = (shadow_keys("0 /Int (csrc) ,\n"), color_entry("sclr", "0 0 1"));
+    for (name, keys, again) in [
+        (FEATHER, "3 /Real (Radius) ,\n", "3 /Real (Radius) ,\n"),
+        (FEATHER, "3 /Real (Radius) ,\n", "-1 /Real (Radius) ,\n"),
+        (GAUSSIAN, "14 /Real (blur) ,\n", "10 /Real (blur) ,\n"),
+        (SHADOW, shadow.as_str(), "7 /Real (horz) ,\n"),
+        (GLOW, glow.as_str(), blue.as_str()),
+        (ROUND_CORNERS, "9 /Real (radius) ,\n", "12 /Real (radius) ,\n"),
+        (TWIST, "37 /Real (angle) ,\n", "12 /Real (angle) ,\n"),
+        // As a number and as an array.
+        (TWIST, "37 /Real (angle) ,\n", "/Array :\n12 /Real ,\n; (angle) ,\n"),
+    ] {
+        let once = effect_style(name, keys);
+        assert_eq!((once.plain, once.effects.len()), (true, 1), "{name}: {keys}");
+        for twice in [format!("{again}{keys}"), format!("{keys}{again}")] {
+            let style = effect_style(name, &twice);
+            assert_eq!((style.plain, style.effects.len()), (false, 0), "{name}: {twice}");
+        }
+    }
+    // A key that Twist doesn't read, once and twice as an array.
+    let other = "/Array :\n12 /Real ,\n; (other) ,\n";
+    for (keys, read) in [(other.to_string(), true), (other.repeat(2), false)] {
+        assert_eq!(effect_style(TWIST, &format!("37 /Real (angle) ,\n{keys}")).plain, read, "{keys}");
+    }
+    // The settings block's key, for a number too.
+    let data = descriptor(&relief_fields(8, 1, b"LDBt"));
+    let whole = format!("{}{} /Int (dataSize) ,\n", block(&data), data.len());
+    assert!(relief_style(&whole).plain);
+    for twice in [format!("1 /Int (data) ,\n{whole}"), format!("{whole}1 /Int (data) ,\n")] {
+        assert!(!relief_style(&twice).plain, "{twice}");
+    }
+}
+
+#[test]
+fn an_effect_setting_written_as_an_array_keeps_the_drawn_look() {
+    // GUARDS: the setting read as missing, so the Twist came in with no angle.
+    assert!(effect_style(TWIST, "").plain);
+    assert!(!effect_style(TWIST, "/Array :\n12 /Real ,\n; (angle) ,\n").plain);
+}
+
+#[test]
+fn a_fill_or_stroke_with_a_setting_written_twice_keeps_the_drawn_look() {
+    // GUARDS: the last of the two colors was read as the fill's, and of the two profiles as the stroke's.
+    let (red, blue) = (color_entry("FillStyle", "1 0 0"), color_entry("FillStyle", "0 0 1"));
+    assert!(chain_style(&[basic(FILL, &red)]).plain);
+    assert!(!chain_style(&[basic(FILL, &(red + &blue))]).plain);
+    let at = bs_array("BSVariableWidthTValuesArray", &["0", "1"]);
+    let widths = |v: &[&str]| bs_array("BSCenteredWidthsArray", v);
+    let once = at + &widths(&["1", "0.1"]);
+    assert!(width_style(&once).plain);
+    assert!(!width_style(&(once + &widths(&["1", "0.5"]))).plain);
 }
 
 #[test]
@@ -2021,8 +2212,8 @@ fn warp_numbers_are_the_dialogs_order() {
 }
 
 /// A stroke filter's gradient instance on the stroke (`1 Bb`) is its paint, naming its swatch at its
-/// angle; the stroke's last paint counts. Only type and graphic styles are read with one: the style
-/// is plain, and neither a simple style nor a path's stack.
+/// angle; the stroke's last paint counts. Type, graphic styles and a path's stack are read with one:
+/// the style is plain and stacked, and no simple one.
 #[test]
 fn a_stroke_filter_paints_with_its_gradient() {
     let ramp = "1 Bb\n2 (Ramp) 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB";
@@ -2039,11 +2230,12 @@ fn a_stroke_filter_paints_with_its_gradient() {
         let Some(StyleItem::Stroke { paint: Paint::Gradient(g), pattern: None, width, .. }) = st.items.last() else { panic!("{paint}: {st:?}") };
         assert_eq!((g.swatch.as_deref(), g.angle, g.geom, *width), (Some("Ramp"), 30.0, None, 2.0), "{paint}");
         assert_eq!(st.items.len(), 1 + under.len(), "{paint}");
-        assert!(st.plain && !st.simple && !st.stacked, "{paint}: {st:?}");
+        assert!(st.plain && !st.simple && st.stacked, "{paint}: {st:?}");
     }
-    // A color or a pattern after the gradient, one without a name that is read included, is the paint.
     let unnamed = "1 Bb\n2 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB";
-    for gradient in [ramp, unnamed] {
+    let no_angle = "1 Bb\n2 (Ramp) 0 0 Bg\n0 BB";
+    // A color or a pattern after the gradient, one without a name or an angle included, is the paint.
+    for gradient in [ramp, unnamed, no_angle] {
         let solid = read(&format!("{gradient}\n{color}"), &[]);
         let [StyleItem::Stroke { paint: Paint::Solid { color: got, .. }, pattern: None, width, .. }] = solid.items.as_slice() else {
             panic!("{gradient}: {solid:?}")
@@ -2055,12 +2247,52 @@ fn a_stroke_filter_paints_with_its_gradient() {
         };
         assert_eq!((pattern.as_str(), *width, patterned.plain), ("Dots", 2.0, true), "{gradient}");
     }
-    // Without a paint after it, a gradient without a name isn't read. Neither is a stroke filter that
-    // has a gradient on its fill, or one whose last color isn't read, whatever paints come before it.
+    // Without a paint after it, a gradient without a name or an angle isn't read. Neither is a stroke filter
+    // that has a gradient on its fill, or one whose last color isn't read, whatever paints come before it.
     let on_fill = format!("Bb\n{}\n{color}", ramp.trim_start_matches("1 Bb\n"));
-    for paint in [unnamed.to_string(), on_fill, format!("{ramp}\nXA"), format!("{ramp}\n{color}\nXA"), format!("{dots}\nXA")] {
+    let unread = [unnamed.to_string(), no_angle.to_string(), on_fill, format!("{ramp}\nXA"), format!("{ramp}\n{color}\nXA"), format!("{dots}\nXA")];
+    for paint in unread {
         let st = read(&paint, &[]);
         assert!(!st.plain, "{paint}: {st:?}");
+    }
+}
+
+/// The layout of a stroke's gradient is a number of the stroke's dictionary, which counts for a gradient
+/// alone. Under an effect that reshapes the object, a path isn't read with the stroke.
+#[test]
+fn a_stroke_filter_says_how_its_gradient_is_laid_out() {
+    let ramp = "1 Bb\n2 (Ramp) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB";
+    let laid = |paint: &str, entry: &str| {
+        let dictionary = format!("(StrokeStyle) ,\n/Dictionary : /NotRecorded ,\n{entry}; (kAIBeautifulStrokesParamsDictKey) ,\n");
+        stroke(paint).replace("(StrokeStyle) ,\n", &dictionary)
+    };
+    let read = |stroke: String, effects: &[String]| chain_style(&[effects.concat(), compound("Stack Style Filter", &[stroke])]);
+    let modes =
+        [("", StrokeGradientMode::Within), ("0", StrokeGradientMode::Within), ("1", StrokeGradientMode::Along), ("2", StrokeGradientMode::Across)];
+    for (value, mode) in modes {
+        let entry = if value.is_empty() { String::new() } else { format!("{value} /Int (BSGradStrokeType) ,\n") };
+        let st = read(laid(ramp, &entry), &[]);
+        let [StyleItem::Stroke { gradient_mode, .. }] = st.items.as_slice() else { panic!("{value}: {st:?}") };
+        assert_eq!((*gradient_mode, st.plain, st.stacked), (mode, true, true), "{value}");
+    }
+    // Beside a fill with the gradient, the look has places for the fill and for one within the stroke alone.
+    for (value, places) in [(0, 2), (1, 1), (2, 1)] {
+        let rows = [laid(ramp, &format!("{value} /Int (BSGradStrokeType) ,\n")), fill("Bb\n2 (Ramp) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB")];
+        let st = read(rows.concat(), &[]);
+        let placed: Vec<&str> = st.items.iter().filter_map(StyleItem::placed_gradient).collect();
+        assert_eq!((st.items.len(), placed, st.unplaced_gradient_stroke()), (2, vec!["Ramp"; places], false), "{value}: {st:?}");
+    }
+    let array = "/Array :\n1 /Int ,\n; (BSGradStrokeType) ,\n";
+    for entry in ["3 /Int (BSGradStrokeType) ,\n", "-1 /Int (BSGradStrokeType) ,\n", "1 /Real (BSGradStrokeType) ,\n", array] {
+        assert!(!read(laid(ramp, entry), &[]).plain, "{entry}");
+        let solid = read(laid("0 0 0 0 1 0 0 XA", entry), &[]);
+        let [StyleItem::Stroke { gradient_mode: StrokeGradientMode::Within, .. }] = solid.items.as_slice() else { panic!("{entry}: {solid:?}") };
+        assert!(solid.plain, "{entry}: {solid:?}");
+    }
+    let round = basic("Adobe Round Corners", "5 /Real (radius) ,\n"); // brand-ok: the filter's name in the files
+    for (effect, stacked) in [(round.replacen("1 /Visible", "0 /Visible", 1), true), (round, false)] {
+        let st = read(laid(ramp, "1 /Int (BSGradStrokeType) ,\n"), &[effect]);
+        assert_eq!((st.plain, st.stacked, st.effects.len()), (true, stacked, 1), "{st:?}");
     }
 }
 
@@ -2337,7 +2569,20 @@ fn a_style_of_one_paint_reads_as_the_fill_and_stroke_its_xd_turns_on() {
     let Some(Ok(items)) = one(&format!("0 O\n0 0 1 0 k\n{stroke}1 1 Xd\n")) else { panic!("{:?}", one(stroke)) };
     let [
         StyleItem::Fill(fill),
-        StyleItem::Stroke { paint, width, cap, join, miter, dash, profile: None, align: StrokeAlign::Center, brush: None, arrows: _, pattern: None },
+        StyleItem::Stroke {
+            paint,
+            width,
+            cap,
+            join,
+            miter,
+            dash,
+            profile: None,
+            align: StrokeAlign::Center,
+            gradient_mode: StrokeGradientMode::Within,
+            brush: None,
+            arrows: _,
+            pattern: None,
+        },
     ] = items.as_slice()
     else {
         panic!("{items:?}")
@@ -2577,6 +2822,16 @@ fn a_freeform_gradient_that_isnt_read_whole_leaves_the_style_unread() {
     assert!(chain_style(&[basic("Smooth Shading Style Filter", &entry(&good))]).plain);
     assert!(!chain_style(&[basic("Smooth Shading Style Filter", &entry(&good).repeat(2))]).plain);
     assert!(!chain_style(&[basic("Smooth Shading Style Filter", "")]).plain);
+    // Another setting given twice leaves the fill unread as well, before or after the gradient.
+    let even_odd = "0 /Bool (UseEvenOdd) ,\n";
+    let gradient = entry(&good);
+    for (what, body, plain) in [
+        ("one setting", format!("{even_odd}{gradient}"), true),
+        ("twice before", format!("{even_odd}{even_odd}{gradient}"), false),
+        ("twice around", format!("{even_odd}{gradient}{even_odd}"), false),
+    ] {
+        assert_eq!(chain_style(&[basic("Smooth Shading Style Filter", &body)]).plain, plain, "{what}");
+    }
     // One that says it paints the stroke is no fill.
     let side = |n: u8| freeform_fill(&good).replacen("1 /Visible ,\n", &format!("1 /Visible ,\n{n} /FillOrStroke ,\n"), 1);
     assert!(chain_style(&[side(1)]).plain && !chain_style(&[side(2)]).plain);

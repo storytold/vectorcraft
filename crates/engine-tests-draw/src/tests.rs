@@ -72,6 +72,7 @@ mod segment_nudge;
 mod shape_builder_clips;
 mod shaper;
 mod shapetools;
+mod shared_masks;
 mod simplify_part;
 mod smartguides;
 mod smooth_path;

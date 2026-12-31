@@ -345,7 +345,7 @@ impl Node {
                 // A live object lays its copies out again when it moves, so the shapes of one that
                 // clips only in part are evaluated where `a` places it.
                 let laid_out_again = || !frame && a != Affine::IDENTITY && clip.holds_clip_in_part();
-                if (clip.clips_by_overlap() || laid_out_again()) && !(visual && clip.extras().clip_pieces) {
+                if (clip.holds_clip_overlap() || laid_out_again()) && !(visual && clip.extras().clip_pieces) {
                     let placed = clip.in_measuring_frame(a, frame);
                     return placed.clip_box(Some(symbols));
                 }
@@ -851,7 +851,7 @@ mod tests {
         assert!(close(b.rect.width(), 100.0) && close(b.rect.height(), 120.0), "{b:?}");
         // Without the flag the box tracks the shear, as before.
         let id2 = d.alloc_id();
-        d.insert(Some(l), 1, Node::path(id2, shapes::rectangle(Rect::new(200.0, 0.0, 100.0, 100.0)), Appearance::default_art())).unwrap();
+        d.insert(Some(l), 1, Node::path(id2, shapes::rectangle(Rect::new(200.0, 0.0, 300.0, 100.0)), Appearance::default_art())).unwrap();
         d.node_mut(id2).unwrap().transform(shear, crate::node::Scaling::default());
         assert!(close(d.oriented_bounds(&[id2], false).unwrap().angle, -(0.2f64).atan().to_degrees()));
     }

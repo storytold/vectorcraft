@@ -800,6 +800,10 @@ impl Tool for TransformTool {
         self.kind == TransformKind::Rotate && self.drag.is_some_and(|d| d.box_only)
     }
 
+    fn rotating_selection(&self) -> bool {
+        self.kind == TransformKind::Rotate && self.drag.is_some_and(|d| d.transforming())
+    }
+
     /// A one-drag Reflect sample shows the original while it moves the art.
     fn shows_original(&self) -> bool {
         self.drag.is_some_and(|d| d.draws_axis && d.last != Affine::IDENTITY && !d.copies && !d.backquote)

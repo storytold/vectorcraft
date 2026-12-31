@@ -264,7 +264,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.preferences.toggle",
         "Toggle Preference",
         "",
-        "{key: an on/off preference} toggle and save a preference from Keyboard Shortcuts › Preferences → whether it is on",
+        "{key: an on/off preference} toggle and save a preference from Keyboard Shortcuts › Preferences → whether it is on. On Linux and the BSDs, systemTitleBar and appTitleBar select the System or VectorCraft choice of Title Bar, respectively, set both preferences, and return to Automatic when that choice is already selected.",
     ),
     (
         "ui.whileHeld",
@@ -2512,7 +2512,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         crate::panels::actions::STOP_RECORDING,
         "Stop Playing/Recording",
         "",
-        "{} end the Actions panel's recording and keep its steps, in the action ui.action.new or ui.action.record made for it, or the action ui.action.record named, at the place it named, as the panel's Stop Playing/Recording button does. It also ends an action playing step by step or with pauses, or one waiting at a stop or a step's dialog, whose message box or dialog closes: the steps played stay and the rest do not run. Recorded steps still past 10,000 in the action, or past 8 MiB in its set's action set file, are left out, and the status bar names the limit. With nothing recording or playing it changes nothing → {stopped}",
+        "{} end the Actions panel's recording and keep its steps, in the action ui.action.new or ui.action.record made for it, or the action ui.action.record named, at the place it named, as the panel's Stop Playing/Recording button does. It also ends an action playing step by step or with pauses, or one waiting at a stop or a step's dialog, whose message box or dialog closes: the steps played stay and the rest do not run. Recorded steps still past 10,000 in the action, or past 8 MiB in its set's action set file, are left out, and the status bar names the limit. While a file is read in the background for a command of the recording, such as Update Link, it is an error and the recording goes on. With nothing recording or playing it changes nothing → {stopped}",
     ),
     (
         crate::panels::actions::INSERT_STOP,
@@ -2687,7 +2687,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "print.printerSetup",
         "Printer Setup…",
         "",
-        "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop). Windows shows the driver's own dialog, and this session's jobs on that printer use its settings (not directPdf jobs)",
+        "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop). Windows shows the driver's own dialog, and this session's jobs on that printer use its settings (not directPdf jobs) → {width?, height? (points; the upright paper, when one of another size was chosen there), landscape? (when the orientation was changed there)}, or null when neither changed and on macOS and Linux; a paper the driver gives no size for is left out; the Print dialog's Setup… sets its Size (not while a PPD supplies the paper sizes) and Orientation to them",
     ),
     (
         "ui.printPresetsDialog",

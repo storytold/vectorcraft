@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest, QuadBez};
@@ -9,17 +10,20 @@ use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::hit::exact_segment_winding;
 use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
-use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, takes_three_d_art, three_d_document};
+use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, settle_object_pieces, takes_three_d_art, three_d_document};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
-use super::super::edit::check_named_editable;
+use super::super::edit::{check_named_editable, selected_roots};
 use super::super::effectcmd::draws_solids;
+use super::super::flatten::in_clipping_path;
+use super::super::intertwine::fit_freed_wraps;
 use super::super::oncanvas::{holding, stored_offset};
+use super::super::textwrap_results::{warn_dropped, with_dropped};
 use super::common::{fix_ids, ids_json, in_knockout_group, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
-    Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, bad,
-    check_numbers, color_param, f64_or, f64_req, finite_numbers, gradient_sampler, json, live, object_param, ok, str_param, switch_or,
+    Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Selection, Session,
+    Value, bad, check_numbers, color_param, f64_or, f64_req, finite_numbers, gradient_sampler, json, live, object_param, ok, str_param, switch_or,
 };
 
 // ---------- Gradient mesh ----------
@@ -1728,10 +1732,6 @@ pub(crate) struct MeshExpansion {
 }
 
 impl MeshExpansion {
-    fn new(left: MeshBudget) -> Self {
-        Self { left: Cell::new(left), ..Self::default() }
-    }
-
     /// Does `n` of `d` draw solids built from its art? The solids are built to find out, since art that
     /// the effect takes ([`takes_three_d_art`]) still draws flat when a solid of it is past the limits.
     /// The files placed in it are read first.
@@ -1808,7 +1808,8 @@ fn check_saved_size(d: &Document, max_objects: usize, max_anchors: usize) -> Res
 /// mesh with a 3D effect, or in a group with one, which builds a solid of each piece: the live mesh
 /// builds its solids from meeting pieces ([`GradientMesh::pieces_within`]). Where the effect draws
 /// no solids ([`MeshExpansion::draws_solids`]), such as with too many pieces or beside a shape too
-/// complex for one, the mesh draws flat and keeps the overlap. The mesh's effects and other object attributes,
+/// complex for one, the mesh draws flat and keeps the overlap, and its visible Pathfinder effects, which
+/// would combine the pieces, are left off ([`settle_object_pieces`]). The mesh's effects and other object attributes,
 /// including its perspective plane and text wrap, stay on the group, which is one element of a knockout group around it, as the mesh was. The pieces are taken from
 /// the budget of `expansion` before any path is made.
 fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<Node> {
@@ -1837,45 +1838,164 @@ fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<N
     expansion.left.set(left);
     let mut g = live::expanded_group_with_children(n, live::mesh_piece_nodes(m, pieces));
     keep_own_look(d, n, &mut g, enclosing, false);
+    settle_object_pieces(d, &mut g, in_clipping_path(d, n.id));
     fix_ids(d, &mut g);
     Ok(g)
 }
 
 /// Object › Expand: each of `meshes` in `d` becomes a group of flat-colored pieces ([`mesh_group`])
-/// in its place in the stacking order and with its id. All the meshes together stay within `left`;
-/// past it nothing is expanded and the error is [`TOO_MANY_MESH_PIECES`]. Returns how many meshes
-/// were expanded.
-pub(crate) fn expand_meshes(d: &mut Document, meshes: &[NodeId], left: MeshBudget) -> Result<usize> {
-    let expansion = MeshExpansion::new(left);
+/// in its place in the stacking order and with its id. All the meshes together stay within the budget
+/// of `expansion`; past it nothing is expanded and the error is [`TOO_MANY_MESH_PIECES`]. The text wraps
+/// of the groups are then fitted to the work limit ([`fit_freed_wraps`]). Returns how many meshes were
+/// expanded, and the groups whose pieces overlap because that took their text wrap off
+/// ([`overlap_unwrapped_pieces`]).
+fn expand_meshes_within(d: &mut Document, meshes: &[NodeId], expansion: &MeshExpansion) -> Result<(usize, Vec<NodeId>)> {
+    let before = d.clone();
     let mut groups = vec![];
     for id in meshes {
         let Some(n) = d.node(*id).filter(|n| is_mesh(n)).cloned() else { continue };
-        groups.push((*id, mesh_group(d, &n, &expansion)?));
+        groups.push((*id, mesh_group(d, &n, expansion)?));
     }
     let count = groups.len();
-    for (id, g) in groups {
-        *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
+    let ids: Vec<NodeId> = groups.iter().map(|(id, _)| *id).collect();
+    let overlapping = d.keep_envelope_sources(&ids, |d| -> Result<Vec<NodeId>> {
+        for (id, g) in groups {
+            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
+        }
+        fit_freed_wraps(&before, d, meshes.iter().copied())?;
+        Ok(overlap_unwrapped_pieces(&before, d, meshes, expansion))
+    })?;
+    Ok((count, overlapping))
+}
+
+/// The gradient meshes that Object › Expand made groups of pieces of, for its last step to settle.
+pub(crate) struct ExpandedMeshes {
+    /// The document with the meshes.
+    before: Arc<Document>,
+    /// The meshes, without those whose pieces overlap already because their group lost its text wrap.
+    meshes: Vec<NodeId>,
+}
+
+impl ExpandedMeshes {
+    /// Expands the gradient meshes among the selected objects and in them, except those in `held`
+    /// ([`expand_meshes_within`]). `None` when there are none.
+    pub(crate) fn of_selected(s: &mut Session, held: &HashSet<NodeId>) -> Result<Option<Self>> {
+        let before = s.doc()?.doc.clone();
+        let mut meshes = meshes_under(&before, &selected_roots(s)?);
+        meshes.retain(|id| !held.contains(id));
+        if meshes.is_empty() {
+            return Ok(None);
+        }
+        let expansion = MeshExpansion::default();
+        let (_, overlapping) = s.edit("Expand", |d, _| {
+            expansion.left.set(mesh_budget(d));
+            expand_meshes_within(d, &meshes, &expansion)
+        })?;
+        let overlapping: BTreeSet<NodeId> = overlapping.into_iter().collect();
+        let meshes = meshes.into_iter().filter(|id| !overlapping.contains(id)).collect();
+        Ok(Some(Self { before, meshes }))
     }
-    Ok(count)
+
+    /// After the other steps of the command, which can take text wrap options off the art too: the pieces
+    /// overlap where they no longer wrap text ([`overlap_unwrapped_pieces`]). Then checks the saved size of
+    /// the document.
+    pub(crate) fn settle(self, s: &mut Session) -> Result<()> {
+        let Self { before, meshes } = self;
+        if !unwrapped_meshes(&before, &s.doc()?.doc, &meshes).is_empty() {
+            // Another Global Edit member can still wrap text, so it does not take the new outlines.
+            let global_edit = s.doc_mut()?.global_edit.take();
+            let settled = s.edit("Expand", |d, _| {
+                // Check 3D effects on the art as it is now, and measure what it has room for.
+                let expansion = MeshExpansion::default();
+                expansion.left.set(mesh_budget(d));
+                d.keep_envelope_sources(&meshes, |d| overlap_unwrapped_pieces(&before, d, &meshes, &expansion));
+                Ok(())
+            });
+            s.doc_mut()?.global_edit = global_edit;
+            settled?;
+        }
+        check_mesh_document_budget(&s.doc()?.doc)
+    }
+}
+
+/// The gradient meshes under `roots` in `before` that wrap text there, on their own or in a group that does,
+/// and whose groups of pieces in `d` do not.
+fn unwrapped_meshes(before: &Document, d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    let wraps = |d: &Document, id: NodeId| d.ancestry(id).unwrap_or_default().iter().filter_map(|i| d.node(*i)).any(|p| p.extras().wrap.is_some());
+    let mut unwrapped = meshes_under(before, roots);
+    unwrapped.retain(|id| wraps(before, *id) && !wraps(d, *id));
+    unwrapped
+}
+
+/// After the edit from `before` to `d` expanded the gradient meshes under `roots` and took text wrap
+/// options off some of them, or off the objects around them: the pieces of each group that no longer
+/// wraps text, on its own or in a group that does, overlap as those of a mesh without a text wrap do
+/// ([`mesh_group`]). The pieces keep their ids. A group stays as it is when the longer outlines would take
+/// more anchor points than `expansion` has left or `d` has room for ([`mesh_budget`]). Returns the groups that
+/// changed.
+pub(crate) fn overlap_unwrapped_pieces(before: &Document, d: &mut Document, roots: &[NodeId], expansion: &MeshExpansion) -> Vec<NodeId> {
+    let unwrapped = unwrapped_meshes(before, d, roots);
+    if unwrapped.is_empty() {
+        return vec![];
+    }
+    let mut budget = expansion.left.get();
+    let room = budget.anchors.min(mesh_budget(d).anchors);
+    let mut left = room;
+    let changed = overlap_pieces(before, d, unwrapped, expansion, &mut left);
+    budget.anchors -= room - left;
+    expansion.left.set(budget);
+    changed
+}
+
+/// [`overlap_unwrapped_pieces`] of the groups made of `meshes`, which wrap no text, with room for `left` more
+/// anchor points.
+fn overlap_pieces(before: &Document, d: &mut Document, meshes: Vec<NodeId>, expansion: &MeshExpansion, left: &mut usize) -> Vec<NodeId> {
+    let anchors = |n: &Node| n.path_data().map_or(0, |p| p.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>());
+    let mut changed = vec![];
+    for id in meshes {
+        let Some(NodeKind::Mesh(m)) = before.node(id).map(|n| &n.kind) else { continue };
+        if d.ancestry(id).unwrap_or_default().iter().filter_map(|i| d.node(*i)).any(|p| expansion.draws_solids(d, p)) {
+            continue;
+        }
+        let pieces = live::mesh_piece_nodes(m, m.overlapping_pieces(8));
+        let Some(g) = d.node_mut(id).filter(|g| matches!(g.kind, NodeKind::Group { .. })) else { continue };
+        let Some(children) = g.children_mut().filter(|children| children.len() == pieces.len()) else { continue };
+        let used: usize = children.iter().map(|c| anchors(c)).sum();
+        let needed: usize = pieces.iter().map(anchors).sum();
+        let Some(rest) = left.checked_sub(needed.saturating_sub(used)) else { continue };
+        *left = rest;
+        for (child, piece) in children.iter_mut().zip(pieces) {
+            if let (NodeKind::Path { path, .. }, NodeKind::Path { path: outline, .. }) = (&mut Arc::make_mut(child).kind, piece.kind) {
+                *path = outline;
+            }
+        }
+        changed.push(id);
+    }
+    changed
 }
 
 pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let meshes = selected_of(s, is_mesh);
     let session_id = s.doc()?.global_edit.as_ref().map(|ge| ge.id);
     let expansion = MeshExpansion::default();
-    let ids = s.edit_with_mesh_effect("Expand Gradient Mesh", super::super::globaledit::MeshEffect::Expand(&expansion), |d, sel| {
+    let expand = |d: &mut Document, sel: &mut Selection| {
         let mut out = vec![];
         expansion.left.set(mesh_budget(d));
-        for m in &meshes {
-            let Some(n) = d.node(*m).cloned() else { continue };
+        d.keep_envelope_sources_each(&meshes, |d, m| -> Result<()> {
+            let Some(n) = d.node(m).cloned() else { return Ok(()) };
             let expanded = expand_mesh(d, &n, session_id.map(|session| (session, n.id)), &expansion)?;
-            out.extend(replace_with(d, *m, vec![expanded])?);
-        }
-        check_mesh_document_budget(d)?;
+            out.extend(replace_with(d, m, vec![expanded])?);
+            Ok(())
+        })?;
         sel.set(out.iter().copied());
         Ok(out)
-    })?;
-    Ok(ids_json(&ids))
+    };
+    // The session fits the text wraps of the groups and of their Global Edit peers together.
+    let effect = super::super::globaledit::MeshEffect::Expand(&expansion);
+    let (ids, wrap_dropped) = with_dropped(|| s.edit_with_mesh_effect("Expand Gradient Mesh", effect, expand))?;
+    let mut reply = ids_json(&ids);
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 pub(crate) fn expand_mesh(d: &mut Document, n: &Node, session: Option<(u64, NodeId)>, expansion: &MeshExpansion) -> Result<Node> {
@@ -2140,6 +2260,13 @@ mod tests {
 
     include!("../../tests/support/cmd/live/mesh/tests.rs");
 
+    /// How many of `meshes` [`expand_meshes_within`] expands with the budget `left`.
+    fn expand_meshes(d: &mut Document, meshes: &[NodeId], left: MeshBudget) -> Result<usize> {
+        let expansion = MeshExpansion::default();
+        expansion.left.set(left);
+        expand_meshes_within(d, meshes, &expansion).map(|(count, _)| count)
+    }
+
     /// The objects and anchor points that expanding the meshes `ids` takes.
     fn need(d: &Document, ids: &[NodeId]) -> MeshBudget {
         let mut need = MeshBudget { objects: 0, anchors: 0 };
@@ -2210,6 +2337,35 @@ mod tests {
             let expected: Vec<PathData> = live::mesh_piece_nodes(&m, pieces).iter().filter_map(|c| c.path_data().cloned()).collect();
             assert!(!expected.is_empty(), "{effect}");
             assert_eq!(made, expected, "{effect}, on the group: {on_group}");
+        }
+    }
+
+    /// The Pathfinder effect of a mesh stays on its pieces only to combine the faces of its 3D effect:
+    /// not where the mesh has more pieces than that effect takes, nor without a 3D effect.
+    #[test]
+    fn an_expanded_mesh_keeps_its_pathfinder_effect_only_for_3d_faces() {
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0));
+        let grid = |cells: u32| GradientMesh::for_path_with(&square, cells, cells, &|p| (Color::rgb((p.x / 90.0) as f32, 0.5, 0.5), 1.0)).unwrap();
+        assert!(grid(9).pieces(8).len() > MAX_THREE_D_MEMBERS);
+        let rows: [(u32, &[&str], &[&str]); _] = [
+            (2, &["threeD.extrude", "pathfinder.add"], &["threeD.extrude", "pathfinder.add"]),
+            (9, &["threeD.extrude", "pathfinder.add"], &["threeD.extrude"]),
+            (2, &["pathfinder.add"], &[]),
+        ];
+        for (cells, effects, kept) in rows {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let a = mesh(&mut s, 10.0);
+            let mut d = (*s.doc().unwrap().doc).clone();
+            let n = d.node_mut(a).unwrap();
+            n.kind = NodeKind::Mesh(grid(cells));
+            n.appearance.effects = effects.iter().map(|id| vectorcraft_render::effects::new_effect(id, &json!({})).unwrap()).collect();
+            let budget = mesh_budget(&d);
+            assert_eq!(expand_meshes(&mut d, &[a], budget).unwrap(), 1);
+            let made = d.node(a).unwrap();
+            let ids: Vec<&str> = made.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, kept, "{cells} by {cells}, with {effects:?}");
+            assert!(!made.extras().object_pieces, "{cells} by {cells}: a document holds no marked group");
         }
     }
 
@@ -2397,6 +2553,90 @@ mod tests {
             let members = d.node(group).and_then(|n| n.children()).unwrap_or_else(|| panic!("the group"));
             assert_eq!(Node::knockout_elements(members).len(), elements, "{around:?}");
         }
+    }
+
+    /// Expand Gradient Mesh with Global Edit on expands the other members too. When wrapping the area type
+    /// below around all the pieces is too much work, the expanded members lose their text wrap with a warning.
+    #[test]
+    fn global_edit_peers_of_an_expanded_mesh_drop_a_text_wrap_past_the_work_limit() {
+        use vectorcraft_doc::TextWrap;
+        use vectorcraft_doc::text::MAX_WRAP_WORK;
+
+        use crate::cmd::textwrap::FitLimit;
+
+        let wrap = TextWrap { offset: 3.0, invert: false };
+        for (limit, kept) in [(MAX_WRAP_WORK, true), (30, false)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            run(&mut s, "text.create", json!({"x": 0, "y": 0, "text": "word ".repeat(20), "size": 12, "area": {"width": 200, "height": 100}}));
+            let [a, b] = [10, 100].map(|x| {
+                let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+                run(&mut s, "object.textWrap.make", json!({"ids": [id], "offset": wrap.offset}));
+                id
+            });
+            run(&mut s, "select.set", json!({"ids": [a]}));
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{limit}");
+            run(&mut s, "object.mesh.create", json!({"rows": 2, "cols": 2, "appearance": "center"}));
+            let outlines = [a, b].map(|id| {
+                let d = &s.doc().unwrap().doc;
+                let Some(NodeKind::Mesh(m)) = d.node(NodeId(id)).map(|n| &n.kind) else { panic!("{limit}: object {id} is a mesh") };
+                let [meeting, overlapping] = [m.pieces(8), m.overlapping_pieces(8)].map(|pieces| outlines_of(&live::mesh_piece_nodes(m, pieces)));
+                assert_ne!(meeting, overlapping, "{limit}: object {id}");
+                if kept { meeting } else { overlapping }
+            });
+            let reply = {
+                let _limit = FitLimit::set(limit);
+                run(&mut s, "object.mesh.expand", json!({}))
+            };
+            let d = &s.doc().unwrap().doc;
+            for (id, outlines) in [a, b].into_iter().zip(outlines) {
+                let n = d.node(NodeId(id)).unwrap();
+                assert!(matches!(n.kind, NodeKind::Group { .. }), "{limit}: object {id}");
+                assert_eq!(n.extras().wrap, kept.then_some(wrap), "{limit}: object {id}");
+                let children: Vec<Node> = n.children().unwrap().iter().map(|c| (**c).clone()).collect();
+                assert_eq!(outlines_of(&children), outlines, "{limit}: the pieces of object {id}");
+            }
+            assert_eq!(reply["warning"].is_string(), !kept, "{limit}: {reply}");
+        }
+    }
+
+    /// The outline of each of `pieces`.
+    fn outlines_of(pieces: &[Node]) -> Vec<PathData> {
+        pieces.iter().filter_map(|n| n.path_data().cloned()).collect()
+    }
+
+    /// The pieces of a group without a text wrap keep the outlines that meet when the longer ones that
+    /// overlap would take more anchor points than are left, and keep their ids when they get those.
+    #[test]
+    fn pieces_overlap_within_the_anchor_points_that_are_left() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let a = mesh(&mut s, 10.0);
+        let mut before = s.doc().map(|st| (*st.doc).clone()).unwrap();
+        let mut unwrapped = before.clone();
+        before.node_mut(a).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 3.0, invert: false });
+        let budget = mesh_budget(&unwrapped);
+        expand_meshes(&mut unwrapped, &[a], budget).unwrap();
+        let mut d = before.clone();
+        expand_meshes(&mut d, &[a], budget).unwrap();
+        d.node_mut(a).unwrap().extras_mut().wrap = None;
+
+        let pieces = |d: &Document| -> Vec<Node> { d.node(a).unwrap().children().unwrap().iter().map(|c| (**c).clone()).collect() };
+        let ids = |pieces: &[Node]| pieces.iter().map(|n| n.id).collect::<Vec<_>>();
+        let (meeting, wanted) = (pieces(&d), outlines_of(&pieces(&unwrapped)));
+        let own = ids(&meeting);
+        assert_ne!(outlines_of(&meeting), wanted);
+        // The command has made all that it may.
+        let expansion = MeshExpansion::default();
+        assert_eq!(overlap_unwrapped_pieces(&before, &mut d, &[a], &expansion), []);
+        assert_eq!(pieces(&d), meeting);
+        expansion.left.set(budget);
+        assert_eq!(overlap_unwrapped_pieces(&before, &mut d, &[a], &expansion), [a]);
+        assert_eq!(outlines_of(&pieces(&d)), wanted);
+        let anchors = |outlines: Vec<PathData>| outlines.iter().flat_map(|p| &p.subpaths).map(|sp| sp.anchors.len()).sum::<usize>();
+        let added = anchors(wanted).saturating_sub(anchors(outlines_of(&meeting)));
+        assert_eq!(budget.anchors - expansion.left.get().anchors, added);
+        assert_eq!(ids(&pieces(&d)), own);
     }
 
     #[test]

@@ -500,7 +500,7 @@ fn a_saved_preset_that_cannot_be_read_leaves_the_other_presets() {
 #[test]
 fn the_documented_title_bar_state_is_not_a_preferences_field() {
     let mut a = app();
-    a.titlebar_from_env = true;
+    a.titlebar_from_env = Some("VECTORCRAFT_TITLEBAR");
     a.desktop_keeps_frame = true;
     open(&mut a, Some("User Interface"));
     let listed = fields(&a).expect("Preferences is open");
