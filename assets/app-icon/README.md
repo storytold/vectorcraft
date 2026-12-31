@@ -48,10 +48,11 @@ artwork. Licence: see `LICENSE.txt`.
 
 ## Regenerate
 
-Edit or replace `vectorcraft.svg` and `vectorcraft-small.svg` (the DMG background links the small
-trace), then run `packaging/icons.sh` (needs `resvg`; `iconutil` on macOS for the `.icns`). It writes
-every PNG, the scalable icon, the `.ico` (via `cargo xtask ico`) and the `.icns`.
-`packaging/icons-tests.py` checks the scalable icon.
+Edit or replace `vectorcraft.svg`, then run `packaging/icons.sh` (needs `resvg`; `iconutil` on macOS
+for the `.icns`). It writes every stable PNG, the scalable icon, the `.ico` (via `cargo xtask ico`)
+and the `.icns`. `packaging/icons-tests.py` checks the scalable icon. The DMG background links
+`vectorcraft-small.svg`: replace that file too, then run `python3 packaging/macos/dmg/generate.py`
+(its requirements are in `packaging/macos/dmg/README.md`).
 
 The Nightly art comes from the committed stable art, not from a new drawing: `python3
 packaging/nightly-icons.py` solves each pixel's field contribution from the three-colour palette
