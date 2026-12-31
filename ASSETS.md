@@ -1734,6 +1734,15 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `crates/engine/tests/fixtures/avif/tones-bt2020-nclx.avif` | VectorCraft contributors | Original test image authored for VectorCraft's tests | MIT OR Apache-2.0 | the tones labeled BT.2020 primaries with the sRGB curve (9/13/0) in an `nclx` color box, encoded with `avifenc` 1.4.2; SHA-256 `7feb67de06a17787a3dbbad310be7adb1d43ba4a7752750fb5aa837f9b880e40` |
 | `crates/engine/tests/fixtures/avif/sequence.avif` | VectorCraft contributors | Original test image authored for VectorCraft's tests | MIT OR Apache-2.0 | a two-frame 16 × 16 red then blue image sequence (`avis`), encoded with `avifenc` 1.4.2; SHA-256 `9c9199f4d54d463b34fa3db9126a756d506f0c95fa11501b05c929031ae2b4d7` |
 
+## Glyph name lists
+
+EPS and legacy `.ai` import reads glyph names with the Adobe Glyph List of the `read-fonts` crate, whose `agl` feature compiles these two lists in. The files stay in the dependency's source.
+
+| Asset | Author | Source | License | SHA-256 | Notes |
+|---|---|---|---|---|---|
+| `read-fonts 0.46.0 / data/glyphlist.txt` | Adobe | https://github.com/adobe-type-tools/agl-aglfn | BSD-3-Clause | `7bca3e2431753d85e6c6617707bec21396af7110199e746a3b75e01f0ace2346` | Adobe Glyph List 2.0; license text in `NOTICE` |
+| `read-fonts 0.46.0 / data/zapfdingbats.txt` | Adobe | https://github.com/adobe-type-tools/agl-aglfn | BSD-3-Clause | `f6394e3cb8a447e84a1dad75d4baaf2aa7f45dc104faf369f4720e1a774ef2dc` | ITC Zapf Dingbats Glyph List 2.0, compiled in with it; license text in `NOTICE` |
+
 ## Assets embedded by the PDF backend
 
 The shared PDF backend keeps the existing standard-font and CMap features. These files remain in dependency sources; no font files are copied into this repository. Hashes identify the pinned dependency contents.
