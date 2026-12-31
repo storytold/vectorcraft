@@ -348,8 +348,9 @@ mod tests {
             panel.click_menu_item(choice);
         }
         assert!(panel.enabled("Distance"));
+        // Enter in the field is OK too: it sets the rows and closes the dialog.
         panel.type_into("Distance", "2 mm");
-        panel.click("OK");
+        assert!(!panel.app().any_dialog_open(), "Enter closes Workspace Options");
         let two_mm = 2.0 * 72.0 / 25.4;
         {
             let app = panel.app();
