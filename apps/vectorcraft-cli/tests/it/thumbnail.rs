@@ -173,6 +173,70 @@ fn thumbnail_refuses_bad_arguments() {
     }
 }
 
+/// Runs `thumbnail` in `dir` with OUT another name of the drawing `input`, which has to stay as it is.
+fn refuses_to_replace(dir: &Path, input: &str, output: &str) {
+    let saved = std::fs::read(dir.join(input)).unwrap();
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    let run = Command::new(crate::bin()).current_dir(dir).args(["thumbnail", input, output]).output().unwrap();
+    assert_eq!(std::fs::read(dir.join(input)).unwrap(), saved, "{input} to {output} changed the drawing");
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "{input} to {output}");
+    assert!(err.contains(output) && err.contains("same file"), "{input} to {output}: {err}");
+    assert_eq!(names(), before, "{input} to {output}");
+}
+
+/// OUT that is IN is refused and the drawing stays as it is, whether its embedded preview or a
+/// rendering would be written, and however OUT names it.
+#[test]
+fn thumbnail_never_replaces_the_drawing_it_reads() {
+    let dir = tmp();
+    let at = dir.path();
+    std::fs::create_dir(at.join("folder")).unwrap();
+    for name in ["drawing.vectorcraft", "drawing.svg"] {
+        let path = document(at, name, 200, 100);
+        refuses_to_replace(at, name, name);
+        refuses_to_replace(at, name, path.to_str().unwrap());
+        refuses_to_replace(at, path.to_str().unwrap(), &format!("./folder/../{name}"));
+        let hard = format!("hard-{name}.png");
+        std::fs::hard_link(&path, at.join(&hard)).unwrap();
+        refuses_to_replace(at, name, &hard);
+        #[cfg(unix)]
+        {
+            let link = format!("link-{name}.png");
+            std::os::unix::fs::symlink(&path, at.join(&link)).unwrap();
+            refuses_to_replace(at, name, &link);
+            refuses_to_replace(at, &link, name);
+        }
+        // Another letter case names the drawing only where the file system ignores case.
+        let upper = name.to_uppercase();
+        if at.join(&upper).exists() {
+            refuses_to_replace(at, name, &upper);
+        }
+    }
+}
+
+/// A thumbnail that is already there is replaced, also when it has the drawing's file name in
+/// another folder.
+#[test]
+fn thumbnail_replaces_an_earlier_thumbnail() {
+    let dir = tmp();
+    let doc = document(dir.path(), "drawing.vectorcraft", 200, 100);
+    let saved = std::fs::read(&doc).unwrap();
+    std::fs::create_dir(dir.path().join("cache")).unwrap();
+    for out in [dir.path().join("drawing.png"), dir.path().join("cache/drawing.vectorcraft")] {
+        std::fs::write(&out, b"an earlier thumbnail").unwrap();
+        let run = cli(&["thumbnail", "--size", "64", doc.to_str().unwrap(), out.to_str().unwrap()]);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(png_size(&std::fs::read(&out).unwrap()), (64, 32), "{out:?}");
+        assert_eq!(std::fs::read(&doc).unwrap(), saved, "{out:?}");
+    }
+}
+
 /// A file that isn't a document, a damaged one, one larger than the CLI opens, a missing one and
 /// an empty document get an error and no PNG, so the file manager shows the file's icon.
 #[test]

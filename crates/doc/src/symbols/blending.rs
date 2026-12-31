@@ -13,7 +13,7 @@ use vectorcraft_color::BlendMode;
 
 use super::{Reads, SymbolBoxes};
 use crate::overprint::{DiscardWhite, darken_overprints};
-use crate::placed_document::{MAX_DEPTH, reads_revision, uses_resources};
+use crate::placed_document::{MAX_DEPTH, ReadDocument, reads_revision, uses_resources};
 use crate::{AppearanceItem, Document, Node, NodeKind, PlacedDocument, StrokeLayer, TextObject, find_stored_brush};
 
 #[cfg(test)]
@@ -55,9 +55,9 @@ enum Asked {
 
 /// Identifies a placed file answer by document address, nesting depth, what is asked, overprint
 /// settings (whether files are darkened, with Discard White Overprint, and on a brush plate) with
-/// whether overprinting characters count, and the addresses of the brush check and of the tile filter,
-/// if any.
-type FileAnswerKey = (usize, usize, Asked, ([bool; 3], bool), [Option<usize>; 2]);
+/// whether overprinting characters count and unread files do not, and the addresses of the brush check
+/// and of the tile filter, if any.
+type FileAnswerKey = (usize, usize, Asked, ([bool; 3], [bool; 2]), [Option<usize>; 2]);
 
 /// What [`SymbolBoxes::in_file`] found. Each answer comes with the document, held weakly so that
 /// no other one takes its address, and with the [`reads_revision`] it holds for when it depends on
@@ -79,6 +79,17 @@ impl Node {
             _ => false,
         };
         by_kind || brushed_strokes(self).any(|s| s.opacity >= 1.0 || s.overprint)
+    }
+}
+
+impl ReadDocument {
+    /// Whether blending in this art reaches the art below a placed document that shows it, as
+    /// [`SymbolBoxes::shown_art_blends`] counts it, but with every file placed in it that has not been read
+    /// left out. `is_brush` is as in [`SymbolBoxes::with_brush_check`].
+    pub fn art_blends(&self, is_brush: fn(&Value) -> bool) -> bool {
+        let mut boxes = self.doc.symbol_boxes().with_brush_check(is_brush);
+        boxes.skips_unread = true;
+        boxes.read_art_blends(self)
     }
 }
 
@@ -275,13 +286,15 @@ impl SymbolBoxes<'_> {
         self.reads_files.set(true);
         let read = p.art_read(Some(self.doc)).0;
         let not_read = read.as_ref().is_none_or(|read| read.preview) && self.doc.images.contains_key(&p.key);
-        not_read
-            || read.is_some_and(|read| {
-                self.in_file(&read.doc, Asked::Art, |file| {
-                    let mut shows = HashSet::new();
-                    file.root_blends(&file.darkened(&read.art), &mut shows) || shows.iter().any(|shown| file.art_blends(shown))
-                })
-            })
+        (not_read && !self.skips_unread) || read.is_some_and(|read| self.read_art_blends(&read))
+    }
+
+    /// [`Self::placed_art_blends`] of a file read as `read`.
+    fn read_art_blends(&self, read: &ReadDocument) -> bool {
+        self.in_file(&read.doc, Asked::Art, |file| {
+            let mut shows = HashSet::new();
+            file.root_blends(&file.darkened(&read.art), &mut shows) || shows.iter().any(|shown| file.art_blends(shown))
+        })
     }
 
     /// `art`, which this document holds, as it is drawn: in the boxes of a placed file that count
@@ -311,7 +324,8 @@ impl SymbolBoxes<'_> {
             return false;
         }
         let rules = [self.is_brush.map(|check| check as usize), self.drawn_tile.map(|drawn| drawn as usize)];
-        let key = (Arc::as_ptr(doc) as usize, self.file_depth, asked, (self.darkened_overprints(), self.darkens_characters), rules);
+        let counted = (self.darkened_overprints(), [self.darkens_characters, self.skips_unread]);
+        let key = (Arc::as_ptr(doc) as usize, self.file_depth, asked, counted, rules);
         let revision = reads_revision();
         let holds = |at: Option<u64>| at.is_none_or(|at| at == revision);
         let known = FILE_ANSWERS.with_borrow(|kept| kept.get(&key).filter(|(_, at, _)| holds(*at)).map(|(_, _, blends)| *blends));
@@ -324,6 +338,7 @@ impl SymbolBoxes<'_> {
         file.drawn_tile = self.drawn_tile;
         file.brush_plate |= self.brush_plate;
         file.darkens_characters = self.darkens_characters;
+        file.skips_unread = self.skips_unread;
         file.host_discards_white = Some(self.discards_white());
         file.file_depth = self.file_depth + 1;
         let blends = answer(&file);
@@ -732,6 +747,29 @@ mod tests {
         let art = square(&mut file, BlendMode::Normal);
         read_as(&mut d, &p, file, art);
         assert!(!n.blends_through_in(&d.symbol_boxes()), "read");
+    }
+
+    /// The art read of a file blends as far as it is known: a file placed in it that is not read yet does
+    /// not count, and its blending counts once it is read.
+    #[test]
+    fn the_art_read_of_a_file_blends_as_far_as_it_is_known() {
+        let mut d = Document::new(100.0, 100.0);
+        let (inner, inside) = placed(&mut d, "known-blending-inner");
+        let mut outer = Document::new(10.0, 10.0);
+        outer.images.insert(inner.key.clone(), stored(&inner));
+        let art = group(&mut outer, vec![inside]);
+        let (p, n) = placed(&mut d, "known-blending-outer");
+        read_as(&mut d, &p, outer, art);
+        assert!(n.blends_through_in(&d.symbol_boxes()), "a file that is not read counts");
+        let blends = |d: &Document, p: &PlacedDocument| p.art_read(Some(d)).0.unwrap().art_blends(|_| true);
+        assert!(!blends(&d, &p), "nothing that is read blends");
+        let mut file = Document::new(10.0, 10.0);
+        let art = square(&mut file, BlendMode::Multiply);
+        read_as(&mut d, &inner, file, art);
+        assert!(blends(&d, &p), "the file in it is read");
+        assert!(blends(&d, &inner), "by itself");
+        let [p, inner] = [&p, &inner].map(|p| p.art_read(Some(&d)).0.unwrap().places_files());
+        assert_eq!((p, inner), (true, false), "which of them places a file");
     }
 
     /// A brushed stroke blends through as the brush's art does, whichever tile of the brush holds it.
