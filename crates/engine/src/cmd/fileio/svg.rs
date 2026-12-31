@@ -1179,6 +1179,18 @@ fn selected_svg_artboards_report_only_their_cut_brush_strokes() {
     assert_eq!(preparations.get(), 1);
 }
 
+#[cfg(test)]
+#[test]
+fn svg_reports_a_cut_live_brush_stroke() {
+    use serde_json::json;
+    use vectorcraft_brush::STROKE_CUT;
+
+    let mut session = crate::Session::new();
+    session.add_document(crate::cmd::webexport::scatter_stroke_at_limit(), None);
+    let reply = session.execute("document.serialize", &json!({"format": "svg", "preserveEditing": false})).unwrap();
+    assert_eq!(reply["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(STROKE_CUT)).count(), 1);
+}
+
 /// A cut in a raster effect is reported when the prepared image reaches the artboard.
 #[cfg(test)]
 #[test]

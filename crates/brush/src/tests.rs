@@ -7094,19 +7094,22 @@ fn refined_outlines_count_their_anchors() {
 #[test]
 fn a_corner_tile_that_covers_the_path_cuts_no_stroke() {
     let doc = Document::new(1.0, 1.0);
-    let brush = pattern_brush(PatternFit::Stretch, true);
+    let mut brush = pattern_brush(PatternFit::Stretch, true);
     // The corner tile is 6 pt wide.
-    let draw = |leg: f64, anchors: usize| {
+    let draw = |brush: &Brush, leg: f64, anchors: usize| {
         let mut bp = BezPath::new();
         bp.move_to((0.0, 0.0));
         bp.line_to((leg, 0.0));
         bp.line_to((leg, leg));
         let mut values = ContourValues { anchors, ..Default::default() };
         let before = strokes_cut();
-        (contour_pieces(&doc, &brush, &bp, &bp, &stroke(1.0), &mut values).len(), strokes_cut() != before)
+        (contour_pieces(&doc, brush, &bp, &bp, &stroke(1.0), &mut values).len(), strokes_cut() != before)
     };
-    assert_eq!([draw(2.0, 0), draw(2.0, 1_999_999)], [(1, false); 2]);
-    assert_eq!([draw(13.0, 0), draw(13.0, 1_999_999)], [(3, false), (1, true)]);
+    assert_eq!([draw(&brush, 2.0, 0), draw(&brush, 2.0, 1_999_999)], [(1, false); 2]);
+    assert_eq!([draw(&brush, 13.0, 0), draw(&brush, 13.0, 1_999_999)], [(3, false), (1, true)]);
+    let BrushKind::Pattern(pattern) = &mut brush.kind else { panic!("pattern brush") };
+    pattern.end = Some(rect_art(2.0, 4.0));
+    assert_eq!([draw(&brush, 2.0, 0), draw(&brush, 2.0, 1_999_999)], [(1, false); 2]);
 }
 
 /// A stroke at its limit is cut only where a copy would have been placed.
@@ -7122,6 +7125,19 @@ fn a_contour_too_short_for_a_copy_cuts_no_stroke() {
         strokes_cut() != before
     };
     assert_eq!([cut(0.01), cut(50.0)], [false, true]);
+}
+
+#[test]
+fn a_contour_too_short_for_a_bristle_strand_cuts_no_stroke() {
+    let doc = Document::new(1.0, 1.0);
+    let brush = Brush { name: "b".into(), kind: BrushKind::Bristle(Bristle::default()) };
+    for (length, cuts) in [(5e-7, 0), (50.0, 1)] {
+        let bp = line(0.0, 0.0, length, 0.0);
+        let mut values = ContourValues { anchors: 2_000_000, ..Default::default() };
+        let before = strokes_cut();
+        assert!(contour_pieces(&doc, &brush, &bp, &bp, &stroke(1.0), &mut values).is_empty());
+        assert_eq!(strokes_cut() - before, cuts);
+    }
 }
 
 /// Scatter stops at the first refused copy across all tracks.

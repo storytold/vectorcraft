@@ -3423,9 +3423,7 @@ pub(crate) fn pattern(
             if let (true, true, Some(st)) = (ends.0, ends.1, &start) {
                 a += place_end_tile(&mut out, st, (a, b), true, &ks, marks.as_deref(), |tile_art, from, to| tile(tile_art, from, to, k));
             }
-            if let (true, true, Some(en)) = (ends.0, ends.2, &end)
-                && !out.full()
-            {
+            if let (true, true, Some(en)) = (ends.0, ends.2, &end) {
                 b -= place_end_tile(&mut out, en, (a, b), false, &ks, marks.as_deref(), |tile_art, from, to| tile(tile_art, from, to, k));
             }
             let avail = b - a;

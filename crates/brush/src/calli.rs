@@ -554,9 +554,6 @@ fn bristle_outline(
     for t in along {
         let l = t.len();
         for k in 0..strands {
-            if !fit.more() {
-                return Some(out);
-            }
             // Round tips concentrate strands near the centre; flat tips spread them evenly.
             let lane = (k as f64 + 0.5) / strands as f64 * 2.0 - 1.0;
             let off = if flat { lane } else { lane.signum() * lane.abs().powf(1.4) } * size / 2.0 + rng.range(-wobble, wobble) * size * 0.08;
@@ -571,9 +568,13 @@ fn bristle_outline(
             };
             let Some((sp, source)) = sp else { continue };
             let w = thick * (0.6 + 0.4 * edge) * rng.range(0.8, 1.2);
+            let strand_tracks = tracks(&sp, tolerance(w));
+            if !strand_tracks.is_empty() && !fit.more() {
+                return Some(out);
+            }
             let mut subs = vec![];
             let circular = Nib::new(0.0, 1.0, w);
-            for tt in tracks(&sp, tolerance(w)) {
+            for tt in strand_tracks {
                 let nib = |f, _, d| {
                     if posed {
                         let original_fraction = source_fraction(&source, f * tt.len());

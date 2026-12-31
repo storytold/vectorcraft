@@ -1574,12 +1574,10 @@ fn a_cut_brush_stroke_is_reported_for_the_images_that_show_it() {
     vectorcraft_brush::restore_strokes_cut(before.1);
 }
 
-/// A partial slice reports a brush cut only when its redraw includes the stroke.
 #[cfg(test)]
-#[test]
-fn partial_web_slices_report_only_their_cut_brush_strokes() {
+pub(super) fn scatter_stroke_at_limit() -> Document {
     use craft_geom::{Anchor, PathData, SubPath, shapes};
-    use vectorcraft_brush::{Brush, BrushKind, DOC_KEY, STROKE_CUT, Scatter, restore_strokes_cut};
+    use vectorcraft_brush::{Brush, BrushKind, DOC_KEY, Scatter};
     use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::{Appearance, AppearanceItem, OpacityMask, StrokeLayer};
 
@@ -1598,7 +1596,16 @@ fn partial_web_slices_report_only_their_cut_brush_strokes() {
     let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
     let id = doc.alloc_id();
     doc.insert(Some(doc.layers[0].id), 0, Node::path(id, path, appearance)).unwrap();
+    doc
+}
 
+/// A partial slice reports a brush cut only when its redraw includes the stroke.
+#[cfg(test)]
+#[test]
+fn partial_web_slices_report_only_their_cut_brush_strokes() {
+    use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut};
+
+    let doc = scatter_stroke_at_limit();
     let region = doc.artboards[0].rect;
     let before = art_counts();
     // Stand in for the cut in the initial full draw. Only the upper slice redraws the stroke.
