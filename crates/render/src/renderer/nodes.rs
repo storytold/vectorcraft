@@ -642,7 +642,7 @@ impl Renderer {
             // The copies of a repeat are placed by the size of the symbol art in them, and the outline of
             // placed images holds the inline graphics of the type in them.
             self.clips.retain(|(node, ..)| !measures_symbol_art(node));
-            self.snapped_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !holds_instance(&n)));
+            self.snapped_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !measures_symbol_art(&n)));
             // An image on white is as large as the brush art in it.
             self.painted_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !holds_named_art(&n)));
             self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();

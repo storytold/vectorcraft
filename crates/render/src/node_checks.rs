@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 
@@ -267,7 +267,7 @@ pub(crate) fn holds_brush(n: &Node) -> bool {
 
 /// Do the cull bounds of `n` measure symbol art: does it hold a symbol instance
 /// ([`holds_instance`]), or type with an inline graphic, whose art can hold type that paints past
-/// the graphic?
+/// the graphic, or a Repeat whose number of copies depends on symbol art ([`counts_masked_instance`])?
 pub(crate) fn measures_symbol_art(n: &Node) -> bool {
     let mut measures = false;
     n.walk(&mut |c| {
@@ -277,7 +277,22 @@ pub(crate) fn measures_symbol_art(n: &Node) -> bool {
             _ => false,
         }
     });
-    measures
+    measures || counts_masked_instance(n, false, &mut HashSet::new())
+}
+
+/// Does a Repeat in `n` copy an object with an enabled opacity mask that holds a symbol instance? A Repeat
+/// makes fewer copies when the art of that symbol makes many. `repeated` is whether `n` is in a Repeat, and
+/// `seen` holds the mask art that is searched already.
+fn counts_masked_instance(n: &Node, repeated: bool, seen: &mut HashSet<*const Node>) -> bool {
+    if repeated
+        && let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
+        && seen.insert(Arc::as_ptr(&mask.art))
+        && (holds_instance(&mask.art) || counts_masked_instance(&mask.art, true, seen))
+    {
+        return true;
+    }
+    let inside = repeated || matches!(n.kind, NodeKind::Repeat(_));
+    n.children().into_iter().flatten().any(|c| counts_masked_instance(c, inside, seen))
 }
 
 /// Does `n` hold an object that is measured by art the document keeps elsewhere: symbol art
