@@ -852,6 +852,28 @@ fn nib_blend(d: &mut Document) -> Node {
     Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::default() })
 }
 
+/// An envelope of [`nib_lines`] that does not bend them.
+fn nib_envelope(d: &mut Document) -> Node {
+    let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+    let envelope = NodeKind::Envelope {
+        content: nib_lines(d),
+        kind: Box::new(kind),
+        fidelity: 50.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    Node::new(d.alloc_id(), envelope)
+}
+
+/// An instance, where its art is, of a symbol of [`nib_lines`].
+fn nib_instance(d: &mut Document) -> Node {
+    let lines = nib_lines(d);
+    let art = Node::group(d.alloc_id(), lines);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Lines".into(), art: Arc::new(art) });
+    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Lines".into(), xf: craft_geom::Affine::IDENTITY })
+}
+
 /// A grid repeat of `source` with `side` rows and columns, 10 pt apart.
 fn nib_grid(d: &mut Document, source: Vec<Arc<Node>>, side: u32) -> Node {
     let mut spec = vectorcraft_doc::RepeatSpec::grid(source, 10.0, 10.0);
@@ -898,18 +920,6 @@ fn drawn_bounds_of_live_objects_end_with_their_brush_art() {
         let lines = nib_lines(d);
         nib_grid(d, lines, 1)
     };
-    let envelope: Make = |d| {
-        let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
-        let envelope = NodeKind::Envelope {
-            content: nib_lines(d),
-            kind: Box::new(kind),
-            fidelity: 50.0,
-            editing: false,
-            options: Default::default(),
-            frame: Box::new(craft_geom::Affine::IDENTITY),
-        };
-        Node::new(d.alloc_id(), envelope)
-    };
     let nested: Make = |d| {
         let blend = nib_blend(d);
         nib_grid(d, vec![Arc::new(blend)], 1)
@@ -937,7 +947,7 @@ fn drawn_bounds_of_live_objects_end_with_their_brush_art() {
     let cases: [(&str, Make, Rect); 7] = [
         ("a blend", nib_blend, drawn),
         ("a repeat", repeat, drawn),
-        ("an envelope", envelope, drawn),
+        ("an envelope", nib_envelope, drawn),
         ("a blend in a repeat", nested, drawn),
         // The reach of a shadow counts on every side.
         ("a blend with a shadow", shadowed, Rect::new(20.0, 10.0, 90.0, 90.0)),
@@ -1053,8 +1063,9 @@ fn drawn_bounds_of_a_plain_group_share_the_live_brush_budget() {
 }
 
 /// The image of Object › Rasterize, the picture of copied objects and a thumbnail end where the brush art
-/// of a blend or a repeat does, in a group too. An area beside that art holds none of it. A key of the
-/// blend with a Rasterize effect, which paints a background over its box, keeps the room.
+/// of a blend, a repeat, an envelope or a symbol instance does, in a group too. An area beside that art
+/// holds none of it. A key of the blend with a Rasterize effect, which paints a background over its box,
+/// keeps the room.
 #[test]
 fn image_bounds_of_live_objects_end_with_their_brush_art() {
     type Make = fn(&mut Document) -> Node;
@@ -1073,7 +1084,18 @@ fn image_bounds_of_live_objects_end_with_their_brush_art() {
             ("a thumbnail", crate::painted_extent(d, n).unwrap()),
         ]
     };
-    let cases: [(&str, Make); 3] = [("a blend", nib_blend), ("a repeat", repeat), ("a blend in a group", grouped)];
+    let grouped_instance: Make = |d| {
+        let instance = nib_instance(d);
+        Node::group(d.alloc_id(), vec![Arc::new(instance)])
+    };
+    let cases: [(&str, Make); 6] = [
+        ("a blend", nib_blend),
+        ("a repeat", repeat),
+        ("an envelope", nib_envelope),
+        ("a blend in a group", grouped),
+        ("a symbol instance", nib_instance),
+        ("a symbol instance in a group", grouped_instance),
+    ];
     for (what, make) in cases {
         let mut d = nib_doc();
         let n = make(&mut d);
@@ -1091,6 +1113,35 @@ fn image_bounds_of_live_objects_end_with_their_brush_art() {
     Arc::make_mut(&mut children[0]).appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
     for (measure, b) in measured(&d, &blend) {
         assert!(b.x0 < 30.0 && b.x1 > 80.0, "a rasterized key, {measure}: {b:?}");
+    }
+}
+
+/// The bounds of a layer that count its template layers hold the brush art in one, beside a symbol instance
+/// or a repeat of brushed lines. The bounds without template layers leave it out.
+#[test]
+fn bounds_with_template_layers_hold_their_brush_art_beside_live_objects() {
+    type Make = fn(&mut Document) -> Node;
+    let repeat: Make = |d| {
+        let lines = nib_lines(d);
+        nib_grid(d, lines, 1)
+    };
+    for (what, make) in [("a symbol instance", nib_instance as Make), ("a repeat", repeat)] {
+        let mut d = nib_doc();
+        let n = make(&mut d);
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        line.transform(craft_geom::Affine::translate((100.0, 0.0)), false);
+        let mut notes = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+        if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+            *template = true;
+            children.push(Arc::new(line));
+        }
+        let d = holding(holding(d, n), notes);
+        let layer = &d.layers[0];
+        // The nib paints the line at x 150 from 140 to 160.
+        let counted = crate::drawn_bounds_without_guides_with(&d.symbol_boxes(), layer).unwrap();
+        assert!(counted.x1 > 159.5, "{what}, with the template layer: {counted:?}");
+        let left_out = crate::rasterize_bounds(&d, layer).unwrap();
+        assert!(is_box(left_out, Rect::new(40.0, 30.0, 70.0, 70.0)), "{what}, without the template layer: {left_out:?}");
     }
 }
 

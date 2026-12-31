@@ -125,9 +125,9 @@ pub fn painted_extent_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 }
 
 /// The bounds of an object that `bounds` measures, grown to its brush art. `live` gives that art when it
-/// holds all the brush art of the live objects in the object ([`fx::made_live_brush_art`]); `bounds` then
-/// measures each brushed stroke by its width. Otherwise `bounds` leaves room for the brush art in live
-/// objects, and `brush_art` measures all of it.
+/// holds all the brush art of the live objects and symbol instances in the object
+/// ([`fx::made_live_brush_art`]); `bounds` then measures each brushed stroke by its width. Otherwise
+/// `bounds` leaves room for the brush art in them, and `brush_art` measures all of it.
 fn with_brush_art(
     symbols: &SymbolBoxes,
     live: impl FnOnce() -> Option<Option<Rect>>,

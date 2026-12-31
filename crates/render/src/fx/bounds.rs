@@ -2274,19 +2274,38 @@ fn counted_brush_art(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLo
     art
 }
 
+/// Is `n`, or an object in it, an instance of a symbol whose art draws a brushed stroke? As in
+/// [`draws_live_brushes`], art in a clip does not count, and the answer is false while
+/// [`crate::brush_fx::without_brush_art`] measures.
+fn shows_brushed_symbols(symbols: &SymbolBoxes, n: &Node) -> bool {
+    if crate::brush_fx::leaves_brush_art_out() || clips_art(n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::SymbolInstance { .. } => crate::brush_fx::edge_pad(symbols, n) > 0.0,
+        _ => n.children().is_some_and(|members| members.iter().any(|c| shows_brushed_symbols(symbols, c))),
+    }
+}
+
 /// The bounds of the brush art in `n`, when `n` draws the brushed strokes of a blend, envelope, repeat or
-/// Intertwine group with effects ([`draws_live_brushes`]) and all of its brush art is made
-/// ([`counted_brush_art`]). What `n` draws is then this art and `n` with each brushed stroke measured by
-/// its width ([`crate::brush_fx::without_brush_art`]). `None` for other objects, in Outline view, where
-/// the room for brush art stays, and when `n`, an object in it or the art of a symbol it shows is
-/// [`framed`]. Call it in [`sharing_live_brushes`].
+/// Intertwine group with effects ([`draws_live_brushes`]) or of a symbol instance
+/// ([`shows_brushed_symbols`]) and all of its brush art is made ([`counted_brush_art`]). What `n` draws
+/// is then this art and `n` with each brushed stroke measured by its width
+/// ([`crate::brush_fx::without_brush_art`]). `None` for other objects, in Outline view, where the room
+/// for brush art stays, and when `n`, an object in it or the art of a symbol it shows is [`framed`] or a
+/// template layer that the measurement counts. Call it in [`sharing_live_brushes`].
 pub(crate) fn made_live_brush_art(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
     made_live_brush_art_with(symbols, &Default::default(), n)
 }
 
 /// [`made_live_brush_art`], with `brushes` to look up the brushes of the document of `symbols`.
 pub(crate) fn made_live_brush_art_with(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> Option<Option<Rect>> {
-    if outline_view() || !draws_live_brushes(symbols, n) {
+    if outline_view() || !(draws_live_brushes(symbols, n) || shows_brushed_symbols(symbols, n)) {
+        return None;
+    }
+    // The made art leaves out template layers.
+    let counts_templates = ViewItems::now().is_none_or(|items| !items.templates);
+    if counts_templates && holds_view_items(symbols, n, ViewItems { templates: true, guides: false }) {
         return None;
     }
     let mut frames = false;
