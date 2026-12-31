@@ -21,8 +21,8 @@ use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, PaintUi, Pro
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx};
 use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, SubPath, Vec2};
 use egui::{Color32, Rect, Response, Shape, Stroke, StrokeKind, vec2};
-use vectorcraft_doc::hit::drawn_object;
-use vectorcraft_doc::{Document, NodeId, NodeKind};
+use vectorcraft_doc::hit::{drawn_object, placed_within};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 use vectorcraft_engine::{DocState, Prefs, ViewInfo};
 use vectorcraft_tools::{HoverTarget, Mods};
 
@@ -265,6 +265,116 @@ pub(super) fn show_outline_registrations(app: &VectorcraftApp, ui: &egui::Ui, sp
             }
         }
     }
+}
+
+/// The most centers View › Show Object Centers paints without leaving any out ([`centers_in_view`]).
+const MOST_OBJECT_CENTERS: usize = 20_000;
+
+/// The center of each object the canvas shows in `doc` that shows one (Attributes › Show Center), where the canvas
+/// draws the object, with the color of the layer it is on: locked objects and the art in clipping groups included,
+/// hidden art, what `hides` leaves out and the content of envelopes and repeats left out. With `root`, only the
+/// centers in that object, itself included.
+fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides) -> Vec<(Point, Color32)> {
+    fn walk(node: &Node, color: Color32, symbols: &SymbolBoxes<'_>, hides: ViewHides, out: &mut Vec<(Point, Color32)>) {
+        let color = if let NodeKind::Layer { color, .. } = &node.kind { c32(color.rgb()) } else { color };
+        if node.shows_center()
+            && let Some(at) = node.center_point_with(symbols)
+        {
+            out.push((at, color));
+        }
+        // An envelope draws its content bent and a repeat draws copies of it, so the content's own centers are not
+        // where it shows. An Image Trace object that shows its source image alone draws no traced shapes.
+        let view = node.trace_view();
+        let source_alone = !view.shows_result() && !view.shows_outlines();
+        if source_alone || matches!(node.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
+            return;
+        }
+        for child in hides.children(node) {
+            walk(child, color, symbols, hides, out);
+        }
+    }
+    let shown = |node: &Node| node.visible && !node.hidden_by_view(hides.templates, hides.guides);
+    let symbols = doc.symbol_boxes();
+    let mut out = Vec::new();
+    if let Some(id) = root {
+        let drawn = doc.ancestry(id).is_some_and(|up| up.iter().all(|id| doc.node(*id).is_some_and(shown)));
+        if let Some(node) = drawn_object(doc, id).filter(|_| drawn) {
+            walk(&node, c32(doc.layer_color(id)), &symbols, hides, &mut out);
+        }
+        return out;
+    }
+    for layer in doc.layers.iter().filter(|layer| shown(layer)) {
+        let placed = placed_within(layer);
+        walk(placed.as_ref().unwrap_or(layer), Color32::BLACK, &symbols, hides, &mut out);
+    }
+    out
+}
+
+/// The `centers` whose marks, `side` points across, show in `view`. Of more than [`MOST_OBJECT_CENTERS`], the first in
+/// each square of the page as big as a mark, so that the marks painted are limited by the size of the canvas. The
+/// squares stay in place on the page while the view pans.
+fn centers_in_view(centers: &[(Point, Color32)], view: &CanvasView, side: f32) -> Vec<(Point, Color32)> {
+    let near = view.rect.expand(side);
+    let to_screen = view.affine();
+    let in_view = |at: Point| {
+        let on_screen = to_screen * at;
+        near.contains(egui::pos2(on_screen.x as f32, on_screen.y as f32))
+    };
+    let mut shown: Vec<(Point, Color32)> = centers.iter().filter(|(at, _)| in_view(*at)).copied().collect();
+    if shown.len() > MOST_OBJECT_CENTERS {
+        let mut taken = HashSet::new();
+        let square = |v: f64| (v * view.zoom / f64::from(side)).floor() as i64;
+        shown.retain(|(at, _)| taken.insert((square(at.x), square(at.y))));
+    }
+    shown
+}
+
+/// View › Show Object Centers: the centers of the objects in window `win`'s document, selected or not, while edges
+/// show. The positions are kept between frames, for the document as shown and what the view hides. In isolation and in
+/// Pattern Editing Mode only the art being edited has marks, and in Trim View only the centers on an artboard show. The
+/// marks of a selected object show wherever it is ([`show`]).
+pub(super) fn show_object_centers(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, win: Win) {
+    let flags = &app.ui.view;
+    if !flags.object_centers || !flags.edges || app.ui.presenting() || (super::shows_current(app, win) && super::revolve_editing(app)) {
+        return;
+    }
+    let Some(st) = app.session.documents().get(win.0).filter(|st| !hidden(app, st)) else { return };
+    thread_local! {
+        static CENTERS: std::cell::RefCell<Memo<Document, Vec<(Point, Color32)>>> = Default::default();
+    }
+    let hides = view_hides(app);
+    let root = st.isolation.or_else(|| st.doc.pattern_edit.as_ref().map(|edit| edit.layer));
+    let mut stamp = DefaultHasher::new();
+    let trim = flags.trim_view && !st.doc.artboards.is_empty();
+    (st.revision, root, hides.templates, hides.guides, trim, vectorcraft_text::shared_layout_inputs()).hash(&mut stamp);
+    let build = || {
+        let mut centers = object_centers(&st.doc, root, hides);
+        if trim {
+            centers.retain(|(at, _)| st.doc.artboard_at(*at).is_some());
+        }
+        centers
+    };
+    let centers = CENTERS.with(|memo| memo.borrow_mut().get(&st.doc, stamp.finish(), build));
+    let grow = grow(&app.session.prefs);
+    let centers = centers_in_view(&centers, &space.view, ANCHOR_AT_DEFAULT_SIZE + grow);
+    if !centers.is_empty() {
+        describe_centers(ui, space.view.rect, centers.len(), super::canvas_id(win));
+        let dots = Dots { centers, grow, ..Dots::default() };
+        SelectionDots { common: Common::new(), dots: &dots, registrations_visible: false }.label("Object centers").show_at(ui, space.view.rect);
+    }
+}
+
+/// Tells screen readers that the canvas `canvas`, at `rect`, shows the marks of `count` object centers.
+fn describe_centers(ui: &egui::Ui, rect: Rect, count: usize, canvas: egui::Id) {
+    let id = canvas.with("object centers");
+    ui.ctx().register_accesskit_parent(id, canvas);
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::GraphicsObject);
+        node.set_label(tl!("Object Centers"));
+        node.set_value(count.to_string());
+        node.set_read_only();
+        node.set_bounds(egui::accesskit::Rect { x0: rect.min.x.into(), y0: rect.min.y.into(), x1: rect.max.x.into(), y1: rect.max.y.into() });
+    });
 }
 
 /// The mark rules do not apply to document `st`: it is the current one, and Halftone Preview selects its dots, whose

@@ -49,7 +49,7 @@ const fn view(command: &'static str, label: &'static str, flag: fn(&mut ViewFlag
     ViewSwitch { command, label, flag: Some(flag) }
 }
 
-static VIEW_SWITCHES: [ViewSwitch; 22] = [
+static VIEW_SWITCHES: [ViewSwitch; 23] = [
     view("view.smartGuides", tl_later!("Smart Guides"), |v| &mut v.smart_guides),
     view("view.snapToGrid", tl_later!("Snap to Grid"), |v| &mut v.snap_to_grid),
     view("view.snapToPoint", tl_later!("Snap to Point"), |v| &mut v.snap_to_point),
@@ -70,6 +70,7 @@ static VIEW_SWITCHES: [ViewSwitch; 22] = [
     view("view.gradientAnnotator", tl_later!("Gradient Annotator"), |v| &mut v.gradient_annotator),
     view("view.livePaintGaps", tl_later!("Live Paint Gaps"), |v| &mut v.live_paint_gaps),
     view("view.curvatureComb", tl_later!("Curvature Comb"), |v| &mut v.curvature_comb),
+    view("view.objectCenters", tl_later!("Object Centers"), |v| &mut v.object_centers),
     view("view.template", tl_later!("Template"), |v| &mut v.templates),
     view("type.hiddenCharacters", tl_later!("Hidden Characters"), |v| &mut v.hidden_chars),
 ];

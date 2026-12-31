@@ -548,6 +548,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle drawing the font metrics of Create Font on every glyph artboard while artboards show: the baseline, the ascender, the descender, and the cap height and x-height that are set, with their names on the active artboard; from the settings in the open Create Font window, else the saved font settings, else the defaults; none in Trim View or Presentation Mode or when the settings or glyph artboard names have an error; a view setting, not saved in the document and not an undo step → true when on",
     ),
     (
+        "view.objectCenters",
+        "Show Object Centers",
+        "",
+        "{} toggle marking the center of every visible object that shows one (Attributes › Show Center, on by default for live rectangles, ellipses and polygons), selected or not, while edges show: in the layer color, at the size of Selection & Anchor Display › Size, locked objects and the art in clipping groups included, the content of envelopes and repeats left out; only the art being edited in isolation and in Pattern Editing Mode; only centers on an artboard in Trim View; none in Presentation Mode; a view setting, not saved in the document and not an undo step → true when on",
+    ),
+    (
         "type.hiddenCharacters",
         "Show Hidden Characters",
         "Cmd+Alt+I",

@@ -740,6 +740,7 @@ fn show_body(
     paint_into(ui, marks, |ui| {
         marks::with_memos_of(app, win, |app| {
             selection::show_outline_registrations(app, ui, space, win);
+            selection::show_object_centers(app, ui, space, win);
             selection::show(app, ui, space, win, kind);
         });
     });

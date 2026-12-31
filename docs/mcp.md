@@ -18462,7 +18462,17 @@ number of segments: a subpath with too small a share gets 2 teeth per segment, t
 with more than 10,000 subpaths that have segments only every k-th of them has a comb. The setting belongs to the view: it is not saved in
 the document and makes no undo step.
 
-The Curvature Circle tool, available in the Circle tool's flyout in the shipped toolbars, draws with this command. The
+`view.objectCenters` (View › Show Object Centers, or Hide Object Centers while it is on) marks the center of every
+visible object that shows its center, selected or not, while edges show. It is off by default. Live rectangles,
+ellipses and polygons show their center unless Attributes › Show Center is off for them, and that setting turns the
+center on for any other object. A mark is a square in the color of the object's layer, and Selection & Anchor Display ›
+Size sets its size. Locked objects and the art in clipping groups have marks. Hidden art and the content of envelopes
+and repeats have none. In isolation and in Pattern Editing Mode, only the art being edited has marks. Trim View shows only the
+centers on an artboard, and Presentation Mode shows none. When more than 20,000 centers are in view, only one mark is
+drawn where several would cover the same spot. The command takes no parameters and replies with the new state (`true`
+when on). The setting belongs to the view: it is not saved in the document and makes no undo step.
+
+The Curvature Circle tool, available in the Circle tool's flyout in the shipped toolbars, draws with `shape.curvatureCircle`. The
 pointer snaps to the nearest path that is not a guide within the tool's Snap Tolerance (`snapTolerance` below, 5
 screen points by default), or within Smart Guides › Snapping Tolerance when that is larger; with Snap with Smart
 Guides Off turned off, the reach while Smart Guides are off is no more than Selection & Anchor Display › Tolerance.
@@ -21036,7 +21046,8 @@ Import Preferences… in the Preferences window shows that warning in the status
 
 With `menuToggleCheckmarks` on, a checkmark means the setting is on for Show Edges, Show Template,
 Show Corner Widget, Show Shape Widgets, Show Text Threads, Show Hidden Characters,
-Show Gradient Annotator, Show Live Paint Gaps, Show Curvature Comb, Show Font Metric Guides, Show Artboards, Show Rulers,
+Show Gradient Annotator, Show Live Paint Gaps, Show Curvature Comb, Show Font Metric Guides,
+Show Object Centers, Show Artboards, Show Rulers,
 Show Video Rulers, Show Bounding Box, Show Transparency Grid, Show Missing Links, Show Guides, Show Grid,
 Show Slices, Show Print Tiling, and Show Grid in the Perspective Grid submenu. Show Rulers in that submenu is
 checked when perspective rulers are enabled. They appear while the perspective grid is visible.
