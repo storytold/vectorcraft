@@ -1069,7 +1069,7 @@ fn a_glyph_with_a_bitmap_past_the_size_cap_has_actual_text() {
 }
 
 /// So does one whose glyph has no outline to draw instead. A joiner, which draws nothing whatever its
-/// glyph's bitmap is, leaves the paragraph as written, on its own or in a letter's cluster.
+/// glyph's bitmap is, leaves the paragraph as written, on its own or in the cluster of a letter that shows.
 #[test]
 fn a_glyph_without_an_outline_and_a_bitmap_past_the_size_cap_has_actual_text() {
     use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_without_outline, solid_png};
@@ -1077,12 +1077,15 @@ fn a_glyph_without_an_outline_and_a_bitmap_past_the_size_cap_has_actual_text() {
     let db = vectorcraft_text::FontDb::global();
     db.add_font(colour_bitmap_font_without_outline(FAMILY, &solid_png(1025, COLOUR_LARGE)).unwrap());
     let spelled = format!("{COLOUR_CHAR}F");
-    for (text, actual) in [(spelled.as_str(), Some(spelled.as_str())), ("\u{200D}F", None), ("F\u{200D}", None)] {
+    let joined = format!("{COLOUR_CHAR}\u{200D}F");
+    for (text, actual, bare_glyphs) in
+        [(spelled.as_str(), Some(spelled.as_str()), 1), (&joined, Some(&joined), 2), ("\u{200D}F", None, 1), ("F\u{200D}", None, 1)]
+    {
         let st = CharStyle { font_family: FAMILY.into(), ..style() };
         let t = TextObject::point(Point::new(20.0, 60.0), text, st);
         let glyphs = vectorcraft_text::layout(db, &t).glyphs;
         let bare = glyphs.iter().filter(|g| g.outline.elements().is_empty() && db.has_layers_or_bitmap(g.font_id, g.gid));
-        assert_eq!((glyphs.len(), bare.count()), (2, 1), "{text:?}: a glyph with a bitmap alone beside F");
+        assert_eq!((glyphs.len(), bare.count()), (bare_glyphs + 1, bare_glyphs), "{text:?}: glyphs with a bitmap alone beside F");
         let paragraphs = read(&tagged(&doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]), json!({})));
         assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [actual], "{text:?}");
     }

@@ -189,12 +189,7 @@ impl Exporter<'_> {
             // Type drawn as outlines alone doesn't reach the text writer, which warns of the glyphs whose
             // colors are left out.
             if plain.is_none() || (fill.is_none() && stroked) {
-                let characters = |g: &PositionedGlyph| typed.get(g.byte..g.byte + g.len).unwrap_or_default();
-                for (_, g) in glyphs.of(i).filter(|(_, g)| !g.off_path && !looks_as_laid_out(g)) {
-                    if !draws_nothing(g, characters(g)) {
-                        self.warn_of_unused_colors(g);
-                    }
-                }
+                self.warn_of_unused_colors_in(&layout, glyphs.of(i), &typed);
             }
             // They paint themselves, whatever the fill.
             let images = images.unwrap_or_else(|| glyphs.of(i).map(|(gi, _)| gi).collect());
@@ -875,6 +870,29 @@ impl Exporter<'_> {
         }
     }
 
+    /// Warn of the colors left out ([`Self::warn_of_unused_colors`]) for those of `glyphs` (of `layout`,
+    /// with their indices) that show in the page. `text` is the type's plain text. A list marker's glyphs
+    /// and the hyphens of broken lines stand for characters of their own.
+    fn warn_of_unused_colors_in<'g>(&mut self, layout: &TextLayout, glyphs: impl Iterator<Item = (usize, &'g PositionedGlyph)>, text: &str) {
+        let mut marker: Option<(usize, Vec<Option<std::ops::Range<usize>>>)> = None;
+        for (gi, g) in glyphs.filter(|(_, g)| !g.off_path && !looks_as_laid_out(g)) {
+            let characters = if let Some(m) = (g.len == 0).then(|| layout.marker_of(gi)).flatten() {
+                if marker.as_ref().is_none_or(|(start, _)| *start != m.glyphs.start) {
+                    marker = Some((m.glyphs.start, marker_chars(layout, m)));
+                }
+                let range = marker.as_ref().and_then(|(start, chars)| chars.get(gi.checked_sub(*start)?).cloned().flatten());
+                range.and_then(|r| m.text.get(r))
+            } else if let Some(hyphen) = break_hyphen(g) {
+                BREAK_HYPHENS.get(hyphen)
+            } else {
+                text.get(g.byte..g.byte + g.len)
+            };
+            if !draws_nothing(g, characters.unwrap_or_default()) {
+                self.warn_of_unused_colors(g);
+            }
+        }
+    }
+
     /// The font of face `id` for real text and its units per em; `None` (with a warning) when its
     /// licence doesn't allow embedding it as a subset, or it can't be read.
     fn font(&mut self, id: u32) -> Option<(krilla::text::Font, f64)> {
@@ -967,9 +985,12 @@ fn draws_nothing(g: &PositionedGlyph, characters: &str) -> bool {
         return true;
     }
     // Shapers put the space's glyph in place of a format character, which can follow a letter that has
-    // a glyph of its own.
+    // a glyph of its own. A letter that the font gives the space's glyph too is missing.
+    let letter = characters.chars().find(|c| !vectorcraft_text::is_format_control(*c));
     characters.chars().any(vectorcraft_text::is_format_control)
-        && vectorcraft_text::FontDb::global().face_by_id(g.font_id).is_some_and(|face| face.glyph_for(' ') == g.gid)
+        && vectorcraft_text::FontDb::global()
+            .face_by_id(g.font_id)
+            .is_some_and(|face| face.glyph_for(' ') == g.gid && letter.is_none_or(|c| face.glyph_for(c) != g.gid))
 }
 
 /// Is `g` drawn beside the text, its characters written as invisible text?
