@@ -271,6 +271,7 @@ impl VectorcraftApp {
                 map_surfaces: None,
                 palette: None,
                 palette_options: None,
+                palette_prefs: None,
             }),
             display_profile: Default::default(),
             perf: Perf::default(),
