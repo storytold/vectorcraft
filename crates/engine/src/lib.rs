@@ -454,10 +454,13 @@ pub struct Session {
     pub(crate) action_art: Option<action_art::ActionArt>,
     /// The art that the steps of the last journaled batch made while an action records.
     pub(crate) step_art: Vec<action_art::BatchStepArt>,
-    /// Pre-rotation pivot of the last `object.rotate` with an explicit `origin`, normalized to
-    /// the target's oriented bounding box center and size: Action Studio records this as
+    /// The pivot of the last transform with an explicit `origin` or a matrix that has a fixed point,
+    /// relative to the bounding box the objects had before it: Action Studio records this as
     /// `originRel` instead of the artboard-space `origin`.
-    pub(crate) rotate_pivot_rel: Option<[f64; 2]>,
+    pub(crate) rotate_pivot_rel: Option<cmd::relative_point::RelativePoint>,
+    /// After `command.batch` previewed its steps, until [`Session::preview`] takes them: the origins
+    /// that the steps gave ([`cmd::actionstudio::StepOrigins`]).
+    pub(crate) batch_origins: cmd::actionstudio::StepOrigins,
     /// The documents closed last ([`Session::closed_documents`]).
     pub(crate) closed: session::closed::Closed,
     /// Selection commands to replay before a batch step switches documents. Present only

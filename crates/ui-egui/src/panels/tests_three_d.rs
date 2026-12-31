@@ -224,6 +224,63 @@ fn removing_and_replacing_a_3d_effect_does_not_seed_removed_settings() {
     assert_eq!(merged["depth"], json!(50.0), "undone removal keeps the cache cleared and uses default depth");
 }
 
+/// The depth of the selection's effect after Extrude, a depth of 70, Plane, `edit` and Extrude again.
+fn depth_after(edit: impl FnOnce(&mut VectorcraftApp)) -> Value {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0}})).unwrap();
+    set_type(&mut app, "plane").unwrap();
+    edit(&mut app);
+    set_type(&mut app, "extrude").unwrap();
+    let (id, params) = effect(&app);
+    assert_eq!(id, "threeD.extrude");
+    vectorcraft_effects::merged_params(&id, &params)["depth"].clone()
+}
+
+/// A 3D effect that one command puts in the place of another does not take the settings remembered for
+/// the one before it.
+#[test]
+fn a_3d_effect_replaced_by_one_command_takes_the_default_settings() {
+    let batch = depth_after(|app| {
+        let steps = json!([
+            {"command": "effect.remove", "params": {"index": 0, "item": null}},
+            {"command": "effect.apply", "params": {"effect": "threeD.rotate", "item": null}},
+        ]);
+        app.run("command.batch", json!({"commands": steps})).unwrap();
+    });
+    let copied = depth_after(|app| {
+        let to = app.session.active().unwrap().selection.objects[0].0;
+        let from = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"ids": [from], "effect": "threeD.rotate", "item": null})).unwrap();
+        app.run("select.set", json!({"ids": [to]})).unwrap();
+        app.run("appearance.copyFrom", json!({"source": from, "ids": [to]})).unwrap();
+    });
+    assert_eq!([batch, copied], [json!(50.0), json!(50.0)]);
+}
+
+/// Commands that leave the 3D effect in its place keep its remembered settings: a batch that removes the
+/// effect after it, and one that removes another object's 3D effect.
+#[test]
+fn edits_beside_a_3d_effect_keep_its_remembered_settings() {
+    let after = depth_after(|app| {
+        app.run("effect.apply", json!({"effect": "stylize.dropShadow", "item": null})).unwrap();
+        let steps = json!([
+            {"command": "object.move", "params": {"dx": 5, "dy": 0}},
+            {"command": "effect.remove", "params": {"index": 1, "item": null}},
+        ]);
+        app.run("command.batch", json!({"commands": steps})).unwrap();
+    });
+    let elsewhere = depth_after(|app| {
+        let kept = app.session.active().unwrap().selection.objects[0].0;
+        let other = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"ids": [other], "effect": "threeD.rotate", "item": null})).unwrap();
+        let steps = json!([{"command": "effect.remove", "params": {"ids": [other], "index": 0, "item": null}}]);
+        app.run("command.batch", json!({"commands": steps})).unwrap();
+        app.run("select.set", json!({"ids": [kept]})).unwrap();
+    });
+    assert_eq!([after, elsewhere], [json!(70.0), json!(70.0)]);
+}
+
 /// In a panel too narrow for the four object types, the More tabs menu applies the type that does not fit.
 #[test]
 fn the_more_tabs_menu_applies_an_object_type_that_does_not_fit() {

@@ -235,6 +235,7 @@ impl Session {
             action_art: None,
             step_art: Vec::new(),
             rotate_pivot_rel: None,
+            batch_origins: Vec::new(),
             closed: Default::default(),
             batch_step_prefix: None,
             restoring_selection: false,

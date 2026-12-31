@@ -911,6 +911,113 @@ fn an_svg_filter_origin_off_a_line_plays_back_at_the_same_distance() {
     }
 }
 
+/// How far each edge of the bounds of `second` (left, top, right, bottom) is from that of `first`, to a
+/// millionth of a point.
+fn edges_apart(s: &Session, first: NodeId, second: NodeId) -> [f64; 4] {
+    let doc = &s.doc().unwrap().doc;
+    let [a, b] = [first, second].map(|id| doc.bounds_of(&[id], false).unwrap());
+    [b.x0 - a.x0, b.y0 - a.y0, b.x1 - a.x1, b.y1 - a.y1].map(|apart| (apart * 1e6).round() / 1e6)
+}
+
+/// A transform of a horizontal line about a point above it plays back about the point at the same
+/// distance above another line, also with Use Preview Bounds on and another stroke weight.
+#[test]
+fn a_transform_about_a_point_beside_a_line_plays_back_at_the_same_distance() {
+    let turned = (craft_geom::Affine::translate((30.0, 30.0)) * craft_geom::rotate_deg(-90.0) * craft_geom::Affine::translate((-30.0, -30.0)))
+        .as_coeffs()
+        .to_vec();
+    let transforms = [
+        ("object.rotate", json!({ "angle": 90, "origin": [30, 30] }), "object.rotate"),
+        ("object.scale", json!({ "sx": 100, "sy": 200, "origin": [30, 30] }), "object.scale"),
+        ("object.reflect", json!({ "axis": "horizontal", "origin": [30, 30] }), "object.reflect"),
+        ("object.shear", json!({ "angle": 45, "axis": "horizontal", "origin": [30, 30] }), "object.shear"),
+        ("object.transform", json!({ "matrix": turned }), "object.rotate"),
+        ("object.transform", json!({ "matrix": [1, 0, 0, 2, 0, -30] }), "object.transform"),
+    ];
+    for preview_bounds in [false, true] {
+        for (command, params, recorded) in &transforms {
+            let mut s = session_with_doc();
+            s.prefs.use_preview_bounds = preview_bounds;
+            let line = |s: &mut Session, x: f64, y: f64| {
+                let id = s.execute("shape.line", &json!({ "x1": x, "y1": y, "x2": x + 40.0, "y2": y })).unwrap()["id"].as_u64().unwrap();
+                s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+                NodeId(id)
+            };
+            let first = line(&mut s, 10.0, 50.0);
+            s.execute(command, params).unwrap();
+            let entry = entry_id(&mut s, recorded);
+            let second = line(&mut s, 110.0, 90.0);
+            s.execute("stroke.set", &json!({ "weight": 6 })).unwrap();
+            s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+            assert_eq!(edges_apart(&s, first, second), [100.0, 40.0, 100.0, 40.0], "{command} {params} ({preview_bounds})");
+        }
+    }
+}
+
+/// Runs the two `steps` as one entry: a direct batch, a committed preview of a batch, or a preview of the
+/// first step with the second one run inside it.
+fn run_as_one_entry(s: &mut Session, way: &str, steps: &[Value; 2]) {
+    if way == "batch" {
+        s.execute("command.batch", &json!({ "commands": steps })).unwrap();
+        return;
+    }
+    s.begin_interaction("Edit").unwrap();
+    if way == "preview" {
+        s.preview("command.batch", &json!({ "commands": steps })).unwrap();
+    } else {
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        s.preview(steps[0]["command"].as_str().unwrap(), &steps[0]["params"]).unwrap();
+        s.execute(steps[1]["command"].as_str().unwrap(), &steps[1]["params"]).unwrap();
+    }
+    s.commit_interaction().unwrap();
+}
+
+/// A filter origin set in one entry with a move plays back at the same place of the selected object,
+/// whichever comes first.
+#[test]
+fn a_filter_origin_set_beside_a_move_plays_back_on_the_selection() {
+    let moved = json!({ "command": "object.move", "params": { "dx": 20, "dy": 5 } });
+    let edited = json!({ "command": "effect.setParams", "params": { "index": 0, "item": null, "params": { "origin": [35.0, 40.0] } } });
+    for way in ["batch", "preview", "command in a preview"] {
+        for steps in [[moved.clone(), edited.clone()], [edited.clone(), moved.clone()]] {
+            let mut s = session_with_doc();
+            let first = filtered_square(&mut s, 10.0, 20.0);
+            run_as_one_entry(&mut s, way, &steps);
+            let [x, y] = filter_origin(&s, first);
+            let entry = entry_id(&mut s, "command.batch");
+            let second = filtered_square(&mut s, 110.0, 70.0);
+            s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+            let [played_x, played_y] = filter_origin(&s, second);
+            let off = (played_x - x - 100.0).abs().max((played_y - y - 50.0).abs());
+            assert!(off < 1e-6, "{way}, {} first: [{played_x}, {played_y}] from [{x}, {y}]", steps[0]["command"]);
+            assert_eq!(edges_apart(&s, first, second), [100.0, 50.0, 100.0, 50.0], "{way}");
+        }
+    }
+}
+
+/// Two transforms in one entry each play back about their own corner of the selected object.
+#[test]
+fn two_transforms_in_one_entry_each_keep_their_pivot() {
+    let steps = [
+        json!({ "command": "object.scale", "params": { "sx": 200, "sy": 100, "origin": [10, 20] } }),
+        json!({ "command": "object.rotate", "params": { "angle": 90, "origin": [50, 60] } }),
+    ];
+    for way in ["batch", "preview", "command in a preview"] {
+        let mut s = session_with_doc();
+        let square = |s: &mut Session, x: f64, y: f64| {
+            let id = s.execute("shape.rectangle", &json!({ "x": x, "y": y, "width": 20, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+            s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+            NodeId(id)
+        };
+        let first = square(&mut s, 10.0, 20.0);
+        run_as_one_entry(&mut s, way, &steps);
+        let entry = entry_id(&mut s, "command.batch");
+        let second = square(&mut s, 110.0, 70.0);
+        s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+        assert_eq!(edges_apart(&s, first, second), [100.0, 50.0, 100.0, 50.0], "{way}");
+    }
+}
+
 /// Two edits in one undo step that set different parameters of an effect both stay in the list, and a
 /// later value of the same parameter takes the place of the earlier one.
 #[test]

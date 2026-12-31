@@ -121,6 +121,7 @@ pub mod printtiling;
 pub mod rasterfx;
 mod recolor;
 pub mod recovery;
+pub(crate) mod relative_point;
 pub(crate) mod repeater;
 pub mod scripts;
 pub(crate) mod select;

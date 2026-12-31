@@ -115,6 +115,8 @@ pub(crate) struct Model {
     /// whenever the document closes or reverts, or the 3D effect at the slot is removed or
     /// moved ([`prune_remembered`]).
     remembered: HashMap<RememberedSlot, RememberedEntry>,
+    /// How much of the session's journal [`forget_replaced`] has read.
+    journal_read: usize,
 }
 
 /// Whether a drag of one of the panel's controls is previewing a change: the canvas then draws
@@ -275,10 +277,76 @@ fn slot_effect_type(doc: &vectorcraft_doc::Document, id: u64, item: Option<usize
     type_of(&fx.id)
 }
 
-/// Drops remembered 3D settings whose document closed or reverted, or whose slot no longer holds
-/// a 3D effect (removed or shifted to another slot). Undo/Redo of type switches keeps the entry
-/// because a 3D effect remains at the slot.
+/// Whether `command` with `p` can leave another effect than before at `index` of the list of `item`
+/// (`None`: the object's own effects) of an object it edits.
+fn replaces_effect(command: &str, p: &Value, item: Option<usize>, index: usize) -> bool {
+    let lowest = |keys: [&str; 2]| {
+        let positions = keys.iter().filter_map(|key| p.get(*key)).flat_map(|at| at.as_array().map_or(std::slice::from_ref(at), Vec::as_slice));
+        positions.filter_map(Value::as_u64).min().unwrap_or(0)
+    };
+    // Aligned rows are those of the first target: another target can hold the effect elsewhere.
+    let aligned = p["aligned"] == true;
+    let in_list = aligned || p.get("item").is_none_or(|row| row.as_u64() == item.map(|item| item as u64));
+    let from = |first: u64| aligned || index as u64 >= first;
+    match command {
+        "effect.remove" => in_list && from(lowest(["index", "indices"])),
+        // The copy lands after the effect.
+        "effect.duplicate" => in_list && from(lowest(["index", "indices"]) + 1),
+        "effect.move" => from(lowest(["from", "to"])),
+        "appearance.removeItem" | "appearance.moveItem" | "appearance.duplicateItem" => item.is_some(),
+        "graphicStyle.apply" => p["add"] != true,
+        "appearance.copyFrom" => p["append"] != true,
+        "appearance.clear" | "appearance.reduceToBasic" | "appearance.transfer" | "effect.expandAppearance" => true,
+        _ => false,
+    }
+}
+
+/// Whether `command` with `p` edits object `id`. `selected` holds the objects it edits when it names
+/// none; `None` when they are unknown, and any object can be one of them.
+fn edits_object(command: &str, p: &Value, id: u64, selected: Option<&[NodeId]>) -> bool {
+    let keys = if command == "appearance.transfer" { ["source", "target"] } else { ["id", "ids"] };
+    let mut named = keys.iter().filter_map(|key| p.get(*key)).filter(|ids| !ids.is_null()).peekable();
+    if named.peek().is_none() || p["target"] == "contents" {
+        return selected.is_none_or(|ids| p["target"] == "contents" || ids.contains(&NodeId(id)));
+    }
+    named.any(|ids| ids.as_u64() == Some(id) || ids.as_array().is_some_and(|ids| ids.iter().any(|named| named.as_u64() == Some(id))))
+}
+
+/// Drops the remembered settings of 3D effects that a command journaled since the last call can have
+/// replaced: the slot can hold a 3D effect again, as after a batch that removes one and applies another.
+fn forget_replaced(app: &mut VectorcraftApp) {
+    let read = std::mem::replace(&mut app.three_d.journal_read, app.session.journal.len());
+    if app.three_d.remembered.is_empty() {
+        return;
+    }
+    let selected = app.session.active().map_or(&[][..], |st| st.selection.objects.as_slice());
+    let remembered = &mut app.three_d.remembered;
+    let mut forget = |command: &str, p: &Value, selected: Option<&[NodeId]>| {
+        remembered.retain(|&(_, id, item, index), _| !(replaces_effect(command, p, item, index) && edits_object(command, p, id, selected)));
+    };
+    for (id, params) in app.session.journal.since(read) {
+        // A discarded preview left the effects as they were.
+        if !vectorcraft_engine::Session::action_records(id, params) {
+            continue;
+        }
+        if id != "command.batch" {
+            forget(id, params, Some(selected));
+            continue;
+        }
+        // An earlier step of a batch can have selected other objects.
+        for step in params["commands"].as_array().into_iter().flatten() {
+            if let Some(command) = step["command"].as_str() {
+                forget(command, &step["params"], None);
+            }
+        }
+    }
+}
+
+/// Drops remembered 3D settings whose document closed or reverted, whose effect was replaced
+/// ([`forget_replaced`]), or whose slot no longer holds a 3D effect (removed or shifted to another
+/// slot). Undo/Redo of type switches keeps the entry because a 3D effect remains at the slot.
 fn prune_remembered(app: &mut VectorcraftApp) {
+    forget_replaced(app);
     if app.three_d.remembered.is_empty() {
         return;
     }

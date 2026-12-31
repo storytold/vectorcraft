@@ -6,6 +6,7 @@ use super::{
 };
 use crate::DocState;
 use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform_in};
+use crate::cmd::relative_point::RelativePoint;
 use crate::cmd::shaper::Released;
 use crate::session::EditValidation;
 use std::cell::RefCell;
@@ -55,36 +56,21 @@ fn named_pivot(s: &mut Session, p: &Value, cmd: &str, page: bool) -> Result<Pivo
     Ok(if page { Pivot::Page } else { Pivot::Box })
 }
 
-/// An error unless `originRel` is omitted, null, or `[rx, ry]` with two finite numbers (offset
-/// from the target's oriented bounding-box center in fractions of its width and height).
+/// An error unless `originRel` is omitted, null, or a place that [`RelativePoint::from_param`] reads.
 fn check_origin_rel(p: &Value, cmd: &str) -> Result<()> {
     match p.get("originRel") {
         None | Some(Value::Null) => Ok(()),
-        Some(v) => match point_param(p, "originRel") {
-            Some(o) if v.as_array().is_some_and(|a| a.len() == 2) && o.x.is_finite() && o.y.is_finite() => Ok(()),
-            _ => Err(bad(cmd, "originRel must be [x, y] with two numbers")),
-        },
+        Some(v) if RelativePoint::from_param(v).is_some() => Ok(()),
+        Some(_) => Err(bad(cmd, "originRel must be [rx, ry] or [rx, ry, dx, dy], all numbers")),
     }
 }
 
-/// Express `o` relative to the oriented bounding box of `ids`, in fractions of its width and
-/// height from its center. Zero-width or zero-height axes yield `0.0`.
-pub(crate) fn relative_pivot(s: &Session, ids: &[NodeId], o: Point) -> Option<[f64; 2]> {
-    let b = s.transform_box(ids)?;
-    let local_o = b.to_local(o);
-    let local_c = b.rect.center();
-    let (w, h) = (b.rect.width(), b.rect.height());
-    let rx = if w.abs() > 1e-9 { (local_o.x - local_c.x) / w } else { 0.0 };
-    let ry = if h.abs() > 1e-9 { (local_o.y - local_c.y) / h } else { 0.0 };
-    (rx.is_finite() && ry.is_finite()).then_some([rx, ry])
-}
-
-/// Resolve an `originRel` offset against the oriented bounding box of `ids`.
-pub(crate) fn resolve_relative_pivot(s: &Session, ids: &[NodeId], rel: Point) -> Option<Point> {
-    let b = s.transform_box(ids)?;
-    let local_c = b.rect.center();
-    let p = b.to_doc() * Point::new(local_c.x + rel.x * b.rect.width(), local_c.y + rel.y * b.rect.height());
-    (p.x.is_finite() && p.y.is_finite()).then_some(p)
+/// Notes where the `origin` param lies beside the objects `ids` for the Action Studio list
+/// ([`Session::rotate_pivot_rel`]), before the command transforms them.
+fn note_pivot(s: &mut Session, p: &Value, ids: &[NodeId]) {
+    if s.depth == s.note_depth {
+        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| RelativePoint::of_objects(s, ids, origin));
+    }
 }
 
 /// Find a fixed point of affine transform `m` relative to box `b`: the unique fixed point when
@@ -193,9 +179,9 @@ fn objects_center(s: &Session, st: &DocState, p: &Value, ids: &[NodeId], shown: 
 fn rotate_origin(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
     let pivot = choice(p, "object.rotate", "pivot", &["shape", "box", "page"])?;
     let has_origin = point_param(p, "origin").is_some();
-    let rel = (!has_origin).then(|| point_param(p, "originRel")).flatten();
+    let rel = p.get("originRel").filter(|_| !has_origin).and_then(RelativePoint::from_param);
     if let Some(rel) = rel
-        && let Some(resolved) = resolve_relative_pivot(s, ids, rel)
+        && let Some(resolved) = rel.in_objects(s, ids)
     {
         return Ok(resolved);
     }
@@ -1266,7 +1252,7 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
     if s.depth == s.note_depth {
         s.rotate_pivot_rel = if p.get("ids").is_none() && !anchors {
             let fixed = rotation_from_matrix(m).map(|(_, pivot)| pivot).or_else(|| s.transform_box(&ids).and_then(|b| fixed_point_for_box(m, b)));
-            fixed.and_then(|pivot| relative_pivot(s, &ids, pivot))
+            fixed.and_then(|pivot| RelativePoint::of_objects(s, &ids, pivot))
         } else {
             None
         };
@@ -1432,9 +1418,7 @@ pub(super) fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("object.rotate", "absolute needs objects selected: ruler guides have no bounding box angle"));
     }
     let o = rotate_origin(s, p, &ids)?;
-    if s.depth == s.note_depth {
-        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
-    }
+    note_pivot(s, p, &ids);
     let mut angle = f64_or(p, "angle", 0.0);
     if bool_or(p, "absolute", false) {
         angle = craft_geom::normalize_deg(angle - measured_doc(s.doc()?, p, &ids).bbox_angle(&ids));
@@ -1452,9 +1436,7 @@ pub(super) fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let pivot = named_pivot(s, p, "object.scale", page)?;
     let ids = selected_roots_to_transform(s)?;
     let o = pivot_origin(s, p, &ids, pivot)?;
-    if s.depth == s.note_depth {
-        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
-    }
+    note_pivot(s, p, &ids);
     let sx = f64_req(p, "sx", "object.scale")?;
     let (sx, sy) = scale_factors(sx, f64_or(p, "sy", sx)).map_err(|e| bad("object.scale", e))?;
     let frame = basis_frame(s, p, &ids, page)?;
@@ -1500,9 +1482,7 @@ pub(super) fn reflect(s: &mut Session, p: &Value) -> Result<Value> {
     let pivot = named_pivot(s, p, "object.reflect", page)?;
     let ids = selected_roots_to_transform(s)?;
     let o = pivot_origin(s, p, &ids, pivot)?;
-    if s.depth == s.note_depth {
-        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
-    }
+    note_pivot(s, p, &ids);
     // A named axis is one of the `basis` frame's (see [`basis_frame`]); an angle is a line on the page.
     let named = reflect_axis(p.get("axis")).map_err(|e| bad("object.reflect", e))?;
     let m = match named {
@@ -1587,9 +1567,7 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let ids = selected_roots_to_transform(s)?;
     let o = pivot_origin(s, p, &ids, pivot)?;
-    if s.depth == s.note_depth {
-        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
-    }
+    note_pivot(s, p, &ids);
     let m = shear_matrix(p.get("axis"), t).map_err(|e| bad("object.shear", e))?;
     // A shear slants the axes instead of turning them: the boxes keep their angles. The flag is
     // recorded in the journal, and a saved step without it (recorded before shears kept the

@@ -2198,6 +2198,7 @@ impl Session {
             tool_targets_lost: false,
             tool_start_doc: None,
             preview_commands: Vec::new(),
+            origins: Vec::new(),
             preview_run: 0,
             screen_exports_written: Default::default(),
             preview_selection_changed: false,
@@ -2458,6 +2459,7 @@ impl Session {
         }
         let after_paint = r.is_ok().then(|| (base, self.paint.clone()));
         let after_item = self.active_appearance_item.clone();
+        let origins = self.take_preview_origins(cmd, &params);
         // A preview advances rollbacks when it discards an earlier preview that allocated node IDs, or
         // fails after discarding an earlier preview's document change, even when the command activates
         // another document.
@@ -2492,6 +2494,7 @@ impl Session {
             it.preview_queued = false;
             it.tool_preview = by_tool;
             it.clear_preview_commands();
+            it.note_preview_origins(origins);
             if r.is_err() {
                 it.swatch_edits.clear();
                 it.delivered_swatch_edits.clear();
@@ -2519,6 +2522,19 @@ impl Session {
             self.restore_interaction_mesh_picks(discarded_uid);
         }
         r
+    }
+
+    /// The origins that the preview `cmd`, which just ran with `params`, gave for the Action Studio list.
+    /// While nothing is recorded, a transform's pivot is left for the commit.
+    fn take_preview_origins(&mut self, cmd: &str, params: &Value) -> cmd::actionstudio::StepOrigins {
+        let steps = std::mem::take(&mut self.batch_origins);
+        if cmd == "command.batch" {
+            steps
+        } else if self.action_studio_recording() {
+            cmd::actionstudio::take_origin(self, cmd, params).map(|origin| (0, origin)).into_iter().collect()
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn commit_interaction(&mut self) -> Result<()> {
@@ -2691,6 +2707,7 @@ impl Session {
         );
         let stroke_before = cmd::actionstudio::StrokeSelectionSnapshot::capture(st, &it.doc, &it.selection, &preview.0);
         let stroke_art = it.preview_stroke_art;
+        let origins = std::mem::take(&mut it.origins);
         st.keep_interaction(it);
         // The drag drew an object on, or attached one to, the plane Automatic Plane Positioning
         // held: the plane is back in its place now, as view state (undoing the drag holds it again).
@@ -2747,7 +2764,7 @@ impl Session {
         // The Action Studio list records the committed edit too: the journal block in
         // `execute` was skipped while the preview's interaction was open.
         let outer = self.set_drawn_by_hand(self.drawn_by_hand | by_tool);
-        let live = self.record_action_studio_after(&entry.0, &entry.1, stroke_before, stroke_art);
+        let live = self.record_action_studio_after(&entry.0, &entry.1, origins, stroke_before, stroke_art);
         self.set_drawn_by_hand(outer);
         self.keep_take_back(live);
         self.journal_in_undo_groups(doc, &grouped, journal);
