@@ -182,8 +182,13 @@ mod tests {
         for (text, met) in [("א)", true), ("א)\u{FE0E}", true), ("א(", true), ("a)", false), ("a)\u{FE0E}", false), ("a(", true), ("א]", false)] {
             assert_eq!(needs(text).met_by(&face), met, "{text:?}");
         }
-        assert_eq!(needs("א)").drawn_in(&face).collect::<HashSet<_>>(), HashSet::from(['א', '(']));
-        assert_eq!(needs("א]").drawn_in(&face).collect::<HashSet<_>>(), HashSet::from(['א', ']']));
+        let drawn = |text: &str| {
+            let mut chars: Vec<char> = needs(text).drawn_in(&face).collect();
+            chars.sort_unstable();
+            chars
+        };
+        assert_eq!(drawn("א)"), ['(', 'א']);
+        assert_eq!(drawn("א]"), [']', 'א']);
         // The needs of several texts together keep both rules.
         let mut both = needs("א)");
         both.extend(needs("a)"));
