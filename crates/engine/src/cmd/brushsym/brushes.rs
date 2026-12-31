@@ -329,7 +329,7 @@ fn own_symbol_sets(d: &mut Document, b: &mut Brush, was: Option<&Brush>) {
         if kept.contains(&&*art) {
             continue;
         }
-        let densities = d.set_densities_in([&*art]);
+        let densities = d.set_densities_for_brush(art);
         if let Some(own) = d.with_own_symbol_sets(art, &densities) {
             *art = own;
         }
@@ -345,7 +345,7 @@ fn keep_same_art(d: &Document, b: &mut Brush, was: &Brush) {
         if had.contains(&&*art) {
             continue;
         }
-        let densities = d.set_densities_in([&*art]);
+        let densities = d.set_densities_for_brush(art);
         let same = had.iter().find(|had| same_brush_art(had, art) && d.has_set_densities([(**had, &*art)], &densities));
         if let Some(same) = same {
             *art = Node::clone(same);
