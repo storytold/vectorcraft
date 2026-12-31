@@ -112,6 +112,11 @@ fn a_command_that_changes_only_document_settings_records_a_step() {
     }
 }
 
+/// An edit of one part of the document.
+type Edit = fn(&mut Document);
+/// An [`Edit`] that holds art or an object's ID.
+type ArtEdit = Box<dyn Fn(&mut Document)>;
+
 /// An edit of any one of these parts of the document records a step. What the end of an edit reads from the art again,
 /// such as whether the document holds dimensions, is not among them.
 #[test]
@@ -123,7 +128,7 @@ fn an_edit_of_any_part_of_the_document_records_a_step() {
     let mut s = session();
     let square = rect(&mut s, 10.0);
     // The parts that hold art or an object's ID, which a plain function below cannot make.
-    let edits: [(&str, Box<dyn Fn(&mut Document)>); _] = [
+    let edits: [(&str, ArtEdit); _] = [
         ("symbols", Box::new(move |d| d.symbols.push(Symbol { name: "S".into(), art: art(), dynamic: false }))),
         ("graph designs", Box::new(move |d| d.graph_designs.push(GraphDesign { name: "G".into(), art: art() }))),
         ("saved selections", Box::new(move |d| d.saved_selections.push(SavedSelection { name: "S".into(), objects: vec![square] }))),
@@ -131,7 +136,7 @@ fn an_edit_of_any_part_of_the_document_records_a_step() {
         ("open layers", Box::new(move |d| d.layers_open = Some(vec![square]))),
         ("object", Box::new(move |d| d.node_mut(square).unwrap().name = Some("Square".into()))),
     ];
-    let parts: [(&str, fn(&mut Document)); _] = [
+    let parts: [(&str, Edit); _] = [
         ("version", |d| d.version += 1),
         ("title", |d| d.title.push('x')),
         ("template", |d| d.template = !d.template),
