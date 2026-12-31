@@ -322,14 +322,13 @@ fn save_brush_art(
 
 /// Gives the symbol sets in the art that `b` did not have as `was` ids of their own. The art of a new brush has
 /// the ids of the objects it was made of, whose sets keep their Symbol Set Densities under those ids; the
-/// brush's sets take the densities they have then.
+/// brush's sets take the densities they have then. The densities of all art are found before a set takes a new
+/// id, which can be the id of a set in art after it.
 fn own_symbol_sets(d: &mut Document, b: &mut Brush, was: Option<&Brush>) {
     let kept = was.map(Brush::art).unwrap_or_default();
-    for art in b.art_mut() {
-        if kept.contains(&&*art) {
-            continue;
-        }
-        let densities = d.set_densities_for_brush(art);
+    let new_art = b.art_mut().into_iter().filter(|art| !kept.contains(&&**art));
+    let new_art: Vec<_> = new_art.map(|art| (d.set_densities_for_brush(art), art)).collect();
+    for (densities, art) in new_art {
         if let Some(own) = d.with_own_symbol_sets(art, &densities) {
             *art = own;
         }

@@ -1263,6 +1263,34 @@ fn a_brush_tile_takes_the_density_of_the_pattern_chosen_for_it() {
     }
 }
 
+/// A tile whose set has the id that the set of the tile before it gets takes no density from that one.
+#[test]
+fn a_tile_takes_no_density_from_the_tile_before_it() {
+    let mut s = session();
+    let set = sparse_set(&mut s);
+    let bar = s.execute("shape.rectangle", &json!({"x": 40, "y": 200, "width": 40, "height": 10})).unwrap()["id"].clone();
+    s.execute("brush.new", &json!({"type": "pattern", "name": "Tiled", "ids": [bar]})).unwrap();
+    let side = s.execute("brush.selectionArt", &json!({"ids": [set.0]})).unwrap()["art"].clone();
+    let next = s.doc().unwrap().doc.peek_next_id();
+    let id = |id: u64| format!("\"id\":{id},");
+    let text = side.to_string();
+    let start = text.replace(&id(set.0), &id(next));
+    assert_ne!(start, text, "the set has the id {next}");
+    let start: Value = serde_json::from_str(&start).unwrap();
+    s.execute("brush.options", &json!({"name": "Tiled", "params": {"side": side, "start": start}})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let brush = vectorcraft_brush::find(d, "Tiled").unwrap();
+    let mut found = vec![];
+    for art in brush.art() {
+        art.walk(&mut |n| {
+            if vectorcraft_engine::cmd::is_symbol_set(n) {
+                found.push(d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(n.id.0.to_string()).and_then(Value::as_f64));
+            }
+        });
+    }
+    assert_eq!(found, [Some(2.0), None], "the side tile and the start tile");
+}
+
 /// Fills the rectangle `object` with pattern `name`.
 fn fill_with_pattern(s: &mut Session, object: NodeId, name: &str) {
     s.edit("Fill", |d, _| {
