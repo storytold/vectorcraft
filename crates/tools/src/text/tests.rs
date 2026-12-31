@@ -3438,6 +3438,24 @@ fn a_story_with_one_run_in_a_missing_font_asks() {
     assert_eq!(tool.editing, None);
 }
 
+/// A numbered tab in a composite font draws its marker in the part of the tab, so that part's missing
+/// font is listed. A tab without a number draws nothing.
+#[test]
+fn the_marker_of_a_lone_tab_in_a_composite_font_counts_as_missing() {
+    use vectorcraft_doc::text::{NumberStyle, ParaList};
+
+    let mut font = vectorcraft_doc::CompositeFont::new("Marker Parts 7258", "Source Sans 3", "Regular");
+    font.parts.roman.font = NO_SUCH_FAMILY.into();
+    let _fonts = FontDb::global().lend_composite_fonts(&[font]);
+    let mut d = Document::new(500.0, 500.0);
+    let id = add_styled_text(&mut d, 100.0, &[("\t", "Marker Parts 7258", "Regular")]);
+    assert_eq!(missing::unavailable_fonts(&d, id), (vec![], 0));
+    let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("the type") };
+    t.para.list = Some(ParaList::numbered(NumberStyle::Arabic));
+    let expected = (NO_SUCH_FAMILY.to_string(), "Regular".to_string(), vectorcraft_text::FontMatch::Missing);
+    assert_eq!(missing::unavailable_fonts(&d, id), (vec![expected], 0));
+}
+
 /// Type set in a CSS generic family is edited without a question, and a press dropped while the
 /// question is open leaves the edit in progress as it was.
 #[test]
