@@ -135,15 +135,21 @@ fn a_close_empties_the_kept_renderers() {
     assert_eq!(held(&objects), 0);
 }
 
-/// The pictures of a document's symbols go with it.
+/// The pictures of a document's symbols go with it, also from the recording of a Symbols panel that is hidden.
 #[test]
 fn a_close_drops_the_symbol_pictures() {
-    let (mut app, ctx, _) = app_with_a_square();
-    app.run("symbol.new", json!({"name": "Dot"})).unwrap();
-    show_panel(&mut app, &ctx, "symbols");
-    assert!(textures(&ctx, "symbols") > 0, "the panel shows the symbol");
+    for hidden in [false, true] {
+        let (mut app, ctx, _) = app_with_a_square();
+        app.run("symbol.new", json!({"name": "Dot"})).unwrap();
+        show_panel(&mut app, &ctx, "symbols");
+        assert!(textures(&ctx, "symbols") > 0, "the panel shows the symbol");
+        if hidden {
+            app.run("window.panel.close", json!({"panel": "symbols"})).unwrap();
+            frames(&mut app, &ctx, 2);
+        }
 
-    close(&mut app);
-    app.tick(&ctx);
-    assert_eq!(textures(&ctx, "symbols"), 0);
+        close(&mut app);
+        frames(&mut app, &ctx, 1);
+        assert_eq!(textures(&ctx, "symbols"), 0, "hidden: {hidden}");
+    }
 }
