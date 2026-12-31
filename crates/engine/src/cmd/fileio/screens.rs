@@ -418,7 +418,16 @@ impl Row {
     /// What makes two rows the same file: two rows that would write the same bytes under the same
     /// name are one file.
     fn file_key(&self) -> String {
-        format!("{}|{}|{}|{}", self.format.id, self.size.label(), self.suffix, self.options)
+        // Labels round to three decimals. Match the encoder's scale-to-ppi conversion only
+        // for valid scales, so out-of-range requests stay distinct even if multiplication would overflow.
+        let (unit, value) = match self.size {
+            ScreenSize::Scale(s) if (0.01..=64.0).contains(&s) => ("ppi", 72.0 * s),
+            ScreenSize::Scale(s) => ("scale", s),
+            ScreenSize::Ppi(p) => ("ppi", p),
+            ScreenSize::Width(w) => ("width", w),
+            ScreenSize::Height(h) => ("height", h),
+        };
+        format!("{}|{unit}:{:016x}|{}|{}", self.format.id, value.to_bits(), self.suffix, self.options)
     }
 
     /// Formats that hold a whole document to edit (native, Illustrator, EPS): written from a
