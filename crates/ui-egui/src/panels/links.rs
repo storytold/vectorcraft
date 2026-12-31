@@ -604,6 +604,16 @@ fn listed_selection(app: &mut VectorcraftApp) -> Vec<u64> {
     ids(&selected_rows(&list, &selected), |_| true)
 }
 
+/// The params of `ui.findLinksInFolder` for the selected linked rows. The list is empty when no row the panel shows is
+/// one of those, which asks for the missing files; it is left out when the panel has not drawn the document as it is now.
+pub(super) fn find_in_folder_params(app: &VectorcraftApp) -> Value {
+    let cache = &app.ui.links.cache;
+    if cache.key.is_none() || cache.key != cache_key(app) {
+        return json!({});
+    }
+    json!({ "ids": Facts::of(&cache.list, &selected_links(app)).linked() })
+}
+
 /// The images and placed documents whose files are missing, whatever the panel shows.
 fn missing_links(app: &mut VectorcraftApp) -> Vec<u64> {
     let list = app.session.links_view_list(&json!({ "show": "missing" })).unwrap_or_default();
@@ -852,10 +862,10 @@ pub(crate) fn unembed_several(app: &mut VectorcraftApp, ids: Vec<u64>) -> Result
 pub(crate) fn open_file(app: &mut VectorcraftApp, p: &Value, reveal: bool) -> Result<Value, String> {
     const EMBEDDED: &str = "select a linked image: an embedded one has no file";
     let id = match p.get("id") {
-        None | Some(Value::Null) => app.session.links_view_list(&json!({})).ok().and_then(|list| {
-            let sel = selected_images(app);
-            ids(&selected_rows(&list, &sel), |r| r["linked"] == true).first().copied()
-        }),
+        None | Some(Value::Null) => {
+            let list = app.session.links_view_list(&json!({})).map_err(|e| e.to_string())?;
+            ids(&selected_rows(&list, &selected_images(app)), |r| r["linked"] == true).first().copied()
+        }
         Some(value) => Some(value.as_u64().ok_or_else(|| format!("`id` is {value}, expected a non-negative integer object id"))?),
     };
     let Some(id) = id else {
@@ -1136,7 +1146,10 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) {
             let rows = listed_selection(app);
             relink_to_folder(app, rows);
         }
-        Act::FindInFolder => crate::menus::invoke(app, "ui.findLinksInFolder", json!({ "ids": f.linked() })),
+        Act::FindInFolder => {
+            let params = find_in_folder_params(app);
+            crate::menus::invoke(app, "ui.findLinksInFolder", params);
+        }
         Act::GoTo => {
             if let Some(id) = target.or_else(|| f.all().first().copied()) {
                 go_to(app, id);
@@ -1583,7 +1596,7 @@ fn groups(app: &VectorcraftApp) -> [Vec<(CommandRef, CommandState)>; 6] {
         vec![
             e("ui.relinkDialog", json!({ "ids": f.all() }), Act::Relink, "Relink…"),
             e("ui.links.relinkToFolder", Value::Null, Act::RelinkToFolder, "Relink to Folder…"),
-            e("ui.findLinksInFolder", json!({ "ids": f.linked() }), Act::FindInFolder, "Find in Folder…"),
+            e("ui.findLinksInFolder", find_in_folder_params(app), Act::FindInFolder, "Find in Folder…"),
             e("ui.links.goTo", Value::Null, Act::GoTo, "Go To Link"),
             e("ui.links.update", Value::Null, Act::Update, "Update Link"),
             e("links.editOriginal", f.file_row(), Act::Edit, "Edit Original"),
@@ -1649,7 +1662,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resul
         Ok(())
     };
     let done = match id {
-        "ui.links.relinkToFolder" if app.session.active().is_none() => Err("no document open".into()),
+        "ui.links.relinkToFolder" if app.session.active().is_none() => Err(vectorcraft_engine::EngineError::NoDocument.to_string()),
         "ui.links.relinkToFolder" => acted(app, Act::RelinkToFolder, None),
         "ui.links.goTo" => acted(app, Act::GoTo, p.get("id").and_then(Value::as_u64)),
         "ui.links.update" => acted(app, Act::Update, None),

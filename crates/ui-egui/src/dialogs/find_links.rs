@@ -370,9 +370,9 @@ fn linked_files(app: &mut VectorcraftApp, ids: Option<&[Value]>) -> Result<Vec<V
 
 /// `ui.findLinksInFolder` (the Links panel's Find in Folder…): ask for a folder (or take `folder`),
 /// then open Find Linked Files searching it for the files of linked objects `ids` (default: the
-/// selected linked images and placed documents, else the files that are missing).
+/// selected linked images and placed documents). With none, it looks for the files that are missing.
 pub(crate) fn find_in_folder_command(app: &mut VectorcraftApp, folder: Option<String>, ids: Option<Vec<Value>>) -> Result<Value, String> {
-    let ids = ids.filter(|ids| !ids.is_empty()).or_else(|| Some(selected_linked(app)).filter(|ids| !ids.is_empty()));
+    let ids = Some(ids.unwrap_or_else(|| selected_linked(app))).filter(|ids| !ids.is_empty());
     // Nothing to look for: no folder is asked for.
     linked_files(app, ids.as_deref())?;
     match folder {

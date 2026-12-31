@@ -1088,8 +1088,9 @@ undo step each (`copy` for images only: a placed document is relinked where its 
 images relinked and names the first file that failed. With `back` (opened from `missingLinks`), the rows left
 without a file and those that failed go back to that dialog, then the modified files are offered for update.
 `ui.dialog.cancel` closes it and stops its search. `ui.findLinksInFolder {folder?, ids?}` (Find in Folder… in the Links
-panel menu) asks for a folder (or takes `folder`), then opens the dialog for the files of `ids`, else of the selected
-linked images and placed documents, else the missing ones; with nothing to look for, it fails with "No linked files to
+panel menu) asks for a folder (or takes `folder`), then opens the dialog for the files of `ids`, or without `ids` of
+the selected linked images and placed documents. An empty `ids`, or no such selection, looks for the missing files; with
+nothing to look for, it fails with "No linked files to
 look for" and asks for no folder. On the web, `ui.findLinksInFolder` is disabled, `links.findFiles` can't start a search
 and the dialog doesn't open.
 

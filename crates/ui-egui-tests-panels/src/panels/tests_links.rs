@@ -696,21 +696,27 @@ fn relink_to_folder_without_a_selection_finds_the_missing_files() {
     use crate::tests::picks::{poll, scripted};
     let dir = Folder::new("relink-folder-unselected");
     let (mut app, linked, _) = app(&dir);
+    let other = app.run("file.place", json!({"path": dir.file("other.png", &png(30, 20)), "at": [50, 50]})).unwrap()["ids"][0].as_u64().unwrap();
     let picker = scripted(&mut app);
     let moved = dir.0.join("moved");
     std::fs::create_dir(&moved).unwrap();
-    std::fs::rename(dir.0.join("linked.png"), moved.join("linked.png")).unwrap();
-    assert_eq!(app.run("links.info", json!({"id": linked})).unwrap()["status"], "missing");
+    let files = [(linked, "linked.png"), (other, "other.png")];
+    for (id, name) in files {
+        std::fs::rename(dir.0.join(name), moved.join(name)).unwrap();
+        assert_eq!(app.run("links.info", json!({"id": id})).unwrap()["status"], "missing");
+    }
     app.run("select.none", json!({})).unwrap();
     app.run("ui.links.relinkToFolder", json!({})).unwrap();
 
     picker.answer(&[&moved.to_string_lossy()]);
     poll(&mut app, &crate::testing::ui_context());
 
-    let info = app.run("links.info", json!({"id": linked})).unwrap();
-    assert_ne!(info["status"], "missing", "{}: {info}", app.ui.status);
-    let path = std::path::Path::new(info["path"].as_str().unwrap());
-    assert!(path.ends_with("moved/linked.png"), "{info}");
+    for (id, name) in files {
+        let info = app.run("links.info", json!({"id": id})).unwrap();
+        assert_ne!(info["status"], "missing", "{}: {info}", app.ui.status);
+        let path = std::path::Path::new(info["path"].as_str().unwrap());
+        assert!(path.ends_with(std::path::Path::new("moved").join(name)), "{info}");
+    }
 }
 
 /// With Show Missing on, a selected image whose file is there has no row: Relink to Folder… looks for the
@@ -834,12 +840,17 @@ fn relink_to_folder_keeps_to_the_selected_row_that_the_panel_shows() {
     poll(app, &crate::testing::ui_context());
 
     assert_eq!(app.run("links.info", json!({"id": other})).unwrap()["status"], "missing", "{}", app.ui.status);
+    let info = app.run("links.info", json!({"id": linked})).unwrap();
+    assert!(std::path::Path::new(info["path"].as_str().unwrap()).ends_with("moved/linked.png"), "{}: {info}", app.ui.status);
 }
 
 #[test]
-fn relink_to_folder_needs_a_document() {
+fn relink_to_folder_edit_original_and_show_in_folder_need_a_document() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    assert_eq!(app.run("ui.links.relinkToFolder", json!({})).unwrap_err(), "no document open");
+    let expected = vectorcraft_engine::EngineError::NoDocument.to_string();
+    for command in ["ui.links.relinkToFolder", "links.editOriginal", "links.reveal"] {
+        assert_eq!(app.run(command, json!({})).unwrap_err(), expected, "{command}");
+    }
 }
 
 #[test]

@@ -546,6 +546,25 @@ fn the_links_panel_looks_for_the_selected_or_the_missing_files() {
     assert_eq!(pick(&found(&app), "here.png"), json!(here));
 }
 
+/// An empty `ids` looks for the missing files, also with a linked image selected.
+#[test]
+fn an_empty_list_of_ids_looks_for_the_missing_files() {
+    let root = folder("empty-ids");
+    let mut app = app_for(&root);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let [here, gone] = ["here.png", "gone.png"].map(|name| at(&root, &format!("orig/{name}")));
+    let [id, _] = [&here, &gone].map(|path| {
+        write(path, &png(1));
+        app.run("file.place", json!({"path": path})).unwrap()["ids"][0].clone()
+    });
+    std::fs::remove_file(&gone).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("ui.findLinksInFolder", json!({"folder": root.join("orig"), "ids": []})).unwrap();
+    let f = found(&app);
+    let names: Vec<_> = f["missing"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["gone.png"]);
+}
+
 /// A row whose path `links.check` left out (its file is outside the read roots) still shows the
 /// files the search found for its objects.
 #[test]

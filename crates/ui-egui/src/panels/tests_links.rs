@@ -1087,6 +1087,20 @@ fn unembed_asks_before_an_added_extension_replaces_a_file() {
     }
 }
 
+/// Find in Folder… names the selected linked rows. With Show Missing hiding the selected image it names none, which
+/// asks for the missing files, and before the panel has drawn it leaves `ids` out.
+#[test]
+fn find_in_folder_names_the_selected_rows_that_the_panel_shows() {
+    let dir = Folder::new("find-in-folder-rows");
+    let (mut app, linked, _) = app(&dir);
+    app.run("select.set", json!({"ids": [linked]})).unwrap();
+    assert_eq!(super::links::find_in_folder_params(&app), json!({}));
+    let mut h = rig(app);
+    assert_eq!(super::links::find_in_folder_params(h.state()), json!({"ids": [linked]}));
+    command(&mut h, "ui.links.show", json!({"show": "missing"}));
+    assert_eq!(super::links::find_in_folder_params(h.state()), json!({"ids": []}));
+}
+
 /// The replace question's OK writes nothing when, while it was open, an undo went to other art or the
 /// image was replaced by one of another format, whose file has another name.
 #[test]
