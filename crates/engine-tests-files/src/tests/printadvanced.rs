@@ -312,6 +312,31 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
         })
         .unwrap();
     assert_eq!(warned(&mut hidden, limit), 0, "a hidden Repeater before the one on the artboard");
+    // The art of a placed file is distorted before the layers, so a file above the Repeater takes the limit too.
+    let dir = crate::tests_links::Folder::new("placed-effect-limit");
+    let src = dir.file("repeater.vectorcraft");
+    alone.execute("file.save", &json!({"path": src})).unwrap();
+    for clipped in [false, true] {
+        let mut below = document(&[10]);
+        let file = below.execute("file.place", &json!({"path": src, "at": [400, 10]})).unwrap()["ids"][0].clone();
+        if clipped {
+            let clip = below.execute("shape.rectangle", &json!({"x": 390, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+            below.execute("object.clippingMask.make", &json!({"ids": [file, clip]})).unwrap();
+        }
+        assert_eq!(warned(&mut below, limit), 1, "a placed file beside the artboard takes the limit, clipped: {clipped}");
+        assert_eq!(warned(&mut below, 2 * limit), 0, "room for both, clipped: {clipped}");
+    }
+    // Of a group above the Repeater only its files are distorted first. This file has nothing to distort.
+    let plain = dir.file("plain.vectorcraft");
+    let mut source = document(&[]);
+    source.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    source.execute("file.save", &json!({"path": plain})).unwrap();
+    let mut grouped = document(&[10, 700]);
+    let beside = grouped.doc().unwrap().doc.layers[0].children().unwrap()[1].id.0;
+    let file = grouped.execute("file.place", &json!({"path": plain, "at": [400, 10]})).unwrap()["ids"][0].clone();
+    let group = grouped.execute("object.group", &json!({"ids": [beside, file]})).unwrap()["id"].clone();
+    grouped.execute("effect.apply", &json!({"ids": [group], "effect": "distort.transform", "params": {"moveH": 5}})).unwrap();
+    assert_eq!(warned(&mut grouped, limit), 0, "the Repeater in a group with an effect is distorted last");
 }
 
 /// Pattern tiles are distorted after all the layers. A Repeater beside the artboard, above the art that paints with

@@ -307,13 +307,16 @@ fn the_bar_of_a_space_beside_an_inline_graphic_is_counted() {
     }
 }
 
-/// Vertical type and type on a path draw no underline or strikethrough, so an underlined space in them counts
-/// for nothing beside an inline graphic. A letter counts.
+/// Vertical type, type on a path and type that its area has no room for draw no underline or strikethrough, so
+/// an underlined space in them counts for nothing beside an inline graphic. A letter counts.
 #[test]
 fn an_underlined_space_counts_only_in_type_that_draws_the_bar() {
     let on_path = || TextKind::OnPath { path: shapes::line(Point::new(20.0, 100.0), Point::new(300.0, 100.0)), start: 0.0, end: None };
+    let area = |height: f64| TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 60.0, 320.0, 60.0 + height)) };
     for (vertical, kind, letters, want) in [
         (false, None, "   ", 2),
+        (false, Some(area(200.0)), "   ", 2),
+        (false, Some(area(2.0)), "   ", 1),
         (true, None, "   ", 1),
         (false, Some(on_path()), "   ", 1),
         (true, None, " H ", 2),
