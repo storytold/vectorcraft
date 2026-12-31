@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use craft_geom::Point;
@@ -110,7 +111,7 @@ impl Exporter<'_> {
         // flattens the type.
         let text_page = (t.xf.determinant().abs() > 0.0).then(|| t.xf.inverse().transform_rect_bbox(page));
         let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
-        let glyphs = ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
+        let glyphs = RunGlyphs::new(&layout, t.runs.len());
         let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         // The characters' tiles, strokes and color glyphs' art are placed in text space.
@@ -525,11 +526,15 @@ impl Exporter<'_> {
     /// `stroke`: the stroke the glyphs are also written with, and its width in text space (the
     /// text is then filled, then stroked).
     ///
-    /// `bent`: `Some(false)` writes the glyphs bent along a path ([`vectorcraft_text::GlyphBend`])
-    /// as outlines, not text (text is set straight), and leaves those that show another glyph's
-    /// picture to be drawn; `Some(true)` writes only those two ([`written_unseen`]), as text where
-    /// they stand straight; `None` writes all of them as text. With any `bent`, a pass without
-    /// `shown` leaves out glyphs the font itself paints, except those that show another glyph's picture.
+    /// The parts of a cluster that can't be written together, turned by different angles along a
+    /// path, share one replacement text ([`ClusterParts`]), so that the cluster is read once.
+    ///
+    /// `bent`: `Some(false)` writes the glyphs bent along a path ([`vectorcraft_text::GlyphBend`]),
+    /// and the run's others of their clusters, as outlines, not text (text is set straight), and
+    /// leaves those that show another glyph's picture to be drawn; `Some(true)` writes only those
+    /// ([`written_unseen`]), as text where they stand straight; `None` writes all of them as text.
+    /// With any `bent`, a pass without `shown` leaves out glyphs the font itself paints, except those
+    /// that show another glyph's picture.
     ///
     /// `stands_in`: the text stands in for the object's own paint, drawn as outlines otherwise: a
     /// line it leaves out ([`Self::draw_glyph_line`]) comes back as its glyphs' outlines too.
@@ -538,7 +543,7 @@ impl Exporter<'_> {
         &mut self,
         s: &mut Surface,
         layout: &TextLayout,
-        glyphs: &ByRun<PositionedGlyph>,
+        glyphs: &RunGlyphs,
         run: usize,
         text: &str,
         fill: &Paint,
@@ -571,6 +576,23 @@ impl Exporter<'_> {
             }
             glyphs.clear();
         };
+        // Write `line`, if there is one.
+        let flush = |ex: &mut Self,
+                     s: &mut Surface,
+                     line: &mut Option<GlyphLine>,
+                     rest: &mut BezPath,
+                     in_line: &mut Vec<usize>,
+                     replacing: &mut Replacement<'_>| {
+            if let Some(l) = line.take() {
+                let text = text_of(&l);
+                let drawn = ex.draw_glyph_line(s, l, text, (fill, layout.bounds), stroke, replacing);
+                if drawn.1 {
+                    in_line.iter().filter_map(|&gi| layout.glyphs.get(gi)).for_each(|g| glyphs.clusters.written(g));
+                }
+                left_out(ex, s, rest, drawn, in_line);
+            }
+        };
+        let mut replacing = Replacement::default();
         for (gi, g) in glyphs.of(run) {
             let coloured = g.image.is_some() || g.colour.is_some();
             // Invisible text leaves out the glyphs that would show in it (their font's own glyphs
@@ -578,7 +600,7 @@ impl Exporter<'_> {
             if coloured && shown.is_none() && !shows_other_glyph(g) {
                 continue;
             }
-            match (bent, written_unseen(g)) {
+            match (bent, glyphs.clusters.bent(g) || written_unseen(g)) {
                 (Some(false), true) => {
                     // The invisible text pass handles these glyphs.
                     rest.extend(g.outline.iter());
@@ -639,6 +661,11 @@ impl Exporter<'_> {
                     rest.extend(g.outline.iter());
                 }
             }
+            let replacement = glyphs.clusters.replacement(g, text);
+            if replacement.map(|_| g.byte) != replacing.of {
+                flush(self, s, &mut line, &mut rest, &mut in_line, &mut replacing);
+                replacing.next(s, replacement.map(|r| (g.byte, r)));
+            }
             // The glyph at the font size of its vertical scale: `frame` maps that size's glyph
             // space (y down, krilla's) to text space.
             let (size, frame, advance) = glyph_space(g, upem);
@@ -646,40 +673,33 @@ impl Exporter<'_> {
             // Layout-line identity preserves line/column boundaries despite these offsets.
             let position = line
                 .as_ref()
-                .filter(|l| {
-                    hyphen.is_none() && l.layout_line == g.line && l.face == g.font_id && (l.size - size).abs() < 1e-6 && l.marker == marker_at
-                })
-                .and_then(|l| pen_in(l.frame, frame));
+                .filter(|l| hyphen.is_none() && l.layout_line == g.line && l.face == g.font_id && l.marker == marker_at)
+                .and_then(|l| glyphs.clusters.pen_in_line((l.size, l.frame), (size, frame), in_line.last().and_then(|&i| layout.glyphs.get(i)), g));
             let position = match position {
                 Some(position) => position,
                 None => {
-                    if let Some(l) = line.take() {
-                        let text = text_of(&l);
-                        let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
-                        left_out(self, s, &mut rest, drawn, &mut in_line);
-                    }
+                    flush(self, s, &mut line, &mut rest, &mut in_line, &mut replacing);
                     line = Some(GlyphLine { face: g.font_id, font, size, frame, layout_line: g.line, glyphs: vec![], marker: marker_at });
                     Point::ORIGIN
                 }
             };
-            // The last glyph's advance ends the line.
             if let Some(l) = line.as_mut() {
+                // The first written glyph carries the cluster's range.
+                let range = if replacing.of.is_some() && (!in_line.is_empty() || replacing.pending.is_none_or(str::is_empty)) {
+                    g.byte..g.byte
+                } else {
+                    range
+                };
                 l.glyphs.push((g.gid, position, advance, range));
                 in_line.push(gi);
             }
             // A line-break hyphen is written on its own.
-            if hyphen.is_some()
-                && let Some(l) = line.take()
-            {
-                let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
-                left_out(self, s, &mut rest, drawn, &mut in_line);
+            if hyphen.is_some() {
+                flush(self, s, &mut line, &mut rest, &mut in_line, &mut replacing);
             }
         }
-        if let Some(l) = line {
-            let text = text_of(&l);
-            let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
-            left_out(self, s, &mut rest, drawn, &mut in_line);
-        }
+        flush(self, s, &mut line, &mut rest, &mut in_line, &mut replacing);
+        replacing.next(s, None);
         (rest, unwritten)
     }
 
@@ -727,15 +747,16 @@ impl Exporter<'_> {
     /// Draw glyphs `line` (of `text`), filled with `fill` (whose space is text space, where
     /// `bounds` is), then stroked with `stroke` at its width in text space. A line that would be
     /// written with a pen position, size or spacing (in thousandths of an em) beyond [`MAX_COORD`]
-    /// is left out → `false`. The second result says whether the line was written as text.
+    /// is left out → `false`. The second result says whether the line was written as text; only then
+    /// is the replacement text `replacing` started around it.
     fn draw_glyph_line(
         &mut self,
         s: &mut Surface,
         line: GlyphLine,
         text: &str,
-        fill: &Paint,
+        (fill, bounds): (&Paint, Rect),
         stroke: Option<(&StrokeLayer, f64)>,
-        bounds: Rect,
+        replacing: &mut Replacement<'_>,
     ) -> (bool, bool) {
         let size = line.size;
         let glyphs: Vec<KrillaGlyph> = line
@@ -756,6 +777,10 @@ impl Exporter<'_> {
         let paint = self.paint_in(s, fill, bounds, line.frame.inverse());
         let written = paint.is_some();
         if let Some(paint) = paint {
+            // The replacement goes around the line's transform, as it can hold several lines.
+            s.pop();
+            replacing.start(s);
+            s.push_transform(&xf(line.frame));
             // The line's frame keeps text space's scale (see `fill_stroke_text`): the width is
             // the same in both.
             let stroke = stroke.and_then(|(st, width)| {
@@ -813,16 +838,17 @@ impl Exporter<'_> {
         // A fill and stroke, or a see-through fill, of the object's own can be the characters' own.
         let own_both = fill_stroke_text(n, t, &layout, placed).filter(|_| plain);
         let own_fill = see_through_fill(n, t, &layout).filter(|_| plain && own_both.is_none());
+        let glyphs = RunGlyphs::new(&layout, t.runs.len());
         // They paint the outlines of the lines that are left out of the text.
         let left_out = if own_both.is_some() || own_fill.is_some() {
-            lines_left_out(&layout, t.runs.len(), &t.plain_text(), placed * t.xf, &embedded)
+            lines_left_out(&layout, &glyphs, t.runs.len(), &t.plain_text(), placed * t.xf, &embedded)
         } else {
             HashSet::new()
         };
         let as_text = |gi: usize, g: &PositionedGlyph| {
             // A color glyph has no outline either, and its art is drawn where it isn't text.
             (g.outline.elements().is_empty() && g.colour.is_none())
-                || (g.bend.is_none()
+                || (!glyphs.clusters.bent(g)
                     && !left_out.contains(&gi)
                     && stands_for_characters(&layout, gi, g)
                     && embedded(g.font_id).is_some_and(|upem| has_a_text_size(g, upem)))
@@ -1020,12 +1046,149 @@ fn glyph_space(g: &PositionedGlyph, upem: f64) -> (f64, Affine, f64) {
     (upem * sy, g.xf * Affine::scale(1.0 / sy), g.advance * sy / sx)
 }
 
-/// Where a glyph with the glyph space `frame` stands in a line of text with the glyph space `line`;
-/// `None` for one that is turned or sized otherwise, which is not of that line.
-fn pen_in(line: Affine, frame: Affine) -> Option<Point> {
+/// The pen position in `line`, if the frames match or the glyph must stay with its cluster.
+fn pen_in(line: Affine, frame: Affine, keep_cluster: bool) -> Option<Point> {
     let [a, b, c, d, e, f] = (line.inverse() * frame).as_coeffs();
     let same = (a - 1.0).abs() < 1e-6 && b.abs() < 1e-6 && c.abs() < 1e-6 && (d - 1.0).abs() < 1e-6;
-    same.then_some(Point::new(e, f))
+    (same || keep_cluster).then_some(Point::new(e, f))
+}
+
+/// The glyphs of a type object by the run they came from, and how their clusters are written.
+struct RunGlyphs<'a> {
+    by_run: ByRun<'a, PositionedGlyph>,
+    clusters: ClusterParts,
+}
+
+impl<'a> RunGlyphs<'a> {
+    /// The glyphs of `layout`, the type of `runs` runs.
+    fn new(layout: &'a TextLayout, runs: usize) -> Self {
+        Self { by_run: ByRun::new(&layout.glyphs, runs, |g| g.run), clusters: ClusterParts::new(layout) }
+    }
+
+    /// The glyphs of run `run` with their indices, as [`ByRun::of`] gives them.
+    fn of(&self, run: usize) -> impl Iterator<Item = (usize, &'a PositionedGlyph)> + '_ {
+        self.by_run.of(run)
+    }
+}
+
+/// The glyphs of clusters of the text (a letter with its marks, a syllable) that aren't written like the
+/// others. Each glyph stands for all the characters of its cluster, so parts written on their own would
+/// repeat them. A cluster's glyphs of one run are named by the run and the cluster's first byte.
+#[derive(Default)]
+struct ClusterParts {
+    /// Those that can't all be written in one line: on a curved path each is turned by its own angle.
+    apart: HashSet<(usize, usize)>,
+    /// Those with a glyph that is bent along a path.
+    bent: HashSet<(usize, usize)>,
+    /// The first bytes of the clusters with glyphs of several runs (a mark painted apart from its letter).
+    shared: HashSet<usize>,
+    /// The run whose glyphs have written the characters of a shared cluster, by the cluster's first byte.
+    read_by: RefCell<HashMap<usize, usize>>,
+}
+
+impl ClusterParts {
+    fn new(layout: &TextLayout) -> Self {
+        let mut parts = Self::default();
+        let drawn: Vec<&PositionedGlyph> = layout.glyphs.iter().filter(|g| g.len > 0 && g.gid != 0 && !g.off_path).collect();
+        for cluster in drawn.chunk_by(|a, b| (a.byte, a.len) == (b.byte, b.len)) {
+            parts.bent.extend(cluster.iter().filter(|g| g.bend.is_some()).map(|g| (g.run, g.byte)));
+            if cluster.len() == 1 {
+                continue;
+            }
+            let mut first_by_run: HashMap<usize, &PositionedGlyph> = HashMap::new();
+            for g in cluster {
+                let key = (g.run, g.byte);
+                first_by_run
+                    .entry(g.run)
+                    .and_modify(|first| {
+                        if !in_one_line(first, g) {
+                            parts.apart.insert(key);
+                        }
+                    })
+                    .or_insert(g);
+            }
+            if first_by_run.len() > 1 {
+                parts.shared.extend(cluster.first().map(|g| g.byte));
+            }
+        }
+        parts
+    }
+
+    /// The pen position of glyph `g` in a line, both given by their size and frame ([`glyph_space`]);
+    /// `None` where it is turned or sized otherwise. `last` is the line's latest glyph: one of the same
+    /// cluster keeps `g` in the line, however slightly the line's first glyph differs.
+    fn pen_in_line(&self, line: (f64, Affine), glyph: (f64, Affine), last: Option<&PositionedGlyph>, g: &PositionedGlyph) -> Option<Point> {
+        let keep_cluster =
+            g.len > 0 && last.is_some_and(|last| (last.run, last.byte, last.len) == (g.run, g.byte, g.len)) && !self.apart.contains(&(g.run, g.byte));
+        let same_size = (line.0 - glyph.0).abs() < 1e-6;
+        (same_size || keep_cluster).then(|| pen_in(line.1, glyph.1, keep_cluster)).flatten()
+    }
+
+    /// Note that glyph `g` is written: the other runs' glyphs of its cluster stand for nothing more.
+    fn written(&self, g: &PositionedGlyph) {
+        if g.len > 0 && self.shared.contains(&g.byte) {
+            self.read_by.borrow_mut().entry(g.byte).or_insert(g.run);
+        }
+    }
+
+    /// Whether glyph `g`, or another of its cluster and run, is bent along a path.
+    fn bent(&self, g: &PositionedGlyph) -> bool {
+        g.bend.is_some() || (g.len > 0 && self.bent.contains(&(g.run, g.byte)))
+    }
+
+    /// The text that replaces what glyph `g` and the others of its cluster and run stand for in `text`:
+    /// nothing where another run has written it; `None` where the glyphs are written with their own text.
+    fn replacement<'t>(&self, g: &PositionedGlyph, text: &'t str) -> Option<&'t str> {
+        let shared = self.shared.contains(&g.byte);
+        if g.len == 0 {
+            None
+        } else if shared && self.read_by.borrow().get(&g.byte).is_some_and(|&run| run != g.run) {
+            Some("")
+        } else if shared || self.apart.contains(&(g.run, g.byte)) {
+            text.get(g.byte..g.byte + g.len)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether glyphs `a` and `b` can be written in one line ([`GlyphLine`]).
+fn in_one_line(a: &PositionedGlyph, b: &PositionedGlyph) -> bool {
+    // The most units per em a font has: no font's size differs more.
+    let ((size, line, _), (other, frame, _)) = (glyph_space(a, 16384.0), glyph_space(b, 16384.0));
+    a.line == b.line && a.font_id == b.font_id && (size - other).abs() < 1e-6 && pen_in(line, frame, false).is_some()
+}
+
+/// The replacement text around the glyphs being written.
+#[derive(Default)]
+struct Replacement<'t> {
+    /// The first byte of the cluster it replaces.
+    of: Option<usize>,
+    /// Its text until the first of the glyphs is written.
+    pending: Option<&'t str>,
+    open: bool,
+}
+
+impl<'t> Replacement<'t> {
+    /// End this one, and get ready for `next`, a cluster's first byte and its text.
+    fn next(&mut self, s: &mut Surface, next: Option<(usize, &'t str)>) {
+        if self.open
+            && let Err(e) = s.end_replacement_text()
+        {
+            log::error!("PDF replacement text not ended: {e}");
+        }
+        *self = Self { of: next.map(|(of, _)| of), pending: next.map(|(_, text)| text), open: false };
+    }
+
+    /// Start it, unless it is open already.
+    fn start(&mut self, s: &mut Surface) {
+        if let Some(text) = self.pending.take() {
+            match s.start_replacement_text(text) {
+                Ok(()) => self.open = true,
+                Err(e) => log::error!("PDF replacement text not started: {e}"),
+            }
+        }
+    }
 }
 
 /// Whether a line of glyphs of `size` can be written, `pens` being their pen positions and advances in
@@ -1042,13 +1205,20 @@ fn line_fits(placed: Affine, size: f64, pens: &[(Point, f64)]) -> bool {
 
 /// The glyphs of `layout` in the lines that [`Exporter::glyph_text`] leaves out of the text it writes
 /// because they can't be written ([`line_fits`]), in the type's space placed by `placed`. `text` is the
-/// plain text of its `runs` runs, and `upem` gives the units per em of the font of a face that can be
-/// embedded.
-fn lines_left_out(layout: &TextLayout, runs: usize, text: &str, placed: Affine, upem: &dyn Fn(u32) -> Option<f64>) -> HashSet<usize> {
+/// plain text of its runs, by whose glyphs it reads them (`glyphs`), and `upem` gives the units per em of
+/// the font of a face that can be embedded.
+fn lines_left_out(
+    layout: &TextLayout,
+    glyphs: &RunGlyphs,
+    runs: usize,
+    text: &str,
+    placed: Affine,
+    upem: &dyn Fn(u32) -> Option<f64>,
+) -> HashSet<usize> {
     /// A [`GlyphLine`] as far as its place goes.
     struct Line {
-        /// Its layout line, face and list marker.
-        of: (usize, u32, Option<usize>),
+        /// Its layout line, face and list marker, and the cluster that has a replacement text.
+        of: (usize, u32, Option<usize>, Option<usize>),
         size: f64,
         frame: Affine,
         pens: Vec<(Point, f64)>,
@@ -1062,13 +1232,12 @@ fn lines_left_out(layout: &TextLayout, runs: usize, text: &str, placed: Affine, 
             left.extend(l.glyphs);
         }
     };
-    let glyphs = ByRun::new(&layout.glyphs, runs, |g| g.run);
     for run in 0..runs {
         let mut line: Option<Line> = None;
         for (gi, g) in glyphs.of(run) {
             let space = || g.len > 0 && text.get(g.byte..).and_then(|t| t.chars().next()).is_some_and(|c| c.is_whitespace() && !c.is_control());
             let drawn = !g.outline.elements().is_empty() || space();
-            if g.off_path || g.bend.is_some() || !drawn || !stands_for_characters(layout, gi, g) {
+            if g.off_path || glyphs.clusters.bent(g) || !drawn || !stands_for_characters(layout, gi, g) {
                 continue;
             }
             let Some(upem) = upem(g.font_id).filter(|upem| has_a_text_size(g, *upem)) else { continue };
@@ -1076,8 +1245,11 @@ fn lines_left_out(layout: &TextLayout, runs: usize, text: &str, placed: Affine, 
             let marker = if g.len == 0 { layout.marker_of(gi).map(|m| m.glyphs.start) } else { None };
             // A line-break hyphen is a line of its own.
             let hyphen = marker.is_none() && break_hyphen(g).is_some();
-            let of = (g.line, g.font_id, marker);
-            let pen = line.as_ref().filter(|l| !hyphen && l.of == of && (l.size - size).abs() < 1e-6).and_then(|l| pen_in(l.frame, frame));
+            let of = (g.line, g.font_id, marker, glyphs.clusters.replacement(g, text).map(|_| g.byte));
+            let pen = line
+                .as_ref()
+                .filter(|l| !hyphen && l.of == of)
+                .and_then(|l| glyphs.clusters.pen_in_line((l.size, l.frame), (size, frame), l.glyphs.last().and_then(|&i| layout.glyphs.get(i)), g));
             if pen.is_none() {
                 end(line.replace(Line { of, size, frame, pens: vec![], glyphs: vec![] }));
             }
@@ -1269,4 +1441,31 @@ fn see_through_fill<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Opt
         && ap.effects.is_empty();
     let runs_ok = t.runs.iter().all(|r| r.style.fill.is_none() && !r.style.has_stroke() && r.inline.is_none());
     (fill_ok && runs_ok && layout.glyphs.iter().all(|g| g.image.is_none() && g.colour.is_none())).then_some(fl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_turns_keep_a_cluster_together_or_use_replacement_text() {
+        let t = TextObject::point(Point::ORIGIN, "A", vectorcraft_doc::CharStyle::default());
+        let mut layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let step = 0.75e-6;
+        let first = PositionedGlyph { xf: Affine::rotate(step), ..layout.glyphs[0].clone() };
+        let last = PositionedGlyph { xf: Affine::rotate(2.0 * step), ..first.clone() };
+        layout.glyphs = vec![first.clone(), last.clone()];
+        let parts = ClusterParts::new(&layout);
+        assert_eq!(parts.replacement(&last, "A"), None);
+        assert!(pen_in(Affine::IDENTITY, last.xf, false).is_none());
+        assert!(parts.pen_in_line((10.0, Affine::IDENTITY), (10.0 + 2e-6, last.xf), Some(&first), &last).is_some());
+        assert!(parts.pen_in_line((10.0, last.xf), (10.0 + 2e-6, last.xf), None, &last).is_none());
+
+        let start = PositionedGlyph { xf: Affine::IDENTITY, ..first.clone() };
+        layout.glyphs.insert(0, start.clone());
+        let parts = ClusterParts::new(&layout);
+        assert!(in_one_line(&start, &first) && in_one_line(&first, &last));
+        assert_eq!(parts.replacement(&last, "A"), Some("A"));
+        assert!(parts.pen_in_line((10.0, start.xf), (10.0, last.xf), Some(&first), &last).is_none());
+    }
 }
