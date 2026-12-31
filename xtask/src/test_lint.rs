@@ -415,6 +415,10 @@
 //! - `missing-field`: a struct or a variant written without a field that the change or the main branch adds
 //!   to it ([`missing_field`]). `--all` has no base and leaves this rule out.
 //!
+//! One rule reads what the change takes out:
+//! - `removed-message`: a test that compares with a message which the change removed from the code
+//!   ([`removed_message`]). `--all` has no base and leaves this rule out.
+//!
 //! One rule reads the Markdown files:
 //! - `stale-path`: a page that names a file or a crate which the repository does not have
 //!   ([`stale_path`]).
@@ -549,6 +553,7 @@ mod private_guides;
 mod random_source;
 mod reach;
 mod refused_boolean;
+mod removed_message;
 mod render_origin;
 mod repeat_scan;
 mod replaced_window;
@@ -774,6 +779,7 @@ pub enum Rule {
     MissingField,
     UnloadedFile,
     StalePath,
+    RemovedMessage,
     UnwalkedChunk,
     RolePick,
     NextVersion,
@@ -916,6 +922,7 @@ impl Rule {
         Rule::MissingField,
         Rule::UnloadedFile,
         Rule::StalePath,
+        Rule::RemovedMessage,
         Rule::UnwalkedChunk,
         Rule::RolePick,
         Rule::NextVersion,
@@ -1058,6 +1065,7 @@ impl Rule {
             Rule::MissingField => "missing-field",
             Rule::UnloadedFile => "unloaded-file",
             Rule::StalePath => "stale-path",
+            Rule::RemovedMessage => "removed-message",
             Rule::UnwalkedChunk => "unwalked-chunk",
             Rule::RolePick => "role-pick",
             Rule::NextVersion => "next-version",
@@ -1410,6 +1418,7 @@ impl Rule {
             Rule::MissingParam => "give the command the parameter, or check the refusal with `unwrap_err()`",
             Rule::MissingField => "write the field, after a merge of the main branch when the field is only there",
             Rule::UnloadedFile => "load the file with a `mod`, or delete it when its code is not needed",
+            Rule::RemovedMessage => "compare with the message that the code has now, or take the check out: nothing can give the old text",
             Rule::StalePath => {
                 "write where the file is now, or leave the path out; a page about the past keeps it with `<!-- test-lint: allow stale-path <reason> -->` on the line above"
             }
@@ -1703,6 +1712,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     found.counted.extend(dev_dependency::since(root, &base, &files)?);
     found.counted.extend(missing_field::since(root, &base)?);
     found.counted.extend(stale_path::since(root, &base, &repo)?);
+    found.counted.extend(removed_message::since(root, &base, &files)?);
     found.counted.extend(unloaded);
     found.counted.sort();
     match (shared, finish(&found.counted, found.older, found.files, &base)) {

@@ -1135,6 +1135,14 @@ A file counts as loaded when a target of the package leads to it. The targets ar
 
 The rule does not follow a `mod $name;` in a macro. For a file that is loaded in such a way, write `// test-lint: allow unloaded-file <reason>` on its first line.
 
+### Tests of a message that is gone
+
+A test that compares with a message fails when a change words the message differently, and a check that a status does not have the old text passes whatever the code does. `removed-message` takes the messages of at least four words that the change removes from code that ships. It reports each test that compares with exactly one of these texts: with `==`, `!=`, `assert_eq!` or `assert_ne!`, or as the argument of `contains`, `starts_with` or `ends_with`.
+
+The rule does not report a text that something in the repository can still give: another literal that has it, a `format!` template that can write it, a literal that is a part of it, or a script, a fixture or a translation with the text. It reports nothing when the change edits `Cargo.lock` or adds a line that names a crate of craft-libs, because the message can then come from there. It misses a test that has only a part of the message. `--all` leaves this rule out.
+
+To keep such a check, write `// test-lint: allow removed-message <reason>` on the line above the text.
+
 ### Pages that name a file that is gone
 
 `stale-path` reads the Markdown files of the repository. It reports a path between backticks, such as a file under `crates` or the folder of a crate, that the repository does not have. A change that moves or deletes a file has to correct every page that names it. A path that was already wrong counts when the change adds or edits its line. `cargo xtask test-lint --all` lists each such path.
