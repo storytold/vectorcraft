@@ -21,7 +21,7 @@ function Copy-CraftFontLicenses([string] $Fonts, [string] $Destination) {
     if ($license -is [IO.FileInfo] -and $license.Length -gt 0) {
       Copy-Item -LiteralPath $license.FullName -Destination (Join-Path $Destination "OFL-$($family.Name).txt")
     }
-    elseif (Get-ChildItem -LiteralPath $family.FullName -File | Where-Object { $_.Extension -match '^\.[ot]t[fc]$' }) {
+    elseif (Get-ChildItem -LiteralPath $family.FullName -File -Recurse | Where-Object { $_.Extension -match '^\.[ot]t[fc]$' }) {
       throw "$($family.FullName) has no license (OFL.txt)"
     }
   }

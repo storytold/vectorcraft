@@ -80,6 +80,15 @@ class FontLicenses(unittest.TestCase):
         (self.craft / "fonts/inter/OFL.txt").write_text("")
         self.assert_refused("fonts/inter has no license")
 
+    def test_the_fonts_of_a_family_can_be_in_a_folder_of_their_own(self):
+        self.write(self.craft / "fonts/nested/static/Nested-Regular.otf", "face")
+        self.assert_refused("fonts/nested has no license")
+        self.write(self.craft / "fonts/nested/OFL.txt", "the license of Nested")
+        done = self.web_package()
+        self.assertEqual(done.returncode, 0, done.stdout)
+        with zipfile.ZipFile(self.base / "dist/vectorcraft-web-1.2.3.zip") as archive:
+            self.assertEqual(archive.read("vectorcraft-web-1.2.3/OFL-nested.txt"), b"the license of Nested")
+
     def test_a_craft_fonts_folder_without_fonts_fails_the_package(self):
         shutil.rmtree(self.craft / "fonts")
         self.assert_refused("CRAFT_FONTS_DIR has no fonts folder")

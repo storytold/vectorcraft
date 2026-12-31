@@ -197,15 +197,12 @@ rustPlatform.buildRustPackage {
   + lib.optionalString (craft-fonts != null) ''
     for dir in "${toString craft-fonts}"/fonts/*; do
       [ -d "$dir" ] || continue
-      for font in "$dir"/*.[ot]t[fc]; do
-        [ -f "$font" ] || continue
-        if [ ! -f "$dir/OFL.txt" ] || [ ! -s "$dir/OFL.txt" ]; then
-          echo "error: $dir has no license (OFL.txt)" >&2
-          exit 1
-        fi
+      if [ -f "$dir/OFL.txt" ] && [ -s "$dir/OFL.txt" ]; then
         install -Dm644 "$dir/OFL.txt" "$doc/OFL-$(basename "$dir").txt"
-        break
-      done
+      elif [ -n "$(find -L "$dir" -type f -name '*.[ot]t[fc]')" ]; then
+        echo "error: $dir has no license (OFL.txt)" >&2
+        exit 1
+      fi
     done
   ''
   + lib.optionalString isLinux ''

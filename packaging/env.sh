@@ -89,7 +89,7 @@ copy_font_licences() {
     [[ -d "$dir" ]] || continue
     if [[ -s "$dir/OFL.txt" ]]; then
       cp "$dir/OFL.txt" "$dest/OFL-$(basename "$dir").txt"
-    elif [[ -n "$(find "$dir/" -maxdepth 1 -name '*.[ot]t[fc]')" ]]; then
+    elif [[ -n "$(find -L "$dir" -type f -name '*.[ot]t[fc]')" ]]; then
       echo "error: $dir has no license (OFL.txt)" >&2
       return 1
     fi

@@ -69,7 +69,8 @@ try {
   $unlicensedFamily = Join-Path $fontRepo 'fonts\Unlicensed'
   foreach ($pair in @(
     @((Join-Path $assets 'Unlicensed-Regular.ttf'), (Join-Path $assets 'OFL-Unlicensed.txt')),
-    @((Join-Path $unlicensedFamily 'Unlicensed-Regular.otf'), (Join-Path $unlicensedFamily 'OFL.txt'))
+    @((Join-Path $unlicensedFamily 'Unlicensed-Regular.otf'), (Join-Path $unlicensedFamily 'OFL.txt')),
+    @((Join-Path $unlicensedFamily 'static\Unlicensed-Regular.otf'), (Join-Path $unlicensedFamily 'OFL.txt'))
   )) {
     $font, $license = $pair
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $font) | Out-Null
@@ -83,7 +84,7 @@ try {
     Assert ($message.Contains('has no license')) "a font with an empty license was accepted: $font"
     Remove-Item -LiteralPath $font, $license
   }
-  Remove-Item -LiteralPath $unlicensedFamily
+  Remove-Item -LiteralPath $unlicensedFamily -Recurse
   $message = ''
   try { Copy-NightlyNotices $repo $testRoot $refusedStage } catch { $message = "$_" }
   Assert ($message.Contains('CRAFT_FONTS_DIR has no fonts directory')) 'a font repository without a fonts directory was accepted'
