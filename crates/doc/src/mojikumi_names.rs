@@ -57,13 +57,16 @@ fn json_has_late(key: &str, v: &Value) -> bool {
     match (key, v) {
         (MOJIKUMI, v) => known_name(v).is_some(),
         ("mojikumi_set" | "params", _) => false,
-        (_, Value::Object(m)) => m.iter().any(|(k, v)| json_has_late(k, v)),
+        (_, Value::Object(m)) => {
+            let custom = m.get("mojikumi_set").is_some_and(|set| !set.is_null());
+            m.iter().any(|(k, v)| !(custom && k == MOJIKUMI) && json_has_late(k, v))
+        }
         (_, Value::Array(a)) => a.iter().any(|v| json_has_late("", v)),
         _ => false,
     }
 }
 
-/// Replace the late preset names that [`json_has_late`] finds.
+/// Replace the late preset names that [`json_has_late`] looks for, also beside a custom set.
 fn store_json(key: &str, v: &mut Value) {
     match (key, v) {
         (MOJIKUMI, v) => {
@@ -114,7 +117,7 @@ impl Document {
         }
     }
 
-    /// Store Mojikumi preset fallbacks for older apps, including for custom paragraph styles.
+    /// Store Mojikumi preset fallbacks for older apps, including beside the custom sets of paragraph styles and brush art.
     /// Returns `true` if a late preset without a custom set was replaced.
     pub fn store_known_mojikumi(&mut self) -> bool {
         let has_late = self.has_late_mojikumi();
@@ -122,6 +125,9 @@ impl Document {
             if let Some(v) = s.attrs.get_mut(MOJIKUMI) {
                 store_json(MOJIKUMI, v);
             }
+        }
+        if let Some(b) = self.unknown.get_mut(BRUSHES) {
+            store_json(BRUSHES, b);
         }
         if !has_late {
             return false;
@@ -137,9 +143,6 @@ impl Document {
         }
         for g in &mut self.graph_designs {
             store_node(&mut g.art);
-        }
-        if let Some(b) = self.unknown.get_mut(BRUSHES) {
-            store_json(BRUSHES, b);
         }
         true
     }
@@ -242,6 +245,19 @@ mod tests {
         effect_brush.para_styles[0].attrs[MOJIKUMI] = json!("none");
         effect_brush.restore_style_mojikumi();
         assert_eq!(effect_brush.para_styles[0].attrs[MOJIKUMI], "none", "not the fallback");
+
+        let brush_with = |set: Value| {
+            let mut d = blank();
+            d.unknown.insert(BRUSHES.into(), json!([{"art": {"para": {"mojikumi": "betaGumi", "mojikumi_set": set}}}]));
+            d
+        };
+        let mut custom_brush = brush_with(custom_value.clone());
+        assert!(!custom_brush.has_late_mojikumi());
+        assert!(!custom_brush.store_known_mojikumi());
+        assert_eq!(custom_brush.unknown[BRUSHES][0]["art"]["para"], json!({"mojikumi": "lineEndHalf", "mojikumi_set": custom_value}));
+        let mut preset_brush = brush_with(Value::Null);
+        assert!(preset_brush.has_late_mojikumi());
+        assert!(preset_brush.store_known_mojikumi());
 
         let mut preset_style = blank();
         let attrs = [(MOJIKUMI.to_string(), json!("betaGumi")), ("other".to_string(), json!({"mojikumi": "none"}))];

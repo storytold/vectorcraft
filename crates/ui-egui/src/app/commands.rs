@@ -36,7 +36,7 @@ fn pastes(id: &str, params: &Value, reply: &Value) -> bool {
 /// build cannot show the imported Regular-Width Tab Titles setting. Direct saves include warnings from the save and
 /// any omitted draft. `file.place` lists import and placement warnings. `library.use` lists placement
 /// warnings, including when saved wrap shapes are kept. `swatch.library.save` names the gradients that a CSS file
-/// holds without some of their stops. Deleting a library or its items warns when the file of a linked graphic stays.
+/// holds without some of their stops. `graphicStyle.saveLibrary` warns about styles that earlier apps draw differently. Deleting a library or its items warns when the file of a linked graphic stays.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
     // A pending warning about the fonts joins `warning` also when the command lists it itself.
@@ -58,6 +58,7 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "file.newProfiles.applyDefaults"
             | "file.place"
             | "file.revert"
+            | "graphicStyle.saveLibrary"
             | "library.delete"
             | "library.editGraphic"
             | "library.editText"
@@ -195,6 +196,17 @@ fn command_status_warning_reads_preferences_import_warnings() {
 
     let reply = serde_json::json!({"imported": 1});
     assert_eq!(command_status_warning(id, &Value::Null, &reply), None);
+}
+
+#[cfg(test)]
+#[test]
+fn a_saved_style_library_shows_its_warnings_alone_and_in_a_batch() {
+    let id = "graphicStyle.saveLibrary";
+    let reply = serde_json::json!({"count": 1, "warnings": ["W"]});
+    assert_eq!(command_status_warning(id, &Value::Null, &reply), Some((vec!["W"], id)));
+    let batch = serde_json::json!({"results": [reply]});
+    let params = serde_json::json!({"commands": [{"command": id}]});
+    assert_eq!(command_status_warning("command.batch", &params, &batch), Some((vec!["W"], id)));
 }
 
 #[cfg(test)]
