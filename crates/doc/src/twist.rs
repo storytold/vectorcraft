@@ -27,10 +27,16 @@ const CLOCKWISE_RELEASE: (u64, u64) = (0, 21);
 /// clockwise for a positive angle? It did from 0.21.0. Any other value, or none, is an earlier
 /// app (DrawCraft included).
 pub fn written_clockwise(generator: Option<&str>) -> bool {
+    written_since(generator, CLOCKWISE_RELEASE)
+}
+
+/// Is the app named by a native file's `generator` VectorCraft `release` (major, minor) or later?
+/// Its release candidates count as the release. Any other value, or none, is an earlier app.
+pub(crate) fn written_since(generator: Option<&str>, release: (u64, u64)) -> bool {
     let Some(version) = generator.and_then(|g| g.strip_prefix("VectorCraft ")) else { return false };
     let mut parts = version.split('.').map(|p| p.parse::<u64>().ok());
     match (parts.next().flatten(), parts.next().flatten()) {
-        (Some(major), Some(minor)) => (major, minor) >= CLOCKWISE_RELEASE,
+        (Some(major), Some(minor)) => (major, minor) >= release,
         _ => false,
     }
 }
