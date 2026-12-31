@@ -76,8 +76,8 @@ use vectorcraft_doc::{Document, ImageBlob};
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
 pub use atomic::{
-    OverwriteError, keep_permissions, name_taken, overwrite_cut_short, parent_flushed, put_in_place, read_only_location, sync_file, write_atomic,
-    write_atomic_checked, write_atomic_with, write_new_checked, write_new_with,
+    OverwriteError, keep_permissions, name_taken, overwrite_cut_short, parent_flushed, put_in_place, read_only_location, rename_no_replace,
+    sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_checked, write_new_with,
 };
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
@@ -251,6 +251,9 @@ pub struct SaveOptions {
     /// Decimal places to round path anchors and handles to ([`Document::round_geometry`]), at
     /// most [`MAX_PRECISION`] (a larger value rounds to that many); `None` writes them exactly.
     pub precision: Option<u8>,
+    /// Settles the groups that placed documents become in a version older than [`PLACED_SINCE`]
+    /// ([`placed_as_groups_settled`]). `None` leaves out the Pathfinder effects of those with a 3D effect.
+    pub settle_groups: Option<fn(&mut Document)>,
 }
 
 /// The most decimal places [`SaveOptions::precision`] rounds path geometry to.
@@ -268,6 +271,7 @@ impl Default for SaveOptions {
             pdf: None,
             pdf_compatible: None,
             precision: None,
+            settle_groups: None,
         }
     }
 }
@@ -367,7 +371,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     // documents in the stored brushes' art, and the designs its graphs name, count as those in the
     // layers do.
     if version < PLACED_SINCE {
-        placed_as_groups(&mut d);
+        groups_for_placed(&mut d, o.settle_groups);
     }
     let linked = with_brush_art(&mut d, |d| {
         if version >= PLACED_SINCE {
@@ -467,12 +471,31 @@ fn put_clipping_paths_with(d: &mut Document, art: StoredArt, at: vectorcraft_doc
 /// sublayers that drawing leaves out ([`Document::with_editable_placed_art`]). The brushes their
 /// strokes draw with join the document's ([`vectorcraft_brush::carry_placed_brushes`]). Without a
 /// placed document, the resources only exporting adds are dropped
-/// ([`Document::drop_placed_resources`]).
+/// ([`Document::drop_placed_resources`]). The groups have no visible Pathfinder effects
+/// ([`Document::placed_as_groups`]).
 pub fn placed_as_groups(d: &mut Document) {
-    fn as_groups(d: &mut Document) {
+    groups_for_placed(d, None);
+}
+
+/// [`placed_as_groups`], where the group for a placed document with a visible 3D effect of its own keeps
+/// the Pathfinder effects that combine the faces of that effect. `settle` settles those groups in the
+/// document it is given, whose mounted art holds that of the stored brushes
+/// ([`Document::placed_as_groups_awaiting_faces`]).
+pub fn placed_as_groups_settled(d: &mut Document, settle: fn(&mut Document)) {
+    groups_for_placed(d, Some(settle));
+}
+
+/// [`placed_as_groups_settled`] with `settle`, or [`placed_as_groups`] without one.
+fn groups_for_placed(d: &mut Document, settle: Option<fn(&mut Document)>) {
+    let as_groups = |d: &mut Document| {
         *d = d.with_editable_placed_art().into_owned();
-        d.placed_as_groups();
-    }
+        if let Some(settle) = settle {
+            d.placed_as_groups_awaiting_faces();
+            settle(d);
+        } else {
+            d.placed_as_groups();
+        }
+    };
     let joined = with_brush_art(d, |d| {
         if !d.has_placed() {
             d.drop_placed_resources();
@@ -940,6 +963,9 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
     // limit.
     let current_file = f.version >= PLACED_SINCE;
     f.document.migrate_twist_angles(|| current_file && vectorcraft_doc::twist::written_clockwise(generator(file.json()).as_deref()));
+    // Saved by VectorCraft 0.27 or earlier: art with a built-in painted style takes the look the style
+    // has today, as today's filters draw its earlier settings black, white or flat.
+    f.document.migrate_painted_styles(|| generator(file.json()));
     // The bytes after the JSON, read in one pass: the images' first, then the profiles'.
     let entries: Vec<[u64; 2]> = f.images.values().chain(f.profiles.values()).filter_map(|i| i.blob).collect();
     let tail = file.entries(&entries)?;
@@ -1014,7 +1040,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
             doc.coord_limit()
         )));
     }
-    depth_notes.extend(beyond.note());
+    depth_notes.extend(beyond.notes());
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
@@ -2432,6 +2458,30 @@ mod tests {
         }
     }
 
+    /// Art with a built-in painted style saved by 0.27 opens with the style's look of today, still linked to it.
+    #[test]
+    fn painted_styles_of_an_earlier_app_open_with_their_looks_of_today() {
+        use vectorcraft_doc::{Effect, GraphicStyle};
+        let today = vectorcraft_doc::style_libs::builtin_style_library("painted-sketched").unwrap().style("Washed Blue").unwrap().appearance.clone();
+        let params = serde_json::json!({"brushDetail": 8.0, "shadowIntensity": 2.0, "texture": 2.0});
+        let before = Appearance { effects: vec![Effect { id: "artistic.watercolor".into(), params, visible: true }], ..today.clone() };
+        let mut d = Document::new(100.0, 100.0);
+        d.version = 3;
+        d.graphic_styles.push(GraphicStyle { id: 7, ..GraphicStyle::new("Washed Blue", before.clone()) });
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut node = Node::path(id, shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0)), before.clone());
+        node.extras_mut().graphic_style = Some(7);
+        d.insert(Some(l), 0, node).unwrap();
+        let mut file: serde_json::Value = serde_json::from_slice(&save(&d, false)).unwrap();
+        for (app, want) in [("VectorCraft 0.27.0", &today), ("VectorCraft 0.28.0", &before)] {
+            file["generator"] = app.into();
+            let back = load(&serde_json::to_vec(&file).unwrap()).unwrap();
+            let style = back.graphic_style("Washed Blue").unwrap();
+            let node = back.node(id).unwrap();
+            assert_eq!((&*node.appearance, &style.appearance, node.extras().graphic_style), (want, want, Some(style.id)), "{app}");
+        }
+    }
+
     #[test]
     fn roundtrip() {
         let mut d = Document::new(100.0, 100.0);
@@ -2945,12 +2995,15 @@ mod tests {
             assert_eq!(load_info(bytes).unwrap().1.version, 5);
         }
         assert_eq!(load_info(&save_with(&d, &SaveOptions { version: 6, ..SaveOptions::default() }).unwrap()).unwrap().1.version, 6);
-        assert!(matches!(save_with(&d, &SaveOptions { version: 7, ..SaveOptions::default() }), Err(FormatError::BadVersion(7))));
+        let next = VERSION + 1;
+        let too_new = |found: Option<FormatError>| matches!(found, Some(FormatError::TooNew(version)) if version == next);
+        let refused = save_with(&d, &SaveOptions { version: next, ..SaveOptions::default() });
+        assert!(matches!(refused, Err(FormatError::BadVersion(version)) if version == next));
 
         let mut v: serde_json::Value = serde_json::from_slice(&compact).unwrap();
         let array = |version: u32| serde_json::to_vec(&serde_json::json!(["vectorcraft", version, v["document"]])).unwrap();
         assert!(load(&array(5)).is_ok());
-        assert!(matches!(load(&array(7)), Err(FormatError::TooNew(7))));
+        assert!(too_new(load(&array(next)).err()));
         let infinite_array = array(6);
         v["version"] = 6.into();
         let infinite = serde_json::to_vec(&v).unwrap();
@@ -2961,10 +3014,10 @@ mod tests {
             assert_eq!(load_info(bytes).unwrap().1.version, 6);
             assert!(preview_checked(bytes).is_ok());
         }
-        v["version"] = 7.into();
+        v["version"] = next.into();
         let newer = serde_json::to_vec(&v).unwrap();
-        assert!(matches!(load(&newer), Err(FormatError::TooNew(7))));
-        assert!(matches!(preview_checked(&newer), Err(FormatError::TooNew(7))));
+        assert!(too_new(load(&newer).err()));
+        assert!(too_new(preview_checked(&newer).err()));
     }
 
     #[test]

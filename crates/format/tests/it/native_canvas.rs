@@ -45,8 +45,11 @@ fn a_standard_canvas_writes_no_canvas_key_and_still_drops_far_art() {
     assert!(json["document"].get("canvas").is_none(), "a standard canvas's file is as before");
     let back = load_file(&standard).unwrap();
     assert!(back.doc.node(id).is_none(), "a standard canvas removes the far line");
-    assert_eq!(back.depth_notes.len(), 1, "{:?}", back.depth_notes);
-    assert!(back.depth_notes[0].contains(&format!("more than {MAX_COORD} pt")), "{:?}", back.depth_notes);
+    let limit = format!("(more than {MAX_COORD} pt from the origin)");
+    assert_eq!(
+        back.depth_notes,
+        [format!("1 object beyond the canvas {limit} was removed"), format!("the ruler origin lay beyond the canvas {limit} and was reset")]
+    );
 }
 
 /// Without a version asked for, a standard canvas is written as version 5 and reads back as a

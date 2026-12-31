@@ -43,7 +43,12 @@ pub(crate) mod effectcmd;
 /// Expand Appearance's error when no object expands because a geometry effect could not be applied in full, for integration tests.
 #[doc(hidden)]
 pub use effectcmd::EFFECT_INCOMPLETE as APPEARANCE_INCOMPLETE;
+pub use effectcmd::read_texture_image;
+/// The warning for bounds measured with clipping paths open, for integration tests.
+#[doc(hidden)]
+pub use rasterfx::OPENED_CLIP_FIT;
 pub mod expand;
+mod faces;
 pub(crate) mod fileinfo;
 pub mod fileio;
 pub mod findfiles;
@@ -151,9 +156,12 @@ mod retype;
 mod stepandrepeat;
 pub mod textstyles;
 pub(crate) mod textwrap;
+pub use textwrap::{KEPT_SHAPES, NOT_WRAPPED_AGAIN};
 mod textwrap_results;
 pub(crate) mod threads;
+pub(crate) mod tile_fit;
 pub mod toast;
+pub mod type_selection;
 pub(crate) mod typecmd;
 pub(crate) mod typemenu;
 pub(crate) mod typepath;
@@ -608,10 +616,21 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 /// Reads the params of a recorded step as playing it does, with a null as an omitted value.
 pub use vectorcraft_engine_base::params::reading_saved_step;
 pub(crate) use vectorcraft_engine_base::params::{
-    f64_req, finite_numbers, list_param, number_or, recorded_switch_or, recorded_text, recorded_texts, switch_or, text_or_null, text_param,
-    texts_param, trimmed_param,
+    at_least, f64_req, finite_numbers, in_range, list_param, number_at_least, number_in, number_or, param_in, recorded_number_or, recorded_switch_or,
+    recorded_text, recorded_texts, switch_or, text_or_null, text_param, texts_param, trimmed_param,
 };
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
+
+/// The param that a recorded step has when the command kept a size past its limit because the frame or the artboard
+/// had that size already.
+pub(crate) const KEEP_OWN_SIZE: &str = "keepOwnSize";
+
+/// Whether an existing frame or artboard size can be given back outside its range.
+/// [`KEEP_OWN_SIZE`] defaults to true for live calls and false for saved steps.
+/// A saved step uses the nearest limit unless it keeps the existing size.
+pub(crate) fn keeps_own_size(p: &Value, cmd: &str) -> Result<bool> {
+    switch_or(p, KEEP_OWN_SIZE, !is_reading_saved_step(), cmd)
+}
 
 /// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,
 /// so the other command takes its default.
@@ -619,6 +638,9 @@ pub(crate) fn passed_on(p: &Value, keys: &[&str]) -> Value {
     Value::Object(keys.iter().filter_map(|k| Some((k.to_string(), p.get(*k)?.clone()))).collect())
 }
 
+/// The number `p` gives for `key`, or `default` for anything else: for params that the command has checked
+/// ([`check_numbers`]) and for values it made itself. A command reads its own params with [`number_or`], or with
+/// [`recorded_number_or`] when it didn't refuse other values before.
 pub(crate) fn f64_or(p: &Value, key: &str, default: f64) -> f64 {
     p.get(key).and_then(Value::as_f64).unwrap_or(default)
 }
@@ -991,11 +1013,13 @@ pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, o
 /// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
 /// its menus' entries off where the command would refuse.
 pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
-pub use layerpanel::{RowsTaken, can_release_to_layers, rows_taken};
+pub use layerpanel::{RowsTaken, can_build_layers, can_release_to_layers, rows_taken};
 /// How far `object.nudge` moves with its params.
 pub use object::nudge_distance;
 pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
-pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_clips, refresh_pixel_aligned, snaps_after_edit};
+pub(crate) use object::{
+    aligned_symbols, fit_released_clips, keep_aligned_in, refresh_clips, refresh_pixel_aligned, released_clips, snaps_after_edit,
+};
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
@@ -1117,12 +1141,15 @@ pub(crate) use buildcmds::TracePresetChanges;
 /// one.
 pub(crate) use buildcmds::{TRACE_NAME, is_seam_fills, is_trace_group, is_trace_source};
 
-/// The shapes a group selected alone gives the Pathfinder panel.
-pub use pathops::shape_count;
+/// How many shapes the selected objects give the Pathfinder panel.
+pub use pathops::{OperandTaker, operand_count};
 
 /// The tile counts Create Object Mosaic would use (the dialog's Use Ratio button sets them).
 pub use menucmds::mosaic_counts;
 pub use menucmds::transform_each_move_limit;
+/// The Pathfinder and Expand Compound Shape warning for an incomplete geometry effect, for integration tests.
+#[doc(hidden)]
+pub use pathops::INCOMPLETE_EFFECT_WARNING;
 /// The Shape Mode commands' warning when a selected open path encloses no area.
 pub use pathops::SHAPE_MODE_OPEN_PATH_NO_AREA;
 

@@ -11,7 +11,7 @@ use vectorcraft_text::with_deep_stack;
 use super::cid::drawn_paths;
 use super::layer_clips::clip_layers;
 use super::reshaped::KeptFonts;
-use super::state::{Builder, OutlinedLines, touches};
+use super::state::{Builder, OutlinedLines};
 use super::turns::{GroupArt, Turns, paint_turns};
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
@@ -111,17 +111,23 @@ pub(super) const SPAN_OUTLINES_OVER_LETTERS: &str = "some text with replacement 
 pub(crate) const SPAN_LETTERS_SHOW_BELOW: &str = "some see-through letters of text with replacement text are drawn over letters at the same place: \
      they show the letters below them, which they replace in the file";
 
-/// Warning: the import's objects and memory left no room for the knockout group of filled type and a see-through stroke
-/// that replaces the fill in the file ([`crate::import_lines`]).
+/// Warning: the import's objects and memory left no room for the knockout group of type and see-through type
+/// over it, such as a stroke over its fill, that replaces it in the file ([`crate::import_lines`]).
 pub(crate) const TYPE_STROKES_SHOW_FILLS: &str = "the file draws more objects than can be imported: \
-     some see-through strokes of type show the fill below them, which they replace in the file";
+     some see-through type shows the type below it, which it replaces in the file";
 
 /// Warning: where glyphs in text with replacement text overlap, their strokes at another opacity than the
 /// fills are over the fills of all of them, and strokes show through each other between type objects only
 /// ([`super::builder`]).
-pub(super) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has strokes at another opacity than its fills: \
+pub(crate) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has strokes at another opacity than its fills: \
      where its letters overlap, the strokes are over the fills of all of them, \
      and they show through each other only where they are on different type objects";
+
+/// Warning: a span with replacement text has more glyphs, or keeps more for them, than wait for its end to
+/// divide the text over its lines ([`super::actual_text`]). Lines in a font kept with the document come in as
+/// outlines and aren't left out.
+pub(crate) const SPAN_TEXT_ON_FIRST_LINES: &str = "some text with replacement text is too long to divide over its lines: \
+     its first lines have all of the text, and lines after them were left out";
 
 /// Warning: the objects of a see-through group over other art of its knockout group became elements of
 /// that group.
@@ -147,6 +153,11 @@ pub(crate) const MASKS_SHOW_BELOW: &str = "art with a soft mask stays in a form 
 /// an explicit mask or an image mask bounds.
 pub(crate) const MASK_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
      in a knockout group, the art under the clear parts of some images and image masks is hidden";
+
+/// Warning: [`MAX_OBJECTS`] left no room for the group of an element of a knockout group whose opacity or soft
+/// mask is part of its shape.
+pub(super) const SHAPE_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
+     in a knockout group, some see-through art hides all of the art below it, some of which it should show";
 
 /// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
 /// overlap.
@@ -912,6 +923,8 @@ fn read_pages(
     // The page's art can come in beside art of the editing data, in the profile that has.
     let in_profile = opts.placed || any_picked(crate::pages::has_editing_data);
     b.colors.rgb_apart = in_profile;
+    b.colors.picked = Some(picked.clone());
+    b.colors.all_layers = all_on;
     let cache = InterpreterCache::new();
     let mut x = 0.0;
     // Where the next page's art may begin (a `.ai` page's art reaches past its artboard).
@@ -923,6 +936,8 @@ fn read_pages(
     let mut group_art: HashMap<usize, Vec<Arc<Node>>> = HashMap::new();
     let mut nesting = Nesting::new();
     let mut turns = Turns::default();
+    // The empty layers of the pages of a `.ai` that draw nothing.
+    let mut blank_pages = HashSet::new();
     let mut bounding_source = None;
     let mut first_trim_transform = Affine::IDENTITY;
     // The top-level groups in the order the pages mark them, bottom first.
@@ -999,12 +1014,12 @@ fn read_pages(
             drop_page_fill(&mut parts, xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop)));
             b.warn(OFF_ARTBOARD_NOTE);
         }
-        // A file with several artboards writes, on each page, the art of its neighbours that
+        // A file with several artboards writes, on each page, the art of its neighbors that
         // reaches into the page's box: art lying wholly outside this page is theirs (each page
         // draws it shifted by its own artboard spacing), so keep it only where it belongs.
         if picked.len() > 1 {
             for (_, art) in &mut parts {
-                art.retain(|n| crate::import_lines::page_art_bounds(n, &b.pages.round_strokes).is_none_or(|r| touches(r, ab)));
+                art.retain(|n| b.shows_on(ab, n));
             }
             parts.retain(|(_, art)| !b.only_unpainted_lines(art));
         }
@@ -1048,6 +1063,7 @@ fn read_pages(
         if opts.crop == CropTo::Bounding
             && let Some(art) = shown_bounds(&children, &b.outlined_lines)
         {
+            let art = on_page(art, shown, ai);
             right = right.max(art.x1);
             if ai && pages.len() == 1 {
                 bounding_source = Some(ab);
@@ -1078,7 +1094,11 @@ fn read_pages(
             layer
         };
         if parts.is_empty() {
-            slots.push(Slot::Page(Box::new(page_layer(&mut b, vec![], true))));
+            let layer = page_layer(&mut b, vec![], true);
+            if ai {
+                blank_pages.insert(layer.id);
+            }
+            slots.push(Slot::Page(Box::new(layer)));
         }
         let mut page_layers = vec![];
         for (key, art) in parts {
@@ -1156,6 +1176,11 @@ fn read_pages(
             b.outlined_lines = outlined_lines;
         }
         doc.layers.push(Arc::new(layer));
+    }
+    // The layers of a `.ai` are the editor's: a blank page adds none to them. Without them each page has its
+    // own.
+    if route && doc.layers.iter().any(|l| !blank_pages.contains(&l.id)) {
+        doc.layers.retain(|l| !blank_pages.contains(&l.id));
     }
     if full {
         b.warn(TYPE_STROKES_SHOW_FILLS);
@@ -1252,6 +1277,18 @@ fn shown_bounds(nodes: &[Arc<Node>], outlined: &OutlinedLines) -> Option<Rect> {
         _ => n.geometric_bounds().map(|b| outlined.get(&n.id).map_or(b, |(along, _)| along.bounding_box())),
     });
     bounds.reduce(|a, b| a.union(b))
+}
+
+/// `art`, the box of a page's art, limited to the page's box, `shown`. Type may reach past the page
+/// with its own box and not be clipped ([`clip_past_page`]). A box within the page edge tolerance is
+/// kept, and one that shares no area with the page gives `shown`. Art of a PDF-compatible `.ai` (`ai`)
+/// isn't clipped to the page (#646), so its box is kept.
+fn on_page(art: Rect, shown: Rect, ai: bool) -> Rect {
+    if ai || contains(shown.inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE), art) {
+        return art;
+    }
+    let on_page = art.intersect(shown);
+    if on_page.area() > 0.0 { on_page } else { shown }
 }
 
 /// Is this art text and nothing else (in groups and clips), with some text?
@@ -1420,8 +1457,13 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
         }
         // What the page's lines of type were is told where their glyphs are (the outlines
         // stroked on them are looked for there), so that moves with them.
-        for ink in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id).flat_map(|(_, facts)| &mut facts.ink) {
-            *ink = *ink + kurbo::Vec2::new(dx, 0.0);
+        for (_, facts) in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id) {
+            for ink in facts.ink.iter_mut().chain(&mut facts.painted).chain(&mut facts.undrawn_ink) {
+                *ink = *ink + kurbo::Vec2::new(dx, 0.0);
+            }
+            for ink in &mut facts.ink_turned {
+                ink.rect = ink.rect + ink.to_local(kurbo::Point::new(dx, 0.0)).to_vec2();
+            }
         }
         for (_, ink) in b.pages.round_strokes.iter_mut().filter(|(id, _)| id.0 >= first_id) {
             *ink = *ink + kurbo::Vec2::new(dx, 0.0);
@@ -1433,7 +1475,7 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
     dx
 }
 
-/// Clips each object reaching past `page_box` to `shown`. Tells whether any did.
+/// Clips each object that [paints past](Builder::paints_past) `page_box` to `shown`. Tells whether any did.
 fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<'_>, shown: Rect, page_box: Rect) -> bool {
     let mut clipped = false;
     for (_, art) in parts.iter_mut() {
@@ -1441,7 +1483,7 @@ fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder
             if b.out_of_memory() {
                 return clipped;
             }
-            if crate::import_lines::page_art_bounds(n, &b.pages.round_strokes).is_some_and(|r| !contains(page_box, r)) {
+            if b.paints_past(page_box, n) {
                 let clip = Arc::new(b.clip_node(&shown.to_path(0.1), FillRule::NonZero));
                 *n = Arc::new(Node::new(b.id(), NodeKind::Group { children: vec![clip, n.clone()], clip: true }));
                 b.pages.clips.insert(n.id);
@@ -1563,6 +1605,22 @@ mod tests {
         let result = cancel::scope(&token, None, || read(&bytes, &ImportOptions::default()));
         assert!(matches!(result, Err(PdfError::Cancelled)));
         assert!(!ASSEMBLES_PAGES.get(), "cancellation stops before layers and text are assembled");
+    }
+
+    /// Art that ends within the tolerance keeps its box, other art stops at the page, and art wholly off
+    /// the page has the page's box.
+    #[test]
+    fn the_box_of_a_pages_art_stops_at_the_page() {
+        let page = Rect::new(0.0, 0.0, 100.0, 50.0);
+        for (art, want) in [
+            (Rect::new(-0.005, 10.0, 40.0, 20.0), Rect::new(-0.005, 10.0, 40.0, 20.0)),
+            (Rect::new(10.0, 10.0, 20.0, 10.0), Rect::new(10.0, 10.0, 20.0, 10.0)),
+            (Rect::new(-10.0, 10.0, 40.0, 60.0), Rect::new(0.0, 10.0, 40.0, 50.0)),
+            (Rect::new(200.0, 10.0, 240.0, 20.0), page),
+        ] {
+            assert_eq!(on_page(art, page, false), want, "{art:?}");
+            assert_eq!(on_page(art, page, true), art, "the art of an .ai keeps its box");
+        }
     }
 
     #[test]

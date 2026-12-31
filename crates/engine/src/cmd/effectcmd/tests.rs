@@ -6,6 +6,54 @@ use crate::{NodeId, Session};
 
 include!("../../tests/support/cmd/effectcmd/tests.rs");
 
+/// Discarding an expansion takes out the pattern of a placed file that joined, along with the warning about
+/// the blend in it, so that both come back when the art expands again. A pattern that stays keeps the warning.
+#[test]
+fn the_random_blend_warning_goes_with_the_resources_that_joined() {
+    use std::sync::Arc;
+
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, Effect, Node, PatternDef};
+
+    let square = |id: u64, x: f64, paint: Paint| {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 2.0, x + 2.0, 4.0)), Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let key = |id: u64, x: f64| {
+        let mut n = square(id, x, Paint::solid(Color::BLACK));
+        n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3, "random": true}), visible: true });
+        Arc::new(n)
+    };
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+    let mut blend = Node::new(NodeId(22), NodeKind::Blend { children: vec![key(20, 1.0), key(21, 9.0)], spec: Box::new(spec) });
+    // The adjustment keeps the blend live as it joins.
+    blend.appearance.effects.push(Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true });
+    let mut file = Document::new(100.0, 100.0);
+    file.patterns.push(PatternDef::new("Tile", vec![Arc::new(blend)]));
+    file.raise_next_id(23);
+
+    // Whether the pattern is in the document, and whether the warning is due.
+    let state = |d: &Document, raster: &super::RasterBudget| (d.pattern("Tile").is_some(), raster.random_blend_refused);
+    let join = |d: &mut Document, raster: &mut super::RasterBudget| {
+        let mut art = Node::group(NodeId(30), vec![Arc::new(square(31, 0.0, vectorcraft_doc::pattern::pattern_paint("Tile")))]);
+        assert!(super::join_file_resources(d, &mut file.clone(), &mut art, raster));
+    };
+    for rolls_back in [true, false] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut raster = super::RasterBudget::new();
+        let unexpanded = super::Unexpanded::of(&d, rolls_back, true, &raster);
+        join(&mut d, &mut raster);
+        assert_eq!(state(&d, &raster), (true, true), "joined, rolls back: {rolls_back}");
+        // An image made for the art lost a blend mode, which goes with the image.
+        raster.blends_lost = true;
+        unexpanded.restore(&mut d, &mut raster);
+        assert!(!raster.blends_lost, "rolls back: {rolls_back}");
+        assert_eq!(state(&d, &raster), (!rolls_back, !rolls_back), "discarded, rolls back: {rolls_back}");
+        join(&mut d, &mut raster);
+        assert_eq!(state(&d, &raster), (true, true), "joined again, rolls back: {rolls_back}");
+    }
+}
+
 /// Art of a placed file needs the file's images, patterns and material textures, on type paths as
 /// well, until the document holds them.
 #[test]
@@ -301,6 +349,320 @@ fn copies_past_the_objects_left_leave_the_object() {
         assert_eq!(budget.effects_left, usize::from(!second_expands), "{objects_left}");
         assert!(budget.objects_left < objects_left, "{objects_left}: the copies are counted");
         assert!(!budget.counting_objects);
+    }
+}
+
+#[test]
+fn a_random_blend_in_a_symbol_mask_counts_toward_the_object_limit() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Effect, Node, OpacityMask, swatches::walk_with_masks};
+
+    let (mut s, square) = session_with_rect();
+    s.execute("select.set", &json!({"ids": [square.0]})).unwrap();
+    let id = NodeId(s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Mask the symbol", |d, _| {
+        let keys = [0.0, 40.0].map(|x| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 20.0, 20.0));
+            let mut key = Node::path(d.alloc_id(), shape, Appearance::default_art());
+            key.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"random": true, "moveH": 10}), visible: true });
+            Arc::new(key)
+        });
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+        Arc::make_mut(&mut d.symbols[0].art).extras_mut().mask = Some(Box::new(OpacityMask::new(blend, false)));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
+    let d = s.doc().unwrap().doc.as_ref();
+
+    let expand = |objects_left, next_id| {
+        let mut d = d.clone();
+        d.raise_next_id(next_id);
+        let mut budget = super::RasterBudget { objects_left, ..super::RasterBudget::new() };
+        let mut out = vec![];
+        super::expand_node(&mut d, id, &[], &mut out, &mut budget);
+        (d, budget, out)
+    };
+    let (expanded, budget, out) = expand(1_000, 0);
+    assert_eq!(budget.effects_left, 0);
+    assert!(out.contains(&id));
+    let mut ids = HashSet::new();
+    walk_with_masks(&d.symbols[0].art, &mut |n| assert!(ids.insert(n.id)));
+    let mut grouped_mask = false;
+    walk_with_masks(expanded.node(id).unwrap(), &mut |n| {
+        assert!(ids.insert(n.id), "duplicate id {:?}", n.id);
+        grouped_mask |=
+            n.extras().mask.as_ref().is_some_and(|mask| matches!(&mask.art.kind, NodeKind::Group { children, .. } if children.len() == 3));
+    });
+    assert!(grouped_mask);
+
+    let spent = 1_000 - budget.objects_left;
+    assert!(spent > 0);
+    // One object too few, then no id left below the limit of 2^62.
+    for (objects_left, next_id) in [(spent - 1, 0), (1_000, 1 << 62)] {
+        let (short, budget, out) = expand(objects_left, next_id);
+        assert_eq!(short.layers, d.layers, "{objects_left} objects, next id {next_id}");
+        assert!(out.is_empty());
+        assert_eq!(budget.effects_left, 1);
+        assert!(budget.refused.contains(&id));
+    }
+}
+
+/// A square whose opacity mask, which does not move with it, blends two squares with random moves.
+fn square_masked_by_a_random_blend(d: &mut vectorcraft_doc::Document) -> vectorcraft_doc::Node {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Node, OpacityMask};
+
+    let square = |d: &mut vectorcraft_doc::Document, x: f64| {
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 100.0, x + 20.0, 120.0));
+        Node::path(d.alloc_id(), shape, Appearance::default_art())
+    };
+    let keys = [100.0, 140.0].map(|x| {
+        let mut key = square(d, x);
+        key.appearance.effects.push(effects::new_effect("distort.transform", &json!({"random": true, "moveH": 10})).unwrap());
+        Arc::new(key)
+    });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+    let mut n = square(d, 100.0);
+    let mut mask = OpacityMask::new(blend, false);
+    mask.linked = false;
+    n.extras_mut().mask = Some(Box::new(mask));
+    n
+}
+
+/// A document with one object, listed with it, that casts a shadow: a blend of two squares, or a symbol
+/// instance, type with an inline graphic or a placed document that shows a square masked by a random blend.
+/// The placed file is in the process's cache under `key`, so each test has a key of its own.
+fn document_with_shadowed_art(what: &str, key: &str) -> (vectorcraft_doc::Document, NodeId) {
+    use craft_geom::{Affine, Point, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::text::{InlineArt, TextRun};
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, ImageBlob, LinkInfo, Node, PlacedDocument, Symbol, TextObject};
+
+    let mut d = Document::new(400.0, 400.0);
+    let kind = if what == "blend" {
+        let keys = [100.0, 200.0].map(|x| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(x, 100.0, x + 20.0, 120.0));
+            Arc::new(Node::path(d.alloc_id(), shape, Appearance::default_art()))
+        });
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        NodeKind::Blend { children: keys.to_vec(), spec }
+    } else if what == "placed document" {
+        let mut file = Document::new(400.0, 400.0);
+        file.raise_next_id(1_000);
+        let square = square_masked_by_a_random_blend(&mut file);
+        let art = Node::group(file.alloc_id(), vec![Arc::new(square)]);
+        let p = PlacedDocument {
+            link: LinkInfo::new("expand-stored-art.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 400.0,
+            height: 400.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", b"expand-stored-art".to_vec());
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 400.0, 400.0)));
+        d.images.insert(p.key.clone(), blob);
+        NodeKind::PlacedDocument(Box::new(p))
+    } else {
+        let art = Arc::new(square_masked_by_a_random_blend(&mut d));
+        d.symbols.push(Symbol { name: "Box".into(), art, dynamic: false });
+        if what == "inline graphic" {
+            let mut text = TextObject::point(Point::new(100.0, 200.0), "A", Default::default());
+            text.runs.push(TextRun::inline(InlineArt::new("Box"), Default::default()));
+            NodeKind::Text(Box::new(text))
+        } else {
+            NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY }
+        }
+    };
+    let id = d.alloc_id();
+    let mut n = Node::new(id, kind);
+    for (effect, params) in [("distort.transform", json!({"moveH": 10})), ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 2}))] {
+        n.appearance.effects.push(effects::new_effect(effect, &params).unwrap());
+    }
+    let layer = d.default_layer().unwrap();
+    d.insert(Some(layer), 0, n).unwrap();
+    (d, id)
+}
+
+/// An object whose expanded art would have too many objects, or gets no ids, stays as it is, and the
+/// document does not keep the image made of its shadow. The raster budget gets back what the image took.
+/// The blend, whose steps have no ids of their own until it expands, is tried without ids only.
+#[test]
+fn an_object_left_whole_leaves_no_image_of_its_art() {
+    for what in ["blend", "symbol instance", "inline graphic", "placed document"] {
+        let (d, id) = document_with_shadowed_art(what, "engine-expand-object-left-whole");
+        let expand = |objects_left, next_id| {
+            let mut d = d.clone();
+            d.raise_next_id(next_id);
+            let mut budget = super::RasterBudget { objects_left, ..super::RasterBudget::new() };
+            let mut out = vec![];
+            super::expand_node(&mut d, id, &[], &mut out, &mut budget);
+            (d, budget, out)
+        };
+        let (expanded, budget, out) = expand(1_000, 0);
+        assert_eq!((budget.effects_left, budget.left), (0, 0), "{what}");
+        assert!(out.contains(&id), "{what}");
+        assert!(expanded.images.len() > d.images.len(), "{what}: the shadow becomes an image");
+        assert!(budget.images < super::MAX_RASTER_IMAGES, "{what}");
+
+        // No id left below the limit of 2^62, then one object too few.
+        let mut cases = vec![(1_000, 1 << 62)];
+        if what != "blend" {
+            let spent = 1_000 - budget.objects_left;
+            assert!(spent > 0, "{what}");
+            cases.push((spent - 1, 0));
+        }
+        for (objects_left, next_id) in cases {
+            let (whole, budget, out) = expand(objects_left, next_id);
+            let mut before = d.clone();
+            before.raise_next_id(whole.peek_next_id());
+            assert!(whole == before, "{what}: {objects_left} objects, next id {next_id}");
+            assert!(out.is_empty(), "{what}");
+            assert_eq!((budget.images, budget.pixels), (super::MAX_RASTER_IMAGES, super::MAX_RASTER_PIXELS), "{what}");
+            assert_eq!((budget.effects_left, budget.left), (1, 0), "{what}");
+            assert!(budget.refused.contains(&id), "{what}");
+        }
+    }
+}
+
+/// With enough ids left, only art with a blend can be refused: one in a symbol, also in a symbol that this
+/// one shows and in an opacity mask. With no ids left, any art can be.
+#[test]
+fn only_art_with_a_blend_can_be_refused_while_ids_are_left() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Node, OpacityMask, Symbol};
+
+    let square = |id| Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    let instance = |id, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+    let masked = |id, art| {
+        let mut n = square(id);
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+        n
+    };
+    let mut d = Document::new(100.0, 100.0);
+    d.raise_next_id(1_000);
+    let blended = square_masked_by_a_random_blend(&mut d);
+    let around = Node::group(NodeId(101), vec![Arc::new(square(102)), Arc::new(instance(103, "Blend"))]);
+    for (name, art) in [("Plain", square(100)), ("Blend", blended), ("Around", around)] {
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+    let refusable = |d: &Document| {
+        [
+            square(1),
+            instance(2, "Plain"),
+            instance(3, "Blend"),
+            instance(4, "Around"),
+            masked(5, instance(6, "Plain")),
+            masked(7, instance(8, "Around")),
+        ]
+        .map(|n| super::can_be_refused(d, &n))
+    };
+    assert_eq!(refusable(&d), [false, false, true, true, false, true]);
+    d.raise_next_id(1 << 62);
+    assert_eq!(refusable(&d), [true; 6]);
+}
+
+/// A group left whole is counted once for each reason, not once for each member that has it.
+#[test]
+fn a_group_left_whole_without_ids_counts_once_for_each_reason() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Node;
+
+    let (mut d, instance) = document_with_shadowed_art("symbol instance", "engine-expand-group-left-whole");
+    d.node_mut(instance).unwrap().appearance.effects.retain(|e| e.id == "distort.transform");
+    let shadowed = [200.0, 300.0].map(|x| {
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 100.0, x + 20.0, 120.0));
+        let mut n = Node::path(d.alloc_id(), shape, vectorcraft_doc::Appearance::default_art());
+        n.appearance.effects.push(effects::new_effect("stylize.dropShadow", &json!({"x": 5, "y": 5})).unwrap());
+        Arc::new(n)
+    });
+    let members = std::iter::once(Arc::new(d.node(instance).cloned().unwrap())).chain(shadowed).collect();
+    d.remove(instance).unwrap();
+    let group = Node::group(d.alloc_id(), members);
+    let id = group.id;
+    let layer = d.default_layer().unwrap();
+    d.insert(Some(layer), 0, group).unwrap();
+
+    let expand = |next_id| {
+        let mut d = d.clone();
+        d.raise_next_id(next_id);
+        let mut budget = super::RasterBudget { images: 0, ..super::RasterBudget::new() };
+        super::expand_node(&mut d, id, &[], &mut vec![], &mut budget);
+        (d.layers, (budget.left, budget.effects_left))
+    };
+    let (layers, left) = expand(0);
+    assert!(layers != d.layers, "the instance expands");
+    assert_eq!(left, (2, 0), "both shadows stay");
+    let (layers, left) = expand(1 << 62);
+    assert!(layers == d.layers);
+    assert_eq!(left, (1, 1));
+}
+
+/// Expand Appearance reports an instance that gets no ids for its art with the error for a geometry effect
+/// that could not be applied in full, or with that warning when another object expands.
+#[test]
+fn an_instance_without_ids_for_its_art_is_reported() {
+    let (mut s, square) = session_with_rect();
+    s.execute("select.set", &json!({"ids": [square.0]})).unwrap();
+    let id = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"ids": [id], "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
+    let other = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"ids": [other], "effect": "path.offsetPath", "params": {"offset": 5}, "item": null})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).raise_next_id(1 << 62);
+    let before = s.doc().unwrap().doc.clone();
+
+    let error = s.execute("effect.expandAppearance", &json!({"ids": [id]})).unwrap_err();
+    assert_eq!(error.to_string(), super::EFFECT_INCOMPLETE);
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    let result = s.execute("effect.expandAppearance", &json!({"ids": [id, other]})).unwrap();
+    assert_eq!(result["ids"], json!([other]));
+    assert_eq!(result["warning"], super::EFFECTS_LEFT);
+    assert_eq!(node(&s, NodeId(id)), *before.node(NodeId(id)).unwrap());
+    assert!(node(&s, NodeId(other)).appearance.effects.is_empty());
+}
+
+/// Expand Appearance of a symbol instance with a color adjustment expands the symbols nested in its art in
+/// the adjusted color. An instance of a symbol inside that symbol's own art stays an instance.
+#[test]
+fn a_color_adjustment_expands_nested_symbols_and_ends_at_a_cycle() {
+    use craft_geom::{Affine, Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Effect, Node, Symbol};
+
+    for (nested, left) in [("leaf", vec![]), ("top", vec!["top"])] {
+        let mut d = Document::new(100.0, 100.0);
+        let red = || Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let leaf = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red());
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), red());
+        let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: nested.into(), xf: Affine::IDENTITY });
+        let art = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(inner)]);
+        for (name, art) in [("leaf", leaf), ("top", art)] {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let id = d.alloc_id();
+        let mut instance = Node::new(id, NodeKind::SymbolInstance { symbol: "top".into(), xf: Affine::IDENTITY });
+        instance.appearance.effects = vec![Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true }];
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 0, instance).unwrap();
+
+        super::expand_node(&mut d, id, &[], &mut vec![], &mut super::RasterBudget::new());
+
+        let (mut fills, mut instances) = (vec![], vec![]);
+        d.node(id).unwrap().walk(&mut |n| match &n.kind {
+            NodeKind::Path { .. } => fills.push(n.appearance.fill_paint().color().unwrap().to_hex()),
+            NodeKind::SymbolInstance { symbol, .. } => instances.push(symbol.clone()),
+            _ => {}
+        });
+        assert_eq!(fills, vec!["#00ff00"; 2 - left.len()], "{nested}");
+        assert_eq!(instances, left, "{nested}");
     }
 }
 
@@ -880,6 +1242,45 @@ fn type_path_review_safe_mode_preflight_checks_frame_effects() {
     }
 }
 
+/// The check for plug-in effects looks into the symbol of an instance without effects in a group whose
+/// effects make art of it. A Transform effect of the group moves the instance and leaves its symbol linked.
+#[test]
+fn safe_mode_preflight_checks_the_symbols_that_a_groups_effects_reach() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Effect, Node, Symbol};
+
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let mut d = Document::new(100.0, 100.0);
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+    let mut art = Node::path(NodeId(101), square, Appearance::default_art());
+    art.appearance.effects.push(effect("plugin.test.nested", json!({})));
+    d.symbols.push(Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
+    let instance = Arc::new(Node::new(NodeId(102), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY }));
+    for (id, params, visible, reached) in [
+        ("adjust.hueSaturation", json!({"hue": 90}), true, true),
+        ("adjust.hueSaturation", json!({"hue": 90}), false, true),
+        ("path.offsetPath", json!({"offset": 5}), true, true),
+        // An Offset Path leaves the hidden members of its group as they are.
+        ("path.offsetPath", json!({"offset": 5}), false, false),
+        ("distort.transform", json!({"moveH": 5}), true, false),
+    ] {
+        let mut inner = Node::group(NodeId(103), vec![instance.clone()]);
+        inner.visible = visible;
+        let mut group = Node::group(NodeId(104), vec![Arc::new(inner)]);
+        group.appearance.effects.push(effect(id, params));
+        let holds = super::holds_plugin_effect(&d, &group, false, &mut Default::default(), &Default::default());
+        assert_eq!(holds, reached, "{id}, members visible: {visible}");
+    }
+
+    let hidden = Arc::new(Node { visible: false, ..(*instance).clone() });
+    let other =
+        Arc::new(Node::path(NodeId(105), craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 50.0, 100.0, 100.0)), Appearance::default_art()));
+    let blend = Node::new(NodeId(106), NodeKind::Blend { children: vec![hidden, other], spec: Box::default() });
+    let mut group = Node::group(NodeId(107), vec![Arc::new(blend)]);
+    group.appearance.effects.push(effect("path.offsetPath", json!({"offset": 5})));
+    assert!(super::holds_plugin_effect(&d, &group, false, &mut Default::default(), &Default::default()), "a hidden key of a visible blend");
+}
+
 /// The check for plug-in effects looks at the paths in a clipping path that expands, and not at a
 /// path that is one by itself, whose effects Expand Appearance keeps.
 #[test]
@@ -1000,6 +1401,12 @@ fn safe_mode_preflight_checks_live_sources_in_an_overlap_mask() {
     // The effect can also be on a clip group whose clipping path is the overlap.
     let art = Arc::new(Node::path(NodeId(108), shape(), Appearance::default_art()));
     let mut outer = Node::new(NodeId(106), NodeKind::Group { children: vec![Arc::new(overlap(&blend)), art], clip: true });
+    outer.appearance.effects.push(geometry.clone());
+    assert!(holds(&outer));
+    // That effect is baked into the art which the clip group clips as well.
+    let plain = Node::path(NodeId(101), shape(), Appearance::default_art());
+    let mut outer = Node::new(NodeId(106), NodeKind::Group { children: vec![Arc::new(overlap(&plain)), Arc::new(source.clone())], clip: true });
+    assert!(!holds(&outer));
     outer.appearance.effects.push(geometry.clone());
     assert!(holds(&outer));
 
@@ -1226,6 +1633,36 @@ fn type_path_review_expansion_budget_preserves_seeded_frame() {
     assert_eq!((raster.images, raster.pixels), (0, u64::MAX));
 }
 
+/// Expand Appearance of area type turns its Rasterize image with the Transform effect after it when the
+/// blurred frame has only a hidden fill, as it does without a frame.
+#[test]
+fn a_blurred_frame_that_draws_nothing_leaves_the_expanded_image_of_its_text_in_place() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let result = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 20, "area": {"width": 100, "height": 80}})).unwrap();
+    let id = NodeId(result["id"].as_u64().unwrap());
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let n = d.node_mut(id).unwrap();
+    n.appearance.effects =
+        vec![effect("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), effect("distort.transform", json!({"rotate": 30}))];
+    let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+    let mut frame = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    frame.fill_mut().unwrap().visible = false;
+    frame.effects.push(effect("blur.gaussian", json!({"radius": 2})));
+    t.type_path_paint = Some(Box::new(frame));
+    super::expand_node(&mut d, id, &[], &mut vec![], &mut super::RasterBudget::new());
+    let (mut texts, mut turned) = (0, 0);
+    d.walk(|n| match &n.kind {
+        NodeKind::Text(_) => texts += 1,
+        NodeKind::Image(im) => turned += usize::from(im.xf.as_coeffs()[1].abs() > 1e-3),
+        _ => {}
+    });
+    assert_eq!((texts, turned), (0, 1));
+}
+
 /// Expand Appearance of area type with a 3D effect, a Pathfinder effect and a frame that has an
 /// effect of its own makes the faces the canvas draws: those of the frame and the characters
 /// together, combined.
@@ -1363,6 +1800,37 @@ fn clipping_paint_over_budget_stays_live() {
     }
 }
 
+/// The image of a shadow in an envelope reaches past the object, and the envelope maps from the box it had.
+#[test]
+fn an_image_in_place_of_a_shadow_keeps_the_box_of_its_envelope() {
+    use std::sync::Arc;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, envelope_source};
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut shaded =
+        Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 50.0, 50.0)), Appearance::default_art());
+    shaded.appearance.effects.push(effects::new_effect("stylize.dropShadow", &json!({"x": 20, "y": 20})).unwrap());
+    let kind = NodeKind::Envelope {
+        content: vec![Arc::new(shaded)],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: EnvelopeOptions::NEW,
+        fidelity: 50.0,
+        editing: false,
+    };
+    let envelope = Node::new(d.alloc_id(), kind);
+    let made = super::expand_raster_pieces(&mut d, envelope, &[], &mut Default::default(), &mut super::RasterBudget::new());
+    let mut images = 0;
+    made.walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+    assert_eq!(images, 1, "the shadow is an image");
+    let NodeKind::Envelope { options, .. } = &made.kind else { panic!("the envelope stays") };
+    assert!(options.bounds_shift.iter().any(|side| *side < 0.0), "the image reaches past the object: {:?}", options.bounds_shift);
+    let after = envelope_source(&made).unwrap().bounds;
+    let moved = [after.x0 - 20.0, after.y0 - 20.0, after.x1 - 50.0, after.y1 - 50.0];
+    assert!(moved.iter().fold(0.0, |most: f64, side| most.max(side.abs())) < 1e-6, "{after:?}");
+}
+
 /// Each clipping path of nested clip groups that can't expand is left, and counted, once.
 #[test]
 fn nested_clipping_paint_over_budget_stays_live() {
@@ -1395,4 +1863,61 @@ fn nested_clipping_paint_over_budget_stays_live() {
     assert!(d.node(art_id).unwrap().appearance.effects.is_empty());
     assert!(out.contains(&art_id));
     assert!(d.images.is_empty());
+}
+
+#[test]
+fn transform_stack_order_rejects_unknown_values() {
+    let mut s = crate::Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+
+    // Unknown or wrongly-cased values are rejected on effect.apply.
+    assert!(s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"copies": 2, "stackOrder": "Above"}})).is_err());
+    assert!(s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"copies": 2, "stackOrder": "sideways"}})).is_err());
+    assert!(s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"copies": 2, "stackOrder": null}})).is_err());
+
+    // Omitted stackOrder succeeds (defaults to below).
+    let applied = s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"copies": 2}})).unwrap();
+    let index = applied["index"].as_u64().unwrap();
+
+    // Valid values succeed and invalid values are rejected on effect.setParams.
+    assert!(s.execute("effect.setParams", &json!({"index": index, "params": {"stackOrder": "Above"}})).is_err());
+    assert!(s.execute("effect.setParams", &json!({"index": index, "params": {"stackOrder": "other"}})).is_err());
+    assert!(s.execute("effect.setParams", &json!({"index": index, "params": {"stackOrder": "above"}})).is_ok());
+    assert!(s.execute("effect.setParams", &json!({"index": index, "params": {"stackOrder": "below"}})).is_ok());
+}
+
+#[test]
+fn transform_apply_without_stack_order_leaves_brushed_strokes_unsplit() {
+    let setup = || {
+        let mut s = crate::Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        let nid = NodeId(id);
+        let stroke_idx = s
+            .edit("Brushed stroke only", |d, _| {
+                let n = d.node_mut(nid).unwrap();
+                n.appearance.items.retain(|i| !i.is_fill());
+                n.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+                Ok(n.appearance.items.iter().position(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(_))).unwrap())
+            })
+            .unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        (s, nid, stroke_idx)
+    };
+
+    // Object-level effect.apply without stackOrder.
+    let (mut s, nid, _) = setup();
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"copies": 2, "moveH": 10}})).unwrap();
+    let n = s.doc().unwrap().doc.node(nid).unwrap();
+    assert!(n.appearance.effects[0].params.get("stackOrder").is_none(), "object effect should omit stackOrder");
+    assert!(!effects::has_transform_art(n), "brushed object without stackOrder stays unsplit");
+
+    // Stroke row effect.apply without stackOrder.
+    let (mut s, nid, stroke_idx) = setup();
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "item": stroke_idx, "params": {"copies": 2, "moveH": 10}})).unwrap();
+    let n = s.doc().unwrap().doc.node(nid).unwrap();
+    assert!(n.appearance.items[stroke_idx].effects()[0].params.get("stackOrder").is_none(), "stroke row effect should omit stackOrder");
+    assert!(!effects::has_transform_art(n), "brushed stroke row without stackOrder stays unsplit");
 }

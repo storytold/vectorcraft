@@ -9,7 +9,7 @@ const NONE: Mods = Mods { alt: false, shift: false, cmd: false, ctrl: false, spa
 /// Four shapes that meet at (300, 300), above, right, left and below. The one above has a smooth anchor there, and
 /// its two curves there are shared with the ones to the right and to the left. Those have corners there and share
 /// their other curves with the one below.
-fn quarters() -> (Session, [NodeId; 4]) {
+pub(super) fn quarters() -> (Session, [NodeId; 4]) {
     let mut s = session();
     let shapes = [
         json!([
@@ -261,10 +261,11 @@ fn a_symmetric_edit_mirrors_a_handle_that_met_a_moved_one() {
     assert_eq!(undo_len(&s), undo + 1);
 }
 
-/// Where both handles of an anchor ended at one point, a follower takes the end of the dragged one, not of its mirror.
+/// Where both handles of an anchor ended at one point, a follower takes the end of the one on the curve that both
+/// shapes have, also when that is the mirror of the dragged one.
 #[test]
-fn a_follower_takes_the_dragged_handle_before_its_mirror() {
-    for (which, x) in [("in", 360), ("out", 330)] {
+fn a_follower_takes_the_handle_of_the_curve_it_shares() {
+    for (which, x, followed_to) in [("in", 360, (240.0, 240.0)), ("out", 330, (330.0, 360.0))] {
         let mut s = session();
         let [dragged, follower] = [[360, 300], [300, 240]].map(|incoming| {
             let first = json!({"x": 300, "y": 300, "in": incoming, "out": [360, 300], "smooth": false});
@@ -273,7 +274,8 @@ fn a_follower_takes_the_dragged_handle_before_its_mirror() {
         let follow = json!([{"id": follower, "anchors": [[0, 0]]}]);
         run(&mut s, "path.setHandle", json!({"id": dragged, "anchor": 0, "which": which, "x": x, "y": 360, "symmetric": true, "follow": follow}));
         let followed = anchor(&s, follower, 0);
-        assert_eq!((followed.h_in, followed.h_out), (Point::new(300.0, 240.0), Point::new(f64::from(x), 360.0)), "{which}");
+        assert_eq!((followed.h_in, followed.h_out), (Point::new(300.0, 240.0), Point::from(followed_to)), "{which}");
+        assert_eq!(followed.h_out, anchor(&s, dragged, 0).h_out, "{which}: the curve is still one");
     }
 }
 
@@ -501,11 +503,147 @@ fn left_moved(s: &Session, ids: [NodeId; 3], (x, y): (f64, f64)) {
     assert_eq!(stayed(s, &map().0, &ids), [vec![], vec![1, 2], vec![2, 3, 4]]);
 }
 
-/// A drag of a shape's fill takes the points of its neighbors along in one undo step. The neighbors stay out of the
-/// selection, and Transform Again moves the shape with them again.
+/// [`map`] with the shape on the left selected whole.
+fn left_selected() -> (Session, [NodeId; 3]) {
+    let (mut s, ids) = map();
+    run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+    (s, ids)
+}
+
+/// What is selected: the objects, and how many anchors and segments of each path.
+fn selected(s: &Session) -> (Vec<NodeId>, Vec<usize>) {
+    let sel = &s.doc().unwrap().selection;
+    (sel.objects.clone(), sel.anchors.values().map(|set| set.len()).chain(sel.segments.values().map(|set| set.len())).collect())
+}
+
+/// With nothing selected, a drag that starts on a fill selects and moves nothing, with any modifier.
+#[test]
+fn a_fill_drag_with_nothing_selected_does_nothing() {
+    for mods in [NONE, ALT, CMD, Mods { shift: true, ..NONE }] {
+        let (mut s, _) = map();
+        let (before, undo) = (document(&s), undo_len(&s));
+        pointer(&mut s, PointerKind::Down, (150.0, 150.0), mods);
+        pointer(&mut s, PointerKind::Drag, (170.0, 160.0), mods);
+        pointer(&mut s, PointerKind::Up, (170.0, 160.0), mods);
+        assert_eq!((document(&s), undo_len(&s)), (before, undo), "{mods:?}");
+        assert!(s.doc().unwrap().selection.is_empty(), "{mods:?}");
+    }
+}
+
+/// A drag moves the selected edge or anchor in every shape that has it, from the fill of a shape that has none of
+/// it, from that of a selected one and from the fill of a shape with nothing beside it.
+#[test]
+fn a_fill_drag_moves_the_selected_edge_or_anchor() {
+    for from in [(150.0, 150.0), (250.0, 260.0), (550.0, 450.0)] {
+        for (at, moved) in [((200.0, 150.0), [vec![1, 2], vec![0, 3], vec![1]]), ((200.0, 200.0), [vec![2], vec![3], vec![1]])] {
+            let (mut s, ids) = map();
+            shape(&mut s, json!([{"x": 500, "y": 400}, {"x": 600, "y": 400}, {"x": 600, "y": 500}, {"x": 500, "y": 500}]));
+            ready(&mut s);
+            click(&mut s, at, NONE);
+            let undo = undo_len(&s);
+            drag(&mut s, from, (from.0 + 20.0, from.1 + 10.0));
+            let start = map().0;
+            for (id, moved) in ids.into_iter().zip(&moved) {
+                for &i in moved {
+                    let was = anchor(&start, id, i).p;
+                    near(anchor(&s, id, i).p, (was.x + 20.0, was.y + 10.0));
+                }
+            }
+            let still: Vec<usize> = stayed(&s, &start, &ids).iter().map(Vec::len).collect();
+            assert_eq!(still, [4 - moved[0].len(), 4 - moved[1].len(), 5 - moved[2].len()], "{at:?} from {from:?}");
+            assert_eq!(undo_len(&s), undo + 1, "one undo step");
+        }
+    }
+}
+
+/// A click on a fill deselects without an edit, as one on the empty canvas does. With Shift it keeps the selection.
+#[test]
+fn a_click_on_a_fill_deselects_and_a_shift_click_keeps_the_selection() {
+    let (mut s, _) = map();
+    click(&mut s, (200.0, 150.0), NONE);
+    let (before, undo, picked) = (document(&s), undo_len(&s), selected(&s));
+    click(&mut s, (150.0, 150.0), Mods { shift: true, ..NONE });
+    assert_eq!((document(&s), undo_len(&s), selected(&s)), (before.clone(), undo, picked));
+    click(&mut s, (150.0, 150.0), NONE);
+    assert_eq!((document(&s), undo_len(&s), selected(&s)), (before, undo, (vec![], vec![])));
+}
+
+#[test]
+fn a_fill_click_releases_a_ruler_guide_but_a_drag_or_cancel_keeps_it() {
+    let (mut s, _) = map();
+    let index = run(&mut s, "guide.add", json!({"vertical": true, "pos": 400}))["index"].clone();
+    run(&mut s, "guide.select", json!({"indexes": [index]}));
+    let guides = |s: &Session| s.doc().unwrap().selection.guides.clone();
+    let picked = guides(&s);
+    assert_eq!(picked.len(), 1);
+    let (start, end) = ((150.0, 150.0), (170.0, 160.0));
+    let before = (document(&s), undo_len(&s));
+    for cancel in [true, false] {
+        pointer(&mut s, PointerKind::Down, start, NONE);
+        assert_eq!(guides(&s), picked);
+        pointer(&mut s, PointerKind::Drag, end, NONE);
+        assert_eq!(guides(&s), picked);
+        if cancel {
+            s.tool_key(ToolKey::Escape, NONE, view()).unwrap();
+        }
+        pointer(&mut s, PointerKind::Up, end, NONE);
+        assert_eq!(guides(&s), picked);
+    }
+    assert_eq!((document(&s), undo_len(&s)), before);
+    pointer(&mut s, PointerKind::Down, start, NONE);
+    assert_eq!(guides(&s), picked);
+    pointer(&mut s, PointerKind::Up, start, NONE);
+    assert!(guides(&s).is_empty());
+}
+
+/// Alt held from the press or later in a drag from a fill makes no copy of the shape or of the selected edge.
+#[test]
+fn alt_during_a_fill_drag_makes_no_copy() {
+    for (whole, press) in [(true, NONE), (false, NONE), (true, ALT), (false, ALT)] {
+        let (mut s, ids) = left_selected();
+        if !whole {
+            run(&mut s, "select.none", json!({}));
+            click(&mut s, (200.0, 150.0), NONE);
+        }
+        // An Alt-click there edits nothing and keeps the selection.
+        let (before, picked) = (document(&s), selected(&s));
+        click(&mut s, (150.0, 150.0), ALT);
+        assert_eq!((document(&s), selected(&s)), (before, picked));
+        pointer(&mut s, PointerKind::Down, (150.0, 150.0), press);
+        pointer(&mut s, PointerKind::Drag, (160.0, 155.0), ALT);
+        pointer(&mut s, PointerKind::Drag, (170.0, 160.0), ALT);
+        pointer(&mut s, PointerKind::Up, (170.0, 160.0), ALT);
+        let mut paths = 0;
+        s.doc().unwrap().doc.walk(|n| paths += usize::from(n.path_data().is_some()));
+        assert_eq!(paths, 3, "whole: {whole}, {press:?}");
+        near(anchor(&s, ids[0], 1).p, (220.0, 110.0));
+        near(anchor(&s, ids[1], 0).p, (220.0, 110.0));
+    }
+}
+
+#[test]
+fn alt_from_a_hidden_fill_moves_the_selection() {
+    for mods in [NONE, ALT] {
+        let (mut s, ids) = map();
+        let mask = shape(&mut s, json!([{"x": 90, "y": 90}, {"x": 130, "y": 90}, {"x": 130, "y": 210}, {"x": 90, "y": 210}]));
+        run(&mut s, "select.set", json!({"ids": [ids[0], mask]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        ready(&mut s);
+        run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+        let undo = undo_len(&s);
+        pointer(&mut s, PointerKind::Down, (150.0, 150.0), mods);
+        pointer(&mut s, PointerKind::Drag, (170.0, 160.0), mods);
+        pointer(&mut s, PointerKind::Up, (170.0, 160.0), mods);
+        near(anchor(&s, ids[0], 1).p, (220.0, 110.0));
+        assert_eq!(undo_len(&s), undo + 1);
+    }
+}
+
+/// A drag from a fill takes the points of a selected shape's neighbors along in one undo step. The neighbors stay out
+/// of the selection, and Transform Again moves the shape with them again.
 #[test]
 fn a_fill_drag_takes_the_neighbors_points_along() {
-    let (mut s, ids) = map();
+    let (mut s, ids) = left_selected();
     let before = document(&s);
     let undo = undo_len(&s);
     drag(&mut s, (150.0, 150.0), (170.0, 160.0));
@@ -545,23 +683,23 @@ fn other_tools_move_a_shape_alone() {
 
 /// Alt copies the shape without its neighbors, also when it goes down or up during the drag.
 #[test]
-fn an_alt_drag_of_a_fill_copies_the_shape_alone() {
-    let (mut s, ids) = map();
-    pointer(&mut s, PointerKind::Down, (150.0, 150.0), NONE);
-    pointer(&mut s, PointerKind::Drag, (160.0, 155.0), NONE);
+fn an_alt_drag_of_a_selected_shape_by_its_edge_copies_it_alone() {
+    let (mut s, ids) = left_selected();
+    pointer(&mut s, PointerKind::Down, (100.0, 150.0), NONE);
+    pointer(&mut s, PointerKind::Drag, (110.0, 155.0), NONE);
     left_moved(&s, ids, (10.0, 5.0));
-    pointer(&mut s, PointerKind::Drag, (170.0, 160.0), ALT);
-    pointer(&mut s, PointerKind::Up, (170.0, 160.0), ALT);
+    pointer(&mut s, PointerKind::Drag, (120.0, 160.0), ALT);
+    pointer(&mut s, PointerKind::Up, (120.0, 160.0), ALT);
     assert_eq!(stayed(&s, &map().0, &ids), [vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
     let copies = s.doc().unwrap().selection.objects.clone();
     assert_eq!(copies.len(), 1);
     near(anchor(&s, copies[0], 0).p, (120.0, 110.0));
 
-    let (mut s, ids) = map();
-    pointer(&mut s, PointerKind::Down, (150.0, 150.0), NONE);
-    pointer(&mut s, PointerKind::Drag, (160.0, 155.0), ALT);
-    pointer(&mut s, PointerKind::Drag, (170.0, 160.0), NONE);
-    pointer(&mut s, PointerKind::Up, (170.0, 160.0), NONE);
+    let (mut s, ids) = left_selected();
+    pointer(&mut s, PointerKind::Down, (100.0, 150.0), NONE);
+    pointer(&mut s, PointerKind::Drag, (110.0, 155.0), ALT);
+    pointer(&mut s, PointerKind::Drag, (120.0, 160.0), NONE);
+    pointer(&mut s, PointerKind::Up, (120.0, 160.0), NONE);
     left_moved(&s, ids, (20.0, 10.0));
 }
 
@@ -569,7 +707,7 @@ fn an_alt_drag_of_a_fill_copies_the_shape_alone() {
 #[test]
 fn shift_and_escape_work_on_a_fill_drag_with_neighbors() {
     let shift = Mods { shift: true, ..NONE };
-    let (mut s, ids) = map();
+    let (mut s, ids) = left_selected();
     let (before, undo) = (document(&s), undo_len(&s));
     pointer(&mut s, PointerKind::Down, (150.0, 150.0), NONE);
     // 25 pt away, less than half of 45 degrees off the axis.
@@ -600,11 +738,12 @@ fn locked_and_hidden_neighbors_stay_when_a_shape_moves() {
     run(&mut s, "layer.setProps", json!({"id": ids[1], "locked": true}));
     run(&mut s, "layer.setProps", json!({"id": ids[2], "visible": false}));
     ready(&mut s);
+    run(&mut s, "select.set", json!({"ids": [ids[0]]}));
     drag(&mut s, (150.0, 150.0), (170.0, 160.0));
     near(anchor(&s, ids[0], 0).p, (120.0, 110.0));
     assert_eq!(stayed(&s, &map().0, &ids[1..]), [vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
 
-    let (mut s, ids) = map();
+    let (mut s, ids) = left_selected();
     pointer(&mut s, PointerKind::Down, (150.0, 150.0), NONE);
     pointer(&mut s, PointerKind::Drag, (160.0, 155.0), NONE);
     left_moved(&s, ids, (10.0, 5.0));
@@ -619,6 +758,7 @@ fn locked_and_hidden_neighbors_stay_when_a_shape_moves() {
 fn edges_and_curves_beside_a_moved_shape_stay_on_it() {
     for (n, from) in [(0, (150.0, 250.0)), (1, (250.0, 200.0))] {
         let (mut s, ids) = tall_and_small();
+        run(&mut s, "select.set", json!({"ids": [ids[n]]}));
         drag(&mut s, from, (from.0 + 20.0, from.1));
         for (id, i, y) in [(ids[0], 1, 100.0), (ids[0], 2, 400.0), (ids[1], 0, 150.0), (ids[1], 3, 250.0)] {
             near(anchor(&s, id, i).p, (220.0, y));
@@ -629,6 +769,7 @@ fn edges_and_curves_beside_a_moved_shape_stay_on_it() {
     let mut s = session();
     let ids = curved_edge(&mut s);
     ready(&mut s);
+    run(&mut s, "select.set", json!({"ids": [ids[0]]}));
     drag(&mut s, (150.0, 150.0), (170.0, 160.0));
     near(anchor(&s, ids[1], 0).h_in, (260.0, 140.0));
     near(anchor(&s, ids[1], 1).p, (300.0, 100.0));
@@ -671,6 +812,7 @@ fn a_neighbor_hidden_by_a_mask_stays() {
     run(&mut s, "select.set", json!({"ids": [ids[1], mask]}));
     run(&mut s, "object.clippingMask.make", json!({}));
     ready(&mut s);
+    run(&mut s, "select.set", json!({"ids": [ids[0]]}));
     drag(&mut s, (150.0, 150.0), (160.0, 155.0));
     near(anchor(&s, ids[0], 1).p, (210.0, 105.0));
     near(anchor(&s, ids[2], 1).p, (210.0, 205.0));
@@ -713,6 +855,7 @@ fn a_hidden_end_of_an_edge_shown_in_part_stays() {
         run(&mut s, "select.set", json!({"ids": [ids[1], mask]}));
         run(&mut s, "object.clippingMask.make", json!({}));
         ready(&mut s);
+        run(&mut s, "select.set", json!({"ids": [ids[0]]}));
         drag(&mut s, (150.0, 150.0), (160.0, 155.0));
         near(anchor(&s, ids[0], 1).p, (210.0, 105.0));
         let still: Vec<usize> = (0..4).filter(|i| !moved.contains(i)).collect();
@@ -807,7 +950,7 @@ fn a_neighbor_moved_past_the_canvas_limit_rolls_back_both_paths() {
     assert_eq!(s.doc().unwrap().selection, selection);
 }
 
-/// `select: false` moves the anchors of a path outside the selection, and joins those of a path with picked anchors.
+/// `select: false` moves the anchors of a path outside the selection, also those of a path with picked anchors.
 #[test]
 fn a_listed_path_can_move_without_joining_the_selection() {
     let (mut s, ids) = map();
@@ -815,7 +958,7 @@ fn a_listed_path_can_move_without_joining_the_selection() {
     let with = json!([{"id": ids[1], "anchors": [[0, 2]], "select": false}, {"id": ids[2], "anchors": [[0, 3]], "select": false}]);
     run(&mut s, "path.moveAnchors", json!({"dx": 5, "dy": 0, "with": with}));
     assert_eq!(stayed(&s, &map().0, &ids), [vec![1, 2, 3], vec![0, 3], vec![0, 1, 2, 4]]);
-    assert_eq!(picked(&s, &ids), [vec![(0, 0)], vec![(0, 1), (0, 2)], vec![]]);
+    assert_eq!(picked(&s, &ids), [vec![(0, 0)], vec![(0, 1)], vec![]]);
     let error = s.execute("path.moveAnchors", &json!({"dx": 5, "dy": 0, "with": [{"id": ids[2], "anchors": [[0, 3]], "select": 1}]})).unwrap_err();
     assert!(error.to_string().contains("`select` must be true or false"), "{error}");
 }

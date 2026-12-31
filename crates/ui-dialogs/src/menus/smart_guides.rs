@@ -85,9 +85,13 @@ impl StepOption {
     }
 }
 
+/// Angle Tick Step, which the settings of the Rotate and Selection tools also show.
+pub const ANGLE_TICK_STEP: StepOption =
+    StepOption { id: TICK_STEP, key: "rotationTickStep", label: "Angle Tick Step", other: "Other Angle Tick Step…", step: Prefs::tick_step };
+
 /// The steps: the ticks', which belongs under Angle Ticks While Rotating, and Shift's.
 pub static STEPS: [StepOption; 2] = [
-    StepOption { id: TICK_STEP, key: "rotationTickStep", label: "Angle Tick Step", other: "Other Angle Tick Step…", step: Prefs::tick_step },
+    ANGLE_TICK_STEP,
     StepOption {
         id: SHIFT_STEP,
         key: "rotationShiftStep",
@@ -97,8 +101,9 @@ pub static STEPS: [StepOption; 2] = [
     },
 ];
 
-/// The ready steps of both submenus: the label and the degrees.
-pub const STEP_CHOICES: [(&str, u32); 6] = [("5°", 5), ("10°", 10), ("15°", 15), ("30°", 30), ("45°", 45), ("90°", 90)];
+/// The ready steps of both submenus and of the settings of the Rotate and Selection tools: the label and the degrees.
+pub const STEP_CHOICES: [(&str, u32); 10] =
+    [("1°", 1), ("2°", 2), ("3°", 3), ("5°", 5), ("10°", 10), ("15°", 15), ("20°", 20), ("30°", 30), ("45°", 45), ("90°", 90)];
 
 /// The step command `id` sets.
 pub fn step(id: &str) -> Option<&'static StepOption> {
@@ -134,6 +139,13 @@ const fn with_guides(id: &'static str, key: &'static str, label: &'static str, g
 pub const ANGLE_TICKS: GuideOption =
     with_guides("view.smartGuides.rotationAngleTicks", "rotationAngleTicks", "Angle Ticks While Rotating", Group::Angles, |p| p.rotation_angle_ticks);
 
+/// Ctrl Locks the Rotation Line to an Axis: hold Ctrl while rotating to snap the pointer line to
+/// the nearest horizontal or vertical axis.
+pub const CTRL_AXIS_LOCK: GuideOption =
+    with_guides("view.smartGuides.rotationCtrlAxisLock", "rotationCtrlAxisLock", "Ctrl Locks the Rotation Line to an Axis", Group::Angles, |p| {
+        p.rotation_ctrl_axis_lock
+    });
+
 /// Level Guides While Rotating, which the Rotate tool's Control bar also shows.
 pub const LEVEL_GUIDES: GuideOption =
     with_guides("view.smartGuides.rotationLevelGuides", "rotationLevelGuides", "Level Guides While Rotating", Group::Angles, |p| {
@@ -141,7 +153,7 @@ pub const LEVEL_GUIDES: GuideOption =
     });
 
 /// The options, in the order their menus show them.
-pub static OPTIONS: [GuideOption; 16] = [
+pub static OPTIONS: [GuideOption; 17] = [
     always("view.allowSnapping", "allowSnapping", "Allow Snapping", Group::Allow, |p| p.allow_snapping),
     always("view.snapActiveArtboardOnly", "snapActiveArtboardOnly", "Snap Only to the Active Artboard", Group::Scope, |p| {
         p.snap_active_artboard_only
@@ -160,6 +172,7 @@ pub static OPTIONS: [GuideOption; 16] = [
     always("view.smartGuides.measurementLabels", "measurementLabels", "Measurement Labels", Group::Labels, |p| p.measurement_labels),
     always("view.smartGuides.transformTools", "transformToolsGuides", "Transform Tools", Group::Labels, |p| p.transform_tools_guides),
     ANGLE_TICKS,
+    CTRL_AXIS_LOCK,
     LEVEL_GUIDES,
     with_guides("view.smartGuides.typePathAngleTicks", "typePathAngleTicks", "Angle Ticks for Type on a Path", Group::Angles, |p| {
         p.type_path_angle_ticks

@@ -748,33 +748,37 @@ impl Writer<'_> {
     /// included ([`StrokeLayer::bounds_on`]). A freeform gradient that can be written as a mesh keeps
     /// its points ([`Self::freeform_kept`]), and a gradient along or across a stroke stays for
     /// [`Self::stroke_gradient_art`]. On a brushed stroke, and where [`Self::flat_gradients`] is on,
-    /// both are their average color.
+    /// both are their average color. In the art of an overprinting brush stroke they overprint
+    /// ([`Self::with_brush_mark`]).
     pub(super) fn items(&mut self, n: &vectorcraft_doc::Node, bp: &BezPath) -> Vec<AppearanceItem> {
         let bounds = bp.bounding_box();
         super::visible_items(n)
             .into_iter()
-            .map(|i| match i {
-                AppearanceItem::Fill(f) => {
-                    let paint = self.freeform_kept(&f.paint, f.overprint, bounds).unwrap_or_else(|| self.placed(&f.paint, bounds));
-                    AppearanceItem::Fill(FillLayer { paint, ..f.clone() })
-                }
-                AppearanceItem::Stroke(s) => {
-                    let paint = match s.path_gradient() {
-                        Some(_) if s.brush.is_none() && !self.flat_gradients => s.paint.clone(),
-                        Some(g) => {
-                            self.warn(GRADIENTS);
-                            Paint::solid(average(&g.gradient))
-                        }
-                        None => {
-                            let spread = matches!(&s.paint, Paint::Gradient(g) if g.gradient.is_spread());
-                            let reach = if spread { s.bounds_on(bp, bounds) } else { bounds };
-                            let on = s.paint_bounds(bounds);
-                            let kept = if s.brush.is_none() { self.freeform_kept(&s.paint, s.overprint, on) } else { None };
-                            kept.unwrap_or_else(|| self.placed_over(&s.paint, on, reach))
-                        }
-                    };
-                    AppearanceItem::Stroke(StrokeLayer { paint, ..s.clone() })
-                }
+            .map(|i| {
+                let item = match i {
+                    AppearanceItem::Fill(f) => {
+                        let paint = self.freeform_kept(&f.paint, f.overprint, bounds).unwrap_or_else(|| self.placed(&f.paint, bounds));
+                        AppearanceItem::Fill(FillLayer { paint, ..f.clone() })
+                    }
+                    AppearanceItem::Stroke(s) => {
+                        let paint = match s.path_gradient() {
+                            Some(_) if s.brush.is_none() && !self.flat_gradients => s.paint.clone(),
+                            Some(g) => {
+                                self.warn(GRADIENTS);
+                                Paint::solid(average(&g.gradient))
+                            }
+                            None => {
+                                let spread = matches!(&s.paint, Paint::Gradient(g) if g.gradient.is_spread());
+                                let reach = if spread { s.bounds_on(bp, bounds) } else { bounds };
+                                let on = s.paint_bounds(bounds);
+                                let kept = if s.brush.is_none() { self.freeform_kept(&s.paint, s.overprint, on) } else { None };
+                                kept.unwrap_or_else(|| self.placed_over(&s.paint, on, reach))
+                            }
+                        };
+                        AppearanceItem::Stroke(StrokeLayer { paint, ..s.clone() })
+                    }
+                };
+                self.with_brush_mark(item)
             })
             .collect()
     }
@@ -1169,11 +1173,11 @@ impl Writer<'_> {
         let page_doc = std::mem::replace(&mut self.doc, doc);
         // A tile is read back on its own, not inside the object that uses it. The reader may put its
         // art in a clipping group.
-        let depth = std::mem::replace(&mut self.depth, 1);
+        let (depth, marks) = (std::mem::replace(&mut self.depth, 1), std::mem::take(&mut self.brush_marks));
         for a in folded.as_ref().unwrap_or(&def.art) {
             self.node(a);
         }
-        self.depth = depth;
+        (self.depth, self.brush_marks) = (depth, marks);
         self.doc = page_doc;
         self.flat_gradients = flat;
         (self.in_look, self.copied) = used_in;

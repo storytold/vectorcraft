@@ -95,9 +95,11 @@ fn tools_open_their_options() {
     assert!(open_options(&mut app, "pieGraph").is_err());
     app.run("graph.create", json!({"type": "column", "x": 0, "y": 0, "width": 200, "height": 150})).unwrap();
     assert_eq!(kind(&mut app, "pieGraph"), "graphType");
-    // Nothing selected: the transform and selection tools refuse, as their menu items are disabled.
+    // Nothing selected: the transform and selection tools refuse, as their menu items are disabled. Rotate opens for the
+    // preferences it holds.
     app.run("select.set", json!({"ids": []})).unwrap();
-    for tool in ["rotate", "scale", "reflect", "shear", "selection", "directSelection", "groupSelection", "sharedPoints"] {
+    assert_eq!(kind(&mut app, "rotate"), "rotate");
+    for tool in ["scale", "reflect", "shear", "selection", "directSelection", "groupSelection", "sharedPoints"] {
         assert_eq!(open_options(&mut app, tool), Err("nothing selected".into()), "{tool}");
     }
     assert!(open_options(&mut app, "lasso").is_err(), "a tool without options");
@@ -235,7 +237,7 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
         let tools = cells(&app, &two).into_iter().reduce(egui::Rect::union).expect("the rail shows tools");
         // Whole-point chip widths can leave a gap of up to one point per chip at the end of the row.
         let slack = 3.0;
-        for (what, first, last) in [("the pair", "Fill and Stroke", "Fill and Stroke"), ("the chips", "Color (, or Shift+,)", "None (/)")] {
+        for (what, first, last) in [("the pair", "Fill and Stroke", "Fill and Stroke"), ("the chips", "Color", "None")] {
             let (first, last) = (named_rect(&two, first), named_rect(&two, last));
             assert!(
                 (first.left() - tools.left()).abs() < 0.5 && last.right() <= tools.right() + 0.5 && last.right() > tools.right() - slack,
@@ -289,11 +291,11 @@ fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
                 "{case}: {label} does not grow with the wells ({grown}x): {narrow:?} to {wide:?}"
             );
         }
-        let modes = named_rect(&two, "Draw Normal (Shift+D)");
-        let chips = named_rect(&two, "None (/)");
+        let modes = named_rect(&two, "Draw Normal");
+        let chips = named_rect(&two, "None");
         assert!(pair.bottom() <= chips.top() && chips.bottom() <= modes.top(), "{case}: the pair, the chips and the modes are apart");
         // The rail counts the grown pair in its height, so the last row of its footer shows whole.
-        let (screen, edit) = (named_rect(&two, "Change Screen Mode (F)"), named_rect(&two, "Edit Toolbar"));
+        let (screen, edit) = (named_rect(&two, "Screen Mode"), named_rect(&two, "Edit Toolbar"));
         assert!(shown(&screen) && shown(&edit), "{case}: {screen:?} and {edit:?} are shown whole");
         assert!((edit.height() - screen.height()).abs() < 0.5 && screen.bottom() <= edit.top(), "{case}: {edit:?} shows whole under {screen:?}");
         assert!(app.session.fill_active, "{case}: Fill starts in front");
@@ -846,13 +848,6 @@ fn review_8758_unchanged_content(app: &VectorcraftApp) -> Value {
 
 /// Paint the native tooltip over whole app frames, keeping the same window and dock measurements.
 fn review_8758_hovered_texts(app: &mut VectorcraftApp, ctx: &egui::Context, t0: f64, at: Pos2) -> Vec<String> {
-    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
-        match shape {
-            egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
-            _ => {}
-        }
-    }
     let mut shown = vec![];
     for i in 0..20 {
         let events = match i {
@@ -870,7 +865,7 @@ fn review_8758_hovered_texts(app: &mut VectorcraftApp, ctx: &egui::Context, t0: 
                 ..Default::default()
             },
         );
-        out.shapes.iter().for_each(|shape| texts(&shape.shape, &mut shown));
+        shown.extend(crate::testing::labels::text_shapes(&out).into_iter().map(|(text, _)| text.galley.text().to_string()));
     }
     shown
 }
@@ -932,8 +927,9 @@ fn review_8758_layout(double: bool) {
     assert!(panel.contains_rect(search) && panel.contains_rect(edit), "both controls fit the actual Tools panel");
     assert!(search.bottom() <= 1400.0 && edit.bottom() <= 1400.0, "both controls fit the window");
     assert!(search.right() <= edit.left() && (search.center().y - edit.center().y).abs() < 0.01, "Search left of Edit on one row");
-    let chord = crate::menus::shortcut_of(&app, "help.commandPalette").expect("the native Search command has its current shortcut");
-    let expected = craft::ui::contract::tooltip::with_chord("Search commands, tools, panels and effects", &chord, crate::keymap::platform());
+    let chords = crate::menus::all_shortcuts_of(&app, "help.commandPalette");
+    assert!(!chords.is_empty(), "the native Search command has its current shortcut");
+    let expected = crate::keymap::with_keys("Search commands, tools, panels and effects", &chords);
     let tips = review_8758_hovered_texts(&mut app, &ctx, 4.0, search.center());
     assert!(tips.iter().any(|tip| tip == &expected), "the native Search tooltip includes its command shortcut: {tips:?}");
     let before = review_8758_unchanged_content(&app);
@@ -951,6 +947,66 @@ fn review_8758_layout(double: bool) {
     assert!(!app.ui.tools_drawer, "Search is distinct from Edit Toolbar");
     assert_eq!(review_8758_unchanged_content(&app), before, "Search changes no document, history, selection or toolbar membership");
     assert_eq!(app.session.tool_id(), tool);
+}
+
+/// #16862: a hover text lists every shortcut of its command, in the toolbar's Search button, its paint chips, its drawing
+/// and screen modes and a tool's tip, and follows a set chosen while the toolbar shows. A menu row keeps the first.
+#[test]
+fn hover_texts_list_every_shortcut_of_a_command() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let platform = crate::keymap::platform();
+    let written = |text: &str| craft::keymap::Chord::parse(text).unwrap().display(platform);
+    let listed = |texts: &[&str]| texts.iter().map(|text| written(text)).collect::<Vec<_>>().join(", ");
+    let mut app = app_with(300, 300);
+    app.run("window.toolbarColumns", json!({"double": true})).unwrap();
+    let ctx = reader();
+    settled(&mut app, &ctx, 0.0, 1400.0);
+    let at = |app: &mut VectorcraftApp, t: f64, label: &str| {
+        let nodes = settled(app, &ctx, t, 1400.0);
+        if label == "Search commands" { bounds(review_8758_button(app, &ctx, &nodes, label)).unwrap() } else { named_rect(&nodes, label) }.center()
+    };
+    let mut t = 10.0;
+    let mut hover = |app: &mut VectorcraftApp, label: &str, expected: &str| {
+        let pos = at(app, t, label);
+        let texts = review_8758_hovered_texts(app, &ctx, t + 1.0, pos);
+        assert!(texts.iter().any(|text| text == expected), "{expected} in {texts:?}");
+        t += 10.0;
+    };
+    hover(&mut app, "Color", &format!("Color ({} · {})", written(","), written("Shift+,")));
+    hover(&mut app, "Gradient", &format!("Gradient ({})", listed(&[".", "Shift+."])));
+    hover(&mut app, "None", &format!("None ({})", written("/")));
+    hover(&mut app, "Draw Behind", &format!("Draw Behind ({})", written("Shift+D")));
+    hover(&mut app, "Screen Mode", &format!("Screen Mode ({})", written("F")));
+
+    let many = ["F5", "F6", "F7", "F8", "F9"];
+    let pen_keys = ["Shift+F10", "Shift+F11"];
+    let color = ["Cmd+Alt+Shift+F1", "Cmd+Alt+Shift+F2"];
+    let draw = ["Cmd+Alt+Shift+F3", "Cmd+Alt+Shift+F4"];
+    let mut overrides = craft::keymap::Overrides::new();
+    let sets = [
+        ("help.commandPalette", &many[..]),
+        ("tool:pen", &pen_keys[..]),
+        ("paint.lastColor", &color[..]),
+        ("paint.none", &[]),
+        ("view.drawMode", &draw[..]),
+    ];
+    for (id, texts) in sets {
+        assert!(overrides.insert(crate::keymap::stored_key(id), texts.iter().map(ToString::to_string).collect()));
+    }
+    app.ui.shortcut_sets.save_as("Mine", overrides, &crate::shortcut_editor::BUILTINS).unwrap();
+    crate::shortcut_editor::use_active_set(&mut app);
+    let search_keys =
+        |app: &VectorcraftApp| craft::keymap::Chord::display_list(&crate::menus::all_shortcuts_of(app, "help.commandPalette"), platform);
+    assert_eq!(search_keys(&app), listed(&many), "before the window draws with the new set");
+    hover(&mut app, "Search commands", &format!("Search commands, tools, panels and effects ({})", listed(&many)));
+    assert_eq!(search_keys(&app), listed(&many), "after the window drew with it");
+    hover(&mut app, "Color", &format!("Color ({})", listed(&color)));
+    hover(&mut app, "None", "None");
+    hover(&mut app, "Draw Behind", &format!("Draw Behind ({})", listed(&draw)));
+
+    let pen = vectorcraft_tools::catalog::tool_info("pen").expect("the Pen tool");
+    assert_eq!(tip(&ctx, pen), format!("Pen Tool ({})", listed(&pen_keys)));
+    assert_eq!(crate::menus::shortcut_of(&app, "tool:pen").map(|chord| chord.display(platform)), Some(written(pen_keys[0])), "a menu row");
 }
 
 #[test]
@@ -975,7 +1031,7 @@ fn one_column_rail_shows_edit_toolbar_in_a_1000_point_window() {
         .and_then(bounds)
         .expect("the Tools rail is drawn");
     let edit = bounds(review_8758_button(&app, &ctx, &nodes, "Edit Toolbar")).unwrap();
-    let screen_mode = named_rect(&nodes, "Change Screen Mode (F)");
+    let screen_mode = named_rect(&nodes, "Screen Mode");
     assert!(rail.contains_rect(edit), "Edit Toolbar shows inside the rail without scrolling: {edit:?} in {rail:?}");
     assert!(screen_mode.bottom() <= edit.top(), "Edit Toolbar stays the last control of the footer");
     assert!(
@@ -1173,10 +1229,10 @@ fn idle_and_canvas_hover_frames_replay_the_controls_under_the_tools() {
     t += 0.05;
     let nodes = frame(&mut app, &ctx, t, vec![], TALL);
     assert_eq!(control_runs(), before, "idle and canvas hover frames run none of the controls");
-    for label in ["Fill and Stroke", "Color (, or Shift+,)", "Draw Behind (Shift+D)", "Change Screen Mode (F)"] {
+    for label in ["Fill and Stroke", "Color", "Draw Behind", "Screen Mode"] {
         assert!(shown(&named_rect(&nodes, label)), "{label} still shows");
     }
-    click(&mut app, &ctx, t + 1.0, named_rect(&nodes, "Draw Behind (Shift+D)").center(), TALL);
+    click(&mut app, &ctx, t + 1.0, named_rect(&nodes, "Draw Behind").center(), TALL);
     assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind, "a replayed button takes a click");
 }
 
@@ -1190,21 +1246,11 @@ fn with_no_document_the_paint_controls_under_the_tools_are_dimmed() {
     app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
     let nodes = settled(&mut app, &ctx, 0.0, TALL);
     let names = crate::panels::proxy_names(&ctx);
-    let paint = [
-        names[0].as_str(),
-        names[2].as_str(),
-        names[3].as_str(),
-        "Color (, or Shift+,)",
-        "Gradient (. or Shift+.)",
-        "None (/)",
-        "Draw Normal (Shift+D)",
-        "Draw Behind (Shift+D)",
-    ];
-    let disabled =
-        |nodes: &[Node], label: &str| nodes.iter().find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("{label} is shown")).is_disabled();
+    let paint = [names[0].as_str(), names[2].as_str(), names[3].as_str(), "Color", "Gradient", "None", "Draw Normal", "Draw Behind"];
+    let disabled = |nodes: &[Node], label: &str| named(nodes, label).unwrap_or_else(|| panic!("{label} is shown")).is_disabled();
     let on: Vec<&str> = paint.into_iter().filter(|label| !disabled(&nodes, label)).collect();
     assert!(on.is_empty(), "no document: {on:?} are not dimmed");
-    assert!(!disabled(&nodes, "Change Screen Mode (F)"), "Change Screen Mode needs no document");
+    assert!(!disabled(&nodes, "Screen Mode"), "Change Screen Mode needs no document");
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     let nodes = settled(&mut app, &ctx, 1.0, TALL);
     for label in paint {
@@ -1214,12 +1260,39 @@ fn with_no_document_the_paint_controls_under_the_tools_are_dimmed() {
     // modes change no artwork, so they stay off under Home, as their menu commands are.
     app.run("app.home", json!({})).unwrap();
     let nodes = settled(&mut app, &ctx, 2.0, TALL);
-    let modes = ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)"];
+    let modes = ["Draw Normal", "Draw Behind"];
     let off: Vec<&str> = paint.into_iter().filter(|label| !modes.contains(label) && disabled(&nodes, label)).collect();
     assert!(off.is_empty(), "Home over a document: {off:?} are dimmed");
     for label in modes {
         assert!(disabled(&nodes, label), "Home over a document: {label} is dimmed");
     }
+}
+
+/// #16764: the dimmed Draw Inside button's tooltip says what to select. Home over the document dims the button with a
+/// path selected too.
+#[test]
+fn the_dimmed_draw_inside_button_says_what_to_select() {
+    const INSIDE: &str = "Draw Inside";
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+    let reason = vectorcraft_engine::DRAW_INSIDE_NEEDS_TARGET;
+    let told = |app: &mut VectorcraftApp, t: f64| {
+        let nodes = settled(app, &ctx, t, 1400.0);
+        let rect = named_rect(&nodes, INSIDE);
+        assert!(shown(&rect), "the button is in view: {rect:?}");
+        let texts = review_8758_hovered_texts(app, &ctx, t + 1.0, rect.center());
+        let tip = crate::keymap::with_keys("Draw Inside", &crate::menus::all_shortcuts_of(app, "view.drawMode"));
+        assert!(texts.iter().any(|text| text.contains(&tip)), "the tooltip names the button and its key, {tip}: {texts:?}");
+        texts.iter().any(|text| text.contains(reason))
+    };
+    assert!(told(&mut app, 0.0), "nothing selected: the tooltip gives the reason");
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    assert!(!told(&mut app, 10.0), "one path selected: the tooltip gives no reason");
+    app.run("app.home", json!({})).unwrap();
+    let nodes = settled(&mut app, &ctx, 20.0, TALL);
+    let inside = nodes.iter().find(|n| n.label() == Some(INSIDE)).expect("the button is shown under Home");
+    assert!(inside.is_disabled(), "Home over the document");
 }
 
 /// The Width tool's options are in the Control bar: they select the tool and show a hidden bar and its Tool Options
@@ -1330,6 +1403,95 @@ fn a_double_click_shows_why_a_tools_options_do_not_open() {
     assert_eq!(app.ui.status, "no document");
 }
 
+/// The settings a right click offers. Scale, Hand and Direct Selection have a double-click and no settings, and Pen has
+/// neither.
+#[test]
+fn tool_settings_open_for_the_tools_that_have_them() {
+    let mut app = windowed(app_with(300, 200));
+    let open = |app: &mut VectorcraftApp, params: Value| app.run("tool.settings", params);
+    for (tool, dialog) in [("selection", "selectionToolSettings"), ("rotate", "rotate"), ("eyedropper", "eyedropperOptions")] {
+        assert_eq!(open(&mut app, json!({ "tool": tool })).unwrap()["dialog"], dialog, "{tool}");
+    }
+    for tool in ["scale", "hand", "directSelection", "pen"] {
+        assert_eq!(open(&mut app, json!({ "tool": tool })), Err(format!("the {tool} tool has no settings")));
+        assert!(menu_tool(tool).settings.is_none(), "{tool}");
+    }
+    assert_eq!(open(&mut app, json!({ "tool": "none" })), Err("unknown tool `none`".into()));
+    for bad in [json!(3), json!(null)] {
+        assert_eq!(open(&mut app, json!({ "tool": bad })), Err("`tool` must be a string".into()), "{bad}");
+    }
+    assert_eq!(open(&mut app, json!({ "tol": "rotate" })), Err("unknown parameter `tol`; the command takes: tool".into()));
+    assert_eq!(open(&mut app, json!([])), Err("the params must be an object, not []".into()));
+    // Without a tool, the active one's.
+    app.select_tool("selection");
+    assert_eq!(open(&mut app, json!({})).unwrap()["dialog"], "selectionToolSettings");
+    app.select_tool("pen");
+    assert_eq!(open(&mut app, json!({})), Err("the pen tool has no settings".into()));
+
+    // Without a window no dialog opens. The rectangle is selected, so Rotate has something to turn.
+    let mut app = app_with(300, 200);
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap();
+    for tool in ["selection", "rotate", "eyedropper"] {
+        assert_eq!(open(&mut app, json!({ "tool": tool })), Err("no window".into()), "{tool}");
+    }
+}
+
+/// A right click on a group's button lists its tools and the settings of the tool it shows, which need not be the first
+/// tool of the group, and the row opens the settings of that tool.
+#[test]
+fn a_right_click_on_a_group_opens_the_settings_of_the_tool_it_shows() {
+    let mut app = windowed(app_with(300, 200));
+    app.run("window.toolbarAdvanced", json!({"advanced": true})).unwrap();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    // The rail remembers the group's tool in a frame that shows it active.
+    app.select_tool("blobBrush");
+    settled(&mut app, &ctx, 0.0, 2000.0);
+    app.select_tool("selection");
+    let at = tool_rect(&settled(&mut app, &ctx, 0.5, 2000.0), "blobBrush").center();
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    frame(&mut app, &ctx, 1.0, vec![Event::PointerMoved(at), button(true)], 2000.0);
+    frame(&mut app, &ctx, 1.05, vec![button(false)], 2000.0);
+    let nodes = settled(&mut app, &ctx, 1.1, 2000.0);
+    let row = named_rect(&nodes, "Blob Brush Tool Settings…").center();
+    click(&mut app, &ctx, 2.0, row, 2000.0);
+    settled(&mut app, &ctx, 2.2, 2000.0);
+    let (_, opened) = tool_dialog(&app).expect("the settings are open");
+    let mut options = |tool: &str, time| {
+        app.run("tool.options", json!({ "tool": tool })).unwrap();
+        settled(&mut app, &ctx, time, 2000.0);
+        tool_dialog(&app).expect("the options are open").1
+    };
+    assert_eq!(opened, options("blobBrush", 3.0));
+    assert_ne!(opened, options("paintbrush", 4.0), "the group's first tool has other options");
+}
+
+/// A right click on the Selection tool, which is alone in its slot, offers its settings alone, and the row opens them.
+#[test]
+fn a_right_click_on_the_selection_tool_opens_its_settings() {
+    let mut app = windowed(app_with(300, 200));
+    let ctx = app.ui_ctx.clone().expect("a window");
+    ctx.enable_accesskit();
+    let menu_rows = |nodes: &[Node]| -> Vec<String> {
+        nodes.iter().filter(|n| matches!(n.role(), Role::MenuItem | Role::MenuItemCheckBox)).filter_map(|n| n.label().map(str::to_owned)).collect()
+    };
+    let nodes = settled(&mut app, &ctx, 0.0, 1000.0);
+    let at = tool_rect(&nodes, "selection").center();
+    // The window's menu bar has menu items too.
+    let menu_bar = menu_rows(&nodes);
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    frame(&mut app, &ctx, 1.0, vec![Event::PointerMoved(at), button(true)], 1000.0);
+    frame(&mut app, &ctx, 1.05, vec![button(false)], 1000.0);
+    let nodes = settled(&mut app, &ctx, 1.1, 1000.0);
+    let mut rows = menu_rows(&nodes);
+    rows.retain(|row| !menu_bar.contains(row));
+    assert_eq!(rows, ["Selection Tool Settings…"]);
+    let row = named_rect(&nodes, "Selection Tool Settings…").center();
+    click(&mut app, &ctx, 2.0, row, 1000.0);
+    settled(&mut app, &ctx, 2.2, 1000.0);
+    let (_, fields) = tool_dialog(&app).expect("the settings are open");
+    assert_eq!(fields["marqueeSelection"], json!("touching"));
+}
+
 /// A new drawing mode, or a Show choice of the All Tools drawer, runs the mode buttons alone, and they show it.
 #[test]
 fn a_new_drawing_mode_runs_only_the_mode_buttons() {
@@ -1344,13 +1506,13 @@ fn a_new_drawing_mode_runs_only_the_mode_buttons() {
     assert!(after.2 > before.2, "a new drawing mode runs the mode buttons");
     assert_eq!((after.0, after.1), (before.0, before.1), "the proxy and the chips replay");
     let pressed = |nodes: &[Node], label: &str| nodes.iter().find(|n| n.label() == Some(label)).and_then(Node::toggled);
-    assert_eq!(pressed(&nodes, "Draw Behind (Shift+D)"), Some(Toggled::True));
-    assert_eq!(pressed(&nodes, "Draw Normal (Shift+D)"), Some(Toggled::False));
+    assert_eq!(pressed(&nodes, "Draw Behind"), Some(Toggled::True));
+    assert_eq!(pressed(&nodes, "Draw Normal"), Some(Toggled::False));
     app.ui.toolbar_show.screen_mode = false;
     t += 0.05;
     let nodes = frame(&mut app, &ctx, t, vec![], TALL);
     assert!(control_runs().2 > after.2, "a Show choice runs the mode buttons");
-    assert!(!nodes.iter().any(|n| n.label() == Some("Change Screen Mode (F)")), "a hidden button leaves");
+    assert!(!nodes.iter().any(|n| n.label() == Some("Screen Mode")), "a hidden button leaves");
 }
 
 /// A new last solid color runs the chips alone, and the Color chip paints it.
@@ -1363,7 +1525,7 @@ fn a_new_last_color_runs_only_the_chips() {
         let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, TALL)));
         let mut out = crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), screen_rect, ..Default::default() });
         let nodes: Vec<Node> = out.platform_output.accesskit_update.take().map(|u| u.nodes.into_iter().map(|(_, n)| n).collect()).unwrap_or_default();
-        let chip = named_rect(&nodes, "Color (, or Shift+,)");
+        let chip = named_rect(&nodes, "Color");
         let shapes = crate::tests::labels::flat_painted_shapes(&out.shapes);
         let fills: Vec<egui::Color32> = shapes
             .iter()

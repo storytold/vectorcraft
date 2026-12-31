@@ -41,8 +41,6 @@ pub(crate) use breaking::is_hanging_punctuation;
 use breaking::tab_advance;
 #[cfg(test)]
 use breaking::{break_line, candidates};
-#[cfg(test)]
-pub(crate) use driver::layout_with_ruby_work_limit;
 pub use driver::{
     decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
     take_source_composer,
@@ -50,8 +48,10 @@ pub use driver::{
 #[cfg(test)]
 pub(crate) use driver::{fit_passes, layout_faces_per_call, line_pitch};
 #[cfg(test)]
+pub(crate) use driver::{layout_with_ruby_work_limit, with_ruby_work_limit};
+#[cfg(test)]
 pub(crate) use on_path::{layout_trying_each_start, path_arrangements};
-pub use region::uses_shaped_frame;
+pub use region::{uses_shaped_frame, wraps_by_box};
 use vertical::{TcyStyle, stands_upright, tate_chu_yoko, upright_across, upright_cell, upright_centre, upright_extent, whole_character_widths};
 
 pub use driver::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
@@ -703,10 +703,13 @@ impl Ctx<'_> {
             // taken off before the turn and put back after it.
             let shift = pre * Point::new(0.0, -g.bshift) - pre * Point::ZERO;
             let (shift, unshift) = (Affine::translate(shift), Affine::translate(-shift));
+            // Where the glyph is drawn down the column: `origin` moved by the space a line sets
+            // before the glyph, or back into a gap that closes before it.
+            let at = pre.translation().x;
             if let Some((_, _, turn, after)) = cluster.filter(|c| c.0 == g.byte && c.1 == next && after_base && g.len > 0) {
                 // A later glyph of an upright glyph's cluster: set after it as the shaper placed
                 // it, and turned with it.
-                m = shift * turn * Affine::translate((after - origin.x, 0.0)) * unshift * m;
+                m = shift * turn * Affine::translate((after - at, 0.0)) * unshift * m;
                 in_cell_before = true;
                 self.upright_cluster = Some((g.byte, next + 1, turn, after));
             } else {
@@ -718,13 +721,16 @@ impl Ctx<'_> {
                 // A leading space taken off moves it up the column after the turn, and the space
                 // before a column's first character down it (moving the turning point instead
                 // would move it across the column too).
+                let middle = Vec2::new(at + cell * 0.5, origin.y - upright_centre(g, cell));
                 let turn = Affine::translate((g.kern_shift - g.lead, upright_across(g, em)))
-                    * Affine::rotate_about(-std::f64::consts::FRAC_PI_2, Point::new(origin.x + cell * 0.5, origin.y - upright_centre(g, cell)));
+                    * Affine::translate(middle)
+                    * craft_geom::rotate_deg(-90.0)
+                    * Affine::translate(-middle);
                 m = shift * turn * unshift * m;
                 // Its own advance across, from where the cell centres it: where the shaper set the
                 // next glyph of its cluster.
                 let across = g.face.advance(g.gid) * g.sx;
-                self.upright_cluster = (g.len > 0).then_some((g.byte, next + 1, turn, origin.x + (cell - across) * 0.5 + across));
+                self.upright_cluster = (g.len > 0).then_some((g.byte, next + 1, turn, at + (cell - across) * 0.5 + across));
             }
         }
         let outline = if src.elements().is_empty() || blank {
@@ -804,6 +810,7 @@ impl Ctx<'_> {
             bend: None,
             unturned,
             pivot,
+            pair_rise: g.pair_rise(),
             turn_center,
             // On a path its carets divide the cell its width runs along, with the Proportional
             // Metrics change to it.

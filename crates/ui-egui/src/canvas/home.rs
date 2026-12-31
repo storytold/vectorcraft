@@ -5,6 +5,7 @@ use craft::ui::contract::{Gap, Pad, Props as _, Show as _, ShowContainer as _, c
 use craft::ui::display::Text;
 use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Stack};
+use craft::ui::patterns::whats_new::WhatsNewButton;
 use craft::ui::runtime::env::{Env, Overrides, WordRows, WordsOverride, with_env};
 use craft::ui::sections::Section;
 use craft::ui::shell::{RecentFile, ShellWords, StartAction, StartLink, StartPlace, StartScreen, Template};
@@ -78,6 +79,7 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
             overrides.words = Some(WordsOverride::Overlay(words));
         }
     };
+    let news = crate::whats_new::listed(app).clone();
     #[cfg(not(target_arch = "wasm32"))]
     let previews = {
         let ctx = child.ctx();
@@ -99,6 +101,7 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
         .templates_title(tl!("Quickly start a new file"))
         .links(&links)
         .links_title(tl!("Community"))
+        .section(StartPlace::BeforeRecent, |ui, _| WhatsNewButton::new(&news).labelled().show(ui))
         .section(StartPlace::AfterSections, |ui, _| learn(ui, &mut pressed));
     #[cfg(not(target_arch = "wasm32"))]
     let start = start.thumbnails(&previews.thumbnails, previews);

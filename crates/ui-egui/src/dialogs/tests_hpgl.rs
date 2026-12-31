@@ -84,7 +84,7 @@ fn export_as_hpgl_shows_hpgl_options_then_writes_and_remembers_them() {
 #[test]
 fn pen_table_starts_from_the_art_s_pens_and_comes_back() {
     let (mut app, _) = app(1);
-    let automatic = fileio::hpgl::automatic_pens(&app.session.active().unwrap().doc, &json!({})).unwrap();
+    let automatic = fileio::hpgl::automatic_pens(&app.session.active().unwrap().doc, &json!({}), Default::default()).unwrap();
     assert_eq!(automatic.len(), 1, "the ellipse's fill is one pen");
     app.run("ui.hpglOptionsDialog", json!({})).unwrap();
     let none = || -> Result<Vec<String>, String> { Ok(Vec::new()) };
@@ -175,7 +175,7 @@ fn export_selection_to_hpgl_uses_the_selection_and_is_not_remembered() {
 #[test]
 fn pen_table_starts_from_the_pens_of_what_the_export_plots() {
     let (mut app, _) = app(1);
-    let on_board = fileio::hpgl::automatic_pens(&app.session.active().unwrap().doc, &json!({})).unwrap();
+    let on_board = fileio::hpgl::automatic_pens(&app.session.active().unwrap().doc, &json!({}), Default::default()).unwrap();
     assert_eq!(on_board.len(), 1, "the ellipse's fill is one pen");
     // A blue outline outside the artboard (the paint applies to the new rectangle, the selection).
     app.run("shape.rectangle", json!({"x": 500, "y": 500, "width": 30, "height": 30})).unwrap();

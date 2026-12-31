@@ -76,6 +76,13 @@ impl Widget {
     const fn takes_modified(self) -> bool {
         matches!(self, Widget::Nine | Widget::Shaper | Widget::Connector)
     }
+
+    /// What the widget's parts sense. A press held long follows a movement smaller than the click's slop, except on the
+    /// Shaper widget, whose click changes the group's mode.
+    fn sense(self) -> Sense {
+        let press = Sense::DRAG | Sense::CLICK;
+        if self == Widget::Shaper { press } else { press | Sense::HOLD_DRAGS }
+    }
 }
 
 /// A part to declare: where it is hit, and the cursor over it.
@@ -518,7 +525,7 @@ impl Component for SelectionWidgets {
         let cmd = mods.cmd || mods.ctrl || cx.gesture_running();
         for item in self.layout.items.iter().filter(|item| (item.widget.takes_modified() || !modified) && (!item.with_cmd || cmd)) {
             // A connector's handle is a focus stop: a press gives it the keyboard, and the keys move it as a drag does.
-            let sense = if item.stop.is_some() { Sense::DRAG | Sense::CLICK | Sense::TAKE_FOCUS } else { Sense::DRAG | Sense::CLICK };
+            let sense = if item.stop.is_some() { item.widget.sense() | Sense::TAKE_FOCUS } else { item.widget.sense() };
             let part = cx
                 .part(item.widget.key().at(item.index), item.hit.clone())
                 .sense(sense)

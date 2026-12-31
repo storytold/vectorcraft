@@ -181,7 +181,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
     if app.ui.status_bar_show == StatusBarShow::DateTime || message.as_ref().is_some_and(|message| message.crash_notice) {
         return None;
     }
-    let held = crate::canvas::held_mods(ctx);
+    let held = crate::canvas::held_mods_for(app, ctx);
     let lang = crate::i18n::current();
     let artboards = artboard_names_version(app, ctx);
     Some(crate::dock::inputs::generation(
@@ -284,7 +284,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !craft::ui::testing::in_audit_run(ui.ctx()) {
         tests::BAR_RUNS.with(|n| n.set(n.get() + 1));
     }
-    let held = crate::canvas::held_mods(ui.ctx());
+    let held = crate::canvas::held_mods_for(app, ui.ctx());
     let (info, next) = info_text(app, &held);
     if let Some(secs) = next {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(secs));
@@ -732,7 +732,7 @@ fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
         .chain(app.background.queued_labels())
         .chain(app.opening.pending.iter().map(|p| p.label.as_str()))
         .chain(app.opening.converting.iter().map(|c| c.label.as_str()))
-        .chain(app.placing.pending.iter().map(|p| p.busy_label()))
+        .chain(app.placing.busy().map(|p| p.busy_label()))
         .collect()
 }
 
@@ -1655,8 +1655,8 @@ mod tests {
         assert!((1..6).contains(&left_out), "some of the widths leave the timings out: {left_out}");
     }
 
-    /// The readouts stand where the bar drew them when they were drawn inside it: their tops on the top of the
-    /// trailing group's snapping toggles, in order between the Show button and those toggles.
+    /// The readouts stand where the bar draws what is inside it: their middles on the middle of the trailing group's
+    /// snapping toggles, in order between the Show button and those toggles.
     #[test]
     fn the_readouts_stand_where_the_bar_drew_them() {
         let mut panel = settled_status_bar();
@@ -1668,7 +1668,7 @@ mod tests {
         let mut left = show.right();
         for prefix in ["X: 7", "Y: 5", "render ", "ui ", "\u{2013} fps"] {
             let at = texts.iter().find(|(shown, _)| shown.starts_with(prefix)).map(|(_, at)| *at).unwrap_or_else(|| panic!("no {prefix}: {texts:?}"));
-            assert!((at.top() - guides.top()).abs() < 0.5, "{prefix} stands at {at:?}, its top on the toggles' top {guides:?}");
+            assert!((at.center().y - guides.center().y).abs() < 0.5, "{prefix} stands at {at:?}, its middle on the middle of {guides:?}");
             assert!(at.left() >= left, "{prefix} at {at:?} follows what stands before it");
             left = at.right();
         }

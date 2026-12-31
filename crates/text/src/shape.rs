@@ -63,8 +63,9 @@ pub(crate) struct SGlyph {
     /// Outline scale (font units -> points).
     pub sx: f64,
     pub sy: f64,
-    /// The em the glyph's spacing was shaped in, unscaled in vertical type. Mojikumi's space
-    /// between Japanese and Latin text is a share of it.
+    /// The em the glyph's spacing is measured in, unscaled in vertical type. In a paragraph's lines
+    /// it is at the Desired glyph scaling. Mojikumi's space between characters without space of
+    /// their own is a share of it.
     pub spacing_em: f64,
     /// The tracking, manual kerning, space before a line's first character and Insert Aki `adv`
     /// holds as shaped, in points: on the last glyph of its cluster, 0 on the others.
@@ -291,6 +292,11 @@ impl SGlyph {
         self.adv = spacing * k + self.turn.map_or(0.0, |t| t.width) + aki;
         self.kern_shift = (self.kern_shift - self.aki_shift) * k + self.aki_shift;
         self.lead *= k;
+    }
+
+    /// How far [`Turn::rise`] lifts the glyph, in font units.
+    pub(crate) fn pair_rise(&self) -> f64 {
+        self.turn.filter(|_| self.sy != 0.0).map_or(0.0, |t| t.rise / self.sy)
     }
 
     /// A space between words. Spaces inside a tate-chu-yoko or warichu block are set with the block

@@ -6,7 +6,8 @@
 //! `subfolders`, `subfolderBy` (scale|format), `__itemFolders` (removed by an iOS or Android press,
 //! set by a preset), `__settings` (the format whose Format Settings show, "" when closed),
 //! `__savePreset` (the name typed; absent when not saving), `exportPreset` (the preset applied
-//! last), `settings` (`{format id: {..}}`), `prefix`, `includeBleed`, `includeArtboardFill`.
+//! last), `settings` (`{format id: {..}}`), `prefix`, `includeBleed`, `includeArtboardFill`,
+//! `artboardSize` ([`artboard_size_check`]).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -17,6 +18,7 @@ use craft::egui::{Response, Ui};
 use craft::host::PickRequest;
 use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
+use craft::ui::choice::Checkbox;
 use craft::ui::contract::overlay::Trigger;
 use craft::ui::contract::{Bind, Entry, Props, Show as _, ShowContainer as _, TooltipSpec};
 use craft::ui::dialog::DrawnColors;
@@ -306,7 +308,7 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
                 .and_then(|p| p["settings"].as_object())
                 .cloned()
                 .unwrap_or_default();
-            for key in ["formats", "preset", "settings", "prefix", "folders", "subfolders", "includeBleed", "includeArtboardFill"] {
+            for key in ["formats", "preset", "settings", "prefix", "folders", "subfolders", "includeBleed", "includeArtboardFill", "artboardSize"] {
                 settings.remove(key);
             }
             settings.insert("formats".into(), fields.get("formats").cloned().unwrap_or(json!([])));
@@ -320,7 +322,7 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
                 }
             }
             settings.insert("folders".into(), json!(folders(fields)));
-            for key in ["includeBleed", "includeArtboardFill"] {
+            for key in ["includeBleed", "includeArtboardFill", "artboardSize"] {
                 settings.insert(key.into(), json!(flag(fields, key)));
             }
             app.run("document.exportPresets.save", json!({"name": name, "settings": settings})).map(|r| {
@@ -395,7 +397,7 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> R
         }
         fields.extend(naming);
     }
-    for key in ["includeBleed", "includeArtboardFill"] {
+    for key in ["includeBleed", "includeArtboardFill", "artboardSize"] {
         if let Some(b) = st[key].as_bool() {
             fields.insert(key.into(), json!(b));
         }
@@ -415,12 +417,24 @@ pub(crate) fn off_for<W: Props>(widget: W, off: Option<&'static str>) -> W {
     }
 }
 
+/// Use Artboard Size, the checkbox of the Asset Export panel and of Export for Screens' Assets and Layers tabs, `on`
+/// as the settings have it. Returns the new value when it is changed. With `off`, it is disabled and its tooltip gives
+/// that reason.
+pub fn artboard_size_check(ui: &mut Ui, on: bool, off: Option<&'static str>) -> Option<bool> {
+    let mut now = on;
+    let about = tl!("Each file has the size of the artboard the art is on, with the art in its place.");
+    let check = Checkbox::new(Bind::bound(&mut now)).label(tl!("Use Artboard Size")).tooltip(TooltipSpec::new(about));
+    off_for(check, off).show(ui);
+    (now != on).then_some(now)
+}
+
 /// Formats: the iOS and Android buttons (each sets the rows that platform uses), `menu` (the
 /// dialog's format presets), the Format Settings gear (which sets `__settings`), the format rows
 /// (scale, suffix, format) and Add Scale, as wide as `ui` allows: the dialog's and the Asset Export
 /// panel's rows. A row edit makes `preset` "". With `off`, everything but `menu` is disabled and its
-/// tooltip gives that reason. Nothing is kept between passes: the rows are built over `fields` each
-/// pass.
+/// tooltip gives that reason. The rows are built over `fields` each pass. Only a click on Add Scale is
+/// kept for the next one, which scrolls the new row into view; rows a preset or a platform sets leave
+/// the view where it is.
 pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<FormatMenu<'_>>, off: Option<&'static str>) -> Response {
     let mut rows: Vec<Value> = fields.get("formats").and_then(Value::as_array).cloned().unwrap_or_default();
     let preset = text(fields, "preset").to_string();
@@ -443,6 +457,7 @@ pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<Forma
     let (mut platform, mut remove) = (None, None);
     let one = rows.len() == 1;
     let first = settings_format(&rows);
+    let added = ui.scope_id().with("efs-added");
     let shown = Stack::new().show(ui, |ui, _| {
         // The label stands on the buttons' line; the buttons end at the right edge, and a column too narrow for them puts
         // them on more lines.
@@ -525,7 +540,13 @@ pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<Forma
                 }
             }
         });
-        add |= off_for(Button::new(tl!("+ Add Scale")), off).show(ui).clicked();
+        let button = off_for(Button::new(tl!("+ Add Scale")), off).show(ui);
+        add |= button.clicked();
+        // The row Add Scale added in the last pass is above the button now: both are scrolled into view.
+        if ui.data_mut(|d| d.remove_temp::<bool>(added)) == Some(true) {
+            let row = button.rect.height() + ui.spacing().item_spacing.y;
+            ui.scroll_to_rect(button.rect.with_min_y(button.rect.min.y - row), None);
+        }
     });
     if open_settings {
         fields.insert("__settings".into(), json!(first));
@@ -549,6 +570,8 @@ pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<Forma
         let size = ScreenSize::Scale(largest.floor() + 1.0);
         rows.push(json!({"format": "png", "scale": size.label(), "suffix": size.suffix()}));
         edited = true;
+        ui.data_mut(|d| d.insert_temp(added, true));
+        ui.ctx().request_repaint();
     }
     // Rows changed by hand are no longer a preset's.
     if edited {

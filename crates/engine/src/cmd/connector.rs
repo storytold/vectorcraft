@@ -5,7 +5,7 @@ use craft_geom::{PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::connector::{
-    Attachment, Binding, Connector, Label, MAX_WAYPOINTS, Route, attach, elbow_through, waypoints_around, waypoints_reattached,
+    Attachment, Binding, Connector, Label, MAX_WAYPOINTS, PLACED_ROUNDING, Route, attach, elbow_through, waypoints_around, waypoints_reattached,
 };
 use vectorcraft_doc::dependencies::dependency_order;
 use vectorcraft_doc::dimension::DimensionSource;
@@ -779,9 +779,6 @@ impl PlacementOrder {
         before_route
     }
 }
-
-/// The transform that places a copy rounds its ports and its path apart by less than this, in points.
-const PLACED_ROUNDING: f64 = 1e-6;
 
 /// Whether the connector paths `a` and `b` have the same points and handles, but for [`PLACED_ROUNDING`].
 fn same_path(a: &PathData, b: &PathData) -> bool {

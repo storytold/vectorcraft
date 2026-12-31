@@ -35,6 +35,66 @@ fn operands_of(n: &Node, op: PathfinderOp, left: u64) -> (Vec<Node>, bool) {
     (out, nodes.spent())
 }
 
+/// A nested Trim without room to cut its clip group takes part by the rules of the operation around it: Add
+/// takes the clip group whole, which needs no room, and another Trim has no room for it either. Operations
+/// get their room back a limited number of times.
+#[test]
+fn an_operation_without_room_to_cut_its_clip_group_leaves_the_room_to_the_one_around_it() {
+    let group = Node::group(NodeId(12), vec![Arc::new(half_shown())]);
+    let nested = with_effect(group.clone(), effect("pathfinder.trim", serde_json::json!({})));
+    let taken = |n: &Node, op: PathfinderOp| {
+        let (out, spent) = operands_of(n, op, 4);
+        (out.iter().map(|l| l.id.0).collect::<Vec<_>>(), spent)
+    };
+    assert_eq!(taken(&nested, PathfinderOp::Unite), (vec![4, 5], false));
+    assert_eq!(taken(&group, PathfinderOp::Unite), (vec![4, 5], false), "without the effect");
+    assert!(taken(&nested, PathfinderOp::Trim).1, "no room in Trim");
+
+    let nodes = SymbolNodes::default();
+    let refused_again = || {
+        nodes.spend();
+        nodes.restore_refused(0);
+        nodes.spent()
+    };
+    let spent: Vec<bool> = (0..=crate::reshape::MAX_GIVEN_BACK).map(|_| refused_again()).collect();
+    assert_eq!(spent.iter().position(|spent| *spent), Some(crate::reshape::MAX_GIVEN_BACK as usize));
+
+    // An operation refused before others took their turns is refused after them, and not the other way around.
+    let (fresh, later) = (CountedArt::now(&SymbolNodes::default()), CountedArt { nodes: 0, ..CountedArt::now(&nodes) });
+    assert!(fresh.refuses(later, true), "the room is not larger later");
+    assert!(!later.refuses(fresh, true), "more operations get their room back");
+
+    // One that starts without room has none to get back, and leaves the turns to the others.
+    let nodes = SymbolNodes::default();
+    nodes.spend();
+    let start = nodes.count();
+    nodes.restore_refused(start);
+    assert_eq!((nodes.given_back(), nodes.spent()), (0, true));
+}
+
+/// The art that the effects of clipping pieces measure clips by the shapes its operation makes, and by the
+/// overlap of its pieces when the operation is refused.
+#[test]
+fn measured_pieces_clip_by_their_overlap_only_without_an_operation() {
+    let line = |count: usize| {
+        let points: Vec<Point> = (0..count).map(|i| Point::new(100.0 * i as f64 / count as f64, 5.0 + (i % 2) as f64)).collect();
+        let outline: Vec<Point> = [Point::new(100.0, 100.0), Point::new(0.0, 100.0)].into_iter().chain(points).collect();
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(4), PathData::single(SubPath::polyline(&outline, true)), black))
+    };
+    for (count, refused) in [(4, false), (PATHFINDER_MAX_SEGMENTS + 1, true)] {
+        let pieces = Node::group(NodeId(3), vec![line(count), sq(5, 5.0, Color::BLACK)]);
+        let mut whole = with_effect(pieces, effect("pathfinder.divide", serde_json::json!({})));
+        whole.extras_mut().clip_intersect = true;
+        let mut n = Node::group(NodeId(3), vec![]);
+        n.extras_mut().measured_as = Some(Arc::new(whole));
+        combine_measured_pieces(None, &mut n);
+        let whole = n.extras().measured_as.clone().expect("the art stays");
+        assert_eq!(whole.extras().clip_intersect, refused, "{count} segments");
+        assert!(!has_pathfinder(&whole), "{count} segments: the operation runs once");
+    }
+}
+
 /// The paths that `n` takes part in Trim as.
 fn shown(n: &Node) -> Vec<Node> {
     operands_of(n, PathfinderOp::Trim, crate::SYMBOL_ART_MAX_NODES).0
@@ -307,6 +367,40 @@ fn an_open_contour_in_a_nested_clip_group_is_cut_to_the_parts_its_clip_shows() {
     assert!((area(&filled[0]) - 60.0).abs() < 0.01, "{filled:?}");
 }
 
+/// Divide takes the area that a fill gives an open contour in a nested clip group, cut to the clip.
+#[test]
+fn divide_takes_the_shown_area_of_a_filled_open_contour_in_a_nested_clip_group() {
+    let line = [(-5.0, 2.0), (15.0, 2.0), (15.0, 8.0), (-5.0, 8.0)].map(|(x, y)| Point::new(x, y));
+    let clipped = |closed: bool| {
+        let member = Node::path(NodeId(5), PathData::single(SubPath::polyline(&line, closed)), black());
+        clip_group(11, bare_sq(4, 0.0), vec![Arc::new(member)])
+    };
+    let (cut, _) = operands_of(&clipped(false), PathfinderOp::Divide, crate::SYMBOL_ART_MAX_NODES);
+    assert_eq!(cut.len(), 1, "{cut:?}");
+    let parts = &cut[0].path_data().unwrap().subpaths;
+    assert!(parts.len() == 1 && parts[0].closed, "{parts:?}");
+    assert!((area(&cut[0]) - 60.0).abs() < 0.01, "{parts:?}");
+
+    // The edge that closes it counts in the budget, as the same edge of a closed contour does.
+    let least = |closed: bool| (0..200).find(|&left| !operands_of(&clipped(closed), PathfinderOp::Divide, left).1);
+    let open = least(false);
+    assert!(open.is_some_and(|left| left > 0) && open == least(true), "{open:?}");
+}
+
+/// A filled open contour that goes back along itself has no area, and the part of it that a nested clip
+/// group shows gets none in Divide either.
+#[test]
+fn divide_gives_no_area_to_the_shown_part_of_a_filled_contour_without_one() {
+    // The part inside the clipping path, 0 to 10, has a corner, which would enclose a triangle once closed.
+    let back = [(2.0, 2.0), (8.0, 2.0), (8.0, 15.0), (8.0, 2.0)].map(|(x, y)| Point::new(x, y));
+    let fill = Appearance::basic(Paint::solid(super::BLUE), Paint::None, 0.0);
+    let member = Node::path(NodeId(5), PathData::single(SubPath::polyline(&back, false)), fill);
+    let clipped = clip_group(11, bare_sq(4, 0.0), vec![Arc::new(member)]);
+    let members = vec![(*sq(1, 0.0, super::RED)).clone(), clipped];
+    let (red, blue, _) = red_and_blue(&Document::new(100.0, 100.0), "pathfinder.divide", members);
+    assert!((red - 100.0).abs() < 0.01 && blue == 0.0, "red {red}, blue {blue}");
+}
+
 fn stroked_line(id: u64, line: SubPath) -> Arc<Node> {
     Arc::new(Node::path(NodeId(id), PathData::single(line), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0)))
 }
@@ -372,11 +466,11 @@ fn a_contour_that_fills_nothing_fills_nothing_in_a_nested_clip_group() {
     }
 }
 
-/// The segment that closes an open member is cut to the clip of a nested clip group too, where the
-/// handles at the member's ends bend it out of the bounds of the contour.
+/// The segment that closes an open member runs straight in a nested clip group too, whatever handles
+/// the member's ends have, and the member is cut to that group's clip.
 #[test]
-fn the_closing_segment_of_an_open_member_is_cut_to_a_nested_clip() {
-    // The closing segment reaches x = -15. The clip shows only -5 to 5 at the height of the member.
+fn the_closing_segment_of_an_open_member_is_straight_in_a_nested_clip() {
+    // The clip shows x = -5 to 5 across the member's height. The straight closing edge is at x = 0.
     let mut member = SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Point::new(x, y)), false);
     member.anchors[0].h_in = Point::new(-20.0, 0.0);
     member.anchors[3].h_out = Point::new(-20.0, 10.0);
@@ -386,7 +480,7 @@ fn the_closing_segment_of_an_open_member_is_cut_to_a_nested_clip() {
     let got = shown(&clip_group(11, Arc::new(clip), vec![Arc::new(member)]));
     assert_eq!(got.len(), 1, "{got:?}");
     let b = got[0].geometric_bounds().unwrap();
-    assert!(b.x0 > -5.01 && b.x1 < 5.01, "{b:?}");
+    assert!(near(b, Rect::new(0.0, 0.0, 5.0, 10.0)), "{b:?}");
 }
 
 /// Each part of a line between two crossings with a clipping path counts in the budget of an operation,

@@ -46,6 +46,34 @@ fn a_dcs_substitute_with_different_external_plates_loses_the_first_read() {
     assert!(crate::cmd::fileio::lost_images(first, &second, Some(&alternate)));
 }
 
+/// The first read updated the image for a changed plate file. A second read without room keeps that, unless
+/// the plate file changed again: the main file has the same bytes each time.
+#[test]
+fn a_second_read_without_room_keeps_an_updated_dcs_image_while_its_plates_are_the_same() {
+    use crate::cmd::links::{LinkBase, resolve, resolve_with_first_read, with_limit};
+
+    let dir = temp_dir("dcs-second-read-no-room");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let source = write(&dir, "pic.eps", main);
+    write(&dir, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let mut s = session();
+    s.execute("file.place", &json!({"path": source})).unwrap();
+    let saved = s.doc().unwrap().doc.as_ref();
+    let base = LinkBase::file(None);
+
+    write(&dir, "pic.C", plate_eps([255, 0, 255, 255]).as_bytes());
+    let mut first = saved.clone();
+    assert_eq!(resolve(&mut first, base, true, false).updated.len(), 1);
+    let again = || {
+        let links = with_limit(0, || resolve_with_first_read(&mut saved.clone(), base, true, false, Some(&first)));
+        [links.missing.len(), links.modified.len(), links.updated.len(), links.warnings.len()]
+    };
+    // Listed as missing, so that the document takes back what the first read showed.
+    assert_eq!(again(), [1, 0, 0, 0]);
+    write(&dir, "pic.C", plate_eps([255, 255, 0, 255]).as_bytes());
+    assert_eq!(again(), [0, 1, 0, 1]);
+}
+
 /// A second read looks for the first path of a link only where links of the document are followed. `Cargo.toml` is
 /// in the folder the tests run in, which a link of a document without a path is not taken from.
 #[test]

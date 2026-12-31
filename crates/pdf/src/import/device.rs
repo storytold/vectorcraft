@@ -107,8 +107,9 @@ fn written_opacity(paint: &craft::pdf::interpret::Paint<'_>) -> f32 {
 /// values match within `1e-6`, as they are read or as the file gives them (`written`: the fill's and the
 /// stroke's, [`written_opacity`]): a color's is read in 8 bits, and that of a pattern or a shading as it is
 /// written. Zero matches only zero. An opaque stroke hides the fill, but over other art of a knockout group
-/// (`inside`) the opacity of the fill alone would lessen what the object replaces. The reader does not report
-/// `/AIS`, which makes the opacities part of the shape.
+/// (`inside`) the opacity of the fill alone would lessen what the object replaces. This is not asked where
+/// `/AIS` makes the opacities part of the shape: the stroke then replaces as much of the fill as one object
+/// draws.
 fn takes_replacing_stroke(fill: &mut Node, st: &mut StrokeLayer, written: (f32, f32), inside: bool) -> bool {
     let Some(f) = fill.appearance.fill_mut() else { return false };
     let same = |a: f32, b: f32| (a - b).abs() <= 1e-6;
@@ -199,6 +200,25 @@ impl Builder<'_> {
         same.then(move || (Arc::make_mut(last), written))
     }
 
+    /// Is what is drawn now an element of a knockout group that is in another one, or that holds art before
+    /// the object drawn last?
+    fn draws_over_elements(&self) -> bool {
+        if self.open_groups.draws_elements_inside() {
+            return true;
+        }
+        if !self.open_groups.draws_elements() {
+            return false;
+        }
+        let mut held = self.masked.art.len();
+        for frame in self.stack.iter().rev() {
+            held = held.saturating_add(frame.children.len());
+            if held > 1 || matches!(frame.kind, FrameKind::Group { .. }) {
+                break;
+            }
+        }
+        held > 1
+    }
+
     /// The area the clips open now, the boxes of forms among them, leave of what the interpreter
     /// draws.
     fn clipped_view(&self) -> craft_geom::Rect {
@@ -241,7 +261,18 @@ impl Builder<'_> {
             Change::Ask => self.open_groups.ask(),
             Change::Knockout => self.set_knockout(),
             Change::Isolated => self.set_isolated(),
+            Change::AlphaIsShape(alpha_is_shape) => self.use_alpha_is_shape(alpha_is_shape),
         }
+    }
+
+    /// What is drawn next has its constant alpha and its soft mask in its shape, or in its opacity. Only what
+    /// is drawn in a knockout group tells the two apart, so only there does it part the art.
+    fn use_alpha_is_shape(&mut self, alpha_is_shape: bool) {
+        if self.open_groups.in_knockout() {
+            self.flush();
+            self.last_fill = None;
+        }
+        self.alpha_is_shape = alpha_is_shape;
     }
 
     /// What is drawn next has blend mode `blend`.
@@ -267,7 +298,9 @@ impl Builder<'_> {
         if masked || blend != BlendMode::Normal || opacity * constant < 0.999 {
             self.open_groups.set_whole();
         }
-        self.stack.push(Frame::new(FrameKind::Group { opacity, blend, mask, isolate: false, knockout: false }));
+        let mut frame = Frame::new(FrameKind::Group { opacity, blend, mask, isolate: false, knockout: false });
+        frame.alpha_is_shape = self.alpha_is_shape;
+        self.stack.push(frame);
         // Blend mode applies to the group as a whole, not to its children.
         self.blend = BlendMode::Normal;
     }
@@ -503,6 +536,12 @@ impl<'a> Device<'a> for Builder<'_> {
         }
     }
 
+    fn set_alpha_is_shape(&mut self, alpha_is_shape: bool) {
+        if alpha_is_shape != self.next_alpha_is_shape() && !self.waits(0, || Change::AlphaIsShape(alpha_is_shape)) {
+            self.use_alpha_is_shape(alpha_is_shape);
+        }
+    }
+
     fn set_overprint(&mut self, fill: bool, _stroke: bool, mode: u8) {
         self.fill_overprint = (fill, mode);
     }
@@ -599,7 +638,11 @@ impl<'a> Device<'a> for Builder<'_> {
         let tiled_apart = tiled
             && (opacity < 0.999 || cell_blend != BlendMode::Normal || matches!(&paint, super::Paint::Pattern { pattern, .. } if shows(pattern)));
         let masked_apart = !tiled_apart && self.masks_stroke_apart();
-        let apart = tiled_apart || masked_apart;
+        // With alpha as shape, a stroke in a knockout group replaces only as much of the fill as its opacity
+        // and its soft mask let through. In one object the fill shows through the opacity of the stroke, but
+        // the mask is on both together.
+        let shape = in_knockout && self.alpha_is_shape;
+        let apart = tiled_apart || masked_apart || (shape && self.mask.is_some());
         let rows = self.blends_rows();
         // How large the stroke is, or the area it paints instead.
         let mean = mean_scale(transform);
@@ -665,7 +708,7 @@ impl<'a> Device<'a> for Builder<'_> {
             PathDrawMode::Stroke(props) => {
                 let mut st = stroke_layer(paint, opacity, props, scales, self.strokes_in_range);
                 st.overprint = overprint;
-                let inside = self.open_groups.draws_elements_inside();
+                let inside = self.draws_over_elements();
                 // The fill just drawn that this strokes the outline of.
                 let filled = self.take_filled(&bp).filter(|_| band.is_none() && boxed.is_none());
                 if let Some(outline) = outline {
@@ -686,7 +729,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 // one that cannot in one object stays an object of its own.
                 let on_fill = filled.is_some();
                 if let Some((last, fill_written)) = filled.filter(|_| !apart)
-                    && (!in_knockout || takes_replacing_stroke(last, &mut st, (fill_written, written), inside))
+                    && (!in_knockout || shape || takes_replacing_stroke(last, &mut st, (fill_written, written), inside))
                 {
                     stroke_filled(last, pd, st, rows);
                     self.warn_shared_mask();

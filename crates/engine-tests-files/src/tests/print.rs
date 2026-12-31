@@ -15,6 +15,61 @@ fn session() -> (Session, u64) {
     (s, id)
 }
 
+/// While an opacity mask is edited, the editing layer neither prints nor counts as art that prints: a
+/// mask shape far left of the masked object moves no page, and the job has the same objects as after the
+/// edit.
+#[test]
+fn the_layer_of_an_edited_mask_does_not_print() {
+    let (mut s, masked) = session();
+    let mask = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": [mask]})).unwrap();
+    s.execute("print.setup", &json!({"settings": {"artboards": "ignore", "scaling": "tileFull", "autoRotate": false}})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [masked, mask]})).unwrap();
+    s.execute("transparency.editOpacityMask", &json!({"id": masked})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": -300, "y": 20, "width": 40, "height": 40})).unwrap();
+    assert!(s.doc().unwrap().doc.mask_edit.is_some());
+
+    // The object starts at 10, with half of its stroke left of that.
+    let near = |at: &Value| (at.as_f64().unwrap() - 10.0).abs() < 2.0;
+    let preview = s.execute("print.preview", &json!({})).unwrap();
+    assert!(near(&preview["sheets"][0]["area"][0]), "the preview: {}", preview["sheets"][0]);
+    let tiling = s.execute("print.tiling", &json!({})).unwrap();
+    assert!(near(&tiling["pages"][0]["page"][0]), "the pages on the canvas: {}", tiling["pages"][0]);
+    let placed = s.execute("print.tiling.set", &json!({"origin": [20, 20]})).unwrap();
+    assert!(near(&placed["tileOrigin"]["x"]), "10 pt from the printed area: {placed}");
+
+    let objects = |s: &mut Session| vectorcraft_pdf::import(&print(s, json!({})).0).unwrap().node_count();
+    let while_edited = objects(&mut s);
+    s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+    assert_eq!(objects(&mut s), while_edited);
+}
+
+/// While a symbol without an instance is edited, its art on the editing layer, far left of the object that
+/// prints, moves no page and is not in the job.
+#[test]
+fn the_layer_of_an_edited_symbol_does_not_print() {
+    let (mut s, _) = session();
+    let dot = s.execute("shape.ellipse", &json!({"x": 40, "y": 20, "width": 20, "height": 20})).unwrap()["id"].clone();
+    s.execute("symbol.new", &json!({"name": "Dot", "ids": [dot], "keepArt": true})).unwrap();
+    s.execute("print.setup", &json!({"settings": {"artboards": "ignore", "scaling": "tileFull", "autoRotate": false}})).unwrap();
+    s.execute("symbol.edit", &json!({"name": "Dot", "x": -300, "y": 20})).unwrap();
+    assert!(s.doc().unwrap().doc.symbol_edit.is_some());
+
+    // The rectangle starts at 10, with half of its stroke left of that.
+    let near = |at: &Value| (at.as_f64().unwrap() - 10.0).abs() < 2.0;
+    let preview = s.execute("print.preview", &json!({})).unwrap();
+    assert!(near(&preview["sheets"][0]["area"][0]), "the preview: {}", preview["sheets"][0]);
+    let tiling = s.execute("print.tiling", &json!({})).unwrap();
+    assert!(near(&tiling["pages"][0]["page"][0]), "the pages on the canvas: {}", tiling["pages"][0]);
+    let placed = s.execute("print.tiling.set", &json!({"origin": [20, 20]})).unwrap();
+    assert!(near(&placed["tileOrigin"]["x"]), "10 pt from the printed area: {placed}");
+
+    let objects = |s: &mut Session| vectorcraft_pdf::import(&print(s, json!({})).0).unwrap().node_count();
+    let while_edited = objects(&mut s);
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert_eq!(objects(&mut s), while_edited);
+}
+
 #[test]
 fn a_hidden_symbol_root_recovers_its_printed_link_and_warns_until_it_can() {
     use crate::tests_links::{Folder, RED, open, place, png, save, session, write};
@@ -182,12 +237,11 @@ fn print_fallback_warnings_follow_the_selected_sheets() {
     }
 }
 
-#[test]
-fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
+/// A session whose document places a file that holds `count` placed files without art, each read already.
+fn session_placing(count: usize) -> Session {
     use std::sync::Arc;
 
     use craft_geom::{Affine, Rect};
-    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
     use vectorcraft_doc::{Document, ImageBlob, LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
 
     let (mut s, _) = session();
@@ -206,7 +260,7 @@ fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
     let data = ImageBlob::new("application/json", b"verified-test-placement".to_vec());
     let mut parent = Document::new(40.0, 40.0);
     let mut children = Vec::new();
-    for i in 0..=MAX_PLACED_READS {
+    for i in 0..count {
         let child = placement(format!("preflight-policy-child-{i}"));
         let id = NodeId(1000 + i as u64);
         parent.images.insert(child.key.clone(), ImageBlob { proxy: Some(preview.clone()), ..data.clone() });
@@ -223,6 +277,31 @@ fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
     let id = doc.alloc_id();
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(root)))).unwrap();
+    s
+}
+
+/// The warnings of previews in output drawn in pixels say that they count only part of the art when a
+/// placed file that the output shows holds more placed files than are inspected. So does the check of a
+/// document that prints as a bitmap.
+#[test]
+fn pixel_output_warns_when_it_inspects_only_part_of_the_placed_files() {
+    for (count, shown, partial) in [(4096, true, false), (4097, true, true), (4097, false, false)] {
+        let mut s = session_placing(count);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+        std::sync::Arc::make_mut(&mut layer.children_mut().unwrap()[0]).visible = shown;
+        let png = s.execute("document.serialize", &json!({"format": "png", "ppi": 72})).unwrap();
+        let told = png["warnings"].to_string();
+        assert_eq!(told.contains("count only part of the placed artwork"), partial, "{count}, shown: {shown}: {told}");
+        s.execute("print.setup", &json!({"settings": {"advanced": {"printAsBitmap": true}}})).unwrap();
+        let told = s.execute("document.preflight", &json!({"output": "print"})).unwrap()["outputWarnings"].to_string();
+        assert_eq!(told.contains("checked only part of the placed artwork"), partial, "print, {count}, shown: {shown}: {told}");
+    }
+}
+
+#[test]
+fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
+    let mut s = session_placing(vectorcraft_doc::placed_document::MAX_PLACED_READS + 1);
     for bitmap in [false, true] {
         let settings = json!({"advanced": {"printAsBitmap": bitmap}});
         s.execute("print.setup", &json!({"settings": settings})).unwrap();
@@ -515,6 +594,74 @@ fn setup_is_saved_with_the_document_as_one_undo_step() {
     let mut v: Value = serde_json::from_slice(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
     v.as_object_mut().unwrap().remove("print_setup");
     assert!(vectorcraft_format::load(v.to_string().as_bytes()).unwrap().print_setup.is_none());
+}
+
+/// The width, in whole points, of the first page `print.preview` lays out for the active document, the paper upright.
+fn upright_page_width(s: &mut Session) -> f64 {
+    let preview = s.execute("print.preview", &json!({"settings": {"autoRotate": false}})).unwrap();
+    preview["sheets"][0]["width"].as_f64().unwrap().round()
+}
+
+#[test]
+fn a_document_never_set_up_prints_on_the_regions_paper() {
+    use crate::cmd::print::Region;
+
+    let (mut s, _) = session();
+    assert_eq!(upright_page_width(&mut s), 612.0, "Letter until the host gives a region");
+    // Canada, Mexico and an American who measures in centimeters are metric and print on Letter. The last region is on
+    // A4, for the Print Tiling check below.
+    let regions = [
+        ("en-US", "letter", 612.0),
+        ("en-US-u-ms-metric", "letter", 612.0),
+        ("fr-CA", "letter", 612.0),
+        ("es-MX", "letter", 612.0),
+        ("en-GB", "a4", 595.0),
+        ("de-DE", "a4", 595.0),
+    ];
+    for (tag, media, width) in regions {
+        s.use_print_region(&Region::from_tag(tag));
+        assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["media"], media, "{tag}");
+        assert_eq!(upright_page_width(&mut s), width, "{tag}");
+        let custom = s.execute("print.preview", &json!({"settings": {"media": "custom", "autoRotate": false}})).unwrap();
+        assert_eq!(custom["sheets"][0]["width"].as_f64().unwrap().round(), width, "{tag}: a custom paper given no size");
+        let tiling = s.execute("print.tiling", &json!({"settings": {"autoRotate": false}})).unwrap();
+        let page = &tiling["pages"][0]["page"];
+        assert_eq!((page[2].as_f64().unwrap() - page[0].as_f64().unwrap()).round(), width, "{tag}: {page}");
+        let (pdf, _) = print(&mut s, json!({"settings": {"autoRotate": false}}));
+        assert_eq!(vectorcraft_pdf::info(&pdf, None).unwrap().pages[0].width.round(), width, "{tag}");
+        assert!(s.doc().unwrap().doc.print_setup.is_none(), "{tag}: printing saves no settings");
+    }
+    // The Print Tiling tool keeps the paper its pages were drawn on.
+    s.execute("print.tiling.set", &json!({"origin": [10, 10]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.print_setup.as_ref().unwrap()["media"], "a4");
+}
+
+#[test]
+fn a_saved_setup_and_the_paper_kept_last_win_over_the_regions() {
+    use crate::cmd::print::Region;
+
+    let (mut s, _) = session();
+    s.use_print_region(&Region::from_tag("de-DE"));
+    s.execute("print.setup", &json!({"settings": {"media": "legal", "copies": 3}})).unwrap();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let v = s.execute("print.setup", &json!({})).unwrap()["settings"].clone();
+    assert_eq!((&v["media"], &v["copies"]), (&json!("legal"), &json!(1)), "the paper kept last, and nothing else");
+    // A kept paper that no longer reads, or whose size can't print, leaves the region's.
+    for kept in [
+        json!({"media": "no such paper"}),
+        json!({"media": 7}),
+        json!({"media": "custom", "width": 2.0, "height": 300.0}),
+        json!({"media": "legal", "height": null}),
+    ] {
+        s.prefs.last_print_paper = kept.as_object().unwrap().clone();
+        assert_eq!(s.first_print_settings(), s.default_print_settings(), "{kept}");
+        assert_eq!(s.first_print_settings().media, vectorcraft_pdf::Media::A4, "{kept}");
+    }
+    // The settings saved with a document stay, whatever is kept.
+    s.execute("print.setup", &json!({"settings": {"media": "tabloid"}})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_eq!(s.first_print_settings().media, vectorcraft_pdf::Media::Tabloid);
+    assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["media"], "legal");
 }
 
 #[test]

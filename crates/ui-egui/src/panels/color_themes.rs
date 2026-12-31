@@ -565,7 +565,11 @@ fn create_controls(app: &mut VectorcraftApp, ui: &mut Ui, d: &mut Draft) {
             d.set_selected(c);
         }
         let can_set = app.session.active().is_some() && d.colors.get(d.sel).is_some();
-        if IconButton::new(icon("paint-bucket")).label(tl!("Set the current fill or stroke to the selected color")).enabled(can_set).show(ui).clicks
+        if IconButton::new(icon("dc-paint-bucket"))
+            .label(tl!("Set the current fill or stroke to the selected color"))
+            .enabled(can_set)
+            .show(ui)
+            .clicks
             == 1
         {
             set_active_color(app, d);

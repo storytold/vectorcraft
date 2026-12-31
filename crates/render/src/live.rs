@@ -119,6 +119,12 @@ fn pixel_step(f: &Frame) -> Option<(usize, f64)> {
     Some(((step + 256.0) as usize, (-step / 4.0).exp2()))
 }
 
+/// The furthest that [`Renderer::widened_piece`] makes a piece of a mesh-warped image reach past its
+/// triangle in frame `f`, in points.
+pub(crate) fn warp_run_spread(f: &Frame) -> f64 {
+    pixel_step(f).map_or(0.0, |(_, pixel)| SPREAD * pixel)
+}
+
 /// Is piece `c` of a mesh-warped image nothing but its image painted into its triangle, by a clip
 /// group or by a white opacity mask, at full opacity in Normal mode?
 pub(crate) fn painted_straight(c: &Node) -> bool {
@@ -258,9 +264,9 @@ impl LiveCache {
         self.warp_edges.clear();
     }
 
-    /// End of frame `stamp` (see [`FrameCache::sweep`]).
+    /// End of frame `stamp` (see [`FrameCache::sweep`] and [`FrameCache::sweep_late`]).
     pub(crate) fn sweep(&mut self, stamp: u64) {
-        self.expanded.sweep(stamp);
+        self.expanded.sweep_late(stamp);
         self.meshes.sweep(stamp);
         self.walks.sweep(stamp);
         self.distorted.sweep(stamp);
@@ -494,7 +500,7 @@ pub(crate) fn refresh_placed_files<'a>(symbols: &SymbolBoxes<'a>, art: impl Into
 }
 
 /// The symbols that the 3D effects of `n`, and of the type path of type `n`, map onto their faces.
-fn mapped_symbols(n: &Node) -> Vec<String> {
+pub(crate) fn mapped_symbols(n: &Node) -> Vec<String> {
     let mut names = crate::effects::graphic_symbols(n);
     if let NodeKind::Text(t) = &n.kind
         && let Some(paint) = t.type_path_paint.as_deref()

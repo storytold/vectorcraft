@@ -282,6 +282,18 @@ fn drop_hidden_members(n: &mut Node, clips: &mut HashSet<NodeId>) {
     }
 }
 
+/// `doc` with its live geometry effects applied and the instances of symbols that hold such effects
+/// replaced by their art, as the writer applies and replaces them with `opts`.
+fn baked_as_written(doc: &Document, opts: &ExportOptions) -> Document {
+    use vectorcraft_render::effects::{self, stroke::without_lobe_fallback};
+
+    let hidden = opts.hidden_layers;
+    let masks = opts.profile != vectorcraft_svg::Profile::Tiny12;
+    let layers = effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden, masks, tiles: true };
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    without_lobe_fallback(|| effects::bake_document_placing_symbols(&scoped, true, layers)).unwrap_or_else(|| scoped.into_owned())
+}
+
 /// Encode `doc` as SVG (or gzipped, SVGZ): one file per chosen artboard, with the images they
 /// link to and the writer's warnings.
 pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: LinkBase<'_>) -> Result<Encoded, String> {
@@ -322,14 +334,17 @@ fn encode_flattening(
     let regions: Option<Vec<craft_geom::Rect>> =
         chosen.then(|| boards.iter().flatten().filter_map(|b| doc.artboards.get(*b)).map(|a| a.rect).collect());
     let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
+    let _written = crate::cmd::rasterfx::WrittenHidden::enter(hidden);
     // Linked images written as links are checked where they are written.
     if !links && !warnings.is_empty() {
         let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
-        warnings = crate::cmd::fonts::drawn_preview_warnings(&warnings, over.as_ref().unwrap_or(doc), &[], None, hidden);
+        let written = over.as_ref().unwrap_or(doc);
+        let tiny = (opts.profile == vectorcraft_svg::Profile::Tiny12).then(|| crate::cmd::links::without_svg_tiny_masks(written, opts.hidden_layers));
+        warnings = crate::cmd::fonts::drawn_preview_warnings(&warnings, tiny.as_ref().unwrap_or(written), &[], None, hidden);
     }
-    // Inspect original visible text before effects are flattened. Some SVG export paths turn
-    // type into pixels, bypassing the lower-level text writer's omission warning.
-    let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref());
+    // Inspect the original text that the file holds before effects are flattened. Some SVG export
+    // paths turn type into pixels, bypassing the lower-level text writer's omission warning.
+    let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref(), hidden);
     use crate::cmd::rasterfx::{BLENDS_LOST, contour_counts, contour_warnings, rasterize_band_warning};
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
     use vectorcraft_render::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
@@ -391,16 +406,17 @@ fn encode_flattening(
         let regions = regions.as_deref().unwrap_or_default();
         enc.add_warnings(super::export::contour_warnings_over(doc, regions, hidden, |artwork| flatten(artwork).0));
     }
-    // Outlines and embedded fonts use the fallback font. Check the source while it still
+    // Outlines and fonts embedded in SVG 1.1 use the fallback font. Check the source while it still
     // contains type that the raster preparation turns into images. A chosen artboard's file shows
     // only the type of the art over it: an image that reaches the artboard with nothing but its
-    // padding shows none.
-    let substitution_warning = (opts.outline_text || opts.embed_fonts)
-        .then(|| {
-            let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
-            crate::cmd::fonts::substitution_warning(doc, &over.as_ref().unwrap_or(doc).layers, None, hidden)
-        })
-        .flatten();
+    // padding shows none. Without those options only type the writer can't keep as text uses the
+    // fallback font, so the check waits for the files.
+    let font_warnings = |kept: &crate::cmd::fonts::KeptType<'_>| {
+        let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
+        let kept = (!(opts.outline_text || (opts.embed_fonts && filters))).then_some(kept);
+        crate::cmd::fonts::svg_font_warnings(doc, &over.as_ref().unwrap_or(doc).layers, hidden, !filters, kept)
+    };
+    let mut written_type = vectorcraft_svg::WrittenType::default();
     let source = doc;
     let doc = flat.as_ref().unwrap_or(source);
     // One renderer measures the art over every artboard: each 3D solid is built once.
@@ -444,20 +460,24 @@ fn encode_flattening(
             }
         }
         enc.add_setting_notes(out.setting_notes);
+        written_type.add(out.written_type);
         enc.files.push((artboard, if compressed { vectorcraft_svg::compress_bytes(&bytes) } else { bytes }));
     }
     // The writer finds only the finished pixels of the raster effects made into images.
-    lost.note_over(source, regions.as_deref(), hidden, opts.profile == vectorcraft_svg::Profile::Tiny12, &mut enc.warnings);
+    lost.note_over(source, regions.as_deref(), hidden, !filters, &mut enc.warnings);
+    lost.note_unturned(source, regions.as_deref(), hidden, !filters, &mut enc.warnings);
+    lost.note_resolution_over(source, doc, regions.as_deref(), hidden, !filters, &mut enc.warnings);
     checks.warn(&mut enc.warnings);
     if let Some(previews) = previews {
+        let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
+        previews.left_out(crate::cmd::fonts::placed_left_out(over.as_ref().unwrap_or(doc), hidden));
         previews.warn(&mut enc.warnings);
     }
     if written_blend_loss.get() {
         enc.warnings.push(BLENDS_LOST.into());
     }
-    if let Some(w) = substitution_warning {
-        enc.warnings.push(w);
-    }
+    let art = || Cow::Owned(baked_as_written(doc, &opts));
+    enc.warnings.extend(font_warnings(&crate::cmd::fonts::KeptType { written: &written_type, art: &art }));
     for warning in text_warnings {
         if !enc.warnings.contains(&warning) {
             enc.warnings.push(warning);
@@ -465,7 +485,117 @@ fn encode_flattening(
     }
     let uncut = written_strokes_warning(source, regions.as_deref().unwrap_or_default(), &opts, uncut_before);
     enc.warnings.extend(uncut.map(str::to_owned));
+    let members = member_effects_warning(doc, regions.as_deref().unwrap_or_default(), &opts, &lost.members_left);
+    enc.warnings.extend(members.map(str::to_owned));
+    enc.areas = regions;
+    enc.held = super::HeldArt { hidden, masks: opts.profile != vectorcraft_svg::Profile::Tiny12, tiles: true, non_printing: true };
     Ok(enc)
+}
+
+/// The warning for raster effects that prepared `doc` still has on the members of live objects, or that
+/// the objects of `left` have or lost ([`LostImages::members_left`]), in the art over `regions` that an SVG
+/// with options `opts` writes ([`warning_art`]). An empty region list means the whole document.
+fn member_effects_warning(
+    doc: &Document,
+    regions: &[craft_geom::Rect],
+    opts: &ExportOptions,
+    left: &crate::cmd::rasterfx::MembersLeft,
+) -> Option<&'static str> {
+    use crate::cmd::rasterfx::{MEMBER_EFFECTS_LOST, holds_member_effects};
+    use vectorcraft_render::effects::stroke::without_lobe_fallback;
+
+    let filters = opts.profile != vectorcraft_svg::Profile::Tiny12;
+    // Checked first: the written art is a copy.
+    if !holds_member_effects(doc, filters, left) {
+        return None;
+    }
+    // Finding the art over the regions draws again, which reports nothing of its own.
+    let written = without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| warning_art(doc, regions, opts)));
+    holds_member_effects(&written, filters, left).then_some(MEMBER_EFFECTS_LOST)
+}
+
+/// An SVG warns about the Rasterize effect of a live object's members that it leaves out, when the
+/// live object is in the art of the chosen artboard.
+#[cfg(test)]
+#[test]
+fn svg_warns_of_member_effects_only_when_it_writes_their_object() {
+    use crate::cmd::rasterfx::MEMBER_EFFECTS_LOST;
+    use craft_geom::{Affine, Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Symbol};
+    use vectorcraft_render::effects::new_effect;
+
+    let mut base = Document::new(100.0, 100.0);
+    base.raster_effects_ppi = 72.0;
+    let mut second = base.artboards[0].clone();
+    second.id += 1;
+    second.rect = Rect::new(700.0, 0.0, 800.0, 100.0);
+    base.artboards.push(second);
+    let mut appearance = Appearance::default_art();
+    appearance.effects.push(new_effect("rasterize", &json!({})).unwrap());
+
+    // Preparation keeps a blend spaced by distance live in a symbol.
+    for (spacing, kept) in [(BlendSpacing::Steps(1), false), (BlendSpacing::Distance(10.0), true)] {
+        let mut doc = base.clone();
+        let mut key = |x: f64| Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0)), appearance.clone()));
+        let children = vec![key(710.0), key(760.0)];
+        let blend = NodeKind::Blend { children, spec: Box::new(BlendSpec { spacing, ..Default::default() }) };
+        let art = Arc::new(Node::new(doc.alloc_id(), blend));
+        doc.symbols.push(Symbol { name: "Blend".into(), art, dynamic: false });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Blend".into(), xf: Affine::IDENTITY });
+        doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+        for profile in ["svg11", "tiny12"] {
+            for artboard in [0, 1] {
+                let out = encode(&doc, &json!({"profile": profile, "artboard": artboard}), false, LinkBase::default()).unwrap();
+                let warned = out.warnings.iter().any(|w| w == MEMBER_EFFECTS_LOST);
+                assert_eq!(warned, kept && artboard == 1, "kept {kept}, {profile}, artboard {artboard}: {:?}", out.warnings);
+            }
+        }
+    }
+}
+
+/// The warning is for effects that show: a repeat with more images than one export makes gives it, in an
+/// opacity mask only in a file with masks. A hidden key whose Rasterize effect no step takes gives none.
+#[cfg(test)]
+#[test]
+fn svg_warns_of_member_effects_past_the_image_limit_and_in_masks() {
+    use crate::cmd::rasterfx::MEMBER_EFFECTS_LOST;
+    use craft_geom::{Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, OpacityMask, RepeatKind, RepeatSpec};
+    use vectorcraft_render::effects::{MAX_IMAGE_DRAWS, new_effect};
+
+    for (what, warned) in [("a hidden key", [false, false]), ("a repeat", [true, true]), ("a repeat in a mask", [true, false])] {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 72.0;
+        let mut rasterized = Appearance::default_art();
+        rasterized.effects.push(new_effect("rasterize", &json!({})).unwrap());
+        let mut square = |x: f64, size: f64, look: &Appearance| {
+            Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 20.0, x + size, 20.0 + size)), look.clone())
+        };
+        let object = if what == "a hidden key" {
+            let mut hidden = square(10.0, 20.0, &rasterized);
+            hidden.visible = false;
+            let children = vec![Arc::new(hidden), Arc::new(square(60.0, 20.0, &Appearance::default_art()))];
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+            Node::new(doc.alloc_id(), NodeKind::Blend { children, spec })
+        } else {
+            let mut spec = RepeatSpec::grid(vec![Arc::new(square(10.0, 1.0, &rasterized))], 0.0, 0.0);
+            let backdrop = square(0.0, 80.0, &Appearance::default_art());
+            if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+                let side = MAX_IMAGE_DRAWS.isqrt() as u32 + 1;
+                (*rows, *cols) = (side, side);
+            }
+            let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+            if what == "a repeat" { repeat } else { backdrop.with_mask(Some(Box::new(OpacityMask::new(repeat, true)))) }
+        };
+        doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+        let found = ["svg11", "tiny12"].map(|profile| {
+            let out = encode(&doc, &json!({"profile": profile}), false, LinkBase::default()).unwrap();
+            out.warnings.iter().any(|w| w == MEMBER_EFFECTS_LOST)
+        });
+        assert_eq!(found, warned, "{what}");
+    }
 }
 
 /// The warning for white strokes left in halftone dots since the count was `before`, in the art of

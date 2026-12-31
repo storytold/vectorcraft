@@ -99,6 +99,8 @@ pub(crate) struct Held {
     layer_full: bool,
     /// Whether the context holds the picture of a layer drawn again.
     pictures: bool,
+    /// Whether a filter layer is open in the current context.
+    pub(crate) filter_layer: bool,
 }
 
 /// What each object of made art counts as besides its paths, in path elements.
@@ -390,11 +392,13 @@ impl Renderer {
     /// context, so the layer keeps its art unless an enclosing layer is drawn again.
     pub(crate) fn in_filter_layer<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {
         let outer = self.held.layer_limit;
+        let outer_filter = std::mem::replace(&mut self.held.filter_layer, true);
         self.held.layer_limit = outer.or(Some(u64::MAX));
         self.nested += 1;
         let out = draw(self);
         self.nested -= 1;
         self.held.layer_limit = outer;
+        self.held.filter_layer = outer_filter;
         out
     }
 
@@ -1068,6 +1072,52 @@ mod tests {
         assert_eq!((QUEUES_RENDERED.get(), LAYERS_REDRAWN.get()), before);
         assert!(whole.pixel(0, 55)[3] > 0 && whole.pixel(65, 55)[3] > 0);
         assert!(parts.pixels == whole.pixels);
+    }
+
+    #[test]
+    fn a_warped_image_shadow_filter_draws_the_same_pixels_at_the_frame_edge() {
+        use vectorcraft_doc::live::mesh_warp_image;
+        use vectorcraft_doc::{ImageBlob, ImageObject};
+
+        let d = page(|d| {
+            let rgba = [255, 0, 0, 128].repeat(16);
+            let png = crate::encode::png::encode(&rgba, 4, 4, &Default::default()).unwrap();
+            d.images.insert("warp".into(), ImageBlob::png(png));
+            let im = ImageObject {
+                key: "warp".into(),
+                width: 4,
+                height: 4,
+                xf: Affine::translate((40.0, 12.0)) * Affine::scale_non_uniform(8.0, 6.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+            let mut warp = mesh_warp_image(&image, &im, &|p| craft_geom::Point::new(p.x, p.y + (p.x - 40.0) / 8.0), 1, false, false);
+            warp.appearance
+                .effects
+                .push(effect("stylize.dropShadow", serde_json::json!({"mode": "normal", "opacity": 100, "x": 0, "y": 30, "blur": 4})));
+            vec![warp]
+        });
+        let render = |width| {
+            let mut r = Renderer::new();
+            r.threads = 0;
+            let opts = RenderOptions { background: None, shadows_only: true, ..Default::default() };
+            let before = fx::silhouettes();
+            let budget = fx::SHADOW_PIXEL_BUDGET.replace(0.0);
+            let image = r.render(&d, width, 96, Affine::IDENTITY, &opts);
+            fx::SHADOW_PIXEL_BUDGET.set(budget);
+            assert!(r.shadows.is_empty());
+            assert_eq!(fx::silhouettes() - before, 1, "the filter draws one silhouette with the raster budget disabled");
+            image
+        };
+        let direct = render(64);
+        let large = render(96);
+        assert!(large.pixel(63, 55)[3] > 0);
+        let rows = direct.pixels.as_chunks::<{ 64 * 4 }>().0.iter().zip(large.pixels.as_chunks::<{ 96 * 4 }>().0);
+        for (y, (direct_row, large_row)) in rows.enumerate() {
+            assert_eq!(direct_row[..], large_row[..64 * 4], "row {y}");
+        }
     }
 
     /// The limit leaves out only the art that live objects and effects make, and what comes after it

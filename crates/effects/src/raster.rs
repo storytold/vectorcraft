@@ -8,6 +8,7 @@ use vectorcraft_doc::appearance::{MAX_RASTERIZE, effects_paint_without_input};
 use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
+use vectorcraft_doc::symbol_overrides::shared_art_in_images;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, ImageMarks, Node, NodeKind, RasterColorModel};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
@@ -22,6 +23,9 @@ pub use vectorcraft_doc::appearance::RASTERIZE;
 
 /// The largest Gaussian Blur radius drawn, in points; a larger stored radius is drawn as this one.
 pub const GAUSSIAN_BLUR_MAX_RADIUS: f64 = 1000.0;
+
+/// The farthest a Drop Shadow is moved along each axis, in points; a larger stored offset is drawn as this one.
+pub const SHADOW_MAX_OFFSET: f64 = 1e4;
 
 /// The pixels effects run on, in document units (a point each by default).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -273,6 +277,15 @@ impl Rasterize {
     /// document's raster effects resolution) when it takes the document's.
     pub fn cell(&self, line: f64) -> f64 {
         self.ppi.map_or(line, |ppi| 72.0 / ppi)
+    }
+
+    /// Whether [`Self::apply`] gives the raster pixels along the image's edges the share of them that it
+    /// covers when the art was drawn with hard edges. In a turned view, and where the image's pixels are
+    /// left as drawn, such a pixel is painted in full or not at all.
+    pub fn softens_edges(&self, space: &PixelSpace) -> bool {
+        let straight = matches!(space.to_doc.as_coeffs(), [_, b, c, _, _, _] if b == 0.0 && c == 0.0);
+        let wide = self.cell(space.line) / space.px;
+        straight && (self.white || wide > 1.0 || (wide == 1.0 && self.color_model == RasterColorModel::Bitmap))
     }
 
     /// These options at `ppi` when they take the document's resolution.
@@ -656,8 +669,8 @@ fn read_raster(effects: &[Effect]) -> Vec<RasterFx> {
                 "stylize.dropShadow" => RasterFx::DropShadow {
                     mode: blend_mode(text(&p, "mode", "multiply")),
                     opacity: opacity(&p),
-                    dx: num(&p, "x", 7.0).clamp(-1e4, 1e4),
-                    dy: num(&p, "y", 7.0).clamp(-1e4, 1e4),
+                    dx: num(&p, "x", 7.0).clamp(-SHADOW_MAX_OFFSET, SHADOW_MAX_OFFSET),
+                    dy: num(&p, "y", 7.0).clamp(-SHADOW_MAX_OFFSET, SHADOW_MAX_OFFSET),
                     blur,
                     color: color_param(&p, Color::BLACK),
                     darkness: text(&p, "shade", "color")
@@ -1100,7 +1113,7 @@ impl ImageDraws {
 }
 
 /// The number of image placements made by a Transform effect that moves or copies the image.
-fn transform_image_places(p: &Value, seed: u64) -> Option<usize> {
+pub(crate) fn transform_image_places(p: &Value, seed: u64) -> Option<usize> {
     let (map, copies) = crate::distort::transform_map(Rect::ZERO, p, seed);
     (copies > 0 || map != Affine::IDENTITY).then_some(copies + 1)
 }
@@ -1119,11 +1132,8 @@ fn image_steps(effects: &[Effect], moves_art: &[usize], seed: u64) -> Option<Vec
             return Some(if crate::is_raster(&e.id) { ImageStep::Paint } else { ImageStep::Other });
         }
         let p = merged_params(&e.id, &e.params);
-        if !flag(&p, "objects", true) {
-            return None;
-        }
         if moves_art.binary_search(&i).is_ok() {
-            return Some(ImageStep::Other);
+            return flag(&p, "objects", true).then_some(ImageStep::Other);
         }
         transform_image_places(&p, seed).map(ImageStep::Move)
     };
@@ -1268,9 +1278,8 @@ impl ImageRoom {
     /// The room for a list of effects that no other image is around.
     const WHOLE: Self = Self { draws: MAX_IMAGE_DRAWS, each: 1, images: 0 };
 
-    /// The room for the images that the own effects of `n` place, next to those around the symbol
-    /// instances and inline graphics whose art `n` is in ([`ImageMarks::symbol_images`]). All of it when
-    /// no such image is around `n`: the list `n` had before its images were placed was counted as a whole.
+    /// Room for `n`'s own images, including placements around the art that contains it.
+    /// Placements from `n`'s own list already count together.
     fn in_symbols(n: &Node) -> Self {
         match n.extras().image_marks.as_deref().filter(|marks| marks.symbol_images > 0) {
             Some(marks) => Self { draws: MAX_IMAGE_DRAWS, each: marks.draws.max(1), images: marks.symbol_images },
@@ -1432,11 +1441,24 @@ pub fn white_image_outline(effects: &[Effect], bounds: Option<Rect>, ppi: f64, s
 /// `outline`. Places that overlap cover, under the nonzero rule, all that any of them covers: each
 /// is the area of `outline` with its contours one way round ([`one_way_outline`]), so that they do
 /// not cancel out. The path holds the places that [`outline_in_places`] does.
-pub fn placed_outline((outline, rule): &(BezPath, FillRule), maps: &[Affine]) -> (BezPath, FillRule) {
-    let held = held_places(outline, maps);
-    match boxes_overlap(outline.bounding_box(), &held).then(|| one_way_outline(outline, *rule, held.len())).flatten() {
-        Some(area) => (in_places(&area, &held), FillRule::NonZero),
-        None => (in_places(outline, &held), *rule),
+pub fn placed_outline(outline: &(BezPath, FillRule), maps: &[Affine]) -> (BezPath, FillRule) {
+    OutlinePlacements::default().place(outline, maps)
+}
+
+/// The placement budget shared by the parts of one outline.
+#[derive(Default)]
+pub struct OutlinePlacements {
+    spent: Option<Budget>,
+}
+
+impl OutlinePlacements {
+    /// Places this part's outlines within the remaining budget.
+    pub fn place(&mut self, (outline, rule): &(BezPath, FillRule), maps: &[Affine]) -> (BezPath, FillRule) {
+        let held = held_places(outline, maps, &mut self.spent);
+        match boxes_overlap(outline.bounding_box(), &held).then(|| one_way_outline(outline, *rule, held.len())).flatten() {
+            Some(area) => (in_places(&area, &held), FillRule::NonZero),
+            None => (in_places(outline, &held), *rule),
+        }
     }
 }
 
@@ -1459,21 +1481,20 @@ pub fn members_outline(group: &Node, outline: &dyn Fn(&Node) -> Option<(BezPath,
 /// that do not flatten it, until `outline` in all of them would pass the anchors or the lines that
 /// geometry effects may make of a path ([`Budget::EFFECTS`]). A place left out fails an evaluation
 /// that requires whole effects ([`crate::try_whole_effects`]).
-fn held_places(outline: &BezPath, maps: &[Affine]) -> Vec<Affine> {
+fn held_places(outline: &BezPath, maps: &[Affine], spent: &mut Option<Budget>) -> Vec<Affine> {
     let mut held = vec![];
-    let mut spent: Option<Budget> = None;
     for map in maps.iter().rev() {
         let det = map.determinant();
         if !det.is_finite() || det.abs() <= 1e-12 {
             continue;
         }
         let cost = Budget::of(&PathData::from_bezpath(&(*map * outline.clone())));
-        let total = spent.map_or(cost, |s| s.plus(cost));
+        let total = spent.map_or(cost, |used| used.plus(cost));
         if spent.is_some() && !Budget::EFFECTS.fits(total) {
             crate::note_incomplete_effect();
             break;
         }
-        spent = Some(total);
+        *spent = Some(total);
         held.push(*map);
     }
     held
@@ -1506,7 +1527,19 @@ pub fn nested_places(maps: &[Affine], inner: &[Affine]) -> Vec<Affine> {
 /// The contours of `outline` itself in the places that [`placed_outline`] holds, as one path: what a
 /// highlight draws and what bounds are measured on. Places that overlap can cancel out in it.
 pub fn outline_in_places(outline: &BezPath, maps: &[Affine]) -> BezPath {
-    in_places(outline, &held_places(outline, maps))
+    in_places(outline, &held_places(outline, maps, &mut None))
+}
+
+/// Placement parts spend from the same remaining budget.
+#[cfg(test)]
+#[test]
+fn placement_parts_share_the_outline_budget() {
+    let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0));
+    let outline = (square.to_bezpath(), FillRule::NonZero);
+    let mut placements = OutlinePlacements { spent: Some(Budget::EFFECTS.minus(Budget::of(&square))) };
+    let maps = [Affine::IDENTITY];
+    assert_eq!(placements.place(&outline, &maps), outline);
+    assert!(placements.place(&outline, &maps).0.elements().is_empty());
 }
 
 /// The precision of the area [`one_way_outline`] resolves, in points: contours thinner than it are
@@ -1582,6 +1615,17 @@ pub fn staged(n: &Node, at: &[usize]) -> Node {
     marks.images = marks.images.saturating_add(usize::from(!at.is_empty()));
     let mut stage = n.clone();
     hide(&mut stage.appearance.effects, at);
+    if !at.is_empty()
+        && crate::reshape::images_as_whole(n)
+        && let Some(children) = n.children()
+    {
+        // Members already count any enclosing placements. Add this one.
+        stage.extras_mut().image_marks = Some(Box::new(ImageMarks { draws: places, images: 1, ..Default::default() }));
+        let children = children.iter().map(|c| shared_art_in_images(c, &stage).map_or_else(|| Arc::clone(c), Arc::new)).collect();
+        if let Some(slot) = stage.children_mut() {
+            *slot = children;
+        }
+    }
     stage.extras_mut().image_marks = Some(Box::new(marks));
     stage
 }
@@ -1614,8 +1658,19 @@ pub fn stage_maps(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathD
 /// [`stage_maps`], or `None` when it would give more than `most` maps. No copy after the first one past
 /// `most` is made to find that out, and no map of the Transform effect that makes it.
 pub(crate) fn stage_maps_within(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry), most: usize) -> Option<Vec<Affine>> {
+    stage_maps_within_reporting(n, at, geometry, most, crate::note_incomplete_effect)
+}
+
+/// Like [`stage_maps_within`], with a separate report for copies omitted from the returned maps.
+pub(crate) fn stage_maps_within_reporting(
+    n: &Node,
+    at: &[usize],
+    geometry: &dyn Fn(&[Effect]) -> (PathData, Carry),
+    most: usize,
+    omitted: impl FnMut(),
+) -> Option<Vec<Affine>> {
     let moves_art = image_marks_within(n).moves_art;
-    let (maps, _) = placed_art((&n.appearance.effects, &moves_art), at, geometry, n.id.0, (most, &mut |_, _| Some(())))?;
+    let (maps, _) = placed_art((&n.appearance.effects, &moves_art), at, geometry, n.id.0, (most, &mut |_, _| Some(())), omitted)?;
     lowest_first(maps)
 }
 
@@ -1626,13 +1681,12 @@ type EachStep<'a> = &'a mut dyn FnMut(&mut Value, Affine) -> Option<()>;
 /// [`stage_maps`] that calls `each` for each of the Transform effects, in order.
 pub(crate) fn stage_maps_with(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry), each: EachStep<'_>) -> Option<Vec<Affine>> {
     let moves_art = image_marks_within(n).moves_art;
-    let (maps, _) = placed_art((&n.appearance.effects, &moves_art), at, geometry, n.id.0, (usize::MAX, each))?;
+    let (maps, _) = placed_art((&n.appearance.effects, &moves_art), at, geometry, n.id.0, (usize::MAX, each), crate::note_incomplete_effect)?;
     lowest_first(maps)
 }
 
-/// `maps` of [`placed_art`] in the order the images paint, or `None` when one is not a number.
-fn lowest_first(mut maps: Vec<Affine>) -> Option<Vec<Affine>> {
-    maps.reverse();
+/// `maps` of [`placed_art`] in paint order (lowest first), or `None` when one is not a number.
+fn lowest_first(maps: Vec<Affine>) -> Option<Vec<Affine>> {
     maps.iter().all(|m| m.is_finite()).then_some(maps)
 }
 
@@ -1661,7 +1715,8 @@ impl StagedArt {
         let paints = |s: &ImageStep| matches!(s, ImageStep::Paint | ImageStep::Image);
         let inner = last_image_run(effects, moves_art, seed, &ImageRoom::WHOLE).filter(|run| run.tail.iter().all(paints));
         match inner {
-            Some(run) => placed_art((effects, moves_art), &run.at, geometry, seed, (usize::MAX, &mut |_, _| Some(()))).map(|(_, art)| art),
+            Some(run) => placed_art((effects, moves_art), &run.at, geometry, seed, (usize::MAX, &mut |_, _| Some(())), crate::note_incomplete_effect)
+                .map(|(_, art)| art),
             None => {
                 let (path, carry) = geometry(effects);
                 Some(StagedArt { path, places: vec![Affine::IDENTITY], carry })
@@ -1719,16 +1774,17 @@ impl StagedArt {
     }
 }
 
-/// The maps of [`stage_maps`], the original's first and then each copy's, and the art with those
+/// The maps of [`stage_maps`] in paint order (lowest first, topmost last), and the art with those
 /// Transform effects applied. The Transform effects of `effects` at `moves_art` move the art
 /// ([`within_image_limits`]). `None` past `most` maps ([`stage_maps_within`]). `each` is called for
-/// each of the Transform effects at `at`.
+/// each of the Transform effects at `at`. `omitted` reports copies left out of these maps.
 fn placed_art(
     (effects, moves_art): (&[Effect], &[usize]),
     at: &[usize],
     geometry: &dyn Fn(&[Effect]) -> (PathData, Carry),
     seed: u64,
     (most, each): (usize, EachStep<'_>),
+    mut omitted: impl FnMut(),
 ) -> Option<(Vec<Affine>, StagedArt)> {
     if most == 0 {
         return None;
@@ -1764,15 +1820,32 @@ fn placed_art(
                 return None;
             }
             if made < copies && !vectorcraft_doc::live::copies_left_out() {
-                crate::note_incomplete_effect();
+                omitted();
             }
+            let copies_above = crate::distort::TransformOptions::of(&p).copies_above;
             let placed = maps.clone();
             let mut xf = Affine::IDENTITY;
-            for _ in 0..made {
-                xf = m * xf;
-                maps.extend(placed.iter().map(|x| xf * *x));
-                #[cfg(test)]
-                COPY_MAPS_MADE.set(COPY_MAPS_MADE.get() + placed.len());
+            if copies_above {
+                for _ in 0..made {
+                    xf = m * xf;
+                    maps.extend(placed.iter().map(|x| xf * *x));
+                    #[cfg(test)]
+                    COPY_MAPS_MADE.set(COPY_MAPS_MADE.get() + placed.len());
+                }
+            } else {
+                let mut below = Vec::with_capacity(made);
+                for _ in 0..made {
+                    xf = m * xf;
+                    below.push(xf);
+                    #[cfg(test)]
+                    COPY_MAPS_MADE.set(COPY_MAPS_MADE.get() + placed.len());
+                }
+                let mut ordered = Vec::with_capacity((made + 1) * placed.len());
+                for xf in below.into_iter().rev() {
+                    ordered.extend(placed.iter().map(|x| xf * *x));
+                }
+                ordered.extend(placed);
+                maps = ordered;
             }
         }
         b = art.bounds().unwrap_or(b);
@@ -2076,40 +2149,46 @@ thread_local! {
 
 /// The Transform effects of a group, layer or live object whose members are being evaluated before
 /// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped. An Offset Path
-/// effect among those effects ([`LATER_OFFSET`]) and an Outline Stroke effect
-/// ([`crate::reshape::OutlinedMembers`]) count until then too.
+/// effect among those effects ([`LATER_OFFSET`]), an Outline Stroke effect
+/// ([`crate::reshape::OutlinedMembers`]) and effects that reshape the art of symbol instances
+/// ([`crate::reshape::ReshapedInstances`]) count until then too.
 pub(crate) struct LaterGroups {
     was: Affine,
     offset: bool,
     _outlined: crate::reshape::OutlinedMembers,
+    _instances: crate::reshape::ReshapedInstances,
 }
 
 impl LaterGroups {
     /// Add the Transform effects of `owner`, such an object ([`contents_step`]), to those the
     /// members will still go through.
     pub(crate) fn enter(owner: &Node) -> Self {
-        Self::enter_outlined(&owner.appearance.effects, owner.id.0, crate::reshape::OutlinedMembers::enter_node(owner))
+        let effects = &owner.appearance.effects;
+        Self::enter_outlined(effects, owner.id.0, effects, crate::reshape::OutlinedMembers::enter_node(owner))
     }
 
     /// [`Self::enter`] for `effects`, applied to the art of the object `seed` names.
     pub(crate) fn enter_effects(effects: &[Effect], seed: u64) -> Self {
-        Self::enter_outlined(effects, seed, crate::reshape::OutlinedMembers::enter(effects))
+        Self::enter_outlined(effects, seed, effects, crate::reshape::OutlinedMembers::enter(effects))
     }
 
-    fn enter_outlined(effects: &[Effect], seed: u64, outlined: crate::reshape::OutlinedMembers) -> Self {
+    /// [`Self::enter_effects`], with the art of symbol instances reshaped as `reshaping` does
+    /// ([`crate::reshape::ReshapedInstances`]).
+    fn enter_outlined(effects: &[Effect], seed: u64, reshaping: &[Effect], outlined: crate::reshape::OutlinedMembers) -> Self {
         let (was, offset) = (LATER_GROUPS.with(|l| l.get()), LATER_OFFSET.with(|l| l.get()));
         LATER_OFFSET.with(|l| l.set(offset || crate::offset::offsets(effects)));
         if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
-        LaterGroups { was, offset, _outlined: outlined }
+        LaterGroups { was, offset, _outlined: outlined, _instances: crate::reshape::ReshapedInstances::enter(reshaping) }
     }
 
-    /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order.
+    /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order. They run
+    /// on members that are drawn already, so the symbol instances still in those stay as they are.
     pub(crate) fn enter_listed(fx: &[&Effect], seed: u64) -> Self {
         let counted = |e: &&Effect| matches!(&*e.id, "distort.transform" | "path.offsetPath" | "path.outlineStroke");
         let counted: Vec<Effect> = fx.iter().copied().filter(counted).cloned().collect();
-        Self::enter_effects(&counted, seed)
+        Self::enter_outlined(&counted, seed, &[], crate::reshape::OutlinedMembers::enter(&counted))
     }
 
     /// Whether an Offset Path of one of those objects still offsets the members being evaluated.

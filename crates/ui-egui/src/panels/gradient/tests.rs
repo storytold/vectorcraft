@@ -48,6 +48,23 @@ fn a_panel_edit_refused_while_a_run_holds_the_documents_shows_its_error() {
     });
 }
 
+/// The ramp shown for a selection of different fills is the last gradient without its placement, aspect ratio included.
+#[test]
+fn the_ramp_of_mixed_fills_has_no_aspect_ratio() {
+    let mut app = app(json!({"color": "#336699"}));
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("paint.setFill", json!({"color": "#993333"})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut last = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Conic, ..Default::default() });
+    last.pin(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+    last.geom.as_mut().unwrap().aspect = -0.5;
+    last.shape = last.own_shape();
+    last.geom = None;
+    app.session.last_gradient = last;
+    let ramp = fill_draft(&app).expect("different fills").ramp(&app);
+    assert_eq!((ramp.gradient.kind, ramp.shape), (GradientKind::Conic, None));
+}
+
 #[test]
 fn text_range_fill_drafts_use_only_selected_characters() {
     for (start, end) in [(0, 2), (2, 4), (1, 3)] {
@@ -2621,6 +2638,39 @@ fn review_view_sync_keeps_location_restoration_notification() {
     assert!(!app.ui.gradient_panel.location_restored, "drawing the panel consumes the notification once");
     app.sync_views();
     assert!(!app.ui.gradient_panel.location_restored, "later synchronization does not repeat the announcement");
+}
+
+#[test]
+fn fading_a_stop_keeps_the_other_stops_of_each_selected_ramp() {
+    let mut setup = app(json!({"gradient": {"stops": four_stops()}}));
+    let first = setup.session.active().unwrap().selection.objects[0];
+    setup.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    let second = setup.session.active().unwrap().selection.objects[0];
+    let second_stops = json!([
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 0.2, "color": "#00ff00", "opacity": 0.75},
+        {"offset": 1, "color": "#0000ff"},
+    ]);
+    setup.run("paint.setFill", json!({"gradient": {"stops": second_stops}})).unwrap();
+    setup.run("select.set", json!({"ids": [first.0, second.0]})).unwrap();
+    setup.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let ramps = |app: &VectorcraftApp| {
+        [first, second].map(|id| match app.session.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+            Paint::Gradient(g) => g.gradient.stops.clone(),
+            other => panic!("expected a gradient fill, got {other:?}"),
+        })
+    };
+    let original = ramps(&setup);
+    let mut changed = original.clone();
+    for stops in &mut changed {
+        stops[1].opacity = 0.25;
+    }
+    let mut rig = Rig::new(setup);
+    rig.type_into("Opacity", "25");
+    assert_eq!(ramps(&rig.app()), changed);
+    assert_eq!(rig.app().session.selected_stop(), Some(1));
+    rig.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(ramps(&rig.app()), original);
 }
 
 /// A Color Wheel opacity drag on the stop a Location gesture moved past its neighbor inside another edit's preview

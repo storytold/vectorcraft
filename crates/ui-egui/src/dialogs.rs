@@ -5,7 +5,7 @@ pub use vectorcraft_ui_dialogs::{
     circle_options, live_paint_bucket, live_paint_selection, pathfinder_options, save_brush_library, save_style_library, save_swatch_library,
     save_symbol_library, symbol_delete, three_point_arc_options,
 };
-pub(crate) use vectorcraft_ui_dialogs::{simplify_slider, smooth_slider, tool_options};
+pub(crate) use vectorcraft_ui_dialogs::{set_rules, simplify_slider, smooth_slider, tool_options};
 
 pub mod action_batch {
     #[cfg(test)]
@@ -376,14 +376,7 @@ pub mod rename_artboards {
     #[cfg(test)]
     mod tests;
 }
-pub mod repeater_style {
-    #[cfg(test)]
-    pub(crate) use vectorcraft_ui_dialogs::repeater_style::testing::*;
-    pub use vectorcraft_ui_dialogs::repeater_style::*;
-
-    #[cfg(test)]
-    mod tests;
-}
+pub use vectorcraft_ui_dialogs::repeater_options;
 pub(crate) mod revolve {
     #[cfg(test)]
     pub(crate) use vectorcraft_ui_dialogs::revolve::testing::*;
@@ -428,6 +421,7 @@ pub(crate) mod screen_formats {
 pub mod script_check;
 pub mod script_run;
 pub use vectorcraft_ui_dialogs::script_window;
+pub mod selection_tool_settings;
 pub mod select_by_path_options {
     pub use vectorcraft_ui_dialogs::select_by_path_options::*;
 
@@ -643,6 +637,9 @@ mod tests_modal;
 
 #[cfg(test)]
 mod tests_rectangular_grid;
+
+#[cfg(test)]
+mod tests_refused_values;
 
 #[cfg(test)]
 mod tests_shortcut_import;

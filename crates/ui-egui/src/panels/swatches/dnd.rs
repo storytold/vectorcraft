@@ -470,7 +470,7 @@ fn swatch_pattern(d: &Document, name: &str) -> Option<String> {
 fn shown_color_params(paint: &Paint) -> Value {
     match paint.color() {
         Some(c) if !paint.is_registration() => crate::panels::swatch_paint_params(&Paint::solid(c)),
-        _ => crate::panels::swatch_paint_params(paint),
+        _ => crate::panels::stored_paint_params(paint),
     }
 }
 
@@ -495,12 +495,12 @@ pub(super) fn apply_drop(app: &mut VectorcraftApp, drop: Drop) {
         Drop::New { paint, target: Some(t), replace: true, spot }
             if d.swatch(&t).is_some_and(|w| !w.is_reserved() && w.tint_of().is_none() && same_kind(&w.paint, &paint)) =>
         {
-            let p = if spot { shown_color_params(&paint) } else { crate::panels::swatch_paint_params(&paint) };
+            let p = if spot { shown_color_params(&paint) } else { crate::panels::stored_paint_params(&paint) };
             ("swatch.edit", json!({"name": t, "paint": p}))
         }
         Drop::New { paint, target, spot, .. } => {
             // Only a spot color needs a color of its own; other drops keep a tint's link to its base.
-            let mut p = if spot { shown_color_params(&paint) } else { crate::panels::swatch_paint_params(&paint) };
+            let mut p = if spot { shown_color_params(&paint) } else { crate::panels::stored_paint_params(&paint) };
             if paint.color().is_some() {
                 if let Some(g) = target.and_then(|t| group_of(d, &t)) {
                     p["group"] = json!(g);

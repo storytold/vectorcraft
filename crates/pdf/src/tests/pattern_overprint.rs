@@ -188,6 +188,73 @@ fn a_cell_with_a_blending_paint_for_a_pattern_nested_too_deep_knocks_out() {
     }
 }
 
+/// `d` with the patterns "Level 2" to "Level 5", each in the tile of the one before it, and `last` in the
+/// tile of the fifth, which is written as one paint.
+fn nested(mut d: Document, last: Node) -> Document {
+    let painted = |name: &str| {
+        let mut n = square(0.0, 8.0, CYAN);
+        n.appearance.fill_mut().unwrap().paint = pattern_paint(name);
+        n
+    };
+    for (level, art) in [(2, painted("Level 3")), (3, painted("Level 4")), (4, painted("Level 5")), (5, last)] {
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new(&format!("Level {level}"), vec![Arc::new(art)]) });
+    }
+    d
+}
+
+/// An object in the tile of a pattern nested too deep keeps its Isolate Blending in the one paint written
+/// for the tiles: a Screen fill in it does not blend with the art below, so the cell that holds the paint
+/// overprints like the others.
+#[test]
+fn the_paint_for_an_isolated_object_nested_too_deep_does_not_blend() {
+    let mut holder = square(0.0, 8.0, CYAN);
+    holder.appearance.fill_mut().unwrap().paint = pattern_paint("Level 2");
+    let mut last = square(0.0, 5.0, CYAN);
+    last.isolate = true;
+    last.appearance.fill_mut().unwrap().blend = BlendMode::Screen;
+    let d = nested(overprinting(vec![holder]), last);
+    let r = export_with_report(&d, &options()).unwrap();
+    assert!(r.warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w == TILES_KNOCK_OUT), "{:?}", r.warnings);
+    assert_eq!(cell_states(&d, &options()), [Some(SET); 4]);
+    assert!(!text(&r).contains("/BM/Screen"));
+}
+
+/// The one paint written for a pattern nested too deep overprints as the fill in its tile does, unless
+/// that object isolates its blending: its overprint then stays inside it.
+#[test]
+fn the_paint_for_an_isolated_object_nested_too_deep_does_not_overprint() {
+    for isolate in [false, true] {
+        let mut holder = square(0.0, 8.0, CYAN);
+        holder.appearance.fill_mut().unwrap().paint = pattern_paint("Level 2");
+        let mut d = tiled(vec![holder]);
+        add_painted(&mut d, false, false);
+        let mut last = square(0.0, 5.0, MAGENTA);
+        last.isolate = isolate;
+        last.appearance.fill_mut().unwrap().overprint = true;
+        let r = export_with_report(&nested(d, last), &options()).unwrap();
+        assert!(r.warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING), "{:?}", r.warnings);
+        assert_eq!(text(&r).contains("/VCopgs"), !isolate, "isolated: {isolate}");
+    }
+}
+
+/// A pattern whose art crosses many of its tiles may be written as one paint in the cell that holds it. In
+/// a blend mode, that paint would reach the art below the fill, so the cell knocks out.
+#[test]
+fn a_cell_with_a_blending_pattern_that_may_be_one_paint_knocks_out() {
+    for (reach, blend, overprints) in [(5.0, BlendMode::Screen, true), (500.0, BlendMode::Screen, false), (500.0, BlendMode::Normal, true)] {
+        let mut holder = square(0.0, 8.0, CYAN);
+        holder.appearance.fill_mut().unwrap().paint = pattern_paint("Inner");
+        let mut d = overprinting(vec![holder]);
+        let mut inner = square(0.0, reach, CYAN);
+        inner.appearance.fill_mut().unwrap().blend = blend;
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Inner", vec![Arc::new(inner)]) });
+        assert_eq!(cell_states(&d, &options()).contains(&Some(SET)), overprints, "{reach}, {blend:?}");
+    }
+}
+
 #[test]
 fn a_cell_overprints_in_mode_0_in_pdf_a() {
     let mut o = options();
@@ -464,9 +531,9 @@ fn tiles_drawn_one_by_one_that_cannot_overprint_with_their_colors_knock_out() {
     let mut glass = square(0.0, 5.0, MAGENTA);
     glass.appearance.fill_mut().unwrap().opacity = 0.5;
     let mut blended = inline(covered(), true);
-    far_fill(&mut blended).blend = BlendMode::Multiply;
+    far_fill(&mut blended).blend = BlendMode::Difference;
     let mut apart = inline(vec![square(0.0, 5.0, CYAN), square(5.0, 10.0, MAGENTA)], true);
-    far_fill(&mut apart).blend = BlendMode::Multiply;
+    far_fill(&mut apart).blend = BlendMode::Difference;
     let cases = [
         ("no groups", inline(covered(), true), old, true),
         ("translucent art", inline(vec![square(0.0, 10.0, CYAN), glass], true), options(), true),
@@ -478,6 +545,17 @@ fn tiles_drawn_one_by_one_that_cannot_overprint_with_their_colors_knock_out() {
         assert!(text(&r).contains("/VCkogs") && !text(&r).contains("/Ktrue"), "{case}");
         assert_eq!(knocks_out(&r), warns, "{case}: {:?}", r.warnings);
     }
+}
+
+/// A fill in Multiply is not marked to overprint, so its tiles need no state of their own.
+#[test]
+fn tiles_drawn_one_by_one_in_a_multiply_fill_set_no_overprint_state() {
+    let mut d = inline(vec![square(0.0, 10.0, CYAN), square(0.0, 5.0, MAGENTA)], true);
+    far_fill(&mut d).blend = BlendMode::Multiply;
+    let r = written_inline(&d, &options());
+    let pdf = text(&r);
+    assert!(pdf.contains("/Multiply") && !pdf.contains("/VCop") && !pdf.contains("/VCko"));
+    assert!(!knocks_out(&r), "{:?}", r.warnings);
 }
 
 /// A group at the fill's opacity would leave the tiles nothing to overprint.
@@ -548,13 +626,18 @@ fn tiles_drawn_one_by_one_without_overprint_have_no_group() {
     assert_eq!(written_inline(&inline(covered(), true), &discard).bytes, plain.bytes);
 }
 
-/// The canvas draws a fill with a blend mode of its own in that mode only.
+/// The canvas draws a fill with a blend mode of its own in that mode only. The fill is marked to
+/// overprint only for the spot inks that take the mode as Normal, and its tiles knock out within it.
 #[test]
-fn the_tiles_of_a_blending_fill_knock_out_within_it() {
+fn the_tiles_of_a_blending_fill_do_not_overprint() {
     let mut d = tiled(vec![square(0.0, 5.0, CYAN)]);
     let id = add_painted(&mut d, false, true);
-    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
-    assert_eq!(cell_states(&d, &options()), [Some(RESET)]);
+    let mut states = |blend: BlendMode| {
+        d.node_mut(id).unwrap().appearance.fill_mut().unwrap().blend = blend;
+        cell_states(&d, &options())
+    };
+    assert_eq!(states(BlendMode::Multiply), [None], "nothing is set to overprint");
+    assert_eq!(states(BlendMode::Difference), [Some(RESET)]);
 }
 
 #[test]
@@ -562,7 +645,7 @@ fn the_tiles_of_a_translucent_blending_fill_knock_out_in_their_form() {
     let mut d = tiled(vec![square(0.0, 5.0, CYAN)]);
     let id = add_painted(&mut d, false, true);
     let fill = d.node_mut(id).unwrap().appearance.fill_mut().unwrap();
-    fill.blend = BlendMode::Multiply;
+    fill.blend = BlendMode::Difference;
     fill.opacity = 0.5;
 
     let r = export_with_report(&d, &options()).unwrap();

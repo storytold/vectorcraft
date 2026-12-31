@@ -57,6 +57,30 @@ fn proportional_corner_resize_snaps_the_projected_handle_to_pixels() {
     }
 }
 
+/// A proportional resize whose corner is on a target stays there, whichever Smart Guides show, though an
+/// edge runs 3 pt beside the bleed.
+#[test]
+fn a_corner_on_a_target_keeps_the_bleed_from_snapping_with_the_guides_off() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, _) = doc_with_rect();
+    d.setup.bleed = [10.0; 4];
+    let l = d.layers[0].id;
+    // The first is centered on the corner, and the left edge of the second is at x = 413.
+    for r in [Rect::new(380.0, 380.0, 420.0, 420.0), Rect::new(413.0, 0.0, 430.0, 20.0)] {
+        let id = d.alloc_id();
+        d.insert(Some(l), 1, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    }
+    let (s, p) = (Selection::default(), paint());
+    let bounds = OrientedBox::aligned(Rect::new(300.0, 300.0, 400.0, 400.0));
+    for (alignment_guides, anchor_path_labels) in [(true, true), (true, false), (false, true), (false, false)] {
+        let c = ToolContext { alignment_guides, anchor_path_labels, ..cx(&d, &s, &p) };
+        let t = Targets::collect(&d, &[], None).styled(&c);
+        let (a, _) = snap_resize(&c, (&t, 4.0), &bounds, Handle::BottomRight, Affine::IDENTITY, true, false);
+        let corner = a * Point::new(400.0, 400.0);
+        assert!(corner.distance(Point::new(400.0, 400.0)) < 1e-9, "lines {alignment_guides}, labels {anchor_path_labels}: {corner:?}");
+    }
+}
+
 #[test]
 fn proportional_corner_resize_aligns_the_artboard_and_bleed_with_smart_guides() {
     let (mut d, object) = doc_with_rect();

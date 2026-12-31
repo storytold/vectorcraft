@@ -15,7 +15,7 @@ pub use hooks::{HostHooks, ThenPath, ThenPicked};
 pub use records::HostRecords;
 
 use crate::host::{HeldHost, Record, window_dialogs};
-use crate::{indexed_color, live_paint_gaps, option_form, simplify_slider, tool_options};
+use crate::{indexed_color, live_paint_gaps, option_form, repeater_options, simplify_slider, tool_options};
 
 /// The app as the dialogs of this crate see it. `vectorcraft-ui-egui` implements it for its app.
 pub trait HostApp: HeldHost + HostCalls + HostHooks + HostRecords {
@@ -51,6 +51,9 @@ pub trait HostApp: HeldHost + HostCalls + HostHooks + HostRecords {
 
     /// Shows the warnings of `cmd`'s `answer`, or the notice of the plug-in it ran, in the status bar.
     fn show_answer(&mut self, cmd: &str, answer: &Value);
+
+    /// Shows the status message `text`, followed by the list of `warnings` in a command's `answer`.
+    fn status_with_warnings(&mut self, text: String, answer: &Value);
 
     /// Runs `cmd`, which returns a file's bytes, and saves them to a file the user picks. `name` is the file name suggested;
     /// the answer holds the `path` written.
@@ -102,6 +105,8 @@ pub struct OpenDialogs {
     pub indexed: Option<indexed_color::Open>,
     /// The open Gap Options dialog's live preview.
     pub gaps: Option<live_paint_gaps::Open>,
+    /// The open Repeat Options dialog of a Repeater.
+    pub repeater: Option<repeater_options::Open>,
     /// The pending color pick of a tool option in the Properties panel.
     pub tool_color: Option<option_form::ToolColorPick>,
     /// The preferences that switches of the tools' dialogs follow.

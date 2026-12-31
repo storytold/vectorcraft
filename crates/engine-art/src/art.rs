@@ -1,11 +1,14 @@
 //! Helpers that make, place and paint art, for the engine's commands and the feature crates.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft_geom::{Affine, FillRule, PathData};
+use craft_geom::{Affine, FillRule, PathData, Point};
 use vectorcraft_color::cms;
-use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, CharPosition, ColorMode, DocSetup, Document, Node, NodeKind, Scaling, StrokeLayer, TextObject};
+use vectorcraft_color::{Color, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::{
+    Appearance, ChangedMasks, CharPosition, ColorMode, DocSetup, Document, Effect, Node, NodeId, NodeKind, Scaling, StrokeLayer, TextObject,
+};
 
 /// A superscript or subscript in `setup`'s proportions.
 pub fn position_in(setup: &DocSetup, p: CharPosition) -> CharPosition {
@@ -37,8 +40,8 @@ pub fn default_white(mode: ColorMode) -> Color {
 /// points are placed afresh, coloured along the stops, which are given the points' colours).
 pub fn unplaced(paint: &Paint) -> Paint {
     match paint {
-        Paint::Gradient(g) if g.geom.is_some() || g.freeform.is_some() => {
-            let mut out = GradientPaint { geom: None, freeform: None, ..(**g).clone() };
+        Paint::Gradient(g) if g.geom.is_some() || g.freeform.is_some() || g.shape.is_some() => {
+            let mut out = GradientPaint { geom: None, freeform: None, shape: None, ..(**g).clone() };
             if let Some(f) = g.freeform.as_ref().filter(|f| g.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) {
                 // A stop with its point's color and opacity keeps its swatch, tint and plates.
                 let mut stops = f.stops();
@@ -53,6 +56,32 @@ pub fn unplaced(paint: &Paint) -> Paint {
         }
         _ => paint.clone(),
     }
+}
+
+/// [`unplaced`] for a paint that many objects share: a radial, conic or diamond gradient also keeps
+/// the aspect ratio and focal point it had, which it has on each object it fits
+/// ([`GradientPaint::shape`]).
+pub fn unplaced_in_shape(paint: &Paint) -> Paint {
+    let mut out = unplaced(paint);
+    if let (Paint::Gradient(out), Paint::Gradient(given)) = (&mut out, paint) {
+        out.shape = given.own_shape();
+    }
+    out
+}
+
+/// `paint` as a graph keeps it for the characters of its labels: [`unplaced_in_shape`], where a round gradient that was
+/// placed says that it is round. Without a shape, a kept gradient can also be an oval of an older file, which kept none.
+pub fn fitted_to_labels(paint: &Paint) -> Paint {
+    const ROUND: GradientGeom = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 0.0), aspect: 1.0, focal: None };
+
+    let mut out = unplaced_in_shape(paint);
+    if let (Paint::Gradient(out), Paint::Gradient(given)) = (&mut out, paint)
+        && given.geom.is_some()
+        && given.gradient.kind.is_centered()
+    {
+        out.shape.get_or_insert(ROUND);
+    }
+    out
 }
 
 /// Document points per text-space point of `t`'s character strokes, for the commands that read and
@@ -87,15 +116,32 @@ pub fn doc_cms(d: &vectorcraft_doc::Document) -> Arc<cms::Cms> {
 
 /// `node` moved and scaled by `m` as placed art: strokes, effects, pattern tiles and unlinked
 /// opacity masks go along, and so do the strokes in the art of its symbol instances and the pattern
-/// tiles the instances put on that art. The caller places the rest of the symbols' art.
+/// tiles the instances put on that art. The cut corners of live shapes stretch as `m` does. The caller
+/// places the rest of the symbols' art.
 pub fn placed(mut node: Node, m: Affine) -> Node {
-    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_effects::scale_effect), symbol_art_strokes: true, ..Default::default() };
-    vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
-    each_mut(&mut node, &mut |n| {
+    place(&mut node, m, vectorcraft_effects::scale_effect);
+    node
+}
+
+/// [`placed`] for `node`, the art of a placed document that becomes objects of `d`: its effects follow a
+/// placement that turns the art or scales it unevenly, as the canvas draws them
+/// ([`vectorcraft_effects::place_as_objects`]). `within` is the placed document, when effects reshape its
+/// art.
+pub fn placed_as_objects(d: &mut Document, mut node: Node, m: Affine, within: Option<&Node>) -> Node {
+    if vectorcraft_effects::place_as_objects(&mut node, d, m, within, |n, scale| place(n, m, scale)) {
+        vectorcraft_effects::fresh_ids(d, &mut node, &mut HashSet::from([NodeId(0)]));
+    }
+    node
+}
+
+/// Move and scale `node` by `m` ([`placed`]), with the distances of its effects scaled by `effects`.
+fn place(node: &mut Node, m: Affine, effects: fn(&mut Effect, f64)) {
+    let scaling = Scaling { strokes: true, effects: Some(effects), symbol_art_strokes: true, stretch_corners: true, ..Default::default() };
+    vectorcraft_doc::pattern::place_art(node, m, scaling);
+    each_mut_with(node, &mut ChangedMasks::default(), &mut |n| {
         vectorcraft_doc::pattern::transform_pattern_paints(n, m);
         place_override_tiles(n, m);
     });
-    node
 }
 
 /// Visit `n` and every descendant (children and opacity-mask art) mutably.
@@ -108,6 +154,25 @@ pub fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
         for c in ch {
             each_mut(Arc::make_mut(c), f);
         }
+    }
+}
+
+/// [`each_mut`] for one tree of a pass over several, with `masks` for all of them: `f` runs once for each object
+/// in an opacity mask that objects share, and they go on sharing the mask.
+pub fn each_mut_with(n: &mut Node, masks: &mut ChangedMasks, f: &mut impl FnMut(&mut Node)) {
+    f(n);
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        let art = masks.changed(&m.art, |art, masks| {
+            let mut art = (**art).clone();
+            each_mut_with(&mut art, masks, f);
+            Some(Arc::new(art))
+        });
+        if let Some(art) = art {
+            m.art = art;
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        each_mut_with(Arc::make_mut(c), masks, f);
     }
 }
 

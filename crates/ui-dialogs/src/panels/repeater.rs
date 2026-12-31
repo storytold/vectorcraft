@@ -1,13 +1,14 @@
 //! What the dialogs and panels of this crate use of the app's `panels::repeater`.
 
 use super::attributes::side_name;
-use crate::VectorcraftApp;
 use craft::ui::contract::{Bind, Entry, Props, Show as _, ShowContainer as _, TooltipSpec};
 use craft::ui::form::Field;
 use craft::ui::pickers::Select;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater::MIN_FIXED_SEGMENT_GAP;
+
+pub mod sources;
 
 /// The Grid layout's flips: (options key, label, whether it flips alternate grid rows rather than
 /// columns, whether the flip is horizontal rather than vertical along the grid's axes). Each button's
@@ -20,9 +21,18 @@ pub const FLIPS: [(&str, &str, bool, bool); 4] = [
 ];
 
 /// The Hex Grid choices: (`hexGrid` value, name).
-pub fn hex_grids() -> [(&'static str, &'static str); 4] {
-    [("none", tl!("None")), ("auto", tl!("Automatic")), ("hexByRow", tl!("Hex by Row")), ("hexByColumn", tl!("Hex by Column"))]
+pub fn hex_grids() -> [(&'static str, &'static str); 5] {
+    [
+        ("none", tl!("None")),
+        ("auto", tl!("Automatic")),
+        ("hexByRow", tl!("Hex by Row")),
+        ("hexByColumn", tl!("Hex by Column")),
+        (MATCH_SHAPE, tl!("Match Shape Angle")),
+    ]
 }
+
+/// The `hexGrid` value that turns the grid to the hexagon it repeats.
+pub const MATCH_SHAPE: &str = "matchShape";
 
 /// The Grid option that makes a resize change the number of copies.
 pub const RESIZE_COUNT: &str = tl_later!("Resize Changes Copy Count");
@@ -100,8 +110,4 @@ pub fn layout_option(ui: &mut Ui, layout: &str, path: &Value, has_template: bool
         }
     });
     choice
-}
-
-pub(crate) fn selected_template(app: &VectorcraftApp) -> Option<u64> {
-    app.panels_repeater_selected_template()
 }

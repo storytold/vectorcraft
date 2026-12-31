@@ -178,6 +178,7 @@ pub(crate) fn pause_home_previews(app: &mut VectorcraftApp, ui: &Ui) {
 /// Releases the marks of the closed document, for a pass with no document open.
 pub(crate) fn release_document_marks(app: &mut VectorcraftApp, ui: &Ui) {
     app.canvas.selection_marks = None;
+    app.canvas.object_centers = None;
     app.canvas.pane_memos.clear();
     app.canvas.window_memos.clear();
     marks::release_text_marks(app);
@@ -327,8 +328,8 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let roomy = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0e4, 1.0e4));
     let clear = clear_of_scroll_bars(app, ui, roomy);
     app.canvas.scroll_bar_strips = (roomy.right() - clear.right(), roomy.bottom() - clear.bottom());
-    // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows the precise
-    // cursors the tools are told about.
+    // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows precise
+    // cursors while `precise_cursors` is on.
     let precise = app.precise_cursors() != host_caps_lock;
     let before_wheel = cv;
     // The framework uses one target for scrolling and fitting. Fit All and the Hand overview use the content bounds.
@@ -659,6 +660,7 @@ fn show_body(
             crate::dialogs::revolve_gizmo::show(app, ui, space);
         }
         selection_widgets::show(app, ui, space, win, kind);
+        let cross = PaintSlot::reserve(ui.painter());
         out.edited = compass(app, ui, space).or_else(|| scroll_bars(app, ui, space, win));
         let bar_visibility = ui.scope_id().with("task-bar-visible");
         // The last pass that showed the bar. A pass that shows Home runs no body, so the bar appears again after it.
@@ -733,11 +735,13 @@ fn show_body(
         if app.session.tool_ime_target(view) != edited {
             app.canvas.type_editor = crate::type_editing::show(app, ui, None);
         }
+        paint_into(ui, cross, |ui| rotated_view_cross(app, ui, space));
     }
     paint_into(ui, hollow, |ui| widgets::show_hollow_corners(app, ui, space, kind));
     paint_into(ui, marks, |ui| {
         marks::with_memos_of(app, win, |app| {
             selection::show_outline_registrations(app, ui, space, win);
+            selection::show_object_centers(app, ui, space, win, kind);
             selection::show(app, ui, space, win, kind);
         });
     });
@@ -767,6 +771,20 @@ pub(crate) fn held_mods(ctx: &egui::Context) -> vectorcraft_tools::Mods {
     tool_adapter::held_tool_mods(m, craft::keymap::egui::platform(ctx), space)
 }
 
+/// The keys held now for the app's active tool, matching the modifiers a press hands it
+/// ([`tool_adapter::pointer_event`]): with Rotate's Ctrl axis lock active, off macOS Ctrl is folded into Cmd by the
+/// keymap, so Cmd is cleared as it is for the press. With the pref or Smart Guides off, Cmd stays and Ctrl still
+/// borrows the last-used selection tool.
+pub(crate) fn held_mods_for(app: &VectorcraftApp, ctx: &egui::Context) -> vectorcraft_tools::Mods {
+    let mut mods = held_mods(ctx);
+    let view = app.view_info();
+    if mods.ctrl && tool_adapter::uses_physical_ctrl(app.session.tool_id(), &app.session.prefs, &view) && !craft::keymap::egui::platform(ctx).is_mac()
+    {
+        mods.cmd = false;
+    }
+    mods
+}
+
 /// The tool whose marks and widgets the canvas draws with the keys held now: while Cmd is held, the selection tool
 /// a press at the pointer borrows ([`find_shown_tool`]), else the active tool. The Hand, which has none, while the
 /// Retype panel's scan mode takes the presses.
@@ -774,7 +792,7 @@ pub(crate) fn shown_tool(app: &VectorcraftApp, ctx: &egui::Context) -> &'static 
     if crate::panels::retype::scan::runs_on_canvas(app) {
         return "hand";
     }
-    app.session.hover_tool_id(&held_mods(ctx))
+    app.session.hover_tool_id(&held_mods_for(app, ctx))
 }
 
 /// Finds the tool whose marks and widgets the canvas draws this frame for the pointer where it is now
@@ -785,7 +803,7 @@ fn find_shown_tool(app: &mut VectorcraftApp, ctx: &egui::Context, space: &Canvas
     if wait.is_some() {
         return;
     }
-    let held = held_mods(ctx);
+    let held = held_mods_for(app, ctx);
     let named = app.session.shown_tool_id(&held);
     let at = ctx.input(|i| i.pointer.hover_pos()).filter(|p| space.view.rect.contains(*p)).map(|p| space.view.to_doc(p));
     let view = app.view_info();
@@ -806,6 +824,40 @@ fn grids(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, win: Win) {
     if let Some(grid) = grid::pixel_grid(app, app.print_ppi_of(Some(win))) {
         let _ = grid.show_at(ui, space.view.rect);
     }
+}
+
+/// While `rotatedViewCrossGuide` is on and the user is actively dragging with the Rotate View tool
+/// (not in Presentation Mode), draws a screen-aligned red cross (+) guide centered on the view's
+/// rotation pivot (`space.view.rect.center()`), clipped clear of the scroll bars. Latches for the
+/// whole drag so releasing Shift or Space while holding the left mouse button keeps the guide
+/// visible until the button is released.
+fn rotated_view_cross(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace) {
+    let key = ui.scope_id().with("rotated-view-cross-active");
+    let drag_key = key.with("dragging");
+    let was_active = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let was_dragging = ui.data(|d| d.get_temp::<bool>(drag_key)).unwrap_or(false);
+    let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.primary_down());
+    let rotating = match app.canvas.momentary.as_mut().and_then(|m| m.tool(Mods::default(), true)) {
+        Some(tool) => tool == MomentaryTool::RotateView,
+        None => app.canvas.rotate_view_ran,
+    };
+    let new_press = ui.input(|i| i.pointer.primary_pressed());
+    let active = dragging && rotating && (was_active || new_press || !was_dragging);
+    ui.data_mut(|d| {
+        d.insert_temp(key, active);
+        d.insert_temp(drag_key, dragging);
+    });
+    if !active || !app.session.prefs.rotated_view_cross_guide || app.ui.screen_mode >= 3 {
+        return;
+    }
+    let clip = clear_of_scroll_bars(app, ui, space.view.rect);
+    let center = space.view.rect.center();
+    let painter = ui.painter().with_clip_rect(clip);
+    let env = Env::of(ui);
+    let style = craft::ui::style::StyleCx::of_env(ui.ctx(), &env);
+    let red = egui::Stroke::new(style.tokens.stroke.thin, style.color(style.tokens.color.data.red).egui());
+    painter.line_segment([egui::pos2(clip.left(), center.y), egui::pos2(clip.right(), center.y)], red);
+    painter.line_segment([egui::pos2(center.x, clip.top()), egui::pos2(center.x, clip.bottom())], red);
 }
 
 /// The Rotate View compass while the view is turned: the view with the angle the user set.

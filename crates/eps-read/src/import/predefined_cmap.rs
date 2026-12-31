@@ -642,21 +642,52 @@ pub(super) fn known(cmap: &str) -> bool {
 /// `CNS2-H`), or two bytes when the code space isn't listed. A 0x0D or 0x09 byte is always a code
 /// of its own.
 pub(super) fn unread_codes(cmap: &str, bytes: &[u8]) -> Decoded {
-    let space = code_space(cmap);
     let mut out = Decoded::default();
-    let mut at = 0;
-    while let Some(rest) = bytes.get(at..).filter(|r| !r.is_empty()) {
+    for code in unread(code_space(cmap), bytes) {
+        out.push(code.iter().fold(0u32, |c, &b| c << 8 | u32::from(b)), None);
+    }
+    out
+}
+
+/// The bytes of each code of string `bytes` in code space `space`, as [`unread_codes`] splits it.
+fn unread(space: Option<CodeSpace>, bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = bytes;
+    std::iter::from_fn(move || {
+        let first = *rest.first()?;
         let len = match space {
             // A 0x0D or 0x09 byte is a code of its own, as [`CMapCodes::each_code`] reads it.
-            _ if rest.first().and_then(|&b| control(b)).is_some() => 1,
+            _ if control(first).is_some() => 1,
             Some(space) => code_len(space, rest).map_or(1, usize::from),
             None => 2,
         };
-        let code = rest.get(..len).unwrap_or(rest);
-        out.push(code.iter().fold(0u32, |c, &b| c << 8 | u32::from(b)), None);
-        at += code.len();
+        let (code, after) = rest.split_at_checked(len).unwrap_or((rest, &[]));
+        rest = after;
+        Some(code)
+    })
+}
+
+/// The characters of string `bytes` in predefined CMap `cmap` when its mappings can't be read
+/// ([`unread_codes`]), and whether others are left out. A one-byte code is its ASCII character, but for
+/// `$`, `\` and `~`, which national versions of ISO/IEC 646 replace (`\` is the won sign in KS X 1003).
+/// Control codes are read as [`CMapCodes::decode`] reads them and don't count as left out, nor does a space.
+pub(super) fn unread_text(cmap: &str, bytes: &[u8]) -> (String, bool) {
+    let space = code_space(cmap);
+    let mut text = String::new();
+    let mut left_out = false;
+    for code in unread(space, bytes) {
+        let byte = if let [b] = code { Some(*b) } else { None };
+        if let Some(c) = byte.and_then(control) {
+            text.push(c);
+        } else if let Some(b) = byte
+            && (b == b' ' || (b.is_ascii_graphic() && !b"$\\~".contains(&b)))
+            && space.is_some_and(|space| code_len(space, &[b]) == Some(1))
+        {
+            text.push(char::from(b));
+        } else {
+            left_out |= !byte.is_some_and(|b| b == b' ' || b.is_ascii_control());
+        }
     }
-    out
+    (text, left_out)
 }
 
 /// Whether predefined CMap `cmap` is a vertical CMap (`-V`, or the row-and-cell `V`).

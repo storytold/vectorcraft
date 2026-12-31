@@ -17,7 +17,9 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TypeFragment};
+use vectorcraft_doc::{
+    Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TransformedMasks, TypeFragment,
+};
 
 use super::brushsym::{fit_parts, natural_size, place_xf};
 use super::{EngineError, Result, Session, bad, number_or, object_param, ok};
@@ -188,10 +190,12 @@ fn spreads(art: &Node) -> bool {
 }
 
 /// Enter symbol editing for `name` inside an edit: copy its art, placed by `xf`, onto a new
-/// editing layer and select it. Returns the layer.
+/// editing layer and select it. Returns the layer. An error when the copy would hold too many copies of
+/// the opacity masks the art shares.
 fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance: Option<NodeId>) -> Result<NodeId> {
     let art =
         d.symbols.iter().find(|x| x.name == name).map(|x| x.art.clone()).ok_or_else(|| EngineError::Other(format!("no symbol named `{name}`")))?;
+    super::object::check_shared_masks([&*art])?;
     let group = spreads(&art);
     let parts = match art.children() {
         Some(ch) if group => ch.clone(),
@@ -199,11 +203,11 @@ fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance
     };
     let layer = d.add_layer(Some(name));
     let mut ids = Vec::with_capacity(parts.len());
-    for mut copy in d.reid_connector_parts(&parts) {
+    for mut copy in d.reid_stored_parts(&parts) {
         copy.transform(xf, false);
         ids.push(d.insert(Some(layer), usize::MAX, copy)?);
     }
-    // Copied type whose layout caches `reid` dropped has them again.
+    // Type that the symbol holds without its layout gets it.
     super::typecmd::refresh_bounds_of(d, &ids);
     d.symbol_edit = Some(SymbolEdit { symbol: name.to_string(), layer, instance, xf, group, changed: false, back_isolation: None, back_layer: None });
     sel.set(ids);
@@ -343,6 +347,11 @@ impl Return {
     /// This return and the returns it holds ([`Return::outer`]), innermost first.
     pub(crate) fn chain(&self) -> impl Iterator<Item = &Return> {
         std::iter::successors(Some(self), |r| r.outer.as_deref())
+    }
+
+    /// Returns the documents held by the redo steps and the starting state of each return in the chain.
+    pub(crate) fn documents(&self) -> impl Iterator<Item = &Arc<Document>> {
+        self.chain().flat_map(|back| back.redo.iter().map(|e| &e.doc).chain(&back.before))
     }
 
     /// Lets the redo steps of the outermost return of the chain go, from link `first` on (0 is this
@@ -800,10 +809,15 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             continue;
         };
         let targets: Vec<_> = ids.iter().map(|id| stored[id]).collect();
+        // A frame of the definition has the text space of its copy on the editing layer.
+        let spaces: Vec<_> = source.iter().map(|t| t.xf).collect();
         // Fonts the file carries that the editing layer's frames keep measure and draw the definition's.
         let (fitted, fonts) = super::fileio::fit_in_edited_fonts(doc, &source, |fonts| {
             let mut runs = vectorcraft_text::thread::story(&source);
             super::fileio::name_story_fonts(&mut runs, fonts);
+            // The frames of a story with no text can differ in style, and the definition's take each one's.
+            let mut own = super::threads::empty_runs(&source);
+            super::fileio::name_story_fonts(&mut own, fonts);
             let fragment = TypeFragment {
                 runs,
                 paras: vectorcraft_text::thread::story_paras(&source, &[]),
@@ -811,7 +825,7 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             };
             ids.iter()
                 .zip(&targets)
-                .zip(super::threads::fitted_slices(&targets, &fragment, &source))
+                .zip(super::threads::with_own_runs(super::threads::fitted_slices(&targets, &fragment, &source, (&source, &spaces)), own))
                 .filter_map(|((id, t), (part, lead))| Some((*id, super::threads::fitted_frame(t, part, lead, t.optical_margin, t.vertical)?)))
                 .collect()
         });
@@ -885,21 +899,42 @@ fn put_guides_back(from: &Node, to: &mut Arc<Node>) {
 /// the art still has. Leaves the mode when the symbol or the layer is gone. Refuses art that holds
 /// an instance of the symbol itself. Reports whether pixel alignment moved geometry or rounded a painted stroke.
 pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwrap::WrapRefreshBudget) -> Result<bool> {
-    let Some(se) = d.symbol_edit.clone() else { return Ok(false) };
+    let Some(snapped) = write_back(before, d, wrap)? else { return Ok(false) };
+    // Before connectors, wrapped type and dimensions measure the instances of the symbol's variants.
+    super::brushsym::derive_variants(d, wrap)?;
+    Ok(snapped)
+}
+
+/// The symbol being edited in `d` when [`sync`] has yet to write the art of its editing layer back: the
+/// layer's art changed since `before`, and the symbol's own art did not.
+pub(super) fn waits_for_sync(before: &Document, d: &Document) -> Option<String> {
+    let edit = d.symbol_edit.as_ref()?;
+    before.symbol_edit.as_ref().filter(|b| b.layer == edit.layer)?;
+    let art = |d: &Document| d.symbols.iter().find(|s| s.name == edit.symbol).map(|s| s.art.clone());
+    if !Arc::ptr_eq(&art(before)?, &art(d)?) {
+        return None;
+    }
+    let (old, new) = (before.edit_layer_art(edit.layer)?, d.edit_layer_art(edit.layer)?);
+    (!same_art(&old, &new)).then(|| edit.symbol.clone())
+}
+
+/// [`sync`] without the art of the symbol's variants. `None` when it writes nothing back.
+pub(super) fn write_back(before: &Document, d: &mut Document, wrap: &mut super::textwrap::WrapRefreshBudget) -> Result<Option<bool>> {
+    let Some(se) = d.symbol_edit.clone() else { return Ok(None) };
     // The layer's art: ruler guides on it and on its sublayers are not part of the symbol.
     let art = d.edit_layer_art(se.layer);
     let (Some(art), Some(index)) = (art, d.symbols.iter().position(|x| x.name == se.symbol)) else {
         d.symbol_edit = None;
         let _ = d.remove_edit_layer(se.layer);
-        return Ok(false);
+        return Ok(None);
     };
     // Entering, and edits that left the layer's art alone, write nothing.
     let (old, old_group) = match before.symbol_edit.as_ref().filter(|b| b.layer == se.layer) {
-        None => return Ok(false),
+        None => return Ok(None),
         Some(b) => match before.edit_layer_art(se.layer) {
             // Turning on Align to Pixel Grid writes the art back too, so the layer shows it snapped.
             Some(old) if same_art(&old, &art) && (before.symbol_pixel_aligned(&se.symbol) || !d.symbol_pixel_aligned(&se.symbol)) => {
-                return Ok(false);
+                return Ok(None);
             }
             old => (old.unwrap_or_default(), b.group),
         },
@@ -908,11 +943,12 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
     }
     let inv = se.xf.inverse();
+    let mut masks = TransformedMasks::default();
     let parts: Vec<Arc<Node>> = art
         .iter()
         .map(|n| {
             let mut n = (**n).clone();
-            n.transform(inv, false);
+            n.transform_with(inv, false, &mut masks);
             Arc::new(n)
         })
         .collect();
@@ -942,7 +978,7 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         let snapped: Vec<Arc<Node>> = if group { stored.children().map(|c| c.to_vec()).unwrap_or_default() } else { vec![stored.clone()] };
         let mut snapped = snapped.into_iter().map(|n| {
             let mut n = (*n).clone();
-            n.transform(se.xf, false);
+            n.transform_with(se.xf, false, &mut masks);
             Arc::new(n)
         });
         if let Some(ch) = d.node_mut(se.layer).and_then(Node::children_mut) {
@@ -962,9 +998,7 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         e.changed = true;
         e.group = group;
     }
-    // Before connectors, wrapped type and dimensions measure the instances of the symbol's variants.
-    super::brushsym::derive_variants(d, wrap)?;
-    Ok(snapped)
+    Ok(Some(snapped))
 }
 
 #[cfg(test)]
@@ -1023,6 +1057,38 @@ mod tests {
         assert!(plain(&stored[0]).is_empty(), "the definition's first frame is fully wrapped");
         assert_eq!(plain(&stored[1]), story, "the second frame receives the entire story");
         assert!(!plain(doc.node(first).unwrap()).is_empty(), "the editing layer keeps its own split");
+    }
+
+    /// The frames of a story with no text give the symbol's art each their own font, not the first frame's.
+    #[test]
+    fn symbol_writeback_keeps_the_fonts_of_an_empty_storys_frames() {
+        let mut doc = Document::new(300.0, 200.0);
+        let layer = doc.add_layer(Some("Editing"));
+        let (first, second) = (doc.alloc_id(), doc.alloc_id());
+        let frame = |id, x, family: &str, style: &str| {
+            let mut t = TextObject::point(Point::new(x, 0.0), "", Default::default());
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 40.0)) };
+            t.runs[0].style.font_family = family.into();
+            t.runs[0].style.font_style = style.into();
+            Node::new(id, NodeKind::Text(Box::new(t)))
+        };
+        let frames = |style| [frame(first, 0.0, "Source Sans 3", style), frame(second, 150.0, "Source Serif 4", style)];
+        let art = Arc::new(Node::group(doc.alloc_id(), frames("Regular").map(Arc::new).to_vec()));
+        for part in frames("Bold") {
+            doc.insert(Some(layer), usize::MAX, part).unwrap();
+        }
+        doc.text_threads.push(vec![first, second]);
+        let written = reflow_definition_threads(&doc, &art).expect("the art takes the edited style");
+        let fonts: Vec<_> = written
+            .children()
+            .unwrap()
+            .iter()
+            .map(|node| match &node.kind {
+                NodeKind::Text(t) => (t.runs.len(), t.runs[0].style.font_family.clone(), t.runs[0].style.font_style.clone()),
+                _ => panic!("text frame"),
+            })
+            .collect();
+        assert_eq!(fonts, [(1, "Source Sans 3".into(), "Bold".into()), (1, "Source Serif 4".into(), "Bold".into())]);
     }
 
     #[test]

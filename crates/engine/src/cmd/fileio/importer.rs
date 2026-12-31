@@ -239,7 +239,7 @@ fn read_path_for(path: &str, p: &Value, mode: Mode, cmd: &str) -> Result<Vec<u8>
     if head.len() < SNIFF_BYTES {
         return Ok(head);
     }
-    if detect(path, &head).is_some_and(super::formats::reads) {
+    if super::detects_readable(path, &head) {
         return super::read_document_file(path);
     }
     read_for_importer(path, mode)
@@ -541,7 +541,7 @@ fn build(
     if doc.too_deep(None) {
         return Err(format!("plug-in output: objects nested more than {} deep", vectorcraft_doc::MAX_DEPTH));
     }
-    warnings.extend(crate::cmd::fonts::set_font_warning(fonts));
+    warnings.extend(crate::cmd::fonts::set_font_warnings(fonts));
     Ok(ids)
 }
 

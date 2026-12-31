@@ -9,9 +9,9 @@
 //! - `ui.menu.list`: flattened menu tree
 //! - `ui.contextMenu.list`: the canvas context menu for the current selection, flattened
 //! - `ui.tool.select {tool}`, `ui.tool.list`
-//! - `ui.pointer {events:[{kind: down|drag|up|move|doubleclick|tripleclick, x, y, backquote?, space?: "doc"|"screen"}], mods?, backquote?}`:
-//!   drive the active tool through the same path as the mouse; the reply waits for an edit the
-//!   gesture started on another thread
+//! - `ui.pointer {events:[{kind: down|drag|up|move|leave|doubleclick|tripleclick, x, y, backquote?, space?: "doc"|"screen"}], mods?, backquote?}`:
+//!   drive the active tool through the same path as the mouse (`leave`, which needs no `x` and `y`, is the pointer
+//!   leaving the canvas); the reply waits for an edit the gesture started on another thread
 //! - `ui.key`, `ui.type` (`ui.text`), `ui.move`, `ui.click`, `ui.wheel`, `ui.release`, `ui.ime`,
 //!   `ui.capsLock`: real input queued on the window host ([`synthetic::input_method`]), answered
 //!   once it was processed; `ui.drag {x, y, toX, toY, steps?}` is a held click, moves and a release
@@ -63,7 +63,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
 use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
-use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::VectorcraftApp;
 
@@ -239,6 +239,8 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "taskBar": {"pinned": app.ui.task_bar_place.place.pinned},
         // The Quick Pen toolbar: pinned (not saved either); `ui.locate` finds where it shows.
         "quickPenToolbar": {"pinned": app.ui.quick_pen_bar_place.place.pinned},
+        // The checkboxes of the Asset Export panel and its menu, as they show for the active document (null without one).
+        "assetExport": crate::panels::asset_export::inspected(app),
         "view": app.view().map(|v| serde_json::to_value(v).unwrap_or_default()),
         "canvasRect": app.canvas_view().map(|v| json!([v.rect.left(), v.rect.top(), v.rect.width(), v.rect.height()])),
         "contourGradientFallback": own_frame && app.canvas.contour_fallback,
@@ -302,8 +304,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         // the ones outside the read root.
         "opening": app.opening.pending.iter().map(|p| p.path.as_str()).filter(|p| readable(p)).collect::<Vec<_>>(),
         // Files still being read off the UI thread for Place (the Place dialog's OK, drops): their
-        // names, in the order they are placed.
-        "placing": app.placing.pending.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        // names, in the order they are placed. Linked files that changed on disk follow them, without those
+        // that only try again a file that could not be read.
+        "placing": app.placing.busy().map(|p| p.name.as_str()).collect::<Vec<_>>(),
         // The screen color sampler is shown, waiting for the person at the computer
         // (`ui.sampleScreenColor`).
         // PLAN: assumed `ScreenPick::busy(&self) -> bool` on `app.screen_pick` (shell C2)
@@ -1128,15 +1131,6 @@ pub(crate) fn screenshot_viewport(app: &VectorcraftApp, p: &Value) -> Result<Opt
     }
 }
 
-/// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
-fn packet_mods(value: Option<&Value>) -> Result<Option<Mods>, String> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(m) if !m.is_object() => Err("`mods` must be an object of true or false values".to_string()),
-        Some(m) => serde_json::from_value(m.clone()).map(Some).map_err(|e| format!("`mods` must be an object of true or false values: {e}")),
-    }
-}
-
 /// The params that name a library or a library panel, at any depth of a request (`ui.set {panel}`,
 /// `engine.execute {params: {panel}}`, `ui.libraryPanel {panel, library}`), with the docking
 /// commands' destinations (`window.panel.move {anchor, before}`, `ui.dock {target}`,
@@ -1582,6 +1576,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         }
         "ui.find" => find_control(ctx, method, p),
         "ui.set" => set_ui(app, p),
+        "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" if !p.is_object() && !p.is_null() => err("params must be an object"),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
             // Create Object Mosaic and Width Point convert against the selection as it is now, and Transform Each limits its
             // moves by the canvas as it is now.
@@ -2011,28 +2006,15 @@ fn rotate_view_pointer(app: &mut VectorcraftApp, kind: PointerKind, position: cr
     Ok(())
 }
 
-/// A Rotate View packet accepts only the documented boolean modifier fields.
-fn validate_rotate_view_mods(value: Option<&Value>) -> Result<(), String> {
-    let Some(value) = value.filter(|value| !value.is_null()) else { return Ok(()) };
-    let Some(fields) = value.as_object() else { return Err("Rotate View `mods` must be an object of booleans".into()) };
-    if fields.iter().any(|(key, value)| !matches!(key.as_str(), "shift" | "alt" | "cmd" | "ctrl" | "space") || !value.is_boolean()) {
-        return Err("Rotate View `mods` accepts only boolean shift, alt, cmd, ctrl and space".into());
-    }
-    Ok(())
-}
-
-/// Reject malformed coordinates and modifiers before any event can change the angle or press.
-fn validate_rotate_view_events(params: &Value, events: &[Value]) -> Result<(), String> {
-    validate_rotate_view_mods(params.get("mods"))?;
+/// Reject malformed coordinates before any event can change the angle or press.
+fn validate_rotate_view_events(events: &[Value]) -> Result<(), String> {
     for event in events {
-        for axis in ["x", "y"] {
+        // A `leave` needs no position.
+        let axes = if event.get("kind").and_then(Value::as_str) == Some("leave") { [].as_slice() } else { ["x", "y"].as_slice() };
+        for axis in axes {
             if event.get(axis).and_then(Value::as_f64).filter(|value| value.is_finite()).is_none() {
                 return Err(format!("Rotate View `{axis}` must be a finite number"));
             }
-        }
-        validate_rotate_view_mods(event.get("mods"))?;
-        if event.get("space").is_some_and(|space| !matches!(space.as_str(), Some("doc" | "screen"))) {
-            return Err("Rotate View `space` must be doc or screen".into());
         }
     }
     Ok(())
@@ -2054,30 +2036,35 @@ fn pointer_events(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value) -> R
     outcome
 }
 
+/// Refuses a pointer event whose screen position is beyond [`synthetic::MAX_SCREEN_POINT`], as the real input methods
+/// do: a screen point has 32-bit coordinates, which a larger number can overflow to infinity.
+fn check_screen_position(event: &Value) -> Result<(), String> {
+    let limit = synthetic::MAX_SCREEN_POINT;
+    match ["x", "y"].into_iter().find(|axis| event.get(axis).and_then(Value::as_f64).is_some_and(|v| !(-limit..=limit).contains(&v))) {
+        Some(axis) => Err(format!("`{axis}` must be from -{limit} to {limit} on the screen")),
+        None => Ok(()),
+    }
+}
+
 /// Apply a pointer packet after Rotate View validation; other tools retain their existing routing.
 fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value) -> Reply {
     let Some(events) = p.get("events").and_then(Value::as_array) else { return err("missing `events`") };
     let rotating = app.session.tool_id() == "rotateView";
-    if rotating && let Err(error) = validate_rotate_view_events(p, events) {
+    if rotating && let Err(error) = validate_rotate_view_events(events) {
         return err(error);
     }
+    let screen = |e: &Value| e.get("space").and_then(Value::as_str) == Some("screen");
     // Every event is read before any is sent, so a malformed packet sends none of them.
-    let read = packet_mods(p.get("mods")).and_then(|base| {
+    let read = PointerEvent::json_mods(p).and_then(|base| {
         let base = base.unwrap_or_default();
         events
             .iter()
             .map(|e| {
-                let kind = match e.get("kind").and_then(Value::as_str).unwrap_or("") {
-                    "down" => PointerKind::Down,
-                    "drag" => PointerKind::Drag,
-                    "up" => PointerKind::Up,
-                    "move" => PointerKind::Move,
-                    "doubleclick" | "dblclick" => PointerKind::DoubleClick,
-                    "tripleclick" => PointerKind::TripleClick,
-                    other => return Err(format!("unknown pointer kind `{other}`")),
-                };
-                PointerEvent::json_check(e)?;
-                Ok((kind, PointerEvent::json_position(e)?, packet_mods(e.get("mods"))?.unwrap_or(base)))
+                let step = PointerEvent::json_step(e)?;
+                if screen(e) {
+                    check_screen_position(e)?;
+                }
+                Ok((step, PointerEvent::json_mods(e)?.unwrap_or(base)))
             })
             .collect::<Result<Vec<_>, String>>()
     });
@@ -2087,8 +2074,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
     };
     let view = app.view_info();
     let canvas = app.canvas_view();
-    let screen = |e: &Value| e.get("space").and_then(Value::as_str) == Some("screen");
-    if !rotating && canvas.is_none() && events.iter().any(screen) {
+    if !rotating && canvas.is_none() && events.iter().zip(&read).any(|(e, (step, _))| step.is_some() && screen(e)) {
         return err("no canvas yet");
     }
     let from = app.session.input_count();
@@ -2098,8 +2084,12 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
         Ok(held) => held,
         Err(e) => return err(e),
     };
-    for ((e, backquote), (kind, at, mods)) in events.iter().zip(held).zip(read) {
+    for ((e, backquote), (step, mods)) in events.iter().zip(held).zip(read) {
         let screen = screen(e);
+        let Some((kind, at)) = step else {
+            app.session.pointer_left(view);
+            continue;
+        };
         if rotating {
             if let Err(e) = rotate_view_pointer(app, kind, at, screen, mods.shift) {
                 return err(e);

@@ -317,6 +317,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("wholeInkPercents", "General", "Options", "Show CMYK and Gray Percents as Whole Numbers", bool),
     p!("showSelectionCountInControlBar", "General", "Options", "Show Selection Count in Control Bar", bool),
     p!("trackpadRotateView", "General", "Options", "Trackpad Gesture to Rotate View", bool),
+    p!("rotatedViewCrossGuide", "General", "Options", "Show Cross Guide While Rotating View", bool),
     p!("panWithSpaceWithoutClick", "General", "Options", "Pan Without Clicking While Holding Space", bool),
     p!("holdToolKeys", "General", "Options", "Hold a Tool Shortcut to Use the Tool Temporarily", bool),
     p!("holdShortcuts", "General", "Options", "Hold Shortcuts", bool),
@@ -455,6 +456,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("unitsAsianType", "Units", "", "East Asian Type", choice(EAST_ASIAN_UNITS)),
     p!("numbersWithoutUnitsArePoints", "Units", "", "Numbers Without Units Are Points", bool),
     p!("transformUnitSteps", "Units", "", "Smaller Steps for X, Y, W and H in Large Units", bool),
+    p!("sizeUnitMenu", "Units", "", "Right-Click W or H to Choose a Unit", bool),
     p!("dimensionOptionsPerDocument", "Units", "", "Keep Dimension Tool Options with Each Document", bool),
     p!("identifyObjectsBy", "Units", "", "Identify Objects By", choice(&[("objectName", "Object Name"), ("xmlId", "XML ID")])),
     // Guides & Grid
@@ -499,6 +501,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("drawingSpacingGuides", "Smart Guides", "Display Options", "Drawing Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
     p!("rotationAngleTicks", "Smart Guides", "Display Options", "Angle Ticks While Rotating", bool),
+    p!("rotationCtrlAxisLock", "Smart Guides", "Display Options", "Ctrl Locks the Rotation Line to an Axis", bool),
     p!("rotationTickStep", "Smart Guides", "Display Options", "Angle Tick Step", num(rotation_step::MIN, rotation_step::MAX, "°")),
     p!("rotationShiftStep", "Smart Guides", "Display Options", "Shift Step While Rotating", num(rotation_step::MIN, rotation_step::MAX, "°")),
     p!("rotationLevelGuides", "Smart Guides", "Display Options", "Level Guides While Rotating", bool),

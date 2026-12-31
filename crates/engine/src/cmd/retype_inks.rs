@@ -34,6 +34,24 @@ const MAX_AROUND: usize = 16;
 /// The box checks and outline elements that finding the part around each part of one image may take.
 const AROUND_WORK: usize = 100_000_000;
 
+/// How a part lies in the crop it was traced from.
+#[derive(Clone, Copy)]
+pub(super) struct InCrop {
+    /// Whether the crop holds all of it, and it is not all around the scanned area.
+    pub(super) whole: bool,
+    /// Whether what the crop cuts off of it goes on in the scanned area.
+    pub(super) goes_on: bool,
+    /// Whether it lies across a side of the scanned area inside the image.
+    pub(super) across: bool,
+    /// Whether it reaches past the scanned area on all four sides.
+    pub(super) all_around: bool,
+}
+
+impl InCrop {
+    /// A part of an image that is traced whole.
+    pub(super) const WHOLE: Self = Self { whole: true, goes_on: false, across: false, all_around: false };
+}
+
 /// The letters in the other ink of an image, in the pixels they were traced from.
 #[derive(Default)]
 pub(super) struct Groups {
@@ -43,6 +61,10 @@ pub(super) struct Groups {
     pub(super) limited: bool,
     /// Whether a part that may be a letter goes on past a crop edge inside the image.
     pub(super) goes_on: bool,
+    /// Whether a letter lies across a side of the scanned area, or may do so when a limit leaves that open.
+    pub(super) across: bool,
+    /// Whether only the scanned area was traced, so that a letter across its side is not in the groups.
+    pub(super) alone: bool,
     /// Whether the area scan assigns this ink the lighter tone in the source image, if it separates two tones.
     pub(super) light: Option<bool>,
 }
@@ -53,13 +75,21 @@ impl Groups {
         matches!((self.light, previous), (Some(light), Some(previous)) if light != previous)
     }
 
-    /// Keeps the earlier groups if only the wider crop hits a limit, and reports parts that go on past the kept crop.
+    /// Keeps the earlier groups if only the wider crop hits a limit, and reports parts that go on past the kept crop
+    /// and a letter across a side of the scanned area.
     pub(super) fn keep_round(&mut self, other: Self, first: bool) {
         if first || self.limited || !other.limited {
             *self = other;
         } else {
+            self.across |= other.across;
             self.limited = self.goes_on;
         }
+    }
+
+    /// Whether a limit left some letters out, or the groups were traced from the area alone and its side cuts off a
+    /// letter.
+    pub(super) fn truncated(&self) -> bool {
+        self.limited || (self.alone && self.across)
     }
 
     /// Keeps the letters in reading order up to the room left for the other ink.
@@ -112,8 +142,8 @@ pub(super) fn ink_point(path: &BezPath) -> Option<Point> {
     halfway(path).or_else(|| halfway(&BezPath::from_vec(path.subpaths().next()?.to_vec())))
 }
 
-/// The area of the convex hull of `points`.
-fn hull_area(mut points: Vec<Point>) -> f64 {
+/// The area and the length of the convex hull of `points`.
+pub(super) fn hull_size(mut points: Vec<Point>) -> (f64, f64) {
     points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     // One side of the hull, from the first point to the last.
     let side = |points: &mut dyn Iterator<Item = Point>| {
@@ -131,8 +161,11 @@ fn hull_area(mut points: Vec<Point>) -> f64 {
     };
     let mut hull = side(&mut points.iter().copied());
     hull.extend(side(&mut points.iter().rev().copied()));
-    let twice: f64 = hull.iter().zip(hull.iter().cycle().skip(1)).map(|(a, b)| a.to_vec2().cross(b.to_vec2())).sum();
-    twice.abs() * 0.5
+    let edges = || hull.iter().zip(hull.iter().cycle().skip(1));
+    // Measured from a point of the hull, so the area of a small shape far from the origin is not lost to rounding.
+    let from = hull.first().copied().unwrap_or_default();
+    let twice: f64 = edges().map(|(a, b)| (*a - from).cross(*b - from)).sum();
+    (twice.abs() * 0.5, edges().map(|(a, b)| a.distance(*b)).sum())
 }
 
 /// Is `path` a solid shape: one contour that fills nearly all of its convex hull ([`SOLID`])? A bar,
@@ -152,7 +185,7 @@ pub(super) fn is_solid_shape(path: &BezPath) -> bool {
             points.push(p);
         }
     });
-    path.area().abs() >= SOLID * hull_area(points)
+    path.area().abs() >= SOLID * hull_size(points).0
 }
 
 /// The number of the smallest of `holders` around each of `parts`, if any. `None` when that takes
@@ -207,12 +240,16 @@ pub(super) fn has_lettered_ground(parts: Vec<BezPath>, grounds: Vec<BezPath>) ->
     Ok((!limited).then_some(false))
 }
 
+/// Whether `raster` has pixels without paint.
+fn has_clear_pixels(raster: &tr::Raster) -> bool {
+    raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 128)
+}
+
 /// The parts of `raster` in the ink that `ink` is not, with `first` those in `ink`: none when an
 /// opaque image shows no part of `ink` with a hole they could lie in. Both inks together have at
 /// most [`MAX_ANCHORS`] anchors; `None` when the other ink has more.
 fn parts_in_other_ink(raster: &tr::Raster, ink: Ink, first: &[BezPath], traced: Option<Vec<BezPath>>) -> Result<Option<Vec<BezPath>>> {
-    let clear = || raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 128);
-    if ink.threshold == 0 || !(first.iter().any(holed) || clear()) {
+    if ink.threshold == 0 || !(first.iter().any(holed) || has_clear_pixels(raster)) {
         return Ok(Some(vec![]));
     }
     let taken: usize = first.iter().map(|p| p.elements().len()).sum();
@@ -229,14 +266,15 @@ fn parts_in_other_ink(raster: &tr::Raster, ink: Ink, first: &[BezPath], traced: 
 /// one part of `first` are a group. A part with two or more shapes of the first ink directly in it that
 /// may be letters is paper or a label and is left out. A free-standing group stays clear of the
 /// raster edge. Each group needs a whole letter at least [`LEAST_HEIGHT`] high that is more than a
-/// solid shape ([`is_solid_shape`]), so dots and stems join before this check. `keep` takes whole
-/// parts and reports those that can continue into a wider crop.
-pub(super) fn letters(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> (bool, bool)) -> Result<Groups> {
+/// solid shape ([`is_solid_shape`]), so dots and stems join before this check. `keep` tells how the part
+/// with a box lies in `raster`: whole parts are read, and those that can continue into a wider crop or lie
+/// across a side of the scanned area are reported.
+pub(super) fn letters(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> InCrop) -> Result<Groups> {
     letters_within(raster, ink, first, keep, AROUND_WORK)
 }
 
 /// [`letters`], with at most `work` steps to find the part around each part ([`around`]).
-pub(super) fn letters_within(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> (bool, bool), work: usize) -> Result<Groups> {
+pub(super) fn letters_within(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> InCrop, work: usize) -> Result<Groups> {
     letters_inner(raster, ink, first, None, keep, work)
 }
 
@@ -246,9 +284,25 @@ pub(super) fn letters_from_outlines(
     ink: Ink,
     first: &[BezPath],
     traced: Vec<BezPath>,
-    keep: impl Fn(Rect) -> (bool, bool),
+    keep: impl Fn(Rect) -> InCrop,
 ) -> Result<Groups> {
     letters_inner(raster, ink, first, Some(traced), keep, AROUND_WORK)
+}
+
+/// Whether one of `letters` shows that they are lettering: it is at least [`LEAST_HEIGHT`] high and more than a
+/// solid shape.
+fn show_lettering(letters: &[BezPath]) -> bool {
+    letters.iter().any(|p| p.bounding_box().height() >= LEAST_HEIGHT && !is_solid_shape(p))
+}
+
+/// Whether a hole in one of `first`, the parts of the first ink, lies across a side of the scanned area. It may be
+/// a letter in the other ink.
+fn hole_across(first: &[BezPath], keep: impl Fn(Rect) -> InCrop) -> bool {
+    first.iter().filter(|part| keep(part.bounding_box()).across).any(|part| {
+        let contours: Vec<Rect> = part.subpaths().map(|contour| contour.bounding_box()).collect();
+        let outer = contours.iter().map(|b| b.area()).fold(0.0, f64::max);
+        contours.iter().any(|b| b.area() < outer && keep(*b).across)
+    })
 }
 
 fn letters_inner(
@@ -256,10 +310,10 @@ fn letters_inner(
     ink: Ink,
     first: &[BezPath],
     traced: Option<Vec<BezPath>>,
-    keep: impl Fn(Rect) -> (bool, bool),
+    keep: impl Fn(Rect) -> InCrop,
     mut work: usize,
 ) -> Result<Groups> {
-    let limited = || Ok(Groups { limited: true, ..Groups::default() });
+    let limited = || Ok(Groups { limited: true, across: hole_across(first, &keep), ..Groups::default() });
     let Some(others) = parts_in_other_ink(raster, ink, first, traced)? else { return limited() };
     if others.is_empty() {
         return Ok(Groups::default());
@@ -277,30 +331,53 @@ fn letters_inner(
     let inside = Rect::new(1.0, 1.0, f64::from(raster.width) - 1.0, f64::from(raster.height) - 1.0);
     let (mut out, mut cropped) = (Groups::default(), false);
     let mut by_ground: BTreeMap<Option<usize>, Vec<BezPath>> = BTreeMap::new();
+    // The groups with a part across a side of the scanned area.
+    let mut crossing = HashSet::new();
+    // In an opaque crop the parts on no ground are its paper. Among clear pixels they may be light letters.
+    let clear = has_clear_pixels(raster);
     for (i, (part, ground)) in others.into_iter().zip(grounds).enumerate() {
         cropped |= ground.is_none() && !inside.contains_rect(part.bounds);
         if paper.contains(&i) {
             continue;
         }
-        let (kept, goes_on) = keep(part.bounds);
-        out.goes_on |= goes_on;
-        if kept {
+        let lies = keep(part.bounds);
+        out.goes_on |= lies.goes_on;
+        // Such a letter is reported also when the crop does not hold all of it.
+        out.across |= clear && lies.goes_on && lies.across && part.may_be_letter();
+        if lies.whole {
+            if lies.across {
+                crossing.insert(ground);
+            }
             by_ground.entry(ground).or_default().push(part.path);
         }
     }
+    let mut room = MAX_PARTS.saturating_sub(first.iter().filter(|part| keep(part.bounds).whole).count());
+    // The parts of groups that are not read which are still grouped, to tell whether they are lettering.
+    let mut unread = MAX_PARTS;
+    let cut_off = |letters: &[BezPath]| show_lettering(letters) && letters.iter().any(|p| keep(p.bounding_box()).across);
     if cropped {
-        by_ground.remove(&None);
+        let parts = by_ground.remove(&None).filter(|_| clear && crossing.contains(&None));
+        if let Some(parts) = parts {
+            unread = unread.saturating_sub(parts.len());
+            out.across |= parts.len() > MAX_PARTS || cut_off(&without_specks(grouped(parts)));
+        }
     }
-    let mut room = MAX_PARTS.saturating_sub(first.iter().filter(|part| keep(part.bounds).0).count());
-    for parts in by_ground.into_values() {
+    for (ground, parts) in by_ground {
         vectorcraft_doc::cancel::check()?;
+        let across = crossing.contains(&ground);
+        // A letter across the side of the area is reported also when its group does not fit.
+        if across && !out.across && parts.len() > room {
+            out.across = parts.len() > unread || cut_off(&without_specks(grouped(parts.clone())));
+            unread = unread.saturating_sub(parts.len());
+        }
         // Limit the raw parts by whole rows so grouping has bounded work and keeps dots with stems.
         let (parts, cut) = kept_parts(parts, room)?;
         out.limited |= cut;
         // A group that holds no letter takes its room too: grouping its parts is the work this limits.
         room = room.saturating_sub(parts.len());
         let letters = without_specks(grouped(parts));
-        if letters.iter().any(|p| p.bounding_box().height() >= LEAST_HEIGHT && !is_solid_shape(p)) {
+        if show_lettering(&letters) {
+            out.across |= across && cut_off(&letters);
             out.groups.push(reading_order(letters));
         }
     }
@@ -313,21 +390,25 @@ fn letters_inner(
     Ok(out)
 }
 
-/// The letters of `group`, a group of the other ink, to read for a scan of `area`: those centered in it. When
-/// all of those are solid shapes, as the I of TI is, which show no lettering by themselves, the closest
-/// letters around them, at most [`MAX_AROUND`], come after them: [`read`] judges the group by them and
+/// The letters of `group`, a group of the other ink, to read for a scan of `area`: those centered in it, and
+/// after them the parts that lie across its edge, which may be touching letters with one centered in it. When
+/// all of those centered in it are solid shapes, as the I of TI is, which show no lettering by themselves, the
+/// closest letters around them, at most [`MAX_AROUND`], come last: [`read`] judges the group by them and
 /// leaves them out.
 pub(super) fn in_area(group: Vec<BezPath>, area: Rect) -> Vec<BezPath> {
-    let (mut inside, around): (Vec<BezPath>, Vec<BezPath>) = group.into_iter().partition(|path| area.contains(path.bounding_box().center()));
-    if inside.iter().all(is_solid_shape)
-        && let Some(held) = inside.iter().map(|path| path.bounding_box()).reduce(|a, b| a.union(b))
-    {
-        let off = |path: &BezPath| path.bounding_box().center().distance_squared(held.center());
+    let (mut read, around): (Vec<BezPath>, Vec<BezPath>) = group.into_iter().partition(|path| area.contains(path.bounding_box().center()));
+    let show_none = read.iter().all(is_solid_shape);
+    let (across, around): (Vec<BezPath>, Vec<BezPath>) = around.into_iter().partition(|path| super::lies_across(path.bounding_box(), area));
+    let held = |paths: &[BezPath]| paths.iter().map(|path| path.bounding_box()).reduce(|a, b| a.union(b));
+    let middle = held(&read).or_else(|| held(&across)).map(|held| held.center());
+    read.extend(across);
+    if let Some(middle) = middle.filter(|_| show_none) {
+        let off = |path: &BezPath| path.bounding_box().center().distance_squared(middle);
         let mut around: Vec<(f64, BezPath)> = around.into_iter().map(|path| (off(&path), path)).collect();
         around.sort_by(|a, b| a.0.total_cmp(&b.0));
-        inside.extend(around.into_iter().take(MAX_AROUND).map(|(_, path)| path));
+        read.extend(around.into_iter().take(MAX_AROUND).map(|(_, path)| path));
     }
-    inside
+    read
 }
 
 /// The pieces of group `group` of the letters in the other ink of image `n`, held by `parent`. They
@@ -360,7 +441,7 @@ pub(super) fn pieces_of(
 }
 
 /// Whether `pc` is centered in `area`, when one is given.
-fn is_centered_in(pc: &Piece, area: Option<Rect>) -> bool {
+pub(super) fn is_centered_in(pc: &Piece, area: Option<Rect>) -> bool {
     area.is_none_or(|area| area.contains(pc.path.bounding_box().center()))
 }
 
@@ -546,6 +627,43 @@ pub(super) fn read_for_list(
     read_in(s, others, near, cuts, faces, matched_in_all)
 }
 
+/// Gives centered parts the first cuts while keeping the same piece numbers and matched neighbors in both passes.
+fn cut_in_area(
+    s: &touching::Search,
+    area: Option<Rect>,
+    room: &mut touching::Room,
+    near: &mut Near,
+    faces: Vec<Arc<FontFace>>,
+) -> Result<(Vec<touching::Touching>, bool)> {
+    let centered = |pc: &Piece| is_centered_in(pc, area);
+    let needs_priority = area.is_some()
+        && s.pieces
+            .iter()
+            .zip(s.fitted)
+            .filter(|(pc, fit)| pc.image.is_some() && !pc.keeps_outline && fit.is_empty())
+            .map(|(pc, _)| pc)
+            .skip_while(|pc| centered(pc))
+            .any(centered);
+    if !needs_priority {
+        return touching::read_with_near(s, room, Some(near), || faces);
+    }
+
+    // The outline flag skips cutting without hiding a matched neighbor.
+    let mut pieces = s.pieces.to_vec();
+    for pc in &mut pieces {
+        pc.keeps_outline |= !centered(pc);
+    }
+    let inside = touching::Search { pieces: &pieces, ..*s };
+    let (mut read, limited) = touching::read_with_near(&inside, room, Some(near), || faces.clone())?;
+    for (pc, original) in pieces.iter_mut().zip(s.pieces) {
+        pc.keeps_outline = original.keeps_outline || centered(original);
+    }
+    let outside = touching::Search { pieces: &pieces, ..*s };
+    let (more, cut) = touching::read_with_near(&outside, room, Some(near), || faces)?;
+    read.extend(more);
+    Ok((read, limited || cut))
+}
+
 /// [`read`], the letters matched whole as `matched` does.
 fn read_in(
     s: &Search,
@@ -586,19 +704,17 @@ fn read_in(
     }
     let fitted: Vec<touching::Fitted> = found.iter().map(|parts| touching::fitted(parts)).collect();
     let search = touching::Search { db: s.db, d: s.d, pieces: &others, fitted: &fitted, script: s.script, tolerance: s.tolerance };
-    let (apart, cut) = touching::read_with_near(&search, &mut cuts, Some(&mut near), || faces)?;
+    let (apart, cut) = cut_in_area(&search, s.area, &mut cuts, &mut near, faces)?;
     limited |= cut;
-    let parts_in_area: Vec<bool> = others.iter().map(|pc| is_centered_in(pc, s.area)).collect();
     // Letters outside the area stay until [`settled`] has judged their group by them.
     let separated = touching::separated(others, apart, None);
     // The letters cut from a part keep the glyphs of one font for the type, and of every font for the list.
     let (from, every) = (separated.from.clone(), separated.matches.clone());
     let (pieces, split_letters) = separated.renumbered(&mut found, &mut rescued);
     let votes = if votes.is_empty() { face_votes(&found) } else { votes };
-    // A letter is listed when its middle and that of the part it was cut from lie in the area. The letters
-    // around those only tell whether the group is lettering ([`in_area`]).
-    let listed: Vec<bool> =
-        pieces.iter().zip(&from).map(|(pc, from)| is_centered_in(pc, s.area) && parts_in_area.get(*from) == Some(&true)).collect();
+    // A letter is listed when its own middle lies in the area, wherever that of the part it was cut from lies.
+    // The letters around those only tell whether the group is lettering ([`in_area`]).
+    let listed: Vec<bool> = pieces.iter().map(|pc| is_centered_in(pc, s.area)).collect();
     let (kept, hidden) = settled(s, &pieces, &found, &listed)?;
     // The indexes hold the comparisons kept back for them.
     let left = indexes.iter().map(RetypeIndex::near_work_left).fold(near.work, u64::saturating_add);
@@ -671,11 +787,22 @@ fn matched(s: &Search, others: &[Piece], near: &mut Near, faces: &[Arc<FontFace>
     Ok((indexes, found, near_keys, share, limited))
 }
 
+/// The piece numbers, with those centered in the area first and each set in input order.
+fn piece_order(others: &[Piece], area: Option<Rect>) -> Vec<usize> {
+    let numbers = 0..others.len();
+    if area.is_none() {
+        return numbers.collect();
+    }
+    let (mut centered, nearby): (Vec<_>, Vec<_>) = numbers.partition(|&i| is_centered_in(&others[i], area));
+    centered.extend(nearby);
+    centered
+}
+
 /// The near keys of `others` that take a slot of `near`, and whether some find none.
 fn admitted_keys(s: &Search, others: &[Piece], near: &mut Near) -> (Vec<NearKey>, bool) {
     let (mut keys, mut slots, mut limited) = (vec![], HashSet::new(), false);
     if s.tolerance > 0.0 {
-        for key in others.iter().filter_map(|pc| near_key(&pc.path)) {
+        for key in piece_order(others, s.area).into_iter().filter_map(|i| near_key(&others[i].path)) {
             match near.slot(key) {
                 Some(slot) if slots.insert(slot) => keys.push(key),
                 Some(_) => {}
@@ -696,11 +823,12 @@ fn matched_in_all(s: &Search, others: &[Piece], near: &mut Near, faces: &[Arc<Fo
     let tolerance = if near_keys.is_empty() { 0.0 } else { s.tolerance };
     let mut indexes: Vec<RetypeIndex> = vec![];
     let mut every: Vec<Vec<GlyphMatch>> = vec![vec![]; others.len()];
+    let order = piece_order(others, s.area);
     for faces in sets {
         let index = RetypeIndex::build_near_in(s.db, faces.iter().cloned(), &keys, &near_keys, s.script).with_near_work(share);
-        for (pc, matches) in others.iter().zip(&mut every) {
+        for &i in &order {
             vectorcraft_doc::cancel::check()?;
-            matches.extend(candidates(&[&index], &pc.path, tolerance));
+            every[i].extend(candidates(&[&index], &others[i].path, tolerance));
         }
         limited |= tolerance > 0.0 && index.near_work_is_spent();
         if indexes.is_empty() {
@@ -776,6 +904,26 @@ impl<'a> Places<'a> {
 /// The image of a letter in the other ink, and the number of its group there.
 type Group = (Option<NodeId>, Option<usize>);
 
+/// How many letters of a group are left, how many of them are read, and whether one shows lettering.
+#[derive(Default)]
+struct Tally {
+    all: usize,
+    read: usize,
+    lettering: bool,
+}
+
+impl Tally {
+    fn add(&mut self, read: bool, lettering: bool) {
+        self.all += 1;
+        self.read += usize::from(read);
+        self.lettering |= lettering;
+    }
+
+    fn is_lettering(&self) -> bool {
+        self.lettering && 2 * self.read >= self.all
+    }
+}
+
 /// Which of the letters `others` in the other ink are kept, given the glyphs `found` for each, and the
 /// shapes of `s.first` that are the inside of one of them.
 ///
@@ -786,7 +934,9 @@ type Group = (Option<NodeId>, Option<usize>);
 /// has multiple contours or bends away from its hull. A dotted i counts here, and a solid counter
 /// on its own does not.
 ///
-/// `listed` tells which of `others` the result can hold. What lies in any other stays.
+/// `listed` tells which of `others` the result can hold. What lies in any other stays. The listed letters
+/// that show lettering by themselves keep their group, whatever is read of the others.
+/// Unread shapes across the area's edge do not count in the nearby-letter vote.
 fn settled(s: &Search, others: &[Piece], found: &[Vec<Vec<GlyphMatch>>], listed: &[bool]) -> Result<(Vec<bool>, HashSet<usize>)> {
     let is_read = |i: usize| found.get(i).is_some_and(|parts| parts.iter().flatten().any(|m| !is_combining_mark(m.ch)));
     let first_read = |i: usize| s.read.get(i).copied().unwrap_or(false);
@@ -815,16 +965,20 @@ fn settled(s: &Search, others: &[Piece], found: &[Vec<Vec<GlyphMatch>>], listed:
         }
     }
     let is_character = |i: usize| found.get(i).is_some_and(|parts| parts.iter().flatten().any(|m| m.ch.is_alphanumeric()));
-    // How many letters each group has left, how many of them are read, and whether one shows lettering.
-    let mut groups: HashMap<Group, (usize, usize, bool)> = HashMap::new();
+    // Each group has a tally for listed letters and one that also considers nearby letters.
+    let mut groups: HashMap<Group, (Tally, Tally)> = HashMap::new();
     for (i, pc) in others.iter().enumerate().filter(|(i, _)| kept.get(*i) == Some(&true)) {
-        let (all, read, lettering) = groups.entry((pc.image, pc.other)).or_default();
-        *all += 1;
-        *read += usize::from(is_read(i));
-        *lettering |= is_character(i) && !is_solid_shape(&pc.path);
+        let (own, all) = groups.entry((pc.image, pc.other)).or_default();
+        let (read, lettering) = (is_read(i), is_character(i) && !is_solid_shape(&pc.path));
+        if listed.get(i) == Some(&true) {
+            own.add(read, lettering);
+        }
+        if read || !s.area.is_some_and(|area| super::lies_across(pc.path.bounding_box(), area)) {
+            all.add(read, lettering);
+        }
     }
     for (pc, kept) in others.iter().zip(&mut kept) {
-        *kept &= groups.get(&(pc.image, pc.other)).is_some_and(|(all, read, lettering)| *lettering && 2 * read >= *all);
+        *kept &= groups.get(&(pc.image, pc.other)).is_some_and(|(own, all)| own.is_lettering() || all.is_lettering());
     }
     let is_listed = |i: usize| kept.get(i) == Some(&true) && listed.get(i) == Some(&true);
     let hidden = inside.into_iter().filter(|(_, i)| is_listed(*i)).map(|(k, _)| k).collect();

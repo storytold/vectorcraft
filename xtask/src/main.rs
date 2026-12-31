@@ -8,6 +8,7 @@ mod assets;
 mod brands;
 mod bundle;
 mod cache_units;
+mod changed;
 mod cursors;
 mod doc_tests;
 mod font_folder;
@@ -27,9 +28,11 @@ mod test262;
 mod test_crates;
 mod test_lint;
 mod test_seed;
+mod time_limit;
 mod ui_commands;
 mod version;
 mod web_fonts;
+mod whats_new;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -53,19 +56,20 @@ commands:
                   by crate and never fails
   command-params  check the params texts of the engine's commands: fail on a parameter that a command's
                   code reads, or a test gives it, and its text does not list, on a parameter that a
-                  command needs and a test leaves out, and on an id that a test runs and no command has
+                  command needs and a test leaves out, on an id that a test runs and no command has,
+                  and on a params text that cannot be read
   catalog-rows    check the language catalogs for the rows that tests need: fail on a string in a list such as
                   UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs)
   icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option
-                  buttons: fail on a button without one, and on an icon that is missing, unused or shared
-                  (xtask/src/test_lint/icons.rs)
+                  buttons: fail on a button without one, on an icon that is missing, unused or shared, and on a
+                  drawing in assets/icons that is too small or larger than its box (xtask/src/test_lint/icons.rs)
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift
   pdf-deps        verify immutable shared PDF writer, patched Krilla, usvg and jxl-oxide sources
   layers         enforce the crate dependency layering (plan/architecture.md §3), and that the engine's and the
                   interface's test crates build their dependencies with the features the two crates' own tests do
-  wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
+  wasm            cargo clippy --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
                   a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
   ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, ui-commands --check, layers, wasm (stops at first failure)
@@ -75,16 +79,23 @@ commands:
                   `build` only builds the tests, and `tests` runs them after that; with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for the build to that file,
                   and `clean` deletes the integration test executables the cache does not keep
+  ci changed <commit> [list]
+                  build and run the tests and the doctests of the crates that own a file changed since
+                  the branch left <commit>, or that declare a read of one, without the crates that
+                  depend on them (xtask/src/changed.rs); a change too large for that runs nothing and
+                  says so; `list` only prints the crates
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
                   nextest archive in $NEXTEST_ARCHIVE_FILE when set, otherwise it builds them and
                   also runs the doctests of its crates
-  ci archive      build the tests of shard $GATE_SHARD of $GATE_SHARDS and write them to the nextest
-                  archive $NEXTEST_ARCHIVE_FILE, with the features `cargo test --workspace` gives them
+  ci archive      build the tests of shard $GATE_SHARD of $GATE_SHARDS for x86_64-pc-windows-msvc and
+                  write them to the nextest archive $NEXTEST_ARCHIVE_FILE, with the features
+                  `cargo test --workspace` gives them. The compiler and the linker for that target
+                  must be set up
   ci libraries <minutes>
-                  build the desktop app's tests, and with them the libraries that the shards share.
-                  After <minutes> no further compile of a crate starts (build scripts still run).
-                  The command succeeds with what is built, and the same command in a later job
-                  builds the rest
+                  build the desktop app's tests for x86_64-pc-windows-msvc, as `ci archive` does, and
+                  with them the libraries that the shards share. After <minutes> no further compile
+                  of a crate starts (build scripts still run). The command succeeds with what is
+                  built, and the same command in a later job builds the rest
   ci font-tests   the tests built without the bundled fonts (no-bundled-fonts-tests) and the text
                   library, CLI and PDF tests for the font folder (font-folder-tests); skips both
                   when $GATE_TESTS is none, or is some and the pull request touches no fonts code
@@ -129,11 +140,21 @@ commands:
   web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, the
                   interface's startup and demand faces also under fonts/ui/ (the Trunk post_build
                   hook; a no-op without CRAFT_FONTS_DIR)
+  whats-new [--version X.Y.Z[-pre]]
+                  fail when the entries of What's New are not for the release of the workspace
+                  version, or of --version, when there are none, or when one has no picture
+  whats-new uncovered <file>
+                  list the pull requests in <file>, one [number, \"title\"] a line, that no entry
+                  covers, as Markdown
 ";
 
 fn main() -> ExitCode {
     if let Some(lock) = std::env::var_os(rustc_lock::LOCK_ENV).filter(|l| !l.is_empty()) {
         return rustc_lock::wrap(Path::new(&lock), &std::env::args_os().skip(1).collect::<Vec<_>>());
+    }
+    if let Err(e) = check_manifest_dir(&manifest_dir()) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
     }
     let args: Vec<String> = match std::env::args_os().skip(1).map(std::ffi::OsString::into_string).collect() {
         Ok(args) => args,
@@ -159,7 +180,7 @@ fn main() -> ExitCode {
         Some("wasm") => cmd_wasm(),
         Some("test") => cmd_test().and_then(|()| cmd_doctests()),
         Some("ci") => ci_subcommand(&rest),
-        Some("shards") => shards::run().and_then(|_| gate_groups::run()),
+        Some("shards") => shards::run(Some(shards::WINDOWS_TARGET)).and_then(|_| gate_groups::run()),
         Some("corpus") => cmd_corpus_args(&rest),
         Some("reader-growth") => reader_growth::run(&rest),
         Some("scripts") => script_corpus::scripts(&rest),
@@ -167,6 +188,7 @@ fn main() -> ExitCode {
         Some("font-folder") => font_folder::run(&root(), &rest),
         Some("ico") => ico::run(&rest),
         Some("version") => version::run(&root(), &rest),
+        Some("whats-new") => whats_new::run(&root(), &rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("test262") => test262::run_suite(),
         Some("web-fonts") => web_fonts::run(&root()),
@@ -185,11 +207,31 @@ fn main() -> ExitCode {
     }
 }
 
-/// Workspace root (parent of the xtask crate).
+/// Workspace root (parent of the xtask crate). `cargo xtask`, nextest and the test jobs of
+/// windows-tests.yml name xtask's folder in `CARGO_MANIFEST_DIR`. Without the variable it is the folder
+/// xtask was compiled in, which is on another machine for those test jobs.
 pub fn root() -> PathBuf {
-    // The repository root, as a clean path (`join("..")` would print as `…/xtask/..`).
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    manifest.parent().unwrap_or(manifest).to_path_buf()
+    root_of(manifest_dir())
+}
+
+/// xtask's own folder, as [`root`] takes it from the environment.
+fn manifest_dir() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| env!("CARGO_MANIFEST_DIR").into(), PathBuf::from)
+}
+
+/// Fails unless `manifest` is the full path of a folder named `xtask` that holds a Cargo.toml.
+fn check_manifest_dir(manifest: &Path) -> Result<(), String> {
+    if manifest.is_absolute() && manifest.ends_with("xtask") && manifest.join("Cargo.toml").is_file() {
+        Ok(())
+    } else {
+        Err(format!("CARGO_MANIFEST_DIR must be the full path of a checkout's xtask folder, not {manifest:?}"))
+    }
+}
+
+/// Removes the final component from the path to xtask's folder.
+fn root_of(mut manifest: PathBuf) -> PathBuf {
+    manifest.pop();
+    manifest
 }
 
 /// Tracked and untracked (not ignored) files that exist, relative to `root`.
@@ -328,25 +370,32 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
-/// One `cargo check` over the whole wasm set: the crates share one build, and `--keep-going`
-/// reports every crate that fails rather than only the first. Cargo's `build.warnings` setting
-/// makes a lint warning in a workspace crate fail the check, as `-D warnings` does for clippy.
+/// One `cargo clippy` over the whole wasm set: the crates share one build, and `--keep-going`
+/// reports every crate that fails rather than only the first. Clippy compiles what `cargo check`
+/// does, and also lints the code that only the wasm build has. Cargo's `build.warnings` setting
+/// makes a lint warning in a workspace crate fail the step, as `-D warnings` does in the `clippy` step.
 /// It leaves the rustflags alone, so `RUSTFLAGS` and the wasm flags in `.cargo/config.toml` still
 /// apply.
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
-    let mut c = cargo();
-    c.args(WASM_CHECK);
-    for (_, id) in &set {
-        c.args(["-p", id]);
-    }
+    let c = wasm_command(&set);
     let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
-    let [args @ .., config] = WASM_CHECK;
+    let [args @ .., config] = WASM_CLIPPY;
     cache_units::run(c, &format!("cargo {} '{config}' ({} crates: {})", args.join(" "), set.len(), names.join(", ")))
 }
 
-/// The arguments of [`cmd_wasm`]'s `cargo check`, before its `-p` list.
-const WASM_CHECK: [&str; 6] = ["check", "--target", "wasm32-unknown-unknown", "--keep-going", "--config", "build.warnings=\"deny\""];
+/// The `cargo clippy` of [`cmd_wasm`] over the packages of `set`, each a name and a package id.
+fn wasm_command(set: &[(String, String)]) -> Command {
+    let mut c = cargo();
+    c.args(WASM_CLIPPY);
+    for (_, id) in set {
+        c.args(["-p", id]);
+    }
+    c
+}
+
+/// The arguments of [`wasm_command`], before its `-p` list.
+const WASM_CLIPPY: [&str; 6] = ["clippy", "--target", "wasm32-unknown-unknown", "--keep-going", "--config", "build.warnings=\"deny\""];
 
 /// Whether `cargo nextest` is installed.
 fn has_nextest() -> bool {
@@ -453,6 +502,7 @@ const TEST_STEPS: [&str; 3] = ["test", "doctests", "i18n-report"];
 fn ci_subcommand(args: &[&str]) -> Result<(), String> {
     match args {
         ["group", rest @ ..] => cmd_ci_group(rest),
+        ["changed", rest @ ..] => changed::run(rest),
         ["shard", ..] => cmd_ci_shard(),
         ["archive", ..] => cmd_ci_archive(),
         ["libraries", rest @ ..] => cmd_ci_libraries(rest),
@@ -508,7 +558,7 @@ fn archive_file() -> Option<PathBuf> {
 fn cmd_ci_shard() -> Result<(), String> {
     let (shard, count) = gate_shard("shard")?;
     let archive = archive_file();
-    let shards::Shard { runs, part } = if archive.is_some() { shards::assigned()? } else { shards::run()? }.swap_remove(shard - 1);
+    let shards::Shard { runs, part } = if archive.is_some() { shards::assigned()? } else { shards::run(None)? }.swap_remove(shard - 1);
     let share = part.map(|p| format!(" (part {} of {})", p.index, p.split.parts())).unwrap_or_default();
     eprintln!("ci shard {shard}/{count}: the tests of {}{share}", shards::describe(&runs));
     let first = part.is_none_or(|p| p.is_first());
@@ -552,6 +602,8 @@ fn cmd_ci_shard() -> Result<(), String> {
 /// tests of shard `GATE_SHARD` ([`archive_selection`]) and writes them to the nextest archive
 /// `NEXTEST_ARCHIVE_FILE` ([`archive_command`]). The later parts of a split run the archive of part 1.
 ///
+/// The tests are Windows programs whatever system builds them ([`for_windows`]).
+///
 /// The build runs its compiles through [`rustc_lock`], which starts one only while its memory fits
 /// beside the compiles already running, so the build fits in the 16 GB hosted runner.
 fn cmd_ci_archive() -> Result<(), String> {
@@ -560,10 +612,10 @@ fn cmd_ci_archive() -> Result<(), String> {
     if !has_nextest() {
         return Err("ci archive: cargo-nextest is not installed".into());
     }
-    let selection = archive_selection(shards::run()?, shard, &metadata()?)?;
+    let selection = archive_selection(shards::run(Some(shards::WINDOWS_TARGET))?, shard, &metadata()?)?;
     eprintln!("ci archive {shard}/{count}: the tests of {}", shards::names(selection.crates()));
     let lock = rustc_lock::lock_folder()?;
-    let (build, what) = group_build(&selection, lock.path())?;
+    let (build, what) = windows_build(&selection, lock.path())?;
     run(build, &what)?;
     drop(lock);
     let (archive, what) = archive_command(&selection, &file);
@@ -584,17 +636,30 @@ fn archive_selection(mut shards: Vec<shards::Shard>, shard: usize, meta: &serde_
     }
 }
 
-/// The `cargo nextest archive` command that writes the tests [`group_build`] built for `selection` to
-/// `file`, and its description.
+/// The `cargo nextest archive` command that writes the tests [`group_build`] built for `selection` and
+/// for Windows to `file`, and its description.
 fn archive_command(selection: &Selection, file: &Path) -> (Command, String) {
     let mut c = group_nextest("archive", selection);
     c.arg("--archive-file").arg(file);
-    (c, format!("cargo nextest archive {} --archive-file {}", selection.shown(), file.display()))
+    for_windows((c, format!("cargo nextest archive {} --archive-file {}", selection.shown(), file.display())))
+}
+
+/// The [`group_build`] of `selection` for Windows, of `ci archive` and `ci libraries`.
+fn windows_build(selection: &Selection, lock: &Path) -> Result<(Command, String), String> {
+    group_build(selection, lock).map(for_windows)
+}
+
+/// `cmd`, a cargo command and its description, with the target of windows-tests.yml. Its build jobs run
+/// on Linux, and its test jobs run the programs on Windows.
+fn for_windows((mut cmd, what): (Command, String)) -> (Command, String) {
+    let target = ["--target", shards::WINDOWS_TARGET];
+    cmd.args(target);
+    (cmd, format!("{what} {}", target.join(" ")))
 }
 
 /// `cargo xtask ci libraries <minutes>`: builds the tests of the desktop app, and with them the
-/// libraries that the shards of windows-tests.yml share. The features are those of the shards' own
-/// builds ([`archive_selection`]), so those find the libraries fresh.
+/// libraries that the shards of windows-tests.yml share. The features and the target ([`for_windows`])
+/// are those of the shards' own builds ([`archive_selection`]), so those find the libraries fresh.
 ///
 /// After `minutes` no further compile starts ([`rustc_lock::stop_after`]). Cargo then ends when the
 /// running ones have ended, and the command succeeds: the jobs after it build what is left. A compile
@@ -609,7 +674,7 @@ fn cmd_ci_libraries(args: &[&str]) -> Result<(), String> {
     let meta = metadata()?;
     let selection = Selection::app(&meta)?;
     let lock = rustc_lock::lock_folder()?;
-    let (mut build, what) = group_build(&selection, lock.path())?;
+    let (mut build, what) = windows_build(&selection, lock.path())?;
     rustc_lock::stop_after(&mut build, Duration::from_secs(60 * u64::from(minutes)))?;
     match run(build, &what) {
         Err(_) if rustc_lock::stopped(lock.path()) => {
@@ -1134,6 +1199,20 @@ mod tests {
     use super::*;
     use shards::{Group, Targets};
 
+    /// The `clippy` step skips the code that only the web build has, so the `wasm` step lints it.
+    #[test]
+    fn the_wasm_step_lints_the_browser_crates_and_denies_warnings() {
+        let set = wasm_set().unwrap();
+        let args: Vec<String> = wasm_command(&set).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args.first().map(String::as_str), Some("clippy"));
+        assert!(args.windows(2).any(|w| w == ["--target", "wasm32-unknown-unknown"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--config", "build.warnings=\"deny\""]), "{args:?}");
+        for name in ["vectorcraft-web", "vectorcraft-plugin-worker", "vectorcraft-ui-egui"] {
+            let (_, id) = set.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name} is not in the wasm set"));
+            assert!(args.windows(2).any(|w| w == ["-p", id.as_str()]), "{name}: {args:?}");
+        }
+    }
+
     #[test]
     fn the_i18n_report_looks_for_the_interfaces_own_tests_in_the_archive() {
         let ui = "vectorcraft-ui-egui";
@@ -1199,11 +1278,17 @@ mod tests {
                 continue;
             }
             let selection = archive_selection(shards::assigned().unwrap(), shard, &meta).unwrap();
-            let (build, _) = group_build(&selection, lock).unwrap();
-            let (archive, _) = archive_command(&selection, file);
+            let (build, built) = windows_build(&selection, lock).unwrap();
+            let (archive, written) = archive_command(&selection, file);
             // The archives run where the build's font folder is missing, so their tests compile the fonts in.
             assert!(embeds(&build) && embeds(&archive));
             let (build, archive) = (args(&build), args(&archive));
+            // Both are for Windows, on whatever system they run, and their descriptions tell it.
+            let target = ["--target", "x86_64-pc-windows-msvc"];
+            let (build, for_build) = build.split_at(build.len() - 2);
+            let (archive, for_archive) = archive.split_at(archive.len() - 2);
+            assert_eq!([for_build, for_archive], [target; 2]);
+            assert!([built, written].iter().all(|what| what.ends_with(&target.join(" "))));
             // The archive's own cargo build selects what the build built, so it finds it fresh.
             let chosen = &build[1..build.len() - 1];
             assert_eq!(archive[..2], ["nextest", "archive"]);
@@ -1215,6 +1300,24 @@ mod tests {
         let mut all: Vec<String> = shards::members(&meta).unwrap().into_iter().map(|m| m.name).collect();
         all.sort_unstable();
         assert_eq!(archived, all);
+    }
+
+    #[test]
+    fn the_root_is_the_folder_around_xtask_s_own() {
+        assert_eq!(root_of(Path::new("checkout").join("xtask")), Path::new("checkout"));
+        assert!(root().join("xtask").join("Cargo.toml").is_file(), "{}", root().display());
+    }
+
+    #[test]
+    fn only_an_absolute_xtask_manifest_folder_is_valid() {
+        let checkout = root();
+        for (path, valid) in
+            [(checkout.join("xtask"), true), (PathBuf::new(), false), (PathBuf::from("xtask"), false), (checkout.join("crates/text"), false)]
+        {
+            let expected =
+                if valid { Ok(()) } else { Err(format!("CARGO_MANIFEST_DIR must be the full path of a checkout's xtask folder, not {path:?}")) };
+            assert_eq!(check_manifest_dir(&path), expected, "{path:?}");
+        }
     }
 
     #[test]
@@ -1527,9 +1630,10 @@ mod tests {
             let count = |job: &[&str], line: &str| job.iter().filter(|l| l.trim() == line).count();
             assert_eq!((count(gate, "command: cargo xtask ci checks"), count(font_tests, "command: cargo xtask ci font-tests")), (1, 1));
             // Every job that runs `cargo xtask ci` waits for the one `turn` job: the groups, `lint` and
-            // the font tests, whose own turn could be canceled after the others had started.
-            assert_eq!(count(gate, "needs: turn"), gate_groups::GATE_GROUPS.len() + 1);
-            assert_eq!((count(font_tests, "needs: turn"), count(font_tests, "main-ci-interval-minutes: 0")), (1, 1));
+            // the font tests, whose own turn could be canceled after the others had started. All but
+            // `lint` also wait for `start`, which holds back a pull request's tests.
+            assert_eq!((count(gate, "needs: turn"), count(gate, "needs: [turn, start]")), (1, gate_groups::GATE_GROUPS.len()));
+            assert_eq!((count(font_tests, "needs: [turn, start]"), count(font_tests, "main-ci-interval-minutes: 0")), (1, 1));
             // Each group's job, the lint job and the font tests.
             let mut fonts: Vec<&str> = lines.iter().filter_map(|l| l.trim().strip_prefix("craft-fonts-ref: ")).collect();
             assert_eq!(fonts.len(), gate_groups::GATE_GROUPS.len() + 2);

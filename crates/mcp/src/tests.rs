@@ -25,6 +25,7 @@ mod persp;
 mod place;
 mod plugin_tool;
 mod protocol;
+mod rotatectrl;
 mod shapewidgets;
 mod svg;
 
@@ -49,6 +50,51 @@ fn call(s: &mut Server, id: u64, name: &str, args: Value) -> Value {
 
 fn text_of(result: &Value) -> String {
     result["content"].as_array().unwrap().iter().filter(|c| c["type"] == "text").map(|c| c["text"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn list_documents_tracks_the_current_sessions_tab_indices_without_editing() {
+    let mut s = Server::new(Box::new(Headless::new()));
+    let list = |s: &mut Server| {
+        let r = call(s, 1, "list_documents", json!({}));
+        assert_eq!(r["isError"], false, "{r}");
+        serde_json::from_str::<Value>(&text_of(&r)).unwrap()
+    };
+    let run = |s: &mut Server, command, params| {
+        let r = call(s, 2, "run_command", json!({"command":command,"params":params}));
+        assert_eq!(r["isError"], false, "{r}");
+    };
+    let inspect = |s: &mut Server| {
+        let r = call(s, 3, "doc_inspect", json!({}));
+        assert_eq!(r["isError"], false, "{r}");
+        serde_json::from_str::<Value>(&text_of(&r)).unwrap()
+    };
+    assert_eq!(list(&mut s), json!({"documents":[],"activeIndex":null}));
+    run(&mut s, "file.new", json!({"name":"First"}));
+    assert_eq!(list(&mut s), json!({"documents":[{"index":0,"title":"First","dirty":false}],"activeIndex":0}));
+    // Once saved, the displayed tab title is its basename only, not its full
+    // path. The listing never returns the file's directory.
+    let temp = TempFolder::new("list-documents");
+    let path = temp.0.join("First.vectorcraft");
+    let save = call(&mut s, 4, "save_file", json!({"path":path}));
+    assert_eq!(save["isError"], false, "{save}");
+    assert_eq!(list(&mut s), json!({"documents":[{"index":0,"title":"First.vectorcraft","dirty":false}],"activeIndex":0}));
+    run(&mut s, "file.new", json!({"name":"Second"}));
+    run(&mut s, "shape.rectangle", json!({"x":0,"y":0,"width":10,"height":10}));
+    let before = inspect(&mut s);
+    let both = json!({"documents":[{"index":0,"title":"First.vectorcraft","dirty":false},{"index":1,"title":"Second","dirty":true}],"activeIndex":1});
+    assert_eq!(list(&mut s), both);
+    assert_eq!(inspect(&mut s), before, "listing neither activates nor creates an undo step");
+    run(&mut s, "document.move", json!({"from":1,"to":0}));
+    assert_eq!(
+        list(&mut s),
+        json!({"documents":[{"index":0,"title":"Second","dirty":true},{"index":1,"title":"First.vectorcraft","dirty":false}],"activeIndex":0})
+    );
+    run(&mut s, "document.activate", json!({"index":1}));
+    assert_eq!(inspect(&mut s)["title"], "First.vectorcraft");
+    assert_eq!(list(&mut s)["activeIndex"], 1);
+    run(&mut s, "file.close", json!({"index":1}));
+    assert_eq!(list(&mut s), json!({"documents":[{"index":0,"title":"Second","dirty":true}],"activeIndex":0}));
 }
 
 #[test]
@@ -294,6 +340,7 @@ fn tool_schemas_are_valid() {
         "command_run",
         "command_batch",
         "doc_inspect",
+        "list_documents",
         "render_preview",
         "ui_inspect",
         "ui_screenshot",
@@ -309,7 +356,7 @@ fn tool_schemas_are_valid() {
     ] {
         assert!(names.contains(want), "missing tool {want}");
     }
-    assert_eq!(tools.len(), 34, "parity docs and #6460 expect 34 MCP tools (agent_folders: #10621)");
+    assert_eq!(tools.len(), 35, "parity docs expect 35 MCP tools (list_documents: #10578)");
 }
 
 /// Headless `command_list` must expose engine commands that a stale release CLI used to omit (#6460).
@@ -1982,9 +2029,15 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
         ("ui.render", json!({"traceViews": 1}), "traceViews"),
         ("ui.screenshot", json!({"data": "yes", "path": "x.png"}), "data"),
         ("ui.key", json!({"key": "Delete", "shift": "true"}), "shift"),
+        ("ui.key", json!({"key": "Delete", "shfit": true}), "shfit"),
+        ("ui.key", json!({"key": "Delete", "commnad": true}), "commnad"),
+        ("ui.key", json!({"key": "Delete", "cmd": "true", "command": false}), "cmd"),
+        ("ui.key", json!({"key": "Delete", "command": "true"}), "command"),
         ("ui.pointer", drag(json!({"shift": "yes"})), "mods"),
         ("ui.pointer", json!({"mods": 1, "events": []}), "mods"),
         ("ui.pointer", drag(json!([true])), "mods"),
+        ("ui.pointer", drag(json!({"shfit": true})), "shfit"),
+        ("ui.pointer", json!({"mods": {"command": true}, "events": []}), "command"),
         // A whole rectangle comes before the malformed event, and none of it is drawn.
         ("ui.pointer", after_rect(json!({"kind": "move", "x": "bad", "y": 0})), "x"),
         ("ui.pointer", after_rect(json!({"kind": "move", "x": 1})), "y"),
@@ -2214,6 +2267,36 @@ fn headless_render_warns_when_a_trace_view_draws_a_linked_source_preview() {
                 .flatten()
                 .any(|w| w.as_str().is_some_and(|w| w.contains("1 linked image output as its preview")));
             assert_eq!(warns, trace_views && shows_preview, "{view} at {split}, traceViews {trace_views}: {}", r["warnings"]);
+        }
+    }
+}
+
+/// A Split trace view draws the source image left of the divider only, so an artboard over the traced
+/// side alone gives no note about the linked file's preview.
+#[test]
+fn headless_render_notes_a_split_trace_source_only_over_its_side() {
+    let dir = vectorcraft_testkit::TempDir::new("render-trace-split-link");
+    let pic = dir.join("source.png");
+    let saved = dir.join("trace.vectorcraft");
+    std::fs::write(&pic, one_color_png(600, 300, [20, 20, 230])).unwrap();
+    let mut h = Headless::new();
+    h.session.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let placed = h.session.execute("file.place", &json!({"path": pic, "link": true})).unwrap();
+    let trace = h.session.execute("imageTrace.make", &json!({"id": placed["ids"][0]})).unwrap();
+    h.session.execute("document.save", &json!({"path": saved})).unwrap();
+    std::fs::remove_file(&pic).unwrap();
+    h.session.execute("document.open", &json!({"path": saved})).unwrap();
+    for x in [100, 400] {
+        h.session.execute("artboard.new", &json!({"x": x, "y": 100, "width": 100, "height": 100})).unwrap();
+    }
+
+    for (view, left, right) in [("split", 1, 0), ("sourceImage", 1, 1)] {
+        h.session.execute("imageTrace.setView", &json!({"id": trace["id"], "view": view, "split": 0.5})).unwrap();
+        for (artboard, notes) in [(1, left), (2, right)] {
+            let r = h.call("ui.render", json!({"traceViews": true, "artboard": artboard})).unwrap();
+            let warnings: Vec<&str> = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let found = warnings.iter().filter(|w| w.contains("1 linked image output as its preview")).count();
+            assert_eq!(found, notes, "{view}, artboard {artboard}: {warnings:?}");
         }
     }
 }

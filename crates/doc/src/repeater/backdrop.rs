@@ -101,6 +101,11 @@ impl BackdropSample {
         sample.valid().then_some(sample)
     }
 
+    /// The bytes that the list of pixels takes.
+    pub(crate) fn pixel_bytes(&self) -> usize {
+        self.pixels.capacity() * size_of::<[u8; 3]>()
+    }
+
     fn valid(&self) -> bool {
         (1..=BACKDROP_SIDE).contains(&self.width)
             && (1..=BACKDROP_SIDE).contains(&self.height)

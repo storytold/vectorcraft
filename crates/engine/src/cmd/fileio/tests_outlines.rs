@@ -1130,13 +1130,24 @@ fn type_in_mask_art_with_a_hidden_root_takes_from_the_limit_of_type_that_shows()
 /// the type that shows only where the mask still changes the page. On a knockout page and in a knockout
 /// group, a group at 0% opacity removes the art below it as the masks of its members shape it, and an
 /// object without its own mask. The fill of a group takes the shapes of its members without their masks.
-/// With no objects left in that limit, the type stays type.
+/// The art of a pattern that is being edited is drawn apart from a knockout page. With no objects left in
+/// that limit, the type stays type.
 #[test]
 fn type_in_masks_at_no_opacity_shows_where_the_masks_change_the_page() {
-    let cases = [("a plain group", [0, 0]), ("a knockout page", [0, 1]), ("a knockout group", [0, 1]), ("a filled group", [0, 0])];
+    let cases = [
+        ("a plain group", [0, 0]),
+        ("a knockout page", [0, 1]),
+        ("a pattern edited in a knockout page", [0, 0]),
+        ("a knockout group", [0, 1]),
+        ("a filled group", [0, 0]),
+    ];
     for (case, of_member, stays) in cases.into_iter().flat_map(|(case, [own, member])| [(case, false, own), (case, true, member)]) {
         let mut d = Document::new(200.0, 200.0);
-        d.page_knockout = case == "a knockout page";
+        d.page_knockout = case.ends_with("a knockout page");
+        if case.starts_with("a pattern") {
+            d.patterns.push(PatternDef::new("Tile", vec![]));
+            d.pattern_edit = Some(vectorcraft_doc::PatternEdit { pattern: "Tile".into(), layer: d.layers[0].id, original: None });
+        }
         let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
         add_symbol(&mut d, "Dot", dot);
         let word = label(&mut d, "A", (20.0, 60.0), Color::BLACK);
@@ -1219,8 +1230,9 @@ fn area_type_of_a_symbol_opened_as_outlines_goes_around_the_same_shape() {
     }
 }
 
-/// Type with an inline graphic stays type in a group with a fill and in a group that a Pathfinder
-/// effect unites, which take its letters alone. Without the graphic it becomes outlines there.
+/// Type with an inline graphic stays type in a group with a fill, which paints its letters alone, and in a
+/// group that a Pathfinder effect unites in the style of the letters. Without the graphic it becomes
+/// outlines there.
 #[test]
 fn type_with_inline_graphics_in_a_painted_or_united_group_stays_type() {
     for (united, graphic) in [(false, false), (false, true), (true, false), (true, true)] {

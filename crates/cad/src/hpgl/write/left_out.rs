@@ -1,16 +1,17 @@
 //! The art of a document that a plot leaves out, by the reason why.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{PathData, bez::has_length};
 use kurbo::PathSeg;
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::node::ClipPaint;
-use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Symbol, split_clipping_path};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, split_clipping_path};
 
-use super::{MAX_NEST, adds_plot_art, paints, plots_nothing, top_stroke};
+use super::{MAX_NEST, PlacedBoxes, adds_plot_art, paints, plots_nothing, top_stroke};
 
 /// Why art of a document is not in its plot. Guides, template layers and images without line art of
 /// their own are left out of these notes. Symbols, live objects and placed files each count as one
@@ -68,7 +69,7 @@ fn has_own_look(doc: &Document, brushes: &BrushLookup, n: &Node) -> bool {
 
 /// The members of group or layer `n` without its clipping path and without the source art of a Shaper
 /// group, its first member, which draws nothing.
-fn members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+pub(super) fn members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
     let skipped = n.clipping_path_index().or_else(|| n.extras().shaper.is_some().then_some(0));
     n.children().into_iter().flatten().enumerate().filter(move |(i, _)| Some(*i) != skipped).map(|(_, c)| c)
 }
@@ -93,8 +94,9 @@ fn path_has_length(path: &PathData) -> bool {
 }
 
 /// Would a plot draw some of `n` if it lay on the plotted region? A placed file counts as drawn, whatever
-/// it holds. `nest`: how many symbols are around `n`. `seen`: what the search of the whole plot has found
-/// so far, and can still copy.
+/// it holds, except one with too many objects to be drawn, which draws nothing wherever it lies. `nest`:
+/// how many symbols are around `n`. `seen`: what the search of the whole plot has found so far, and can
+/// still copy.
 pub(super) fn draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen: &SeenSymbols) -> bool {
     n.visible && shown_draws(doc, brushes, n, nest, seen)
 }
@@ -113,6 +115,8 @@ pub(super) struct SeenSymbols {
     plain: RefCell<HashMap<String, PlainLook>>,
     /// Did the current look leave out an instance because too little was left to copy its art?
     cut: Cell<bool>,
+    /// The placed files of the document. `None` in a search that takes them all to fit in a plot.
+    files: Option<Rc<PlacedBoxes>>,
 }
 
 /// What looks at the art of one symbol found, by how many symbols were around the instance. A deeper look
@@ -128,7 +132,18 @@ struct PlainLook {
 
 impl SeenSymbols {
     pub(super) fn new(left: usize) -> Self {
-        Self { left: Cell::new(left), sizes: RefCell::default(), plain: RefCell::default(), cut: Cell::new(false) }
+        Self { left: Cell::new(left), sizes: RefCell::default(), plain: RefCell::default(), cut: Cell::new(false), files: None }
+    }
+
+    /// The same search, in which the files of `files` that have too many objects to be drawn draw nothing.
+    pub(super) fn with_files(self, files: Rc<PlacedBoxes>) -> Self {
+        Self { files: Some(files), ..self }
+    }
+
+    /// Does `n` show nothing but placed files with too many objects to be drawn
+    /// ([`PlacedBoxes::only_oversized`])?
+    fn only_oversized(&self, doc: &Document, n: &Node) -> bool {
+        self.files.as_ref().is_some_and(|files| files.only_oversized(&doc.symbol_boxes().quick(), n))
     }
 
     /// Take a copy of the art of `s` from what is left. `false`, with nothing taken, when it is larger.
@@ -198,17 +213,18 @@ fn shown_draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen:
     }
     match &n.kind {
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
-            (has_own_look(doc, brushes, n) && holds_art(doc, n)) || contents_draw(doc, brushes, n, nest, seen)
+            (has_own_look(doc, brushes, n) && holds_art(doc, n) && !seen.only_oversized(doc, n)) || contents_draw(doc, brushes, n, nest, seen)
         }
         NodeKind::SymbolInstance { symbol, .. } => {
-            instance_has_own_look(doc, brushes, n) || (nest < MAX_NEST && seen.instance_draws(doc, brushes, n, symbol, nest))
+            (instance_has_own_look(doc, brushes, n) && !seen.only_oversized(doc, n))
+                || (nest < MAX_NEST && seen.instance_draws(doc, brushes, n, symbol, nest))
         }
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-            has_own_look(doc, brushes, n) || live_draws(doc, brushes, n, nest, seen)
+            !seen.only_oversized(doc, n) && (has_own_look(doc, brushes, n) || live_draws(doc, brushes, n, nest, seen))
         }
         NodeKind::Image(_) => true,
         NodeKind::Text(_) => holds_art(doc, n) || n.type_path_shape().is_some_and(|frame| paints(doc, brushes, &frame)),
-        _ => holds_art(doc, n),
+        _ => holds_art(doc, n) && !seen.only_oversized(doc, n),
     }
 }
 
@@ -308,8 +324,82 @@ pub(super) fn document_with_center_lines(doc: &Document) -> Option<Document> {
     }
     for (i, art) in symbols {
         if let Some(s) = d.symbols.get_mut(i) {
+            // test-lint: allow lost-symbol-size an envelope that keeps its stroke weight has the same box
             s.art = art;
         }
     }
     Some(d)
+}
+
+/// `doc` with an empty mask that hides nothing in place of each opacity mask, in its layers and in the art
+/// of its symbols, whose art baking or placing makes ([`makes_art`]). A plot draws no masks, so none of
+/// that art counts toward the limits on what its effects make. The objects stay masked, for the warning.
+/// `None` when no mask changes.
+pub(super) fn document_without_made_masks(doc: &Document) -> Option<Document> {
+    let mut makes = HashMap::new();
+    let layers = without_made_masks(&doc.layers, &mut makes);
+    let symbols: Vec<(usize, Arc<Node>)> =
+        doc.symbols.iter().enumerate().filter_map(|(i, s)| Some((i, without_made_masks(std::slice::from_ref(&s.art), &mut makes)?.pop()?))).collect();
+    if layers.is_none() && symbols.is_empty() {
+        return None;
+    }
+    let mut d = doc.clone();
+    d.keep_inline_sizes_of(doc);
+    if let Some(layers) = layers {
+        d.layers = layers;
+    }
+    for (i, art) in symbols {
+        if let Some(s) = d.symbols.get_mut(i) {
+            s.art = art;
+        }
+    }
+    Some(d)
+}
+
+/// [`document_without_made_masks`] for `nodes` and what is in them. `makes` has the answers of
+/// [`makes_art`] so far, by the address of the mask's art, which objects can share.
+fn without_made_masks(nodes: &[Arc<Node>], makes: &mut HashMap<*const Node, bool>) -> Option<Vec<Arc<Node>>> {
+    let mut out: Option<Vec<Arc<Node>>> = None;
+    for (i, n) in nodes.iter().enumerate() {
+        let mask = n.extras().mask.as_deref();
+        let made = mask.is_some_and(|m| *makes.entry(Arc::as_ptr(&m.art)).or_insert_with(|| makes_art(&m.art)));
+        let members = n.children().and_then(|c| without_made_masks(c, makes));
+        if !made && members.is_none() {
+            continue;
+        }
+        let mut new = (**n).clone();
+        if made && let Some(mask) = new.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            mask.art = Arc::new(Node::group(NodeId(0), vec![]));
+            (mask.clip, mask.invert) = (false, false);
+        }
+        if let (Some(members), Some(held)) = (members, new.children_mut()) {
+            *held = members;
+        }
+        if let Some(slot) = out.get_or_insert_with(|| nodes.to_vec()).get_mut(i) {
+            *slot = Arc::new(new);
+        }
+    }
+    out
+}
+
+/// Does `art`, the art of an opacity mask, hold live objects, symbol instances, placed files or geometry
+/// effects, of an object or of one of its fills and strokes, also in the masks in it?
+fn makes_art(art: &Node) -> bool {
+    let mut makes = false;
+    vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
+        let live = matches!(
+            n.kind,
+            NodeKind::SymbolInstance { .. }
+                | NodeKind::Blend { .. }
+                | NodeKind::Envelope { .. }
+                | NodeKind::Repeat(_)
+                | NodeKind::PlacedDocument(_)
+                | NodeKind::Intertwine { .. }
+        );
+        makes = makes
+            || live
+            || vectorcraft_effects::has_geometry(&n.appearance.effects)
+            || n.appearance.items.iter().any(|item| vectorcraft_effects::has_geometry(item.effects()));
+    });
+    makes
 }

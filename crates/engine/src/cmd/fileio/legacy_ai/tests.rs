@@ -114,6 +114,29 @@ fn layers_with_crop_marks_are_written_with_their_art_and_marks() {
     assert!(!warnings.iter().any(|w| w.contains("is written opaque")), "{warnings:?}");
 }
 
+/// A clip group taken apart keeps the strokes of its clipping pieces when the pieces overlap. Apart they
+/// clip to nothing, and their strokes are left out.
+#[test]
+fn a_released_clip_group_leaves_out_the_strokes_of_pieces_apart() {
+    for (second, overlap) in [(15.0, true), (40.0, false)] {
+        let mut d = Document::new(100.0, 100.0);
+        let parts = [10.0, second].map(|x| Arc::new(square(&mut d, x, 10.0, Appearance::basic(Paint::None, paint(BLUE), 1.0))));
+        let mut clip = Node::group(d.alloc_id(), parts.to_vec());
+        clip.extras_mut().clip_pieces = true;
+        clip.extras_mut().clip_intersect = true;
+        let art = square(&mut d, 15.0, 10.0, filled(RED));
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+        group.set_clips(true);
+        let id = group.id;
+        d.layers = vec![Arc::new(layer(&mut d, "Art", vec![group]))];
+
+        separate_changed_clip(&mut d, id, &HashSet::new());
+        assert!(d.node(id).is_some_and(|n| !n.clips()));
+        let strokes = count(&d, |n| n.appearance.stroke_paint() == paint(BLUE));
+        assert_eq!(strokes, if overlap { 2 } else { 0 }, "second from {second}");
+    }
+}
+
 /// The art of a clipping layer with Crop Marks stays clipped, and the marks are outside the clipping.
 #[test]
 fn the_crop_marks_of_a_clipping_layer_are_not_clipped() {

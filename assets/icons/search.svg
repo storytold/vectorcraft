@@ -1,16 +1,1 @@
-<!-- @license lucide-static v1.49.0 - ISC -->
-<svg
-  class="lucide lucide-search"
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="m21 21-4.34-4.34" />
-  <circle cx="11" cy="11" r="8" />
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9.52" cy="9.52" r="7.707" fill="currentColor" stroke="none" fill-opacity=".22"/><path d="M13.214 2.763c2.722 1.45 4.317 4.383 4.055 7.455s-2.329 5.693-5.257 6.662c-2.927.969-6.15.101-8.193-2.209 6.176 1.183 11.085-4.856 9.395-11.908Z" fill="currentColor" stroke="none" fill-opacity=".22"/><circle cx="9.52" cy="9.52" r="7.707"/><path d="M4.927 8.601c.402-1.821 1.822-3.246 3.642-3.653" stroke-width=".85" opacity=".7"/><path d="M17.573 15.133l4.033 4.033c.568.639.54 1.61-.065 2.215-.605.604-1.576.633-2.215.065l-4.033-4.033Z" fill="currentColor" stroke="none" fill-opacity=".7"/><path d="M16.433 16.273l5.173 5.173c-.63.628-1.65.628-2.28 0l-4.033-4.033Z" fill="currentColor" stroke="none"/></svg>

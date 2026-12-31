@@ -21,7 +21,9 @@ use super::super::place::{adopt::leave_planes, group_styled_layers, pt_per_px};
 use super::super::{fileio, links};
 use super::nothing_left;
 use super::private::PRIVATE;
-use super::{Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, optional_point, str_param};
+use super::{
+    Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, has_doc, looks_like_svg, optional_point, recorded_number_or, str_param,
+};
 
 /// Plain text: a type-only copy's text, else the SVG markup (Include SVG Code).
 pub const TEXT: &str = "text/plain";
@@ -257,9 +259,10 @@ const COPY_PNG_SIDE: f64 = 4096.0;
 const MIN_COPY_PNG_SCALE: f64 = 0.01;
 /// What Copy says when the art is too large for its PNG.
 const TOO_LARGE_FOR_PNG: &str = "The art is too large to copy as a picture: other apps get no PNG of it";
-/// What Copy says when the formats would hold the opacity mask that the objects share too many times
-/// ([`Clipboard::mask_note`]).
-const TOO_MANY_MASK_COPIES: &str = "The objects share an opacity mask that is too large to copy for each of them: other apps get no art";
+/// What Copy says when the formats would hold an opacity mask that the objects, or those in the art of the
+/// patterns and symbols they use, share too many times ([`Clipboard::mask_note`]).
+const TOO_MANY_MASK_COPIES: &str =
+    "The objects, or the patterns and symbols they use, share an opacity mask that is too large to copy for each object: other apps get no art";
 /// The note of a picture cut to the objects' visual bounds ([`Clipboard::cropped`]).
 const CUT_TO_VISUAL_BOUNDS: &str =
     "The copied art reaches past the largest canvas: its picture is cut to the objects' visual bounds, and any art outside them is left out";
@@ -461,6 +464,12 @@ impl Clipboard {
         Some(lines.join("\n"))
     }
 
+    /// [`Self::text`] as plain text goes to other apps: a forced line break (U+2028), which many of
+    /// them don't show as one, is a line feed.
+    pub fn plain_text(&self) -> Option<String> {
+        self.text().map(|text| text.replace('\u{2028}', "\n"))
+    }
+
     /// The bytes of [`Self::text`], counted without making the text.
     pub(crate) fn text_len(&self) -> Option<usize> {
         let nodes = &self.nodes;
@@ -485,9 +494,9 @@ impl Clipboard {
     /// and art that reaches past the largest canvas, get their visual bounds ([`Self::bounds`], which
     /// also place a paste), with the note [`CUT_TO_VISUAL_BOUNDS`] when those leave out art. `None`
     /// when there are no objects or their visual bounds have no area. An error when the document would
-    /// copy the opacity masks the objects share into too many objects ([`Self::check_mask_copies`]).
+    /// copy the opacity masks the objects share into too many objects ([`Self::check_document_masks`]).
     fn cropped(&self) -> Result<Option<(Document, Rect, Vec<String>)>> {
-        self.check_mask_copies(1)?;
+        self.check_document_masks()?;
         let Some(visual) = self.bounds().filter(has_area) else { return Ok(None) };
         let doc = self.shown_document();
         // The visual bounds, with room for rounding.
@@ -575,7 +584,7 @@ impl Clipboard {
     /// Path coordinates are already points. Give even a horizontal or vertical
     /// unpainted path a non-empty artboard without changing its scale.
     fn legacy_paths(&self) -> Option<Vec<u8>> {
-        if !self.has_legacy_paths() || self.check_mask_copies(1).is_err() {
+        if !self.has_legacy_paths() || self.check_document_masks().is_err() {
             return None;
         }
         let mut b = self.bounds()?;
@@ -583,8 +592,10 @@ impl Clipboard {
         b.y1 = b.y1.max(b.y0 + 1.0);
         // Use the exact swatches checked above. A new document's default swatch
         // with the same name must not hide a copied spot ink.
-        let doc = fileio::with_single_artboard(self.own_document(), b, "Clipboard");
-        vectorcraft_eps::export_legacy_ai(&doc, &Default::default()).inspect_err(|e| log::warn!("clipboard paths: {e}")).ok()?.into_clipboard_paths()
+        let mut doc = fileio::with_single_artboard(self.own_document(), b, "Clipboard");
+        doc.spot_use_lab = self.source_settings.spot_use_lab;
+        let made = self.as_copied(|| vectorcraft_eps::export_legacy_ai(&doc, &Default::default()));
+        made.inspect_err(|e| log::warn!("clipboard paths: {e}")).ok()?.into_clipboard_paths()
     }
 
     /// Bytes of the encoded images the objects show (what their SVG embeds as base64).
@@ -597,13 +608,13 @@ impl Clipboard {
     /// looks. The app asks for the types on the UI thread, so the art is measured by its visual
     /// bounds, without its brush art and effects: a PNG that those make too large is listed here and
     /// left out when it is made ([`Self::flavour_data`]). Objects that share too large an opacity mask
-    /// ([`Self::check_mask_copies`]) offer only the text of type.
+    /// ([`Self::check_document_masks`]) offer only the text of type.
     pub fn flavour_types(&self, svg: bool, pdf: bool, emf: bool) -> Vec<&'static str> {
         if !self.has_art() {
             return vec![];
         }
         let type_only = self.nodes.iter().all(type_only);
-        if self.check_mask_copies(1).is_err() {
+        if self.check_document_masks().is_err() {
             return if type_only { vec![TEXT] } else { vec![] };
         }
         let text = (svg && self.image_bytes() <= COPY_TEXT_IMAGE_BYTES) || type_only;
@@ -662,9 +673,9 @@ impl Clipboard {
     }
 
     /// The note of a Copy that makes no formats of its art, because each would copy the opacity masks
-    /// the objects share into too many objects ([`Self::check_mask_copies`]). `None` for other copies.
+    /// the objects share into too many objects ([`Self::check_document_masks`]). `None` for other copies.
     pub fn mask_note(&self) -> Option<String> {
-        self.check_mask_copies(1).is_err().then(|| TOO_MANY_MASK_COPIES.to_string())
+        self.check_document_masks().is_err().then(|| TOO_MANY_MASK_COPIES.to_string())
     }
 
     /// One of [`Self::flavour_types`], made; without data when it can't be made (art too large to
@@ -678,7 +689,7 @@ impl Clipboard {
         };
         let text = |made: Option<Svg>| split(made.map(|(text, notes)| (text.into_bytes(), notes)));
         match mime {
-            TEXT => text(self.text().map(|text| (text, vec![])).or_else(|| svg().filter(|(svg, _)| goes_as_text(svg)))),
+            TEXT => text(self.plain_text().map(|text| (text, vec![])).or_else(|| svg().filter(|(svg, _)| goes_as_text(svg)))),
             SVG => text(svg()),
             AICB => MadeFlavour { data: self.legacy_paths(), ..MadeFlavour::default() },
             PDF => split(self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten()),
@@ -772,8 +783,9 @@ impl Session {
         };
         if let Some(b) = clip.bounds() {
             let xf = Affine::translate(center - b.center());
+            let mut masks = vectorcraft_doc::TransformedMasks::default();
             for n in &mut clip.nodes {
-                vectorcraft_doc::pattern::place_art(n, xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
+                vectorcraft_doc::pattern::place_art_with(n, xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() }, &mut masks);
             }
         }
         let count = clip.nodes.len();
@@ -791,9 +803,10 @@ fn data_param(p: &Value, cmd: &str) -> Result<Vec<u8>> {
 }
 
 fn export_png(s: &mut Session, p: &Value) -> Result<Value> {
-    let scale = f64_or(p, "scale", 1.0);
+    const C: &str = "clipboard.exportPng";
+    let scale = recorded_number_or(p, "scale", 1.0, C)?;
     if !(scale > 0.0 && scale <= 64.0) {
-        return Err(bad("clipboard.exportPng", "scale must be a number above 0, at most 64"));
+        return Err(bad(C, "scale must be a number above 0, at most 64"));
     }
     Ok(match s.clipboard_png(scale)? {
         Some((png, w, h, warnings)) => {
@@ -1337,6 +1350,16 @@ fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Load
     Ok(json!({ "count": count, "warnings": loaded.warnings }))
 }
 
+/// Hides the objects directly in each hidden layer of `doc`, for the clipboard, which leaves the layers
+/// out.
+pub(super) fn hide_objects_of_hidden_layers(doc: &mut Document) {
+    for layer in doc.layers.iter_mut().filter(|l| !l.visible) {
+        for object in Arc::make_mut(layer).children_mut().into_iter().flatten() {
+            Arc::make_mut(object).visible = false;
+        }
+    }
+}
+
 /// Every object of `loaded`, a file read as `document.open` reads it (command `cmd`) when the fonts
 /// had count `fonts`. The layers and the perspective grid are left out: the objects of a layer with
 /// a look of its own come in one group with that look ([`group_styled_layers`]), those of a hidden
@@ -1349,11 +1372,7 @@ fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clip
             loaded.warnings.push(note);
         }
     }
-    for layer in loaded.doc.layers.iter_mut().filter(|l| !l.visible) {
-        for object in std::sync::Arc::make_mut(layer).children_mut().into_iter().flatten() {
-            std::sync::Arc::make_mut(object).visible = false;
-        }
-    }
+    hide_objects_of_hidden_layers(&mut loaded.doc);
     let mut clip = Clipboard::from_document(&loaded.doc);
     leave_planes(&mut clip.nodes);
     if clip.is_empty() {

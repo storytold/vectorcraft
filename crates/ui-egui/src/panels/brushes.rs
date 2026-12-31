@@ -70,14 +70,14 @@ pub(crate) struct Shown {
     pub(crate) def: Value,
     key: u64,
     /// Keeps the art and images `key` counts by address from being reused.
-    _deps: ArtResources,
+    deps: Arc<ArtResources>,
 }
 
 impl Shown {
     fn of(doc: &Document, b: &Brush) -> Self {
         let def = serde_json::to_value(b).unwrap_or_default();
         let (key, deps) = preview_key(doc, &def, b.art());
-        Self { name: b.name.clone(), ty: b.kind.type_id(), takes_width_profile: b.kind.takes_width_profile(), def, key, _deps: deps }
+        Self { name: b.name.clone(), ty: b.kind.type_id(), takes_width_profile: b.kind.takes_width_profile(), def, key, deps }
     }
 }
 
@@ -105,7 +105,7 @@ fn by_name(shown: &[Shown]) -> HashMap<&str, &Shown> {
 /// options, symbols, swatches and colour groups, gradients, images, styles…), so the preview
 /// renders again when one of those changes and stays cached when anything else does. With what
 /// keeps the key's addresses from being reused.
-fn preview_key(doc: &Document, def: &Value, art: Vec<&Node>) -> (u64, ArtResources) {
+fn preview_key(doc: &Document, def: &Value, art: Vec<&Node>) -> (u64, Arc<ArtResources>) {
     use std::hash::{Hash, Hasher};
     #[cfg(test)]
     counters::KEYED.with(|k| k.set(k.get() + 1));
@@ -117,7 +117,7 @@ fn preview_key(doc: &Document, def: &Value, art: Vec<&Node>) -> (u64, ArtResourc
     std::mem::discriminant(&doc.color_mode).hash(&mut h);
     // It takes fills of a brush's art.
     doc.setup.dont_fill_open_paths.hash(&mut h);
-    (h.finish(), deps)
+    (h.finish(), Arc::new(deps))
 }
 
 /// The thumbnail store every stroke preview is kept in: the panel's, the library panels' and Brush Options'.
@@ -157,11 +157,19 @@ impl BrushThumb {
 struct BrushPictures<'a> {
     doc: &'a Document,
     def: &'a Value,
+    /// What keeps the addresses that the brush's key counts from being reused ([`preview_key`]).
+    deps: &'a Arc<ArtResources>,
 }
 
 impl ThumbSource<BrushThumb> for BrushPictures<'_> {
+    /// Holds what the key counts by address while the picture is stored.
+    fn revision_guard(&self, _: &BrushThumb, _: &ThumbRequest) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(self.deps.clone())
+    }
+
     fn revision(&self, thumb: &BrushThumb, _: &ThumbRequest) -> Revision {
-        Revision::of(&(thumb.key, vectorcraft_render::effects::stroke::trim_key()))
+        // A brush's art can hold plug-in effects.
+        Revision::of(&(thumb.key, vectorcraft_render::effects::stroke::trim_key(), vectorcraft_plugins::registry::revision()))
     }
 
     fn render(&self, thumb: &BrushThumb, request: &ThumbRequest) -> ThumbRender {
@@ -198,13 +206,13 @@ fn preview_geometry(thumb: &BrushThumb, request: &ThumbRequest) -> (f64, f64, f6
     (w, h, scale)
 }
 
-/// The preview of brush definition `def` (with the resources of `doc`), stored by `key` ([`preview_key`]), on white
-/// paper in `rect`. `nib` renders a Calligraphic brush's centred nib shape instead of a stroke.
-fn paint_picture(cx: &ContentPainterCx, rect: Rect, doc: &Document, def: &Value, key: u64, nib: bool) {
+/// The preview of brush definition `def` (with the resources of `doc`), stored by `key` with `deps` ([`preview_key`]),
+/// on white paper in `rect`. `nib` renders a Calligraphic brush's centred nib shape instead of a stroke.
+fn paint_picture(cx: &ContentPainterCx, rect: Rect, doc: &Document, def: &Value, (key, deps): (u64, &Arc<ArtResources>), nib: bool) {
     let ctx = cx.painter.ctx();
     let thumbs = Thumbnails::<BrushThumb>::in_context(ctx, THUMBS, ThumbnailOptions::new());
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), ctx.pixels_per_point());
-    let pictures = BrushPictures { doc, def };
+    let pictures = BrushPictures { doc, def, deps };
     let pictures = crate::ink_retry::InkRetry::new(ctx, THUMBS, &pictures);
     let state = thumbs.state(ctx, &pictures, &BrushThumb::of(key, rect, nib), &request, Priority::VISIBLE);
     thumbs.paint(cx, rect, &state, &ThumbPaint::default().paper(DataColor::new(egui::Color32::WHITE)));
@@ -213,14 +221,14 @@ fn paint_picture(cx: &ContentPainterCx, rect: Rect, doc: &Document, def: &Value,
 /// The panel preview of brush `shown` of `doc` (a document or a brush library's) in `rect`: Calligraphic brushes show
 /// their nib shape; Scatter, Art, Bristle and Pattern brushes show their stroke preview.
 pub(crate) fn paint_brush(cx: &ContentPainterCx, rect: Rect, doc: &Document, shown: &Shown) {
-    paint_picture(cx, rect, doc, &shown.def, shown.key, shown.ty == "calligraphic");
+    paint_picture(cx, rect, doc, &shown.def, (shown.key, &shown.deps), shown.ty == "calligraphic");
 }
 
 /// The stroke preview of a brush the fields of Brush Options describe (`def`), with the resources of `doc` (none
 /// without a document), in `rect`: its key is worked out again only when the definition or the document changes, not
 /// every pass.
 pub(crate) fn paint_definition(cx: &ContentPainterCx, rect: Rect, doc: Option<&Document>, def: &Value) {
-    type Last = (usize, Value, u64, ArtResources);
+    type Last = (usize, Value, u64, Arc<ArtResources>);
     thread_local! {
         static LAST: RefCell<Option<Last>> = const { RefCell::new(None) };
         static BLANK: Document = Document::new(1.0, 1.0);
@@ -230,13 +238,14 @@ pub(crate) fn paint_definition(cx: &ContentPainterCx, rect: Rect, doc: Option<&D
         // shortcut: the document is known by its address, so one freed and another allocated at that address between
         // two passes keeps the old key until the definition changes; upgrade when the painter can hold the version.
         let at = std::ptr::from_ref(doc).addr();
-        let key = LAST.with(|l| l.borrow().as_ref().filter(|l| l.0 == at && l.1 == *def).map(|l| l.2)).unwrap_or_else(|| {
+        let last = LAST.with(|l| l.borrow().as_ref().filter(|l| l.0 == at && l.1 == *def).map(|l| (l.2, l.3.clone())));
+        let (key, deps) = last.unwrap_or_else(|| {
             let brush = Brush::from_json(def.clone()).ok();
             let (key, deps) = preview_key(doc, def, brush.as_ref().map(Brush::art).unwrap_or_default());
-            LAST.with(|l| *l.borrow_mut() = Some((at, def.clone(), key, deps)));
-            key
+            LAST.with(|l| *l.borrow_mut() = Some((at, def.clone(), key, deps.clone())));
+            (key, deps)
         });
-        paint_picture(cx, rect, doc, def, key, false);
+        paint_picture(cx, rect, doc, def, (key, &deps), false);
     });
 }
 
@@ -483,6 +492,8 @@ struct BrushSource<'a> {
     uid: u64,
     reverts: u64,
     revision: u64,
+    /// The color settings and plug-ins the previews are drawn with ([`super::picture_key`]).
+    pictures: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's brushes and resources are fixed")]
     doc: Option<&'a Document>,
     #[memo_props(covered_by = "revision", reason = "worked out once from the document version")]
@@ -781,7 +792,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let ctx = ui.ctx().clone();
     let (doc, first, multi_ref, list_ref) = (doc.as_deref(), &first, multi.as_ref(), list.as_slice());
-    let source = brush_source(BrushSource { uid, reverts, revision, doc, shown: &memo, first, hidden: hidden.clone() }, in_place);
+    let pictures = super::picture_key();
+    let source = brush_source(BrushSource { uid, reverts, revision, pictures, doc, shown: &memo, first, hidden: hidden.clone() }, in_place);
     let browser = |ui: &mut Ui| {
         let mut state = PresetState::new();
         if view == PresetView::Grid {
@@ -1068,14 +1080,14 @@ impl LibBrush {
     }
 }
 
-/// The brushes of library `lib` as its panel shows them, worked out once per library: a frame of
-/// the panel serialises and hashes none.
+/// The brushes of library `lib` as its panel shows them, worked out once per library and color context: a frame of
+/// the panel serializes and hashes none.
 pub(crate) fn library_brushes(lib: &Arc<BrushLibrary>) -> Rc<Vec<LibBrush>> {
     thread_local! {
         static MEMO: RefCell<Memo<BrushLibrary, Vec<LibBrush>>> = RefCell::new(Memo::default());
     }
     MEMO.with(|m| {
-        m.borrow_mut().get(lib, 0, || {
+        m.borrow_mut().get(lib, super::color_key(), || {
             lib.brushes.iter().enumerate().map(|(index, b)| LibBrush { lib: lib.clone(), index, shown: Shown::of(&lib.doc, b) }).collect()
         })
     })

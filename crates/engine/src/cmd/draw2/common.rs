@@ -748,26 +748,32 @@ pub(super) fn contours_near(pd: &PathData, region: &PathData) -> Option<PathData
     (near.len() < pd.subpaths.len()).then(|| PathData::new(near))
 }
 
+/// Keep the cleanup tolerance below a narrow band's mean width, including the round ends of a dab.
+pub(super) fn tip_precision(short_axis: f64) -> f64 {
+    po::DEFAULT_PRECISION.min(short_axis / 2.0)
+}
+
 /// Tests whether the fill of `pd` overlaps the nonzero `region` and retries with nearby contours if needed.
 /// After a final refusal, pads the tried contours' bounds to account for thin overlaps and returns false only if the
-/// intersection with the padded bounds succeeds and has an area of at most `1e-6`.
-pub(super) fn fills_part_of(pd: &PathData, rule: FillRule, region: &PathData) -> Result<bool> {
+/// intersection with the padded bounds succeeds and is below the same area tolerance.
+pub(super) fn fills_part_of(pd: &PathData, rule: FillRule, region: &PathData, precision: f64) -> Result<bool> {
+    let min_area = (precision / 10.0).powi(2);
     let covered = |pd: &PathData, rule| {
-        let hit = po::try_boolean(pd, rule, region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION)?;
+        let hit = po::try_boolean(pd, rule, region, FillRule::NonZero, po::BoolOp::Intersect, precision)?;
         po::try_area(&hit, FillRule::NonZero)
     };
     let e = match covered(pd, rule) {
-        Ok(area) => return Ok(area > 1e-6),
+        Ok(area) => return Ok(area > min_area),
         Err(e) => e,
     };
     let near = contours_near(pd, region);
     let e = match near.as_ref().map_or(Err(e), |near| covered(near, rule)) {
-        Ok(area) => return Ok(area > 1e-6),
+        Ok(area) => return Ok(area > min_area),
         Err(e) => e,
     };
     let pad = 10.0 * po::DEFAULT_PRECISION;
     let bounds = near.as_ref().unwrap_or(pd).bounds().map(|bounds| craft_geom::shapes::rectangle(bounds.inflate(pad, pad)));
-    if bounds.is_some_and(|bounds| covered(&bounds, FillRule::NonZero).is_ok_and(|area| area <= 1e-6)) {
+    if bounds.is_some_and(|bounds| covered(&bounds, FillRule::NonZero).is_ok_and(|area| area <= min_area)) {
         return Ok(false);
     }
     Err(refused(e))
@@ -872,17 +878,17 @@ pub(in super::super) fn center_strokes(d: &mut Document, id: NodeId) {
 }
 
 /// The geometry of the objects that take the place of path or compound path `id` when it is cut
-/// into `pieces`: one for each piece, or a single one with every contour when `id` is a key of a
-/// blend ([`is_blend_key`]). The contours keep their order.
+/// into `pieces`: one for each piece, or a single one with every contour when `id` is a clipping path
+/// or a key of a blend ([`keeps_pieces_in_one_path`]). The contours keep their order.
 pub(in super::super) fn pieces_in_place(d: &Document, id: NodeId, pieces: Vec<PathData>) -> Vec<PathData> {
-    if pieces.len() < 2 || !is_blend_key(d, id) {
+    if pieces.len() < 2 || !keeps_pieces_in_one_path(d, id) {
         return pieces;
     }
     vec![PathData::new(pieces.into_iter().flat_map(|p| p.subpaths).collect())]
 }
 
 /// Replace path or compound path `id` with `pieces` (first keeps the id, the rest go right above
-/// it; none removes it). A key of a blend keeps them all ([`pieces_in_place`]). `cut` removes the
+/// it; none removes it). A clipping path or a key of a blend keeps them all ([`pieces_in_place`]). `cut` removes the
 /// path or puts the other pieces above it. Returns ids.
 pub(in super::super) fn replace_with_pieces(d: &mut Document, cut: &mut Beside, id: NodeId, pieces: Vec<PathData>) -> Result<Vec<NodeId>> {
     let mut it = pieces_in_place(d, id, pieces).into_iter();

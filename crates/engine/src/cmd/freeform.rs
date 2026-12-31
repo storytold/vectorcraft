@@ -2,6 +2,9 @@
 //! Gradient panel's freeform section, the Color panel and the Gradient tool edit them through
 //! these). Points are given in document coordinates; type runs keep them in text space.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
@@ -175,14 +178,27 @@ impl Session {
     /// selected on is still the one behind the active proxy or the displayed frame annotator.
     /// Callers check it against the point count (an undo can remove points).
     pub fn selected_freeform_point(&self) -> Option<usize> {
-        let (i, owner) = self.freeform_point?;
+        let (_, owner) = self.freeform_point?;
         let current = if self.active()?.selection.is_type_paths() && !self.tool_paints(!self.fill_active) {
             let (frame, item) = self.frame_freeform_proxy(!self.fill_active)?;
             StopOwner::type_path(self, frame.id, item, self.fill_active)
         } else {
             StopOwner::of(self)
         };
-        (owner == current).then_some(i)
+        let mark = mark_for_owner(self, current)?;
+        if owner.freeform_mark().is_none() {
+            return Some(mark.index);
+        }
+        let (freeform, _) = self.proxy_freeform(!self.fill_active)?;
+        // The proxy can show a target the add command did not change.
+        mark.in_paint(&freeform).ok()
+    }
+
+    /// Identity of a point added across several paints, while the displayed point is still selected.
+    pub fn added_freeform_point_tag(&self, index: usize) -> Option<u64> {
+        let (_, owner) = self.freeform_point?;
+        let (tag, _) = owner.freeform_mark()?;
+        (self.selected_freeform_point() == Some(index)).then_some(tag)
     }
 
     /// The freeform gradient behind the Fill (`stroke` false) or Stroke proxy, its points in
@@ -464,15 +480,67 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
     Ok(r)
 }
 
-/// The `index` param, else the selected point.
-fn point_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
+#[derive(Clone, Copy)]
+struct PointIndex {
+    index: usize,
+    tag: u64,
+}
+
+impl PointIndex {
+    fn of(index: usize, tag: u64) -> Self {
+        Self { index, tag }
+    }
+
+    fn in_paint(self, freeform: &Freeform) -> std::result::Result<usize, String> {
+        if self.tag == 0 {
+            check_index(freeform, self.index)?;
+            return Ok(self.index);
+        }
+        freeform
+            .points
+            .iter()
+            .position(|point| point.selection_tag == self.tag)
+            .ok_or_else(|| "the selected point is missing from the gradient".into())
+    }
+}
+
+/// A copied point can retain the tag in memory. Bind the mark to its original subjects, which
+/// also lets Undo restore it together with that selection, across ordinary art and text frames.
+fn selection_scope(s: &Session) -> Option<u64> {
+    let mut hasher = DefaultHasher::new();
+    s.active()?.selection.subjects().hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+fn mark_for_owner(s: &Session, owner: StopOwner) -> Option<PointIndex> {
+    let (index, held) = s.freeform_point?;
+    if held.with_freeform_mark(None) != owner {
+        return None;
+    }
+    let tag = match held.freeform_mark() {
+        Some((tag, scope)) if selection_scope(s) == Some(scope) => tag,
+        Some(_) => return None,
+        None => 0,
+    };
+    Some(PointIndex::of(index, tag))
+}
+
+fn names_objects(p: &Value) -> bool {
+    ["ids", "id", "typePath"].iter().any(|key| p.get(*key).is_some_and(|value| !value.is_null()))
+}
+
+/// The literal `index` param, else the selected point in each paint.
+fn point_index(s: &Session, p: &Value, cmd: &str) -> Result<PointIndex> {
     match p.get("index") {
-        Some(v) => v.as_u64().map(index).ok_or_else(|| bad(cmd, "`index` must be a point index")),
+        Some(v) => v.as_u64().map(|i| PointIndex::of(index(i), 0)).ok_or_else(|| bad(cmd, "`index` must be a point index")),
         None => {
             let item = super::gradient::gradient_item_target(s, p, cmd)?;
-            let stroke = super::gradient::gradient_edits_stroke(s, p, item, cmd)?;
+            let recorded = super::typepath::recorded_targets(s, p, cmd)?;
+            let stroke = super::gradient::gradient_edits_stroke_with_replay_targets(s, p, item, cmd, recorded.as_deref().unwrap_or_default())?;
             let owner = point_owner(s, p, cmd, !stroke)?;
-            s.freeform_point.filter(|(_, held)| *held == owner).map(|(i, _)| i).ok_or_else(|| bad(cmd, "no point selected (give `index`)"))
+            mark_for_owner(s, owner)
+                .filter(|mark| mark.tag == 0 || !names_objects(p))
+                .ok_or_else(|| bad(cmd, "no point selected for these targets (give `index`)"))
         }
     }
 }
@@ -484,7 +552,8 @@ fn check_index(f: &Freeform, i: usize) -> std::result::Result<(), String> {
 fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.addPoint";
     let item = super::gradient::gradient_item_target(s, p, C)?;
-    let stroke = super::gradient::gradient_edits_stroke(s, p, item, C)?;
+    let recorded = super::typepath::recorded_targets(s, p, C)?;
+    let stroke = super::gradient::gradient_edits_stroke_with_replay_targets(s, p, item, C, recorded.as_deref().unwrap_or_default())?;
     let owner = point_owner(s, p, C, !stroke)?;
     let at = point_param(p, "at").ok_or_else(|| {
         let message = if p.get("at").is_none() { "missing `at` [x, y]" } else { "`at` must be [x, y]" };
@@ -492,30 +561,37 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let join = match p.get("line") {
         None | Some(Value::Bool(false)) => None,
-        Some(Value::Bool(true)) => s.freeform_point.filter(|(_, held)| *held == owner).map(|(i, _)| i),
+        Some(Value::Bool(true)) => mark_for_owner(s, owner).filter(|mark| mark.tag == 0 || !names_objects(p)),
         Some(_) => return Err(bad(C, "`line` must be true or false")),
     };
     super::paint::check_keep_model(p, C)?;
     let fields = point_fields(s, p, C)?;
+    static NEXT_TAG: AtomicU64 = AtomicU64::new(1);
+    let tag = NEXT_TAG.fetch_add(1, Ordering::Relaxed);
+    let mut paints = 0;
     let index = edit(s, p, C, |f, sp| {
+        let from = join.and_then(|selected| selected.in_paint(f).ok());
         let q = sp.to_paint * at;
         let (color, opacity) = f.sample(q, sp.scale);
-        let mut pt = FreeformPoint { opacity, ..FreeformPoint::new(q, color) };
+        let mut pt = FreeformPoint { opacity, selection_tag: tag, ..FreeformPoint::new(q, color) };
         fields.write(&mut pt, sp.to_paint);
         let i = f.add_point(pt);
-        if let Some(from) = join {
+        paints += 1;
+        if let Some(from) = from {
             f.connect(from, i);
         }
         Ok(i)
     })?;
-    s.select_freeform_point(Some(index), owner);
+    let scope = if paints > 1 && !names_objects(p) { selection_scope(s) } else { None };
+    s.select_freeform_point(Some(index), owner.with_freeform_mark(scope.map(|scope| (tag, scope))));
     Ok(json!({ "index": index }))
 }
 
 /// Bind an omitted point index to the displayed frame and row before editing.
 fn implicit_point_params(s: &Session, p: &Value, cmd: &str) -> Result<Value> {
     let mut params = p.clone();
-    if p.get("index").is_none() && p.get("typePath").is_none() {
+    let recorded = s.replaying() && p.get("recordedTypePath").is_some();
+    if p.get("index").is_none() && p.get("typePath").is_none() && !recorded {
         let kind = super::paint::tool_gradient_kind(s, p, cmd)?;
         if super::paint::for_tool(s, p, kind) {
             return Ok(params);
@@ -523,7 +599,9 @@ fn implicit_point_params(s: &Session, p: &Value, cmd: &str) -> Result<Value> {
         let item = super::gradient::gradient_item_target(s, p, cmd)?;
         let stroke = super::gradient::gradient_edits_stroke(s, p, item, cmd)?;
         let owner = point_owner(s, p, cmd, !stroke)?;
-        if let Some((id, row)) = owner.type_path_target() {
+        if let Some((id, row)) = owner.type_path_target()
+            && mark_for_owner(s, owner).is_none_or(|mark| mark.tag == 0)
+        {
             params["typePath"] = json!(id.0);
             params["item"] = json!(row);
         }
@@ -558,7 +636,7 @@ fn set_point(s: &mut Session, p: &Value) -> Result<Value> {
     let p = &params;
     let i = point_index(s, p, C)?;
     if implicit_frame && p.get("typePath").is_some() {
-        note_point_edit(s, p, i, C)?;
+        note_point_edit(s, p, i.index, C)?;
     }
     super::paint::check_keep_model(p, C)?;
     let mode = super::gradient::color_mode(p).map_err(|e| bad(C, e))?;
@@ -566,15 +644,15 @@ fn set_point(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "`colorMode` cannot be combined with color"));
     }
     let fields = point_fields(s, p, C)?;
-    edit(s, p, C, |f, sp| {
-        check_index(f, i)?;
+    let edited = edit(s, p, C, |f, sp| {
+        let i = i.in_paint(f)?;
         fields.write(&mut f.points[i], sp.to_paint);
         if let Some(mode) = mode {
             f.points[i].color = super::gradient::convert_color_mode(f.points[i].color, mode);
         }
-        Ok(())
+        Ok(i)
     })?;
-    Ok(json!({ "index": i }))
+    Ok(json!({ "index": edited }))
 }
 
 fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
@@ -584,7 +662,7 @@ fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     let p = &params;
     let i = point_index(s, p, C)?;
     if implicit_frame && p.get("typePath").is_some() {
-        note_point_edit(s, p, i, C)?;
+        note_point_edit(s, p, i.index, C)?;
     }
     let selected = s.freeform_point;
     let saved = s.press_point;
@@ -592,12 +670,12 @@ fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     let count = |point: Option<(usize, StopOwner)>| point.and_then(|(_, owner)| owner.freeform_point_count(s));
     let selected_count = count(selected);
     let saved_count = if outside { count(saved.flatten()) } else { None };
-    edit(s, p, C, |f, _| {
-        check_index(f, i)?;
-        if f.remove_point(i) { Ok(()) } else { Err("a freeform gradient keeps at least one point".into()) }
+    let removed = edit(s, p, C, |f, _| {
+        let i = i.in_paint(f)?;
+        if f.remove_point(i) { Ok(i) } else { Err("a freeform gradient keeps at least one point".into()) }
     })?;
     // The points after it moved down one.
-    let after_delete = |j: usize| match j.cmp(&i) {
+    let after_delete = |j: usize| match j.cmp(&i.index) {
         std::cmp::Ordering::Less => Some(j),
         std::cmp::Ordering::Equal => None,
         std::cmp::Ordering::Greater => Some(j - 1),
@@ -606,7 +684,10 @@ fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     // object, proxy or appearance row: adjust each mark only when its own paint lost a point.
     let adjust = |point: Option<(usize, StopOwner)>, before: Option<usize>| {
         point.and_then(|(j, owner)| {
-            if before.zip(owner.freeform_point_count(s)).is_some_and(|(before, after)| after < before) {
+            if let Some((tag, _)) = owner.freeform_mark() {
+                let index = owner.freeform_points(s)?.points.iter().position(|point| point.selection_tag == tag);
+                index.map(|index| (index, owner))
+            } else if before.zip(owner.freeform_point_count(s)).is_some_and(|(before, after)| after < before) {
                 after_delete(j).map(|j| (j, owner))
             } else {
                 Some((j, owner))
@@ -617,7 +698,7 @@ fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     let saved = if outside { saved.map(|point| adjust(point, saved_count)) } else { saved };
     s.freeform_point = selected;
     s.press_point = saved;
-    Ok(json!({ "index": i }))
+    Ok(json!({ "index": removed }))
 }
 
 fn add_line(s: &mut Session, p: &Value) -> Result<Value> {

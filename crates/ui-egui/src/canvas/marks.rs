@@ -37,7 +37,7 @@ use super::artboards;
 use super::grid::pref_color;
 use super::outline::OVERLAY_MAX_ANCHORS;
 use crate::VectorcraftApp;
-use crate::caches::PrintTilingInputs;
+use crate::caches::{PrintTilingInputs, first_paper};
 use crate::doc_windows::Win;
 
 #[cfg(test)]
@@ -204,6 +204,7 @@ pub(crate) struct WindowMemos {
     hidden_chars: HiddenChars,
     spelling: SpellingMarks,
     selection_marks: Option<super::selection::SelectionMarks>,
+    object_centers: Option<super::selection::ObjectCenters>,
 }
 
 impl WindowMemos {
@@ -213,6 +214,7 @@ impl WindowMemos {
         swap(&mut self.hidden_chars, &mut canvas.hidden_chars);
         swap(&mut self.spelling, &mut canvas.spelling);
         swap(&mut self.selection_marks, &mut canvas.selection_marks);
+        swap(&mut self.object_centers, &mut canvas.object_centers);
     }
 }
 
@@ -367,10 +369,12 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
             vectorcraft_text::shared_layout_inputs(),
         ];
         let key = (key, stamp, inputs);
-        let kept = app.canvas.print_tiling.as_mut().filter(|(kept, _)| kept.key == key).and_then(|(kept, pages)| {
+        let first_paper = first_paper(&app.session, &st.doc);
+        let same_inputs = |kept: &PrintTilingInputs| kept.key == key && kept.first_paper == first_paper;
+        let kept = app.canvas.print_tiling.as_mut().filter(|(kept, _)| same_inputs(kept)).and_then(|(kept, pages)| {
             let reads = reads_revision();
             // A process-wide change only prompts a comparison of this document's held reads.
-            if reads != kept.checked_reads && printtiling::held_reads(&st.doc) != kept.placed_reads {
+            if reads != kept.checked_reads && printtiling::held_reads(&app.session, &st.doc) != kept.placed_reads {
                 return None;
             }
             kept.checked_reads = reads;
@@ -379,12 +383,12 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
         let pages = kept.unwrap_or_else(|| {
             // Sample before scanning so changes during a scan still prompt a later comparison.
             let mut checked_reads = reads_revision();
-            let placed_reads = printtiling::held_reads(&st.doc);
-            let result = printtiling::pages(&st.doc);
+            let placed_reads = printtiling::held_reads(&app.session, &st.doc);
+            let result = printtiling::pages(&app.session, &st.doc);
             app.canvas.print_tiling_failed = (ppd.is_some() && result.is_err()).then_some(now);
             let after = reads_revision();
             if after != checked_reads {
-                if printtiling::held_reads(&st.doc) == placed_reads {
+                if printtiling::held_reads(&app.session, &st.doc) == placed_reads {
                     checked_reads = after;
                 } else if let Some(ctx) = &app.ui_ctx {
                     // The layout may have missed the new read. Keep the earlier snapshot for the retry.
@@ -392,7 +396,7 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
                 }
             }
             let pages = Arc::new(result.unwrap_or_default());
-            app.canvas.print_tiling = Some((PrintTilingInputs { key, checked_reads, placed_reads }, Arc::clone(&pages)));
+            app.canvas.print_tiling = Some((PrintTilingInputs { key, first_paper, checked_reads, placed_reads }, Arc::clone(&pages)));
             pages
         });
         if ppd.is_some()
@@ -421,21 +425,8 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
             let reach = || slice_reach(&mut app.canvas.slice_reach, st.uid, &st.doc, inputs, interaction);
             st.doc.slice_layout(|_| st.plugin_effects.view(reach))
         });
-        // A single explicit slice needs only one membership check. For multiple slices, index the
-        // selection once rather than scanning it separately for each slice (auto slices have no id).
-        let selected = layout
-            .iter()
-            .filter_map(|a| a.id)
-            .nth(1)
-            .is_some()
-            .then(|| st.selection.slices.iter().chain(&st.selection.objects).copied().collect::<HashSet<_>>());
-        // A targeted layer's slice is selected alone, not the slices of the art its target selects.
-        let targeted = app.session.targeted_layer_slice();
-        let is_selected = |id| match (targeted, &selected) {
-            (Some(layer), _) => id == layer,
-            (None, Some(ids)) => ids.contains(&id),
-            (None, None) => st.selection.slices.contains(&id) || st.selection.objects.contains(&id),
-        };
+        let selected: HashSet<NodeId> =
+            if layout.iter().any(|a| a.id.is_some()) { st.selected_slice_ids().into_iter().collect() } else { HashSet::new() };
         let prefs = &app.session.prefs;
         m.slice_color = Some(Srgba::from(pref_color(&prefs.slice_line_color, Color32::from_rgb(0xff, 0x3f, 0x3f))));
         m.slice_numbers = prefs.show_slice_numbers;
@@ -447,7 +438,7 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
             };
             // PLAN: `SliceItem::id` is `Option<u32>`; a stored slice's node id is `NodeId(u64)`.
             m.slices.push(SliceItem::new(a.number, a.id.and_then(|id| u32::try_from(id.0).ok()), a.rect, origin));
-            if a.id.is_some_and(is_selected) {
+            if a.id.is_some_and(|id| selected.contains(&id)) {
                 m.slice_selected.push(a.number);
             }
         }

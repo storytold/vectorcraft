@@ -815,6 +815,33 @@ mod tests {
         assert_eq!(app.ui.status, "Saved another document");
     }
 
+    /// A replacement that skips locked text and sets a style the family lacks shows two warnings, and the status bar
+    /// keeps them apart, so each one is translated by itself.
+    #[test]
+    fn a_replacement_with_two_warnings_keeps_them_apart_in_the_status_bar() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        for y in [30, 60] {
+            app.session.execute("text.create", &json!({"x": 10, "y": y, "text": "Hi", "font": "Missing Family"})).unwrap();
+        }
+        app.session.execute("object.lock", &json!({})).unwrap();
+        let to = json!({"family": "Source Sans 3", "style": "Black Wide"});
+        let r = app.run("text.replaceFont", json!({"from": {"family": "Missing Family"}, "to": to})).unwrap();
+        assert_eq!((r["runs"].as_u64(), r["skipped"].as_u64()), (Some(1), Some(1)), "{r}");
+        let details: Vec<&str> = r["warningDetails"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+        assert_eq!(details.len(), 2, "{r}");
+        assert_eq!(r["warning"], details.join("; "));
+        assert_eq!(app.status_parts(), details);
+        assert_eq!(app.ui.status, details.join("; "));
+
+        let revision = app.session.active().unwrap().revision;
+        app.run("shape.rectangle", json!({"x": 10, "y": 80, "width": 5, "height": 5})).unwrap();
+        let refreshed = app.session.active().unwrap().revision;
+        assert_ne!(refreshed, revision);
+        assert_eq!(app.ui.replace_font_warning.as_ref().unwrap().revision, refreshed);
+        assert_eq!(app.status_parts(), details);
+    }
+
     #[test]
     fn new_text_in_the_source_font_does_not_keep_an_old_skip_warning() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());

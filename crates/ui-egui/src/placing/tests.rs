@@ -238,6 +238,39 @@ fn images_the_color_policies_change_are_converted_off_the_ui_thread_when_embedde
     assert!(app.placing.pending.is_empty() && state(&app) != before, "automation embeds at once");
 }
 
+/// Embed Image reads the file of an image that shows its saved preview off the UI thread, also under
+/// policies that change no image. The progress window says that the file is read.
+#[test]
+fn a_file_is_read_off_the_ui_thread_to_embed_an_image_that_shows_its_preview() {
+    if !crate::testing::in_own_process("placing::tests::a_file_is_read_off_the_ui_thread_to_embed_an_image_that_shows_its_preview") {
+        return;
+    }
+    // Larger than a preview, so that the document saves one.
+    let png = picture(craft_image_codecs::Format::Png, 300, 20);
+    let path = saved("embed-preview", "red.png", &png);
+    let document = std::path::Path::new(&path).with_file_name("linked.vectorcraft").to_string_lossy().into_owned();
+    let mut placing = app(true);
+    placing.run("edit.colorSettings", json!({"rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded"})).unwrap();
+    let id = placing.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    placing.session.execute("file.saveAs", &json!({"path": document})).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let mut app = app(true);
+    app.session.execute("document.open", &json!({"path": document})).unwrap();
+    saved("embed-preview", "red.png", &png);
+    crate::panels::links::embed_images(&mut app, vec![id]);
+    assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
+    let shown = super::shown(&app).unwrap();
+    assert_eq!((shown.title.as_str(), shown.step.as_str()), ("Embedding red.png…", "Reading the file…"));
+    wait(&mut app);
+    std::fs::remove_file(&path).unwrap();
+    placed(&mut app);
+    assert!(app.ui.status.starts_with("Embedded 1 image"), "{}", app.ui.status);
+    let doc = &app.session.doc().unwrap().doc;
+    let vectorcraft_doc::NodeKind::Image(im) = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("an image") };
+    assert!(im.link.is_none() && *doc.images[&im.key].bytes == png, "embedded from what was read");
+}
+
 /// An image relinked while its colors convert keeps its new link, also to a file of the same name and
 /// content, or at the same path with other content. The others are embedded.
 #[test]
@@ -370,6 +403,816 @@ fn an_embed_whose_document_was_closed_says_so() {
     app.session.execute("file.close", &json!({})).unwrap();
     placed(&mut app);
     assert_eq!(app.ui.status, "Couldn't embed wide.png: the document was closed");
+}
+
+/// Replace Image of image `id` with the file at `path`, which the user picks.
+fn replace_image(app: &mut VectorcraftApp, id: u64, path: &str) {
+    let picker = crate::tests::picks::scripted(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::panels::links::replace(app, vec![id]);
+    picker.answer(&[path]);
+    crate::tests::picks::poll(app, &ctx);
+}
+
+/// OK in the Relink dialog for image `id`, with the file at `path`.
+fn ok_relink(app: &mut VectorcraftApp, id: u64, path: &str) {
+    let _picker = crate::tests::picks::scripted(app);
+    app.run("ui.relinkDialog", json!({"ids": [id]})).unwrap();
+    let dialog = open_dialogs(app).last().unwrap().id;
+    answer_dialog(app, dialog, &[("path", json!(path))], true);
+}
+
+/// Relink to Folder of image `id`, with the folder of the file at `path`.
+fn relink_to_its_folder(app: &mut VectorcraftApp, id: u64, path: &str) {
+    let picker = crate::tests::picks::scripted(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::panels::links::relink_to_folder(app, vec![id]);
+    picker.answer(&[&std::path::Path::new(path).parent().unwrap().to_string_lossy()]);
+    crate::tests::picks::poll(app, &ctx);
+}
+
+/// An [`app`] with a picture placed linked, and another picture of the same name in another folder →
+/// the app, the image's id and the other picture's path.
+fn relinking_app(background: bool) -> (VectorcraftApp, u64, String) {
+    let mut app = app(background);
+    let first = saved("relink-from", "photo.png", &picture(Png, 20, 10));
+    let id = app.run("file.place", json!({"path": first})).unwrap()["ids"][0].as_u64().unwrap();
+    (app, id, saved("relink-to", "photo.png", &picture(Png, 30, 30)))
+}
+
+/// Replace Image, the Relink dialog and Relink to Folder read and decode the file off the UI thread,
+/// then relink as at once, in one undo step.
+#[test]
+fn a_file_is_read_off_the_ui_thread_to_relink_an_image() {
+    if !crate::testing::in_own_process("placing::tests::a_file_is_read_off_the_ui_thread_to_relink_an_image") {
+        return;
+    }
+    type Relink = fn(&mut VectorcraftApp, u64, &str);
+    let ways: [(Relink, &str); 3] =
+        [(replace_image, "Replaced 1 image"), (ok_relink, "Relinked 1 image"), (relink_to_its_folder, "Relinked 1 image")];
+    for (n, (relink, line)) in ways.into_iter().enumerate() {
+        let (mut at_once, id, path) = relinking_app(false);
+        relink(&mut at_once, id, &path);
+        assert!(at_once.placing.pending.is_empty(), "way {n}");
+
+        let (mut app, id, path) = relinking_app(true);
+        let before = state(&app);
+        assert!(state(&at_once).0 != before.0, "way {n}: relinked");
+        relink(&mut app, id, &path);
+        assert_eq!((app.placing.pending.len(), app.ui.status.as_str()), (1, "Relinking photo.png…"), "way {n}");
+        assert!(state(&app) == before, "way {n}: nothing is relinked until the file is read");
+        wait(&mut app);
+        // The command does not read the file again: it holds no picture any more.
+        std::fs::write(&path, b"no picture").unwrap();
+        placed(&mut app);
+        assert_eq!(app.ui.status, line, "way {n}");
+        assert!(state(&app).0 == state(&at_once).0, "way {n}: relinked as at once");
+        assert_eq!(state(&app).2, before.2 + 1, "way {n}: one undo step");
+    }
+}
+
+/// A relink that is canceled, or whose image is deleted or document closed while its file is read,
+/// relinks nothing, and a file that can't be read is named in the status bar. `links.relink` from
+/// automation runs at once.
+#[test]
+fn a_relink_stopped_while_its_file_is_read_changes_nothing() {
+    let (mut app, id, path) = relinking_app(true);
+    let before = state(&app);
+    replace_image(&mut app, id, &path);
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    poll(&mut app);
+    assert!(state(&app) == before && app.ui.status.is_empty(), "canceled: {}", app.ui.status);
+
+    let broken = saved("relink-to", "broken.png", b"no picture");
+    replace_image(&mut app, id, &broken);
+    placed(&mut app);
+    assert!(state(&app) == before && app.ui.status.contains("broken.png"), "{}", app.ui.status);
+
+    replace_image(&mut app, id, &path);
+    app.run("edit.clear", json!({"ids": [id]})).unwrap();
+    let cleared = state(&app);
+    placed(&mut app);
+    assert!(state(&app) == cleared, "deleted: {}", app.ui.status);
+
+    let (mut app, id, path) = relinking_app(true);
+    replace_image(&mut app, id, &path);
+    app.session.execute("file.close", &json!({})).unwrap();
+    placed(&mut app);
+    assert_eq!(app.ui.status, "Couldn't relink to photo.png: the document was closed");
+
+    let (mut app, id, path) = relinking_app(true);
+    let before = state(&app);
+    app.run("links.relink", json!({"ids": [id], "path": path})).unwrap();
+    assert!(app.placing.pending.is_empty() && state(&app) != before, "automation relinks at once");
+}
+
+/// An [`app`] with a picture placed linked whose file, in the folder of `test`, then holds another
+/// picture → the app, the image's id and the file's path.
+fn updating_app(test: &str, background: bool) -> (VectorcraftApp, u64, String) {
+    let mut app = app(background);
+    let path = saved(test, "photo.png", &picture(Png, 20, 10));
+    let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    (app, id, saved(test, "photo.png", &picture(Png, 30, 30)))
+}
+
+/// The pixel width of image `id`.
+fn pixel_width(app: &VectorcraftApp, id: u64) -> u32 {
+    match &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Image(im) => im.width,
+        _ => panic!("an image"),
+    }
+}
+
+/// While the file of a recorded Update Link is read, Stop is refused and the recording goes on. The action gets
+/// the step, and Stop then ends the recording.
+#[test]
+fn a_recording_does_not_stop_before_the_file_of_its_command_is_read() {
+    use crate::panels::actions::{START_RECORDING, STILL_READING, STOP_RECORDING};
+
+    if !crate::testing::in_own_process("placing::tests::a_recording_does_not_stop_before_the_file_of_its_command_is_read") {
+        return;
+    }
+    let (mut app, id, _) = updating_app("update-recorded", true);
+    app.run(START_RECORDING, json!({})).unwrap();
+    crate::menus::invoke(&mut app, "links.update", json!({ "ids": [id] }));
+    assert_eq!(app.placing.pending.len(), 1);
+    assert_eq!(app.run(STOP_RECORDING, json!({})).unwrap_err().to_string(), STILL_READING);
+    assert!(app.ui.recording.is_some(), "the recording goes on");
+    wait(&mut app);
+    placed(&mut app);
+    assert_eq!(pixel_width(&app, id), 30);
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(app.ui.recording.is_none());
+    let recorded: Vec<&str> = app.ui.actions.actions().last().unwrap().steps.iter().map(|step| step.command.as_str()).collect();
+    assert_eq!(recorded, ["links.update"]);
+}
+
+/// OK of the question about modified links for image `id`.
+fn ok_update_question(app: &mut VectorcraftApp, id: u64) {
+    crate::dialogs::confirm::ask_in_document(app, "Update Modified Links", "", "links.update", json!({ "ids": [id] }));
+    let question = open_dialogs(app).last().unwrap().id;
+    answer_dialog(app, question, &[], true);
+}
+
+/// Update Link in the Links panel, `links.update` from a menu and OK of the question about modified links
+/// read and decode the file off the UI thread, then update as at once, in one undo step.
+#[test]
+fn a_file_is_read_off_the_ui_thread_to_update_a_link() {
+    if !crate::testing::in_own_process("placing::tests::a_file_is_read_off_the_ui_thread_to_update_a_link") {
+        return;
+    }
+    type Update = fn(&mut VectorcraftApp, u64);
+    let ways: [Update; _] = [
+        |app, id| crate::panels::links::update(app, vec![id]),
+        |app, id| crate::menus::invoke(app, "links.update", json!({ "ids": [id] })),
+        ok_update_question,
+    ];
+    for (n, update) in ways.into_iter().enumerate() {
+        let (mut at_once, id, _) = updating_app("update", false);
+        update(&mut at_once, id);
+        assert!(at_once.placing.pending.is_empty(), "way {n}");
+        assert_eq!(pixel_width(&at_once, id), 30, "way {n}: updated at once");
+
+        let (mut app, id, path) = updating_app("update", true);
+        let before = state(&app);
+        update(&mut app, id);
+        assert_eq!((app.placing.pending.len(), app.ui.status.as_str()), (1, "Updating photo.png…"), "way {n}");
+        assert!(state(&app) == before, "way {n}: nothing is updated until the file is read");
+        wait(&mut app);
+        // The command does not read the file again: it holds no picture any more.
+        std::fs::write(&path, b"no picture").unwrap();
+        placed(&mut app);
+        assert!(!app.ui.status.starts_with("Updating"), "way {n}: {}", app.ui.status);
+        assert!(state(&app).0 == state(&at_once).0, "way {n}: updated as at once");
+        assert_eq!(state(&app).2, before.2 + 1, "way {n}: one undo step");
+    }
+}
+
+/// An update that is canceled, or whose image is deleted or relinked or document closed while its file is
+/// read, updates nothing. `links.update` from automation runs at once.
+#[test]
+fn an_update_stopped_while_its_file_is_read_changes_nothing() {
+    let (mut app, id, _) = updating_app("update-stopped", true);
+    let before = state(&app);
+    crate::panels::links::update(&mut app, vec![id]);
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    poll(&mut app);
+    assert!(state(&app) == before && app.ui.status.is_empty(), "canceled: {}", app.ui.status);
+
+    let other = saved("update-other", "other.png", &picture(Png, 50, 40));
+    crate::panels::links::update(&mut app, vec![id]);
+    app.run("links.relink", json!({"ids": [id], "path": other})).unwrap();
+    let relinked = state(&app);
+    settled(&mut app);
+    assert!(state(&app) == relinked, "relinked: {}", app.ui.status);
+
+    crate::panels::links::update(&mut app, vec![id]);
+    app.run("edit.clear", json!({"ids": [id]})).unwrap();
+    let cleared = state(&app);
+    settled(&mut app);
+    assert!(state(&app) == cleared, "deleted: {}", app.ui.status);
+
+    let (mut app, id, _) = updating_app("update-stopped", true);
+    crate::panels::links::update(&mut app, vec![id]);
+    app.session.execute("file.close", &json!({})).unwrap();
+    placed(&mut app);
+    assert_eq!(app.ui.status, "Couldn't update photo.png: the document was closed");
+
+    let (mut app, id, _) = updating_app("update-stopped", true);
+    app.run("links.update", json!({"ids": [id]})).unwrap();
+    assert!(app.placing.pending.is_empty(), "automation updates at once");
+    assert_eq!(pixel_width(&app, id), 30);
+}
+
+/// The notes an open left in the status bar show again after OK of the question about modified links: once
+/// the image is updated, when it was deleted meanwhile, and when the read is canceled. A failure shows
+/// instead of them.
+#[test]
+fn the_open_notes_show_again_after_the_question_about_modified_links() {
+    type End = fn(&mut VectorcraftApp, u64);
+    let ends: [(&str, End, bool, u32); _] = [
+        ("updated", |app, _| placed(app), true, 30),
+        (
+            "deleted",
+            |app, id| {
+                app.run("edit.clear", json!({"ids": [id]})).unwrap();
+                settled(app);
+                app.run("edit.undo", json!({})).unwrap();
+            },
+            true,
+            20,
+        ),
+        ("canceled", |app, _| assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1), true, 20),
+        (
+            "failed",
+            |app, _| {
+                app.placing.pending[0].ready = Some(Err("no such file".into()));
+                poll(app);
+            },
+            false,
+            20,
+        ),
+    ];
+    for (what, end, shown_again, width) in ends {
+        let (mut app, id, _) = updating_app(&format!("update-notes-{what}"), true);
+        crate::io::show_opened(&mut app, None, vec!["a note".into(), "another note".into()]);
+        let opened = (app.ui.status.clone(), app.ui.status_notes.clone());
+        let left = Some((app.ui.status.clone(), app.ui.status_sets));
+        assert_eq!(opened.1.as_ref().map(|(_, notes)| notes.len()), Some(2), "{what}: the open left notes");
+        ok_update_question(&mut app, id);
+        assert_eq!(app.ui.status, "Updating photo.png…", "{what}");
+        end(&mut app, id);
+        assert!(app.placing.pending.is_empty(), "{what}");
+        if shown_again {
+            assert_eq!((app.ui.status.clone(), app.ui.status_notes.clone()), opened, "{what}");
+            // What showed them first can still clear them.
+            crate::io::clear_notes_left(&mut app, left);
+            assert_eq!(app.ui.status, "", "{what}: cleared");
+        } else {
+            assert_eq!(app.ui.status, "no such file", "{what}");
+        }
+        assert_eq!(pixel_width(&app, id), width, "{what}");
+    }
+}
+
+/// The startup script notes that show again after an update of a link keep the script's name as it is in a translated
+/// interface.
+#[test]
+fn startup_notes_that_show_again_after_an_update_keep_the_script_s_name() {
+    use crate::i18n::LangExt as _;
+
+    let (mut app, id, _) = updating_app("update-startup-notes", true);
+    let failed = json!({"name": "script file read refused: demo.js", "error": "line 1, column 1: SyntaxError (syntax)"});
+    crate::script_runs::reply_notes(&mut app, &json!({"failed": [failed]}));
+    let swedish = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    let translated = |app: &VectorcraftApp| -> Vec<Option<String>> {
+        app.ui.status_startup_note_text.iter().map(|text| text.as_ref().map(|text| text.localized(swedish, &app.ui.status))).collect()
+    };
+    let (note, before) = (app.ui.status.clone(), translated(&app));
+    assert_eq!(before.iter().map(Option::is_some).collect::<Vec<_>>(), [true]);
+    ok_update_question(&mut app, id);
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    assert_eq!(app.ui.status, note);
+    assert_eq!(translated(&app), before);
+}
+
+/// An image that automation updated from a newer file while Update Link read the earlier one keeps the
+/// newer pixels: the file is read again off the UI thread first.
+#[test]
+fn a_link_updated_while_its_file_is_read_is_read_again_off_the_ui_thread() {
+    let (mut app, id, _) = updating_app("update-again", true);
+    crate::panels::links::update(&mut app, vec![id]);
+    wait(&mut app);
+    saved("update-again", "photo.png", &picture(Png, 40, 40));
+    app.run("links.update", json!({"ids": [id]})).unwrap();
+    let p = &mut app.placing.pending[0];
+    p.ready = p.done.try_recv().ok();
+    assert!(decode_again(&mut app), "the file is read again on the thread that reads placed files");
+    wait(&mut app);
+    let p = &mut app.placing.pending[0];
+    p.ready = p.done.try_recv().ok();
+    assert!(p.ready.as_ref().is_some_and(Result::is_ok), "the file was read");
+    assert!(!decode_again(&mut app), "it is read again once");
+    placed(&mut app);
+    assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (40, "Updated 1 image"));
+}
+
+/// Waits for a look at the linked files of the active document and lets the app take what it found.
+fn look(app: &mut VectorcraftApp) {
+    app.session.start_link_scan();
+    app.session.wait_link_scan();
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.tick_link_updates(&ctx, 0.0);
+}
+
+/// [`updating_app`] with Update Links set to `update_links`, which looked at the file before it changed.
+fn watching_app(test: &str, update_links: &str) -> (VectorcraftApp, u64) {
+    let mut app = app(true);
+    app.run("prefs.set", json!({"key": "updateLinks", "value": update_links})).unwrap();
+    let path = saved(test, "photo.png", &picture(Png, 20, 10));
+    let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    // The first look only remembers the file. The app starts another one when it takes the first.
+    look(&mut app);
+    look(&mut app);
+    assert!(app.session.link_scan.is_none() && app.placing.idle());
+    saved(test, "photo.png", &picture(Png, 30, 30));
+    app.status("Ready");
+    (app, id)
+}
+
+/// Waits for each read of changed linked files in turn and polls once it is done, until none is left.
+fn updated(app: &mut VectorcraftApp) {
+    while !app.placing.updates.is_empty() {
+        let waiting = app.placing.updates.len();
+        wait_update(app);
+        poll(app);
+        assert!(app.placing.updates.len() < waiting, "the files that were read are taken");
+    }
+}
+
+/// Keeps the thread that reads the changed linked files of the active document busy, as a file on a slow drive
+/// does, until what it returns is dropped.
+fn hold_updates(app: &mut VectorcraftApp) -> std::sync::mpsc::Sender<()> {
+    let ((started, busy), (free, freed)) = (channel(), channel::<()>());
+    let hold = Box::new(move |_: &Lane| {
+        let _ = started.send(());
+        let _ = freed.recv();
+    });
+    let doc = app.session.doc().unwrap().uid;
+    app.placing.update_lane(doc).push(&*app.jobs(), "vectorcraft-place", hold);
+    busy.recv().unwrap();
+    free
+}
+
+/// A changed linked file that takes long to read does not hold up a Place, an Update Link or a Replace Image. The
+/// update then leaves out the image that was linked to another file meanwhile.
+#[test]
+fn a_slow_read_of_a_changed_file_holds_up_nothing_the_user_starts() {
+    let (mut app, id) = watching_app("changed-slow", "automatically");
+    let free = hold_updates(&mut app);
+    look(&mut app);
+    let path = saved("changed-slow", "placed.png", &picture(Png, 8, 8));
+    start(&mut app, &json!({"path": path}), false).unwrap();
+    let names: Vec<&str> = app.placing.reads().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["placed.png", "photo.png"]);
+    placed(&mut app);
+    let new = app.session.doc().unwrap().selection.objects[0].0;
+    assert_eq!((pixel_width(&app, new), pixel_width(&app, id)), (8, 20), "{}", app.ui.status);
+    assert!(updates_changed(&app), "the changed file is still being read");
+    drop(free);
+    updated(&mut app);
+    assert_eq!(pixel_width(&app, id), 30);
+
+    let (mut app, id) = watching_app("changed-slow-links", "automatically");
+    let free = hold_updates(&mut app);
+    look(&mut app);
+    crate::panels::links::update(&mut app, vec![id]);
+    placed(&mut app);
+    assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (30, "Updated 1 image"));
+    let other = saved("changed-slow-links", "other.png", &picture(Png, 5, 5));
+    replace_image(&mut app, id, &other);
+    placed(&mut app);
+    assert_eq!(pixel_width(&app, id), 5, "{}", app.ui.status);
+    assert!(updates_changed(&app), "the changed file is still being read");
+    let relinked = state(&app);
+    drop(free);
+    updated(&mut app);
+    assert!(state(&app) == relinked, "the image keeps the link it was given: {}", app.ui.status);
+}
+
+/// Waits for the read of the changed linked files and keeps its result back → what lets it arrive.
+fn keep_back(app: &mut VectorcraftApp) -> impl FnOnce() + use<> {
+    wait_update(app);
+    let (arrives, done) = channel();
+    let read = std::mem::replace(&mut app.placing.updates[0].done, done).recv().unwrap();
+    move || assert!(arrives.send(read).is_ok())
+}
+
+/// A `links.update` from automation goes ahead of an older read of a changed file as an Update Link does, also when
+/// it finds the file as the document has it. The next look then finds nothing to read.
+#[test]
+fn a_links_update_from_automation_goes_ahead_of_an_older_read_of_a_changed_file() {
+    for (test, names_image) in [("changed-update-ids", true), ("changed-update-all", false)] {
+        let (mut app, id) = watching_app(test, "automatically");
+        look(&mut app);
+        let arrive = keep_back(&mut app);
+        // The named image gets a new content. Otherwise the file is what the document has.
+        let (width, params, read) = if names_image { (25, json!({"ids": [id]}), json!([id])) } else { (20, json!({}), json!([])) };
+        saved(test, "photo.png", &picture(Png, width, 10));
+        assert_eq!(app.run("links.update", params).unwrap()["updated"], read, "{test}");
+        let shown = state(&app);
+        assert_eq!(pixel_width(&app, id), width, "{test}");
+        arrive();
+        updated(&mut app);
+        assert!(state(&app) == shown, "{test}: the older picture is not shown: {}", app.ui.status);
+        look(&mut app);
+        assert!(app.placing.idle() && state(&app) == shown, "{test}: the file is not read again");
+    }
+}
+
+/// A slow read of a changed file in one document does not hold up the update of another document.
+#[test]
+fn a_slow_read_of_a_changed_file_holds_up_no_other_document() {
+    let test = "changed-two-documents";
+    let (mut app, first) = watching_app(test, "automatically");
+    let held = app.session.doc().unwrap().uid;
+    let free = hold_updates(&mut app);
+    look(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let path = saved(test, "second.png", &picture(Png, 8, 8));
+    let second = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    look(&mut app);
+    saved(test, "second.png", &picture(Png, 9, 9));
+    look(&mut app);
+    let doc = app.session.doc().unwrap().uid;
+    let (lane, held) = (app.placing.update_lane(doc), app.placing.update_lane(held));
+    assert!(!lane.is_same(&held), "the second document does not wait for the thread that is held");
+    wait_read(app.placing.updates.iter_mut().find(|p| p.doc == doc).unwrap(), &lane);
+    poll(&mut app);
+    assert_eq!((pixel_width(&app, second), app.placing.updates.len()), (9, 1));
+
+    drop(free);
+    updated(&mut app);
+    let behind = app.session.documents().iter().position(|st| st.uid != doc).unwrap();
+    app.session.set_active(behind);
+    look(&mut app);
+    updated(&mut app);
+    assert_eq!(pixel_width(&app, first), 30);
+}
+
+/// An image whose own file went away, with a file of its name beside the document that a look saw before it
+/// changed → the app, the image and the folder of the own file ([`saved`]).
+fn away_app(test: &str) -> (VectorcraftApp, u64, String) {
+    let mut app = app(true);
+    app.run("prefs.set", json!({"key": "updateLinks", "value": "automatically"})).unwrap();
+    let (small, own_folder, beside_folder) = (picture(Png, 20, 10), format!("changed-back-own-{test}"), format!("changed-back-beside-{test}"));
+    let own = saved(&own_folder, "photo.png", &small);
+    let id = app.run("file.place", json!({"path": own})).unwrap()["ids"][0].as_u64().unwrap();
+    let beside = saved(&beside_folder, "photo.png", &small);
+    app.session.doc_mut().unwrap().path = Some(beside.replace("photo.png", "art.vectorcraft"));
+    std::fs::remove_file(&own).unwrap();
+    look(&mut app);
+    look(&mut app);
+    saved(&beside_folder, "photo.png", &picture(Png, 30, 30));
+    (app, id, own_folder)
+}
+
+/// The own file of a link comes back while the changed file found beside the document is read. The read then leaves
+/// the image out, also when nothing holds the update up.
+#[test]
+fn a_file_that_comes_back_during_the_read_leaves_its_image_out() {
+    use vectorcraft_engine::link_watch::LinkLook;
+    let (mut app, id, own_folder) = away_app("read");
+    app.session.start_link_scan();
+    app.session.wait_link_scan();
+    let Some(LinkLook::Update(changed)) = app.session.poll_link_look() else { panic!("the look finds the change") };
+    let (job, follow) = app.session.read_changed_links(&changed).unwrap();
+    let read = read_followed(follow, |objects| {
+        assert_eq!(*objects, BTreeSet::from([id]), "the link leads to the file beside the document");
+        let read = job.read();
+        saved(&own_folder, "photo.png", &picture(Png, 20, 10));
+        read
+    });
+    let Ok(Read::Changed(_, followed)) = read else { panic!("the file beside the document is read") };
+    assert!(followed.objects().is_empty());
+}
+
+/// A link's file is away and one of its name beside the document is read for its change. The own file comes back
+/// while an open question or a script holds the update up. The image then keeps its link and content.
+#[test]
+fn a_file_that_comes_back_while_an_update_waits_keeps_its_link() {
+    type Step = fn(&mut VectorcraftApp);
+    let ask: Step = |app| crate::dialogs::confirm::ask(app, "Keep this question", "", "select.none", json!({}));
+    let run_script: Step = |app| {
+        app.session.script_frames = true;
+        app.session.execute("script.run", &json!({"source": "while (true) {}"})).unwrap();
+    };
+    let end_script: Step = |app| assert!(app.session.script_abandon());
+    for (name, hold, release) in [("question", ask, cancel_top as Step), ("script", run_script, end_script)] {
+        let (mut app, id, own_folder) = away_app(name);
+        look(&mut app);
+        assert_eq!(app.placing.updates.len(), 1, "{name}");
+        wait(&mut app);
+        hold(&mut app);
+        app.poll_finished_work();
+        assert_eq!(app.placing.updates.len(), 1, "{name}: the update waits");
+        saved(&own_folder, "photo.png", &picture(Png, 20, 10));
+        release(&mut app);
+        let before = state(&app);
+        poll(&mut app);
+        updated(&mut app);
+        assert!(state(&app) == before, "{name}: {}", app.ui.status);
+        assert_eq!(pixel_width(&app, id), 20, "{name}");
+    }
+}
+
+/// What was read of a changed file does not replace what a later Update Link shows, also when the file is by then
+/// what it was before the change. The other files read with it are still updated, and the next look does not read the
+/// file again.
+#[test]
+fn an_update_link_goes_ahead_of_an_older_read_of_a_changed_file() {
+    let test = "changed-superseded";
+    let (mut app, id) = watching_app(test, "automatically");
+    look(&mut app);
+    let arrive = keep_back(&mut app);
+    saved(test, "photo.png", &picture(Png, 20, 10));
+    crate::panels::links::update(&mut app, vec![id]);
+    placed(&mut app);
+    let shown = state(&app);
+    assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (20, "Updated 1 image"));
+    arrive();
+    updated(&mut app);
+    assert!(state(&app) == shown, "the older picture is not shown: {}", app.ui.status);
+
+    let test = "changed-superseded-one";
+    let (mut app, id) = watching_app(test, "automatically");
+    let second = saved(test, "second.png", &picture(Png, 8, 8));
+    let second = app.run("file.place", json!({"path": second})).unwrap()["ids"][0].as_u64().unwrap();
+    look(&mut app);
+    updated(&mut app);
+    saved(test, "photo.png", &picture(Png, 40, 40));
+    saved(test, "second.png", &picture(Png, 9, 9));
+    look(&mut app);
+    let arrive = keep_back(&mut app);
+    saved(test, "photo.png", &picture(Png, 12, 12));
+    crate::panels::links::update(&mut app, vec![id]);
+    placed(&mut app);
+    arrive();
+    updated(&mut app);
+    assert_eq!([id, second].map(|id| pixel_width(&app, id)), [12, 9]);
+    let shown = state(&app);
+    look(&mut app);
+    assert!(app.placing.idle() && state(&app) == shown, "the file is not read again");
+
+    // With both ready, the Update Link uses what it read.
+    let (mut app, id) = watching_app("changed-both-ready", "automatically");
+    look(&mut app);
+    crate::panels::links::update(&mut app, vec![id]);
+    wait(&mut app);
+    wait_update(&mut app);
+    poll(&mut app);
+    assert!(app.placing.idle(), "neither file is read again");
+    assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (30, "Updated 1 image"));
+
+    let test = "changed-update-link-read-earlier";
+    let (mut app, id) = watching_app(test, "automatically");
+    crate::panels::links::update(&mut app, vec![id]);
+    wait(&mut app);
+    saved(test, "photo.png", &picture(Png, 40, 40));
+    look(&mut app);
+    wait_update(&mut app);
+    poll(&mut app);
+    assert_eq!(pixel_width(&app, id), 30);
+    look(&mut app);
+    updated(&mut app);
+    assert_eq!(pixel_width(&app, id), 40);
+}
+
+/// Canceling a Place leaves the changed linked files that are read at the same time, and the image is updated.
+#[test]
+fn canceling_a_place_leaves_the_update_of_a_changed_file() {
+    let (mut app, id) = watching_app("changed-cancel", "automatically");
+    let free = hold_updates(&mut app);
+    look(&mut app);
+    let path = saved("changed-cancel", "placed.png", &picture(Png, 8, 8));
+    start(&mut app, &json!({"path": path}), false).unwrap();
+    let before = state(&app);
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    assert_eq!((app.placing.pending.len(), app.placing.updates.len()), (0, 1));
+    assert!(can_cancel(&app) && state(&app) == before);
+    drop(free);
+    updated(&mut app);
+    assert_eq!(pixel_width(&app, id), 30);
+    assert!(!can_cancel(&app));
+}
+
+/// A changed file that can't be read is tried again in every look, and only the first try shows as work in
+/// progress. The next change of the file shows again after it was read.
+#[test]
+fn a_changed_file_that_stays_unreadable_shows_as_busy_once() {
+    let test = "changed-unreadable";
+    let (mut app, id) = watching_app(test, "automatically");
+    let full = picture(Png, 30, 30);
+    saved(test, "photo.png", &full[..16]);
+    let try_once = |app: &mut VectorcraftApp| {
+        look(app);
+        assert_eq!(app.placing.updates.len(), 1, "the look finds the change");
+        let ctx = app.ui_ctx.clone().unwrap();
+        let listed = crate::control::inspect(app, &ctx)["placing"].clone();
+        assert_eq!(listed, if app.placing.busy().count() == 1 { json!(["photo.png"]) } else { json!([]) });
+        let shown = (app.placing.busy().count(), crate::opening::long_operation_busy(app));
+        updated(app);
+        shown
+    };
+    let tries = [try_once(&mut app), try_once(&mut app), try_once(&mut app)];
+    assert_eq!(tries, [(1, true), (0, false), (0, false)]);
+    assert_eq!(pixel_width(&app, id), 20);
+
+    saved(test, "photo.png", &full);
+    assert_eq!((try_once(&mut app), pixel_width(&app, id)), ((0, false), 30));
+    saved(test, "photo.png", &picture(Png, 40, 40));
+    assert_eq!((try_once(&mut app), pixel_width(&app, id)), ((1, true), 40));
+}
+
+/// Update Links: Automatically reads a file that changed on disk off the UI thread, without a message or the
+/// progress window, then updates the image in one undo step. Update Changed Links from a menu does so
+/// whatever the preference says, and at once from automation.
+#[test]
+fn a_file_changed_on_disk_is_read_off_the_ui_thread() {
+    type Start = fn(&mut VectorcraftApp);
+    let ways: [(&str, Start); _] = [("automatically", |_| {}), ("manually", |app| crate::menus::invoke(app, "links.updateChanged", json!({})))];
+    for (update_links, start) in ways {
+        let test = format!("changed-{update_links}");
+        let (mut app, id) = watching_app(&test, update_links);
+        let before = state(&app);
+        start(&mut app);
+        look(&mut app);
+        assert_eq!((app.placing.updates.len(), app.ui.status.as_str()), (1, "Ready"), "{update_links}");
+        assert!(!any_shown(&app) && updates_changed(&app), "{update_links}");
+        assert!(state(&app) == before, "{update_links}: nothing is updated until the file is read");
+        wait(&mut app);
+        // The update does not read the file again: it holds no picture any more.
+        saved(&test, "photo.png", b"no picture");
+        updated(&mut app);
+        assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (30, "Updated 1 linked file changed on disk"), "{update_links}");
+        assert_eq!(state(&app).2, before.2 + 1, "{update_links}: one undo step");
+    }
+
+    let (mut app, id) = watching_app("changed-at-once", "manually");
+    app.run("links.updateChanged", json!({})).unwrap();
+    assert!(app.placing.idle());
+    assert_eq!(pixel_width(&app, id), 30);
+}
+
+/// `links.updateChanged` from automation updates the images at once while the app reads their files. What the
+/// app read is then not used, so there is one undo step.
+#[test]
+fn update_changed_links_from_automation_goes_ahead_of_a_read() {
+    let (mut app, id) = watching_app("changed-ahead", "automatically");
+    let before = state(&app);
+    look(&mut app);
+    assert_eq!(app.placing.updates.len(), 1);
+    assert_eq!(app.run("links.updateChanged", json!({})).unwrap()["updated"], json!([id]));
+    assert_eq!(pixel_width(&app, id), 30);
+    updated(&mut app);
+    look(&mut app);
+    assert!(app.placing.idle());
+    assert_eq!(state(&app).2, before.2 + 1, "one undo step");
+}
+
+#[test]
+fn clearing_the_image_before_a_tick_skips_the_update() {
+    let (mut app, id) = watching_app("changed-cleared", "automatically");
+    app.session.start_link_scan();
+    app.session.wait_link_scan();
+    app.run("edit.clear", json!({"ids": [id]})).unwrap();
+    let status = app.ui.status.clone();
+    let undo_steps = state(&app).2;
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.tick_link_updates(&ctx, 0.0);
+    assert!(app.session.link_scan.is_none() && app.placing.idle());
+    assert_eq!(app.ui.status, status);
+    assert_eq!(state(&app).2, undo_steps);
+}
+
+#[test]
+fn switching_to_manual_while_a_changed_file_is_read_skips_the_update() {
+    let (mut app, id) = watching_app("changed-setting", "automatically");
+    look(&mut app);
+    assert_eq!(app.placing.updates.len(), 1);
+    app.run("prefs.set", json!({"key": "updateLinks", "value": "manually"})).unwrap();
+    updated(&mut app);
+    assert_eq!(pixel_width(&app, id), 20);
+
+    look(&mut app);
+    assert!(app.placing.idle());
+    assert_eq!(pixel_width(&app, id), 20);
+    assert_eq!(app.ui.status, crate::dialogs::missing_links::changed_on_disk_status(1));
+}
+
+/// A changed file that was read for the place the document's links lead from is not used after Save As to
+/// another folder. A look finds the change for the new place.
+#[test]
+fn a_changed_file_is_looked_for_again_after_save_as() {
+    let (mut app, id) = watching_app("changed-moved", "automatically");
+    look(&mut app);
+    wait(&mut app);
+    let moved = saved("changed-moved-to", "art.vectorcraft", b"");
+    app.session.execute("file.saveAs", &json!({"path": moved})).unwrap();
+    poll(&mut app);
+    assert!(app.placing.idle());
+    assert_eq!(pixel_width(&app, id), 20);
+    look(&mut app);
+    updated(&mut app);
+    assert_eq!(pixel_width(&app, id), 30);
+}
+
+/// A changed file read while another document comes to the front leaves that one there. A look at the first
+/// document finds the change again. After Cancel the link stays modified.
+#[test]
+fn a_changed_file_waits_for_its_document_to_be_in_front() {
+    let (mut app, id) = watching_app("changed-behind", "automatically");
+    let first = app.session.doc().unwrap().uid;
+    look(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let front = app.session.doc().unwrap().uid;
+    updated(&mut app);
+    assert_eq!(app.session.doc().unwrap().uid, front);
+    let behind = app.session.documents().iter().position(|st| st.uid == first).unwrap();
+    app.session.set_active(behind);
+    assert_eq!(pixel_width(&app, id), 20);
+    look(&mut app);
+    assert_eq!(app.placing.updates.len(), 1, "the look finds the change again");
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    look(&mut app);
+    assert!(app.placing.idle(), "a canceled update is not tried again");
+    assert_eq!(pixel_width(&app, id), 20);
+}
+
+/// Update Link of an image that was deleted while its file was read leaves the document in front that came
+/// there meanwhile.
+#[test]
+fn a_read_without_targets_left_keeps_the_document_in_front() {
+    let (mut app, id, _) = updating_app("update-behind", true);
+    crate::panels::links::update(&mut app, vec![id]);
+    app.run("edit.clear", json!({"ids": [id]})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let front = app.session.doc().unwrap().uid;
+    placed(&mut app);
+    assert_eq!(app.session.doc().unwrap().uid, front);
+}
+
+/// Replace Image of two images says that one was left out when it was linked to another file while the file
+/// was read.
+#[test]
+fn a_relink_says_how_many_images_it_left_out() {
+    let (mut app, first, path) = relinking_app(true);
+    let second =
+        app.run("file.place", json!({"path": saved("relink-second", "second.png", &picture(Png, 8, 8))})).unwrap()["ids"][0].as_u64().unwrap();
+    let picker = crate::tests::picks::scripted(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::panels::links::replace(&mut app, vec![first, second]);
+    picker.answer(&[&path]);
+    crate::tests::picks::poll(&mut app, &ctx);
+    let newer = saved("relink-left-out", "newer.png", &picture(Png, 5, 5));
+    app.run("links.relink", json!({"ids": [first], "path": newer})).unwrap();
+    placed(&mut app);
+    assert_eq!([first, second].map(|id| pixel_width(&app, id)), [5, 30]);
+    assert!(app.ui.status.starts_with("Replaced 1 image. 1 object was left out"), "{}", app.ui.status);
+}
+
+/// An image linked to another file while the file of a Replace Image, a Relink or a Relink to Folder is
+/// read keeps that link. Of two relinks that are read one after the other, the one given last stays.
+#[test]
+fn a_relink_leaves_an_image_that_was_relinked_while_its_file_was_read() {
+    if !crate::testing::in_own_process("placing::tests::a_relink_leaves_an_image_that_was_relinked_while_its_file_was_read") {
+        return;
+    }
+    let newer = saved("relink-newer", "newer.png", &picture(Png, 5, 5));
+    let link = |app: &mut VectorcraftApp, id: u64| app.run("links.info", json!({"id": id})).unwrap()["path"].as_str().unwrap().replace('\\', "/");
+    let path_of = |path: &str| path.replace('\\', "/");
+    type Relink = fn(&mut VectorcraftApp, u64, &str);
+    let ways: [Relink; 3] = [replace_image, ok_relink, relink_to_its_folder];
+    for (n, relink) in ways.into_iter().enumerate() {
+        let (mut app, id, path) = relinking_app(true);
+        relink(&mut app, id, &path);
+        app.run("links.relink", json!({"ids": [id], "path": newer})).unwrap();
+        let after = state(&app);
+        placed(&mut app);
+        assert!(state(&app) == after, "way {n}: {}", app.ui.status);
+        assert_eq!(link(&mut app, id), path_of(&newer), "way {n}");
+        // Relink to Folder can name the file it didn't find instead.
+        assert!(n == 2 || app.ui.status.starts_with("Nothing was relinked"), "way {n}: {}", app.ui.status);
+
+        let (mut app, id, path) = relinking_app(true);
+        relink(&mut app, id, &path);
+        replace_image(&mut app, id, &newer);
+        assert_eq!(app.placing.pending.len(), 2, "way {n}");
+        while !app.placing.pending.is_empty() {
+            placed(&mut app);
+        }
+        assert_eq!(link(&mut app, id), path_of(&newer), "way {n}: the relink given last");
+    }
 }
 
 /// The document is assigned another profile after a paste of another Craft app's objects was decoded

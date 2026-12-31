@@ -1096,8 +1096,8 @@ fn first_error<T>(
 /// Whether `e` ends the run, so that a script cannot catch it.
 fn ends_run(e: &HostError) -> bool {
     match e {
-        HostError::Abort(_) => true,
-        HostError::Marked { error, .. } => ends_run(error),
+        HostError::Abort(_) | HostError::Limit(_) => true,
+        HostError::Marked { error, .. } | HostError::Authored(error) => ends_run(error),
         _ => false,
     }
 }
@@ -1819,6 +1819,7 @@ fn hold_preset_bytes(h: &Host, replaced: u64, added: u64) -> std::result::Result
 fn held_bytes(d: &Data) -> u64 {
     let owned = match d {
         Data::String(s) => s.len() as u64,
+        Data::Units(units) => 2 * units.len() as u64,
         Data::Array(a) => a.iter().map(held_bytes).sum(),
         Data::Object(o) => o.iter().map(|(k, v)| (size_of::<String>() + k.len()) as u64 + held_bytes(v)).sum(),
         Data::Undefined | Data::Null | Data::Bool(_) | Data::Number(_) => 0,
@@ -2852,9 +2853,9 @@ fn selected_command(ids: &[NodeId], on: bool) -> (&'static str, Value) {
     if on { ("select.add", json!({"ids": ids, "whole": true})) } else { ("select.toggle", json!({"ids": ids})) }
 }
 
-/// Whether the object or layer `n` is an object slice.
+/// Whether the object or layer `n` is an object slice, or a group of one and its crop marks.
 fn is_sliced(n: &crate::doc::Node) -> bool {
-    n.extras().slice.is_some()
+    n.sliced().is_some()
 }
 
 /// The command and its params that make the object or layer `id` an object slice (`on`) or release
@@ -2869,16 +2870,22 @@ fn item_sliced(h: &Host, a: &[Data]) -> Answer {
 
 /// `sliced = true` makes the object an object slice, and `false` releases it. A change to an object
 /// that is hidden or locked, itself or by a layer or group it is in, or is on a locked artboard is
-/// refused.
+/// refused. Releasing a slice through its crop marks group checks the sliced object.
 fn item_set_sliced(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "sliced")?;
-    let (same, class) = with_doc(h, item.doc, |_, st| {
+    let (same, target, class) = with_doc(h, item.doc, |_, st| {
         let n = st.doc.node(item.id);
-        (n.is_some_and(|n| is_sliced(n) == on), n.and_then(typename).unwrap_or("page item"))
+        let sliced = n.and_then(crate::doc::Node::sliced);
+        let target = if on { n } else { sliced.or(n) };
+        (
+            n.is_some() && sliced.is_some() == on,
+            Item { id: target.map_or(item.id, |n| n.id), ..item },
+            target.and_then(typename).unwrap_or("page item"),
+        )
     });
     if !same {
-        text::refuse_protected(h, item, class)?;
+        text::refuse_protected(h, target, class)?;
         let (id, params) = slice_command(item.id, on);
         edit_item(h, item, id, &params)?;
     }
@@ -2998,13 +3005,17 @@ fn item_height(h: &Host, a: &[Data]) -> Answer {
 /// placed document. Such bounds in a document in the back may be laid out in another document's
 /// composite fonts, so the setters measure them only after the switch to the document.
 fn rests_on_type(h: &Host, item: Item) -> bool {
-    with_doc(h, item.doc, |_, st| {
-        st.doc.node(item.id).is_none_or(|n| {
-            let mut found = false;
-            n.walk(&mut |c| found |= matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)));
-            found
-        })
-    })
+    with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_none_or(measures_type))
+}
+
+/// Whether the bounds of `n` take in type, a symbol instance or a placed document. A clipping group or
+/// layer is measured by its clipping path alone. The search ends at the first one found.
+fn measures_type(n: &crate::doc::Node) -> bool {
+    match n.kind {
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => true,
+        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => n.clipping_path().is_some_and(|c| measures_type(c)),
+        _ => n.children().into_iter().flatten().any(|c| measures_type(c)),
+    }
 }
 
 /// Moves the item so its top-left corner is at `x` and `y` in script coordinates (`None`: that one
@@ -3178,12 +3189,15 @@ pub(super) fn release_makes_tracing(d: &Document, released: &[NodeId], removed: 
     })
 }
 
-/// Releases the masks of `released` ([`masks_cleared_by`]), then runs `edit.clear` with `params`.
+/// Releases the masks of `released` ([`masks_cleared_by`]) and runs `edit.clear` with `params`, as
+/// one undo step, so that `app.undo()` takes back both.
 pub(super) fn clear_releasing(h: &Host, released: &[NodeId], params: &Value) -> std::result::Result<Data, HostError> {
-    for g in released {
-        command(h, "layer.clippingMask.toggle", &json!({"id": g.0}))?;
+    if released.is_empty() {
+        return command(h, "edit.clear", params);
     }
-    command(h, "edit.clear", params)
+    let release = |g: &NodeId| json!({"command": "layer.clippingMask.toggle", "params": {"id": g.0}});
+    let steps: Vec<Value> = released.iter().map(release).chain([json!({"command": "edit.clear", "params": params})]).collect();
+    command(h, "command.batch", &json!({"label": "Clear", "commands": steps}))
 }
 
 /// Deletes the objects `ids` of `doc`, which the caller found may be deleted, in one command: a clip
@@ -3208,7 +3222,7 @@ fn delete_items(h: &Host, doc: Doc, ids: &[NodeId]) -> Answer {
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.
-pub(super) const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
+pub(super) use crate::cmd::layer::ON_LOCKED_ARTBOARD;
 
 /// The error of `move` and `duplicate` given an object of another document.
 pub const CROSS_DOCUMENT: &str = "Cross-document placement is not available";
@@ -3952,6 +3966,26 @@ fn classes(link: &Link) -> Vec<HostClass> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Type inside a clipping group doesn't change the group's bounds, and type that clips does.
+    #[test]
+    fn a_clipping_groups_bounds_rest_on_the_type_that_clips_only() {
+        use crate::doc::Node;
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        s.execute("text.create", &json!({"x": 40, "y": 40, "text": "a"})).unwrap();
+        let art = s.doc().unwrap().doc.layers[0].children().unwrap().clone();
+        let (path, type_) = (art[0].clone(), art[1].clone());
+        assert_eq!((measures_type(&path), measures_type(&type_)), (false, true));
+        let group = |children: [&Arc<Node>; 2], clip| {
+            let children = children.map(Arc::clone).to_vec();
+            measures_type(&Node::new(NodeId(900), NodeKind::Group { children, clip }))
+        };
+        assert!(group([&path, &type_], false));
+        assert!(!group([&path, &type_], true), "the type is clipped");
+        assert!(group([&type_, &path], true), "the type clips");
+    }
 
     #[test]
     fn restoring_the_selection_falls_back_only_on_a_refusal() {

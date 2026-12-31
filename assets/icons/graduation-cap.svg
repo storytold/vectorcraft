@@ -1,17 +1,1 @@
-<!-- @license lucide-static v1.49.0 - ISC -->
-<svg
-  class="lucide lucide-graduation-cap"
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M21.42 10.922a1 1 0 0 0-.019-1.838L12.83 5.18a2 2 0 0 0-1.66 0L2.6 9.08a1 1 0 0 0 0 1.832l8.57 3.908a2 2 0 0 0 1.66 0z" />
-  <path d="M22 10v6" />
-  <path d="M6 12.5V16a6 3 0 0 0 12 0v-3.5" />
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.15 11.84V16c0 .54.28 1.04.74 1.31 3.075 1.752 6.845 1.752 9.92 0 .46-.27.74-.77.74-1.31v-4.16l-5.15 2.42c-.349.163-.751.163-1.1 0Z" fill="currentColor" stroke="none" fill-opacity=".45"/><path d="M6.15 12v4c0 .54.28 1.04.74 1.31 3.075 1.752 6.845 1.752 9.92 0 .46-.27.74-.77.74-1.31v-4"/><path d="M2.12 9.13l9.18-4.31c.349-.163.751-.163 1.1 0l9.18 4.31c.161.073.265.233.265.41s-.104.337-.265.41l-9.18 4.31c-.349.163-.751.163-1.1 0L2.12 9.95c-.161-.073-.265-.233-.265-.41s.104-.337.265-.41Z" fill="currentColor" fill-opacity=".22"/><path d="M11.625 9.262l8.855-.642 1.1.51c.161.073.265.233.265.41s-.104.337-.265.41l-9.18 4.31c-.172.08-.36.121-.55.12Z" fill="currentColor" stroke="none" fill-opacity=".22"/><path d="M21.65 10.15v5.34" stroke-width="1.1"/><path d="M20.95 15.43c.467-.4.933-.4 1.4 0l.55 3.35h-2.5Z" fill="currentColor" stroke="none" fill-opacity=".7"/></svg>

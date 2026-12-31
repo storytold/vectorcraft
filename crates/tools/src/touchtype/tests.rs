@@ -55,6 +55,26 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-6
 }
 
+/// A click on type in perspective selects the character drawn there.
+#[test]
+fn a_click_selects_the_character_under_projected_type() {
+    let (mut d, id, s) = doc_with_type();
+    let mut attachment = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
+    attachment.projection = Some([0.5, 0.0, 200.0, 0.0, 0.5, 50.0, 0.0002, 0.0, 1.0]);
+    let projection = attachment.homography().unwrap();
+    d.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(attachment));
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut tool = TouchTypeTool::default();
+    let text = text_of(&cx, id).unwrap();
+    let layout = tool.layout(text);
+    let glyph = layout.glyphs.iter().find(|g| g.byte == 1).unwrap();
+    let flat = text.xf * (glyph.origin + Vec2::new(glyph.advance / 2.0, -10.0));
+    let at = projection.apply(flat).unwrap();
+    assert_eq!(tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y)), vec![]);
+    assert_eq!(tool.options(), json!({"id": id.0, "start": 1}));
+}
+
 #[test]
 fn a_click_selects_one_character_and_shows_its_box() {
     let (d, id, s) = doc_with_type();
@@ -333,6 +353,9 @@ fn the_handles_scale_and_rotate_the_character() {
     let acts = drag(&mut t, &cx, tr, pen + (tr - pen) * 0.5);
     let ps = preview(&acts[1]);
     assert!(close(ps["hScale"].as_f64().unwrap(), 50.0) && close(ps["vScale"].as_f64().unwrap(), 50.0), "{ps}");
+    // A scale past the largest the command takes is sent as the largest.
+    let acts = drag(&mut t, &cx, br, br + Vec2::new(w * 200.0, 0.0));
+    assert_eq!(preview(&acts[1])["hScale"], json!(10_000.0));
     // The top handle: a quarter turn counter-clockwise about its pen position on the baseline.
     let top = tl.midpoint(tr);
     let pivot = Point::new(100.0, 200.0) + (y.xf * y.turn_center).to_vec2();

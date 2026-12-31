@@ -2674,6 +2674,32 @@ fn remove_refuses_hidden_or_locked_art_as_remove_all_does() {
     assert!(s.active().unwrap().doc.node(b).is_none());
 }
 
+/// Deleting a clipping path releases its mask in the same step of the run: one `app.undo()` brings
+/// back the path and the mask, and one `app.redo()` takes both away.
+#[test]
+fn removing_a_clipping_path_and_releasing_its_mask_is_one_step_of_the_run() {
+    for call in ["d.pageItems.getByName('mask').remove();", "d.textFrames.removeAll();"] {
+        let (mut s, art, path) = doc();
+        let text = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+        let (mask, spare) = if call.contains("removeAll") { (text, path) } else { (path, text) };
+        s.execute("edit.clear", &json!({"ids": [spare.0]})).unwrap();
+        s.execute("object.setProps", &json!({"ids": [mask.0], "name": "mask"})).unwrap();
+        s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        let steps = undo_steps(&s);
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, g = d.groupItems[0], t = [];\
+                 function note() {{ t.push([g.clipped, g.pageItems.length]); }}\
+                 {call} note(); app.undo(); note(); app.redo(); note(); vc.log(t);"
+            ),
+        );
+        assert_eq!(out, [json!([[false, 1], [true, 2], [false, 1]])], "{call}");
+        assert_eq!(undo_steps(&s), steps + 1, "{call}: one undo step for the run");
+    }
+}
+
 /// Art on a locked artboard stays: `remove()` and `removeAll()` throw and delete nothing.
 #[test]
 fn remove_and_remove_all_refuse_art_on_a_locked_artboard() {
@@ -2707,6 +2733,31 @@ fn remove_and_remove_all_refuse_art_on_a_locked_artboard() {
     assert_eq!(log(&mut s, editable), vec![json!([true, true, true])]);
     let out = log(&mut s, "var p = app.activeDocument.pageItems; p[1].remove(); p.removeAll(); vc.log(p.length);");
     assert_eq!(out, vec![json!(0)]);
+}
+
+/// `remove()` of a layer and `removeAll()` of a layer's sublayers throw while they hold art on a
+/// locked artboard, and the layers stay.
+#[test]
+fn layers_with_art_on_a_locked_artboard_stay() {
+    let (mut s, _, _) = doc();
+    log(
+        &mut s,
+        "var n = app.activeDocument.layers.add(); n.name = 'Top'; n.layers.add().name = 'Under';\
+         n.layers[0].pathItems.rectangle(200, 20, 30, 30);",
+    );
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let steps = undo_steps(&s);
+    for call in ["remove()", "layers.removeAll()", "layers[0].remove()"] {
+        let e = failure(&mut s, &format!("app.activeDocument.layers.getByName('Top').{call};"));
+        assert!(e.contains("cannot delete objects on a locked artboard"), "{call}: {e}");
+    }
+    let count = "var l = app.activeDocument.layers; vc.log([l.length, l[0].layers.length]);";
+    assert_eq!(log(&mut s, count), vec![json!([2, 1])]);
+    assert_eq!(undo_steps(&s), steps);
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": false})).unwrap();
+    let out = log(&mut s, "var l = app.activeDocument.layers; l[0].layers.removeAll(); l[0].remove(); vc.log(l.length);");
+    assert_eq!(out, vec![json!(1)]);
 }
 
 /// The `removeAll()` of a layer's or group's collections, and of `groupItems` and
@@ -5406,6 +5457,23 @@ fn has_selected_artwork_selects_inside_an_isolated_group() {
     assert_eq!(out, [json!(true)]);
     let sel = &s.active().unwrap().selection.objects;
     assert!(sel.contains(&a) && sel.contains(&b), "{sel:?}");
+}
+
+/// In isolation too, art on a locked artboard is not counted as art to add, so a selection at the
+/// limit does not refuse the layer.
+#[test]
+fn has_selected_artwork_skips_a_locked_artboard_inside_an_isolated_group() {
+    let (mut s, a, b) = doc();
+    let other = rect(&mut s, 600.0, 30.0, 10.0, 10.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.isolate", &json!({"id": g})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    assert_eq!(s.active().unwrap().isolation, Some(NodeId(g)));
+    s.active_mut().unwrap().selection.objects = vec![other; 10_000];
+    run(&mut s, "app.activeDocument.layers[0].hasSelectedArtwork = true;").unwrap_or_else(|e| panic!("{e}"));
+    let objects = &s.active().unwrap().selection.objects;
+    assert!(!objects.contains(&a) && !objects.contains(&b), "{} objects", objects.len());
 }
 
 /// While Lock Guides is on, a path made into a guide is not counted as art to add, so a selection

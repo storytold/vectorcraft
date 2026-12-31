@@ -17,6 +17,21 @@ fn empty_dir(dir: std::path::PathBuf) -> std::path::PathBuf {
     dir
 }
 
+/// `--version` prints one line with the version the build script picked: the package version unless
+/// this is a Nightly build.
+#[test]
+fn version_is_the_one_of_the_build() {
+    let version = env!("VECTORCRAFT_BUILT_VERSION");
+    if !version.contains("-nightly.") {
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    }
+    for flag in ["--version", "-V"] {
+        let out = Command::new(crate::bin()).arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("vectorcraft-cli {version}\n"), "{flag}");
+    }
+}
+
 /// `run` and `mcp --headless` refuse `plugin.install` with this param unless the process was started
 /// with `--allow-plugin-grants`.
 fn approval_param_needs_the_start_up_flag(key: &str, value: Value) {
@@ -275,6 +290,14 @@ fn run_refuses_malformed_commands_naming_the_step() {
     bad("params-array.json", br#"[{"command":"select.all","params":[1]}]"#, &["`params` of select.all must be a JSON object"]);
     bad("typo.json", br#"[{"command":"select.all","param":{}}]"#, &["unknown key `param`"]);
     bad("broken.json", b"[{\"command\":", &["--commands", "broken.json"]);
+    // JSON has no number that is not finite, and one too large for a double is refused.
+    bad("huge-number.json", br#"[{"command":"shape.rectangle","params":{"x":1e999}}]"#, &["huge-number.json", "number out of range"]);
+    bad("nan.json", br#"[{"command":"shape.rectangle","params":{"x":NaN}}]"#, &["nan.json", "expected value"]);
+    for params in [r#"{"x":1e999}"#, r#"{"x":NaN}"#] {
+        let (e, printed) = fails(&["run", "--cmd", "shape.rectangle", "--params", params]);
+        assert!(e.contains(&format!("--params {params}")), "{e}");
+        assert_eq!(printed, 0, "{params}: nothing runs");
+    }
     bad("lines.jsonl", b"{\"command\":\"select.all\"}\n\n{oops}\n", &["step 2 (line 3)"]);
     bad("line-array.jsonl", b"{\"command\":\"select.all\"}\n[1]\n", &["step 2 (line 2)"]);
     bad("latin1.json", b"[{\"command\":\"select.all\",\"params\":{\"name\":\"\xe9\"}}]", &["not UTF-8"]);
@@ -817,6 +840,42 @@ fn run_in(config: &std::path::Path, steps: &[(&str, Value)]) -> Vec<Value> {
     let out = cmd.output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["result"].clone()).collect()
+}
+
+/// `run`, `mcp --headless` and an `mcp` server confined to folders start a document never set up on the paper of the
+/// system's region. Linux takes the region from `LC_ALL`; macOS and Windows from the system's settings, which this
+/// process reads too.
+#[test]
+fn headless_sessions_print_on_the_paper_of_the_systems_region() {
+    use craft::i18n::{Paper, Region};
+
+    let from_environment = cfg!(all(unix, not(target_vendor = "apple")));
+    let a4 = from_environment || Region::system().paper == Paper::A4;
+    let paper = if a4 { "a4" } else { "letter" };
+    let dir = tmp("region-paper");
+    std::fs::create_dir_all(&dir).unwrap();
+    let command = |args: &[&str]| {
+        let mut cmd = Command::new(crate::bin());
+        cmd.args(args).env("LC_ALL", "de_DE.UTF-8").env("VECTORCRAFT_CONFIG_DIR", config_dir("region-paper"));
+        cmd
+    };
+
+    let out = command(&["run", "--cmd", "file.new", "--params", "{}", "--cmd", "print.setup", "--params", "{}"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let last = String::from_utf8(out.stdout).unwrap().lines().last().unwrap().to_string();
+    assert_eq!(serde_json::from_str::<Value>(&last).unwrap()["result"]["settings"]["media"], paper, "run: {last}");
+
+    let root = dir.to_string_lossy().into_owned();
+    for args in [&["mcp", "--headless"][..], &["mcp", "--automation-read-root", &root, "--automation-write-root", &root]] {
+        let mut child = command(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let call =
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"print.setup","params":{}}}});
+        writeln!(child.stdin.take().unwrap(), "{call}").unwrap();
+        let reply = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+        let reply: Value = serde_json::from_str(reply.trim()).unwrap();
+        let setup: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(setup["settings"]["media"], paper, "{args:?}: {setup}");
+    }
 }
 
 /// An ICC file of an RGB profile named `name` (a built-in one with its description replaced by a

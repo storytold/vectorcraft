@@ -21,6 +21,7 @@ mod tilework;
 mod transformfx;
 mod typecombine;
 mod typereach;
+mod typerows;
 mod typestroke;
 
 /// Store an empty file in `d` for each placed document in it without one. A document shows a kept
@@ -212,6 +213,71 @@ fn a_fill_of_closed_subpaths_keeps_to_them_in_art_with_the_effects_of_the_object
     for (what, art) in arts {
         assert_eq!(parted_fills(&art.expect(what)), [square().subpaths], "{what}");
     }
+}
+
+/// A solid takes one path while its fill keeps the closed subpaths the whole path no longer identifies.
+#[test]
+fn a_solid_member_keeps_its_path_whole_and_only_keeps_needed_fill_parts() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{AppearanceItem, NodeId};
+
+    let closed = closed_by_its_effect(vec![]);
+    let mut moved = closed.clone();
+    moved.appearance.effects = vec![fx("distort.transform", json!({"moveH": 20}))];
+
+    for (member, needs_part) in [(closed, true), (moved, false)] {
+        let mut art = Node::group(NodeId(8), vec![Arc::new(member)]);
+        crate::group::members_before_plane(None, &mut art, false, true);
+        // An effect makes a compound path of a path with several subpaths. Its members have no paint.
+        let mut paths = vec![];
+        art.walk(&mut |c| {
+            if crate::reshape::leaf_geometry(c).is_some() && !c.appearance.items.is_empty() {
+                paths.push(c.clone());
+            }
+        });
+        let [path] = paths.as_slice() else { panic!("one path supplies the solid, not {paths:?}") };
+        let (geometry, _) = crate::reshape::leaf_geometry(path).unwrap();
+        assert_eq!(geometry.subpaths.len(), 2);
+        assert_eq!(geometry.subpaths.iter().all(|sp| sp.closed), needs_part);
+        let AppearanceItem::Fill(fill) = &path.appearance.items[0] else { panic!("the fill comes first") };
+        assert_eq!(fill.part.is_some(), needs_part);
+        if needs_part {
+            assert_eq!(parted_fills(path), [square().subpaths]);
+            // The kept subpaths go on the plane with the path, here one that moves it 100 pt.
+            let plane = craft_geom::Homography([[1.0, 0.0, 100.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+            crate::reshape::project_leaves(&mut art, &plane, None);
+            let moved = square().bounds().unwrap() + craft_geom::Vec2::new(100.0, 0.0);
+            let kept: Vec<Rect> = parted_fills(&art).into_iter().map(|subpaths| PathData { subpaths }.bounds().unwrap()).collect();
+            assert!(matches!(kept[..], [b] if (b.x0 - moved.x0).abs() < 1e-6 && (b.x1 - moved.x1).abs() < 1e-6), "{kept:?}, not {moved:?}");
+        } else {
+            assert!(geometry.bounds().unwrap().x0 > 0.0, "the object effect moves the path");
+        }
+    }
+}
+
+/// A group that a Transform effect copies with its shadow has its stroke once on each copy in a solid, and not
+/// on the group around the copies.
+#[test]
+fn the_copies_of_a_group_with_a_shadow_each_keep_its_stroke_in_a_solid() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId};
+
+    let member = Node::path(NodeId(7), square(), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    let mut group = Node::group(NodeId(8), vec![Arc::new(member)]);
+    group.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+    group.appearance.effects = vec![fx("stylize.dropShadow", json!({})), fx("distort.transform", json!({"moveH": 200, "copies": 2}))];
+    let mut art = Node::group(NodeId(9), vec![Arc::new(group)]);
+    crate::group::members_before_plane(None, &mut art, false, true);
+
+    let (mut squares, mut strokes) = (0, 0);
+    art.walk(&mut |c| {
+        squares += usize::from(c.path_data().is_some());
+        strokes += usize::from(c.appearance.has_drawn_stroke());
+    });
+    assert_eq!((squares, strokes), (3, 3));
+    let copies = art.children().unwrap()[0].as_ref();
+    assert!(copies.appearance.stroke().is_none(), "the group around the copies has no stroke");
 }
 
 /// The pieces of a path whose fill holds the subpaths it paints count toward the budget of the art. A
@@ -1529,8 +1595,13 @@ fn an_evaluation_of_whole_effects_reports_one_left_incomplete() {
     let long = PathData::single(SubPath::polyline(&zigzag, false));
     let far = square.transformed(Affine::translate((1e13, 0.0)));
     let endless = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(1e9, 0.0)], false));
+    // Overlapping squares too complex to offset together.
+    let squares = (0..300).map(|i| shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0) + kurbo::Vec2::splat(f64::from(i) * 0.1)));
+    let stacked = PathData::new(squares.flat_map(|p| p.subpaths).collect());
     let (all, few) = (Budget::EFFECTS, Budget { anchors: 10, lines: usize::MAX });
     for (effect, path, budget, whole) in [
+        (fx("path.offsetPath", json!({"offset": 5, "joins": "round"})), &square, all, true),
+        (fx("path.offsetPath", json!({"offset": 5, "joins": "round"})), &stacked, all, false),
         (fx("distort.transform", json!({"copies": 3, "moveH": 20})), &square, all, true),
         (fx("distort.transform", json!({"copies": 3, "moveH": 20})), &square, few, false),
         (fx("distort.transform", json!({"copies": 3, "moveH": 20, "objects": false})), &square, few, true),
@@ -1573,6 +1644,33 @@ fn an_incomplete_effect_fails_only_the_evaluation_it_is_in() {
     assert!(!crate::whole_effects_failed(), "nothing requires whole effects");
     assert_eq!(crate::trial_effects(draw), (square.clone(), false), "nothing requires whole effects");
     assert_eq!(crate::try_whole_effects(|| ()), Ok(()), "nothing is left from the calls before");
+}
+
+/// An evaluation with an incomplete effect runs again as it is drawn, also when only a measurement in
+/// it was incomplete, which is not reported. One whose effects are whole runs once.
+#[test]
+fn incomplete_effects_are_noted_with_what_is_drawn() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let absent = [fx("plugin.test.effects.absent", json!({}))];
+    let offset = [fx("path.offsetPath", json!({"offset": 5}))];
+    // The effect, whether it is only measured, then whether the last run requires whole effects, how
+    // many runs there are, and whether an incomplete effect is reported.
+    for (effect, measured, want) in [(&absent, false, (false, 2, true)), (&absent, true, (false, 2, false)), (&offset, false, (true, 1, false))] {
+        let mut runs = 0;
+        let run = || {
+            runs += 1;
+            let draw = || within(effect, &square, Budget::EFFECTS);
+            if measured {
+                crate::measuring_effects(draw)
+            } else {
+                draw()
+            };
+            crate::requires_whole_effects()
+        };
+        let (strict, incomplete) = crate::noting_incomplete_effects_as_drawn(run);
+        assert_eq!((strict, runs, incomplete), want, "{effect:?}, measured {measured}");
+    }
+    assert!(!crate::requires_whole_effects(), "nothing requires whole effects afterward");
 }
 
 /// An effect that the steps left for 3D geometry refuse is reported as incomplete, whichever of its
@@ -3254,6 +3352,104 @@ fn a_warp_or_twist_can_measure_the_path_with_its_strokes() {
     }
 }
 
+/// A Warp or Twist with `strokeBounds` on a group measures the members without their strokes, also in a
+/// blend step, where the group and its members all have the id 0. A path with the id 0 is still measured
+/// with its strokes, after a Transform effect copied it as well.
+#[test]
+fn a_stroke_measured_effect_on_a_group_with_the_id_0_leaves_its_members_strokes_out() {
+    use vectorcraft_doc::{NodeId, color::Color, color::Paint};
+    let black = || Paint::solid(Color::BLACK);
+    let path = |id: u64, x: f64| {
+        let at = shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0));
+        Node::path(NodeId(id), at, vectorcraft_doc::Appearance::basic(black(), black(), 20.0))
+    };
+    for id in ["warp.arc", "distort.twist"] {
+        let effect = |measured: bool| fx(id, json!({"angle": 40, "bend": 50, "version": 1, "strokeBounds": measured}));
+        let of_group = |ids: [u64; 3], measured: bool| {
+            let members = [path(ids[1], 0.0), path(ids[2], 150.0)].map(std::sync::Arc::new).to_vec();
+            let mut group = Node::group(NodeId(ids[0]), members);
+            group.appearance.effects = vec![effect(measured)];
+            evaluate_container(None, &group).unwrap().geometric_bounds().unwrap()
+        };
+        let plain = of_group([1, 2, 3], false);
+        assert_eq!([of_group([1, 2, 3], true), of_group([0, 0, 0], true)], [plain, plain], "{id}: a group");
+
+        // Divide keeps the ids of the members, and each copying Transform effect after a raster effect
+        // puts the copies of the last one in a group. The group's own stroke is measured in all of them.
+        // Without such copies it is painted after the effect.
+        let copies = || fx("distort.transform", json!({"moveV": 300, "copies": 1}));
+        let shadow = || fx("stylize.dropShadow", json!({}));
+        let own_stroke = || vec![vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(black(), 20.0))];
+        let cases = [
+            ("Divide", vec![], vec![fx("pathfinder.divide", json!({}))], false),
+            ("copies of the members", vec![], vec![shadow(), copies()], false),
+            ("an own stroke", own_stroke(), vec![], false),
+            ("copies of an own stroke", own_stroke(), vec![shadow(), copies(), copies()], true),
+        ];
+        for (what, items, before, strokes_count) in cases {
+            let of = |ids: [u64; 3], measured: bool| {
+                let members = [path(ids[1], 0.0), path(ids[2], 150.0)].map(std::sync::Arc::new).to_vec();
+                let mut group = Node::group(NodeId(ids[0]), members);
+                group.appearance.items.clone_from(&items);
+                group.appearance.effects.clone_from(&before);
+                group.appearance.effects.push(effect(measured));
+                evaluate_container(None, &group).unwrap().geometric_bounds().unwrap()
+            };
+            let with_ids = of([1, 2, 3], true);
+            assert_eq!(of([0, 0, 0], true), with_ids, "{id}: {what}");
+            assert_eq!(of([1, 2, 3], false) != with_ids, strokes_count, "{id}: {what}, without the strokes");
+        }
+
+        let of_path = |own: u64, measured: bool| {
+            let mut n = path(own, 0.0);
+            n.appearance.effects = vec![fx("distort.transform", json!({"moveH": 150, "copies": 1})), effect(measured)];
+            crate::reshape::applied_own_effects(None, &n).unwrap().geometric_bounds().unwrap()
+        };
+        let with_strokes = of_path(2, true);
+        assert_eq!(of_path(0, true), with_strokes, "{id}: a path");
+        assert_ne!(of_path(2, false), with_strokes, "{id}: a path without its strokes");
+    }
+}
+
+/// In the copies of a group with a stroke of its own, a Warp with `strokeBounds` measures that stroke and
+/// not those of a member that effects of its own made a group of: a path, or a group with a stroke of
+/// its own. The same holds when all of them have the id 0.
+#[test]
+fn a_stroke_measured_effect_on_copies_leaves_out_members_with_effects_of_their_own() {
+    use vectorcraft_doc::{AppearanceItem, NodeId, StrokeLayer, color::Color, color::Paint};
+    let stroke = |width: f64| AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), width));
+    let grown = || fx("path.offsetPath", json!({"offset": 5}));
+    let path = |id: u64, width: f64| {
+        let paint = vectorcraft_doc::Appearance { items: vec![stroke(width)], ..Default::default() };
+        let mut path = Node::path(NodeId(id), square(), paint);
+        path.appearance.effects = vec![grown()];
+        path
+    };
+    let nested = |[id, inside]: [u64; 2], width: f64| {
+        let mut group = Node::group(NodeId(id), vec![std::sync::Arc::new(path(inside, width))]);
+        group.appearance.items = vec![stroke(width)];
+        group.appearance.effects = vec![grown()];
+        group
+    };
+    let bent = |id: u64, member: Node, own: f64| {
+        let mut group = Node::group(NodeId(id), vec![std::sync::Arc::new(member)]);
+        group.appearance.items = vec![stroke(own)];
+        group.appearance.effects = vec![
+            fx("stylize.dropShadow", json!({})),
+            fx("distort.transform", json!({"moveV": 300, "copies": 1})),
+            fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": true})),
+        ];
+        evaluate_container(None, &group).unwrap().geometric_bounds().unwrap()
+    };
+
+    let thin = bent(1, path(2, 1.0), 2.0);
+    assert_eq!([bent(1, path(2, 40.0), 2.0), bent(0, path(0, 40.0), 2.0)], [thin, thin], "a path");
+    assert_ne!(bent(0, path(0, 40.0), 20.0), thin, "the group's own stroke");
+
+    let thin = bent(1, nested([2, 3], 1.0), 2.0);
+    assert_eq!([bent(1, nested([2, 3], 40.0), 2.0), bent(0, nested([0, 0], 40.0), 2.0)], [thin, thin], "a group");
+}
+
 #[test]
 fn a_stroke_measured_warp_bends_a_linked_opacity_mask_with_its_path() {
     use vectorcraft_doc::{
@@ -3838,6 +4034,23 @@ fn linked_mask_with_clip(clip: Node) -> Node {
     let mut masked = Node::path(NodeId(201), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art());
     masked.extras_mut().mask = Some(Box::new(OpacityMask::new(clipfx::clip_group(100, clip), true)));
     Node::group(NodeId(202), vec![Arc::new(masked)])
+}
+
+#[test]
+fn a_projection_carries_a_gradient_placed_past_its_horizon_with_its_path() {
+    use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+    // The horizon is at x = 100, and the map is (x, y) / (1 - x / 100).
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.0, 1.0]]);
+    let mut paint = GradientPaint::new(Gradient::new(GradientKind::Radial, vec![]));
+    paint.geom = Some(GradientGeom { start: Point::new(150.0, 10.0), end: Point::new(160.0, 10.0), aspect: 1.0, focal: None });
+    let look = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+    let mut n = Node::path(vectorcraft_doc::NodeId(1), shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 20.0)), look);
+    project_leaves(&mut n, &h, None);
+    let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("a gradient") };
+    // At the center (50, 10) the map gives (100, 20), and x grows by 4 and y by 0.4 for each point to
+    // the right.
+    let start = g.geom.expect("placed").start;
+    assert!(start.distance(Point::new(500.0, 60.0)) < 1e-9, "{start:?}");
 }
 
 fn assert_projected_mask_clip_region(plain: Node, effected: Node) {

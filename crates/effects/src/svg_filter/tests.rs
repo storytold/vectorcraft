@@ -62,11 +62,12 @@ fn a_filter_blurs_when_a_blur_reaches_its_result() {
         (r#"<feGaussianBlur stdDeviation="4" result="b"/><feFlood/><feComposite in2="b" operator="in"/>"#, true),
         (r#"<feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="b"/></feMerge>"#, true),
         (r#"<feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="SourceGraphic"/></feMerge>"#, false),
-        // usvg stops at an element whose subregion has no size, so the one before it gives the result.
-        (r#"<feFlood/><feOffset width="0"/><feGaussianBlur stdDeviation="4"/>"#, false),
-        (r#"<feFlood/><feMergeNode height="0%"/><feGaussianBlur stdDeviation="4"/>"#, false),
+        // A primitive whose subregion has no size is clear, and the ones after it still run.
+        (r#"<feFlood/><feOffset width="0"/><feGaussianBlur stdDeviation="4"/>"#, true),
+        (r#"<feFlood/><feMergeNode height="0%"/><feGaussianBlur stdDeviation="4"/>"#, true),
         (r#"<feFlood/><feGaussianBlur x="1" width="-2" stdDeviation="4"/>"#, false),
-        (r#"<feGaussianBlur stdDeviation="4"/><feFlood width="0"/>"#, true),
+        (r#"<feGaussianBlur stdDeviation="4"/><feOffset width="0"/><feOffset/>"#, false),
+        (r#"<feGaussianBlur stdDeviation="4"/><feFlood width="0"/>"#, false),
         (r#"<feFlood/><feOffset width="50%"/><feGaussianBlur stdDeviation="4"/>"#, true),
         (r#"<feFlood/><feOffset x="1000" width="0.001%"/><feGaussianBlur stdDeviation="4"/>"#, true),
     ] {
@@ -465,17 +466,19 @@ fn a_coarse_filter_is_cut_at_its_last_primitives_subregion() {
     assert_eq!(run(r#"x="0" width="2""#, r#"x="3" width="2""#, json!(null)), [0; 4]);
 }
 
-/// usvg stops at a primitive whose subregion has no size, so the result is the one before it: the
-/// subregion of the last primitive doesn't cut it.
+/// The subregion of the last primitive cuts the result, whatever the ones before it have; one that
+/// can't be read here or has no size cuts nothing.
 #[test]
-fn a_last_primitive_that_is_not_read_cuts_nothing() {
+fn only_the_last_primitives_subregion_cuts_the_result() {
     let cut = |primitives: &str| filter(json!({ "xml": format!(r#"<filter id="F">{primitives}</filter>"#) })).cut;
     let own = r#"<feFlood x="1" width="2"/>"#;
     assert_eq!(cut(&format!("<feFlood/>{own}")), [Some((1.0, 3.0)), None]);
-    assert_eq!(cut(&format!(r#"<feFlood/><feFlood x="1" width="0"/>{own}"#)), [None; 2]);
+    assert_eq!(cut(&format!(r#"<feFlood/><feFlood x="1" width="0"/>{own}"#)), [Some((1.0, 3.0)), None]);
+    assert_eq!(cut(&format!(r#"<feFlood x="1" width="50%"/>{own}"#)), [Some((1.0, 3.0)), None]);
+    assert_eq!(cut(r#"<feFlood/><feFlood x="1" width="0" y="1" height="2"/>"#), [None; 2]);
+    assert_eq!(cut(r#"<feFlood/><feFlood x="1" width="50%" y="1" height="2"/>"#), [None; 2]);
     assert_eq!(cut(r#"<feOffset x="1" width="2"/>"#), [None; 2], "resvg doesn't cut an offset");
     assert_eq!(cut(&format!(r#"{own}<feMergeNode x="4" width="2"/>"#)), [Some((1.0, 3.0)), None], "usvg skips what is no primitive");
-    assert_eq!(cut(&format!(r#"<feFlood/><feMergeNode x="1" width="0"/>{own}"#)), [None; 2], "but stops at one without a size");
 }
 
 /// The primitives whose subregion an `feTile` repeats: by the name of a result, its own or the one
@@ -493,6 +496,42 @@ fn a_tile_repeats_the_subregion_of_its_input() {
     assert_eq!(of(r#"<feFlood/><feFlood/><feTile in="unknown"/>"#), [false, true, false], "read as the one before it");
     assert_eq!(of("<feFlood/><feOffset/><feTile/>"), [true, true, false]);
     assert_eq!(of(r#"<feFlood/><feTile in="SourceGraphic"/>"#), [false, false]);
+}
+
+/// A primitive without sides of its own along an axis has the union of its inputs' there, and the
+/// filter's region when it reads the source or nothing.
+#[test]
+fn a_subregion_that_is_not_set_comes_from_the_results_read() {
+    let last = |primitives: &str| {
+        let xml = format!(
+            r#"<filter id="F"><feFlood x="1" width="2" y="0" height="4" result="a"/><feFlood x="5" width="1" result="b"/>{primitives}</filter>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let primitives = primitives_of(doc.root_element());
+        [("x", "width"), ("y", "height")].map(|(from, size)| *subregions(&primitives, from, size).last().unwrap())
+    };
+    let nodes = |inputs: &[&str]| inputs.iter().map(|i| format!(r#"<feMergeNode in="{i}"/>"#)).collect::<String>();
+    assert_eq!(last(&format!("<feMerge>{}</feMerge>", nodes(&["a", "b"]))), [Some((1.0, 6.0)), None]);
+    assert_eq!(last(&format!(r#"<feMerge y="1" height="2">{}</feMerge>"#, nodes(&["a", "b"]))), [Some((1.0, 6.0)), Some((1.0, 3.0))]);
+    assert_eq!(last(&format!("<feMerge>{}</feMerge><feGaussianBlur/>", nodes(&["a"]))), [Some((1.0, 3.0)), Some((0.0, 4.0))]);
+    assert_eq!(last(&format!("<feMerge>{}</feMerge>", nodes(&["a", "SourceGraphic"]))), [None; 2]);
+    assert_eq!(last(r#"<feTile in="a"/>"#), [None; 2]);
+    assert_eq!(last("<feFlood/>"), [None; 2]);
+    assert_eq!(last(r#"<feOffset in="a" x="1"/>"#), [None, Some((0.0, 4.0))], "one side alone isn't read here");
+}
+
+/// A tile made of two floods has the size of both together, in whole coarse pixels: 2.58 units, three
+/// of them, though the floods alone go to one and two.
+#[test]
+fn a_coarse_tile_of_several_results_repeats_at_their_size_together() {
+    let w = 128;
+    let xml = r##"<filter id="T" filterUnits="userSpaceOnUse" x="0" y="0" width="32" height="32"><feFlood flood-color="#ff0000" x="0.4" y="0" width="1" height="32" result="a"/><feFlood flood-color="#0000ff" x="1.49" y="0" width="1.49" height="32" result="b"/><feMerge><feMergeNode in="a"/><feMergeNode in="b"/></feMerge><feTile/></filter>"##;
+    let mut data = image(w, w, |_, _| [0, 255, 0, 255]);
+    filter(json!({ "xml": xml })).apply(&mut data, w, w, &space(w, w, 0.25, 1.0));
+    for period in [0, 1, 4, 9] {
+        let [first, second] = [2, 8].map(|x| at(&data, w, x + 12 * period, 64));
+        assert!(first[0] > first[2] && second[2] > second[0], "period {period}: {first:?}, {second:?}");
+    }
 }
 
 /// On coarser pixels, the subregion of a primitive before the last one is drawn within half of one
@@ -530,23 +569,24 @@ fn a_coarse_primitive_as_large_as_the_result_fills_it() {
     }
 }
 
-/// When a primitive has a length in percent, which is not read here, the result is not cut to the
-/// last primitive's subregion at the view's pixels. In a turned view that subregion then stays as
-/// it is: 4 units wide, not grown by the coarse pixels that such a cut would take off again.
+/// When the last primitive has a length in em, which is not read here, the result is not cut to its
+/// subregion at the view's pixels. In a turned view that subregion then stays as it is: 4 units
+/// wide, not grown by the coarse pixels that such a cut would take off again.
 #[test]
 fn a_coarse_subregion_that_does_not_cut_the_result_is_not_grown() {
     let w = 56;
     let turned = Affine::rotate(1f64.to_radians()) * Affine::scale(0.25) * Affine::translate((-28.0, -28.0));
     let run = |width: &str| {
         let xml = format!(
-            r##"<filter id="F" filterUnits="userSpaceOnUse" x="-6" y="-6" width="12" height="12"><feFlood flood-color="#ff0000" x="-6" y="-6" width="{width}" height="12" result="f"/><feMerge x="-2" y="-2" width="4" height="4"><feMergeNode in="f"/></feMerge></filter>"##
+            r##"<filter id="F" filterUnits="userSpaceOnUse" x="-6" y="-6" width="12" height="12"><feFlood flood-color="#ff0000" x="-6" y="-6" width="12" height="12" result="f"/><feMerge x="-2" y="-2" width="{width}" height="4"><feMergeNode in="f"/></feMerge></filter>"##
         );
         let mut data = image(w, w, |_, _| [0, 0, 255, 255]);
         filter(json!({ "xml": xml })).apply(&mut data, w, w, &PixelSpace { to_doc: turned, ..space(w, w, 0.25, 1.0) });
         middle(&data, w).1
     };
     // 16 view pixels a side. The upright box around it takes at most a coarse pixel more, 20.
-    let (cut, uncut) = (run("12"), run("100%"));
+    // An em is 12 units here.
+    let (cut, uncut) = (run("4"), run("0.33333333em"));
     assert!((cut / 256.0 - 1.0).abs() < 0.03, "cut at the view's pixels: {cut}");
     assert!((256.0 * 0.9..=400.0 * 1.05).contains(&uncut), "cut at the coarse pixels: {uncut}");
 }
@@ -957,8 +997,9 @@ fn a_narrow_region_at_the_coarse_canvas_edge_keeps_the_source_column() {
 
 #[test]
 fn a_coarse_filter_with_a_failed_underlay_stays_clear() {
-    // The flood's subregion is outside the working raster, so resvg fails when feTile copies it.
-    let xml = r#"<filter id="E" x="0" y="0" width="1" height="1"><feFlood x="20" y="0" width="1" height="1" result="n"/><feTile in="n" result="t"/><feMerge><feMergeNode in="t"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#;
+    // The flood's subregion is in the filter's region but outside the working raster, so resvg fails
+    // when feTile copies it.
+    let xml = r#"<filter id="E" x="0" y="0" width="8" height="1"><feFlood x="20" y="0" width="1" height="1" result="n"/><feTile in="n" result="t"/><feMerge><feMergeNode in="t"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#;
     let mut f = filter(json!({ "xml": xml }));
     let w = 16;
     assert!(f.under.is_some());
@@ -966,6 +1007,49 @@ fn a_coarse_filter_with_a_failed_underlay_stays_clear() {
     f.under = None;
     assert_eq!(data, coarse_stripe_raster(&f, w));
     assert_eq!(data, vec![0; w * w * 4], "the filter error clears the output");
+}
+
+/// The rest of a filter that the object is drawn over keeps its last primitive's subregion, the
+/// filter's region: it is not cut to those of the results it still reads. A primitive without a
+/// size before it is clear and leaves the object drawn over the rest too.
+#[test]
+fn the_rest_under_the_object_is_not_cut_to_its_inputs() {
+    let w = 32;
+    let space = space(w, w, 0.25, 1.0);
+    let run = |units: &str, flood: &str, last: &str| {
+        let xml = format!(
+            r##"<filter id="F" x="0" y="0" width="1" height="1" {units}><feFlood flood-color="#ff0000" {flood} result="f"/><feOffset dx="{}" result="moved"/><feOffset width="0" result="none"/>{last}</filter>"##,
+            if units.is_empty() { "4" } else { "0.5" }
+        );
+        let f = filter(json!({ "xml": xml }));
+        assert!(f.under.is_some(), "{xml}");
+        let mut data = image(w, w, |x, _| if (x < 4 && x % 2 == 0) || x == w - 1 { [0, 0, 255, 255] } else { [0; 4] });
+        f.apply(&mut data, w, w, &space);
+        data
+    };
+    let boxed = r#"primitiveUnits="objectBoundingBox""#;
+    for last in
+        [r#"<feMerge><feMergeNode in="moved"/><feMergeNode in="SourceGraphic"/></feMerge>"#, r#"<feComposite in="SourceGraphic" in2="moved"/>"#]
+    {
+        for (units, flood) in [("", r#"x="0" y="0" width="2" height="8""#), (boxed, r#"x="0" y="0" width="0.25" height="1""#)] {
+            let data = run(units, flood, last);
+            assert_eq!(at(&data, w, 0, 8), [0, 0, 255, 255], "{units} {last}: the object at the view's pixels");
+            assert_eq!(at(&data, w, 1, 8), [0; 4], "{units} {last}: nothing between its columns");
+            assert_eq!(at(&data, w, 20, 8), [255, 0, 0, 255], "{units} {last}: the flood where the offset moves it");
+            assert_eq!(at(&data, w, 28, 8), [0; 4], "{units} {last}: past the flood");
+        }
+    }
+}
+
+/// An absolute length in a region in units of the object's box is that many boxes (`11px` is 11 boxes): the
+/// rest under the object is drawn over that region.
+#[test]
+fn the_rest_under_the_object_fills_the_region_as_it_is_read() {
+    let w = 16;
+    let xml = r##"<filter id="F" x="-10" y="0" width="11px" height="1"><feFlood flood-color="#ff0000" x="-2" y="0" width="20" height="8" result="f"/><feMerge><feMergeNode in="f"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"##;
+    let data = coarse_stripe_raster(&filter(json!({ "xml": xml })), w);
+    assert_eq!(at(&data, w, 4, 8), [0, 0, 255, 255], "the object");
+    assert_eq!(at(&data, w, 5, 8), [255, 0, 0, 255], "the flood between its columns");
 }
 
 #[test]
@@ -979,8 +1063,6 @@ fn a_filter_with_the_object_under_its_result_runs_coarse_as_a_whole() {
         r#"<filter id="Sub" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feMerge x="0" y="0" width="4" height="4"><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#,
         // A composite other than over.
         r#"<filter id="Xor" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feComposite in="SourceGraphic" in2="b" operator="xor"/></filter>"#,
-        // usvg stops at a primitive with an empty subregion, so the merge is never drawn.
-        r#"<filter id="Cut" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feOffset width="0"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#,
         // A blend other than normal.
         r#"<filter id="Mul" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feBlend in="SourceGraphic" in2="b" mode="multiply"/></filter>"#,
     ] {
@@ -1067,7 +1149,7 @@ fn input_only_primitives_keep_clear_input_clear() {
         r#"<feDropShadow flood-color="red"/>"#,
         r#"<feBlend in="SourceGraphic" in2="SourceGraphic" mode="multiply"/>"#,
         r#"<feDisplacementMap in="SourceGraphic" in2="SourceGraphic" scale="2"/>"#,
-        r#"<feOffset dx="1"/><feOffset width="0"/><feFlood/>"#,
+        r#"<feOffset dx="1"/><feFlood width="0"/>"#,
     ] {
         let f = filter(json!({"xml": format!(r#"<filter id="f">{primitives}</filter>"#)}));
         assert!(f.needs_input(), "{primitives}");
@@ -1075,8 +1157,13 @@ fn input_only_primitives_keep_clear_input_clear() {
         f.apply(&mut pixels, w, w, &space(w, w, 1.0, 1.0));
         assert_eq!(pixels, vec![0; w * w * 4], "{primitives}");
     }
-    let flood = filter(json!({"xml": r#"<filter id="f"><feFlood/></filter>"#}));
-    assert!(!flood.needs_input());
+    for primitives in ["<feFlood/>", r#"<feOffset dx="1"/><feOffset width="0"/><feFlood/>"#] {
+        let flood = filter(json!({"xml": format!(r#"<filter id="f">{primitives}</filter>"#)}));
+        assert!(!flood.needs_input(), "{primitives}");
+        let mut pixels = image(w, w, |x, _| if x < 2 { [0, 0, 255, 255] } else { [0; 4] });
+        flood.apply(&mut pixels, w, w, &space(w, w, 1.0, 1.0));
+        assert_eq!(at(&pixels, w, 0, 4), [0, 0, 0, 255], "{primitives}");
+    }
     let blended = filter(json!({"xml": r#"<filter id="f"><feFlood/><feBlend in2="SourceGraphic"/></filter>"#}));
     assert!(!blended.needs_input());
 }
@@ -1120,9 +1207,14 @@ fn outset_is_how_far_the_region_reaches() {
     assert!((filter(json!({ "xml": font })).outset(b) - 10.0).abs() < 1e-9, "relative to the font");
     let default = r#"<filter id="d" filterUnits="userSpaceOnUse"><feOffset/></filter>"#;
     assert!((filter(json!({ "xml": default })).outset(b) - 10.0).abs() < 1e-9);
-    // In the bounding box, a length with a unit is invalid: the default.
+    // In the bounding box, a length with a unit is as many boxes as it has user units. An em is 12 of them and
+    // an ex is 6. What isn't a length takes the default.
     let unit = r#"<filter id="u" x="-5mm"><feOffset/></filter>"#;
-    assert!((filter(json!({ "xml": unit })).outset(b) - 10.0).abs() < 1e-9);
+    assert!((filter(json!({ "xml": unit })).outset(b) - 100.0 * 5.0 * 96.0 / 25.4).abs() < 1e-6);
+    for (x, reach) in [("-5em", 6000.0), ("-5ex", 3000.0), ("-5 mm", 10.0), ("-5q", 10.0)] {
+        let xml = format!(r#"<filter id="e" x="{x}"><feOffset/></filter>"#);
+        assert!((filter(json!({ "xml": xml })).outset(b) - reach).abs() < 1e-6, "{x}");
+    }
 }
 
 #[test]
@@ -1147,12 +1239,49 @@ fn a_filter_keeps_the_prefixes_an_ancestor_declares() {
 }
 
 #[test]
-fn primitive_forms_tell_filters_with_the_same_primitives_apart() {
-    let a = primitive_forms(r#"<filter id="a"><feOffset dx="1"/></filter>"#).unwrap();
-    let b = primitive_forms(r#"<filter id="b"><feOffset dx="2"/></filter>"#).unwrap();
-    assert_eq!(a.len(), 1);
+fn filter_forms_tell_filters_with_the_same_primitives_apart() {
+    let a = filter_form(r#"<filter id="a"><feOffset dx="1"/></filter>"#).unwrap();
+    let b = filter_form(r#"<filter id="b"><feOffset dx="2"/></filter>"#).unwrap();
+    assert_eq!(a.primitives.len(), 1);
     assert_ne!(a, b);
-    assert_eq!(primitive_forms(r#"<filter id="c"><feOffset dx="1"/></filter>"#), Some(a), "the id doesn't count");
+    assert_eq!(filter_form(r#"<filter id="c"><feOffset dx="1"/></filter>"#), Some(a), "the id doesn't count");
+}
+
+/// A filter whose lengths are fractions of the object's box is found on an object of any size.
+#[test]
+fn a_filter_form_in_box_units_is_compared_on_the_object() {
+    let form = |xml: &str| filter_form(xml).unwrap();
+    let quarter = form(r#"<filter id="a" primitiveUnits="objectBoundingBox"><feOffset dx="0.25" dy="0.1"/></filter>"#);
+    let whole = form(r#"<filter id="b" primitiveUnits="objectBoundingBox"><feOffset dx="1" dy="0.1"/></filter>"#);
+    // On a box of 40 by 20 the first moves the art by 10, 2, and on one of 10 by 20 the second does.
+    let drawn = form(r#"<filter id="c"><feOffset dx="10" dy="2"/></filter>"#);
+    for (size, expected) in [((40.0, 20.0), [true, false]), ((10.0, 20.0), [false, true])] {
+        assert_eq!([&quarter, &whole].map(|written| drawn.has_primitives_of(written, Some(size))), expected, "{size:?}");
+    }
+    // The region of a filter in user units on an object of 40 by 20 at 100, 50.
+    let there = form(r#"<filter id="d" filterUnits="userSpaceOnUse" x="96" y="48" width="48" height="24"><feOffset x="110" width="20"/></filter>"#);
+    let object = Some(Rect::new(100.0, 50.0, 140.0, 70.0));
+    let wide = form(r#"<filter id="e" x="-0.5" width="2"><feOffset/></filter>"#);
+    assert_eq!([&quarter, &wide].map(|written| there.has_region_of(written, object)), [true, false]);
+    // Its primitive is cut to the middle half of the object, and along y to the region.
+    let half = form(r#"<filter id="f" primitiveUnits="objectBoundingBox"><feOffset x="0.25" width="0.5"/></filter>"#);
+    assert_eq!([&half, &quarter].map(|written| there.has_subregions_of(written, object)), [true, false]);
+    // How far down the page the object is does not change how closely the sides along x are compared.
+    let on_page = |width: &str| form(&format!(r#"<filter id="g"><feOffset x="1" y="10000000" width="{width}" height="100"/></filter>"#));
+    let ten = on_page("10");
+    assert_eq!([on_page("10"), on_page("20")].map(|written| ten.has_subregions_of(&written, None)), [true, false]);
+}
+
+/// The color space of each primitive counts, set on it or on the filter.
+#[test]
+fn a_filter_form_has_the_color_spaces_of_its_primitives() {
+    let form = |on_filter: &str, on_last: &str| {
+        filter_form(&format!(r#"<filter id="a" {on_filter}><feOffset/><feGaussianBlur stdDeviation="1" {on_last}/></filter>"#)).unwrap()
+    };
+    let (srgb, linear) = (r#"color-interpolation-filters="sRGB""#, r#"color-interpolation-filters="linearRGB""#);
+    let last_in_srgb = form("", srgb);
+    let others = [form(linear, srgb), form("", ""), form(srgb, "")];
+    assert_eq!(others.map(|written| last_in_srgb.has_color_spaces_of(&written)), [true, false, false]);
 }
 
 #[test]
@@ -1265,6 +1394,39 @@ fn a_filters_images_share_the_pixel_cap() {
     let err = check(&format!("<filter id=\"a\">{half}{half}{}</filter>", img(1, 1))).unwrap_err();
     assert!(err.contains("pixels in all"), "{err}");
     assert!(check(&format!("<filter id=\"a\">{half}{half}</filter>")).is_ok(), "two halves fill the cap exactly");
+}
+
+/// The data URLs of a filter's images have a limit of their own, beside that for the rest of its text. SVG
+/// output writes a filter with long images in a form that import reads back.
+#[test]
+fn a_filters_images_have_their_own_size_limit() {
+    // A PNG file whose data URL is `length` bytes long: what follows its last chunk isn't read.
+    let url = |length: usize| {
+        let mut png = png_claiming(2, 2);
+        let head = "data:image/png;base64,";
+        png.resize((length - head.len()) / 4 * 3, 0);
+        format!("{head}{}", base64(&png))
+    };
+    let filter_of = |urls: &[&str], text: usize| {
+        let images: String = urls.iter().map(|url| format!(r#"<feImage href="{url}"/>"#)).collect();
+        let empty = r#"<filter id="a"><feOffset result=""/></filter>"#.len() + images.len() - urls.iter().map(|url| url.len()).sum::<usize>();
+        format!(r#"<filter id="a">{images}<feOffset result="{}"/></filter>"#, "r".repeat(text - empty))
+    };
+    let (half, small) = (url(SvgFilter::MAX_PICTURES / 2), url(SvgFilter::MAX_XML));
+    for (urls, text, fits) in [
+        (vec![half.as_str(), &half], 200, true),
+        (vec![half.as_str(), &half], SvgFilter::MAX_XML, true),
+        (vec![half.as_str(), &half], SvgFilter::MAX_XML + 1, false),
+        (vec![half.as_str(), &half, &small], 200, false),
+    ] {
+        let xml = filter_of(&urls, text);
+        assert_eq!(check(&xml).is_ok(), fits, "{} images, {text}: {:?}", urls.len(), check(&xml));
+        assert_eq!(xml.len() - SvgFilter::pictures(&xml), text);
+    }
+    let f = filter(json!({ "xml": filter_of(&[&half, &half], 200) }));
+    let written = f.written_xml(Rect::new(0.0, 0.0, 10.0, 10.0)).unwrap();
+    assert_eq!(written.matches(&half).count(), 2);
+    assert_eq!(check(&written), Ok("a".into()));
 }
 
 /// The image limit is for a filter's own images: the object it runs on is its source graphic
@@ -1613,10 +1775,17 @@ fn a_drop_shadow_is_written_as_svg_1_1_primitives() {
     // What SVG 1.1 can't hold leaves the filter to be written as other pixel effects are.
     for xml in [
         r#"<filter id="s"><feDropShadow flood-color="currentColor"/></filter>"#,
-        r#"<filter id="s" primitiveUnits="objectBoundingBox"><feDropShadow/></filter>"#,
+        // The shadow of a result with a subregion of its own, also through others.
+        r#"<filter id="s"><feFlood x="1" y="1" width="5" height="5"/><feDropShadow/></filter>"#,
+        r#"<filter id="s"><feFlood width="5" result="a"/><feOffset dx="1"/><feMerge><feMergeNode/><feMergeNode in="a"/></feMerge><feDropShadow/></filter>"#,
     ] {
         let f = filter(json!({ "xml": xml }));
         assert!(!f.writes_as_svg11() && f.written_xml(Rect::new(0.0, 0.0, 10.0, 10.0)).is_none(), "{xml}");
+    }
+    // One that also reads the source, or an `feTile`, has the filter's region again.
+    for between in [r#"<feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>"#, "<feTile/>"] {
+        let xml = format!(r#"<filter id="s"><feFlood x="1" y="1" width="5" height="5"/>{between}<feDropShadow/></filter>"#);
+        assert!(written(&xml).is_some(), "{xml}");
     }
     // An offset that isn't a number is the shadow's default, which an `feOffset` doesn't share.
     let out = written(r#"<filter id="s"><feDropShadow dx="bad" dy="-3"/></filter>"#).unwrap();
@@ -1624,6 +1793,139 @@ fn a_drop_shadow_is_written_as_svg_1_1_primitives() {
     // Expanded shadows past the primitive cap.
     let many = format!(r#"<filter id="s">{}</filter>"#, "<feDropShadow/>".repeat(13));
     assert!(!filter(json!({ "xml": many })).writes_as_svg11());
+}
+
+/// A filter with a shadow in units of the object's box is written in user units for the box it is drawn on,
+/// which holds the strokes that the box of an SVG viewer leaves out. Import reads what is written.
+#[test]
+fn a_shadow_in_box_units_is_written_in_user_units() {
+    let xml = r#"<filter id="s" width="150%" primitiveUnits="objectBoundingBox"><feMorphology operator="dilate"/><feMorphology radius="0.5 0"/><feDisplacementMap in2="SourceAlpha" scale="0.5"/><feOffset x="0.5" y="25%" width="0.5" height="50%"/><feDropShadow in="SourceGraphic" dx="0.25" dy="0.5" stdDeviation="0.125"/></filter>"#;
+    let f = filter(json!({ "xml": xml }));
+    assert!(f.measured() && f.writes_as_svg11());
+    let out = f.written_xml(Rect::new(100.0, 50.0, 140.0, 58.0)).unwrap();
+    let doc = roxmltree::Document::parse(&out).unwrap();
+    let root = doc.root_element();
+    let sides = |n: roxmltree::Node| ["x", "y", "width", "height"].map(|k| n.attribute(k).unwrap().parse::<f64>().unwrap());
+    assert_eq!([root.attribute("filterUnits"), root.attribute("primitiveUnits")], [Some("userSpaceOnUse"); 2]);
+    let region = sides(root);
+    let off = region.iter().zip([96.0, 49.2, 60.0, 9.6]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(off < 1e-9, "{region:?}");
+    let all = |name: &str, k: &str| -> Vec<String> {
+        root.children().filter(|n| n.tag_name().name() == name).filter_map(|n| n.attribute(k).map(str::to_string)).collect()
+    };
+    assert_eq!(all("feMorphology", "radius"), ["40 8", "20 8"]);
+    assert_eq!(all("feDisplacementMap", "scale"), ["12"]);
+    assert_eq!(sides(root.children().find(|n| n.has_attribute("width")).unwrap()), [120.0, 52.0, 20.0, 4.0]);
+    assert_eq!([all("feOffset", "dx"), all("feOffset", "dy"), all("feGaussianBlur", "stdDeviation")], [["10"], ["4"], ["5 1"]]);
+    assert_eq!(check(&out), Ok("s".into()));
+    // Lengths past what import reads stay in units of the box.
+    let tall = Rect::new(0.0, 0.0, 40.0, 8000.0);
+    let far = f.written_xml(tall).unwrap();
+    assert!(far.contains(r#"primitiveUnits="objectBoundingBox""#), "{far}");
+    // An SVG viewer measures another box when the object has strokes, or none at all for a level line.
+    for viewer_box in [Some(tall.inset(-5.0)), None] {
+        let far = f.written_xml_on(tall, viewer_box).unwrap();
+        assert!(far.contains(r#"primitiveUnits="userSpaceOnUse""#) && far.contains(r#"stdDeviation="5 1000""#), "{far}");
+    }
+}
+
+/// A side of a shadow's subregion with a unit counts as that many boxes when a viewer measures another box. An
+/// em is the 12 units that the filter is drawn with.
+#[test]
+fn a_boxed_shadow_keeps_a_subregion_with_units() {
+    let xml = r#"<filter id="s" primitiveUnits="objectBoundingBox"><feDropShadow x="0.5px" y="25%" width="2px" height="1em" dx="0.25" dy="1" stdDeviation="0.01"/></filter>"#;
+    let f = filter(json!({ "xml": xml }));
+    let out = f.written_xml_on(Rect::new(100.0, 50.0, 140.0, 58.0), None).unwrap();
+    let doc = roxmltree::Document::parse(&out).unwrap();
+    let root = doc.root_element();
+    assert_eq!(root.attribute("primitiveUnits"), Some("userSpaceOnUse"));
+    let sized: Vec<_> = root.children().filter(|n| n.has_attribute("width")).collect();
+    let [shadow] = sized.as_slice() else { panic!("{out}") };
+    assert_eq!(["x", "y", "width", "height"].map(|k| shadow.attribute(k).unwrap()), ["120", "52", "80", "96"]);
+    // A box whose region is past the largest number has no lengths in user units.
+    let huge = Rect::new(0.0, 0.0, f64::MAX, 8.0);
+    assert_eq!(f.written_xml_on(huge, None), None);
+    assert!(f.written_xml(huge).is_some_and(|out| out.contains(r#"primitiveUnits="objectBoundingBox""#)));
+}
+
+/// The region that usvg reads for filter `xml` on an object whose box is `b`, and the subregions of its primitives.
+fn read_regions(xml: &str, b: Rect) -> (usvg::NonZeroRect, Vec<usvg::NonZeroRect>) {
+    let id = check(xml).unwrap();
+    let svg = format!(
+        r#"<svg xmlns="{SVG_NS}" width="100" height="100"><defs>{xml}</defs><rect x="{}" y="{}" width="{}" height="{}" filter="url(#{id})"/></svg>"#,
+        b.x0,
+        b.y0,
+        b.width(),
+        b.height()
+    );
+    let tree = usvg::Tree::from_str(&svg, &options()).unwrap();
+    let read = first_filter(tree.root()).unwrap();
+    (read.rect(), read.primitives().iter().map(usvg::filter::Primitive::rect).collect())
+}
+
+/// A length with a unit in the region of a filter in units of the object's box counts as that many boxes, also
+/// one relative to the font. The written region is the one that the filter has when it is read.
+#[test]
+fn a_boxed_shadow_keeps_a_region_with_units() {
+    let b = Rect::new(100.0, 0.0, 140.0, 20.0);
+    for (x, width, sides) in [("-0.5px", "2px", ["80", "0", "80", "20"]), ("-1em", "3ex", ["-380", "0", "720", "20"])] {
+        let xml = format!(r#"<filter id="s" x="{x}" y="0" width="{width}" height="1" primitiveUnits="objectBoundingBox"><feDropShadow/></filter>"#);
+        let out = filter(json!({ "xml": xml })).written_xml(b).unwrap();
+        let doc = roxmltree::Document::parse(&out).unwrap();
+        assert_eq!(["x", "y", "width", "height"].map(|k| doc.root_element().attribute(k).unwrap()), sides);
+        assert_eq!(read_regions(&out, b).0, read_regions(&xml, b).0, "{x}");
+    }
+}
+
+/// A shadow whose lengths stay in units of the box has a flood that fills the filter's region, for viewers that
+/// otherwise cut the flood to the object's box. The sides that a flood sets are kept.
+#[test]
+fn a_shadow_left_in_box_units_floods_the_whole_region() {
+    let b = Rect::new(0.0, 0.0, 40.0, 8000.0);
+    let regions = [
+        (r#"x="-1em" y="0" width="3em" height="150%""#, [-12.0, 0.0, 36.0, 1.5]),
+        (r#"filterUnits="userSpaceOnUse" x="-20" y="-800" width="80" height="12000""#, [-0.5, -0.1, 2.0, 1.5]),
+        ("", [-0.1, -0.1, 1.2, 1.2]),
+    ];
+    for (region, [x, y, w, h]) in regions {
+        let xml = format!(
+            r#"<filter id="s" {region} primitiveUnits="objectBoundingBox"><feFlood x="25%"/><feDropShadow in="SourceGraphic" stdDeviation="0.125"/></filter>"#
+        );
+        let out = filter(json!({ "xml": xml })).written_xml(b).unwrap();
+        let doc = roxmltree::Document::parse(&out).unwrap();
+        let root = doc.root_element();
+        assert_eq!(root.attribute("primitiveUnits"), Some("objectBoundingBox"), "{out}");
+        let floods: Vec<_> = root.children().filter(|n| n.tag_name().name() == "feFlood").collect();
+        let [own, shadow] = floods.as_slice() else { panic!("{out}") };
+        let sides = |n: &roxmltree::Node| ["x", "y", "width", "height"].map(|k| n.attribute(k).unwrap_or_default().to_string());
+        assert_eq!(sides(shadow), [x, y, w, h].map(|v| v.to_string()));
+        assert_eq!(sides(own), ["25%".to_string(), y.to_string(), w.to_string(), h.to_string()]);
+        // Every primitive of the shadow has the filter's region, which is also the one it is drawn with.
+        let (filled, subregions) = read_regions(&out, b);
+        assert_eq!(filled, read_regions(&xml, b).0);
+        let near = |r: &usvg::NonZeroRect| {
+            let sides = [(r.x(), filled.x()), (r.y(), filled.y()), (r.width(), filled.width()), (r.height(), filled.height())];
+            sides.iter().all(|(a, b)| (a - b).abs() < 0.01)
+        };
+        assert!(subregions.len() == 6 && subregions.iter().skip(1).all(near), "{filled:?}: {subregions:?}");
+    }
+}
+
+/// A shadow in units of the box is written without the sides of its flood when they would make the filter too
+/// long for import.
+#[test]
+fn a_shadow_at_the_size_limit_is_written_without_flood_sides() {
+    let xml = |name: &str| {
+        format!(
+            r#"<filter id="s" primitiveUnits="objectBoundingBox"><feOffset result="{name}"/><feDropShadow in="SourceGraphic" stdDeviation="0.125"/></filter>"#
+        )
+    };
+    let room = MAX_WRITTEN_XML - svg11(&xml("a")).unwrap().len();
+    let b = Rect::new(0.0, 0.0, 40.0, 8000.0);
+    let written = |name: String| filter(json!({ "xml": xml(&name) })).written_xml(b).unwrap();
+    let longest = written("a".repeat(room + 1));
+    assert!(longest.len() == MAX_WRITTEN_XML && longest.contains("<feFlood/>"), "{} bytes", longest.len());
+    assert!(written("a".repeat(room / 2)).contains("<feFlood height="));
 }
 
 /// Each input is written as the primitive it reads when drawn: a result name only usvg gives (to
@@ -1679,6 +1981,44 @@ fn values_svg_1_1_lacks_are_written_as_resvg_draws_them() {
         let f = filter(json!({ "xml": format!(r#"<filter id="b"><feBlend in2="SourceAlpha" mode="{mode}"/></filter>"#) }));
         assert!(!f.writes_as_svg11(), "{mode}");
     }
+}
+
+#[test]
+fn a_region_is_written_into_one_filter_element() {
+    let region = Rect::new(1.0, 2.0, 4.0, 6.5);
+    let xml = with_user_regions(r#"<filter id="f" x="-10%" width="120%"><feFlood/></filter>"#, Some(region), &[]).unwrap();
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let written = ["id", "filterUnits", "x", "y", "width", "height"].map(|name| doc.root_element().attribute(name).unwrap());
+    assert_eq!(written, ["f", "userSpaceOnUse", "1", "2", "3", "4.5"]);
+    for xml in ["<filter", "<rect/>", "<filter/><filter/>"] {
+        assert_eq!(with_user_regions(xml, Some(region), &[]), None, "{xml}");
+    }
+    assert_eq!(with_user_regions("<filter/>", Some(Rect::new(0.0, 0.0, f64::INFINITY, 1.0)), &[]), None);
+}
+
+/// Only the sides of a subregion that have a unit are written as numbers: one that disables its primitive
+/// still does.
+#[test]
+fn subregions_with_units_are_written_in_user_units() {
+    let xml = r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f"><svg:feFlood x="10%" y="5" width="25%" height="1in"/><svg:feOffset dx="1"/><svg:feFlood width="-5%" height="50%"/></svg:filter>"#;
+    let subregion = |x, y, w, h| Some(usvg::NonZeroRect::from_xywh(x, y, w, h).unwrap());
+    let subregions = [subregion(20.0, 5.0, 50.0, 96.0), subregion(0.0, 0.0, 7.0, 7.0), subregion(1.0, 2.0, 3.0, 60.0)];
+    assert_eq!(
+        with_user_regions(xml, None, &subregions).unwrap(),
+        r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f"><svg:feFlood x="20" y="5" width="50" height="96"/><svg:feOffset dx="1"/><svg:feFlood width="-5%" height="60"/></svg:filter>"#
+    );
+    assert_eq!(with_user_regions(xml, None, &subregions[..2]), None);
+    // Without an area, a primitive with a unit in its subregion gets no width, and one without stays as it is.
+    assert_eq!(
+        with_user_regions(xml, None, &[None; 3]).unwrap(),
+        r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f"><svg:feFlood x="10%" y="5" width="0" height="1in"/><svg:feOffset dx="1"/><svg:feFlood width="0" height="50%"/></svg:filter>"#
+    );
+    // A width that is not written yet comes after the element's name and its prefix.
+    let lacking = r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f"><svg:feFlood x="10%" height="0"/></svg:filter>"#;
+    assert_eq!(
+        with_user_regions(lacking, None, &[None]).unwrap(),
+        r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f"><svg:feFlood width="0" x="10%" height="0"/></svg:filter>"#
+    );
 }
 
 #[test]

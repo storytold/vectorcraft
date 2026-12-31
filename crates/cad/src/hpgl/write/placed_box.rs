@@ -1,4 +1,5 @@
-//! How far the art of placed files reaches past the boxes that the files were placed by.
+//! How far the art of placed files reaches past the boxes that the files were placed by, and which files
+//! have too many objects to be drawn.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -7,18 +8,26 @@ use std::rc::Rc;
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PlacedDocument, SymbolBoxes};
 
-use super::shown;
+use super::left_out::members;
+use super::{MAX_NEST, max_generated, shown, skips_plot_paint};
 
 /// How far past the box of a placed file its art may reach by rounding alone, in points.
 const ROUNDING: f64 = 1e-6;
 
 /// The boxes of the art that the placed files of one document show. Each file is measured once, for all
-/// the plots of an export.
+/// the plots of an export. The art is copied to measure it. A file with too many objects to be drawn
+/// ([`Self::never_fits`]) is skipped when copying art and counts by the box it was placed by.
 pub(super) struct PlacedBoxes {
     /// Does the document hold a placed file?
     any: bool,
-    /// By the key of the file. `None`: its art is not read, or is being measured.
+    /// By the key of the file. `None` means its art is not read, has too many objects to be drawn, or
+    /// is being measured.
     kept: RefCell<HashMap<String, Option<Rc<FileArt>>>>,
+    /// By the key of the file: does its art have too many objects to be drawn ([`Self::never_fits`])?
+    oversized: RefCell<HashMap<String, bool>>,
+    /// By the name of the symbol: is there nothing but such files in its art ([`Self::only_oversized`])?
+    /// `false` while its art is looked at.
+    oversized_symbols: RefCell<HashMap<String, bool>>,
 }
 
 /// What the art of one file reaches, in the coordinates of the file.
@@ -32,16 +41,31 @@ struct FileArt {
     unmeasured: bool,
     /// The symbols that the art shows instances of.
     symbols: HashSet<String>,
+    /// What the art shows without its hidden objects.
+    visible: Visible,
+    /// Is there nothing in the art but files with too many objects to be drawn
+    /// ([`PlacedBoxes::only_oversized`])?
+    only_oversized: bool,
+}
+
+/// What visible art shows, that of the files placed in it included and that of symbols not.
+#[derive(Default)]
+struct Visible {
+    /// Is there a file with too many objects to be drawn ([`PlacedBoxes::never_fits`])?
+    oversized: bool,
+    /// The symbols of its instances.
+    symbols: HashSet<String>,
 }
 
 impl PlacedBoxes {
     pub(super) fn new(doc: &Document) -> Self {
-        Self { any: doc.has_placed(), kept: RefCell::default() }
+        Self { any: doc.has_placed(), kept: RefCell::default(), oversized: RefCell::default(), oversized_symbols: RefCell::default() }
     }
 
     /// The box round all `n` can paint ([`Node::reach_bounds_with`]). A placed file is measured by its art,
-    /// which can lie past the box it was placed by, and by that box when its art is not read. The members of a layer or group without a clipping path that are hidden or
-    /// at 0% opacity are left out of it.
+    /// which can lie past the box it was placed by. When its art is not read or has too many objects to
+    /// be drawn, it is measured by that box. Hidden or fully transparent members of a layer or group
+    /// without a clipping path are left out.
     pub(super) fn reach(&self, symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         match &n.kind {
             NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => {
@@ -65,6 +89,81 @@ impl PlacedBoxes {
             NodeKind::PlacedDocument(p) => self.file_art(symbols, p).is_some_and(|art| art.unmeasured),
             NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => members.any(|c| self.hides_art(symbols, c)),
             _ => members.any(|c| self.draws_past_box(symbols, c)),
+        }
+    }
+
+    /// Does the visible art of the document show a placed file with too many objects to be drawn, wherever
+    /// it lies? Symbols without a visible instance do not count.
+    pub(super) fn shows_oversized(&self, symbols: &SymbolBoxes) -> bool {
+        if !self.any {
+            return false;
+        }
+        let doc = symbols.document();
+        let mut found = Visible::default();
+        doc.layers.iter().for_each(|l| self.add_visible(symbols, l, false, &mut found));
+        let mut looked = HashSet::new();
+        for _ in 0..MAX_NEST {
+            let names: Vec<String> = found.symbols.drain().filter(|name| looked.insert(name.clone())).collect();
+            if found.oversized || names.is_empty() {
+                break;
+            }
+            for art in names.iter().filter_map(|name| symbols.symbol(name)).map(|s| &s.art) {
+                self.add_visible(symbols, art, true, &mut found);
+            }
+        }
+        found.oversized
+    }
+
+    /// Add what `n` shows to `found`. With `force`, `n` counts as visible, as the root of a symbol's art
+    /// does in every instance.
+    fn add_visible(&self, symbols: &SymbolBoxes, n: &Node, force: bool, found: &mut Visible) {
+        if skips_plot_paint(n, force) || n.is_template() || matches!(n.kind, NodeKind::Layer { printable: false, .. }) {
+            return;
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                found.symbols.insert(symbol.clone());
+            }
+            NodeKind::PlacedDocument(p) if self.never_fits(symbols.document(), p) => found.oversized = true,
+            NodeKind::PlacedDocument(p) => {
+                if let Some(art) = self.file_art(symbols, p) {
+                    found.oversized |= art.visible.oversized;
+                    found.symbols.extend(art.visible.symbols.iter().cloned());
+                }
+            }
+            _ => members(n).for_each(|c| self.add_visible(symbols, c, false, found)),
+        }
+    }
+
+    /// Is `n` a placed file with too many objects to be drawn, or does it show nothing but such files: in a
+    /// group, a live object, a symbol or another placed file? A clipping path counts only when it paints.
+    /// Hidden members of a live object count, because it can draw them, and an instance with overrides can
+    /// show other art than its symbol.
+    pub(super) fn only_oversized(&self, symbols: &SymbolBoxes, n: &Node) -> bool {
+        if !self.any {
+            return false;
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { .. } if !n.extras().symbol_overrides.is_empty() => false,
+            NodeKind::PlacedDocument(p) => self.never_fits(symbols.document(), p) || self.file_art(symbols, p).is_some_and(|art| art.only_oversized),
+            NodeKind::SymbolInstance { symbol, .. } => {
+                let known = self.oversized_symbols.borrow().get(symbol).copied();
+                known.unwrap_or_else(|| {
+                    self.oversized_symbols.borrow_mut().insert(symbol.clone(), false);
+                    let only = symbols.symbol(symbol).is_some_and(|s| self.only_oversized(symbols, &s.art));
+                    self.oversized_symbols.borrow_mut().insert(symbol.clone(), only);
+                    only
+                })
+            }
+            _ => {
+                let plain = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+                let clip = n.clipping_path_index().and_then(|i| n.children()?.get(i));
+                if clip.is_some_and(|clip| clip.paints_as_clip()) {
+                    return false;
+                }
+                let mut visible = members(n).filter(|c| !plain || !skips_plot_paint(c, false)).peekable();
+                visible.peek().is_some() && visible.all(|c| self.only_oversized(symbols, c))
+            }
         }
     }
 
@@ -108,6 +207,9 @@ impl PlacedBoxes {
 
     fn measure(&self, symbols: &SymbolBoxes, p: &PlacedDocument) -> Option<FileArt> {
         let doc = symbols.document();
+        if self.never_fits(doc, p) {
+            return None;
+        }
         let frame = p.art_read(Some(doc)).0?.frame;
         // Placed at its own size and place, the art keeps the coordinates of the file.
         let xf = Affine::translate(frame.origin().to_vec2());
@@ -119,8 +221,20 @@ impl PlacedBoxes {
             let type_reach = vectorcraft_effects::type_reach_within(symbols, n);
             self.reach(symbols, n).map(|b| b.inflate(type_reach, type_reach))
         });
+        let reach = reach.reduce(|a, b| a.union(b));
         let unmeasured = art.iter().any(|n| vectorcraft_effects::needs_bake(n) || self.hides_art(symbols, n));
-        Some(FileArt { frame, reach: reach.reduce(|a, b| a.union(b)), unmeasured, symbols: names })
+        let mut visible = Visible::default();
+        art.iter().for_each(|n| self.add_visible(symbols, n, false, &mut visible));
+        let only_oversized = !art.is_empty() && art.iter().all(|n| self.only_oversized(symbols, n));
+        Some(FileArt { frame, reach, unmeasured, symbols: names, visible, only_oversized })
+    }
+
+    /// Does the art of placed file `p` of `doc` have more objects than [`max_generated`], both as the file
+    /// has it and as baking made it? The objects of each file are counted once.
+    fn never_fits(&self, doc: &Document, p: &PlacedDocument) -> bool {
+        let over = |count: usize| count as u64 > max_generated();
+        let count = || doc.baked_placed_count(&p.key).is_none_or(over) && p.art_read(Some(doc)).0.is_some_and(|read| over(read.shown_art().count()));
+        *self.oversized.borrow_mut().entry(p.key.clone()).or_insert_with(count)
     }
 
     /// Add the symbols that `n` shows instances of to `names`, with those in the files placed in it.

@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::{Color, Swatch};
 use vectorcraft_doc::{
-    ColorMode, ColorProfiles, Document, EmptyInstances, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef,
-    RasterEffectsSettings, Selection, Symbol, TextObject, TextStyleDef, TypeFragment, name_template_sources, name_template_sources_in,
+    ChangedMasks, ColorMode, ColorProfiles, Document, EmptyInstances, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef,
+    RasterEffectsSettings, Selection, Symbol, TextObject, TextStyleDef, TypeFragment, name_template_sources_in_with, name_template_sources_with,
 };
 
 #[cfg(feature = "craft-objects")]
@@ -48,7 +48,7 @@ pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
 
 use super::links::LinkPaths;
-use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, optional_point, str_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, optional_point, recorded_number_or, str_param};
 use crate::DocState;
 use crate::file_access::ScopeHandle;
 use crate::session::each_text_in;
@@ -272,10 +272,10 @@ pub struct Clipboard {
     /// source document its resources of the same names are compared with them, as another
     /// document's are, while its layers are still found by id.
     pub colors_converted: bool,
-    /// The objects' type was reset to the default character style for this paste (Paste without
-    /// Formatting): its family is that of the document it is pasted into, not one of
+    /// The objects' type was reset for this paste to these attributes of the document it is pasted
+    /// into (Paste without Formatting): its family is that document's, not one of
     /// [`Self::composite_fonts`].
-    pub unformatted: bool,
+    pub(crate) unformatted: Option<Arc<super::textstyles::PlainType>>,
     /// The objects were read from another app's data (`clipboard.importEmf` and the like): the
     /// tiles of their patterns move with them when they are pasted.
     pub foreign: bool,
@@ -310,6 +310,11 @@ pub struct Clipboard {
     /// Copy: converting the colors or measuring the type of [`Self::nodes`] gives each object a mask of
     /// its own.
     pub shared_mask_objects: usize,
+    /// How many more objects than [`Self::shared_mask_objects`] a copy that holds [`Self::symbols`],
+    /// [`Self::patterns`] and [`Self::graph_designs`] too has, because objects in their art share opacity
+    /// masks with each other or with the objects copied. Counted when they are gathered. The art of a brush
+    /// shares none.
+    pub shared_definition_masks: usize,
     /// The `clipboard.import*` command that put the objects here; none for a copy.
     pub import: ImportStamp,
 }
@@ -323,6 +328,8 @@ pub struct SourceSettings {
     /// embeds.
     pub color_mode: ColorMode,
     pub color_profiles: ColorProfiles,
+    /// Whether spot colors defined in Lab show from their Lab values ([`Document::spot_use_lab`]).
+    pub spot_use_lab: bool,
     /// Keeps the bytes of [`Self::color_profiles`] the document's file carried
     /// ([`Document::profile_owners`]).
     #[serde(skip)]
@@ -336,6 +343,7 @@ impl SourceSettings {
         Self {
             color_mode: d.color_mode,
             color_profiles: d.color_profiles.clone(),
+            spot_use_lab: d.spot_use_lab,
             profile_owners: d.profile_owners.clone(),
             raster_effects: d.raster_effects.clone(),
             raster_effects_ppi: d.raster_effects_ppi,
@@ -379,6 +387,7 @@ impl SourceSettings {
     fn give(&self, d: &mut Document) {
         d.color_mode = self.color_mode;
         d.color_profiles = self.color_profiles.clone();
+        d.spot_use_lab = self.spot_use_lab;
         d.profile_owners = self.profile_owners.clone();
         d.raster_effects = self.raster_effects.clone();
         d.raster_effects_ppi = self.raster_effects_ppi;
@@ -391,6 +400,7 @@ impl Default for SourceSettings {
         Self {
             color_mode: ColorMode::default(),
             color_profiles: ColorProfiles::default(),
+            spot_use_lab: true,
             profile_owners: Default::default(),
             raster_effects: RasterEffectsSettings::default(),
             raster_effects_ppi: 72.0,
@@ -763,7 +773,7 @@ impl Clipboard {
             bounds.and_then(|b| d.artboard_at(b.center())).and_then(|i| d.artboards.get(i)).map(|a| a.rect)
         };
         let mut clip = Self { shared_mask_objects, ..Self::gather_resources(d, nodes) };
-        let source_artboard = if !d.unresolved_fonts.is_empty() && clip.check_mask_copies(1).is_ok() {
+        let source_artboard = if !d.unresolved_fonts.is_empty() && clip.check_document_masks().is_ok() {
             clip = Session::resolve_clipboard_fonts(d, clip);
             artboard(&clip.nodes, &clip.measuring_document())
         } else {
@@ -785,6 +795,55 @@ impl Clipboard {
     /// many objects ([`Self::shared_mask_objects`]).
     pub(crate) fn check_mask_copies(&self, times: usize) -> Result<()> {
         super::object::check_mask_objects(self.shared_mask_objects.saturating_mul(times))
+    }
+
+    /// An error when a document of the clipboard ([`Self::to_document`]) would copy the opacity masks that
+    /// the objects share, and those shared in the art of the symbols, patterns and graph designs they use,
+    /// into too many objects.
+    pub(crate) fn check_document_masks(&self) -> Result<()> {
+        super::object::check_mask_objects(self.shared_mask_objects.saturating_add(self.shared_definition_masks))
+    }
+
+    /// How many more objects `d` holds with the symbols, patterns and graph designs added because objects
+    /// in their art share opacity masks. `same_doc`: `d` is the document the objects came from, which gets
+    /// only the definitions it no longer has. Once the clipboard gives each object a mask of its own, the
+    /// share of each definition is not known: all of [`Self::shared_definition_masks`] counts when one is
+    /// added.
+    fn added_definition_masks(&self, d: &Document, same_doc: bool) -> usize {
+        if !same_doc || self.shared_definition_masks == 0 {
+            return self.shared_definition_masks;
+        }
+        let symbols: BTreeSet<&str> = d.symbols.iter().map(|s| s.name.as_str()).collect();
+        let patterns: BTreeSet<&str> = d.patterns.iter().map(|p| p.name.as_str()).collect();
+        let designs: BTreeSet<&str> = d.graph_designs.iter().map(|g| g.name.as_str()).collect();
+        let symbols = self.symbols.iter().filter(|s| !symbols.contains(s.name.as_str())).map(|s| &s.art);
+        let patterns = self.patterns.iter().filter(|p| !patterns.contains(p.name.as_str())).flat_map(|p| &p.art);
+        let designs = self.graph_designs.iter().filter(|g| !designs.contains(g.name.as_str())).map(|g| &g.art);
+        let art: Vec<&Node> = symbols.chain(patterns).chain(designs).map(|art| &**art).collect();
+        if art.is_empty() {
+            return 0;
+        }
+        if resources::shared_definition_masks(&self.nodes, &self.symbols, &self.patterns, &self.graph_designs) < self.shared_definition_masks {
+            return self.shared_definition_masks;
+        }
+        // A mask that the objects have too is copied again for the first definition that shares it.
+        super::object::shared_mask_objects(self.nodes.iter().chain(art)).saturating_sub(super::object::shared_mask_objects(&self.nodes))
+    }
+
+    /// An error when adding the symbols, patterns and graph designs to `d` would copy the opacity masks
+    /// shared in their art into too many objects ([`Self::added_definition_masks`]).
+    pub(super) fn check_added_masks(&self, d: &Document, same_doc: bool) -> Result<()> {
+        super::object::check_mask_objects(self.added_definition_masks(d, same_doc))
+    }
+
+    /// An error when pasting the objects `times` times into the document of `st` would copy shared opacity
+    /// masks into too many objects: those of the objects, and those in the art of the symbols, patterns
+    /// and graph designs that the paste adds. A paste that converts the colors copies the art of them all.
+    pub(crate) fn check_paste_masks(&self, st: &DocState, times: usize) -> Result<()> {
+        let same_doc = self.source_doc == Some(st.uid)
+            && self.source_profiles.as_ref().is_none_or(|from| *from == super::colormgmt::effective_profiles(&st.doc));
+        let objects = self.shared_mask_objects.saturating_mul(times);
+        super::object::check_mask_objects(objects.saturating_add(self.added_definition_masks(&st.doc, same_doc)))
     }
 
     /// Every object of `src` (each top-level layer's contents) with its resources, for Place and
@@ -851,15 +910,17 @@ impl Clipboard {
     pub(crate) fn pasted_bounds(&self, d: &Document, imported: &mut resources::Imported, shown: bool) -> Option<Rect> {
         let threaded = self.text_threads.iter().flatten().copied().collect();
         let mut nodes = self.nodes.clone();
+        let mut masks = resources::RelinkedMasks::default();
         for n in &mut nodes {
             super::threads::start_unthreaded_stories(n, &threaded);
             n.set_clipping_path(false);
-            imported.apply(n, d);
+            imported.apply_with(n, d, &mut masks);
         }
         let settled = imported.settled(d, &mut nodes);
         let inline = settled.inline_bounds();
+        let mut masks = ChangedMasks::default();
         for n in &mut nodes {
-            each_text_in(n, &mut |t| t.cached_bounds.is_none() || t.runs.iter().any(|r| r.inline.is_some()), &mut |t| {
+            each_text_in(n, &mut masks, &mut |t| t.cached_bounds.is_none() || t.runs.iter().any(|r| r.inline.is_some()), &mut |t| {
                 let resolved = match inline.resolve(t) {
                     Cow::Owned(resolved) => Some(resolved),
                     Cow::Borrowed(_) => None,
@@ -906,20 +967,24 @@ impl Clipboard {
     }
 
     /// The clipboard with each unnamed Template Repeater source that draws a variant named after its
-    /// base symbol ([`name_template_sources`]), for a document without the variants' links.
+    /// base symbol ([`name_template_sources_with`]), for a document without the variants' links.
     pub(crate) fn with_template_names(&self) -> Cow<'_, Self> {
         if self.symbol_variants.is_empty() {
             return Cow::Borrowed(self);
         }
         let base = |name: &str| self.symbol_variants.get(name).map(|v| v.of.as_str());
         let mut clip = self.clone();
-        clip.nodes.iter_mut().chain(clip.brushes.iter_mut().flat_map(|b| b.art_mut())).for_each(|n| name_template_sources(n, &base));
+        let mut masks = ChangedMasks::default();
+        let art = clip.nodes.iter_mut().chain(clip.brushes.iter_mut().flat_map(|b| b.art_mut()));
+        art.for_each(|n| name_template_sources_with(n, &base, &mut masks));
         clip.symbols
             .iter_mut()
             .map(|s| &mut s.art)
             .chain(clip.patterns.iter_mut().flat_map(|p| &mut p.art))
             .chain(clip.graph_designs.iter_mut().map(|g| &mut g.art))
-            .for_each(|art| name_template_sources_in(art, &base));
+            .for_each(|art| {
+                name_template_sources_in_with(art, &base, &mut masks);
+            });
         Cow::Owned(clip)
     }
 
@@ -929,9 +994,9 @@ impl Clipboard {
     }
 
     /// [`Self::to_document`] with the objects as the clipboard holds them: the sources of their
-    /// Template Repeaters may need the links of [`Self::symbol_variants`]. Each object gets a copy of
-    /// its own of an opacity mask that objects share, so callers whose objects can share one call
-    /// [`Self::check_mask_copies`] first.
+    /// Template Repeaters may need the links of [`Self::symbol_variants`]. Each object, in the art of the
+    /// symbols, patterns and graph designs too, gets a copy of its own of an opacity mask that objects
+    /// share, so callers whose objects can share one call [`Self::check_document_masks`] first.
     fn linked_document(&self) -> Document {
         #[cfg(test)]
         DOCUMENTS_MADE.with(|c| c.set(c.get() + 1));
@@ -1099,7 +1164,7 @@ impl Clipboard {
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
-            unformatted: self.unformatted,
+            unformatted: self.unformatted.clone(),
             foreign: self.foreign,
             units: self.units,
             dont_fill_open_paths: self.dont_fill_open_paths,
@@ -1110,6 +1175,7 @@ impl Clipboard {
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
             shared_mask_objects: self.shared_mask_objects,
+            shared_definition_masks: self.shared_definition_masks,
             import: self.import,
         }
     }
@@ -1151,7 +1217,7 @@ impl Clipboard {
     }
 
     /// The objects as standalone SVG (`None` when there are none, and when it would copy the opacity
-    /// masks they share into too many objects: [`Self::check_mask_copies`]).
+    /// masks they share into too many objects: [`Self::check_document_masks`]).
     pub fn svg(&self) -> Option<String> {
         self.copy_svg().map(|(svg, _)| svg)
     }
@@ -1188,7 +1254,7 @@ impl Clipboard {
     /// or changes; `None` when there are none. Linked files that the clipboard holds only as
     /// previews are read again, as for the PDF and the PNG ([`Self::pdf`], [`Self::png`]): a relative
     /// path is followed from where the document was at Copy. An error when the SVG would copy the opacity
-    /// masks the objects share into too many objects ([`Self::check_mask_copies`]).
+    /// masks the objects share into too many objects ([`Self::check_document_masks`]).
     pub fn svg_with_warnings(&self) -> Result<Option<flavours::Svg>> {
         self.svg_of(|_| {})
     }
@@ -1198,7 +1264,7 @@ impl Clipboard {
         if !self.has_art() {
             return Ok(None);
         }
-        self.check_mask_copies(1)?;
+        self.check_document_masks()?;
         self.as_copied(|| {
             let mut d = self.shown_document();
             change(&mut d);
@@ -1232,14 +1298,14 @@ impl Session {
     /// force? It names the file of an image whose pixels the clipboard doesn't hold. A relative
     /// path is followed from where the document the objects came from was at Copy; without a file,
     /// it counts as outside. The SVG is also refused when it would copy the opacity masks the objects
-    /// share into too many objects ([`Clipboard::check_mask_copies`]).
+    /// share into too many objects ([`Clipboard::check_document_masks`]).
     pub fn clipboard_svg_refused(&self) -> bool {
         self.check_clipboard_svg("clipboard.exportSvg").is_err()
     }
 
     /// [`Self::clipboard_svg_refused`] as `cmd`'s error, which names no file or folder.
     fn check_clipboard_svg(&self, cmd: &str) -> Result<()> {
-        self.clipboard.check_mask_copies(1)?;
+        self.clipboard.check_document_masks()?;
         if crate::file_access::current().is_none() || !self.clipboard.has_art() {
             return Ok(());
         }
@@ -1291,6 +1357,7 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
             warnings.push(note);
         }
     }
+    flavours::hide_objects_of_hidden_layers(&mut src);
     let mut clip = Clipboard::from_document(&src);
     if clip.is_empty() {
         if let Some(error) = nothing_left(C, &warnings) {
@@ -1334,7 +1401,7 @@ fn conflicts(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let same_doc = clip.source_doc == Some(st.uid);
     // Converting the colors copies each object's mask, so what no paste takes is refused here too.
-    clip.check_mask_copies(1)?;
+    clip.check_paste_masks(st, 1)?;
     let (converted, _) = super::colormgmt::paste_profiles(clip, &st.doc, profile, !all_artboards, same_doc);
     let list: Vec<Value> = converted
         .as_ref()
@@ -1358,7 +1425,7 @@ fn profile_mismatch(s: &mut Session, p: &Value) -> Result<Value> {
     let dropped = if drops { Some(super::edit::drop_clip(s, p, CMD)?) } else { typed };
     let clip = dropped.as_ref().unwrap_or(&s.clipboard);
     // Finding the color models copies each object's mask, as converting the colors does.
-    clip.check_mask_copies(1)?;
+    clip.check_paste_masks(s.doc()?, 1)?;
     // Paste on All Artboards leaves the copied artboards, and so their backgrounds, behind.
     let all_artboards = super::switch_or(p, "allArtboards", false, CMD)?;
     let list: Vec<Value> = super::colormgmt::paste_mismatches(clip, &s.doc()?.doc, !all_artboards).iter().map(|m| m.to_json()).collect();

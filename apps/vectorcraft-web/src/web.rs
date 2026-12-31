@@ -126,7 +126,7 @@ pub fn start() {
 
 /// An app whose graphics were lost, on its way to new ones.
 struct Moving {
-    app: VectorcraftApp,
+    app: Box<VectorcraftApp>,
     /// Its unsaved changes are kept in recovery copies ([`VectorcraftApp::graphics_lost`]).
     kept: bool,
 }
@@ -173,11 +173,10 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 let spec =
                     vectorcraft_ui_egui::stylus::share_pen(InstallSpec::new(ShellInfo::current(), Arc::new(SystemWindows)), &mut services, Some(pen));
                 // The interface faces the page serves are fetched by the stack as text needs them.
-                let language = taken.borrow().as_ref().map_or_else(i18n::system_lang, VectorcraftApp::ui_language);
+                let language = taken.borrow().as_ref().map_or_else(i18n::system_lang, |app| app.ui_language());
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, language, Some(Arc::new(crate::fonts::BrowserFetcher)));
                 vectorcraft_ui_egui::panels::properties::install_tool_draft_input(ctx);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
-                egui_extras::install_image_loaders(ctx);
                 let files = {
                     let ctx = ctx.clone();
                     let files = BrowserFiles::new(move || ctx.request_repaint());
@@ -209,7 +208,11 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                         if let Err(e) = crate::api::install() {
                             log::error!("vectorcraft-web: couldn't install window.vectorcraft: {}", js_err(e));
                         }
-                        VectorcraftApp::new(Session::new(), services).with_control(control_rx)
+                        let mut session = Session::new();
+                        session.use_print_region(&craft::i18n::Region::system());
+                        let mut app = VectorcraftApp::boxed(session, services);
+                        app.set_control(control_rx);
+                        app
                     }
                 };
                 app.adopt_context(ctx);
@@ -383,7 +386,7 @@ fn fresh_canvas(old: &web_sys::HtmlCanvasElement) -> Result<web_sys::HtmlCanvasE
 /// The graphics are lost for good: the dead canvas goes (it would show a stale picture), the app
 /// (if still here) lets go of its recovery copies so the reloaded page offers them at once, and
 /// the page says what to do.
-fn give_up(app: Option<VectorcraftApp>, kept: bool, bridge: Option<&crate::host::Bridge>) {
+fn give_up(app: Option<Box<VectorcraftApp>>, kept: bool, bridge: Option<&crate::host::Bridge>) {
     // Recovery is let go first, so a host that reloads on hearing `failed` finds the copies free.
     if let Some(mut app) = app {
         recovery::leave(&mut app.session);
@@ -445,7 +448,7 @@ fn notice(lines: &[&str]) {
 /// When the graphics are lost it hands the app to a new runner on a new canvas.
 struct WebShell {
     /// `None` once handed on.
-    app: Option<VectorcraftApp>,
+    app: Option<Box<VectorcraftApp>>,
     host: Host,
     canvas: web_sys::HtmlCanvasElement,
     loss: GraphicsLoss,

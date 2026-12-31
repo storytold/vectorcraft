@@ -44,6 +44,8 @@ mod display_profile;
 mod gpu;
 mod hang_watch;
 mod launch_profile;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod linux_malloc;
 #[cfg(target_os = "linux")]
 mod linux_stylus;
 mod logging;
@@ -122,7 +124,7 @@ use app::bring_window_forward;
 use app::open_or_hold;
 use app::{NOT_UNICODE, report_not_unicode};
 use host_services::{file_service, services, start_pen};
-use prefs::{load_prefs, log_dir, open_store, prefs_enabled};
+use prefs::{log_dir, open_store, prefs_enabled, start_app};
 
 /// The window's size when no saved placement overrides it, and the smallest it may be, in points.
 const DEFAULT_SIZE: [f32; 2] = [1440.0, 900.0];
@@ -335,7 +337,7 @@ fn nightly_root() -> Option<&'static std::path::Path> {
 }
 
 struct App {
-    app: VectorcraftApp,
+    app: Box<VectorcraftApp>,
     /// The window's egui context, for the exit hook, which eframe gives none
     /// ([`prefs::save_at_exit`]).
     ctx: egui::Context,
@@ -377,6 +379,8 @@ struct App {
     explorer_icons: windows_explorer_icons::Mirror,
     /// When this frame's input hook started, for the hang report's frame times (`hang_watch`).
     frame_start: Option<std::time::Instant>,
+    /// Times the drawing after a frame with input, for the hang report (`hang_watch`).
+    drawing: vectorcraft_ui_egui::hang_beacon::Drawing,
     /// The shortest time between the starts of two frames, while the window presents without vsync
     /// ([`presentation::min_frame_interval`]).
     min_frame: Option<std::time::Duration>,
@@ -865,6 +869,9 @@ fn main() -> std::process::ExitCode {
     // DWG drawings open through that copy, so a damaged file can't end this process.
     vectorcraft_engine::dwg::use_own_worker();
     vectorcraft_render::follow_installed_memory();
+    // Before any thread starts: glibc's limit on memory arenas.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    linux_malloc::install();
     let nightly = launch_profile::current().is_nightly();
     #[cfg(windows)]
     finish_pending_update(nightly);
@@ -1039,7 +1046,7 @@ fn main() -> std::process::ExitCode {
         |key| std::env::var(key).ok(),
         |pref| decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, pref),
     );
-    let titlebar_from_env = decision.overridden.is_some();
+    let titlebar_from_env = window_frame::titlebar_variable(&decision, |key| std::env::var(key).ok());
     let custom_titlebar = matches!(decision.frame, craft::window::policy::Frame::Integrated(_));
     let options = native_options(custom_titlebar, cfg!(windows));
     #[cfg(target_os = "linux")]
@@ -1215,6 +1222,7 @@ fn main() -> std::process::ExitCode {
                 let mut session = Session::new();
                 // Copy offers other apps an EMF where the system clipboard carries one.
                 session.clipboard_metafile = clipboard::CARRIES_METAFILES;
+                session.use_print_region(&craft::i18n::Region::system());
                 // The profiles loaded before come back before the preferences name any of them.
                 prefs_dir::attach_profile_store(&mut session);
                 // Then Edit › Color Settings, which may name one of those profiles.
@@ -1239,8 +1247,7 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_script_data(&mut session);
                 // Create Font installs fonts into the font store the Craft apps share.
                 prefs_dir::attach_own_fonts(&mut session);
-                let mut app = VectorcraftApp::new(session, services);
-                load_prefs(&mut app, &settings);
+                let mut app = start_app(session, services, prefs_enabled().then_some(&settings));
                 app.titlebar_from_env = titlebar_from_env;
                 app.desktop_keeps_frame = desktop_keeps_frame;
                 // The OpenGL renderer's window has no transparent background.
@@ -1257,7 +1264,6 @@ fn main() -> std::process::ExitCode {
                 #[cfg(windows)]
                 host_services::install_clipboard_focus(ctx);
                 window_frame::install_caption_layout(ctx, |key| std::env::var(key).ok());
-                egui_extras::install_image_loaders(ctx);
                 host.clone().install(ctx);
                 // After the runtime's plugins, so the reader reads the cursor they set for each frame.
                 let wayland_pen = wayland_reader.map(|reader| reader.start(ctx));
@@ -1369,13 +1375,7 @@ fn main() -> std::process::ExitCode {
                 };
                 // The previous nightly session did not finish normally: say so once, in the window
                 // that is now up, and only then let a clean exit clear the record.
-                if previous_nightly_unclean {
-                    // A graphics, plug-in or hang message may be up already: keep it, as above.
-                    if app.ui.status.is_empty() {
-                        app.status(
-                            "The previous VectorCraft Nightly session did not finish normally. Nothing has been sent anywhere; Help › About has this build's version for a bug report",
-                        );
-                    }
+                if previous_nightly_unclean && nightly_session::show_notice(&mut app) {
                     nightly_session::mark_notice_shown();
                 }
                 let mut control_server = None;
@@ -1385,7 +1385,8 @@ fn main() -> std::process::ExitCode {
                             eprintln!("{notice}");
                             log::info!("control channel: {listening:?}");
                             control_server = Some(listening);
-                            app = app.with_control(rx).with_automation_roots(roots.clone());
+                            app.set_control(rx);
+                            app.set_automation_roots(roots.clone());
                             if let Some(roots) = &roots {
                                 // Everywhere the app doesn't say whose work it is (worker threads), the
                                 // roots hold: unconfined is only what the person at the keyboard does.
@@ -1403,12 +1404,12 @@ fn main() -> std::process::ExitCode {
                     && prefs_enabled()
                     && let Some(agents) = agents_link(&cc.egui_ctx, control_port, control_server.as_ref())
                 {
-                    app = app.with_agents(agents);
+                    app.set_agents(agents);
                 }
                 #[cfg(target_os = "macos")]
                 {
                     open_documents::set_ui(&cc.egui_ctx);
-                    app = app.with_apple_events(mac_apple_events::requests(&cc.egui_ctx));
+                    app.set_apple_events(mac_apple_events::requests(&cc.egui_ctx));
                     // The macOS menu bar, installed now so winit's default menu doesn't stay up.
                     if !in_window_menus {
                         app.services.native_menu = vectorcraft_ui_egui::menus::native::install(&cc.egui_ctx, &mut app);
@@ -1457,6 +1458,7 @@ fn main() -> std::process::ExitCode {
                     #[cfg(windows)]
                     explorer_icons: Default::default(),
                     frame_start: None,
+                    drawing: Default::default(),
                     min_frame,
                     last_frame_began: None,
                     wayland_pen,

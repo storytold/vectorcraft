@@ -114,6 +114,9 @@ impl Reader<'_> {
             return;
         }
         self.assets.tagged += 1;
+        if self.assets.listed.contains(&id) {
+            self.referenced.insert(node);
+        }
         self.assets.ids.entry(id).or_default().push(node);
     }
 }

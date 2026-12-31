@@ -1,0 +1,403 @@
+//! The fonts of the type that an export keeping text holds as outlines or pixels: a file that names
+//! the font of its live text needs no warning for it, but the rest of its type is drawn in the
+//! fallback font. The writer reports the type it writes itself ([`WrittenType`]). The rest is type that
+//! became other art before the writer had it, found by comparing the document with the one written.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::mem::discriminant;
+use std::sync::Arc;
+
+use craft_geom::Rect;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_text::{FontName, WrittenType};
+
+use super::{HiddenArtwork, PrintAreas, Printed, UsedFont, export_font_warnings_of, paint_patterns, type_fonts};
+
+/// The type of a file that keeps type as text, where only the fonts of type it holds as outlines or
+/// pixels count. Live text names its font, which a reader draws when it has it.
+pub(in crate::cmd) struct KeptType<'a> {
+    /// What the writer reports.
+    pub(in crate::cmd) written: &'a WrittenType,
+    /// The document that the writer writes, with the art that effects and appearances make in the
+    /// place of the objects that the file can't hold. It is read only when a font isn't available.
+    pub(in crate::cmd) art: &'a dyn Fn() -> Cow<'a, Document>,
+}
+
+/// An object of the document, and the object with its id in the document that is written.
+type Pair<'n, 'w> = (&'n Node, &'w Node);
+
+/// What a walk for the lost type of a document knows.
+struct LostType<'a, 'w> {
+    /// The objects of the document that is written, by their ids.
+    nodes: HashMap<NodeId, &'w Node>,
+    /// Image counts for each object with a written counterpart.
+    images: HashMap<NodeId, ImageCounts>,
+    /// Counts the type of the document.
+    source: TypeCounter<'a>,
+    /// Counts the type of the document that is written.
+    written: TypeCounter<'w>,
+    /// The type in each [`Pair`] compared so far, by the id ([`Self::counts`]).
+    counts: HashMap<NodeId, (TypeCount, TypeCount)>,
+    /// The fonts that the instances written as other art draw, by symbol, overrides and effects.
+    drawn: HashMap<(String, String), BTreeSet<UsedFont>>,
+    /// The symbols of the instances written as instances, and those whose art is still to be walked.
+    instances: BTreeSet<String>,
+    pending: Vec<String>,
+    /// The symbols that the objects written as other art show.
+    replaced: BTreeSet<String>,
+}
+
+/// How many type objects use each font.
+#[derive(Clone, Default)]
+struct TypeCount {
+    fonts: BTreeMap<FontName, usize>,
+}
+
+impl TypeCount {
+    /// Adds `n` type objects in `font`.
+    fn add_font(&mut self, font: FontName, n: usize) {
+        let sum = self.fonts.entry(font).or_default();
+        *sum = sum.saturating_add(n);
+    }
+
+    fn add(&mut self, other: Self) {
+        for (font, n) in other.fonts {
+            self.add_font(font, n);
+        }
+    }
+
+    /// The type objects in `font`.
+    fn of(&self, font: &FontName) -> usize {
+        self.fonts.get(font).copied().unwrap_or(0)
+    }
+}
+
+/// Counts the type objects that use each font, those of a symbol or pattern once for each object that
+/// shows it.
+struct TypeCounter<'a> {
+    d: &'a Document,
+    /// Whether hidden objects count.
+    hidden: bool,
+    /// Whether the outlines of type that clips count. They are never type in a written document.
+    clips: bool,
+    /// The counts of the symbols (`true`) and patterns counted so far, by name.
+    shared: HashMap<(bool, String), TypeCount>,
+}
+
+impl TypeCounter<'_> {
+    /// The type in `n`, which counts also when it is hidden.
+    fn count(&mut self, n: &Node) -> TypeCount {
+        let mut count = TypeCount::default();
+        self.add(n, true, &mut count);
+        count
+    }
+
+    /// Adds the type in `n` to `count`. `shown`: whether `n` counts also when it is hidden.
+    fn add(&mut self, n: &Node, shown: bool, count: &mut TypeCount) {
+        if !(n.visible || self.hidden || shown) || n.is_template() {
+            return;
+        }
+        match &n.kind {
+            NodeKind::Text(t) => {
+                let fonts: BTreeSet<FontName> = type_fonts(t).into_iter().map(|(family, style, _)| (family, style)).collect();
+                fonts.into_iter().for_each(|font| count.add_font(font, 1));
+            }
+            NodeKind::SymbolInstance { symbol, .. } => count.add(self.shared_count(true, symbol)),
+            _ => {}
+        }
+        if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
+            self.add(&mask.art, false, count);
+        }
+        for name in paint_patterns(n) {
+            count.add(self.shared_count(false, name));
+        }
+        let clip = n.clipping_path_index();
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            let clips = clip == Some(i);
+            if !clips || self.clips {
+                self.add(c, clips, count);
+            }
+        }
+    }
+
+    /// The type in the art of the symbol, or else the pattern, called `name`. One inside itself has none.
+    fn shared_count(&mut self, symbol: bool, name: &str) -> TypeCount {
+        let key = (symbol, name.to_string());
+        if let Some(count) = self.shared.get(&key) {
+            return count.clone();
+        }
+        self.shared.insert(key.clone(), TypeCount::default());
+        let mut count = TypeCount::default();
+        let d = self.d;
+        if symbol {
+            if let Some(s) = d.symbol(name) {
+                self.add(&s.art, true, &mut count);
+            }
+        } else {
+            for n in d.pattern(name).into_iter().flat_map(|p| &p.art) {
+                self.add(n, false, &mut count);
+            }
+        }
+        self.shared.insert(key, count.clone());
+        count
+    }
+}
+
+impl LostType<'_, '_> {
+    /// The type in the two objects of `pair`: that of the document, then the written.
+    fn counts(&mut self, (source, written): Pair<'_, '_>) -> &(TypeCount, TypeCount) {
+        self.counts.entry(written.id).or_insert_with(|| (self.source.count(source), self.written.count(written)))
+    }
+
+    /// Whether raster effects of `n` made an image, as beside live type with a shadow.
+    fn has_image_of(&self, n: &Node, pair: Option<Pair<'_, '_>>) -> bool {
+        let Some((source, _)) = pair.filter(|_| !crate::cmd::rasterfx::raster_fx(n).is_empty()) else { return false };
+        let Some(counts) = self.images.get(&source.id) else { return false };
+        let members = if n.id == source.id { counts.member_effects } else { 0 };
+        counts.written.saturating_sub(counts.source) > members
+    }
+}
+
+#[derive(Default)]
+struct ImageCounts {
+    source: usize,
+    written: usize,
+    member_effects: usize,
+}
+
+/// Count images under their closest surviving object ID in each tree. A nested
+/// object with its own ID accounts for its images even if it has been reparented.
+fn image_counts(source: &Document, written: &Document, nodes: &HashMap<NodeId, &Node>, hidden: bool) -> HashMap<NodeId, ImageCounts> {
+    let shared: HashSet<_> = nodes_by_id(source).into_keys().filter(|id| nodes.contains_key(id)).collect();
+    let mut counts = HashMap::<NodeId, ImageCounts>::new();
+    for (d, is_source) in [(source, true), (written, false)] {
+        for n in artwork(d) {
+            count_images(n, &shared, None, is_source, hidden, &mut counts);
+        }
+    }
+    counts
+}
+
+fn count_images(n: &Node, shared: &HashSet<NodeId>, owner: Option<NodeId>, source: bool, hidden: bool, counts: &mut HashMap<NodeId, ImageCounts>) {
+    if n.is_template() {
+        return;
+    }
+    let matched = shared.contains(&n.id);
+    let owner = if matched { Some(n.id) } else { owner };
+    if let Some(id) = owner {
+        let count = counts.entry(id).or_default();
+        let image = usize::from(matches!(n.kind, NodeKind::Image(_)));
+        if source {
+            count.source += image;
+            if !matched {
+                // A member whose ID changed can still account for newly written images.
+                count.member_effects += crate::cmd::rasterfx::raster_fx(n).len();
+            }
+        } else {
+            count.written += image;
+        }
+    }
+    if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
+        count_images(&mask.art, shared, owner, source, hidden, counts);
+    }
+    for c in n.children().into_iter().flatten().filter(|c| c.visible || hidden) {
+        count_images(c, shared, owner, source, hidden, counts);
+    }
+}
+
+fn artwork(d: &Document) -> impl Iterator<Item = &Node> {
+    let patterns = d.patterns.iter().flat_map(|p| &p.art);
+    d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(patterns).map(Arc::as_ref)
+}
+
+/// The objects of the layers, symbols and patterns of `d` by their ids, those in opacity masks included.
+fn nodes_by_id(d: &Document) -> HashMap<NodeId, &Node> {
+    let mut nodes = HashMap::new();
+    for n in artwork(d) {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            nodes.entry(n.id).or_insert(n);
+        });
+    }
+    nodes
+}
+
+impl<'a> Printed<'a> {
+    /// The fonts of the type in `layers` over `areas`. With `kept`, only those that the writer outlined
+    /// type in, those that no live text has, and those of type that became other art
+    /// ([`Self::lost_type`]).
+    pub(super) fn outlined_fonts(mut self, layers: &[Arc<Node>], areas: Option<&[Rect]>, kept: Option<&KeptType<'_>>) -> BTreeSet<UsedFont> {
+        let areas = areas.map(PrintAreas::Sheet);
+        self.children(layers, areas.as_ref());
+        let mut fonts = std::mem::take(&mut self.fonts);
+        let Some(kept) = kept.filter(|_| !export_font_warnings_of(fonts.clone()).is_empty()) else { return fonts };
+        let art = (kept.art)();
+        let hidden = matches!(self.hidden, HiddenArtwork::Included);
+        let nodes = nodes_by_id(&art);
+        let mut lost = LostType {
+            images: image_counts(self.d, &art, &nodes, hidden),
+            nodes,
+            source: TypeCounter { d: self.d, hidden, clips: true, shared: HashMap::new() },
+            written: TypeCounter { d: &art, hidden, clips: false, shared: HashMap::new() },
+            counts: HashMap::new(),
+            drawn: HashMap::new(),
+            instances: BTreeSet::new(),
+            pending: vec![],
+            replaced: BTreeSet::new(),
+        };
+        self.lost_type(layers, areas.as_ref(), &mut lost);
+        fonts.retain(|font| {
+            let face = (font.0.clone(), font.1.clone());
+            kept.written.outlined_fonts.contains(&face) || !kept.written.live_fonts.contains(&face) || self.fonts.contains(font)
+        });
+        fonts
+    }
+
+    /// The names of the symbols that the walk showed.
+    fn shown_symbols(&self) -> BTreeSet<String> {
+        self.symbols.iter().map(|(name, _)| name).chain(self.overridden.iter().map(|(name, ..)| name)).cloned().collect()
+    }
+
+    /// Adds the fonts of the type objects in `layers`, and in the symbols and patterns that the walk of
+    /// them showed, that became other art: a symbol's art keeps its ids where it is written.
+    fn lost_type(&mut self, layers: &[Arc<Node>], areas: Option<&PrintAreas<'_>>, lost: &mut LostType<'a, '_>) {
+        let d = self.d;
+        let shown = self.shown_symbols();
+        let patterns: BTreeSet<String> = self.patterns.iter().map(|(name, _)| name.clone()).collect();
+        self.lost_type_in(layers, areas, None, lost);
+        for p in patterns.iter().filter_map(|name| d.pattern(name)) {
+            self.lost_type_in(&p.art, None, None, lost);
+        }
+        self.lost_type_in_instances(lost);
+        // The symbols that inline graphics show.
+        for name in shown {
+            if !lost.replaced.contains(&name) && lost.instances.insert(name.clone()) {
+                lost.pending.push(name);
+                self.lost_type_in_instances(lost);
+            }
+        }
+    }
+
+    /// [`Self::lost_type_in`] for the art of the symbols still to be walked, and of those they show.
+    fn lost_type_in_instances(&mut self, lost: &mut LostType<'a, '_>) {
+        while let Some(name) = lost.pending.pop() {
+            if let Some(s) = self.boxes.symbol(&name) {
+                self.lost_type_in(std::slice::from_ref(&s.art), None, None, lost);
+            }
+        }
+    }
+
+    /// Adds the fonts of the type in `nodes`, their members and their enabled opacity masks that became
+    /// other art, and those whose outlines clip them, hidden or not. Template layers are left out, and
+    /// other hidden objects unless the output writes them. `around`: the closest object around `nodes`
+    /// that is written.
+    fn lost_type_in<'n, 'w>(
+        &mut self,
+        nodes: &'n [Arc<Node>],
+        areas: Option<&PrintAreas<'_>>,
+        around: Option<Pair<'n, 'w>>,
+        lost: &mut LostType<'a, 'w>,
+    ) {
+        let hidden = matches!(self.hidden, HiddenArtwork::Included);
+        for n in nodes.iter().filter(|n| (n.visible || hidden) && !n.is_template()) {
+            let n: &'n Node = n;
+            let here = lost.nodes.get(&n.id).copied();
+            let pair = here.map(|w| (n, w)).or(around);
+            let same = here.is_some_and(|w| discriminant(&w.kind) == discriminant(&n.kind));
+            if lost.has_image_of(n, pair) {
+                self.replaced(n, areas, None, lost);
+                continue;
+            }
+            let group = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+            // An image took its place, or a group got other ids as its art was made.
+            if !same && here.is_some_and(|w| matches!(w.kind, NodeKind::Image(_))) || group && here.is_none() && pair.is_some() {
+                self.replaced(n, areas, pair, lost);
+                continue;
+            }
+            if let Some(clip) = n.clipping_path() {
+                self.clip_fonts(clip);
+            }
+            if !self.omit_masks
+                && let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
+            {
+                self.lost_type_in(std::slice::from_ref(&mask.drawn_art()), areas, pair, lost);
+            }
+            match &n.kind {
+                // The writer reports the type it had, as text or as outlines.
+                NodeKind::Text(_) if same => {}
+                NodeKind::Text(_) => self.replaced(n, areas, pair, lost),
+                NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
+                    // Effects can move the members.
+                    let still = n.appearance.effects.is_empty();
+                    let areas = areas.filter(|_| still);
+                    // Type outside the clipping path draws nothing.
+                    let bounds = if *clip && still { self.written_bounds(n) } else { None };
+                    let clipped = bounds.map(|bounds| PrintAreas::Clip(bounds, areas));
+                    self.lost_type_in(children, clipped.as_ref().or(areas), pair, lost);
+                }
+                NodeKind::SymbolInstance { .. } if !same && pair.is_some() => self.replaced(n, areas, pair, lost),
+                NodeKind::SymbolInstance { symbol, .. } => {
+                    if lost.instances.insert(symbol.clone()) {
+                        lost.pending.push(symbol.clone());
+                    }
+                }
+                // The writers bend the outlines of the type in it, which they do not report as type.
+                NodeKind::Envelope { .. } if same => self.replaced(n, areas, None, lost),
+                // A blend, repeat, compound or intertwined object, or an envelope that became other art.
+                _ => match n.children().filter(|members| !members.is_empty()) {
+                    Some(members) if same => self.lost_type_in(members, None, pair, lost),
+                    Some(_) => self.replaced(n, areas, pair, lost),
+                    None => {}
+                },
+            }
+        }
+    }
+
+    /// Adds the fonts of the type that `n`, which is written as other art, draws. With `pair`, only those
+    /// that fewer type objects use in its written object than in the document's.
+    fn replaced(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, pair: Option<Pair<'_, '_>>, lost: &mut LostType<'a, '_>) {
+        if areas.is_some_and(|a| !self.meets(n, a)) {
+            return;
+        }
+        let fonts = self.fonts_drawn_by(n, lost);
+        if fonts.is_empty() {
+            return;
+        }
+        let Some(pair) = pair else {
+            self.fonts.extend(fonts);
+            return;
+        };
+        let (source, written) = lost.counts(pair);
+        self.fonts.extend(fonts.into_iter().filter(|(family, style, _)| {
+            let font = (family.clone(), style.clone());
+            written.of(&font) < source.of(&font).max(1)
+        }));
+    }
+
+    /// The fonts that `n` draws its type in, as if nothing was found before.
+    fn fonts_drawn_by(&mut self, n: &Node, lost: &mut LostType<'a, '_>) -> BTreeSet<UsedFont> {
+        let key = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } if n.extras().mask.is_none() => {
+                Some((symbol.clone(), format!("{:?} {:?}", n.extras().symbol_overrides, n.appearance.effects)))
+            }
+            _ => None,
+        };
+        if let Some(fonts) = key.as_ref().and_then(|key| lost.drawn.get(key)) {
+            return fonts.clone();
+        }
+        let found = (
+            std::mem::take(&mut self.fonts),
+            std::mem::take(&mut self.symbols),
+            std::mem::take(&mut self.overridden),
+            std::mem::take(&mut self.patterns),
+        );
+        self.node(n, None);
+        lost.replaced.extend(self.shown_symbols());
+        let fonts = std::mem::take(&mut self.fonts);
+        (self.fonts, self.symbols, self.overridden, self.patterns) = found;
+        if let Some(key) = key {
+            lost.drawn.insert(key, fonts.clone());
+        }
+        fonts
+    }
+}

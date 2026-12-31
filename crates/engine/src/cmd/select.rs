@@ -729,7 +729,8 @@ pub(crate) const CLEAR_MISSING_SELECTION: &str = "clearMissingSelection";
 /// Whether a selection command loads paint proxies. A replay step that prepares the selection
 /// for a specialized target leaves the proxies for the target command that follows.
 pub(crate) fn loads_paints(command: &str, params: &Value) -> bool {
-    (command.starts_with("select.") || command == "layer.target") && !(command == "select.set" && params[RESTORE_NEW_ART_ONLY] == true)
+    let selects = command.starts_with("select.") || command.starts_with("addon.select.") || command == "layer.target";
+    selects && !(command == "select.set" && params[RESTORE_NEW_ART_ONLY] == true)
 }
 
 /// Keep the surviving IDs of a saved selection. A departing tool leaves the current selection
@@ -1059,8 +1060,8 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.doc()?;
         // A selected top-level object is the only top-level object among the selected ones of
         // itself and its ancestors.
-        let selected = st.doc.ancestry(id).unwrap_or_default().into_iter().filter(|a| st.selection.contains(*a)).collect();
-        if super::edit::roots_of(&st.doc, selected) != [id] {
+        let selected: Vec<NodeId> = st.doc.ancestry(id).unwrap_or_default().into_iter().filter(|a| st.selection.contains(*a)).collect();
+        if super::edit::roots_in_paint_order(&st.doc, &selected) != [id] {
             return Err(bad("select.key", format!("object {id} is not a selected top-level object")));
         }
     }

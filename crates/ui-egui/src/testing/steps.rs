@@ -278,6 +278,11 @@ pub mod dialogs {
         pub fn open_replace_files(app: &crate::VectorcraftApp) -> Option<Vec<String>> {
             crate::dialogs::confirm::open_replace_files(app)
         }
+
+        /// The text under the question about replacing files as shown, while it is open.
+        pub fn open_replace_note(app: &crate::VectorcraftApp) -> Option<String> {
+            crate::dialogs::confirm::open_replace_note(app)
+        }
     }
 
     pub mod document_setup {
@@ -333,13 +338,14 @@ pub mod dialogs {
         pub const KEY: &str = crate::dialogs::relink::KEY;
     }
 
-    pub mod repeater_style {
-        pub fn open(app: &mut crate::VectorcraftApp) -> Result<(), String> {
-            crate::dialogs::repeater_style::open(app)
-        }
+    /// Repeat Options for a Repeater.
+    pub mod repeater_options {
+        /// The dialog's key in the window's dialogs.
+        pub const KEY: &str = crate::dialogs::repeater_options::KEY;
 
-        pub mod adjustment {
-            pub const KEY: &str = vectorcraft_ui_dialogs::repeater_style::adjustment::testing::KEY;
+        /// Opens the dialog on the first selected Repeater.
+        pub fn open(app: &mut crate::VectorcraftApp) -> Result<(), String> {
+            crate::dialogs::repeater_options::open(app)
         }
     }
 

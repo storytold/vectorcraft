@@ -8,6 +8,7 @@ use vectorcraft_color::{
     Color, ContourGradient, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch,
 };
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
+use vectorcraft_testkit::postscript::checked_page;
 
 use crate::*;
 
@@ -68,6 +69,43 @@ fn editable_eps_marker_requires_adjacent_complete_lines() {
 fn editable_eps_keeps_live_area_type_without_a_native_attachment() {
     let board = Rect::new(0.0, 0.0, 200.0, 200.0);
     editable_area_roundtrip(board, board, Point::new(0.0, 200.0));
+}
+
+/// The editing copy of an EPS keeps an inside stroke on a path and on type.
+#[test]
+fn editable_eps_keeps_inside_strokes_on_a_path_and_type() {
+    use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
+
+    let mut doc = doc_with(|d| {
+        let mut rect = path(d, shapes::rectangle(Rect::new(25.0, 25.0, 125.0, 75.0)), Paint::None, Paint::solid(Color::BLACK), 3.0);
+        rect.appearance.stroke_mut().unwrap().align = StrokeAlign::Inside;
+        let style = CharStyle {
+            size: 24.0,
+            stroke: Paint::solid(Color::rgb(0.25, 0.5, 0.75)),
+            stroke_width: 1.5,
+            stroke_align: StrokeAlign::Inside,
+            ..CharStyle::default()
+        };
+        let text = TextObject::point(Point::new(25.0, 125.0), "Editable", style);
+        vec![rect, Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
+    });
+    Arc::make_mut(&mut doc.layers[0]).name = Some("Inside strokes".into());
+
+    let options = opts(&doc);
+    let (editing, write_warnings) = eps_editing_data(&doc, &AiEditingOptions::default(), options.region).unwrap();
+    let editable = export(&doc, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    assert!(native(&editable.bytes).is_none());
+    let read = import_trusting(&editable.bytes, true, true).unwrap();
+    let layer = read.document.layers.iter().find(|l| l.name.as_deref() == Some("Inside strokes")).expect("the layer from the editing copy");
+    let [rect, text] = layer.children().unwrap().as_slice() else {
+        panic!("expected two editable objects; EPS write warnings: {write_warnings:?}; read warnings: {:?}", read.warnings);
+    };
+    assert!(matches!(rect.kind, NodeKind::Path { .. }));
+    let NodeKind::Text(t) = &text.kind else { panic!("expected editable text") };
+    assert_eq!(t.plain_text(), "Editable");
+    for node in [rect, text] {
+        assert_eq!(node.appearance.stroke().unwrap().align, StrokeAlign::Inside);
+    }
 }
 
 #[test]
@@ -344,70 +382,6 @@ fn dsc(ps: &str, key: &str) -> Option<String> {
     ps.lines().find_map(|l| l.strip_prefix(&prefix)).map(|v| v.trim().to_string())
 }
 
-/// The program, checked for balanced procedures, arrays, dictionaries, strings and graphics
-/// state saves (the syntax a PostScript interpreter would reject first); image data and comments
-/// are skipped.
-fn checked_page(ps: &str) -> String {
-    let mut code = String::new();
-    let mut lines = ps.lines();
-    while let Some(l) = lines.next() {
-        if !l.starts_with('%') {
-            code.push_str(l);
-            code.push('\n');
-        }
-        // Image data follows the procedure that reads it, up to the ASCII85 end marker.
-        if l.ends_with("} exec") {
-            assert!(lines.any(|d| d.contains("~>")), "image data ends");
-        }
-    }
-    let mut stack = vec![];
-    let mut chars = code.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '(' => {
-                let mut depth = 1;
-                while depth > 0 {
-                    match chars.next().expect("string closes") {
-                        '\\' => {
-                            chars.next();
-                        }
-                        '(' => depth += 1,
-                        ')' => depth -= 1,
-                        _ => {}
-                    }
-                }
-            }
-            '{' | '[' => stack.push(c),
-            // An ASCII85 string: its digits are data.
-            '<' if chars.peek() == Some(&'~') => {
-                let mut last = ' ';
-                loop {
-                    let c = chars.next().expect("ASCII85 string closes");
-                    if last == '~' && c == '>' {
-                        break;
-                    }
-                    last = c;
-                }
-            }
-            '<' if chars.peek() == Some(&'<') => {
-                chars.next();
-                stack.push('<');
-            }
-            '>' if chars.peek() == Some(&'>') => {
-                chars.next();
-                assert_eq!(stack.pop(), Some('<'), "dictionary closes");
-            }
-            '}' => assert_eq!(stack.pop(), Some('{'), "procedure closes"),
-            ']' => assert_eq!(stack.pop(), Some('['), "array closes"),
-            _ => {}
-        }
-    }
-    assert!(stack.is_empty(), "unclosed: {stack:?}");
-    let count = |op: &str| code.split_whitespace().filter(|t| *t == op).count();
-    assert_eq!(count("q"), count("Q"), "gsave and grestore pair up");
-    code
-}
-
 #[test]
 fn the_header_follows_dsc_and_the_file_ends_with_eof() {
     let d = doc_with(|d| vec![red_rect(d)]);
@@ -494,6 +468,25 @@ fn gradients_are_smooth_shadings_at_level_3_and_stepped_fills_at_level_2() {
     assert!(page_of(&radial, &EpsOptions { level: Level::Two, ..opts(&radial) }).contains("0 360 newpath arc fill"));
     let ps = text(&export(&linear, &EpsOptions { level: Level::Two, ..opts(&linear) }, None, None).unwrap());
     assert_eq!(dsc(&ps, "LanguageLevel").as_deref(), Some("2"));
+}
+
+#[test]
+fn smooth_axial_shading_encodes_both_hard_padding_colors() {
+    let stops = vec![
+        GradientStop::new(0.0, Color::rgb(1.0, 1.0, 0.0)),
+        GradientStop::new(0.0, Color::BLACK),
+        GradientStop::new(1.0, Color::BLACK),
+        GradientStop::new(1.0, Color::rgb(0.0, 1.0, 0.0)),
+    ];
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    g.geom = Some(vectorcraft_color::GradientGeom { start: Point::new(60.0, 50.0), end: Point::new(140.0, 50.0), aspect: 1.0, focal: None });
+    let d = doc_with(|d| {
+        let area = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0));
+        vec![path(d, area, Paint::Gradient(Box::new(g)), Paint::None, 0.0)]
+    });
+    let page = page_of(&d, &opts(&d));
+    assert!(page.contains("/C0 [1 1 0] /C1 [1 1 0]"), "left padding: {page}");
+    assert!(page.contains("/C0 [0 1 0] /C1 [0 1 0]"), "right padding: {page}");
 }
 
 /// PostScript has no conic shading: a conic is solid wedges about its center at both levels, each
@@ -1759,6 +1752,82 @@ fn spot_gradients_to_rgb_stops_along_and_across_strokes_leave_the_ink_out() {
         assert_eq!(warned(&out.warnings, SEPARATED), usize::from(keeps), "{mode:?}: {:?}", out.warnings);
         assert_eq!(warned(&out.warnings, INK_LEFT_OUT), usize::from(!keeps), "{mode:?}: {:?}", out.warnings);
     }
+}
+
+/// The outline of a square stroked with a gradient of `stops` along or across it (`mode`), in a document with
+/// the spot swatches Gold Ink and Leaf Ink.
+fn stroked_doc(stops: Vec<GradientStop>, mode: vectorcraft_doc::StrokeGradientMode) -> Document {
+    let mut d = doc_with(|_| vec![]);
+    d.swatches.extend([spot_swatch("Gold Ink", GOLD), spot_swatch("Leaf Ink", LEAF)]);
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let mut n = path(&mut d, shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 160.0)), Paint::None, paint, 8.0);
+    n.appearance.stroke_mut().unwrap().gradient_mode = mode;
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    d
+}
+
+/// Each slice of a gradient along or across a stroke is in the spot inks of the whole gradient, with their
+/// tints where it ends between two stops and at a midpoint off center. At Level 2 a gradient of one spot ink
+/// is a stepped fill in its tints.
+#[test]
+fn the_slices_of_a_spot_gradient_along_or_across_a_stroke_keep_its_inks() {
+    use vectorcraft_doc::StrokeGradientMode::{Across, Along};
+    let gold = |offset: f32, tint: f32| spot_stop(offset, "Gold Ink", GOLD, tint);
+    let moved = GradientStop { midpoint: 0.25, ..gold(0.0, 1.0) };
+    for (case, stops, mode, space, tints) in [
+        ("one ink along", vec![gold(0.0, 1.0), gold(1.0, 0.5)], Along, "VCsp0", vec!["/C0 [1] /C1 [0.875]", "/C0 [0.625] /C1 [0.5]"]),
+        ("one ink across", vec![moved, gold(1.0, 0.5)], Across, "VCsp0", vec!["/Bounds [0.25 ]", "/C0 [1] /C1 [0.75]", "/C0 [0.75] /C1 [0.5]"]),
+        (
+            "two inks along",
+            vec![gold(0.0, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)],
+            Along,
+            "VCdn0",
+            vec!["/C0 [1 0] /C1 [0.75 0.25]", "/C0 [0.75 0.25] /C1 [0.5 0.5]", "/C0 [0.25 0.75] /C1 [0 1]"],
+        ),
+        (
+            "a spot ink and magenta along",
+            vec![gold(0.0, 1.0), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0))],
+            Along,
+            "VCdn0",
+            vec!["/C0 [0 1] /C1 [0.25 0.75]", "/C0 [0.5 0.5] /C1 [0.75 0.25]"],
+        ),
+    ] {
+        let d = stroked_doc(stops, mode);
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let page = checked_page(&text(&out));
+        let missing: Vec<_> = tints.into_iter().filter(|tint| !page.contains(tint)).collect();
+        assert!(missing.is_empty(), "{case}: {missing:?} in {page}");
+        let shadings = page.matches("/ShadingType 2").count();
+        assert!(shadings >= 4, "{case}: {page}");
+        assert_eq!(page.matches(&format!("/ColorSpace {space} ")).count(), shadings, "{case}: {page}");
+        assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{case}: {:?}", out.warnings);
+    }
+    // The slices between two spot inks are in RGB there.
+    let azure = |offset: f32, tint: f32| spot_stop(offset, "Azure Ink", AZURE, tint);
+    let rose = spot_stop(1.0, "Rose Ink", ROSE, 1.0);
+    for (stops, rgb) in [(vec![azure(0.0, 1.0), azure(1.0, 0.5)], false), (vec![azure(0.0, 1.0), azure(0.5, 0.5), rose], true)] {
+        let mut d = stroked_doc(stops, Along);
+        d.swatches.extend([spot_swatch("Azure Ink", AZURE), spot_swatch("Rose Ink", ROSE)]);
+        let out = export(&d, &EpsOptions { level: Level::Two, ..opts(&d) }, None, None).unwrap();
+        let page = checked_page(&text(&out));
+        assert!(page.contains("VCsp0 setcolorspace ") && !page.contains(" k\n"), "{page}");
+        assert_eq!(page.contains(" rg\n"), rgb, "{page}");
+    }
+}
+
+/// Where one color space can't hold the inks of a gradient along a stroke, the slices between two spot stops
+/// are in the spot ink, and the others have the colors shown.
+#[test]
+fn slices_beside_an_rgb_stop_leave_the_spot_ink_out_of_their_own_piece() {
+    let gold = |offset: f32, tint: f32| spot_stop(offset, "Gold Ink", GOLD, tint);
+    let stops = vec![gold(0.0, 1.0), gold(0.5, 0.5), GradientStop::new(1.0, Color::rgb(0.2, 0.7, 0.4))];
+    let d = stroked_doc(stops, vectorcraft_doc::StrokeGradientMode::Along);
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    let page = checked_page(&ps);
+    assert!(page.contains("/C0 [1] /C1 [0.75]") && page.contains("/C0 [0.75] /C1 [0.5]"), "{page}");
+    assert!(page.contains("/ColorSpace VCsp0 ") && page.contains("/ColorSpace /DeviceRGB "), "{page}");
+    assert!(!ps.contains("/DeviceN ["), "{ps}");
 }
 
 /// The process inks of an RGB stop count toward the 32 colorants of a DeviceN space, and many RGB
@@ -3524,6 +3593,28 @@ fn a_contour_gradient_leaves_its_zero_ink_cells_clear_only_when_overprinting() {
     assert!(!page(false).contains("/ImageType 4"), "the same cells knock out without overprint");
 }
 
+/// The noise of a dithered contour gradient puts no ink on a plate where the gradient has none: one that
+/// is white throughout and overprints has no image, and the art below it stays.
+#[test]
+fn a_dithered_contour_gradient_adds_no_ink_to_a_plate() {
+    let page = |end| {
+        let mut d = doc_with(|d| {
+            let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, end)];
+            let gradient = Gradient { dither: true, ..Gradient::new(GradientKind::Contour, stops) };
+            let shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+            let mut node = path(d, shape, Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None, 0.0);
+            if let Some(AppearanceItem::Fill(fill)) = node.appearance.items.first_mut() {
+                fill.overprint = true;
+            }
+            vec![node]
+        });
+        d.setup.discard_white_overprint = false;
+        let o = EpsOptions { level: Level::Three, ..opts(&d) };
+        crate::scene::Scene::new(&d, &o).on_plate(true).run().body
+    };
+    assert_eq!([Color::BLACK, Color::WHITE].map(|end| page(end).contains("/ImageType ")), [true, false]);
+}
+
 /// A contour gradient on a page that has no room for its whole image takes a coarser one, which stays
 /// within the page. Only a page without room for that takes the gradient's first color.
 #[test]
@@ -4882,18 +4973,6 @@ fn level_preview_and_overprint_ids_read_back() {
     assert_eq!(Preview::from_id("tiff"), None);
     assert_eq!(Overprint::from_id("DISCARD"), Some(Overprint::Discard));
     assert_eq!(Overprint::from_id(""), None);
-}
-
-#[test]
-fn a_rich_document_is_well_formed_at_both_levels() {
-    let d = (*vectorcraft_testkit::fixtures::rich_session().doc().unwrap().doc).clone();
-    for level in Level::ALL {
-        for cmyk in [false, true] {
-            let out = export(&d, &EpsOptions { level, cmyk, ..opts(&d) }, None, None).unwrap();
-            let page = checked_page(&text(&out));
-            assert!(page.lines().count() > 50, "{page}");
-        }
-    }
 }
 
 /// A colour bitmap glyph (emoji) is written as an image where it sits; the type's fill doesn't

@@ -212,7 +212,7 @@ struct ShownInputs {
 const RULERS: [(&str, &str); 3] = [("view.rulers", "ruler"), ("view.grid", "grid-3x3"), ("view.transparencyGrid", "square-dashed")];
 
 /// The Guides section's commands with their icons.
-const GUIDES: [(&str, &str); 2] = [("view.guides", "layout-grid"), ("view.smartGuides", "sparkles")];
+const GUIDES: [(&str, &str); 2] = [("view.guides", "dc-guide-vertical"), ("view.smartGuides", "sparkles")];
 
 /// Whether each of `commands` is on ([`crate::menus::toggle_on`]), in their order.
 fn shown(app: &VectorcraftApp, commands: &[(&str, &str)]) -> [bool; 3] {
@@ -311,6 +311,7 @@ fn preferences_body(p: &mut PreferencesProps<'_>, ui: &mut Ui) {
     tests::count_run();
     Field::new(tl!("Keyboard Increment")).show(ui, |ui, _| {
         // The engine's own range for the preference (`prefscmds.rs`): a larger value is an error.
+        // test-lint: allow untargeted-field a preference, which no selection changes
         let out = NumberField::length(tl!("Keyboard Increment"), Bind::given(Some(p.increment)), p.lengths).range(0.001..=1296.0).show(ui);
         for event in out.edit.events.iter() {
             p.picked.send(PreferencePick::Number("keyboardIncrement", event.clone()));
@@ -318,6 +319,7 @@ fn preferences_body(p: &mut PreferencesProps<'_>, ui: &mut Ui) {
     });
     Field::new(tl!("Constrain Angle")).show(ui, |ui, _| {
         // The engine's own range for the preference, and the decimals its Preferences row commits.
+        // test-lint: allow untargeted-field a preference, which no selection changes
         let field = NumberField::new(tl!("Constrain Angle"), Bind::given(Some(p.angle)))
             .unit_kind(UnitKind::Degrees)
             .range(-360.0..=360.0)

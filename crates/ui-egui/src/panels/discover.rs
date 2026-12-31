@@ -237,6 +237,17 @@ fn set_query(app: &mut VectorcraftApp, query: &str) {
     app.ui.discover.selected = None;
 }
 
+/// Shows the Help panel with the menu command `id` picked, so that the panel tells where its menu row is. When several
+/// rows run the command, `params` picks the row with these params; null picks the first.
+pub(crate) fn show_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<Value, String> {
+    let named = |hit: &Hit| hit.kind == "command" && hit.id == id && (params.is_null() || hit.params == *params);
+    let label = command_hits(app).into_iter().find(|(_, hit)| named(hit)).map(|(_, hit)| hit.label);
+    let label = label.ok_or_else(|| format!("no menu has the command {id}"))?;
+    set_query(app, &label);
+    let at = app.ui.discover.results.iter().position(named);
+    app.run("help.discover.choose", json!({"index": at}))
+}
+
 pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let spec = menus::UI_COMMANDS.iter().find(|spec| spec.0 == id && id.starts_with("help.discover"))?;
     if !(p.is_object() || p.is_null()) {
@@ -265,7 +276,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
                 set_query(app, query);
             }
             app.ui.discover.focus = true;
-            crate::panel_docking::reveal_panel(app, ID).map(|_| results(app))
+            crate::panel_docking::reveal_tool_panel(app, ID).map(|_| results(app))
         }
         "help.discover.choose" => {
             let hit = p
@@ -282,17 +293,17 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
                 _ => Ok(json!({"command": hit.id, "path": hit.path, "shortcut": hit.shortcut})),
             };
             outcome.and_then(|outcome| {
-                crate::panel_docking::reveal_panel(app, ID)?;
+                crate::panel_docking::reveal_tool_panel(app, ID)?;
                 app.ui.discover.selected = Some(index);
                 app.ui.discover.focus = true;
                 Ok(json!({"result": hit, "location": outcome}))
             })
         }
-        "help.discover.back" => {
+        "help.discover.back" => crate::panel_docking::reveal_tool_panel(app, ID).map(|_| {
             app.ui.discover.selected = None;
             app.ui.discover.focus = true;
-            Ok(results(app))
-        }
+            results(app)
+        }),
         _ => return None,
     })
 }

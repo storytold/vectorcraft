@@ -3,7 +3,7 @@
 use crate::{ImportOptions, ImportReport, TextAs, import_with_report};
 use std::sync::Arc;
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Node, NodeKind, TextObject};
+use vectorcraft_doc::{Knockout, Node, NodeKind, TextObject};
 use vectorcraft_testkit::pdf::PdfPage;
 
 pub(super) fn stream(entries: &str, content: &[u8]) -> Vec<u8> {
@@ -415,6 +415,67 @@ fn actual_text_is_divided_over_lines_in_clips_groups_and_blend_modes_of_their_ow
     }
 }
 
+/// Alpha becomes shape within a span. In a knockout group each line keeps its part of the replacement, and the
+/// see-through one goes in a group that does not knock out. Outside one the line stays whole.
+#[test]
+fn actual_text_is_divided_where_alpha_becomes_shape_in_a_knockout_group_only() {
+    let states = "/ExtGState << /A << /AIS true >> /H << /ca 0.5 >> >>";
+    let open = |content: &str, form: &str| {
+        let group = format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Group << /S /Transparency /K true >> /Resources << /Font << /F 3 0 R >> {states} >>"
+        );
+        let bytes = custom_pdf(
+            &format!("ET /Span << /ActualText (one two) >> BDC {content} EMC BT"),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &format!("{states} /XObject << /G 6 0 R >>"),
+            &[stream(&group, form.as_bytes())],
+        );
+        import_with_report(&bytes, &ImportOptions::default()).unwrap()
+    };
+    let r = open("/G Do", &format!("{FIRST} q /A gs /H gs {SECOND} Q"));
+    assert_eq!(lines(&r), ["one ", "two"]);
+    let mut apart = vec![];
+    r.document.walk(|n| {
+        if n.knockout == Knockout::Off {
+            apart
+                .extend(n.children().into_iter().flatten().filter_map(|c| if let NodeKind::Text(t) = &c.kind { Some(t.plain_text()) } else { None }));
+        }
+    });
+    assert_eq!(apart, ["two"]);
+    assert_eq!(lines(&open("BT /F 20 Tf 1 0 0 1 20 700 Tm (x) Tj /A gs (y) Tj ET", "")), ["one two"]);
+}
+
+/// A letter of a Type 3 font drawn again at its place comes in as its art. With alpha as shape that art goes in a
+/// group that does not knock out in a knockout group, also one that starts within the span.
+#[test]
+fn a_type3_letter_drawn_again_with_alpha_as_shape_is_a_group_in_a_knockout_group() {
+    let font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /x 7 0 R >> \
+                /Encoding << /Type /Encoding /Differences [120 /x] >> /FirstChar 120 /LastChar 120 /Widths [1000] /Resources << >> >>";
+    let states = "/ExtGState << /A << /AIS true >> /O << /AIS false >> /H << /ca 0.5 >> >>";
+    let span = "/Span << /ActualText (one two) >> BDC";
+    let before = SECOND.replace("(y)", "(x)");
+    for (alpha, groups) in [("/A gs", 1), ("/O gs", 0)] {
+        let letters = format!("q 1 0 0 rg {FIRST} {alpha} /H gs 0 0 1 rg {FIRST} Q");
+        for (page, form) in
+            [("ET /G Do BT".to_string(), format!("{span} {letters} EMC")), (format!("ET {span} {before} /G Do EMC BT"), letters.clone())]
+        {
+            let dict = "/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Group << /S /Transparency /K true >>";
+            let group = format!("{dict} /Resources << /Font << /F 3 0 R >> {states} >>");
+            let glyph = stream("", b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f");
+            let form = stream(&group, format!("{form} 0 1 0 rg 100 100 5 5 re f").as_bytes());
+            let bytes = custom_pdf(&page, font.as_bytes(), &format!("{states} /XObject << /G 6 0 R >>"), &[form, glyph]);
+            let r = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+            let (mut paths, mut apart) = (0, 0);
+            r.document.walk(|n| {
+                paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+                let holds_path = n.children().is_some_and(|c| c.iter().any(|c| matches!(c.kind, NodeKind::Path { .. })));
+                apart += usize::from(n.knockout == Knockout::Off && holds_path);
+            });
+            assert_eq!((paths, apart), (2, groups), "{page} {alpha}: the letter and the square");
+        }
+    }
+}
+
 /// Each type object takes part of the right-to-left replacement when a clip splits one baseline.
 #[test]
 fn rtl_actual_text_is_divided_at_a_clip_on_the_same_baseline() {
@@ -476,6 +537,20 @@ fn actual_text_is_divided_after_an_empty_repeated_page_clip() {
     assert_eq!(lines(&open_artboard_clip_span(&content)), ["A", "B"]);
 }
 
+/// The inner artboard clip is empty too when the span drew a letter before it and has a space alone in it,
+/// also a space of a Type 3 font that paints a box.
+#[test]
+fn actual_text_is_divided_after_a_repeated_page_clip_with_a_space_alone() {
+    for font in ["F1", "T3"] {
+        let content = format!(
+            "/Span << /ActualText (ABC) >> BDC q {ROUND_UPPER} BT /F1 20 Tf 10 80 Td (A) Tj ET Q \
+             q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /{font} 20 Tf 10 40 Td ( ) Tj ET Q \
+             BT /F1 20 Tf 15.56 40 Td (B) Tj ET Q BT /F1 20 Tf 28.9 40 Td (C) Tj ET EMC"
+        );
+        assert_eq!(lines(&open_artboard_clip_span(&content)), ["A", "B", "C"], "a space in {font}");
+    }
+}
+
 /// When the inner artboard clip contains a visible letter, the letters on either side
 /// of the outer clip's end share a line of replacement text.
 #[test]
@@ -494,16 +569,21 @@ const OPEN_PAGE_CLIP: &str = "0 0 m 100 0 l 100 100 l 0 100 l W n";
 /// opens. A blend mode set between them doesn't: it is in effect only when something is drawn in it.
 const ROUND_UPPER: &str = "0 70 m 100 70 l 100 98 l 0 99 l h W n";
 
-/// Opens a 100 pt `.ai` page that draws `content`, with Helvetica as `/F1` and a blend mode `/M`. The
-/// page states its trim box, as one written from an artboard does: only text on a page without one is
-/// the notice of a file saved without its PDF part.
+/// Opens a 100 pt `.ai` page that draws `content`, with Helvetica as `/F1`, a Type 3 font `/T3` whose space
+/// paints a box and a blend mode `/M`. The page states its trim box, as one written from an artboard does:
+/// only text on a page without one is the notice of a file saved without its PDF part.
 fn open_artboard_clip_span(content: &str) -> ImportReport {
+    use vectorcraft_testkit::pdf::{first_extra, pdf_with};
+    let t3 = first_extra(1);
+    let type3 = super::textstroke::type3_font(t3, ' ', 600.0, "0 0 600 700 re f");
     let page = PdfPage {
-        resources: "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /M << /BM /Multiply >> >>".into(),
+        resources: format!(
+            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R >> /ExtGState << /M << /BM /Multiply >> >>"
+        ),
         entries: "/TrimBox [0 0 100 100] /PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
         ..PdfPage::new(100.0, 100.0, content)
     };
-    import_with_report(&vectorcraft_testkit::pdf::pdf(&[page], None), &ImportOptions::default()).unwrap()
+    import_with_report(&pdf_with(&[page], &type3.each_ref().map(String::as_str), None), &ImportOptions::default()).unwrap()
 }
 
 /// Each stroked type object gets replacement text when a matching page clip splits the second baseline.
@@ -673,11 +753,19 @@ fn actual_text_with_no_sensible_division_goes_to_the_first_line() {
 }
 
 /// A span of more glyphs than are kept for its end is divided over those kept only: its ActualText
-/// goes whole to their one line, not to the line after them too.
+/// goes whole to their one line, not to the line after them too. A warning says that the line after them is
+/// left out, if there is one.
 #[test]
 fn actual_text_over_more_glyphs_than_are_kept_comes_in_once() {
-    let content = format!("/Span << /ActualText (one two) >> BDC {} 0 -100 Td (y) Tj EMC", "(x) Tj 0 0 Td ".repeat(17_000));
-    assert_eq!(lines(&open(&content)), ["one two"]);
+    for (glyphs, after, want, told) in
+        [(17_000, "0 -100 Td (y) Tj", &["one two"][..], 1), (17_000, "", &["one two"][..], 0), (2, "0 -100 Td (y) Tj", &["one ", "two"][..], 0)]
+    {
+        let content = format!("/Span << /ActualText (one two) >> BDC {} {after} EMC", "(x) Tj 0 0 Td ".repeat(glyphs));
+        let report = open(&content);
+        assert_eq!(lines(&report), want, "{glyphs} glyphs, then {after:?}");
+        let warnings = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_TEXT_ON_FIRST_LINES).count();
+        assert_eq!(warnings, told, "{glyphs} glyphs, then {after:?}: {:?}", report.warnings);
+    }
 }
 
 /// So is a span whose few glyphs each stand for a very long text: past the bytes kept for its end, its
