@@ -410,14 +410,14 @@ impl FontFace {
     pub(crate) fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {
         skrifa::FontRef::from_index(self.data(), self.index).ok()
     }
-    /// Does the face have glyphs with colours of their own: colour bitmaps, COLR layers or SVG
-    /// documents?
+    /// Does the face have a table of glyphs with colours of their own: colour bitmaps, COLR layers or
+    /// SVG documents?
     pub fn has_colour_glyphs(&self) -> bool {
         self.colour_bitmaps || self.colour_layers || self.svg_glyphs
     }
-    /// Does glyph `gid` have a colour bitmap, COLR layers or an SVG document? Read from the face's
-    /// tables without drawing the glyph, so [`FontDb::colour_content`] can still give none, for a
-    /// bitmap, layers or a document that do not read.
+    /// Does glyph `gid` have COLR layers, an SVG document or a PNG bitmap within the size limits?
+    /// Read from the face's tables without drawing the glyph, so [`crate::FontDb::colour_content`]
+    /// can still give none, for a bitmap, layers or a document that do not read.
     pub fn is_colour_glyph(&self, gid: u32) -> bool {
         self.has_colour_glyphs()
             && self.skrifa().is_some_and(|f| {
