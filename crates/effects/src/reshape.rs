@@ -671,7 +671,7 @@ pub fn has_painted_stroke_effect(n: &Node) -> bool {
 /// Does `n` have a live-effect plug-in that paints what it returns ([`painted_plugin`]), its own or
 /// on a fill or stroke that paints, or an effect of its own that [`works_on_art`]? One on a hidden
 /// fill or stroke draws nothing.
-fn painting_plugin_draws(n: &Node) -> bool {
+pub fn painting_plugin_draws(n: &Node) -> bool {
     n.appearance.effects.iter().any(works_on_art)
         || paints_pieces(&n.appearance.effects)
         || n.appearance.items.iter().any(|i| crate::draws(i) && paints_pieces(i.effects()))

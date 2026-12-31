@@ -178,6 +178,7 @@ pub use reshape::PendingRowEffects;
 pub use reshape::builds_solid;
 pub use reshape::clear_clipping_text_paint;
 pub use reshape::inline_graphics_held;
+pub use reshape::painting_plugin_draws;
 pub use reshape::type_path_draws;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, MarkedFrames, MarkedFramesAround, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects,
