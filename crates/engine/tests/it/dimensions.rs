@@ -1764,6 +1764,36 @@ fn outline_stroke_leaves_a_dimension_selected_with_its_art_as_it_is() {
     keeps_its_own_lines_and_label("object.path.outlineStroke");
 }
 
+/// Object › Expand on a group with a dimension and the art it measures, in an envelope, leaves the box that the
+/// envelope maps from as it is, also when the outlines of the art's stroke reach past the art.
+#[test]
+fn expand_keeps_the_box_of_an_envelope_around_a_dimension_and_its_art() {
+    let mut s = session();
+    let art_id = run(&mut s, "shape.rectangle", json!({"x":100,"y":100,"width":72,"height":72}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setStroke", json!({"ids":[art_id],"color":"#000000"}));
+    run(&mut s, "select.set", json!({"ids":[art_id]}));
+    run(&mut s, "stroke.set", json!({"weight":20}));
+    let source = json!({"kind":"segment","edge":{"node":art_id,"subpath":0,"segment":0}});
+    let id = run(&mut s, "dimension.create", json!({"source":source,"offset":120}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids":[art_id, id]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "object.envelope.makeWithMesh", json!({"rows":1,"cols":1}));
+    let envelope = s.doc().unwrap().doc.parent_of(NodeId(group)).unwrap();
+    let box_of = |s: &Session| vectorcraft_doc::live::envelope_source(s.doc().unwrap().doc.node(envelope).unwrap()).unwrap().bounds;
+    let before = box_of(&s);
+    assert!(before.width().max(before.height()) > 100.0, "the dimension is outside the art: {before:?}");
+    let label = text(&s, id);
+
+    s.select(|_, sel| sel.set([NodeId(group)])).unwrap();
+    run(&mut s, "object.expand", json!({}));
+    assert_eq!(text(&s, id), label, "the dimension is back in its group");
+    let NodeKind::Envelope { options, .. } = &s.doc().unwrap().doc.node(envelope).unwrap().kind else { panic!("the envelope stays") };
+    assert_ne!(options.bounds_shift, [0.0; 4], "the outlines of the stroke reach past the art");
+    let after = box_of(&s);
+    let moved = [after.x0 - before.x0, after.y0 - before.y0, after.x1 - before.x1, after.y1 - before.y1];
+    assert!(moved.iter().all(|side| side.abs() < 1e-6), "{before:?} became {after:?}");
+}
+
 /// A selected group whose blur Expand Appearance turns into an image takes the dimension it holds,
 /// with the art it measures, into that image.
 #[test]

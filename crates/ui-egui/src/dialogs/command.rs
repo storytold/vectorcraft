@@ -1015,7 +1015,7 @@ fn previews(command: &str) -> bool {
 /// Does Repeat Options preview, whichever fields the dialog opened with? The first selected repeat decides, as it
 /// decides the dialog's fields ([`crate::panels::pattern_options::repeat_fields`]). A Grid, Radial or Mirror repeat
 /// does. The public page for the grid options lists a Preview checkbox; the one for radial and mirror repeats is
-/// VectorCraft's own. A Repeater does not: its options are in Repeater Style.
+/// VectorCraft's own. A Repeater does not: it has a dialog of its own (`repeater_options`).
 fn first_selected_previews(app: &VectorcraftApp) -> bool {
     let first = vectorcraft_engine::cmd::selected_repeats(&app.session).first().copied();
     let Some(NodeKind::Repeat(spec)) = first.and_then(|id| app.session.active()?.doc.node(id)).map(|node| &node.kind) else { return false };

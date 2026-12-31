@@ -1,7 +1,7 @@
 //! The art of a document that a plot leaves out, by the reason why.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use craft_geom::{PathData, bez::has_length};
 use kurbo::PathSeg;
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::node::ClipPaint;
-use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Symbol, split_clipping_path};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, split_clipping_path};
 
 use super::{MAX_NEST, PlacedBoxes, adds_plot_art, paints, plots_nothing, top_stroke};
 
@@ -329,4 +329,77 @@ pub(super) fn document_with_center_lines(doc: &Document) -> Option<Document> {
         }
     }
     Some(d)
+}
+
+/// `doc` with an empty mask that hides nothing in place of each opacity mask, in its layers and in the art
+/// of its symbols, whose art baking or placing makes ([`makes_art`]). A plot draws no masks, so none of
+/// that art counts toward the limits on what its effects make. The objects stay masked, for the warning.
+/// `None` when no mask changes.
+pub(super) fn document_without_made_masks(doc: &Document) -> Option<Document> {
+    let mut makes = HashMap::new();
+    let layers = without_made_masks(&doc.layers, &mut makes);
+    let symbols: Vec<(usize, Arc<Node>)> =
+        doc.symbols.iter().enumerate().filter_map(|(i, s)| Some((i, without_made_masks(std::slice::from_ref(&s.art), &mut makes)?.pop()?))).collect();
+    if layers.is_none() && symbols.is_empty() {
+        return None;
+    }
+    let mut d = doc.clone();
+    d.keep_inline_sizes_of(doc);
+    if let Some(layers) = layers {
+        d.layers = layers;
+    }
+    for (i, art) in symbols {
+        if let Some(s) = d.symbols.get_mut(i) {
+            s.art = art;
+        }
+    }
+    Some(d)
+}
+
+/// [`document_without_made_masks`] for `nodes` and what is in them. `makes` has the answers of
+/// [`makes_art`] so far, by the address of the mask's art, which objects can share.
+fn without_made_masks(nodes: &[Arc<Node>], makes: &mut HashMap<*const Node, bool>) -> Option<Vec<Arc<Node>>> {
+    let mut out: Option<Vec<Arc<Node>>> = None;
+    for (i, n) in nodes.iter().enumerate() {
+        let mask = n.extras().mask.as_deref();
+        let made = mask.is_some_and(|m| *makes.entry(Arc::as_ptr(&m.art)).or_insert_with(|| makes_art(&m.art)));
+        let members = n.children().and_then(|c| without_made_masks(c, makes));
+        if !made && members.is_none() {
+            continue;
+        }
+        let mut new = (**n).clone();
+        if made && let Some(mask) = new.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            mask.art = Arc::new(Node::group(NodeId(0), vec![]));
+            (mask.clip, mask.invert) = (false, false);
+        }
+        if let (Some(members), Some(held)) = (members, new.children_mut()) {
+            *held = members;
+        }
+        if let Some(slot) = out.get_or_insert_with(|| nodes.to_vec()).get_mut(i) {
+            *slot = Arc::new(new);
+        }
+    }
+    out
+}
+
+/// Does `art`, the art of an opacity mask, hold live objects, symbol instances, placed files or geometry
+/// effects, of an object or of one of its fills and strokes, also in the masks in it?
+fn makes_art(art: &Node) -> bool {
+    let mut makes = false;
+    vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
+        let live = matches!(
+            n.kind,
+            NodeKind::SymbolInstance { .. }
+                | NodeKind::Blend { .. }
+                | NodeKind::Envelope { .. }
+                | NodeKind::Repeat(_)
+                | NodeKind::PlacedDocument(_)
+                | NodeKind::Intertwine { .. }
+        );
+        makes = makes
+            || live
+            || vectorcraft_effects::has_geometry(&n.appearance.effects)
+            || n.appearance.items.iter().any(|item| vectorcraft_effects::has_geometry(item.effects()));
+    });
+    makes
 }

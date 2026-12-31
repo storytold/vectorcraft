@@ -1,12 +1,16 @@
 //! Colour bitmap glyphs (`sbix`, as in Apple Color Emoji, and `CBDT`/`CBLC`, as in Noto Color
-//! Emoji): the PNG of a glyph's largest strike, placed in font units. Other graphic types (`sbix`
-//! `dupe`, `flip`, `jpg `, `tiff`; `CBDT` BGRA and mask data) and `EBDT` (hinting bitmaps of
-//! outline fonts) draw nothing.
+//! Emoji): the PNG of a glyph's largest strike, placed in font units. An `sbix` record can name the
+//! glyph whose picture it draws instead of holding one (`dupe`), or draw it mirrored (`flip`).
+//! It is followed once, to a PNG in the same strike, and only for a glyph without a PNG of its own.
+//! Other graphic types (`sbix` `jpg `, `tiff`; `CBDT` BGRA and mask data) and `EBDT` (hinting
+//! bitmaps of outline fonts) draw nothing.
 
 use kurbo::{Affine, Rect};
-use skrifa::GlyphId;
-use skrifa::bitmap::{BitmapData, BitmapFormat, BitmapStrikes, Origin};
-use skrifa::instance::Size;
+use skrifa::bitmap::{BitmapData, BitmapFormat, BitmapGlyph, BitmapStrikes, Origin};
+use skrifa::instance::{LocationRef, Size};
+use skrifa::raw::TableProvider;
+use skrifa::raw::tables::sbix::Sbix;
+use skrifa::{GlyphId, MetadataProvider};
 use vectorcraft_doc::ImageBlob;
 
 /// The most pixels along either side of a glyph image read from a font, as its PNG header gives
@@ -27,6 +31,9 @@ pub struct GlyphImage {
     pub height: u32,
     /// Pixel space (0..width, 0..height, y down) → font units (y down, as outlines are).
     pub xf: Affine,
+    /// The font's record for the glyph names another glyph's picture (`sbix` `dupe` and `flip`),
+    /// which a writer that draws the font's own glyphs may not follow.
+    pub from_other_glyph: bool,
 }
 
 impl GlyphImage {
@@ -41,6 +48,13 @@ pub(crate) fn has_colour_bitmaps(font: &skrifa::FontRef<'_>) -> bool {
     strikes(font).is_some()
 }
 
+/// Does `font` hold a PNG of glyph `gid`'s own, whether or not [`glyph_image`] takes it? Looked up
+/// as writers that draw a font's own glyphs do: in the font's first bitmap table alone.
+pub(crate) fn has_png(font: &skrifa::FontRef<'_>, gid: u32) -> bool {
+    let glyph = font.bitmap_strikes().glyph_for_size(Size::unscaled(), GlyphId::new(gid));
+    glyph.is_some_and(|g| matches!(g.data, BitmapData::Png(_)))
+}
+
 fn strikes<'a>(font: &skrifa::FontRef<'a>) -> Option<BitmapStrikes<'a>> {
     [BitmapFormat::Sbix, BitmapFormat::Cbdt]
         .into_iter()
@@ -48,11 +62,63 @@ fn strikes<'a>(font: &skrifa::FontRef<'a>) -> Option<BitmapStrikes<'a>> {
         .find(|strikes| !strikes.is_empty())
 }
 
-/// Glyph `gid`'s image in its largest strike, if it is a PNG.
+/// How an `sbix` record that holds no picture draws the glyph it names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Named {
+    /// `dupe`: as it is.
+    Same,
+    /// `flip`: mirrored left to right.
+    Mirrored,
+}
+
+/// The picture that glyph `gid` takes from the glyph its record names, in the largest of `strikes`
+/// (`font`'s `sbix` table) where it does, and how it draws it.
+fn named_picture<'a>(font: &skrifa::FontRef<'a>, strikes: &BitmapStrikes<'a>, gid: GlyphId) -> Option<(BitmapGlyph<'a>, Named)> {
+    let sbix = font.sbix().ok()?;
+    let mut best: Option<(BitmapGlyph<'a>, Named)> = None;
+    for index in 0..strikes.len() {
+        let Some(strike) = strikes.get(index) else { continue };
+        if best.as_ref().is_some_and(|(g, _)| strike.ppem() <= g.ppem_y) {
+            continue;
+        }
+        // `get` gives PNG records alone, so a record that names a glyph is followed once.
+        let found = named_glyph(&sbix, index, gid).and_then(|(target, named)| Some((strike.get(target)?, named)));
+        best = found.or(best);
+    }
+    let (mut g, named) = best?;
+    // The picture keeps its own offset from the bearings of the glyph it is drawn for.
+    // Bearings default to zero when their metrics are unreadable, as with missing outline bounds.
+    let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+    g.bearing_x = metrics.left_side_bearing(gid).unwrap_or_default();
+    g.bearing_y = metrics.bounds(gid).unwrap_or_default().y_min;
+    Some((g, named))
+}
+
+/// The glyph that `gid`'s record in strike `index` of `sbix` names, and how it draws it.
+fn named_glyph(sbix: &Sbix<'_>, index: usize, gid: GlyphId) -> Option<(GlyphId, Named)> {
+    let record = sbix.strikes().get(index).ok()?.glyph_data(gid).ok()??;
+    let named = match &record.graphic_type().to_be_bytes() {
+        b"dupe" => Named::Same,
+        b"flip" => Named::Mirrored,
+        _ => return None,
+    };
+    let target = record.data().first_chunk::<2>()?;
+    Some((GlyphId::from(u16::from_be_bytes(*target)), named))
+}
+
+/// Glyph `gid`'s image in its largest strike that holds a PNG for it, else the one its `sbix`
+/// record names.
 pub(crate) fn glyph_image(font: &skrifa::FontRef<'_>, upem: f64, gid: u32) -> Option<GlyphImage> {
     let strikes = strikes(font)?;
     let sbix = strikes.format() == Some(BitmapFormat::Sbix);
-    let g = strikes.glyph_for_size(Size::unscaled(), GlyphId::new(gid))?;
+    let gid = GlyphId::new(gid);
+    // The glyph's own PNG comes first, even in a smaller strike: writers that draw a font's own
+    // glyphs draw that one too.
+    let (g, named) = match strikes.glyph_for_size(Size::unscaled(), gid) {
+        Some(g) => (g, None),
+        None if sbix => named_picture(font, &strikes, gid).map(|(g, named)| (g, Some(named)))?,
+        None => return None,
+    };
     let BitmapData::Png(png) = g.data else { return None };
     // The size the PNG decodes to is its header's (`CBDT`'s own metrics may say otherwise).
     let (w, h) = png_size(png)?;
@@ -79,7 +145,12 @@ pub(crate) fn glyph_image(font: &skrifa::FontRef<'_>, upem: f64, gid: u32) -> Op
     if !(left.is_finite() && top.is_finite()) {
         return None;
     }
-    Some(GlyphImage { blob: ImageBlob::png(png.to_vec()), width: w, height: h, xf: Affine::new([sx, 0.0, 0.0, sy, left, -top]) })
+    // A mirrored picture turns over inside its own box.
+    let xf = match named {
+        Some(Named::Mirrored) => Affine::new([-sx, 0.0, 0.0, sy, left + f64::from(w) * sx, -top]),
+        Some(Named::Same) | None => Affine::new([sx, 0.0, 0.0, sy, left, -top]),
+    };
+    Some(GlyphImage { blob: ImageBlob::png(png.to_vec()), width: w, height: h, xf, from_other_glyph: named.is_some() })
 }
 
 /// Whether PNG `bytes` has a chunk of compressed metadata (a colour profile, compressed text): a
