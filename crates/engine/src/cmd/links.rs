@@ -51,7 +51,7 @@ pub use vectorcraft_flatten::plates::with_brush_art;
 pub(super) use vectorcraft_flatten::plates::{document_plate_usage, mapped_plate_names, rename_image_plates, visit_plate_images};
 pub(crate) use vectorcraft_import::load::{kept_unread, readable, readable_and_kept};
 
-use super::fileio::{self, FileBytes, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
+use super::fileio::{self, FileBytes, RasterImage, absolute_path, file_created, file_stamp, read_file, write_data_file};
 use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, ids_param, object_param, recorded_switch_or, recorded_text, str_param, switch_or,
@@ -7453,7 +7453,7 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     // Read before writing: pixels that can't be read leave no file behind.
     let inks = ShownInks::in_document(&st.doc, n.extras().embedded_profile);
     let img = linked_image(&bytes, Some(&path), Some(&inks))?;
-    write_file(&path, &bytes)?;
+    write_data_file(s, &path, &bytes, C)?;
     let link = link_info(&path, &bytes);
     // The colors the image's mask hides, in the numbers of the file's pixels. A colorized image
     // keeps its numbers.

@@ -1315,7 +1315,9 @@ fn kept_settings_of_the_wrong_type_still_export() {
     let error = s.execute("document.exportForScreens", &json!({"exportPreset": "Old", "settings": {"png": 1}})).unwrap_err().to_string();
     assert!(error.contains("`settings.png`"), "{error}");
     let read = json!({"formats": [{"format": "png"}], "settings": {"jpg": {"quality": 80}}});
-    let exported = s.execute("document.exportPresets.export", &json!({})).unwrap();
+    let error = s.execute("document.exportPresets.export", &json!({"path": 5})).unwrap_err().to_string();
+    assert!(error.contains("`path` must be a string"), "{error}");
+    let exported = s.execute("document.exportPresets.export", &json!({"path": null})).unwrap();
     let file: Value = serde_json::from_str(exported["data"].as_str().unwrap()).unwrap();
     assert_eq!(file["presets"][0]["settings"], read);
     let legacy_file = json!({"format": "vcexportpresets", "presets": [{"name": "Imported", "settings": old}]}).to_string();

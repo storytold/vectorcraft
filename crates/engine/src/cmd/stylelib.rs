@@ -503,7 +503,8 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     check_tile_brushes(&lib, C, RECOVERY)?;
     check_library_tiles(&lib, C, RECOVERY)?;
     let mut out = json!({ "count": lib.len() });
-    s.style_libraries.write(p, &lib.name, STYLES_EXT, FileData::Text(style_libs::write(&lib)), &mut out, C)?;
+    let files = super::fileio::DataFiles::of(s, C);
+    s.style_libraries.write(p, &lib.name, STYLES_EXT, FileData::Text(style_libs::write(&lib)), &mut out, &files)?;
     if style_libs::draws_differently_in_earlier_apps(&lib) {
         out["warnings"] = json!([EARLIER_APPS_DIFFER]);
     }

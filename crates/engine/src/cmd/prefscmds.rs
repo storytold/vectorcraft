@@ -1483,7 +1483,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     match path {
         Some(path) => {
-            super::fileio::write_file(path, text.as_bytes())?;
+            super::fileio::write_data_file(s, path, text.as_bytes(), C)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),

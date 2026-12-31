@@ -228,9 +228,13 @@ pub(super) fn psd_comp_cancelled(error: &str) -> Option<EngineError> {
 
 mod access;
 mod commands;
+mod data_file;
 mod export_names;
 mod formats;
 mod new_names;
+
+pub use data_file::check_data_file;
+pub(crate) use data_file::{DataFiles, write_data_file};
 
 pub use new_names::{NewNames, asking_if_taken, asks_about_taken, expect_new, expects_new, settle_new};
 
