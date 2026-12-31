@@ -7323,18 +7323,19 @@ fn data_in_the_symbols_of_type_and_the_patterns_of_instances_gives_a_warning() {
 #[test]
 fn data_in_the_tile_or_the_brush_that_an_object_draws_with_gives_a_warning() {
     use vectorcraft_doc::pattern::pattern_paint;
+    type Change = fn(&mut Appearance);
     // A stroke of the pattern with the brush `name`.
     fn brushed(a: &mut Appearance, name: &str) {
         *a = Appearance::basic(Paint::None, pattern_paint("Dots"), 2.0);
         a.stroke_mut().unwrap().brush = Some(name.into());
     }
-    let warned = |paint: fn(&mut Appearance)| {
+    let warned = |paint: Change| {
         let mut doc = noted_resources();
         let mut n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), red(), red());
         paint(&mut n.appearance);
         data_warned(doc, n)
     };
-    let cases: [(&str, bool, fn(&mut Appearance)); _] = [
+    let cases: [(&str, bool, Change); _] = [
         ("plain colors", false, |_| {}),
         ("a hidden pattern stroke", false, |a| {
             *a = Appearance::basic(red(), pattern_paint("Dots"), 2.0);
