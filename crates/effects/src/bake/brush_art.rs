@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use craft_geom::{BezPath, Rect};
+use craft_geom::{BezPath, Rect, Shape};
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, MAX_COORD, Node, NodeKind, StrokeLayer, SymbolBoxes};
@@ -29,6 +29,9 @@ pub struct BrushArtBaker {
     clip_slices: bool,
     state: RefCell<Option<State>>,
 }
+
+/// The fallback reach for unmeasurable brush art, equal to the full span of an infinite canvas on either axis.
+pub const UNMEASURED_REACH: f64 = 2.0 * vectorcraft_doc::MAX_COORD_INFINITE;
 
 /// What the strokes baked so far leave for the next.
 struct State {
@@ -93,6 +96,19 @@ impl BrushArtBaker {
     /// The box of what the brush of `stroke` draws along `path` ([`BrushLookup::box_along`]), with the live
     /// effects in its art and the room of the raster effects among them. The pieces come off `left`.
     pub fn box_along(&self, symbols: &SymbolBoxes, brushes: &BrushLookup, path: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Option<Rect> {
+        self.box_along_counting(symbols, brushes, (path, stroke), left, None)
+    }
+
+    /// [`Self::box_along`], which sets `made` to the objects, anchors and bytes of type in the measured
+    /// pieces when the brush art has live effects.
+    fn box_along_counting(
+        &self,
+        symbols: &SymbolBoxes,
+        brushes: &BrushLookup,
+        (path, stroke): (&BezPath, &StrokeLayer),
+        left: &mut usize,
+        made: Option<&mut usize>,
+    ) -> Option<Rect> {
         let doc = symbols.document();
         let (brush, stroke) = brushes.resolved_stroke(doc, stroke)?;
         if !has_live_art(&brush) {
@@ -101,6 +117,9 @@ impl BrushArtBaker {
         let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, &stroke, left);
         // Pieces that already hold too much are measured as they are.
         let pieces = if *left == 0 { pieces } else { self.measure(doc, pieces) };
+        if let Some(made) = made {
+            *made = pieces.iter().map(vectorcraft_brush::piece_size).fold(0, usize::saturating_add);
+        }
         pieces.iter().filter_map(|piece| painted_box(symbols, piece)).reduce(|a, b| a.union(b))
     }
 
@@ -125,6 +144,39 @@ impl BrushArtBaker {
             Ok(Some(None)) => 0.0,
             Ok(None) | Err(_) => MAX_COORD,
         }
+    }
+
+    /// How far past the paths they follow the brushed strokes of `n` and of the objects in it paint, when a
+    /// brush they draw with has live effects in its art. Those are the paths as the effects of `n` and of the
+    /// objects around them leave them, so a caller grows a box that holds them. 0 when no such brush is
+    /// drawn, and [`UNMEASURED_REACH`] when the art can't be measured.
+    pub fn reach_past_paths(&self, symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node) -> f64 {
+        let mut left = crate::MAX_LOOKED_AT;
+        self.reach_past_paths_within(symbols, brushes, n, &mut left)
+    }
+
+    /// [`Self::reach_past_paths`], which counts the objects visited and the objects, anchors and bytes
+    /// of type in the plain brush pieces and the pieces measured with live effects against `left`.
+    /// A stroke whose plain pieces use up the count cannot be measured. If the baked pieces use up the
+    /// count, that stroke is measured and later strokes are skipped. Returns [`UNMEASURED_REACH`] if the
+    /// measurement is incomplete.
+    pub fn reach_past_paths_within(&self, symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node, left: &mut usize) -> f64 {
+        if !draws_live_brush_art(symbols, brushes, n) {
+            return 0.0;
+        }
+        let mut most = 0.0_f64;
+        let mut brush = |path: &BezPath, stroke: &StrokeLayer, left: &mut usize| {
+            let mut made = 0;
+            let art = self.box_along_counting(symbols, brushes, (path, stroke), left, Some(&mut made));
+            // Keep one count for the current stroke if its plain pieces fit with room left for baking.
+            *left = left.saturating_sub(made).max(1.min(*left));
+            let art = art?;
+            let along = path.bounding_box();
+            most = [along.x0 - art.x0, along.y0 - art.y0, art.x1 - along.x1, art.y1 - along.y1].into_iter().fold(most, f64::max);
+            Some(art)
+        };
+        let measured = discarding_losses(|| crate::brush_box::brush_art_box(symbols.document(), n, left, &mut brush));
+        if measured.is_some() { most } else { UNMEASURED_REACH }
     }
 
     fn baked(&self, doc: &Document, pieces: Vec<Node>, counts: bool) -> Vec<Node> {

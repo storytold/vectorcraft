@@ -2191,7 +2191,7 @@ fn own_art_holds<'a>(symbols: &'a SymbolBoxes, name: &str, wanted: &dyn Fn(&Node
 
 /// Does the art of a symbol shown by `n` as an instance or inline graphic hold an object that
 /// `wanted` accepts ([`symbol_art_holds`])?
-pub(super) fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
+pub(crate) fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
     any_shown_symbol(n, |name| symbol_art_holds(symbols, name, kind, wanted))
 }
 
@@ -2219,7 +2219,7 @@ fn draws_live_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
         _ => false,
     };
     if live {
-        let paints = |c: &Node| crate::brush_fx::pad(symbols, c) > 0.0 || effects::has_painted_effects(c);
+        let paints = |c: &Node| crate::brush_fx::draws_brushed(symbols, c) || effects::has_painted_effects(c);
         let mut brushed = false;
         n.walk(&mut |c| {
             brushed = brushed || paints(c) || shown_symbol_art_holds(symbols, c, "live brush paint", &paints);

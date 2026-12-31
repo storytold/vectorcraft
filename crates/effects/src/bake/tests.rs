@@ -12469,18 +12469,69 @@ fn live_effects_in_brush_art_reach_past_the_stroke() {
             &mut d,
             &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, size: (size, size), ..Default::default() }) }],
         );
-        BrushArtBaker::default().reach(&d.symbol_boxes(), &BrushLookup::default(), &n)
+        let (baker, symbols, brushes) = (BrushArtBaker::default(), d.symbol_boxes(), BrushLookup::default());
+        let (reach, past_path) = (baker.reach(&symbols, &brushes, &n), baker.reach_past_paths(&symbols, &brushes, &n));
+        // The path has no width, so the distance from it is up to half the stroke more.
+        assert!(
+            if reach == 0.0 { past_path == 0.0 } else { (past_path - reach - 0.25).abs() < 0.3 },
+            "{past_path} past the path, {reach} past the box"
+        );
+        reach
     };
     // The stroke is 1 pt wide, and its box can end at the ends of the line.
     let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 0.6, "{what}: {got}, not {want}");
     near(reach(offset(), 100.0, line()), 44.5, "a whole stamp");
     near(reach(offset(), 50.0, line()), 42.0, "a half-size stamp");
-    near(reach(stamp, 100.0, line()), 44.5, "a stamped symbol");
+    // A brush places a symbol by its origin, here a corner of the square, and not by the middle of its art.
+    near(reach(stamp, 100.0, line()), 49.5, "a stamped symbol");
     near(reach(offset(), 100.0, Node::group(NodeId(2), vec![Arc::new(line())])), 44.5, "a group");
     let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY });
     near(reach(offset(), 100.0, instance), 44.5, "a symbol instance");
     assert_eq!(reach(square(vec![]), 100.0, line()), 0.0, "art without effects");
     assert_eq!(reach(offset(), 100.0, square(vec![])), 0.0, "an object without a brush");
+}
+
+#[test]
+fn anchors_in_baked_brush_art_use_the_reach_budget() {
+    use vectorcraft_brush::{Brush, BrushKind, BrushLookup, Scatter, piece_size, stroke_pieces_within};
+
+    let mut art =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects.push(fx("distort.zigZag", json!({"size": 2, "ridges": 100, "points": "corner"})));
+    let mut d = doc_with(art.clone());
+    let brush = Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+    vectorcraft_brush::store(&mut d, std::slice::from_ref(&brush));
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some(brush.name.clone());
+    let path = |y| shapes::line(Point::new(100.0, y), Point::new(140.0, y));
+    let first = Arc::new(Node::path(NodeId(1), path(200.0), look.clone()));
+    let second = Arc::new(Node::path(NodeId(2), path(220.0), look.clone()));
+    let group = Node::group(NodeId(3), vec![first.clone(), second]);
+    let (baker, symbols, brushes) = (BrushArtBaker::default(), d.symbol_boxes(), BrushLookup::default());
+
+    let mut plain_left = usize::MAX;
+    let mut plain_box = |path: &_, stroke: &_, left: &mut usize| brushes.box_along(&symbols, path, stroke, left);
+    assert!(matches!(crate::brush_box::brush_art_box(&d, &group, &mut plain_left, &mut plain_box), Some(Some(_))));
+    let plain_cost = usize::MAX - plain_left;
+    let mut piece_left = usize::MAX;
+    let pieces = stroke_pieces_within(&d, &brush, &path(200.0).to_bezpath(), look.stroke().unwrap(), &mut piece_left);
+    let plain_piece_cost = usize::MAX - piece_left;
+    assert!(plain_piece_cost > 0);
+    let baked = baker.measure(&d, pieces);
+    let baked_nodes = baked.iter().map(Node::count_with_masks).sum::<usize>();
+    let budget = plain_cost + baked_nodes + 1;
+    assert!(baked.iter().map(piece_size).sum::<usize>() > budget);
+
+    let mut group_left = budget;
+    assert_eq!(baker.reach_past_paths_within(&symbols, &brushes, &group, &mut group_left), UNMEASURED_REACH);
+    let mut first_left = budget;
+    let reach = baker.reach_past_paths_within(&symbols, &brushes, &first, &mut first_left);
+    assert!(reach > 0.0 && reach < UNMEASURED_REACH, "{reach}");
+
+    for mut left in [0, plain_piece_cost] {
+        let start = left;
+        assert_eq!(baker.reach_past_paths_within(&symbols, &brushes, &first, &mut left), UNMEASURED_REACH, "budget {start}");
+    }
 }
 
 /// Measuring brush art leaves the count of the blends whose steps were left out as it was, and baking it

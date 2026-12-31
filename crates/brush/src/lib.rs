@@ -18,7 +18,9 @@ mod reach;
 pub mod stored_art;
 pub mod track;
 mod warp;
-pub use reach::{Room, edge_reach, instance_edge_reach, instance_reach, largest_copy, reach, reach_inside, reach_within, room, room_along};
+pub use reach::{
+    Room, edge_reach, instance_edge_reach, instance_reach, largest_copy, reach, reach_and_effects, reach_inside, reach_within, room, room_along,
+};
 pub use warp::{art_brush_placeable, closed_pattern_corners, pattern_corner_placeable, pattern_side_placeable, scatter_art_width, strokes_bend};
 
 use std::collections::HashMap;
@@ -2188,6 +2190,13 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
 /// they are made, and none is made once it is 0. The last piece can hold more than was left.
 pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
     pieces_in_room(doc, brush, bp, stroke, warp::Room::Size(left))
+}
+
+/// The objects, anchors and bytes of type that `piece` takes off the count in [`stroke_pieces_within`].
+pub fn piece_size(piece: &Node) -> usize {
+    let mut left = usize::MAX;
+    warp::Room::Size(&mut left).charge(piece, || warp::anchors_of(piece));
+    usize::MAX - left
 }
 
 /// [`stroke_pieces_within`] for a caller that counts the lines placing the gradients of the pieces too

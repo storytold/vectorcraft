@@ -1207,11 +1207,14 @@ impl<'a> Walk<'a> {
             }
         };
         let brush = match &n.kind {
+            // test-lint: allow brush-reach a plot draws no brush art, and this box only decides a warning
             NodeKind::Layer { .. } | NodeKind::Group { .. } => vectorcraft_brush::reach(&self.symbols, n),
             // The room the renderer leaves for the brush art in a symbol.
             NodeKind::SymbolInstance { symbol, xf } => {
+                // test-lint: allow brush-reach a plot draws no brush art, and this box only decides a warning
                 vectorcraft_brush::instance_reach(&self.symbols, n, symbol, *xf, Default::default()).max(vectorcraft_brush::reach(&self.symbols, n))
             }
+            // test-lint: allow brush-reach a plot draws no brush art, and this box only decides a warning
             _ => vectorcraft_brush::reach_within(&self.symbols, n),
         };
         let b = b.inflate(brush, brush);

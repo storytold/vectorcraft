@@ -2982,6 +2982,22 @@ fn art_clipped_to_its_tile_is_cut_again_only_where_it_paints_past_the_tile() {
     }
 }
 
+/// Brush art that only the live effects in it take past the tile is cut to the tile.
+#[test]
+fn a_tile_cuts_brush_art_that_its_live_effects_take_past_it() {
+    for (kind, mut doc, _) in vectorcraft_testkit::fixtures::brushed_from_off_the_page() {
+        let path = doc.layers[0].children().unwrap()[0].clone();
+        let tile = {
+            let symbols = doc.symbol_boxes();
+            let room = 1.0 + vectorcraft_brush::reach_within(&symbols, &path);
+            path.visual_bounds_with(&symbols).unwrap().inflate(room, room)
+        };
+        let (art, _) = cut_to_tile(&mut doc, vec![path.clone()], tile);
+        let [one] = art.as_slice() else { panic!("{art:?}") };
+        assert!(one.clips(), "{kind} brush");
+    }
+}
+
 /// The tile cuts the paint of its art's strokes too: a 4-point line down x = 1 of a 20-point tile
 /// paints up to x = 3, and nothing at the right edge of the tile before it.
 #[test]
