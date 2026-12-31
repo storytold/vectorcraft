@@ -63,7 +63,7 @@ mod map_cells;
 pub use map_cells::{MappedFacets, divide_mapped, mapped_facets, mapped_spare, spend_mapped};
 mod material_textures;
 mod mesh_paint;
-pub use mesh_paint::MeshPaint;
+pub use mesh_paint::{MeshPaint, painted_type_path};
 mod carried;
 use carried::Room;
 pub(crate) use carried::{Adrift, object_shapes, own_shape, solid_members, solid_shapes};

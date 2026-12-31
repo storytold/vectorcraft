@@ -1196,7 +1196,8 @@ fn outline_reshaped_clip_in_place(d: &mut Document, n: &Node, seed: NodeId, pres
 }
 
 /// [`outline_children`], or for type whose letters a Pathfinder effect combines
-/// ([`Node::combines_letters`]) the shapes that effect leaves, as the canvas draws them. Returns an
+/// ([`Node::combines_letters`]) the shapes that effect leaves, as the canvas draws them. Type that draws
+/// one solid in its own fills and strokes gives one path for it ([`one_solid`]). Returns an
 /// error when the effect is past its limits.
 fn outline_shapes(
     d: &mut Document,
@@ -1214,7 +1215,10 @@ fn outline_shapes(
     } else {
         None
     };
-    let Some(mut g) = combined else { return Ok(outline_children(d, n, t, lay, letters, clipping)) };
+    let Some(mut g) = combined else {
+        let children = outline_children(d, n, t, lay, letters, clipping);
+        return Ok(if clipping { children } else { one_solid(d, n, t, lay, children) });
+    };
     // The frame of type on a perspective plane is not among its outlines.
     if n.extras().perspective.is_some()
         && let Some(frame) = n.type_path_shape()
@@ -1225,6 +1229,43 @@ fn outline_shapes(
     effects::fresh_ids(d, &mut g, &mut HashSet::from([n.id]));
     d.adopt_pixels(&mut g);
     Ok(g.children_mut().map(std::mem::take).unwrap_or_default())
+}
+
+/// `children`, the outlines of type `n` (`t`, laid out as `lay`), as the canvas builds a solid from them
+/// for a 3D effect on the type itself: where the type has fills or strokes of its own, they paint one
+/// solid of its painted frame and all of its characters, and the paints of the characters and the frame
+/// don't show. The paths become that one path then, which has the type's own fills and strokes. Inline
+/// graphics and color glyphs stay. The outlines stay as they are where the 3D effect draws nothing, where
+/// all the characters are color glyphs, and beside an image, also one in the symbol of an inline graphic,
+/// which leaves the effect on the group without solids.
+fn one_solid(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout, children: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+    use vectorcraft_render::effects;
+
+    let items = &n.appearance.items;
+    let turns = n.appearance.effects.iter().any(|e| e.visible && (effects::is_three_d(&e.id) || effects::is_revolve(&e.id)));
+    if !turns || !items.iter().any(effects::paints) || !super::effectcmd::draws_solids(d, n) {
+        return children;
+    }
+    let bars = vectorcraft_text::decorations(lay, vectorcraft_text::FontDb::global(), t);
+    let all = effects::whole_type_outline_of(lay, &bars, items, &n.appearance);
+    if all.is_empty() {
+        return children;
+    }
+    let rows = all.rows(items);
+    // Fills and strokes that need a path each share the one that the strokes follow.
+    let outline = if let [(path, _)] = rows.as_slice() { *path } else { all.stroke() };
+    let mut path = effects::painted_type_path(n).unwrap_or_default();
+    path.subpaths.extend(PathData::from_bezpath(outline).transformed(t.xf).subpaths);
+    let mut look = Appearance { items: items.clone(), ..Default::default() };
+    look.pin_gradients(t.xf.transform_rect_bbox(lay.bounds));
+    let mut joined: Vec<Arc<Node>> =
+        children.iter().filter(|c| !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })).cloned().collect();
+    // Own fills and strokes above the characters are above the inline graphics too.
+    let at = if n.appearance.split_contents().1.is_empty() { 0 } else { joined.len() };
+    joined.insert(at, Arc::new(Node::path(d.alloc_id(), path, look)));
+    let mut group = Node::group(n.id, joined.clone());
+    group.appearance.effects = n.appearance.effects.clone();
+    if effects::takes_three_d_art(Some(d), &group) { joined } else { children }
 }
 
 /// The letters and ruby glyphs of `t`, laid out as `lay`, on one path that paints nothing, as clipping

@@ -71,12 +71,14 @@ pub(super) fn type_box(n: &Node, t: &TextObject) -> Rect {
 }
 
 /// The type path of type `n` when it gives the solids their paint ([`super::solid_paints`]): it is
-/// painted, and the object has no paint of its own. It is the path after its own geometry effects
-/// ([`super::after_own_effects`]).
+/// painted ([`painted_type_path`]), and the object has no paint of its own.
 pub(super) fn type_frame(n: &Node) -> Option<PathData> {
-    if n.appearance.items.iter().any(crate::paints) {
-        return None;
-    }
+    if n.appearance.items.iter().any(crate::paints) { None } else { painted_type_path(n) }
+}
+
+/// The outline of the painted frame or path of type `n`, which a 3D effect on the type takes into the
+/// solid, after the geometry effects that the frame or path has of its own. `None` when it paints nothing.
+pub fn painted_type_path(n: &Node) -> Option<PathData> {
     let frame = n.type_path_shape().filter(|frame| frame.appearance.items.iter().any(crate::paints))?;
     let mut subpaths = vec![];
     crate::geometry::measuring_effects(|| super::walk_type_shapes(&frame, &mut |_, path| subpaths.extend(path.subpaths.iter().cloned())));
