@@ -2100,7 +2100,8 @@ fn unread_files(symbols: &SymbolBoxes, n: &Node, background: bool) -> Vec<Placed
 }
 
 /// Whether an effect of `a` builds its art from the art of the files placed in `a`, as a 3D effect builds
-/// solids. Transform moves a placed document as it is.
+/// solids. The art of a Transform effect has no placed document left in it, unless the effect moves an
+/// image of it, so [`Renderer::ask_for_placed_files`] asks for the file without this.
 fn builds_from_files(a: &Node) -> bool {
     use crate::effects::{has_geometry, has_pathfinder, has_revolve, has_solid, has_vector_bevel};
     let reshapes = |e: &vectorcraft_doc::Effect| e.id != "distort.transform" && has_geometry(std::slice::from_ref(e));

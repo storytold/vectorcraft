@@ -610,7 +610,8 @@ pub(crate) fn roots(d: &Document) -> impl Iterator<Item = &Arc<Node>> {
         .chain(d.mounted_art.iter().map(|(n, _)| n))
 }
 
-fn roots_mut(d: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
+/// [`roots`], to change them.
+pub(crate) fn roots_mut(d: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
     d.layers
         .iter_mut()
         .chain(d.symbols.iter_mut().map(|s| &mut s.art))
