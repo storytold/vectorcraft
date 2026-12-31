@@ -45,7 +45,7 @@ fn has_wrap_outline(n: &Node) -> bool {
         NodeKind::Path { path, guide: false, .. } => path.subpaths.iter().any(|sp| sp.closed || sp.anchors.len() > 2),
         NodeKind::Compound { children, .. } | NodeKind::Group { children, clip: false } => children.iter().any(|c| c.visible && has_wrap_outline(c)),
         NodeKind::Group { clip: true, .. } => vectorcraft_doc::text::wrap_outline_units(n) != 0,
-        _ => n.geometric_bounds().is_some(),
+        _ => !n.is_guide() && n.geometric_bounds().is_some(),
     }
 }
 

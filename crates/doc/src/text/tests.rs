@@ -1125,6 +1125,31 @@ fn a_clip_group_wraps_by_what_clips_in_its_clipping_path() {
     }
 }
 
+/// A guide with text wrap options keeps no text away, and one in a group with options adds nothing to the
+/// group's outline, also when that group is the clipping path of a clip group.
+#[test]
+fn a_guide_keeps_no_text_away() {
+    use crate::{Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let mut guide = clip_member(102, Rect::new(100.0, 40.0, 120.0, 60.0));
+    assert_eq!((wrap_outline(&guide).subpaths.len(), crate::text::wrap_outline_units(&guide)), (1, 5), "before it is a guide");
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    assert!(wrap_outline(&guide).is_empty());
+    assert_eq!(crate::text::wrap_outline_units(&guide), 0);
+
+    let shape = Rect::new(60.0, 40.0, 80.0, 60.0);
+    let group = Node::group(NodeId(110), vec![Arc::new(clip_member(101, shape)), Arc::new(guide)]);
+    assert_eq!(wrap_outline(&group).bounds(), Some(shape));
+    assert_eq!(wrap_members(&group).len(), 1);
+
+    let (mut d, frame, _) = mask_with_options(group, false, 0);
+    assert_eq!(resolve_wrap(None, &mut d), [frame]);
+    assert_eq!(wrap_shapes(&d, frame).iter().map(|s| s.path.subpaths.len()).collect::<Vec<_>>(), [1]);
+}
+
 /// Each object that clips in a clip group's clipping path is a member of the wrap shape of its own,
 /// so where two overlap no hole is left for text. The clip group can be nested in a group or be the
 /// clipping path of another clip group.
