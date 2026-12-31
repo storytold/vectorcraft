@@ -907,6 +907,21 @@ pub const THAI_OTHER_FAMILY: &str = "Thaiothertest Sans";
 /// range (bit 24) set; without, neither that range nor the Thai code page (bit 16). `None` when it
 /// can't be built.
 pub fn thai_font(family: &str, claimed: bool) -> Option<Vec<u8>> {
+    thai_font_with(family, claimed, &[])
+}
+
+/// The family of [`thai_mark_font`].
+pub const THAI_MARK_FAMILY: &str = "Thaimarktest Sans";
+
+/// [`thai_font`] as family [`THAI_MARK_FAMILY`], which also maps the tone mark mai tho (U+0E49) to the
+/// glyph of the combining acute accent and keeps Source Sans 3's `GPOS` table. `None` when it can't be
+/// built.
+pub fn thai_mark_font() -> Option<Vec<u8>> {
+    thai_font_with(THAI_MARK_FAMILY, true, &[('\u{0E49}', '\u{0301}')])
+}
+
+/// [`thai_font`], with the first character of each of `more` mapped to the glyph of the second.
+fn thai_font_with(family: &str, claimed: bool, more: &[(char, char)]) -> Option<Vec<u8>> {
     use write_fonts::tables::cmap::Cmap;
 
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
@@ -916,6 +931,9 @@ pub fn thai_font(family: &str, claimed: bool) -> Option<Vec<u8>> {
     let mut mappings: Vec<(char, write_fonts::types::GlyphId)> = vec![('\u{0E01}', glyph('A')?), ('\u{0E32}', glyph('B')?)];
     for c in ('A'..='Z').chain('a'..='z').chain([' ']) {
         mappings.push((c, glyph(c)?));
+    }
+    for (c, drawn_as) in more {
+        mappings.push((*c, glyph(*drawn_as)?));
     }
     let cmap = Cmap::from_mappings(mappings).ok()?;
     let full = format!("{family} Regular");

@@ -625,6 +625,32 @@ fn two_carried_fonts_of_one_name_are_told_apart() {
     assert_eq!(families, [format!("\"{CARRIED} Regular\""), format!("\"{CARRIED}\"")], "{}", o.svg);
 }
 
+/// The font of Thai marks is embedded whole, with the layout features that place them, and a note says
+/// why. Where its whole file is refused, it is embedded as a subset, with a warning. Type without
+/// marks takes a subset either way.
+#[test]
+fn a_font_that_places_thai_marks_is_embedded_whole() {
+    use vectorcraft_text::test_fonts::{THAI_MARK_FAMILY, thai_mark_font};
+    vectorcraft_text::FontDb::global().add_font(thai_mark_font().unwrap());
+    let checks: [fn(&vectorcraft_text::FontFace) -> bool; _] = [|_| true, |_| false];
+    for (chars, marks) in [("ก\u{0E49}", true), ("กก", false)] {
+        for (check, allowed) in checks.into_iter().zip([true, false]) {
+            let mut d = Document::new(300.0, 200.0);
+            add(&mut d, text(Point::new(20.0, 60.0), &[(chars, style(THAI_MARK_FAMILY, "Regular"))]));
+            let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(check));
+            let o = export_full(&d, &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None);
+            let fonts = embedded(&o.svg);
+            assert!(o.svg.contains("<text") && fonts.len() == 1, "{chars}, {allowed}: {:?}: {}", o.warnings, o.svg);
+            let font = skrifa::FontRef::new(&fonts[0].2).unwrap();
+            assert!(chars.chars().all(|c| font.cmap().unwrap().map_codepoint(c).is_some()), "{chars}, {allowed}");
+            assert_eq!(font.gpos().is_ok(), marks && allowed, "{chars}, {allowed}");
+            let says = |notes: &[String]| notes.iter().filter(|w| w.contains(THAI_MARK_FAMILY) && w.contains("Thai marks")).count();
+            let counts = (says(&o.setting_notes), says(&o.warnings));
+            assert_eq!(counts, (usize::from(marks && allowed), usize::from(marks && !allowed)), "{chars}, {allowed}: {:?}", o.warnings);
+        }
+    }
+}
+
 /// An installed font that can only be embedded whole and is refused is left out of the SVG:
 /// bidirectional type is outlined for it. Left-to-right type stays live, and so does all of it with
 /// the font allowed. Type in a carried font with that license is outlined either way.
