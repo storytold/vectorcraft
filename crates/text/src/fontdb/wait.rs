@@ -378,7 +378,7 @@ mod tests {
             ("canceled-family", |db| assert!(!db.has_family(FAMILY))),
             ("canceled-versions", |db| db.load_family_files(FAMILY)),
             ("canceled-character", |db| assert!(!db.system_fallback('\u{10FFF0}'))),
-            ("canceled-shaping", |db| assert!(!db.search_installed('क', &|_| true, Some(unicode_script::Script::Devanagari)))),
+            ("canceled-shaping", |db| assert!(!db.search_installed('\u{915}', &|_| true, Some(unicode_script::Script::Devanagari)))),
             ("canceled-candidates", |db| assert!(!db.postscript_candidates(POSTSCRIPT).is_complete(db))),
         ];
         for (name, look_up) in lookups {

@@ -164,7 +164,7 @@ impl FontDb {
                 families: vec![],
             };
         }
-        // Work canceled during this wait finds no installed font either.
+        // Work canceled while it waits for the installed fonts does not see their faces either.
         let without_installed = self.lacks_installed();
         let first = self.find_postscript(name).filter(|f| !self.is_document_face(f.id));
         let mut families: Vec<String> = first.iter().map(|f| f.family.clone()).collect();

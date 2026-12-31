@@ -235,7 +235,7 @@ pub struct HeldScan {
 /// A database whose scan reads `font_dirs` and nothing else, and doesn't end before the
 /// [`HeldScan`] is dropped, which a test that panics does too. A test whose own thread waits for the
 /// scan while it holds it hangs, until nextest's time limit for a test.
-pub(crate) fn held_scan(font_dirs: Vec<std::path::PathBuf>) -> (crate::FontDb, HeldScan) {
+pub fn held_scan(font_dirs: Vec<std::path::PathBuf>) -> (crate::FontDb, HeldScan) {
     held_scan_telling(font_dirs, || {})
 }
 

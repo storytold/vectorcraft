@@ -237,10 +237,12 @@ fn listed_letters<'a>(letters: &[&'a BezPath]) -> Letters<'a> {
 }
 
 /// The installed faces not loaded yet ([`FontDb::unloaded_installed_faces`]) that a search reads:
-/// with `script`, those of the families it reads ([`Script::reads`]). A cancel stops it between
-/// families.
+/// with `script`, those of the families it reads ([`Script::reads`]). A cancel stops it before the
+/// first family and between families.
 pub(super) fn unloaded(db: &FontDb, script: Option<Script>) -> Result<Vec<InstalledFace>> {
     let mut faces = db.unloaded_installed_faces();
+    // Canceled work gets no installed faces before their first scan ends: that list is not the answer.
+    vectorcraft_doc::cancel::check()?;
     if let Some(script) = script {
         let mut reads: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         for f in &faces {
