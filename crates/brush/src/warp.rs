@@ -2607,8 +2607,8 @@ impl Budget<'_, '_> {
         self.out.push(n);
     }
 
-    /// Whether the budget is spent, so the caller can stop walking the path. Asked only when there is
-    /// more to make: a stroke at its limit then counts as cut ([`within_limit`]).
+    /// Whether the budget is spent. Call when another piece is needed. If the stroke limit
+    /// refuses it, [`within_limit`] records the refusal.
     fn full(&self) -> bool {
         self.room.spent() || !within_limit(self.anchors)
     }
@@ -2619,8 +2619,8 @@ pub(crate) fn anchors_left(anchors: usize) -> usize {
     MAX_ANCHORS.saturating_sub(anchors)
 }
 
-/// Whether a stroke whose art holds `anchors` so far may take another piece. One that may not counts as
-/// cut ([`crate::strokes_cut`]).
+/// Whether a stroke whose art holds `anchors` so far may take another piece.
+/// Records a refusal at the stroke limit ([`crate::strokes_cut`]).
 pub(crate) fn within_limit(anchors: usize) -> bool {
     let within = anchors < MAX_ANCHORS;
     if !within {

@@ -929,8 +929,8 @@ fn render_pixels(
     Ok(img)
 }
 
-/// The warnings from drawing a raster image. `strokes`: the counts of white strokes left in halftone dots
-/// and of brush strokes cut at their limit before it was drawn.
+/// The warnings from drawing a raster image. `strokes` holds the counts of white strokes left in
+/// halftone dots and brush pieces refused at the stroke limit before the draw.
 fn raster_warnings(failed: u64, band_fallbacks: u64, contours: (usize, usize), strokes: (u64, u64)) -> Vec<&'static str> {
     let (uncut_before, cut_before) = strokes;
     super::rasterfx::undecoded_warning(failed)

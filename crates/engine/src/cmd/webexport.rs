@@ -1514,7 +1514,7 @@ fn written_strokes_warning(doc: &Document, written: &[Rect], before: u64) -> Opt
     super::fileio::uncut_strokes_warning_over(&doc, written, super::fileio::HiddenArtwork::Omitted, before)
 }
 
-/// The counts [`written_art_warnings`] compares: contour gradients, then brush strokes cut at their limit.
+/// Counts of contour fallbacks and brush pieces refused at the stroke limit.
 fn art_counts() -> ((usize, usize), u64) {
     (super::rasterfx::contour_counts(), vectorcraft_brush::strokes_cut())
 }
@@ -1571,7 +1571,43 @@ fn a_cut_brush_stroke_is_reported_for_the_images_that_show_it() {
     let warnings = |written: &[Rect]| written_art_warnings(&doc, &WebSettings::default(), false, (region, 1.0), written, before);
     assert_eq!(warnings(&[region]), [vectorcraft_brush::STROKE_CUT]);
     assert_eq!(warnings(&[]), [""; 0]);
-    assert_eq!(warnings(&[Rect::new(0.0, 0.0, 10.0, 10.0)]), [""; 0]);
+    vectorcraft_brush::restore_strokes_cut(before.1);
+}
+
+/// A partial slice reports a brush cut only when its redraw includes the stroke.
+#[cfg(test)]
+#[test]
+fn partial_web_slices_report_only_their_cut_brush_strokes() {
+    use craft_geom::{Anchor, PathData, SubPath, shapes};
+    use vectorcraft_brush::{Brush, BrushKind, DOC_KEY, STROKE_CUT, Scatter, restore_strokes_cut};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, OpacityMask, StrokeLayer};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut stamp = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default_art());
+    // The unlinked, disabled mask contributes anchors without moving or painting them.
+    let anchors = (0..10_000).map(|i| Anchor::corner((f64::from(i % 100) / 100.0, f64::from(i / 100) / 100.0).into())).collect();
+    let mask = Node::path(NodeId(0), PathData::single(SubPath::new(anchors, false)), Appearance::default_art());
+    stamp.extras_mut().mask = Some(Box::new(OpacityMask { disabled: true, linked: false, ..OpacityMask::new(mask, true) }));
+    let brush = Brush { name: "Scatter".into(), kind: BrushKind::Scatter(Scatter { art: stamp, spacing: (20.0, 20.0), ..Default::default() }) };
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    stroke.brush = Some(brush.name.clone());
+    doc.unknown.insert(DOC_KEY.into(), json!([brush]));
+
+    let path = PathData::single(SubPath::new(vec![Anchor::corner((10.0, 20.0).into()), Anchor::corner((60.0, 20.0).into())], false));
+    let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+    let id = doc.alloc_id();
+    doc.insert(Some(doc.layers[0].id), 0, Node::path(id, path, appearance)).unwrap();
+
+    let region = doc.artboards[0].rect;
+    let before = art_counts();
+    // Stand in for the cut in the initial full draw. Only the upper slice redraws the stroke.
+    restore_strokes_cut(before.1 + 1);
+    let settings = WebSettings::default();
+    let warnings = |slice| written_art_warnings(&doc, &settings, false, (region, 1.0), &[slice], before);
+    assert!(warnings(Rect::new(0.0, 50.0, 100.0, 100.0)).is_empty());
+    assert_eq!(warnings(Rect::new(0.0, 0.0, 100.0, 50.0)), [STROKE_CUT]);
+    restore_strokes_cut(before.1);
 }
 
 /// Collect warnings for missing images, Rasterize resolution, and stroke lobes. The caller adds those for contour

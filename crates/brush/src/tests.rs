@@ -7140,8 +7140,7 @@ fn scatter_stops_after_the_first_refused_copy() {
     assert_eq!(strokes_cut() - before, 1);
 }
 
-/// A calligraphic stroke of more subpaths than the limit has room for stops there and is counted. One
-/// within the limit is made whole.
+/// A calligraphic stroke records a refusal when the budget has no room for another subpath.
 #[test]
 fn a_calligraphic_stroke_stops_at_the_limit_on_anchors() {
     let doc = Document::new(1.0, 1.0);
@@ -7197,7 +7196,7 @@ fn objects_without_anchors_count_toward_the_limit_of_a_stroke() {
     assert_eq!([copies(0), copies(2_000_000 - 44), copies(2_000_000 - 45)], [10, 2, 3]);
 }
 
-/// A stroke that stops at its caller's own limit is not counted as cut.
+/// Refusing a piece at the caller's limit leaves the cut count alone.
 #[test]
 fn a_callers_limit_counts_no_cut_stroke() {
     let doc = Document::new(1.0, 1.0);

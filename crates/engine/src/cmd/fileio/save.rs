@@ -2379,6 +2379,26 @@ fn ai_and_ait_saves_report_brush_cuts_on_pdf_pages() {
     }
 }
 
+/// Version 7 AI Save and Export each report one warning for a brush cut.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn legacy_ai_saves_and_exports_report_brush_cuts_once() {
+    use crate::cmd::place::document::{count_brush_cut_on_link_read, with_linked_preview};
+    use vectorcraft_brush::STROKE_CUT;
+
+    with_linked_preview(|session| {
+        let params = json!({"format": "ai", "aiVersion": "7"});
+        let plan = save_plan(session, SaveMode::SaveAs, &params).unwrap();
+        let job = save_job(session, plan).unwrap();
+        let saved = count_brush_cut_on_link_read(|| job.encode()).unwrap();
+        assert_eq!(saved.warnings.iter().filter(|w| *w == STROKE_CUT).count(), 1, "save");
+
+        let doc = &session.active().unwrap().doc;
+        let exported = count_brush_cut_on_link_read(|| super::encode::encode_all(doc, "ai", &params)).unwrap();
+        assert_eq!(exported.warnings.iter().filter(|w| *w == STROKE_CUT).count(), 1, "export");
+    });
+}
+
 #[cfg(all(test, unix))]
 mod tests_new_names {
     use std::cell::RefCell;

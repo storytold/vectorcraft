@@ -299,7 +299,7 @@ pub(crate) fn uncut_strokes_warning(before: u64) -> Option<&'static str> {
     (uncut_strokes() != before).then_some(UNCUT_STROKES_WARNING)
 }
 
-/// Reports brush strokes whose art stopped at the limit of a stroke since the count
+/// Reports a brush cut if a piece was refused at the stroke limit since the count
 /// ([`vectorcraft_brush::strokes_cut`]) was `before`.
 pub(crate) fn cut_brush_warning(before: u64) -> Option<&'static str> {
     (vectorcraft_brush::strokes_cut() != before).then_some(vectorcraft_brush::STROKE_CUT)

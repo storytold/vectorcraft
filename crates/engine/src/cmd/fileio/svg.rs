@@ -1179,6 +1179,45 @@ fn selected_svg_artboards_report_only_their_cut_brush_strokes() {
     assert_eq!(preparations.get(), 1);
 }
 
+/// A cut in a raster effect is reported when the prepared image reaches the artboard.
+#[cfg(test)]
+#[test]
+fn svg_reports_brush_cuts_when_raster_padding_reaches_the_artboard() {
+    use craft_geom::{Rect, shapes};
+    use serde_json::json;
+    use std::sync::Arc;
+    use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut, strokes_cut};
+    use vectorcraft_doc::{Appearance, Effect, setup::Background};
+
+    for (x, reaches) in [(110.0, true), (700.0, false)] {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 72.0;
+        doc.raster_effects.background = Background::White;
+        doc.raster_effects.clipping_mask = false;
+        doc.raster_effects.add_around = 20.0;
+        let path = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 30.0, x + 12.0, 42.0)), Appearance::default_art());
+        let id = doc.alloc_id();
+        let mut art = Node::group(id, vec![Arc::new(path)]);
+        art.appearance.effects.push(Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true });
+        doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+        let regions = [doc.artboards[0].rect];
+        assert!(super::export::art_over_any(&doc, &regions).node(id).is_none());
+        assert!(super::export::raster_art_over_any(&doc, &regions).node(id).is_some());
+
+        let before = strokes_cut();
+        let svg = encode_flattening(&doc, &json!({"artboard": 0}), false, LinkBase::default(), |d, filters| {
+            if d.node(id).is_some() {
+                restore_strokes_cut(strokes_cut() + 1);
+            }
+            crate::cmd::rasterfx::flatten_pixel_effects_for(d, filters)
+        })
+        .unwrap();
+        assert_eq!(std::str::from_utf8(&svg.files[0].1).unwrap().contains("<image"), reaches, "source x={x}");
+        assert_eq!(svg.warnings.iter().filter(|w| *w == STROKE_CUT).count(), usize::from(reaches), "source x={x}");
+        assert_eq!(strokes_cut(), before, "preparation restores the cut count");
+    }
+}
+
 /// A raster preparation fallback belongs only to an export whose art includes the affected node.
 #[cfg(test)]
 #[test]

@@ -702,22 +702,25 @@ pub(super) fn with_flattener<'a>(s: &Session, cmd: &str, p: Cow<'a, Value>) -> R
 mod tests {
     use super::*;
 
-    /// The shared EPS encoder reports a cut stroke once for Save and Export.
+    /// EPS Save and Export each report one warning for a brush cut.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn eps_saves_and_exports_report_brush_cuts_once() {
-        use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut, strokes_cut};
+        use super::super::save::{SaveMode, save_job, save_plan};
+        use crate::cmd::place::document::{count_brush_cut_on_link_read, with_linked_preview};
+        use vectorcraft_brush::STROKE_CUT;
 
-        let doc = Document::new(100.0, 100.0);
-        let params = json!({"useArtboards": true, "previewFormat": "none", "thumbnails": false});
-        for saving in [true, false] {
-            let out = encode_with_drawing_warnings(|| {
-                let out = encode_document_inner(&doc, &params, LinkBase::default(), saving)?;
-                restore_strokes_cut(strokes_cut() + 1);
-                Ok(out)
-            })
-            .unwrap();
-            assert_eq!(out.warnings.iter().filter(|w| *w == STROKE_CUT).count(), 1, "saving={saving}");
-        }
+        with_linked_preview(|session| {
+            let params = json!({"format": "eps", "useArtboards": true, "previewFormat": "none", "thumbnails": false});
+            let plan = save_plan(session, SaveMode::SaveAs, &params).unwrap();
+            let job = save_job(session, plan).unwrap();
+            let saved = count_brush_cut_on_link_read(|| job.encode()).unwrap();
+            assert_eq!(saved.warnings.iter().filter(|w| *w == STROKE_CUT).count(), 1, "save");
+
+            let doc = &session.active().unwrap().doc;
+            let exported = count_brush_cut_on_link_read(|| super::super::encode::encode_all(doc, "eps", &params)).unwrap();
+            assert_eq!(exported.warnings.iter().filter(|w| *w == STROKE_CUT).count(), 1, "export");
+        });
     }
 
     /// An RGB fill of a CMYK document is separated in that document's own CMYK space, whichever

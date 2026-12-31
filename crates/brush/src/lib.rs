@@ -2044,12 +2044,12 @@ thread_local! {
     static STROKES_CUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The warning for a stroke whose brush art stops at the limit of a stroke ([`strokes_cut`]).
+/// The warning for brush art cut at the stroke limit ([`strokes_cut`]).
 pub const STROKE_CUT: &str = "a brush stroke is missing art on part of its path because it reached the limit of 2,000,000 anchors or objects";
 
-/// A count that goes up on this thread each time brush art for a stroke stops at the limit of a stroke
-/// with more of it to make. A command compares the count before and after it makes art ([`STROKE_CUT`]).
-/// Art that stops at a caller's own limit ([`stroke_pieces_within`]) does not count.
+/// The count on this thread increases each time the stroke limit refuses a piece of brush art.
+/// Compare the count before and after drawing to detect a cut ([`STROKE_CUT`]).
+/// Art refused at a caller's own limit ([`stroke_pieces_within`]) does not count.
 pub fn strokes_cut() -> u64 {
     STROKES_CUT.get()
 }
@@ -2059,7 +2059,7 @@ pub fn restore_strokes_cut(count: u64) {
     STROKES_CUT.set(count);
 }
 
-/// Counts a stroke whose art stops at its limit ([`strokes_cut`]).
+/// Records a piece refused at the stroke limit ([`strokes_cut`]).
 fn note_cut_stroke() {
     STROKES_CUT.set(STROKES_CUT.get().wrapping_add(1));
 }
