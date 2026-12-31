@@ -1,26 +1,29 @@
 //! The `unnamed-area` rule: a part of a panel or a dialog that takes clicks, drags or the keyboard focus, and that a
 //! screen reader cannot name.
 //!
-//! `ui.interact(rect, id, Sense::click())` and the `allocate_…` methods of [`AREAS`] give a bare response. Assistive
-//! technology finds no role and no name for it until the code calls `widget_info`, `labelled_by` or `accessible_name`
-//! on the response, or sets a label on its node with `accesskit_node_builder`. A component of `craft::ui` does this itself.
+//! The calls in [`AREAS`] give a bare response. Use a component of `craft::ui` or call `widget_info` to give it a role
+//! and a name. `labelled_by`, `accessible_name` and `set_label` in `accesskit_node_builder` give it only a name.
+//! Set the role too. The rule does not check the role.
 //!
-//! In code of the desktop app that ships, the rule reports such a call when its sense takes input and the function
-//! does none of these. It follows the response through locals, tuples and the methods that give it back, such as
-//! `on_hover_text`. These are not reported:
+//! In code of the desktop app that ships, the rule reports these calls when the sense takes input and the function
+//! leaves the response unnamed. It follows a sense through at most four locals. After
+//! `response.interact(Sense::click())`, a hover area counts only if it came from a listed call.
+//! The rule follows the response through locals, tuples and methods that give it back, such as `on_hover_text`.
+//! These are not reported:
 //!
 //! - an area that only senses hovering, or whose sense the function gets from its caller;
 //! - a response that the function returns, stores or passes on, because other code can name it.
 //!
-//! The rule does not follow a response that is the result of a block, an `if` or a `match`. It does not read which role
-//! or name the code gives.
+//! The rule does not follow a response that is the result of a block, an `if` or a `match`. It does not read the name.
 
-use super::flow::{Callable, Source, Span, arguments, binding, binds, callables, holder, locals, plain_let, receiver, source, unborrowed};
+use super::flow::{
+    Callable, Source, Span, arguments, binding, binds, callables, holder, locals, path_start, plain_let, receiver, source, std_drop, unborrowed,
+};
 use super::loops::shipped;
 use super::unknown_command::{in_app, statement};
 use super::{
-    File, Hit, Rule, annotation_start, calls_at, contains, enclosing_open, is_assignment, is_ident, let_pattern_end, matching, skip_ws, split_args,
-    statement_end, words,
+    File, Hit, Rule, annotation_start, calls_at, contains, enclosing_open, is_assignment, is_ident, let_pattern_end, matching, skip_turbofish,
+    skip_ws, split_args, statement_end, words,
 };
 
 /// The methods of `Ui` that make an area: the place of the sense in the arguments, and the place of the response when
@@ -42,7 +45,7 @@ const INPUT: [&[u8]; 7] = [b"click", b"drag", b"click_and_drag", b"focusable_non
 const NAMES: [&[u8]; 3] = [b"widget_info", b"labelled_by", b"accessible_name"];
 
 /// The methods of a response that give the response back, besides those that start with `on_`.
-const KEEPS: [&[u8]; 4] = [b"clone", b"highlight", b"interact", b"with_new_rect"];
+const KEEPS: [&[u8]; 5] = [b"accessible_language", b"clone", b"highlight", b"interact", b"with_new_rect"];
 
 /// How many locals a sense is followed through.
 const STEPS: usize = 4;
@@ -61,7 +64,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         let Some(&sensed) = args.get(sense) else { continue };
         let Some(close) = matching(&m, skip_ws(&m, at + name.len())) else { continue };
         // `interact` takes the id of the area before the sense.
-        let ids = if sense == 2 { vec![code.id(args[1])] } else { vec![] };
+        let ids = if sense == 2 { code.id(args[1]).into_iter().collect() } else { vec![] };
         let mut area = Area { ids, input: code.takes_input(sensed, STEPS) };
         if code.is_named(receiver(&m, at).0, close + 1, part, &mut area) || !area.input || code.labels_node(at, &area.ids) {
             continue;
@@ -124,7 +127,8 @@ impl Code<'_> {
         let write = |at: usize| {
             let after = skip_ws(m, at + name.len());
             let equals = after + usize::from(m.get(after) == Some(&b'|'));
-            let own = is_assignment(m, equals) && !binds(m, at) && binding(m, self.all, name, at).is_some_and(|(at, _)| at == start);
+            let own =
+                is_assignment(m, equals) && !member(m, at) && !binds(m, at) && binding(m, self.all, name, at).is_some_and(|(at, _)| at == start);
             own.then(|| (at, (equals + 1, statement_end(m, equals))))
         };
         words(m, name.as_bytes(), from, to).into_iter().filter_map(write).collect()
@@ -136,7 +140,7 @@ impl Code<'_> {
         let m = self.m;
         let around = enclosing_open(m, at).and_then(|open| matching(m, open)).is_some_and(|close| pos < close);
         let whole = m[..at].trim_ascii_end().last().is_some_and(|c| b";{}".contains(c)) && m.get(skip_ws(m, at + name.len())) == Some(&b'=');
-        around && whole && to <= pos && words(m, name.as_bytes(), from, to).is_empty()
+        around && whole && to <= pos && !words(m, name.as_bytes(), from, to).into_iter().any(|used| keeps_value(m, used, name.len()))
     }
 
     /// The last assignment in the range that replaces the value of the local before the read at its end.
@@ -144,10 +148,13 @@ impl Code<'_> {
         self.writes(name, start, (from, to)).into_iter().rev().find_map(|(at, value)| self.replaces(name, at, value, to).then_some(at))
     }
 
-    /// The id that an expression gives, itself or in the local that it names. A local with the result of a call stands
-    /// for itself, because `ui.next_auto_id()` gives another id each time.
-    fn id(&self, span: Span) -> Id {
+    /// The id that an expression gives, itself or in the local that it names. Each call to `next_auto_id` gives a
+    /// different id. A local with the result of that call stands for itself.
+    fn id(&self, span: Span) -> Option<Id> {
         let (from, to) = unborrowed(self.m, span);
+        if calls_at(self.m, from, to).into_iter().any(|(_, name, _)| name == "next_auto_id") {
+            return None;
+        }
         let first = std::str::from_utf8(&self.m[from..from + ident_len(&self.m[from..to])]).unwrap_or_default();
         if first.len() == to - from
             && let Some(Source::Let(value)) = source(self.m, self.all, first, from)
@@ -156,7 +163,7 @@ impl Code<'_> {
             return self.id(value);
         }
         let bound = binding(self.m, self.all, first, from).map(|(start, _)| self.replacement(first, start, (start, from)).unwrap_or(start));
-        (self.file.src_norm((from, to)), bound)
+        Some((self.file.src_norm((from, to)), bound))
     }
 
     /// Whether the function calls one of [`NAMES`] on the response that `m[from..end]` gives, or hands it to other code.
@@ -186,6 +193,9 @@ impl Code<'_> {
             area.input |= name == b"interact" && arguments(m, at).iter().any(|&sense| self.takes_input(sense, STEPS));
             end = close + 1;
         }
+        if self.is_dropped(from, end) {
+            return false;
+        }
         let start = skip_ws(m, m[..from].iter().rposition(|c| b";{}".contains(c)).map_or(0, |before| before + 1));
         let before = m[start..from].trim_ascii();
         if m.get(skip_ws(m, end)) != Some(&b';') {
@@ -202,6 +212,19 @@ impl Code<'_> {
         }
         let pattern = (start + "let".len(), annotation_start(m, start + "let".len(), equals));
         self.local_is_named(start, pattern, end, part, area)
+    }
+
+    /// Whether the expression is the argument to the standard library's `drop`.
+    fn is_dropped(&self, from: usize, end: usize) -> bool {
+        let m = self.m;
+        let next = skip_ws(m, end);
+        let next = if m.get(next) == Some(&b',') { skip_ws(m, next + 1) } else { next };
+        m.get(next) == Some(&b')')
+            && m[..from].trim_ascii_end().strip_suffix(b"(").is_some_and(|head| {
+                let end = head.trim_ascii_end().len();
+                let start = path_start(m, end);
+                !member(m, start) && std_drop(self.file, self.all, (start, end))
+            })
     }
 
     /// [`Self::is_named`] for the local that the `let` at `start` gives the response to, in the code from `end`.
@@ -223,10 +246,9 @@ impl Code<'_> {
         let Some(own) = holder(self.all, start) else { return true };
         area.ids.push((part.map_or_else(|| format!("{name}.id"), |place| format!("{name}.{place}.id")), Some(start)));
         words(m, name.as_bytes(), end, self.all[own].body.1).into_iter().any(|used| {
-            let (head, after) = (m[..used].trim_ascii_end(), skip_ws(m, used + name.len()));
-            let member = head.ends_with(b".") && !head.ends_with(b"..") || head.ends_with(b"::");
+            let after = skip_ws(m, used + name.len());
             let label = m[after..].starts_with(b":") && !m[after..].starts_with(b"::");
-            let read = !member && !label && !is_assignment(m, after) && !binds(m, used);
+            let read = !member(m, used) && !label && !is_assignment(m, after) && !binds(m, used);
             // After `response = other;` the local holds another response.
             read && binding(m, self.all, name, used).is_some_and(|(at, _)| at == start)
                 && self.replacement(name, start, (end, used)).is_none()
@@ -240,10 +262,31 @@ impl Code<'_> {
         let (from, to) = self.all[own].body;
         calls_at(self.m, from, to).into_iter().filter(|(_, name, _)| name == "accesskit_node_builder").any(|(call, ..)| {
             let args = arguments(self.m, call);
-            let labels = args.get(1).is_some_and(|&(from, to)| !words(self.m, b"set_label", from, to).is_empty());
-            labels && ids.contains(&self.id(args[0]))
+            let &[id, (from, to), ..] = args.as_slice() else { return false };
+            let labels = calls_at(self.m, from, to).into_iter().any(|(_, name, method)| method && name == "set_label");
+            labels && self.id(id).is_some_and(|id| ids.contains(&id))
         })
     }
+}
+
+/// Whether the word at `at` names a member or part of a path.
+fn member(m: &[u8], at: usize) -> bool {
+    let head = m[..at].trim_ascii_end();
+    head.ends_with(b".") && !head.ends_with(b"..") || head.ends_with(b"::")
+}
+
+/// Whether this use can keep the whole value. A field read such as `r.rect` uses only the field.
+fn keeps_value(m: &[u8], at: usize, len: usize) -> bool {
+    if member(m, at) {
+        return false;
+    }
+    let dot = skip_ws(m, at + len);
+    if m.get(dot) != Some(&b'.') || m[dot..].starts_with(b"..") {
+        return true;
+    }
+    let name = skip_ws(m, dot + 1);
+    let end = skip_ws(m, name + ident_len(&m[name..]));
+    m.get(skip_turbofish(m, end)) == Some(&b'(')
 }
 
 /// How long the name at the start of `m` is.
@@ -296,9 +339,15 @@ mod tests {
                 "let mut r = ui.interact(rect, id, Sense::click());\npick(app, r.clicked());\nr = Button::new(\"a\").show(ui);\nr.widget_info(info);",
                 1,
             ),
+            ("let mut r = ui.interact(rect, id, Sense::click());\nr = ui.interact(r.rect, new_id, Sense::click());\nr.widget_info(info);", 1),
+            ("let r = ui.interact(rect, id, Sense::click());\ndrop(r);", 1),
             (
                 "let first = ui.next_auto_id();\nui.interact(rect, first, Sense::click());\nlet second = ui.next_auto_id();\nui.ctx().accesskit_node_builder(second, |node| node.set_label(name));",
                 2,
+            ),
+            (
+                "ui.interact(rect, ui.next_auto_id(), Sense::click());\nui.ctx().accesskit_node_builder(ui.next_auto_id(), |node| node.set_label(name));",
+                1,
             ),
             // Another response has the name.
             (
@@ -311,6 +360,7 @@ mod tests {
             ),
             // The node gets no label, or it is another node.
             ("let r = ui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(r.id, |node| node.set_read_only());", 1),
+            ("ui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(id, |node| node.set_description(set_label));", 1),
             ("let r = ui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(other, |node| node.set_label(name));", 1),
             (
                 "let r = ui.interact(rect, id, Sense::click());\nlet r = Button::new(\"a\").show(ui);\nui.ctx().accesskit_node_builder(r.id, |node| node.set_label(name));",
@@ -335,6 +385,7 @@ mod tests {
         for body in [
             "let r = ui.interact(rect, id, Sense::click());\nr.widget_info(|| info(name));\nif r.clicked() {\n    pick(app);\n}",
             "ui.interact(rect, id, Sense::click()).on_hover_text(\"a\").widget_info(info);",
+            "ui.interact(rect, id, Sense::click()).accessible_language(\"en\").widget_info(info);",
             "let r = ui.interact(rect, id, Sense::click()).labelled_by(caption.id);\npick(app, r.clicked());",
             "let r = ui.interact(rect, id, Sense::click()).accessible_name(name);\npick(app, r.clicked());",
             "let (rect, r) = ui.allocate_exact_size(size, Sense::drag());\nlet r = r.on_hover_cursor(cursor);\nr.widget_info(info);",
@@ -356,6 +407,7 @@ mod tests {
             "let r = ui.interact(rect, id, Sense::hover());\nhover(app, r.hovered());",
             "let r = ui.interact(rect, id, given);\npick(app, r.clicked());",
             "let mut sense = Sense::click();\nsense = Sense::hover();\nui.interact(rect, id, sense);",
+            "let sense = Sense::hover();\nstate.sense = Sense::click();\nui.interact(rect, id, sense);",
             "let visuals = ui.style().interact(&r);",
             "let r = ui.interact(rect, id, Sense::click());\nname_it(&r);\npick(app, r.clicked());",
             "let (rect, r) = ui.allocate_exact_size(size, Sense::click());\npaint(ui, rect);\nr",
@@ -374,8 +426,13 @@ mod tests {
         for path in ["crates/engine/src/doc.rs", "crates/ui-egui/src/panels/stroke/tests.rs", "crates/ui-egui-tests-canvas/src/tests/taskbar.rs"] {
             assert_eq!(hits_in(path, src), [], "{path}");
         }
+        assert_eq!(hits_in(PANEL, &format!("#[cfg(test)]\nmod tests {{\n{src}}}\n")), []);
+        let ctx = Ctx { module_cfgs: [(PANEL.to_owned(), vec!["test".to_owned()])].into(), ..Ctx::default() };
+        assert!(!lint_file(PANEL, src, &ctx).iter().any(|h| h.rule.id() == "unnamed-area"));
         let failed = finish(&hits_in(PANEL, src), 0, 1, "main").unwrap_err();
         assert!(failed.contains("unnamed-area") && failed.contains("widget_info"), "{failed}");
+        let bare = src.replace("    ui.", "    // test-lint: allow unnamed-area\n    ui.");
+        assert_eq!(hits_in(PANEL, &bare).len(), 1, "an allow comment needs a reason");
         let allowed = src.replace("    ui.", "    // test-lint: allow unnamed-area the row has the name\n    ui.");
         assert_ne!(src, allowed);
         assert_eq!(hits_in(PANEL, &allowed), []);
