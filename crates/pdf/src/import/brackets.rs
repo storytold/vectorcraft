@@ -98,7 +98,8 @@ fn tip(outline: &BezPath) -> f64 {
     let bounds = outline.bounding_box();
     let near = 0.03 * bounds.width();
     let (mut left, mut right) = (f64::INFINITY, f64::INFINITY);
-    for p in outline.segments().flat_map(|seg| seg.extrema().into_iter().chain([0.0, 1.0]).map(move |t| seg.eval(t))) {
+    let along = || (0..=8).map(|i| f64::from(i) / 8.0);
+    for p in outline.segments().flat_map(|seg| seg.extrema().into_iter().chain(along()).map(move |t| seg.eval(t))) {
         let off = (p.y - bounds.center().y).abs();
         if p.x <= bounds.x0 + near {
             left = left.min(off);
