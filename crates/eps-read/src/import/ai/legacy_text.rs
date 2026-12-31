@@ -31,6 +31,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::is_format_control;
 
+use super::super::super::glyph_list::letter_named;
 use super::super::super::predefined_cmap::{self, CMapCodes, composite_font};
 use super::super::obj::V;
 use super::art::path_data;
@@ -1107,16 +1108,18 @@ fn chinese_font_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
     }
 }
 
-/// Encoding pairs (§3.3.1): codes, each followed by the glyph names from it on, into `table`.
+/// Encoding pairs (§3.3.1): codes, each followed by the glyph names from it on, into `table`. A name is
+/// read as in Windows-1252, else as [`letter_named`] has it. Names after a number that is no code are
+/// left out.
 fn encoding_pairs(table: &mut [Option<char>], vals: &[V]) {
     let mut code: Option<usize> = None;
     for v in vals {
         match v {
-            V::Num(n) if n.is_finite() && (0.0..256.0).contains(n) => code = Some(*n as usize),
+            V::Num(n) => code = (0.0..256.0).contains(n).then_some(*n as usize),
             V::Name(name) => {
                 if let Some(c) = code {
                     if let (Some(slot), Ok(b)) = (table.get_mut(c), u8::try_from(c)) {
-                        *slot = latin::glyph(b, name);
+                        *slot = latin::glyph(b, name).or_else(|| letter_named(b, name));
                     }
                     code = Some(c + 1);
                 }

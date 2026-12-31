@@ -9066,6 +9066,18 @@ fn a_re_encoded_fonts_own_encoding_pairs_decode_only_its_strings() {
     assert_eq!(texts[0].runs[0].style.font_family, "Courier");
 }
 
+/// `TE` and `TZ` read every glyph name the page's fonts read: Cyrillic and Central European letters
+/// (the Adobe Glyph List), `uniXXXX`, and ASCII letters and signs at other codes. A name that says no
+/// letter leaves its code: a control or format character, or a dingbat's name, which a font can have for
+/// any glyph. So does a name after a number past the last code.
+#[test]
+fn encoding_pairs_read_the_glyph_list() {
+    let setup = "[200/afii10049/ccaron/uni0416/B/comma/nosuchglyph/uni0007/uni202E 256/ccaron\nTE\n\
+                 %AI3_BeginEncoding: _F F\n[ 200/ohungarumlaut\n/_F/F 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n";
+    let got = legacy_chars(setup, &["_F", "_G"], "\\310\\311\\312\\313\\314\\315\\316\\317\\320");
+    assert_eq!(got, ["őčЖB,ÍÎÏÐ", "ЯčЖB,ÍÎÏÐ"]);
+}
+
 /// A font's name is read up to 256 bytes, in `Tf`, `TZ` and the comment that begins an encoding. A
 /// re-encoded font with a longer name is still the font it was made from, with its own encoding.
 #[test]

@@ -693,6 +693,9 @@ private editing data. VectorCraft:
   soft hyphens and its hyphenation language (`XL`). Import warns once if it drops a line breaking value (`TG`) used by
   visible East Asian type, and warns once if it drops active Japanese layout rules (`Xu`, `Tu`). Legacy `.ai` saves write
   manual kerning as `Tk` and soft hyphens as `T+`.
+  A legacy `.ai` or EPS font's encoding by glyph name (not one by a CMap, or by GBK or Big5) gives its codes the
+  characters of its names, with those of the [Adobe Glyph List](https://github.com/adobe-type-tools/agl-aglfn)
+  (Cyrillic `afii10049`, Central European `ccaron`). The list's Hebrew, Arabic and Indic names aren't read.
   Legacy `.ai` type keeps its paragraphs' letter and word spacing (`TC`, `TW`), hanging punctuation (`Tq`) and
   hyphenation (`Th`); its tab definitions (`Xb` … `XB`) set its paragraphs' tab stops. Paragraphs in a row with
   the same attributes share one copy of them while the text object is read, and those copies hold at most
