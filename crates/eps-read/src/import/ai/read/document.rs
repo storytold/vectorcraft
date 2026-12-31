@@ -885,6 +885,7 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
         .into_iter()
         .chain(pattern_appearance_note(&r, &added, &renamed))
         .chain(r.definitions_note())
+        .chain(r.styles_note())
         .map(str::to_owned)
         .collect();
     Some(PaletteSwatches { swatches, groups, patterns: added, images, notes })
@@ -951,7 +952,7 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
     if !notes.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
         notes.extend(pattern_appearance_note(&r, &added, &renamed).map(str::to_owned));
     }
-    notes.extend(r.definitions_note().map(str::to_owned));
+    notes.extend(r.definitions_note().into_iter().chain(r.styles_note()).map(str::to_owned));
     Some(Brushes { brushes: lib, patterns: added, images, notes })
 }
 
@@ -1157,7 +1158,7 @@ pub fn graphic_styles(
         canvas_scale: r.canvas_scale,
         own_size: r.symbols_own_size,
         warning,
-        notes,
+        notes: notes.into_iter().chain(r.styles_note().map(str::to_owned)).collect(),
         appearance_note,
     }
 }

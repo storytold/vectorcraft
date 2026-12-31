@@ -11,9 +11,9 @@ use super::plan::{
     FlowedPathMatches, StoryReads, TypeNotes, blank_frame, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling,
 };
 use super::slots::{
-    Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SHOWN_NOT_ON_PAGE, SlotInfo,
-    TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, fill_slots, hidden_art_note, left_out_art_note, letters, see_through,
-    text_objects, words,
+    Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, OutOfWork, SHOWN_NOT_ON_PAGE,
+    SlotInfo, TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, fill_slots, hidden_art_note, left_out_art_note, letters,
+    see_through, text_objects, words,
 };
 use super::stored_wrap::{TOO_MUCH_WRAPPED, any_wraps, lay_out_again, made_of, wrap_stored_art};
 use super::symbol_type::{
@@ -4004,7 +4004,8 @@ fn slot_content(
     if shows_instance_type(pages[0], instances.shown())? {
         return Err(SYMBOL_TYPE_SHARED_PAGE.into());
     }
-    let mut content = plan(infos, stories, made, template, to_doc, pages, notes);
+    let mut content =
+        plan(infos, stories, made, template, to_doc, pages, notes).map_err(|OutOfWork| "it has too much type to match with its page".to_string())?;
     settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
     Ok((content, false, vec![]))
 }

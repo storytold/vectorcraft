@@ -245,7 +245,7 @@ pub(crate) use raster::with_image_limits;
 pub(crate) use types::MAX_PLACED_ELSEWHERE;
 pub use types::MAX_SIDE as MAX_AI_ART_COORD;
 pub(crate) use types::default_black;
-pub(crate) use types::{APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
+pub(crate) use types::{APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, STYLES_PAST_LIMIT, TYPE_STYLE_UNREAD};
 pub use types::{BLEND_BUDGET, MAX_NODES, MAX_PATTERNS};
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, LockOrigins, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope,
@@ -1313,6 +1313,8 @@ struct Reader<'a> {
     /// type with some of those put back in them, may hold in all, as a copy of each would count toward the
     /// objects read ([`types::NodeRoom`]).
     looks_room: usize,
+    /// The room for the graphic styles that the objects take, those of definitions included.
+    style_room: types::StyleRoom,
     /// The drawn looks of parts that came in with their appearance, by the parts' ids, except for those
     /// kept in [`Reader::masked_looks`]. Used when the compound path ends ([`Reader::take_parts_look`],
     /// [`Reader::parts_beside_drawn`]).
@@ -1935,6 +1937,7 @@ impl<'a> Reader<'a> {
             looks_room: node_room.most,
             #[cfg(test)]
             looks_room: ops::LOOKS_LIMIT.get(),
+            style_room: types::StyleRoom::of(node_room.most),
             part_looks: BTreeMap::new(),
             drawn_parts: HashSet::new(),
             replaced_compound: None,

@@ -324,6 +324,10 @@ pub(super) struct ArtStyle {
     /// What can be read of a style that isn't [`Self::plain`], or whose [`Self::one_paint`] isn't read,
     /// which the Graphic Styles panel takes (`read::ops`' `part_of_art_style`). `None` for the others.
     pub partial: Option<Box<PartialStyle>>,
+    /// Its fills, strokes and effects, as [`art_styles_in`] counts them ([`Self::parts`]).
+    pub counted: usize,
+    /// Its effects on the object have a Transform that makes copies ([`transforms_copies`]).
+    pub copied: bool,
 }
 
 /// What a fill that isn't read is called in [`PartialStyle::left_out`].
@@ -366,6 +370,11 @@ pub(super) struct PartialStyle {
 }
 
 impl ArtStyle {
+    /// How many fills, strokes and effects an object that takes it holds, one at least.
+    pub fn parts(&self) -> usize {
+        self.counted.max(1)
+    }
+
     /// Do its effects move the object's outline (Transform, Twist, Free Distort)?
     pub fn moves_outline(&self) -> bool {
         self.effects.iter().any(moves_outline)
@@ -812,6 +821,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64, writer: St
                 st.one_paint = Some(items);
                 st.partial = one.partial(&st).map(Box::new);
             }
+            (st.counted, st.copied) = (part_count(&st), transforms_copies(&st.effects));
             styles.insert(name, st);
         }
         filters.clear();
@@ -2890,6 +2900,17 @@ fn read_alone(e: &Effect) -> bool {
 /// How many effects `st` has, on the object and on its fills and strokes.
 fn effect_count(st: &ArtStyle) -> usize {
     st.effects.len() + st.looks.iter().map(|l| l.effects.len()).sum::<usize>()
+}
+
+/// Do `effects` have a visible Transform that makes copies?
+pub(super) fn transforms_copies(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && e.id == "distort.transform" && e.params["copies"].as_f64().is_some_and(|n| n >= 1.0))
+}
+
+/// How many fills, strokes and effects `st` has.
+fn part_count(st: &ArtStyle) -> usize {
+    let one_paint = st.one_paint.as_ref().and_then(|items| items.as_ref().ok()).map_or(0, Vec::len);
+    st.items.len() + one_paint + effect_count(st)
 }
 
 /// Does `st` have a stroke with a paint?
