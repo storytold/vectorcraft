@@ -17,7 +17,7 @@
 //! takes the name from another crate. The rule misses imports under another name or inside a `use {…}`
 //! group without a crate before the braces. It also misses a cursor or format passed in from a local or
 //! another function. It skips explicit non-TIFF formats, including one set on a local reader with
-//! `set_format` later in the same block.
+//! `set_format` later in the same block, when no later `set_format` of that reader can make it a TIFF.
 
 use super::flow::{arguments, is_declared, path_start, plain_let, receiver};
 use super::loops::shipped;
@@ -48,8 +48,25 @@ fn whole_path_start(m: &[u8], at: usize) -> usize {
     }
 }
 
-/// Whether the `let` whose value is the reader made at `start..at` is followed in its block by a `set_format` with a
-/// format other than TIFF.
+/// Whether `format`, an argument without its space, names a format of `ImageFormat` other than TIFF.
+fn names_other_format(format: &str) -> bool {
+    let mut parts = format.rsplit("::");
+    let variant = parts.next().unwrap_or_default();
+    parts.next() == Some("ImageFormat") && variant != "Tiff" && !variant.is_empty() && variant.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// Whether `reader` names another value at `at` than at `from`: a `let` between the two, in a block around `at`,
+/// gives the name a value that is not made from the reader.
+fn names_another(m: &[u8], reader: &str, from: usize, at: usize) -> bool {
+    words(m, b"let", from, at).into_iter().any(|again| {
+        let other =
+            plain_let(m, again).is_some_and(|(name, (from, to))| name == reader && to < at && words(m, reader.as_bytes(), from, to).is_empty());
+        other && enclosing_open(m, again).and_then(|open| matching(m, open)).is_some_and(|close| close > at)
+    })
+}
+
+/// Whether the reader made at `start..at` is the value of a `let`, as it is or after `with_guessed_format`, that is
+/// followed in its block by a `set_format` with a format other than TIFF, and by none with another argument.
 fn sets_other_format(m: &[u8], start: usize, at: usize) -> bool {
     let Some(block) = enclosing_open(m, start).filter(|&open| m[open] == b'{') else { return false };
     let Some(end) = matching(m, block) else { return false };
@@ -59,23 +76,27 @@ fn sets_other_format(m: &[u8], start: usize, at: usize) -> bool {
     }
     let Some((reader, (from, to))) = plain_let(m, binding) else { return false };
     let Some(close) = matching(m, skip_ws(m, at + "new".len())) else { return false };
-    if from != start || close >= to || to >= end || !m[close + 1..to].trim_ascii().is_empty() {
+    if from != start || close >= to || to >= end {
         return false;
     }
-    let setter = calls_at(m, to + 1, end).into_iter().find(|&(call, ref name, method)| {
-        if !method || name != "set_format" || enclosing_open(m, call) != Some(block) {
-            return false;
-        }
-        let (from, to) = receiver(m, call);
-        &m[from..to] == reader.as_bytes()
-    });
-    let Some((call, _, _)) = setter else { return false };
-    let args = arguments(m, call);
-    let [(from, to)] = args.as_slice() else { return false };
-    let format = norm(&m[*from..*to]);
-    let mut parts = format.rsplit("::");
-    let variant = parts.next().unwrap_or_default();
-    parts.next() == Some("ImageFormat") && variant != "Tiff" && !variant.is_empty() && variant.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    let chain = norm(&m[close + 1..to]);
+    if !["", ".with_guessed_format()?", ".with_guessed_format().ok()?", ".with_guessed_format().unwrap()"].contains(&chain.as_str()) {
+        return false;
+    }
+    let setters: Vec<usize> = calls_at(m, to + 1, end)
+        .into_iter()
+        .filter(|&(call, ref name, method)| {
+            let (from, to) = receiver(m, call);
+            method && name == "set_format" && &m[from..to] == reader.as_bytes()
+        })
+        .filter(|&(call, _, _)| !names_another(m, &reader, to + 1, call))
+        .map(|(call, _, _)| call)
+        .collect();
+    let other = |call: usize| {
+        let args = arguments(m, call);
+        matches!(args.as_slice(), [(from, to)] if names_other_format(&norm(&m[*from..*to])))
+    };
+    setters.iter().any(|&call| enclosing_open(m, call) == Some(block)) && setters.iter().all(|&call| other(call))
 }
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
@@ -184,6 +205,28 @@ mod tests {
         assert_eq!(hits_in(FILE, &png), []);
         let tiff = png.replace("ImageFormat::Png", "ImageFormat::Tiff");
         assert_eq!(hits_in(FILE, &tiff).iter().map(|h| h.line).collect::<Vec<_>>(), [2]);
+        for end in ["?", ".ok()?", ".unwrap()"] {
+            let guessed = png.replace("Cursor::new(bytes));", &format!("Cursor::new(bytes))\n        .with_guessed_format(){end};"));
+            assert_ne!(guessed, png);
+            assert_eq!(hits_in(FILE, &guessed), [], "{end}");
+        }
+        for again in [
+            "    img.set_format(ImageFormat::Tiff);\n",
+            "    if deep {\n        img.set_format(ImageFormat::Tiff);\n    }\n",
+            "    img.set_format(found);\n",
+            "    let mut img = img;\n    img.set_format(ImageFormat::Tiff);\n",
+            "    {\n        let mut img = ImageReader::open(path)?;\n    }\n    img.set_format(ImageFormat::Tiff);\n",
+        ] {
+            let changed = png.replace("    Some(", &format!("{again}    Some("));
+            assert_eq!(hits_in(FILE, &changed).iter().map(|h| h.line).collect::<Vec<_>>(), [2], "{again}");
+        }
+        // The reader in the block is another one with the same name.
+        let shadowed = png.replace(
+            "    Some(",
+            "    {\n        let mut img = ImageReader::open(path)?;\n        img.set_format(ImageFormat::Tiff);\n    }\n    Some(",
+        );
+        assert_ne!(shadowed, png);
+        assert_eq!(hits_in(FILE, &shadowed), []);
         let other = png.replace("img.set_format", "other.set_format");
         assert_eq!(hits_in(FILE, &other).iter().map(|h| h.line).collect::<Vec<_>>(), [2]);
         let outside = format!("{src}\nfn another() {{ img.set_format(ImageFormat::Png); }}");
