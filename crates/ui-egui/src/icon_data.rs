@@ -237,6 +237,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-place-symbol", include_bytes!("../../../assets/icons/dc-place-symbol.svg")),
     ("dc-polar-grid", include_bytes!("../../../assets/icons/dc-polar-grid.svg")),
     ("dc-polygon", include_bytes!("../../../assets/icons/dc-polygon.svg")),
+    ("dc-prefs-integrations", include_bytes!("../../../assets/icons/dc-prefs-integrations.svg")),
     ("dc-print-tiling", include_bytes!("../../../assets/icons/dc-print-tiling.svg")),
     ("dc-print-tiling-tool", include_bytes!("../../../assets/icons/dc-print-tiling-tool.svg")),
     ("dc-pucker", include_bytes!("../../../assets/icons/dc-pucker.svg")),

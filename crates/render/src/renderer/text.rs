@@ -144,16 +144,18 @@ impl Renderer {
     /// for the most objects placing can make ([`vectorcraft_doc::NineSliceMap::most_placed`]), so
     /// whether an instance fits does not depend on the art kept from earlier frames. Both are
     /// charged by the placed art's own object count, the art of its opacity masks included
-    /// ([`Node::count_with_masks`]).
+    /// ([`Node::count_with_masks`]). `symbols` are the frame's quick boxes, which measure the
+    /// instances in the art once for all instances that show it.
     pub(super) fn sliced_art(
         &mut self,
-        doc: &vectorcraft_doc::Document,
+        symbols: &vectorcraft_doc::SymbolBoxes,
         art: &Arc<Node>,
         map: &vectorcraft_doc::NineSliceMap,
         xf: Affine,
         inst: &Node,
         used: &mut u64,
     ) -> Option<(Arc<Node>, bool)> {
+        let doc = symbols.document();
         let kept_kind = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || vectorcraft_doc::live::is_live(art);
         let stain = stain_bits(vectorcraft_brush::stain(inst));
         let stains = StainPaints::of(Some(inst));
@@ -184,9 +186,9 @@ impl Renderer {
             }
         }
         let stained = crate::brush_fx::instance_art(art, inst);
-        let most = map.most_placed(&stained, doc);
+        let most = map.most_placed_with(&stained, symbols);
         let placed = vectorcraft_doc::charge_symbol_art(used, most, || {
-            let placed = Arc::new(map.place(&stained, doc));
+            let placed = Arc::new(map.place_with(&stained, symbols));
             let count = placed.count_with_masks() as u64;
             (placed, count)
         })?;

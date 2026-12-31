@@ -56,5 +56,6 @@ impl VectorcraftApp {
             });
         }
         place::drain(self);
+        crate::print::drain_failures(self);
     }
 }

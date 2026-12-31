@@ -1418,6 +1418,25 @@ fn expand_as_wireframes_tracks_effect_visibility_and_supports_classic() {
     assert_eq!(undo_len(&app), history + 1);
 }
 
+#[test]
+fn expand_as_wireframes_names_its_shortcut_above_the_help() {
+    use crate::tests::panel_harness::Panel;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app();
+    set_type(&mut app, "plane").unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.app().run("shortcuts.set", json!({"id": "effect.expandAsWireframes", "shortcut": "Shift+F11", "force": true})).unwrap();
+    let button = "Expand as Wireframes";
+    panel.hover(button);
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    let named = crate::keymap::with_keys(button, &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+    let tip = format!("{named}\n{}", super::EXPAND_WIREFRAMES_HELP);
+    assert_eq!(panel.painted(&tip).len(), 1, "{:?}", panel.texts());
+}
+
 /// With Trace Strokes as Single Lines on, the panel's button gives a stroked plane as one path.
 #[test]
 fn expand_as_wireframes_follows_the_single_lines_preference() {

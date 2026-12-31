@@ -4594,6 +4594,53 @@ fn pngs_count_the_anchor_points_that_paired_contours_give_the_steps_of_a_blend()
     assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 1 + 1 + 2 * (1 + 324 / 32) + 60 * (1 + 648 / 32), "an instance");
 }
 
+/// A step that stretches a blend unevenly can flatten a corner of its keys, after which the steps of that
+/// blend take more anchor points than those between the keys as drawn. They count at the most they can have.
+#[test]
+fn pngs_count_the_anchor_points_of_a_blend_that_a_step_stretches() {
+    use craft_geom::{Anchor, AnchorKind, SubPath};
+    use vectorcraft_doc::BlendSpacing;
+    use vectorcraft_doc::blend::blend_expand;
+
+    // The anchor points of the first step of `blend`.
+    let step_anchors = |blend: &Node| {
+        let NodeKind::Blend { children, spec } = &blend.kind else { panic!("a blend: {:?}", blend.kind) };
+        let drawn = blend_expand(children, spec);
+        assert_eq!(drawn.len(), 202);
+        let NodeKind::Path { path, .. } = &drawn[1].kind else { panic!("a path") };
+        path.anchor_count()
+    };
+    let at = Point::new;
+    let corner = |p: Point, h_in: Point, h_out: Point| Anchor { p, h_in, h_out, kind: AnchorKind::Corner };
+    let bent = SubPath::new(
+        vec![
+            corner(at(0.0, 0.0), at(0.0, 0.0), at(30.0, 0.0)),
+            corner(at(100.0, 10.0), at(70.0, 9.67), at(130.0, 9.67)),
+            corner(at(200.0, 0.0), at(170.0, 0.0), at(200.0, 0.0)),
+        ],
+        false,
+    );
+    let line = SubPath::polyline(&[at(0.0, 100.0), at(60.0, 100.0), at(130.0, 100.0), at(200.0, 100.0)], false);
+    let black = || vec![fill(Paint::solid(Color::BLACK))];
+    let inner = blend(3, vec![path(1, PathData::single(bent), black()), path(2, PathData::single(line), black())], BlendSpacing::Steps(200));
+    assert_eq!(step_anchors(&inner), 5);
+
+    let wide = path(4, shapes::rectangle(Rect::new(1000.0, 0.0, 3000.0, 100.0)), black());
+    let outer = blend(5, vec![wide, inner], BlendSpacing::Steps(1));
+    let NodeKind::Blend { children, spec } = &outer.kind else { panic!("a blend") };
+    let drawn = blend_expand(children, spec);
+    assert_eq!(drawn.len(), 3);
+    let stretched = step_anchors(&drawn[1]);
+    // Each of the 4 intervals between the 5 anchor points can split into 32.
+    let most = 4 * 32 + 1;
+    assert!(stretched > 5 && stretched <= most, "{stretched} anchor points");
+
+    // The blend, its keys and its steps.
+    let inner = |anchors: u64| 1 + 2 + 200 * (1 + anchors / 32);
+    let doc = Clipboard::default().to_document();
+    assert_png_objects(&doc, &outer, true, 1 + 1 + inner(5) + inner(most as u64), "stretched by a step");
+}
+
 /// A PNG counts the steps of a blend in a symbol at the size the symbol is placed at, rounded up to a
 /// quarter power of two, so never fewer than it draws.
 #[test]

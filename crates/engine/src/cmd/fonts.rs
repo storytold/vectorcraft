@@ -4916,6 +4916,8 @@ mod tests {
         for (count, id, visible, expected) in [
             (1100, "pathfinder.add", true, true),
             (4, "pathfinder.add", true, false),
+            (1100, "pathfinder.subtract", true, true),
+            (4, "pathfinder.subtract", true, false),
             (1100, "pathfinder.add", false, false),
             (4, "pathfinder.trap", true, false),
         ] {
