@@ -6,10 +6,11 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::mem::discriminant;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{Document, Effect, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::{FontName, WrittenType};
 
 use super::{HiddenArtwork, PrintAreas, Printed, UsedFont, export_font_warnings_of, laid_out_runs, paint_patterns};
@@ -50,6 +51,8 @@ struct LostType<'a, 'w> {
     pending: Vec<String>,
     /// The symbols that the objects written as other art show.
     replaced: BTreeSet<String>,
+    /// Whether the walk is in the art of symbols and patterns.
+    in_symbol: bool,
 }
 
 /// How many type objects use each font.
@@ -92,6 +95,22 @@ fn members_stay(n: &Node) -> bool {
 /// isn't measured then.
 fn mask_areas<'b>(n: &Node, areas: Option<&'b PrintAreas<'b>>) -> Option<&'b PrintAreas<'b>> {
     areas.filter(|_| n.appearance.effects.is_empty())
+}
+
+/// Whether `n`, in the art of a symbol or pattern, can be drawn elsewhere than its bounds there say. An
+/// instance scales the art but not the lengths in its effects, such as how far a Transform moves it.
+/// Art with an instance in it counts too, whose symbol can have such effects.
+fn moves_with_scale(n: &Node) -> bool {
+    let has_length = |e: &Effect| {
+        let mut scaled = e.clone();
+        vectorcraft_render::effects::scale_effect(&mut scaled, 2.0);
+        e.visible && scaled.params != e.params
+    };
+    let moves = |c: &Node| {
+        let mut own = c.appearance.effects.iter().chain(c.appearance.items.iter().flat_map(|i| i.effects()));
+        matches!(c.kind, NodeKind::SymbolInstance { .. }) || own.any(has_length)
+    };
+    n.try_walk(&mut |c| if moves(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
 /// Counts the type objects that use each font, those of a symbol or pattern once for each object that
@@ -163,7 +182,7 @@ impl<'a> TypeCounter<'a> {
             count.add(self.shared_count(false, false, name));
         }
         let areas = place.areas.filter(|_| members_stay(n));
-        let clipped = self.walk.clip_areas(n, areas);
+        let clipped = self.walk.clip_areas(n, areas, place.in_symbol);
         let inside = Place { areas: clipped.as_ref().or(areas), ..place };
         let clip = n.clipping_path_index();
         for (i, c) in n.children().into_iter().flatten().enumerate() {
@@ -174,7 +193,7 @@ impl<'a> TypeCounter<'a> {
     /// Whether `n`, which is at `place`, draws nothing there: it is hidden, on a template layer or outside
     /// the clipping paths around it.
     fn leaves_out(&self, n: &Node, place: Place<'_>) -> bool {
-        !(n.visible || self.hidden || place.shown) || n.is_template() || place.areas.is_some_and(|areas| !self.walk.meets(n, areas))
+        !(n.visible || self.hidden || place.shown) || n.is_template() || self.walk.is_outside(n, place.areas, place.in_symbol)
     }
 
     /// The type in the art of the symbol, or else the pattern, called `name`. One inside itself has none.
@@ -187,7 +206,7 @@ impl<'a> TypeCounter<'a> {
         self.shared.insert(key.clone(), TypeCount::default());
         let mut count = TypeCount::default();
         let d = self.walk.d;
-        let place = Place { shown: symbol, clips: outlines, ..Place::default() };
+        let place = Place { shown: symbol, in_symbol: true, clips: outlines, areas: None };
         if symbol {
             if let Some(s) = d.symbol(name) {
                 self.add(&s.art, place, &mut count);
@@ -253,7 +272,7 @@ struct SymbolType<'c, 'a, 'w> {
 struct Place<'p> {
     /// Whether the object counts also when it is hidden.
     shown: bool,
-    /// Whether it is in the art of a symbol.
+    /// Whether it is in the art of a symbol or pattern.
     in_symbol: bool,
     /// Whether it clips, which makes outlines of its type.
     clips: bool,
@@ -293,7 +312,7 @@ impl SymbolType<'_, '_, '_> {
             self.find(&mask.art, place.of_mask(n), written);
         }
         let areas = place.areas.filter(|_| members_stay(n));
-        let clipped = self.source.walk.clip_areas(n, areas);
+        let clipped = self.source.walk.clip_areas(n, areas, place.in_symbol);
         let inside = Place { areas: clipped.as_ref().or(areas), ..place };
         let clip = n.clipping_path_index();
         for (i, c) in n.children().into_iter().flatten().enumerate() {
@@ -433,6 +452,7 @@ impl<'a> Printed<'a> {
             instances: BTreeSet::new(),
             pending: vec![],
             replaced: BTreeSet::new(),
+            in_symbol: false,
         };
         self.lost_type(layers, areas.as_ref(), &mut lost);
         fonts.retain(|font| {
@@ -443,10 +463,18 @@ impl<'a> Printed<'a> {
     }
 
     /// `areas` cut to what the clipping path of `n` shows. Type outside it draws nothing. `None` when `n`
-    /// has no clipping path, or its members aren't drawn where they lie ([`members_stay`]).
-    fn clip_areas<'b>(&self, n: &Node, areas: Option<&'b PrintAreas<'b>>) -> Option<PrintAreas<'b>> {
-        let bounds = if n.clips() && members_stay(n) { self.written_bounds(n) } else { None };
+    /// has no clipping path, its members aren't drawn where they lie ([`members_stay`]), or its clipping
+    /// path in the art of a symbol or pattern (`in_symbol`) isn't ([`moves_with_scale`]).
+    fn clip_areas<'b>(&self, n: &Node, areas: Option<&'b PrintAreas<'b>>, in_symbol: bool) -> Option<PrintAreas<'b>> {
+        let stays = || members_stay(n) && !(in_symbol && n.clipping_path().is_some_and(|c| moves_with_scale(c)));
+        let bounds = if n.clips() && stays() { self.written_bounds(n) } else { None };
         bounds.map(|bounds| PrintAreas::Clip(bounds, areas))
+    }
+
+    /// Whether `n` draws nothing in `areas`. In the art of a symbol or pattern (`in_symbol`), an object that
+    /// can be drawn elsewhere there ([`moves_with_scale`]) isn't measured.
+    fn is_outside(&self, n: &Node, areas: Option<&PrintAreas<'_>>, in_symbol: bool) -> bool {
+        areas.is_some_and(|areas| !(in_symbol && moves_with_scale(n)) && !self.meets(n, areas))
     }
 
     /// The names of the symbols that the walk showed.
@@ -461,6 +489,7 @@ impl<'a> Printed<'a> {
         let shown = self.shown_symbols();
         let patterns: BTreeSet<String> = self.patterns.iter().map(|(name, _)| name.clone()).collect();
         self.lost_type_in(layers, areas, None, lost);
+        lost.in_symbol = true;
         for p in patterns.iter().filter_map(|name| d.pattern(name)) {
             self.lost_type_in(&p.art, None, None, lost);
         }
@@ -524,7 +553,7 @@ impl<'a> Printed<'a> {
                 NodeKind::Text(_) => self.replaced(n, areas, pair, lost),
                 NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                     let areas = areas.filter(|_| members_stay(n));
-                    let clipped = self.clip_areas(n, areas);
+                    let clipped = self.clip_areas(n, areas, lost.in_symbol);
                     self.lost_type_in(children, clipped.as_ref().or(areas), pair, lost);
                 }
                 NodeKind::SymbolInstance { .. } if !same && pair.is_some() => self.replaced(n, areas, pair, lost),
@@ -549,7 +578,7 @@ impl<'a> Printed<'a> {
     /// that fewer type objects use in its written object than in the document's, and those of the type in
     /// the art of symbols that it holds as other art.
     fn replaced(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, pair: Option<Pair<'_, '_>>, lost: &mut LostType<'a, '_>) {
-        if areas.is_some_and(|a| !self.meets(n, a)) {
+        if self.is_outside(n, areas, lost.in_symbol) {
             return;
         }
         let fonts = self.fonts_drawn_by(n, lost);
