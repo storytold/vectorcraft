@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
 use super::{Affine, Arc, Document, NodeId, Selection, Value};
+use crate::cmd::actionstudio::StepOrigins;
+use crate::cmd::relative_point::RelativePoint;
 use vectorcraft_tools::meshedit::MeshPointSelection;
 
 #[derive(Clone, Debug)]
@@ -73,6 +75,12 @@ pub struct Interaction {
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
+    /// The origins that the preview's steps and then `preview_commands` gave, numbered through both: the
+    /// objects can have moved by the time the commit records them in the Action Studio list.
+    pub(crate) origins: StepOrigins,
+    /// The watched effects that the preview and `preview_commands` replaced, which counts once the
+    /// interaction is committed ([`crate::Session::watches_effect`]).
+    pub(crate) replaced_effects: Vec<crate::EffectSlot>,
     /// Counts each replacement of the preview, which drops `preview_commands`.
     pub(crate) preview_run: u64,
     /// Indices of buffered screen exports that finished writing to disk.
@@ -268,13 +276,36 @@ impl Interaction {
         }
         if self.previews_new_type() {
             self.preview = None;
+            // The commands that ran beside the preview move up into its place.
+            for (step, _) in &mut self.origins {
+                *step = step.saturating_sub(1);
+            }
         }
         start.chosen.clone()
+    }
+
+    /// Keeps the `origins` that the preview's steps gave, unless the preview failed.
+    pub(crate) fn note_preview_origins(&mut self, origins: StepOrigins) {
+        self.origins = if self.preview.is_some() { origins } else { Vec::new() };
+    }
+
+    /// Keeps the `origin` that the last of `preview_commands` gave, by the place that command gets after
+    /// the preview's own steps in the journal entry of a commit.
+    pub(crate) fn note_direct_origin(&mut self, origin: Option<RelativePoint>) {
+        let previewed = match &self.preview {
+            None => 0,
+            Some((command, params)) if command == "command.batch" => params["commands"].as_array().map_or(0, Vec::len),
+            Some(_) => 1,
+        };
+        let step = previewed + self.preview_commands.len().saturating_sub(1);
+        self.origins.extend(origin.map(|origin| (step, origin)));
     }
 
     pub(crate) fn clear_preview_commands(&mut self) {
         self.preview_run += 1;
         self.preview_commands.clear();
+        self.origins.clear();
+        self.replaced_effects.clear();
         self.screen_exports_written.clear();
         self.preview_selection_changed = false;
         self.preview_defaults_only = false;
