@@ -8,9 +8,10 @@ use super::pipeline::{bw_tones, left_out};
 #[cfg(test)]
 use super::quantize;
 use super::raster::{Raster, TraceError};
+#[cfg(test)]
+use super::trace_mask;
 use super::{
     AtomicUsize, Crack, Loop, Ordering, PathData, Quantized, TRANSPARENT, TracedGradient, TracedShape, centerline, contour, fit, logo, shapes,
-    trace_mask,
 };
 
 /// What tracing one colour layer needs.
@@ -285,31 +286,13 @@ impl Layers<'_> {
     /// Whether the pixels inside `l` (a loop along pixel edges) all have one label.
     fn one_colour_within(&self, l: &Loop) -> bool {
         let mut first = None;
-        let (y0, y1) = l.pts.iter().fold((i32::MAX, i32::MIN), |m, p| (m.0.min(p.1), m.1.max(p.1)));
-        for y in y0..y1 {
-            // The loop's upright edges that pass this row of pixels, left to right: the pixels
-            // between the first and the second are inside, and so on.
-            let mut xs: Vec<i32> = l
-                .pts
-                .iter()
-                .zip(l.pts.iter().cycle().skip(1))
-                .filter(|(a, b)| a.0 == b.0 && a.1.min(b.1) <= y && y < a.1.max(b.1))
-                .map(|(a, _)| a.0)
-                .collect();
-            xs.sort_unstable();
-            for pair in xs.as_chunks::<2>().0 {
-                for x in pair[0]..pair[1] {
-                    let label = usize::try_from(y)
-                        .ok()
-                        .zip(usize::try_from(x).ok())
-                        .and_then(|(y, x)| self.q.labels.get(y * self.w + x).copied().filter(|_| x < self.w));
-                    if label.is_none() || *first.get_or_insert(label) != label {
-                        return false;
-                    }
-                }
-            }
+        if l.pts.iter().any(|&(x, y)| x < 0 || y < 0 || x as usize > self.w || y as usize > self.h) {
+            return false;
         }
-        first.is_some()
+        pixels_inside([l], |x, y| {
+            let Some(&label) = self.q.labels.get(y * self.w + x) else { return false };
+            *first.get_or_insert(label) == label
+        }) && first.is_some()
     }
 
     /// Shapes, Abutting: the shape the outline `sp` (fitted from the loop `l`, `hard` as that
@@ -462,7 +445,8 @@ impl Layers<'_> {
         if !own_color {
             return Some(vec![]);
         }
-        let mut comps = trace_mask(&mask, bw, bh);
+        // Every component gives an anchor at least: more than the output may hold is too complex.
+        let mut comps = contour::trace_mask_within(&mask, bw, bh, self.max_anchors)?;
         drop(mask);
         // Overlapping: a part of the mask with no pixel of this color holds only colors above it,
         // whose own layers fill it, and is left out. The layer reaches under the colors above it
@@ -703,7 +687,7 @@ impl Layers<'_> {
     }
 
     /// Overlapping with Fills (and without Create Strokes): the stacked layers of `layers` (`(rank, palette entry)`,
-    /// bottom up), with each shape filled whole. `largest` is the largest of the layers' boxes, in pixels.
+    /// bottom up), with each shape filled whole. `largest` is the area of the box enclosing all the colors, in pixels.
     ///
     /// A layer's shape covers the colors above it in its area, so a part of other colors that it encloses is a hole in
     /// it, and every layer whose shape encloses that part would otherwise have its own copy of the same outline.
