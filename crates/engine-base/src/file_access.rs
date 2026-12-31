@@ -335,6 +335,11 @@ pub fn confine_process(roots: Arc<AutomationRoots>) -> bool {
     PROCESS.set(roots).is_ok()
 }
 
+/// Whether automation roots apply to the entire process.
+pub fn process_confined() -> bool {
+    PROCESS.get().is_some()
+}
+
 /// Puts the scope it replaced back when dropped (also when `f` panics).
 struct Restore(Option<Scope>);
 

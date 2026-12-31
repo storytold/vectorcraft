@@ -6,7 +6,7 @@ use std::path::Path;
 #[cfg(unix)]
 pub(crate) use vectorcraft_engine_base::file_access::check_write_real;
 pub use vectorcraft_engine_base::file_access::{
-    Access, AutomationRoots, ScopeHandle, check_read, check_write, confine, confine_process, current, unconfined, written_elsewhere,
+    Access, AutomationRoots, ScopeHandle, check_read, check_write, confine, confine_process, current, process_confined, unconfined, written_elsewhere,
 };
 pub(crate) use vectorcraft_engine_base::file_access::{
     LinkedFiles, ScriptGate, app_folder_read, check_write_unguarded, check_write_unrecorded, finish_recording_writes, in_script_command,
