@@ -10,6 +10,44 @@ use super::*;
 
 include!("../../tests/support/panels/gradient/tests.rs");
 
+/// Two selected rectangles with ramps of their own, stop 1 selected: the first has [`four_stops`] and the second a red
+/// stop, a faded green one at 20 percent, a yellow one at 50 percent and a blue one.
+fn two_ramps() -> (VectorcraftApp, [NodeId; 2]) {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    let first = app.session.active().unwrap().selection.objects[0];
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    let second = app.session.active().unwrap().selection.objects[0];
+    let stops = json!([
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 0.2, "color": "#00ff00", "opacity": 0.75},
+        {"offset": 0.5, "color": "#ffff00"},
+        {"offset": 1, "color": "#0000ff"},
+    ]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.run("select.set", json!({"ids": [first.0, second.0]})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    (app, [first, second])
+}
+
+/// The stops of the gradient fills of `ids`.
+fn ramps_of(app: &VectorcraftApp, ids: [NodeId; 2]) -> [Vec<GradientStop>; 2] {
+    let doc = &app.session.doc().unwrap().doc;
+    ids.map(|id| match doc.node(id).unwrap().appearance.fill_paint() {
+        Paint::Gradient(g) => g.gradient.stops.clone(),
+        other => panic!("expected a gradient fill, got {other:?}"),
+    })
+}
+
+/// `ramps` with stop 1 of each put at `offset`, after its other stops before that offset.
+fn with_moved_stops(mut ramps: [Vec<GradientStop>; 2], offset: f32) -> [Vec<GradientStop>; 2] {
+    for stops in &mut ramps {
+        let stop = stops.remove(1);
+        let to = stops.iter().filter(|s| s.offset < offset).count();
+        stops.insert(to, GradientStop { offset, ..stop });
+    }
+    ramps
+}
+
 /// While a plug-in run holds the documents, the panel's edits of a freeform point, of the gradient's type and of a paint
 /// that is not a gradient yet are refused, and the refusal shows in the status line.
 #[test]
@@ -2797,16 +2835,24 @@ fn a_location_scrub_joins_a_preview_that_reverses_the_stops() {
 }
 
 /// Another caller's preview that moves the scrubbed stop elsewhere takes the place of the scrub's move: a color edit then
-/// recolors the stop shown at the index it names.
+/// recolors the stop shown at the index it names, also when the last step of that preview repeats the scrub's move.
 #[test]
 fn a_color_edit_after_another_move_of_the_scrubbed_stop_recolors_the_stop_shown() {
-    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
-    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-    apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
-    assert_eq!(hexes(&app), ["#ffffff", "#404040", "#808080", "#000000"]);
-    app.session.preview("paint.editGradient", &json!({"stroke": false, "stop": {"index": 1, "offset": 0.5}})).unwrap();
-    edit_stop(&mut app, 2, json!({"color": "#ff0000"}), true, None, Live::Dragging).unwrap();
-    assert_eq!(hexes(&app), ["#ffffff", "#808080", "#ff0000", "#000000"]);
+    let step = |index: usize, offset: f64| json!({"stroke": false, "stop": {"index": index, "offset": offset}});
+    let batch = json!({"commands": [
+        {"command": "paint.editGradient", "params": step(2, 0.9)},
+        {"command": "paint.editGradient", "params": step(1, 0.7)},
+    ]});
+    for (command, params) in [("paint.editGradient", step(1, 0.5)), ("command.batch", batch)] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+        assert_eq!(hexes(&app), ["#ffffff", "#404040", "#808080", "#000000"]);
+        app.session.preview(command, &params).unwrap();
+        assert_eq!(hexes(&app), ["#ffffff", "#808080", "#404040", "#000000"], "{command}");
+        edit_stop(&mut app, 2, json!({"color": "#ff0000"}), true, None, Live::Dragging).unwrap();
+        assert_eq!(hexes(&app), ["#ffffff", "#808080", "#ff0000", "#000000"], "{command}");
+    }
 }
 
 /// A swatch dropped on a stop of the slider recolors that stop of each selected ramp and keeps its other stops.

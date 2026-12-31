@@ -122,8 +122,8 @@ pub struct GradientUi {
     pub(crate) location_scrub: Option<LocationScrub>,
     /// The Location gesture on a midpoint, whose late events must not edit a newly selected marker.
     midpoint_location: Option<MidpointLocation>,
-    /// The stop the open preview's last step moves, which the next move of it replaces.
-    moved: Option<MovedStop>,
+    /// The stop the open preview's last step moves, which the next move of it replaces, and that preview.
+    moved: Option<(MovedStop, PreviewCommand)>,
     /// A Location gesture's stop was lost and the selection cleared outside a panel pass; the next pass announces it.
     pub(crate) location_lost: bool,
     /// View synchronization restored a stop; the next panel pass announces it once.
@@ -1175,6 +1175,9 @@ pub(crate) fn edit_stop(
         steps.extend(last_move);
         batch["commands"] = json!(steps);
         super::try_live_run(app, "Gradient", "command.batch", batch, phase)?;
+        if moved.is_some() {
+            keep_move(app, moved);
+        }
     } else {
         super::try_live_run(app, "Gradient", "paint.editGradient", params, phase)?;
     }
@@ -1193,8 +1196,8 @@ pub(crate) struct MovedStop {
     offset: f32,
     /// The stop's index in the gradient shown.
     at: usize,
-    /// The location the step gives the stop.
-    to: f32,
+    /// Whether the step edits the stroke's gradient.
+    stroke: bool,
 }
 
 impl MovedStop {
@@ -1218,20 +1221,17 @@ impl MovedStop {
     }
 }
 
-/// The stop [`run_move`] moved with the last step of `preview`, the active document's open preview.
-fn open_move(app: &VectorcraftApp, (command, params): &PreviewCommand) -> Option<MovedStop> {
-    let moved = app.ui.gradient_panel.moved.filter(|moved| open_interaction(app) == Some(moved.interaction))?;
-    let (command, params) = if command == "command.batch" {
-        let last = params["commands"].as_array()?.last()?;
-        (last["command"].as_str()?, &last["params"])
-    } else {
-        (command.as_str(), params)
-    };
-    (command == "paint.editGradient"
-        && params["stop"]["index"].as_u64() == Some(moved.from as u64)
-        && params["stop"]["offset"].as_f64().is_some_and(|offset| offset as f32 == moved.to)
-        && params["stroke"].as_bool().unwrap_or(false) != app.session.fill_active)
-        .then_some(moved)
+/// The stop [`run_move`] moved with the last step of `preview`, the active document's open preview. `None` for a preview
+/// that differs in any step from the one the move was kept with, since other steps can give the stops shown other indices.
+fn open_move(app: &VectorcraftApp, preview: &PreviewCommand) -> Option<MovedStop> {
+    let (moved, kept) = app.ui.gradient_panel.moved.as_ref()?;
+    (open_interaction(app) == Some(moved.interaction) && moved.stroke != app.session.fill_active && kept == preview).then_some(*moved)
+}
+
+/// Keep `moved` as the stop that the last step of the open preview moves, with that preview.
+fn keep_move(app: &mut VectorcraftApp, moved: Option<MovedStop>) {
+    let preview = app.session.active().and_then(|st| st.interaction.as_ref()?.preview.clone());
+    app.ui.gradient_panel.moved = moved.zip(preview);
 }
 
 /// Move the stop shown at `index` of `stops`, the gradient's stops now, to `offset`. Each targeted paint moves its own
@@ -1271,13 +1271,14 @@ fn run_move(app: &mut VectorcraftApp, joined: (Value, Vec<Value>), before: &[Gra
         app.status(error);
     }
     let at = move_stop(before, index, offset).1;
-    app.ui.gradient_panel.moved = open_interaction(app).zip(before.get(index)).map(|(interaction, stop)| MovedStop {
+    let moved = open_interaction(app).zip(before.get(index)).map(|(interaction, stop)| MovedStop {
         interaction,
         from: index,
         offset: stop.offset,
         at,
-        to: offset,
+        stroke,
     });
+    keep_move(app, moved);
     at
 }
 

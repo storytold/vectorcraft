@@ -777,6 +777,33 @@ fn a_canceled_removal_keeps_a_later_deselection() {
     }
 }
 
+/// Canceling a Gradient tool drag that removed the selected point selects that point again, at the index a command run
+/// during the drag gave it. A deselection made during the drag stays.
+#[test]
+fn a_canceled_removal_drag_follows_the_commands_run_during_it() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    for (command, expected) in [
+        (None, Some(1)),
+        (Some(("paint.freeform.selectPoint", json!({"index": null}))), None),
+        (Some(("paint.freeform.deletePoint", json!({"index": 0}))), Some(0)),
+    ] {
+        let (mut s, id) = freeform_rect();
+        s.select_tool("gradient", v).unwrap();
+        run(&mut s, "paint.freeform.selectPoint", json!({"index": 1}));
+        let at = points(&s, id).points[1].at;
+        let count = points(&s, id).points.len();
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 400.0), v).unwrap();
+        assert_eq!((points(&s, id).points.len(), s.selected_freeform_point()), (count - 1, None), "the drag removes the point");
+        if let Some((name, params)) = &command {
+            run(&mut s, name, params.clone());
+        }
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.selected_freeform_point(), expected, "after {command:?}");
+    }
+}
+
 /// The color of a point added to several gradients is compared at that point's place in each of them.
 #[test]
 fn an_added_points_color_is_compared_at_its_place_in_each_gradient() {
