@@ -2070,18 +2070,27 @@ fn css_functions_in_a_list_with_a_kept_filter_are_live() {
             assert!(largest_difference(got, want) <= 16, "{first} {then} at {x}: {got:?}, want {want:?}");
         }
     }
-    let other = r#"<filter id="other"><feDropShadow result="result" dx="-20" dy="0" stdDeviation="1"/></filter>"#;
-    let (d, warnings) = open(&format!("{defs}{other}{}", rect(&format!("{shadow} url(#s)"))));
-    assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(effect_ids(&d), ["stylize.dropShadow", "svg.filter"]);
+    // A filter with a primitive like that of a function is not taken for it: the numbers, the region or the
+    // color space differ.
+    let as_wide = r#"x="-0.5" y="-0.5" width="2" height="2""#;
+    let same = r#"<feDropShadow result="result" dx="60" dy="0" stdDeviation="1" flood-color="red"/>"#;
     for other in [
-        r#"<filter id="other" primitiveUnits="objectBoundingBox"><feDropShadow result="result" dx="-0.2" dy="0" stdDeviation="0.01"/></filter>"#,
-        r#"<filter id="other"><feDropShadow class="tint" result="result" dx="-20" dy="0" stdDeviation="1"/></filter>"#,
+        r#"<filter id="other"><feDropShadow result="result" dx="-20" dy="0" stdDeviation="1"/></filter>"#.to_string(),
+        r#"<filter id="other" primitiveUnits="objectBoundingBox"><feDropShadow result="result" dx="-0.2" dy="0" stdDeviation="0.01"/></filter>"#
+            .into(),
+        r#"<filter id="other"><feDropShadow class="tint" result="result" dx="-20" dy="0" stdDeviation="1"/></filter>"#.into(),
+        format!(r#"<filter id="other" color-interpolation-filters="sRGB">{same}</filter>"#),
+        format!(r#"<filter id="other" {as_wide}>{same}</filter>"#),
     ] {
         let (d, warnings) = open(&format!("{defs}{other}{}", rect(&format!("{shadow} url(#s)"))));
-        assert!(matches!(warnings.as_slice(), [w] if w.contains("isn't supported")), "{other}: {warnings:?}");
-        assert!(effect_ids(&d).is_empty(), "{other}");
+        assert!(warnings.is_empty(), "{other}: {warnings:?}");
+        assert_eq!(effect_ids(&d), ["stylize.dropShadow", "svg.filter"], "{other}");
     }
+    // A style of the document can give this one the numbers of the function.
+    let other = format!(r#"<filter id="other" {as_wide}><feDropShadow class="tint" result="result" dx="-20" dy="0" stdDeviation="1"/></filter>"#);
+    let (d, warnings) = open(&format!("{defs}{other}{}", rect(&format!("{shadow} url(#s)"))));
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("isn't supported")), "{warnings:?}");
+    assert!(effect_ids(&d).is_empty());
     // A later filter uses the original bounds in both kinds of list.
     let moved = r#"<filter id="moved" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120"><feOffset dx="60"/></filter>"#;
     for (list, expected) in [
@@ -2397,25 +2406,58 @@ fn shared_box_unit_filters_with_a_primitive_without_a_size_stay_svg_filters() {
     }
 }
 
-#[test]
-fn a_box_unit_filter_copy_with_ambiguous_primitive_names_is_left_out() {
-    let body = r##"<defs>
-        <filter id="f" primitiveUnits="objectBoundingBox">
-            <feTile width="0" height="1"/><feOffset in="SourceGraphic" dx="0.1"/>
-        </filter>
-        <filter id="g" primitiveUnits="objectBoundingBox">
-            <feFlood flood-color="#00ff00"/><feOffset in="SourceGraphic" dx="0.1"/>
-        </filter>
-        </defs>
-        <rect x="20" y="40" width="40" height="40" filter="url(#f)"/>
-        <rect id="second" x="110" y="30" width="60" height="60" filter="url(#f)"/>
-        <rect x="20" y="85" width="40" height="30" filter="url(#g)"/>"##;
-    let (d, warnings) = open(body);
-    assert!(matches!(warnings.as_slice(), [w] if w.contains("'second'") && w.ends_with("drawn without it")), "{warnings:?}");
+/// The names of the SVG filters that the objects of `d` have, in order.
+fn kept_names(d: &Document) -> Vec<&str> {
+    art(d).into_iter().flat_map(|n| &n.appearance.effects).filter(|e| e.id == "svg.filter").map(|e| e.params["name"].as_str().unwrap()).collect()
+}
 
-    let xml: Vec<_> =
-        art(&d).into_iter().flat_map(|n| &n.appearance.effects).filter(|e| e.id == "svg.filter").map(|e| e.params["xml"].as_str().unwrap()).collect();
-    assert!(matches!(xml.as_slice(), [f, g] if f.contains(r#"id="f""#) && g.contains(r#"id="g""#)), "{xml:?}");
+/// The filter of a second object is told from others with the same primitives by what it does to that object.
+/// It is left out only when it can be one of two that draw differently.
+#[test]
+fn a_box_unit_filter_copy_is_found_by_its_lengths_on_the_object() {
+    let filter = |id: &str, primitives: &str| format!(r#"<filter id="{id}" primitiveUnits="objectBoundingBox">{primitives}</filter>"#);
+    let squares = r##"<rect x="20" y="40" width="40" height="40" filter="url(#f)"/><rect id="second" x="110" y="30" width="40" height="60" filter="url(#f)"/>
+        <rect x="20" y="85" width="40" height="30" filter="url(#g)"/>"##;
+    let moved = |by: &str| format!(r#"<feOffset in="SourceGraphic" dx="{by}"/>"#);
+    for (f, g) in [
+        // On a box 40 wide the first is as long as the second on one 10 wide.
+        (moved("0.25"), moved("1")),
+        (format!(r#"<feTile width="0" height="1"/>{}"#, moved("0.1")), format!(r##"<feFlood flood-color="#00ff00"/>{}"##, moved("0.1"))),
+    ] {
+        let (d, warnings) = open(&format!("<defs>{}{}</defs>{squares}", filter("f", &f), filter("g", &g)));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(kept_names(&d), ["f", "f", "g"], "{f} {g}");
+    }
+    // Lengths in user units and in the box that are the same on this object: either filter draws it.
+    let user = r#"<filter id="g"><feOffset in="SourceGraphic" dx="10"/></filter>"#;
+    let (d, warnings) = open(&format!("<defs>{}{user}</defs>{squares}", filter("f", &moved("0.25"))));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(kept_names(&d), ["f", "f", "g"]);
+    // The primitives of these two are cut to different subregions.
+    let cut = |width: &str| format!(r#"<feOffset in="SourceGraphic" dx="0.1" x="0" y="0" width="{width}" height="1"/>"#);
+    let (d, warnings) = open(&format!("<defs>{}{}</defs>{squares}", filter("f", &cut("0.5")), filter("g", &cut("0.25"))));
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("'second'") && w.ends_with("drawn without it")), "{warnings:?}");
+    assert_eq!(kept_names(&d), ["f", "g"]);
+}
+
+/// The blend mode that export recorded on a filter in box units counts for objects of any size.
+#[test]
+fn a_recorded_blend_mode_counts_on_objects_of_other_sizes() {
+    let filter = |id: &str, mode: &str, by: &str| {
+        format!(
+            r#"<filter id="{id}" data-vc-blend="{mode}" x="-1" y="-1" width="3" height="3" primitiveUnits="objectBoundingBox"><feDropShadow dx="{by}" dy="{by}" stdDeviation="0.05"/></filter>"#
+        )
+    };
+    let body = format!(
+        r##"<defs>{}{}</defs><rect x="20" y="40" width="40" height="40" filter="url(#f)"/><rect x="100" y="20" width="60" height="60" filter="url(#f)"/><rect x="20" y="5" width="20" height="20" filter="url(#g)"/>"##,
+        filter("f", "multiply", "0.1"),
+        filter("g", "screen", "0.6"),
+    );
+    let (d, warnings) = open(&body);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let modes: Vec<_> =
+        art(&d).into_iter().flat_map(|n| &n.appearance.effects).map(|e| (e.id.as_str(), e.params["mode"].as_str().unwrap())).collect();
+    assert_eq!(modes, [("stylize.dropShadow", "multiply"), ("stylize.dropShadow", "multiply"), ("stylize.dropShadow", "screen")]);
 }
 
 /// The steps of a Feather are its shares as export rounds them, down to its smallest radius. Steps that

@@ -1228,15 +1228,125 @@ fn attribute_names(rest: &str) -> Vec<&str> {
     }
 }
 
-/// The primitives of filter `xml` as usvg reads them (their `Debug` forms), to tell filters with
-/// the same primitives apart.
-pub fn primitive_forms(xml: &str) -> Option<Vec<String>> {
+/// The side of the square object that [`filter_form`] reads a filter on, in user units.
+const FORM_SIDE: f32 = 10.0;
+
+/// What a length of a primitive is a fraction of in units of the object's box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Along {
+    /// The box's width.
+    X,
+    /// The box's height.
+    Y,
+    /// The mean of both.
+    Both,
+}
+
+/// A primitive as usvg reads it on an object.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrimitiveForm {
+    /// Its `Debug` form, without the lengths that units of the object's box scale. It starts with the
+    /// name of its kind.
+    pub look: String,
+    lengths: Vec<(f32, Along)>,
+}
+
+impl PrimitiveForm {
+    fn of(kind: &usvg::filter::Kind) -> Self {
+        use usvg::filter::Kind;
+        let (look, lengths) = match kind {
+            Kind::GaussianBlur(b) => {
+                (format!("GaussianBlur({:?})", b.input()), vec![(b.std_dev_x().get(), Along::X), (b.std_dev_y().get(), Along::Y)])
+            }
+            Kind::Offset(o) => (format!("Offset({:?})", o.input()), vec![(o.dx(), Along::X), (o.dy(), Along::Y)]),
+            Kind::DropShadow(s) => (
+                format!("DropShadow({:?}, {:?}, {:?})", s.input(), s.color(), s.opacity()),
+                vec![(s.dx(), Along::X), (s.dy(), Along::Y), (s.std_dev_x().get(), Along::X), (s.std_dev_y().get(), Along::Y)],
+            ),
+            Kind::Morphology(m) => {
+                (format!("Morphology({:?}, {:?})", m.input(), m.operator()), vec![(m.radius_x().get(), Along::X), (m.radius_y().get(), Along::Y)])
+            }
+            Kind::DisplacementMap(d) => (
+                format!("DisplacementMap({:?}, {:?}, {:?}, {:?})", d.input1(), d.input2(), d.x_channel_selector(), d.y_channel_selector()),
+                vec![(d.scale(), Along::Both)],
+            ),
+            other => (format!("{other:?}"), vec![]),
+        };
+        Self { look, lengths }
+    }
+
+    /// Is this what the primitive that [`filter_form`] read as `written` becomes on the object it was
+    /// read on? `box_size` is the width and height of that object's box when the filter's primitives are
+    /// in units of it.
+    fn reads_as(&self, written: &Self, box_size: Option<(f32, f32)>) -> bool {
+        let same = |((drawn, _), (written, along)): (&(f32, Along), &(f32, Along))| {
+            let Some((w, h)) = box_size else { return drawn == written };
+            let side = match along {
+                Along::X => w,
+                Along::Y => h,
+                Along::Both => (w + h) / 2.0,
+            };
+            let expected = written / FORM_SIDE * side;
+            (expected - drawn).abs() <= 1e-5 * expected.abs().max(drawn.abs())
+        };
+        self.look == written.look && self.lengths.len() == written.lengths.len() && self.lengths.iter().zip(&written.lengths).all(same)
+    }
+}
+
+/// A filter as usvg reads it on an object, to tell filters with the same primitives apart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilterForm {
+    pub primitives: Vec<PrimitiveForm>,
+    /// Which of the primitives work in linear light.
+    linear: Vec<bool>,
+    region: Rect,
+}
+
+impl FilterForm {
+    pub fn of(filter: &usvg::filter::Filter) -> Self {
+        let r = filter.rect();
+        Self {
+            primitives: filter.primitives().iter().map(|p| PrimitiveForm::of(p.kind())).collect(),
+            linear: filter.primitives().iter().map(|p| p.color_interpolation() == usvg::filter::ColorInterpolation::LinearRGB).collect(),
+            region: Rect::new(r.left().into(), r.top().into(), r.right().into(), r.bottom().into()),
+        }
+    }
+
+    /// Are the primitives those that the filter [`filter_form`] read as `written` has on this one's object?
+    /// `box_size` is the width and height of the object's box when that filter's primitives are in units
+    /// of it.
+    pub fn has_primitives_of(&self, written: &Self, box_size: Option<(f32, f32)>) -> bool {
+        self.primitives.len() == written.primitives.len()
+            && self.primitives.iter().zip(&written.primitives).all(|(drawn, written)| drawn.reads_as(written, box_size))
+    }
+
+    /// Do its primitives work in the color spaces of those of `written`?
+    pub fn has_color_spaces_of(&self, written: &Self) -> bool {
+        self.linear == written.linear
+    }
+
+    /// Is the region the one that the filter [`filter_form`] read as `written` has on this one's object?
+    /// `object` is the object's box when that filter's region is in units of it.
+    pub fn has_region_of(&self, written: &Self, object: Option<Rect>) -> bool {
+        let (r, w) = (self.region, written.region);
+        let expected = object.map_or(w, |b| {
+            let x = |v: f64| b.x0 + v / f64::from(FORM_SIDE) * b.width();
+            let y = |v: f64| b.y0 + v / f64::from(FORM_SIDE) * b.height();
+            Rect::new(x(w.x0), y(w.y0), x(w.x1), y(w.y1))
+        });
+        let far = [r.x0, r.y0, r.x1, r.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
+        [(r.x0, expected.x0), (r.y0, expected.y0), (r.x1, expected.x1), (r.y1, expected.y1)].iter().all(|(a, b)| (a - b).abs() <= 1e-5 * far)
+    }
+}
+
+/// Filter `xml` as usvg reads it on a square object of [`FORM_SIDE`] at the origin.
+pub fn filter_form(xml: &str) -> Option<FilterForm> {
     let drawn = with_id(xml, DRAWN_ID)?;
     let svg = format!(
-        "<svg xmlns=\"{SVG_NS}\" xmlns:xlink=\"{XLINK_NS}\" width=\"10\" height=\"10\"><defs>{drawn}</defs><rect width=\"10\" height=\"10\" filter=\"url(#{DRAWN_ID})\"/></svg>"
+        "<svg xmlns=\"{SVG_NS}\" xmlns:xlink=\"{XLINK_NS}\" width=\"{FORM_SIDE}\" height=\"{FORM_SIDE}\"><defs>{drawn}</defs><rect width=\"{FORM_SIDE}\" height=\"{FORM_SIDE}\" filter=\"url(#{DRAWN_ID})\"/></svg>"
     );
     let tree = usvg::Tree::from_str(&svg, &options()).ok()?;
-    Some(first_filter(tree.root())?.primitives().iter().map(|p| format!("{:?}", p.kind())).collect())
+    first_filter(tree.root()).map(|f| FilterForm::of(&f))
 }
 
 /// Is filter `xml` within the limits of [`SvgFilter::fits`]? Checked before the text is copied.

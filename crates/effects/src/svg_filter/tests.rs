@@ -1234,12 +1234,29 @@ fn a_filter_keeps_the_prefixes_an_ancestor_declares() {
 }
 
 #[test]
-fn primitive_forms_tell_filters_with_the_same_primitives_apart() {
-    let a = primitive_forms(r#"<filter id="a"><feOffset dx="1"/></filter>"#).unwrap();
-    let b = primitive_forms(r#"<filter id="b"><feOffset dx="2"/></filter>"#).unwrap();
-    assert_eq!(a.len(), 1);
+fn filter_forms_tell_filters_with_the_same_primitives_apart() {
+    let a = filter_form(r#"<filter id="a"><feOffset dx="1"/></filter>"#).unwrap();
+    let b = filter_form(r#"<filter id="b"><feOffset dx="2"/></filter>"#).unwrap();
+    assert_eq!(a.primitives.len(), 1);
     assert_ne!(a, b);
-    assert_eq!(primitive_forms(r#"<filter id="c"><feOffset dx="1"/></filter>"#), Some(a), "the id doesn't count");
+    assert_eq!(filter_form(r#"<filter id="c"><feOffset dx="1"/></filter>"#), Some(a), "the id doesn't count");
+}
+
+/// A filter whose lengths are fractions of the object's box is found on an object of any size.
+#[test]
+fn a_filter_form_in_box_units_is_compared_on_the_object() {
+    let quarter = filter_form(r#"<filter id="a" primitiveUnits="objectBoundingBox"><feOffset dx="0.25" dy="0.1"/></filter>"#).unwrap();
+    let whole = filter_form(r#"<filter id="b" primitiveUnits="objectBoundingBox"><feOffset dx="1" dy="0.1"/></filter>"#).unwrap();
+    // On a box of 40 by 20 the first moves the art as far along x as the second does on the sample.
+    let drawn = filter_form(r#"<filter id="c"><feOffset dx="10" dy="2"/></filter>"#).unwrap();
+    let on_box = Some((40.0, 20.0));
+    assert_eq!([&quarter, &whole].map(|written| drawn.has_primitives_of(written, on_box)), [true, false]);
+    // The region of a filter in user units on the same object, at 100, 50.
+    let region = |xml: &str| filter_form(xml).unwrap();
+    let there = region(r#"<filter id="d" filterUnits="userSpaceOnUse" x="96" y="48" width="48" height="24"><feOffset/></filter>"#);
+    let object = Some(Rect::new(100.0, 50.0, 140.0, 70.0));
+    let wide = region(r#"<filter id="e" x="-0.5" width="2"><feOffset/></filter>"#);
+    assert_eq!([&quarter, &wide].map(|written| there.has_region_of(written, object)), [true, false]);
 }
 
 #[test]

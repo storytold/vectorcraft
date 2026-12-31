@@ -20,6 +20,7 @@ use serde_json::json;
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::lab::linear_to_srgb;
 use vectorcraft_doc::{Document, Effect, SvgFilter};
+use vectorcraft_effects::svg_filter::FilterForm;
 
 use super::filter_budget::{Held, Past};
 
@@ -75,16 +76,16 @@ pub(super) struct RecordedFilters {
     /// The filters without an `<feImage>`, those without a record included. Empty when nothing is
     /// recorded.
     sources: HashMap<String, Source>,
-    /// The id of a filter in `sources` by its primitives as usvg reads them, `None` where filters with
-    /// the same primitives record different values. Made when first asked for.
-    by_forms: std::sync::OnceLock<HashMap<Vec<String>, Option<String>>>,
+    /// The ids of the filters in `sources` by the looks of their primitives. Made when first asked for.
+    by_looks: std::sync::OnceLock<HashMap<Vec<String>, Vec<String>>>,
 }
 
 impl RecordedFilters {
-    /// What is recorded on the `<filter>` element that `filter` was read from. usvg gives each further
-    /// element that uses a filter in box units a copy with an id of its own: that one is found by its
-    /// primitives. A CSS function has no element, so nothing is recorded for it.
-    fn of(&self, filter: &Filter) -> Option<&FilterMetadata> {
+    /// What is recorded on the `<filter>` element that `filter`, on an object with the box `object`
+    /// ([`object_box`]), was read from. usvg gives each further element that uses a filter in box units a
+    /// copy with an id of its own: that one is found by its primitives. A CSS function has no element, so
+    /// nothing is recorded for it.
+    fn of(&self, filter: &Filter, object: Rect) -> Option<&FilterMetadata> {
         if self.by_id.is_empty() {
             return None;
         }
@@ -92,29 +93,51 @@ impl RecordedFilters {
         if self.by_id.contains_key(id) || self.sources.contains_key(id) {
             return self.by_id.get(id);
         }
-        if is_function(filter, &self.sources) {
+        if is_function(filter, &self.sources, object) {
             return None;
         }
-        let forms: Vec<String> = filter.primitives().iter().map(|p| format!("{:?}", p.kind())).collect();
-        self.by_id.get(self.by_forms.get_or_init(|| self.ids_by_forms()).get(&forms)?.as_ref()?)
+        let drawn = FilterForm::of(filter);
+        let ids = self.by_looks.get_or_init(|| self.ids_by_looks()).get(&looks(&drawn))?;
+        let found = read_alike(ids.iter().filter_map(|id| Some((id, self.sources.get(id)?))), &drawn, object);
+        // Filters that read alike can record different values.
+        let mut records = found.iter().map(|(id, _)| self.by_id.get(*id));
+        let first = records.next()??;
+        records.all(|r| r == Some(first)).then_some(first)
     }
 
-    /// Whether export recorded [`FROM_OUTLINE`] on one of `filters`.
-    pub(super) fn start_at_outline(&self, filters: &[Arc<Filter>]) -> bool {
-        filters.iter().any(|f| self.of(f).is_some_and(|m| m.from_outline))
+    /// Whether export recorded [`FROM_OUTLINE`] on one of the filters of `g`.
+    pub(super) fn start_at_outline(&self, g: &usvg::Group) -> bool {
+        g.filters().iter().any(|f| self.of(f, object_box(g)).is_some_and(|m| m.from_outline))
     }
 
-    fn ids_by_forms(&self) -> HashMap<Vec<String>, Option<String>> {
-        let mut ids: HashMap<Vec<String>, Option<String>> = HashMap::new();
+    fn ids_by_looks(&self) -> HashMap<Vec<String>, Vec<String>> {
+        let mut ids: HashMap<Vec<String>, Vec<String>> = HashMap::new();
         for (id, source) in &self.sources {
-            let Some(forms) = source.forms() else { continue };
-            let known = ids.entry(forms.clone()).or_insert_with(|| Some(id.clone()));
-            if known.as_ref().is_some_and(|known| self.by_id.get(known) != self.by_id.get(id)) {
-                *known = None;
+            if let Some(form) = source.form() {
+                ids.entry(looks(form)).or_default().push(id.clone());
             }
         }
         ids
     }
+}
+
+/// The looks of the primitives of a filter ([`vectorcraft_effects::svg_filter::PrimitiveForm`]).
+fn looks(form: &FilterForm) -> Vec<String> {
+    form.primitives.iter().map(|p| p.look.clone()).collect()
+}
+
+/// The bounding box of the art in `g` in its user space, which the filters of `g` in box units measure.
+pub(super) fn object_box(g: &usvg::Group) -> Rect {
+    let b = g.bounding_box();
+    Rect::new(b.left().into(), b.top().into(), b.right().into(), b.bottom().into())
+}
+
+/// Those of `sources`, each with a key, whose primitives read as those of `drawn`, a filter on an object
+/// with the box `object`. When the regions and color spaces of some can be those of `drawn`, only these.
+fn read_alike<'a, K: Copy>(sources: impl Iterator<Item = (K, &'a Source)>, drawn: &FilterForm, object: Rect) -> Vec<(K, &'a Source)> {
+    let alike: Vec<_> = sources.filter(|(_, s)| s.reads_as(drawn, object)).collect();
+    let near: Vec<_> = alike.iter().copied().filter(|(_, s)| s.may_cover(drawn, object)).collect();
+    if near.is_empty() { alike } else { near }
 }
 
 /// The blend modes, silhouette gains and [`FROM_OUTLINE`] that our export recorded on the filters of
@@ -155,6 +178,8 @@ pub(crate) struct Source {
     names_result: bool,
     /// Whether its primitives measure lengths in the object's box (`primitiveUnits="objectBoundingBox"`).
     box_units: bool,
+    /// Whether its region is in units of the object's box (`filterUnits`).
+    box_region: bool,
     /// Whether its region is in user units and a side of it is not a plain number: a percentage of the
     /// viewport, a length with a unit, or left out.
     viewport_region: bool,
@@ -166,7 +191,7 @@ pub(crate) struct Source {
     /// The names of those files.
     files: Vec<Arc<str>>,
     name: std::sync::OnceLock<Option<String>>,
-    forms: std::sync::OnceLock<Option<Vec<String>>>,
+    form: std::sync::OnceLock<Option<FilterForm>>,
 }
 
 impl Source {
@@ -175,9 +200,29 @@ impl Source {
         self.name.get_or_init(|| vectorcraft_effects::svg_filter::check(&self.xml).ok()).as_ref()
     }
 
-    /// Its primitives as usvg reads them ([`vectorcraft_effects::svg_filter::primitive_forms`]).
-    fn forms(&self) -> Option<&Vec<String>> {
-        self.forms.get_or_init(|| vectorcraft_effects::svg_filter::primitive_forms(&self.xml)).as_ref()
+    /// The filter as usvg reads it ([`vectorcraft_effects::svg_filter::filter_form`]).
+    fn form(&self) -> Option<&FilterForm> {
+        self.form.get_or_init(|| vectorcraft_effects::svg_filter::filter_form(&self.xml)).as_ref()
+    }
+
+    /// Are its primitives those of `drawn`, a filter on an object with the box `object`?
+    fn reads_as(&self, drawn: &FilterForm, object: Rect) -> bool {
+        let size = self.box_units.then_some((object.width() as f32, object.height() as f32));
+        self.form().is_some_and(|form| drawn.has_primitives_of(form, size))
+    }
+
+    /// Are its region and color spaces those of `drawn`, a filter on an object with the box `object`? `None`
+    /// when they depend on more than the filter element, and the rest does not differ.
+    fn covers(&self, drawn: &FilterForm, object: Rect) -> Option<bool> {
+        let form = self.form()?;
+        let region = (!self.viewport_region).then(|| drawn.has_region_of(form, self.box_region.then_some(object)));
+        let spaces = (!self.styled).then(|| drawn.has_color_spaces_of(form));
+        if region == Some(false) || spaces == Some(false) { Some(false) } else { region.and(spaces) }
+    }
+
+    /// Can its region and color spaces be those of `drawn` ([`Self::covers`])?
+    fn may_cover(&self, drawn: &FilterForm, object: Rect) -> bool {
+        self.covers(drawn, object) != Some(false)
     }
 }
 
@@ -227,12 +272,13 @@ fn sources_matching(
         .filter_map(|(order, n)| {
             let id = n.attribute("id").filter(|id| keep(n, id))?.to_string();
             // usvg skips the other elements, such as a `<desc>`.
-            let mut names_result = false;
+            let (mut names_result, mut has_subregions) = (false, false);
             let primitives = n
                 .children()
                 .filter(|p| p.tag_name().namespace() == Some(super::SVG_NS) && p.tag_name().name().starts_with("fe"))
                 .map(|p| {
                     names_result |= p.attribute("result") == Some("result");
+                    has_subregions |= REGION_SIDES.iter().any(|&side| p.has_attribute(side));
                     p.tag_name().name().to_string()
                 })
                 .collect();
@@ -251,12 +297,29 @@ fn sources_matching(
             }
             let styled = vectorcraft_effects::svg_filter::depends_on_styles(n, &styles);
             let box_units = n.attribute("primitiveUnits").is_some_and(|u| u.trim() == "objectBoundingBox");
-            let viewport_region = n.attribute("filterUnits").is_some_and(|u| u.trim() == "userSpaceOnUse")
-                && ["x", "y", "width", "height"].iter().any(|&a| n.attribute(a).is_none_or(|v| v.trim().parse::<f64>().is_err()));
-            Some((id, Source { xml, primitives, names_result, box_units, viewport_region, order, styled, held, files, ..Default::default() }))
+            let box_region = n.attribute("filterUnits") != Some("userSpaceOnUse");
+            let viewport_region = !box_region && REGION_SIDES.iter().any(|&a| n.attribute(a).is_none_or(|v| v.trim().parse::<f64>().is_err()));
+            let source = Source {
+                xml,
+                primitives,
+                names_result,
+                box_units,
+                box_region,
+                viewport_region,
+                has_subregions,
+                order,
+                held,
+                styled,
+                files,
+                ..Default::default()
+            };
+            Some((id, source))
         })
         .collect()
 }
+
+/// The attributes of the region of a filter and of the subregion of a primitive.
+const REGION_SIDES: [&str; 4] = ["x", "y", "width", "height"];
 
 /// `xml`, the text of filter `n` ([`vectorcraft_effects::svg_filter::element_xml`]), with each
 /// `<feImage>` href that is a key replaced by the href that `href` gives for it, without its tabs and
@@ -298,70 +361,63 @@ fn hrefs_as_written(
     (xml, held, files)
 }
 
-/// The element name of a primitive from its Debug form.
-fn element_name(form: &str) -> String {
-    format!("fe{}", form.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default())
+/// The element name of a primitive from its look ([`vectorcraft_effects::svg_filter::PrimitiveForm`]).
+fn element_name(look: &str) -> String {
+    format!("fe{}", look.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default())
 }
 
-/// Finds a filter's source by ID or matches its primitives as usvg reads them.
-/// Identical filters with different IDs use the first source in document order.
-fn source_of<'a>(filter: &Filter, sources: &'a HashMap<String, Source>) -> Option<&'a Source> {
+/// The source of `filter`, which is on an object with the box `object` ([`object_box`]): the one with its id, or
+/// the one that reads as it on that object. Of several that draw the same there, it is the first in document
+/// order. `None` when several can differ.
+fn source_of<'a>(filter: &Filter, sources: &'a HashMap<String, Source>, object: Rect) -> Option<&'a Source> {
     use vectorcraft_effects::svg_filter::with_id;
     if let Some(s) = sources.get(filter.id()) {
         return Some(s);
     }
-    let names: Vec<String> = filter.primitives().iter().map(|p| element_name(&format!("{:?}", p.kind()))).collect();
+    let drawn = FilterForm::of(filter);
+    let names: Vec<String> = drawn.primitives.iter().map(|p| element_name(&p.look)).collect();
     let fits = |s: &Source| s.primitives.len() == names.len() && s.primitives.iter().zip(&names).all(|(own, read)| own == read || read == "feFlood");
     let same: Vec<&Source> = sources.values().filter(|s| fits(s)).collect();
-    // A possible CSS function needs a matching form when box units or styles can change it.
-    let may_be_function = |s: &Source| s.names_result && (s.box_units || s.styled) && function_primitive(filter).is_some();
-    if let [one] = same.as_slice()
-        && !may_be_function(one)
-    {
+    if let [one] = same.as_slice() {
         return Some(one);
     }
-    let forms: Vec<String> = filter.primitives().iter().map(|p| format!("{:?}", p.kind())).collect();
-    let read_alike: Vec<&Source> = same.iter().copied().filter(|s| s.forms() == Some(&forms)).collect();
-    let Some(first) = read_alike.iter().copied().min_by_key(|s| s.order) else {
-        if same.iter().any(|s| may_be_function(s)) {
-            return None;
-        }
-        // Lengths that depend on the object's box read differently in each copy.
-        let mut named = same.into_iter().filter(|s| match s.forms() {
-            Some(forms) => forms.iter().map(|form| element_name(form)).eq(names.iter().map(String::as_str)),
+    let alike = read_alike(same.iter().map(|s| ((), *s)), &drawn, object);
+    let Some(first) = alike.iter().map(|(_, s)| *s).min_by_key(|s| s.order) else {
+        // An `<feImage>` is placed on the object, and the document's styles can change a filter: neither reads
+        // as its source does by itself.
+        let mut named = same.into_iter().filter(|s| match s.form() {
+            Some(form) => form.primitives.iter().map(|p| element_name(&p.look)).eq(names.iter().map(String::as_str)),
             None => s.primitives == names,
         });
         return named.next().filter(|_| named.next().is_none());
     };
-    let unnamed = |s: &Source| with_id(&s.xml, "");
-    read_alike.iter().all(|s| unnamed(s) == unnamed(first)).then_some(first)
+    let unnamed = with_id(&first.xml, "");
+    let draws_the_same = |s: &Source| !s.has_subregions && s.covers(&drawn, object) == Some(true);
+    (alike.iter().all(|(_, s)| with_id(&s.xml, "") == unnamed) || alike.iter().all(|(_, s)| draws_the_same(s))).then_some(first)
 }
 
-/// The primitive and element name usvg uses for a CSS filter function.
-fn function_primitive(filter: &Filter) -> Option<(&usvg::filter::Primitive, &'static str)> {
+/// The element of the one primitive that usvg reads a CSS filter function as, when `filter` can be one.
+fn function_element(filter: &Filter) -> Option<&'static str> {
     let [p] = filter.primitives() else { return None };
     let element = match p.kind() {
         Kind::GaussianBlur(_) => "feGaussianBlur",
         Kind::DropShadow(_) => "feDropShadow",
         _ => return None,
     };
-    (p.result() == "result" && p.rect() == filter.rect()).then_some((p, element))
+    (p.result() == "result" && p.rect() == filter.rect()).then_some(element)
 }
 
-/// CSS functions have no filter region. Authored filters can share their primitive form,
-/// and box units or styles can change that form when the filter is copied.
-pub(super) fn is_function(filter: &Filter, sources: &HashMap<String, Source>) -> bool {
-    let Some((p, element)) = function_primitive(filter) else { return false };
-    let mut form = None;
-    !sources.contains_key(filter.id())
-        && !sources.values().any(|s| {
-            s.names_result
-                && s.primitives.as_slice() == [element]
-                && (s.box_units || s.styled || {
-                    let form = form.get_or_insert_with(|| [format!("{:?}", p.kind())]);
-                    s.forms().map(Vec::as_slice) == Some(form.as_slice())
-                })
-        })
+/// Is `filter`, on an object with the box `object` ([`object_box`]), a CSS function? One has no filter region
+/// of its own. A `<filter>` element that reads as `filter` on that object is taken for its source, as is one
+/// with the same region and primitive that the document's styles can change.
+pub(super) fn is_function(filter: &Filter, sources: &HashMap<String, Source>, object: Rect) -> bool {
+    let Some(element) = function_element(filter) else { return false };
+    if sources.contains_key(filter.id()) {
+        return false;
+    }
+    let drawn = FilterForm::of(filter);
+    let reads_as = |s: &Source| (s.styled || s.reads_as(&drawn, object)) && s.may_cover(&drawn, object);
+    !sources.values().any(|s| s.names_result && s.primitives.as_slice() == [element] && reads_as(s))
 }
 
 /// How a filter of a list is imported when the list isn't all live effects ([`steps_kept`]).
@@ -441,12 +497,13 @@ fn step_kept<'a>(
     sources: &'a HashMap<String, Source>,
     art: Art,
 ) -> Option<KeptStep<'a>> {
-    if is_function(filter, sources) {
+    let object = object_box(art.group);
+    if is_function(filter, sources, object) {
         // `blur()` and `drop-shadow()` follow the alpha of what they run on, whatever the earlier filters
         // of the list paint, so the function is read by itself.
         return exact_effects(std::slice::from_ref(filter), ts, metadata, art)?.pop().map(KeptStep::Function);
     }
-    let source = source_of(filter, sources).filter(|s| !s.styled)?;
+    let source = source_of(filter, sources, object).filter(|s| !s.styled)?;
     Some(KeptStep::Source { source, name: source.name()?, region: None })
 }
 
@@ -1102,6 +1159,7 @@ fn live_length(v: f64, min: f64, max: f64, blurs: Blurs) -> Option<f64> {
 /// and `blurs` controls how to read what the effects don't draw. Returns `None` when the canvas
 /// cannot draw one of the effects.
 fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, art: Art, blurs: Blurs) -> Option<Steps> {
+    let object = object_box(art.group);
     let mut painted = Painted { art, translucent: art.translucent, earlier_silhouette: false, image: art.is_image() };
     let k = ts.determinant().abs().sqrt();
     let even = even_space(ts);
@@ -1118,7 +1176,7 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, art:
         if cut && blurs == Blurs::Exact {
             return None;
         }
-        let recorded = metadata.of(f);
+        let recorded = metadata.of(f, object);
         let mode = recorded.and_then(|m| m.blend.as_deref()).unwrap_or("normal");
         let paint = |c: Color, o: f32| (c.to_hex(), num(o as f64 * 100.0));
         let glow_gain = recorded.and_then(|m| m.glow_gain);
