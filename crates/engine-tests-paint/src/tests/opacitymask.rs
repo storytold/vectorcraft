@@ -1035,6 +1035,34 @@ fn a_visit_to_a_mask_inside_an_undo_group_leaves_no_step() {
     }
 }
 
+/// Entering puts pixel-aligned mask art that a file holds off the pixel grid back on it. That changes
+/// the mask, so the document has a change to save, also after an edit there is undone.
+#[test]
+fn entering_a_mask_whose_art_snaps_to_the_pixel_grid_is_a_change_to_save() {
+    let (mut s, obj) = saved_with_a_mask();
+    let st = s.doc_mut().unwrap();
+    let mut extras = std::sync::Arc::make_mut(&mut st.doc).node_mut(obj).unwrap().extras_mut();
+    let art = std::sync::Arc::make_mut(&mut extras.mask.as_mut().unwrap().art);
+    art.transform(Affine::translate((0.3, 0.3)), true);
+    art.extras_mut().pixel_aligned = true;
+    drop(extras);
+    st.mark_saved();
+    let bounds = |s: &Session| doc(s).node(obj).unwrap().extras().mask.as_ref().unwrap().art.geometric_bounds();
+    let opened = bounds(&s);
+    enter(&mut s, obj);
+    assert_ne!(bounds(&s), opened, "entering snapped the art");
+    assert!(dirty(&s));
+    draw(&mut s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    leave(&mut s);
+    assert_ne!(bounds(&s), opened);
+    assert!(dirty(&s), "the snapped art is still to be saved");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(bounds(&s), opened);
+    assert!(!dirty(&s));
+}
+
 /// An edit joined to the entering step (in an undo group) stays when mask editing is left, and a
 /// batch that edits a mask is one step.
 #[test]

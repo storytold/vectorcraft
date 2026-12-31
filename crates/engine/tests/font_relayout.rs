@@ -244,7 +244,7 @@ fn leaving_symbol_editing_keeps_the_symbol_measured() {
 
 /// Opacity mask editing entered from a saved document and left with no edit, though the fonts changed
 /// meanwhile: the document is still saved and the mask's type is measured in the fonts now. Measuring
-/// counts as a save of the document it changes, so leaving is a step here.
+/// is not an edit, so leaving takes the entering step back.
 #[test]
 fn leaving_mask_editing_after_the_fonts_changed_leaves_the_document_saved() {
     let _serial = serial();
@@ -256,11 +256,13 @@ fn leaving_mask_editing_after_the_fonts_changed_leaves_the_document_saved() {
     s.execute("select.set", &json!({"ids": [object, label]})).unwrap();
     s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
     s.doc_mut().unwrap().mark_saved();
+    let steps = s.doc().unwrap().history.undo.len();
     s.execute("transparency.editOpacityMask", &json!({})).unwrap();
     install(&mut s, FAMILY);
     s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
     let st = s.doc().unwrap();
     assert!(st.doc.mask_edit.is_none());
+    assert_eq!(st.history.undo.len(), steps, "no step for leaving");
     let mut texts = vec![];
     st.doc.node(NodeId(object)).and_then(|n| n.extras().mask.as_ref()).unwrap().art.walk(&mut |n| {
         if let NodeKind::Text(t) = &n.kind {

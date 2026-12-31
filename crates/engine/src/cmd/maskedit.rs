@@ -141,15 +141,30 @@ fn first_masked(st: &crate::DocState) -> Option<NodeId> {
 }
 
 /// Enter mask editing for `id` (one undo step) and isolate the editing layer. Returns the layer. A
-/// saved document stays saved: no save writes the editing layer, and the mask shows the same art.
+/// saved document stays saved unless entering changed the mask's art: no save writes the editing layer.
 fn start(s: &mut Session, id: NodeId) -> Result<NodeId> {
     if !s.previewing && super::typing_in_progress(s) {
         // The typing is an edit of its own, from before the state that leaving goes back to.
         super::settle_interaction(s)?;
     }
     let before = s.doc()?.doc.clone();
-    let layer = super::symboledit::enter_with_return(s, |s| s.edit("Edit Opacity Mask", |d, sel| begin(d, sel, id)))?;
-    s.doc_mut()?.note_same_content(&before);
+    let mut entered = None;
+    let layer = super::symboledit::enter_with_return(s, |s| {
+        s.edit("Edit Opacity Mask", |d, sel| {
+            let layer = begin(d, sel, id)?;
+            entered = Some(d.clone());
+            Ok(layer)
+        })
+    })?;
+    // The edit can change the copied art after `begin` (pixel-aligned art goes back on the pixel
+    // grid), and the mask takes that art: a change to save.
+    let st = s.doc_mut()?;
+    if let Some(mut entered) = entered {
+        sync(&mut entered);
+        if entered == *st.doc {
+            st.note_same_content(&before);
+        }
+    }
     show_editing(s, Some(layer))?;
     Ok(layer)
 }
@@ -225,10 +240,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     // Inside an interaction (a preview, a discarded batch) the entering step stays: canceling the
     // interaction puts the document back, not the steps. An open undo group can put back only its
     // own step, so an entering step from before the group stays too.
-    let own_step = |group: &crate::UndoGroup| {
-        group.first.as_ref().zip(st.history.undo.last()).is_some_and(|(first, last)| std::sync::Arc::ptr_eq(first, &last.doc))
-    };
-    let can_take_back = st.interaction.is_none() && st.undo_group.as_ref().is_none_or(own_step);
+    let can_take_back = st.interaction.is_none() && st.undo_group.as_ref().is_none_or(|g| g.has_undo_step(&st.history));
     let back = if unchanged && !saved_here && can_take_back { super::symboledit::take_entering_back(st) } else { None };
     if let Some(outer) = back {
         st.history.symbol_edit_return = outer;
