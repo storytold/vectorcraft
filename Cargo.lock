@@ -9184,6 +9184,7 @@ dependencies = [
  "tiff",
  "vectorcraft-color",
  "vectorcraft-doc",
+ "winapi-util",
  "zune-jpeg",
 ]
 
@@ -9338,7 +9339,6 @@ dependencies = [
  "thiserror 2.0.21",
  "vectorcraft-doc",
  "vectorcraft-engine-base",
- "winapi-util",
 ]
 
 [[package]]
@@ -9603,7 +9603,6 @@ dependencies = [
  "ruzstd",
  "serde_json",
  "skrifa 0.47.0",
- "unicode-bidi-mirroring",
  "vectorcraft-brush",
  "vectorcraft-color",
  "vectorcraft-doc",
@@ -9665,7 +9664,6 @@ dependencies = [
  "skrifa 0.47.0",
  "ttf-parser",
  "unicode-bidi",
- "unicode-bidi-mirroring",
  "unicode-normalization",
  "unicode-script",
  "url",
@@ -10086,6 +10084,7 @@ dependencies = [
  "thiserror 2.0.21",
  "ttf-parser",
  "unicode-bidi",
+ "unicode-bidi-mirroring",
  "unicode-general-category",
  "unicode-normalization",
  "unicode-script",

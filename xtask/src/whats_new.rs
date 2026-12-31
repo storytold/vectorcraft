@@ -20,15 +20,12 @@ const PNG_END: &[u8] = b"IEND\xaeB`\x82";
 
 const USAGE: &str = "usage: cargo xtask whats-new [--dry-run | --version X.Y.Z[-pre]]\n       cargo xtask whats-new uncovered <pull requests file>";
 
-/// Runs `whats-new` with `args`: checks the list for the workspace version of `root` or for `--version`, and refuses a
-/// `-dev` version unless `--dry-run` is given; or lists the pull requests no entry covers.
+/// Runs `whats-new` with `args`: checks the list for the release of the workspace version of `root` (0.4.0 for 0.4.0-dev)
+/// or for `--version`, and with `--dry-run` takes a list for an earlier release than a `-dev` version; or lists the pull
+/// requests no entry covers.
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     match args {
-        [] => {
-            let version = version::read(&read(root, "Cargo.toml")?)?;
-            releasable(&version)?;
-            check(root, &version)
-        }
+        [] => check(root, version::without_dev(&version::read(&read(root, "Cargo.toml")?)?)),
         ["--dry-run"] => check(root, &version::read(&read(root, "Cargo.toml")?)?),
         ["--version", version] => {
             releasable(version)?;
@@ -61,7 +58,7 @@ fn releasable(version: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "{version} is the version of main between releases: run `cargo xtask version set release` on the release branch, which takes the -dev off, or give a version without -dev to --version (docs/releasing.md)"
+        "{version} is the version of main between releases: give a version without -dev to --version, or leave --version out (docs/releasing.md)"
     ))
 }
 
@@ -336,10 +333,11 @@ const DRAWING: &[Feature] = &[
         for picture in ["hex-grid-light", "hex-grid-dark", "avif-light", "avif-dark"] {
             write(&format!("{PICTURES}/{picture}.png"), b"\x89PNG\r\n\x1a\n...IEND\xaeB`\x82");
         }
-        for args in [&[][..], &["--version", "0.29.0-dev"]] {
-            let error = run(dir.path(), args).unwrap_err();
-            assert!(error.contains("`cargo xtask version set release`"), "{args:?}: {error}");
-        }
+        assert!(run(dir.path(), &["--version", "0.29.0-dev"]).unwrap_err().contains("0.29.0-dev is the version of main between releases"));
+        assert!(run(dir.path(), &[]).unwrap_err().contains("set RELEASE to \"0.29\""), "the release that 0.29.0-dev comes before");
+        write("Cargo.toml", b"[workspace.package]\nversion = \"0.28.0-dev\"\n");
+        assert_eq!(run(dir.path(), &[]), Ok(()));
+        write("Cargo.toml", b"[workspace.package]\nversion = \"0.29.0-dev\"\n");
         assert_eq!(run(dir.path(), &["--version", "0.28.0-rc.1"]), Ok(()));
         assert!(run(dir.path(), &["--version", "0.29.0-rc.1"]).unwrap_err().contains("set RELEASE to \"0.29\""));
         assert_eq!(run(dir.path(), &["--dry-run"]), Ok(()));

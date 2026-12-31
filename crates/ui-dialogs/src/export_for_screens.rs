@@ -21,8 +21,8 @@
 //! (`assets.export3D`) beside the other assets' pictures; the format rows are off while only 3D assets are checked.
 //!
 //! With More Options, the Layers tab lists the visible layers and sublayers with art on them, and OK writes a file of
-//! each checked one, named after it. On the Assets and Layers tabs Use Artboard Size takes the place of Select: each file
-//! has the size of the artboard its art is on.
+//! each checked one, named after it. On the Assets and Layers tabs All Assets or All Layers, which checks every item or
+//! none, and Use Artboard Size, which gives each file the size of the artboard its art is on, take the place of Select.
 //!
 //! `document.exportForScreens` also supports the selection and custom counter settings in scripts.
 //!
@@ -45,7 +45,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, OnceLock};
 
-use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, IconId, ItemSource, Selection};
+use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, IconId, ItemSource, Mixed, Selection};
 use craft::host::PickRequest;
 use craft::theme::Srgba;
 use craft::ui::buttons::{Button, ToggleButton};
@@ -385,6 +385,8 @@ pub fn open(app: &mut VectorcraftApp) {
         example_time: None,
         example_computed_at: None,
         example_changed: false,
+        bulk_picked: false,
+        announce_counts: false,
         in_use: None,
         #[cfg(any(test, feature = "testing"))]
         example_computations: 0,
@@ -762,6 +764,16 @@ fn picked(doc: Option<&Document>, fields: &Map<String, Value>, layers: Option<&I
     }
 }
 
+/// What the Assets tab says without assets.
+fn no_assets() -> &'static str {
+    tl!("No assets to export. Collect artwork in the Asset Export panel.")
+}
+
+/// What the Layers tab says without layers that show art.
+fn no_layers() -> &'static str {
+    tl!("No visible layers with art to export.")
+}
+
 /// Clear Selection: no artboard of `n` (or, on the Assets or Layers tab, no asset or layer) is checked.
 fn clear_selection(n: usize, fields: &mut Map<String, Value>) {
     if on_artboards(fields) {
@@ -1051,6 +1063,10 @@ pub struct ExportForScreensDialog {
     example_computed_at: Option<f64>,
     /// The example changed since the last pass, for the next pass to announce.
     example_changed: bool,
+    /// Clear Selection, Select, All Assets or All Layers was used since the pump last counted.
+    bulk_picked: bool,
+    /// The pump has counted what a bulk pick chose, for the next pass to announce.
+    announce_counts: bool,
     /// The line of the closed More Options' choices that the last pass showed, announced when it changes.
     in_use: Option<String>,
     /// How many times the example file name was made.
@@ -1164,6 +1180,14 @@ impl ExportForScreensDialog {
         }
         if uses_profiles && self.file_count() == 0 {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
+
+    /// Has the next pass announce the counts of a bulk pick, which the pump has just updated.
+    fn settle_bulk_pick(&mut self, ctx: &Context) {
+        if std::mem::take(&mut self.bulk_picked) {
+            self.announce_counts = true;
+            ctx.request_repaint();
         }
     }
 
@@ -1336,6 +1360,7 @@ impl ExportForScreensDialog {
             }
             if Button::new(tl!("Clear Selection")).show(ui).clicked() {
                 clear_selection(self.doc.as_ref().map_or(0, |s| s.doc.artboards.len()), fields);
+                self.bulk_picked = true;
             }
             let label = tl!("Prefix:");
             Field::new(label).sizing(Sizing::Content).enabled(names_off.is_none()).show(ui, |ui, _| {
@@ -1441,7 +1466,7 @@ impl ExportForScreensDialog {
             caption: &caption,
             checked: &checked,
             mesh: doc.assets.iter().any(|a| a.format_3d.is_some()).then_some(mesh),
-            empty: Some(tl!("No assets to export. Collect artwork in the Asset Export panel.")),
+            empty: Some(no_assets()),
             paint: &paint,
         };
         let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[1], &mut self.items_focus);
@@ -1494,7 +1519,7 @@ impl ExportForScreensDialog {
                 caption: &caption,
                 checked: &checked,
                 mesh: None,
-                empty: Some(tl!("No visible layers with art to export.")),
+                empty: Some(no_layers()),
                 paint: &paint,
             };
             shelf.show(ui, text(fields, "view") == "list", &mut self.leads[2], &mut self.items_focus)
@@ -1555,8 +1580,32 @@ impl ExportForScreensDialog {
         }
     }
 
-    /// Export Preset (with More Options), Select (for artboards) or Use Artboard Size (for assets and layers), and Export
-    /// to. Use Artboard Size and the sub-folder controls are disabled while `only_3d`: only 3D assets are checked.
+    /// All Assets, or All Layers on the Layers tab: checked while every item of the tab is, mixed while only some are, and
+    /// disabled without items. A click checks every item or, when all of them are checked, none.
+    fn check_all(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
+        let doc = self.doc.as_ref().map(|s| &*s.doc);
+        let (key, label, all, checked, empty) = if text(fields, "tab") == "layers" {
+            let layers = self.layers_for(fields);
+            let all: Vec<u64> = layers.into_iter().flat_map(|items| &items.rows).map(|(id, _)| *id).collect();
+            ("layers", tl!("All Layers"), all, checked_layers(layers, fields).len(), no_layers())
+        } else {
+            let all = doc.map(|doc| doc.assets.iter().map(|a| a.id).collect()).unwrap_or_default();
+            ("assets", tl!("All Assets"), all, checked_assets(doc, fields).len(), no_assets())
+        };
+        let state = if checked > 0 && checked < all.len() { Mixed::Mixed } else { Mixed::Same(checked > 0) };
+        // A drag across check boxes sets those of one group: a group of its own leaves Use Artboard Size out of this one's.
+        Stack::new().toggle_sweep().show(ui, |ui, _| {
+            let check = Checkbox::new(Bind::given(state)).label(label);
+            let out = screen_formats::off_for(check, all.is_empty().then_some(empty)).show(ui);
+            if let Some(&on) = out.events.committed() {
+                fields.insert(key.into(), if on { json!(all) } else { json!([]) });
+                self.bulk_picked = true;
+            }
+        });
+    }
+
+    /// Export Preset (with More Options), Select (for artboards) or All Assets or All Layers with Use Artboard Size, and
+    /// Export to. Use Artboard Size and the sub-folder controls are disabled while `only_3d`: only 3D assets are checked.
     fn place_options(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>, only_3d: bool) {
         let extended = self.extended;
         if extended {
@@ -1567,8 +1616,11 @@ impl ExportForScreensDialog {
         }
         if on_artboards(fields) {
             let n = self.doc.as_ref().map_or(0, |s| s.doc.artboards.len());
+            let before = text(fields, "select").to_owned();
             crate::panels::section(tl!("Select:")).show(ui, |ui, _| select_options(ui, fields, n));
+            self.bulk_picked |= text(fields, "select") != before;
         } else {
+            self.check_all(ui, fields);
             let off = only_3d.then(asset_export::only_3d_reason);
             if let Some(on) = screen_formats::artboard_size_check(ui, flag(fields, "artboardSize"), off) {
                 fields.insert("artboardSize".into(), json!(on));
@@ -2006,6 +2058,11 @@ impl StackDialog for ExportForScreensDialog {
                 tl!("Selected: {n}, Total number of files to export: {m}"),
                 &[("n", &picked.to_string()), ("m", &files.to_string())],
             );
+            // A measuring run announces nothing, so it leaves the counts for the run that draws. After another pick in this
+            // pass the file count is still that of the last one.
+            if !measure::active(ui.ctx()) && !self.bulk_picked && std::mem::take(&mut self.announce_counts) {
+                announce(ui.ctx(), status.clone(), Politeness::Polite);
+            }
             Row::new().wrap(true).show(ui, |ui, _| {
                 let more = ToggleButton::new(tl!("More Options"), Bind::given(self.extended))
                     .icon(IconId::new("chevron_down"))
@@ -2087,6 +2144,7 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     dialogs.with(|host| {
         if let Some(d) = host.get_mut_by_id::<ExportForScreensDialog>(id) {
             d.update_file_count(app.session(), ctx);
+            d.settle_bulk_pick(ctx);
             if extended {
                 d.update_example(app.session(), ctx);
             }

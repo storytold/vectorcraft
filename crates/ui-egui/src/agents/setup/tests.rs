@@ -144,6 +144,40 @@ fn the_flatpak_setup_leaves_default_folder_creation_to_the_tool() {
             .with_setup(Ok(flatpak()));
     assert_eq!(agents.setup(), flatpak().with_folders(&default, &default));
     assert!(!default.exists());
+    // The page keeps the folders it looked up, and a copy looks again: a file in the folder's place can't be opened.
+    std::fs::write(&default, "").unwrap();
+    assert_eq!(agents.setup(), flatpak().with_folders(&default, &default));
+    assert_eq!(agents.checked_setup(), Err(SetupProblem::NoFolders));
+}
+
+/// Flatpak refuses `..`, so the option and the tool's argument both name the folder it leads to, and one folder written
+/// in two ways is granted once.
+#[cfg(unix)]
+#[test]
+fn the_flatpak_setup_follows_links_and_parent_folders() {
+    use crate::agents::Agents;
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(base.join("far/sub")).unwrap();
+    std::fs::create_dir(base.join("far/in")).unwrap();
+    std::fs::create_dir(base.join("in")).unwrap();
+    std::os::unix::fs::symlink(base.join("far/sub"), base.join("link")).unwrap();
+    let flatpak = || setup("/app/bin/vectorcraft", &[("FLATPAK_ID", "ai.storyteller.vectorcraft")]).unwrap();
+    let found = |read: &str, write: &str| {
+        let mut settings = AgentSettings::default();
+        settings.read_root = base.join(read).to_str().unwrap().to_owned();
+        settings.write_root = base.join(write).to_str().unwrap().to_owned();
+        Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), settings, Box::new(|_, _| Ok(())))
+            .with_default_folder(None)
+            .with_connect_agents(true)
+            .with_setup(Ok(flatpak()))
+            .setup()
+    };
+    let folder = base.join("far/in");
+    assert_eq!(found("link/../in", "far/in"), flatpak().with_folders(&folder, &folder));
+    assert_eq!(found("missing/../in", "far/in"), Err(SetupProblem::NoFolders));
+    assert_eq!(found("far/in", "/"), Err(SetupProblem::NoFolders));
 }
 
 /// A program inherits the variables of the Flatpak or AppImage that started it, such as a terminal's.

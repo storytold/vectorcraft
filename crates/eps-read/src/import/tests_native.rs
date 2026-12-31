@@ -2465,7 +2465,7 @@ fn layers_that_hold_the_pdf_parts_art_note_their_legacy_names_once() {
 
     for mut notes in [warnings.clone(), warnings.iter().filter(|note| !is_name_note(note)).cloned().collect()] {
         let mut retried = page.clone();
-        crate::put_back_on_layers(|| Some(art.as_bytes().to_vec()), &mut retried, &mut notes, 1.0, encoding);
+        crate::put_back_on_layers(|| Some(art.as_bytes().to_vec()), &mut retried, &Default::default(), &mut notes, 1.0, encoding);
         assert_eq!(names(&retried), ["그라", "Spare"], "{notes:?}");
         assert_eq!(notes, warnings);
     }
@@ -17976,7 +17976,7 @@ fn the_pieces_of_an_object_move_with_the_page_that_drew_them() {
     let (doc, notes, read) = crate::layered_ai(&private(&data), page.clone(), vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     let mut retried = page;
-    crate::put_back_on_layers(|| Some(data.into_bytes()), &mut retried, &mut notes.clone(), 1.0, Default::default());
+    crate::put_back_on_layers(|| Some(data.into_bytes()), &mut retried, &Default::default(), &mut notes.clone(), 1.0, Default::default());
     for doc in [doc, retried] {
         assert_eq!(doc.artboards[1].rect, craft_geom::Rect::new(0.0, 150.0, 100.0, 350.0), "the second page moved to its artboard");
         let art = doc.layers.iter().find(|l| l.name.as_deref() == Some("Art")).and_then(|l| l.children()).unwrap();
@@ -18003,7 +18003,7 @@ fn a_page_of_several_that_isnt_the_layers_art_keeps_its_own_layer() {
 
     // The PDF part imported once more goes back on them, with the notes of that import.
     let put_back = |mut page: Document, notes: &mut Vec<String>| {
-        crate::put_back_on_layers(|| Some(units_over_two_boards().into_bytes()), &mut page, notes, 1.0, Default::default());
+        crate::put_back_on_layers(|| Some(units_over_two_boards().into_bytes()), &mut page, &Default::default(), notes, 1.0, Default::default());
         page
     };
     let artboards = |doc: &Document| doc.artboards.iter().map(|board| (board.name.clone(), board.rect)).collect::<Vec<_>>();
@@ -18087,10 +18087,76 @@ fn when_no_page_matches_the_pdf_layers_stay() {
         let expected = if data.is_some() { &first } else { &page };
         let mut doc = page.clone();
         let mut notes = partial_notes.clone();
-        crate::put_back_on_layers(|| data, &mut doc, &mut notes, 1.0, Default::default());
+        crate::put_back_on_layers(|| data, &mut doc, &Default::default(), &mut notes, 1.0, Default::default());
         assert_kept_pdf_layers(&doc, &page, &notes);
         assert!(doc.artboards.iter().map(|a| (&a.name, a.rect)).eq(expected.artboards.iter().map(|a| (&a.name, a.rect))), "{notes:?}");
     }
+}
+
+/// #951: an object that reaches over the artboard of the next page moves with the page that drew it. The
+/// PDF part imported once more takes the artboards' names, places and active artboard, and the locks of the
+/// layers, as it did the first time, also when its art was on its own layers.
+#[test]
+fn a_pdf_part_with_its_own_layers_is_placed_by_its_pages_each_time() {
+    let [_, _, big] = UNIT_BOXES;
+    let wide = craft_geom::Rect::new(90.0, 30.0, 200.0, 70.0);
+    let page = page_layers(&[("Cover", true, &[wide]), ("Unit 1", false, &[]), ("Unit 2", true, &[big])]);
+    let first_id = |layer: usize| page.layers[layer].children().unwrap()[0].id;
+    let end = vectorcraft_doc::NodeId(first_id(2).0 + 1);
+    let art_pages = vectorcraft_pdf::ArtPages::new(vec![first_id(0), first_id(2)], end);
+    let named = |data: String| {
+        data.replace("(PositionPoint2) ,\n", "(PositionPoint2) ,\n%_(Side) /UnicodeString (Name) ,\n")
+            .replace("(ArtboardArray) ,\n", "(ArtboardArray) ,\n%_1 /Int (CropAreaActive) ,\n")
+    };
+    let boards = |doc: &Document| doc.artboards.iter().map(|a| (a.name.clone(), a.rect)).collect::<Vec<_>>();
+    let open = |data: &str| {
+        let layers = crate::AiLayers::decode(&private(data)).with_art_pages(art_pages.clone());
+        let (doc, notes, read) = crate::layered_ai_from(layers, page.clone(), vec![], false, false, 1.0, Default::default()).unwrap();
+        assert!(!read, "{notes:?}");
+        let (mut retried, mut again) = (page.clone(), notes.clone());
+        crate::put_back_on_layers(|| Some(data.as_bytes().to_vec()), &mut retried, &art_pages, &mut again, 1.0, Default::default());
+        assert_eq!(again, notes);
+        assert_eq!((boards(&retried), retried.opened_artboard), (boards(&doc), doc.opened_artboard), "{notes:?}");
+        assert_eq!(retried.layers, doc.layers, "{notes:?}");
+        (doc, notes)
+    };
+
+    let (doc, notes) = open(&named(units_over_two_boards()));
+    assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with(FROM_PDF_PART)), "{notes:?}");
+    let second = craft_geom::Rect::new(0.0, 150.0, 100.0, 250.0);
+    assert_eq!(boards(&doc), [("Side".to_string(), craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), ("Side".to_string(), second)]);
+    assert_eq!(doc.opened_artboard, Some(doc.artboards[1].id));
+    assert_eq!(layer_states(&doc), [("Cover", true, false, 1), ("Unit 1", false, false, 0), ("Unit 2", true, true, 1)], "{notes:?}");
+    let place = |layer: usize| doc.layers[layer].children().unwrap()[0].visual_bounds();
+    assert_eq!(place(0), Some(wide), "the first page stays where it is, with its art");
+    assert_eq!(place(2), Some(big + craft_geom::Vec2::new(-120.0, 150.0)), "the second page's art moves with it");
+
+    // Without layers in the editing data, the pages stay in their row and only the active one is taken.
+    let (doc, notes) = open(&named(native(TWO_BOARDS)));
+    assert_eq!((boards(&doc), doc.opened_artboard), (boards(&page), Some(doc.artboards[1].id)), "{notes:?}");
+
+    // Artboards that aren't the pages give them nothing.
+    for data in [units_over_two_boards(), native(TWO_BOARDS)].map(named) {
+        let mut resized = page.clone();
+        resized.artboards[1].rect.x1 += 20.0;
+        let before = boards(&resized);
+        crate::put_back_on_layers(|| Some(data.into_bytes()), &mut resized, &art_pages, &mut vec![], 1.0, Default::default());
+        assert_eq!((boards(&resized), resized.opened_artboard), (before, None));
+    }
+}
+
+/// Art whose page number is past the pages, as from a longer import, moves with the page with most of it.
+#[test]
+fn art_of_a_page_that_isnt_there_moves_with_the_page_it_is_on() {
+    let [_, _, big] = UNIT_BOXES;
+    let page = page_layers(&[("Cover", true, &[]), ("Unit 1", false, &[]), ("Unit 2", true, &[big])]);
+    let first = vectorcraft_doc::NodeId(0);
+    let end = vectorcraft_doc::NodeId(page.layers[2].children().unwrap()[0].id.0 + 1);
+    let art_pages = vectorcraft_pdf::ArtPages::new(vec![first; 3], end);
+    let layers = crate::AiLayers::decode(&private(&units_over_two_boards())).with_art_pages(art_pages);
+    let (doc, notes, read) = crate::layered_ai_from(layers, page, vec![], false, false, 1.0, Default::default()).unwrap();
+    assert!(!read, "{notes:?}");
+    assert_eq!(doc.layers[2].children().unwrap()[0].visual_bounds(), Some(big + craft_geom::Vec2::new(-120.0, 150.0)), "{notes:?}");
 }
 
 #[test]
