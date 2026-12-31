@@ -155,9 +155,14 @@ async fn fetch(url: &str, file: &mut Download, total_ms: i32) -> Result<Vec<u8>,
 /// whose fetch failed, so what arrived of it is kept, and the next fetch asks for the rest.
 async fn fetch_served(url: &'static str, integrity: &str) -> Result<Vec<u8>, String> {
     let size = SERVED_FONTS.iter().find(|f| f.url == url).map(|f| f.size);
-    let limit = size.and_then(|size| usize::try_from(size).ok()).unwrap_or(MAX_FONT_BYTES);
     let kept = UNFINISHED.with_borrow_mut(|files| files.remove(url));
-    let mut file = kept.unwrap_or_else(|| Download::new(integrity, limit));
+    let mut file = kept.unwrap_or_else(|| {
+        let file = Download::new(integrity, MAX_FONT_BYTES);
+        match size.and_then(|size| usize::try_from(size).ok()) {
+            Some(size) => file.of_size(size),
+            None => file,
+        }
+    });
     let result = fetch(url, &mut file, font_timeout::for_size(size.unwrap_or(0))).await;
     UNFINISHED.with_borrow_mut(|files| {
         // After a graphics restart two fetches of one file can run side by side.

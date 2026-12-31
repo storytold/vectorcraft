@@ -25,7 +25,7 @@ pub struct Limits {
 
 impl Limits {
     /// [`STALL_MS`] for the next bytes and `total_ms` for the whole file.
-    pub fn within(total_ms: i32) -> Self {
+    pub const fn within(total_ms: i32) -> Self {
         Self { stall_ms: STALL_MS, total_ms }
     }
 

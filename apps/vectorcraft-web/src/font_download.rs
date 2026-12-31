@@ -44,6 +44,8 @@ pub struct Download {
     limit: usize,
     /// The most bytes that may arrive for it, in all its requests.
     budget: usize,
+    /// How long the file is, when that is known before it is fetched.
+    size: Option<usize>,
     /// How long the file is, when the answer for a part of it says so.
     len: Option<usize>,
     bytes: Vec<u8>,
@@ -55,7 +57,12 @@ pub struct Download {
 
 impl Download {
     pub fn new(integrity: &str, limit: usize) -> Self {
-        Self { integrity: integrity.into(), limit, budget: usize::MAX, len: None, bytes: Vec::new(), hash: Sha256::new(), received: 0 }
+        Self { integrity: integrity.into(), limit, budget: usize::MAX, size: None, len: None, bytes: Vec::new(), hash: Sha256::new(), received: 0 }
+    }
+
+    /// For a file known to be `size` bytes long, which is then also the most it may have.
+    pub fn of_size(self, size: usize) -> Self {
+        Self { size: Some(size), limit: size, ..self }
     }
 
     /// With at most `budget` bytes arriving in all the requests made for it.
@@ -134,6 +141,19 @@ impl Download {
         self.integrity.is_empty() || self.integrity == format!("sha256-{}", vectorcraft_format::base64_encode(&self.hash.clone().finalize()))
     }
 
+    /// Whether an answer with `status` that ended without an error left out the end of the file. A
+    /// server may give fewer bytes than the range asks for, and a connection that closes can look like
+    /// the end of a whole file. A short answer to a request for the whole file is more likely an error
+    /// page, so one under [`MIN_GAIN`] bytes is not taken for the start of the file.
+    fn ended_early(&self, status: u16) -> bool {
+        let kept = self.bytes.len();
+        if status == 206 {
+            self.len.or(self.size).is_none_or(|len| kept < len)
+        } else {
+            self.size.is_some_and(|size| (MIN_GAIN..size).contains(&kept))
+        }
+    }
+
     /// The file, once its last byte has arrived.
     fn finish(&mut self) -> Result<Vec<u8>, String> {
         let matches = self.matches();
@@ -175,7 +195,7 @@ pub async fn fetch(file: &mut Download, connection: &mut impl Connection, limits
             return Err(error);
         }
         let error = match read_answer(file, connection, limits, started).await {
-            Ok(()) if answer.status == 206 && file.len.is_none() => "the answer ended before the file".into(),
+            Ok(()) if file.ended_early(answer.status) => "the answer ended before the file".into(),
             Ok(()) => return file.finish(),
             Err(error) => error,
         };
@@ -195,10 +215,6 @@ async fn read_answer(file: &mut Download, connection: &mut impl Connection, limi
     let wait = |now: f64| limits.wait_ms(started, now).ok_or("the download took too long");
     while let Some(len) = connection.next(wait(connection.now_ms())?).await? {
         file.add(len, || connection.take())?;
-    }
-    // A server may give fewer bytes than the range asks for.
-    if file.len.is_some_and(|len| file.kept() < len) {
-        return Err("the answer ended before the file".into());
     }
     Ok(())
 }
@@ -305,7 +321,7 @@ mod tests {
         Event::Answer(206, Some(format!("bytes {from}-{}/{len}", len - 1)))
     }
 
-    const LIMITS: Limits = Limits { stall_ms: STALL_MS, total_ms: 600_000 };
+    const LIMITS: Limits = Limits::within(600_000);
     const LEN: usize = 4 * MIN_GAIN;
 
     #[test]
@@ -399,6 +415,24 @@ mod tests {
             script.asked,
             [None, Some(format!("bytes={MIN_GAIN}-")), Some(format!("bytes={}-", 2 * MIN_GAIN)), Some(format!("bytes={}-", 3 * MIN_GAIN))]
         );
+    }
+
+    /// A closed connection can look like the end of the file, whose size shows that more is missing. An
+    /// answer of a few bytes is not taken for the start of the file.
+    #[test]
+    fn a_whole_file_answer_that_ends_early_is_continued() {
+        let bytes = font(LEN);
+        let half = LEN / 2;
+        let mut file = Download::new(&integrity(&bytes), 2 * LEN).of_size(LEN);
+        let events = [whole(), Event::Bytes(0..half, 0.0), Event::End, part(half, LEN), Event::Bytes(half..LEN, 0.0), Event::End];
+        let mut script = Script::new(&bytes, events);
+        assert_eq!(run(&mut file, &mut script, LIMITS), Ok(bytes.clone()));
+        assert_eq!(script.asked, [None, Some(format!("bytes={half}-"))]);
+
+        let mut file = Download::new(&integrity(&bytes), 2 * LEN).of_size(LEN);
+        let mut page = Script::new(&bytes, [whole(), Event::Bytes(0..MIN_GAIN - 1, 0.0), Event::End]);
+        assert!(run(&mut file, &mut page, LIMITS).is_err());
+        assert_eq!((file.kept(), page.asked.len()), (0, 1));
     }
 
     /// The bytes dropped when a server sends the whole file again count toward the budget.

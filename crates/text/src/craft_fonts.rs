@@ -125,7 +125,7 @@ pub struct WebFont {
     pub scripts: &'static [&'static str],
     /// Site-relative URL, `fonts/<first 16 hex digits of the SHA-256>/<file name>`.
     pub url: &'static str,
-    /// Subresource Integrity value, `sha256-<base64>`; the browser rejects other bytes.
+    /// Subresource Integrity value, `sha256-<base64>`; the app rejects other bytes.
     pub integrity: &'static str,
 }
 
