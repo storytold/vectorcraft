@@ -1790,8 +1790,9 @@ fn expanding_an_object_of_its_own_kind_keeps_the_box_of_its_envelope() {
     traced.name = Some(TRACE_NAME.into());
     traced.extras_mut().trace = Some(Box::new(json!({"view": "sourceImage"})));
 
-    // Each instance of the set counts as a square around its center that is larger than the shape.
-    let shapes = vec![small(103, Rect::new(90.0, 20.0, 100.0, 28.0)), small(104, Rect::new(90.0, 20.0, 150.0, 80.0))];
+    // An instance counts as a box at least 1 pt high, so the set of so thin a shape is higher than the Repeater. A
+    // shape of 1 pt or more on both sides gives a set with the bounds of the Repeater, and no box to keep.
+    let shapes = vec![small(103, Rect::new(90.0, 20.0, 120.0, 20.5)), small(104, Rect::new(90.0, 20.0, 150.0, 80.0))];
     let filled = made_by(shapes, "object.repeater.make", json!({"boundary": 104}));
     let repeater = made_by(vec![filled], "object.repeater.options", json!({"clipped": false}));
 
