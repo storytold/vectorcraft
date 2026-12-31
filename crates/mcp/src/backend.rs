@@ -2,13 +2,14 @@
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use craft::automation::args::{ControlOptions, EnvNames};
 use craft::automation::client::{CALL_TIMEOUT, ConnectError, ControlClient};
-use serde_json::Value;
+use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken};
+use vectorcraft_engine::file_access::{Access, AutomationRoots};
 
 use crate::agents::{CANCEL_POLL, SIGN_IN_CANCELED, SIGN_IN_TIMEOUT};
 
@@ -59,6 +60,37 @@ pub struct Remote {
     sign_in_timeout: Duration,
     /// A sign-in its call stopped waiting for. The lock keeps `Remote` shareable between threads.
     signing_in: Mutex<Option<SigningIn>>,
+    /// The folders the app's own must lie in, checked on every connection ([`Remote::within`]).
+    limit: Option<Arc<AutomationRoots>>,
+}
+
+/// Asks the app at the other end of `client` which folders its control requests may use
+/// (`agent.folders`). `Err` when one lies outside the folders of its kind in `limit`, when the app
+/// isn't kept to folders, or when it doesn't say.
+fn check_folders(client: &mut ControlClient, limit: &AutomationRoots) -> Result<(), String> {
+    const START: &str = "start it with `vectorcraft --control <port> --automation-read-root <dir> --automation-write-root <dir>` and folders inside those given to `mcp`";
+    let method = crate::agents::FOLDERS_METHOD;
+    let answer = if cancel::is_cancellable() { client.call_until(method, json!({}), &cancel::is_cancelled) } else { client.call(method, json!({})) };
+    let answer = answer.map_err(|e| format!("the app didn't say which folders it uses ({e}): {START}"))?;
+    if answer.get("unrestricted").is_some_and(|open| open != &Value::Bool(false)) {
+        return Err(format!("the app was started without folders of its own: {START}"));
+    }
+    for (one, several, access) in [("read_folder", "read_folders", Access::Read), ("write_folder", "write_folders", Access::Write)] {
+        let folders: Option<Vec<&str>> = match (answer.get(several), answer.get(one)) {
+            (Some(Value::Array(folders)), singular)
+                if singular.is_none_or(|folder| if folder.is_null() { folders.is_empty() } else { folders.contains(folder) }) =>
+            {
+                folders.iter().map(Value::as_str).collect()
+            }
+            (None, Some(Value::Null)) => Some(vec![]),
+            (None, Some(folder)) => folder.as_str().map(|folder| vec![folder]),
+            _ => None,
+        };
+        for folder in folders.ok_or_else(|| format!("the app didn't say which folders it uses: {START}"))? {
+            limit.check(folder, access).map_err(|e| format!("the app uses other folders ({e}): {START}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Where a sign-in on its own thread sends its result.
@@ -97,7 +129,19 @@ impl Remote {
             connect,
             sign_in_timeout: SIGN_IN_TIMEOUT,
             signing_in: Mutex::new(None),
+            limit: None,
         })
+    }
+
+    /// Keeps this client to an app whose own folders lie inside `roots`: `Err` when those of the
+    /// connected app don't. Every reconnect asks again, since another app may listen there by then,
+    /// and no call reaches an app with other folders.
+    pub fn within(mut self, roots: Arc<AutomationRoots>) -> Result<Self, String> {
+        if let Some(client) = self.client.as_mut() {
+            check_folders(client, &roots)?;
+        }
+        self.limit = Some(roots);
+        Ok(self)
     }
 
     pub fn addr(&self) -> &str {
@@ -186,8 +230,12 @@ impl Remote {
         if !self.client.as_ref().is_some_and(ControlClient::is_usable) {
             self.client = None;
             let timeout = if closes_undo_group(method, params) { CALL_TIMEOUT } else { self.sign_in_timeout };
-            let client = for_call(method, params, || self.sign_in(timeout))
+            let mut client = for_call(method, params, || self.sign_in(timeout))
                 .map_err(|e| format!("VectorCraft app at {} is not reachable: {e}; `{method}`: nothing was sent", self.addr))?;
+            if let Some(limit) = &self.limit {
+                for_call(method, params, || check_folders(&mut client, limit))
+                    .map_err(|e| format!("VectorCraft app at {}: {e}; `{method}`: nothing was sent", self.addr))?;
+            }
             // A cancel that came as the sign-in ended: the connection stays for the next call.
             let canceled = for_call(method, params, cancel::is_cancelled);
             self.client = Some(client);
@@ -201,7 +249,8 @@ impl Remote {
 
 impl Backend for Remote {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        if method == crate::agents::FOLDERS_METHOD {
+        // An app checked against this client's folders names its own.
+        if method == crate::agents::FOLDERS_METHOD && self.limit.is_none() {
             return Err(format!(
                 "the app at {} was started with --control, so agent folders don't apply: its own --automation-read-root and --automation-write-root, if given, confine it",
                 self.addr

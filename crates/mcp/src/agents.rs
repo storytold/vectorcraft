@@ -43,7 +43,10 @@ pub const APP_EXE: &str = "vectorcraft";
 /// The method the `agent_folders` tool calls: the folders this session's file commands may use.
 pub const FOLDERS_METHOD: &str = "agent.folders";
 /// What a tool that needs the window says in a session without one.
-pub const NEEDS_WINDOW: &str = "needs the open VectorCraft window: open VectorCraft, let agents use it (Let AI agents use this window in Preferences › AI Integrations, or with the suite's AI-MCP flag the ArtCraft Launcher's Settings › AI agents switch) and run `vectorcraft-cli mcp` without --headless or automation roots";
+pub const NEEDS_WINDOW: &str = "needs the open VectorCraft window: open VectorCraft, let agents use it (Let AI agents use this window in Preferences › AI Integrations, or with the suite's AI-MCP flag the ArtCraft Launcher's Settings › AI agents switch) and run `vectorcraft-cli mcp` without --headless";
+/// The `note` of the `agent_folders` answer when the open window lets agents use other folders than
+/// those the command was started with.
+pub const WINDOW_FOLDERS_NOTE: &str = "The open VectorCraft window uses the agent folders set in its Preferences › AI Integrations, not the folders this command was started with. Those apply when a call runs without the window.";
 
 /// Whether the person lets agents use VectorCraft now: with the suite's `AI-MCP` flag, the
 /// launcher's switch; without it, VectorCraft's own consent, “Let AI agents use this window” in Preferences › AI
@@ -61,13 +64,19 @@ pub fn roots_for(folders: &AgentFolders) -> Result<Arc<AutomationRoots>, String>
     Ok(AutomationRoots::new(&read, &write)?.unwrap_or_else(AutomationRoots::none))
 }
 
+/// The agent folder of a setting left empty (`Documents/ArtCraft/Agents/VectorCraft`), whether or not
+/// it exists; `None` without a home folder.
+pub fn default_folder() -> Option<PathBuf> {
+    craft::control::agents::default_folder(APP_NAME)
+}
+
 /// The `agent_folders` answer of a headless session confined to `roots` (`None`: not confined).
 /// With more than one folder of a kind (`--automation-read-root` given twice), `read_folders` /
 /// `write_folders` list them all.
 pub(crate) fn headless_folders(roots: Option<&AutomationRoots>) -> Value {
     let Some(roots) = roots else {
-        // A session started without automation roots (`--headless` without them, or with the
-        // agents switch off) isn't confined: say so rather than claim it has no folders.
+        // A program that uses this library may serve a session without automation roots, which isn't
+        // confined: say so rather than claim it has no folders. `vectorcraft-cli mcp` always has them.
         return json!({
             "read_folder": null,
             "write_folder": null,
@@ -373,8 +382,9 @@ type SharedWindow = Arc<Mutex<Window>>;
 /// The headless session stays on the server's thread, as the backend does.
 type SharedHeadless = Rc<RefCell<Headless>>;
 
-/// Makes each new headless session (the CLI attaches the user's stores) from its automation roots.
-pub type HeadlessMaker = Box<dyn Fn(Option<Arc<AutomationRoots>>) -> Headless + Send + Sync>;
+/// Makes each new headless session, confined to its automation roots. There always are some: a session
+/// without a folder has roots that grant nothing.
+pub type HeadlessMaker = Box<dyn Fn(Arc<AutomationRoots>) -> Headless + Send + Sync>;
 
 /// Reads the agent settings and “Let AI agents use this window” saved in a settings folder, both from one read.
 pub type ReadAgents = fn(&Path) -> (AgentSettings, bool);
@@ -387,9 +397,10 @@ pub struct LiveConfig {
     pub read_settings: fn(&Path) -> AgentSettings,
     /// Overrides the app's closed-app choice (`--when-closed`).
     pub when_closed: Option<WhenAppClosed>,
-    /// The command's folders (`--automation-read-root`, `--automation-write-root`).
-    pub read_roots: Vec<PathBuf>,
-    pub write_root: Option<PathBuf>,
+    /// The command's folders (`--automation-read-root`, `--automation-write-root`): all that a headless
+    /// session may use. `None`: such a session has the app's agent folders while agents may use the
+    /// app, and no file access while they may not.
+    pub roots: Option<Arc<AutomationRoots>>,
     /// Starts the app; `None` when this install can't.
     pub launch: Option<shared::LaunchFn>,
     pub launch_timeout: Duration,
@@ -416,14 +427,13 @@ impl LiveConfig {
             config_dir,
             read_settings,
             when_closed: None,
-            read_roots: Vec::new(),
-            write_root: None,
+            roots: None,
             launch: None,
             launch_timeout: shared::LAUNCH_TIMEOUT,
             read_agents: None,
             allowed: allowed_now,
-            default_folder: craft::control::agents::default_folder(APP_NAME),
-            headless: Box::new(|roots| Headless::with_document().with_automation_roots(roots)),
+            default_folder: default_folder(),
+            headless: Box::new(|roots| Headless::with_document().with_automation_roots(Some(roots))),
             sign_in_timeout: SIGN_IN_TIMEOUT,
         }
     }
@@ -437,6 +447,8 @@ pub struct LiveBackend {
     config_dir: PathBuf,
     read_settings: fn(&Path) -> AgentSettings,
     default_folder: Option<PathBuf>,
+    /// The command's folders ([`LiveConfig::roots`]).
+    roots: Option<Arc<AutomationRoots>>,
     /// Whether the call looking for the window closes an undo group, which has longer to sign in.
     closing_group: Arc<AtomicBool>,
 }
@@ -447,8 +459,7 @@ impl LiveBackend {
             config_dir,
             read_settings,
             when_closed,
-            read_roots,
-            write_root,
+            roots,
             launch,
             launch_timeout,
             read_agents,
@@ -457,18 +468,12 @@ impl LiveBackend {
             headless,
             sign_in_timeout,
         } = cfg;
-        // The router's own decision on the last lookup (it asks for consent, then makes the
-        // headless session, under one lock), so the session's file access follows that decision.
-        let agents_in = Arc::new(AtomicBool::new(false));
-        let decided = Arc::clone(&agents_in);
         let consent = move |dir: &Path| {
             let (settings, connect_agents) = match read_agents {
                 Some(read) => read(dir),
                 None => (read_settings(dir), false),
             };
-            let consent = Consent::new(allowed(connect_agents), settings);
-            decided.store(consent.allowed && consent.settings.allow_agent_control, Ordering::SeqCst);
-            consent
+            Consent::new(allowed(connect_agents), settings)
         };
         let closing_group = Arc::new(AtomicBool::new(false));
         let closing = Arc::clone(&closing_group);
@@ -479,26 +484,45 @@ impl LiveBackend {
             window.sign_in(timeout).map_err(|e| format!("{e}; nothing was sent"))?;
             Ok(Arc::new(Mutex::new(window)))
         };
+        let given = roots.clone();
         let make_headless = move |wanted: &HeadlessFolders| -> Result<SharedHeadless, String> {
-            let roots = if wanted.read.is_empty() && wanted.write.is_none() {
-                // Agents the person let in are confined to the agent folders: when none can be
-                // used (the default one can't be made), the session gets no file access.
-                if agents_in.load(Ordering::SeqCst) { Some(AutomationRoots::none()) } else { None }
-            } else {
-                let read: Vec<&Path> = wanted.read.iter().map(PathBuf::as_path).collect();
-                let write: Vec<&Path> = wanted.write.as_deref().into_iter().collect();
-                Some(AutomationRoots::new(&read, &write)?.unwrap_or_else(AutomationRoots::none))
+            let roots = match &given {
+                // As they were opened at the start, however many there are, also after the window closed.
+                Some(roots) => Arc::clone(roots),
+                // Without a usable folder (agents may not use the app, or its default folder can't be
+                // made), the session gets no file access.
+                None => {
+                    let read: Vec<&Path> = wanted.read.iter().map(PathBuf::as_path).collect();
+                    let write: Vec<&Path> = wanted.write.as_deref().into_iter().collect();
+                    AutomationRoots::new(&read, &write)?.unwrap_or_else(AutomationRoots::none)
+                }
             };
             Ok(Rc::new(RefCell::new(headless(roots))))
         };
         let mut shared_cfg = shared::LiveConfig::new(APP_NAME, config_dir.clone(), consent, connect, make_headless);
         shared_cfg.when_closed = when_closed;
-        shared_cfg.read_roots = read_roots;
-        shared_cfg.write_root = write_root;
+        // With both kinds given, the app's own folders aren't looked up, nor its default one made.
+        if let Some(roots) = &roots {
+            shared_cfg.read_roots = roots.folders(Access::Read).map(Path::to_path_buf).collect();
+            shared_cfg.write_root = roots.folders(Access::Write).next().map(Path::to_path_buf);
+        }
         shared_cfg.launch = launch;
         shared_cfg.launch_timeout = launch_timeout;
         shared_cfg.default_folder = default_folder.clone();
-        Self { live: shared::Live::new(shared_cfg), config_dir, read_settings, default_folder, closing_group }
+        Self { live: shared::Live::new(shared_cfg), config_dir, read_settings, default_folder, roots, closing_group }
+    }
+
+    /// `answer`, the folders the open window lets agents use, with a note when they aren't the
+    /// command's folders, which only count in a session without a window.
+    fn noting_other_folders(&self, mut answer: Value) -> Value {
+        let Some(given) = self.roots.as_deref().map(|roots| headless_folders(Some(roots))) else { return answer };
+        if ["read_folder", "write_folder", "read_folders", "write_folders"].iter().all(|key| answer.get(key) == given.get(key)) {
+            return answer;
+        }
+        if let Some(fields) = answer.as_object_mut() {
+            fields.insert("note".into(), json!(WINDOW_FOLDERS_NOTE));
+        }
+        answer
     }
 
     /// The folders the open window lets agents use, read from the saved settings: the answer for a
@@ -522,10 +546,13 @@ impl Backend for LiveBackend {
         match route? {
             // The window answers with the folders it enforces, which are none when a saved folder
             // can't be used; a window without the method gets the saved settings.
-            Route::Window(w) if method == FOLDERS_METHOD => match w.lock().unwrap_or_else(PoisonError::into_inner).call(method, params) {
-                Err(e) if e.contains(&format!("unknown method `{FOLDERS_METHOD}`")) => Ok(self.window_folders()),
-                answer => answer,
-            },
+            Route::Window(w) if method == FOLDERS_METHOD => {
+                let answer = match w.lock().unwrap_or_else(PoisonError::into_inner).call(method, params) {
+                    Err(e) if e.contains(&format!("unknown method `{FOLDERS_METHOD}`")) => self.window_folders(),
+                    answer => answer?,
+                };
+                Ok(self.noting_other_folders(answer))
+            }
             Route::Window(w) => w.lock().unwrap_or_else(PoisonError::into_inner).call(method, params),
             Route::Headless(h) => h.borrow_mut().call(method, params),
         }

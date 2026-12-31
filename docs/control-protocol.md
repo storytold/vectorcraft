@@ -179,6 +179,9 @@ command line's folders of a kind replace its environment default. Missing or emp
 option used as a value stop the desktop before it starts any services, even without `--control`. For a folder name starting with `-`, use `--flag=-folder`
 or the relative path `./-folder`.
 
+An app reached through `vectorcraft-cli mcp --connect` may omit one of the root flags and have no
+access of that kind. Every folder the app has must lie inside a folder of the same kind given to `mcp`.
+
 What is confined: the requests themselves, the frames that carry input they inject (`ui.click`, `ui.key`,
 `ui.text`…, so a menu item an agent clicks is confined too), the background saves and exports they start,
 window captures, and what a dialog does once a request answers it (`ui.dialog.confirm`, or `ui.dialog.set` with
