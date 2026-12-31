@@ -204,7 +204,6 @@
 @msg	AutoCADColors.TrueColors needs AutoCADRelease18 or a later version	для AutoCADColors.TrueColors нужна AutoCADRelease18 или новее
 @msg	AutoCADExportFileFormat.DWG needs AutoCADRelease15 or a later version	для AutoCADExportFileFormat.DWG нужна AutoCADRelease15 или новее
 	Automatic Render Threads	Автоматические потоки рендеринга
-	Automation	Автоматизация
 	Backdrop Content	Содержимое фона
 	Base Color	Базовый цвет
 	Base X:	База X:
@@ -742,8 +741,6 @@ file-filter	Data sources	Источники данных
 	Error Log:	Журнал ошибок:
 	Escape Deselects	Esc снимает выделение
 	Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it.	Escape без клавиш-модификаторов снимает всё выделение, если эту клавишу не использует инструмент, перетаскивание, режим, повёрнутый вид или полноэкранный режим.
-	Essentials	Основные
-	Essentials Classic	Основные (классические)
 	Euclidean	Евклидова
 	Evenly Along the Path	Равномерно вдоль контура
 	Events	События
@@ -1650,7 +1647,6 @@ file-filter	Perspective grid presets	Наборы сетки перспекти�
 	Printer's Marks Type:	Тип типографских меток:
 	Printers are ready. Selected printer: {printer}.	Принтеры готовы. Выбранный принтер: {printer}.
 	Printing allowed	Разрешённая печать
-	Printing and Proofing	Печать и цветопроба
 @msg	Printing from a script	Печать из сценария
 @msg	Printing from a script failed	Не удалось выполнить печать из сценария
 @msg	Printing from scripts is not available here: the script's print jobs were not sent	Печать из сценариев здесь недоступна: задания печати сценария не отправлены
@@ -2558,9 +2554,7 @@ file-filter	Text	Текст
 	Top, Bottom and Sides	Сверху, снизу и по бокам
 	Top-Left Corner	Левый верхний угол
 	Total Width	Общая ширина
-	Touch	Сенсорная
 	Trace Strokes as Single Lines	Трассировать обводки как одиночные линии
-	Tracing	Трассировка
 	Tracing Settings	Настройки трассировки
 	Tracing images and comparing fonts…	Трассировка изображений и сравнение шрифтов…
 	Tracing images…	Трассировка изображений…
@@ -2627,7 +2621,6 @@ file-filter	Text	Текст
 @msg	TypedArray.prototype.{name} was called on a value that is not a typed array	TypedArray.prototype.{name} вызван для значения, не являющегося типизированным массивом
 @msg	TypedArray.{name} constructor returned a typed array that is too short	конструктор TypedArray.{name} вернул слишком короткий типизированный массив
 @msg	TypedArray.{name} must be called on a typed array constructor	TypedArray.{name} нужно вызывать для конструктора типизированного массива
-	Typography	Типографика
 	UFO Folder…	Папка UFO…
 	UI Badges	Значки интерфейса
 	Undo and Redo also bring back the transformation Transform Again repeats, so it repeats the one the undo history now ends on. When off, Transform Again repeats the last transformation made.	Отмена и повтор возвращают и ту трансформацию, которую повторяет команда «Трансформировать снова», так что она повторяет последнюю в текущем состоянии истории. Если параметр выключен, повторяется последняя выполненная трансформация.
