@@ -604,10 +604,9 @@ fn indent_markers_show_and_set_a_list_paragraphs_laid_out_indent() {
     assert_eq!(indent_values(&app, 0), (2.0, 50.0), "the first line stays at 70 pt");
 }
 
-/// A marker drag over paragraphs of different list levels, recorded in an action, puts the marker at the same place on
-/// the ruler in the paragraphs that are selected when the action plays, whatever their indents, list levels and number.
-#[test]
-fn an_action_moves_an_indent_marker_in_the_paragraphs_selected_when_it_plays() {
+/// Two type objects whose paragraphs have indents and list levels of their own: one of two paragraphs, and one of three
+/// with the left and first-line indents (0, 0), (40, -8) and (5, 0). → the app and the two ids.
+fn mixed_indents_app() -> (VectorcraftApp, u64, u64) {
     let mut app = indent_app(10.0, 6.0);
     let a = current(&app).unwrap().0.id.0;
     app.run("text.setFormat", json!({"ids": [a], "start": 4, "end": 4, "list": "bullet", "listLevel": 2})).unwrap();
@@ -616,15 +615,46 @@ fn an_action_moves_an_indent_marker_in_the_paragraphs_selected_when_it_plays() {
     app.run("text.setFormat", json!({"ids": [b], "start": 6, "end": 6, "leftIndent": 40, "firstLineIndent": -8})).unwrap();
     // Laid out at 41 pt: the third level is 36 pt further in.
     app.run("text.setFormat", json!({"ids": [b], "start": 11, "end": 11, "list": "bullet", "listLevel": 3, "leftIndent": 5})).unwrap();
-    let values = |app: &VectorcraftApp, id: u64, count: usize| -> Vec<(f64, f64)> {
-        let t = text_of(app, id);
-        assert_eq!(t.paragraph_count(), count);
-        (0..count).map(|i| (t.para_at(i).left_indent, t.para_at(i).first_line_indent)).collect()
-    };
-    let (a_began, b_began) = (values(&app, a, 2), values(&app, b, 3));
-    assert_eq!(b_began, [(0.0, 0.0), (40.0, -8.0), (5.0, 0.0)]);
+    assert_eq!(indents_of(&app, b), [(0.0, 0.0), (40.0, -8.0), (5.0, 0.0)]);
+    (app, a, b)
+}
+
+/// The left and first-line indents of each paragraph of type object `id`.
+fn indents_of(app: &VectorcraftApp, id: u64) -> Vec<(f64, f64)> {
+    let t = text_of(app, id);
+    (0..t.paragraph_count()).map(|i| (t.para_at(i).left_indent, t.para_at(i).first_line_indent)).collect()
+}
+
+/// The X field moves a marker through a live preview. Recorded over mixed indents in an action, it moves the marker in
+/// the paragraph with the Type tool's caret when the action plays there.
+#[test]
+fn an_action_plays_a_marker_position_from_the_x_field_at_the_caret() {
+    let (mut app, a, b) = mixed_indents_app();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let began = indents_of(&app, a);
+    app.ui.tabs_panel.marker = Some(RulerItem::FirstLine);
+    let start = app.session.journal.len();
+    type_position(&mut app, 70.0);
+    assert_eq!(indents_of(&app, a), [(10.0, 60.0), (10.0, 42.0)]);
+    let steps = app.session.journal_for_action(start);
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 7, "caret": 7}));
+    app.session.replay(&steps[0].0, &steps[0].1).unwrap();
+    assert_eq!((indents_of(&app, a), indents_of(&app, b)), (began, vec![(0.0, 0.0), (40.0, 30.0), (5.0, 0.0)]));
+}
+
+/// A marker drag over paragraphs of different list levels, recorded in an action, puts the marker at the same place on
+/// the ruler in the paragraphs that are selected when the action plays, whatever their indents, list levels and number.
+#[test]
+fn an_action_moves_an_indent_marker_in_the_paragraphs_selected_when_it_plays() {
+    let (mut app, a, b) = mixed_indents_app();
+    let (a_began, b_began) = (indents_of(&app, a), indents_of(&app, b));
     type Drag = fn(&mut RulerValues);
-    let cases: [(Drag, Value, [(f64, f64); 2], [(f64, f64); 3]); 3] = [
+    type Indents<const N: usize> = [(f64, f64); N];
+    let cases: [(Drag, Value, Indents<2>, Indents<3>); 3] = [
         (
             |v| upper_to(v, 70.0),
             json!({"typeSelection": true, "firstLinePosition": 70.0}),
@@ -648,7 +678,7 @@ fn an_action_moves_an_indent_marker_in_the_paragraphs_selected_when_it_plays() {
         app.run("select.set", json!({"ids": [a]})).unwrap();
         let start = app.session.journal.len();
         edit_ruler(&mut app, drag);
-        assert_eq!(values(&app, a, 2), dragged, "{step}");
+        assert_eq!(indents_of(&app, a), dragged, "{step}");
         let steps = app.session.journal_for_action(start);
         assert_eq!(steps.len(), 1, "{steps:?}");
         let (command, params) = &steps[0];
@@ -657,10 +687,10 @@ fn an_action_moves_an_indent_marker_in_the_paragraphs_selected_when_it_plays() {
         app.run("select.set", json!({"ids": [b]})).unwrap();
         let undo = undo_steps(&app);
         app.session.replay(command, params).unwrap();
-        assert_eq!((values(&app, a, 2), values(&app, b, 3)), (a_began.clone(), played.to_vec()), "{step}");
+        assert_eq!((indents_of(&app, a), indents_of(&app, b)), (a_began.clone(), played.to_vec()), "{step}");
         assert_eq!(undo_steps(&app), undo + 1);
         app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(values(&app, b, 3), b_began);
+        assert_eq!(indents_of(&app, b), b_began);
     }
 }
 

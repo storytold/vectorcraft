@@ -2118,7 +2118,7 @@ fn marker_positions_flow_a_threaded_story_once_and_skip_a_change_that_changes_no
     s.execute("text.setFormat", &first_line).unwrap();
     assert_eq!(steps(&s), (undo + 1, copied + 1));
     let after = lefts(&s);
-    assert!(after.iter().any(|p| *p == (0.0, 60.0)) && after.iter().any(|p| *p == (10.0, 50.0)), "{after:?}");
+    assert!(after.contains(&(0.0, 60.0)) && after.contains(&(10.0, 50.0)), "{after:?}");
     assert_eq!(after.iter().find(|p| p.0 + p.1 != 60.0), None);
     s.execute("text.setFormat", &first_line).unwrap();
     assert_eq!(steps(&s), (undo + 1, copied + 1), "nothing to change");
@@ -2171,6 +2171,27 @@ fn marker_positions_use_the_list_level_and_refuse_conflicting_params() {
     }
     s.execute("text.setFormat", &json!({"ids": [id], "leftIndentPosition": 5000, "moveFirstLine": true})).unwrap();
     assert_eq!(indents(&s), (1296.0, -10.0));
+    // The first line cannot stay 2000 pt left of the left indent.
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "none", "leftIndent": 0, "firstLineIndent": -1000})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "leftIndentPosition": 1000})).unwrap();
+    assert_eq!(indents(&s), (1000.0, -1296.0));
+}
+
+/// A number or an anti-aliasing method that the text has already leaves a threaded story as it is.
+#[test]
+fn a_format_the_story_has_already_does_not_flow_it_again() {
+    let (mut s, [a, b, c]) = split_story();
+    let numbered = json!({"ids": [a, b, c], "list": "number", "startNumber": 4, "antiAlias": "crisp"});
+    s.execute("text.setFormat", &numbered).unwrap();
+    let other = s.execute("text.create", &json!({"x": 10, "y": 900, "text": "one"})).unwrap()["id"].as_u64().unwrap();
+    let copied = COPIED.with(std::cell::Cell::get);
+    let mut again = numbered;
+    again["ids"] = json!([a, b, c, other]);
+    s.execute("text.setFormat", &again).unwrap();
+    assert_eq!(COPIED.with(std::cell::Cell::get), copied, "the story does not flow again");
+    let t = text_of(&s.doc().unwrap().doc, NodeId(other)).unwrap();
+    assert!(t.para_at(0).list.is_some_and(|l| l.number.is_some()));
+    assert_eq!(t.anti_alias, vectorcraft_doc::text::TypeAntiAlias::Crisp);
 }
 
 /// Kurikaeshi Moji Shori: a frame whose first paragraph continues carries the last character of

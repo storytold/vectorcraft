@@ -742,6 +742,39 @@ fn list_start_candidates(t: &vectorcraft_doc::text::TextObject, paras: Option<st
     (with_text, first)
 }
 
+/// Gives list paragraph `i` of the type object `id` the number `n`. Returns whether it had another one: a paragraph
+/// that has it already is left alone, so its story does not flow again.
+fn set_list_start(d: &mut vectorcraft_doc::Document, id: NodeId, i: usize, n: u32) -> bool {
+    let other = |t: &vectorcraft_doc::TextObject| t.para_at(i).list.is_some_and(|l| l.start != Some(n));
+    if !matches!(d.node(id).map(|node| &node.kind), Some(NodeKind::Text(t)) if other(t)) {
+        return false;
+    }
+    let Some(NodeKind::Text(t)) = d.node_mut(id).map(|node| &mut node.kind) else { return false };
+    t.edit_paras(Some(i..i + 1), |p| {
+        if let Some(l) = p.list.as_mut() {
+            l.start = Some(n);
+        }
+    });
+    super::typecmd::refresh_bounds(t);
+    true
+}
+
+/// Gives the type objects among `ids` the anti-aliasing method `v`. Returns whether one had another method: type that
+/// has it already is left alone, so its story does not flow again.
+fn set_anti_alias(d: &mut vectorcraft_doc::Document, ids: &[NodeId], v: vectorcraft_doc::text::TypeAntiAlias) -> bool {
+    let mut changed = false;
+    for id in ids {
+        if !matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if t.anti_alias != v) {
+            continue;
+        }
+        if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
+            t.anti_alias = v;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Set the Warichu and Warichu Settings of `st` that are given: Warichu on or off, Lines, Line Gap
 /// (in the type's own units), Scale, Alignment and the Line Breaking Options (`breaks`: characters
 /// before and after a break).
@@ -1338,16 +1371,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(Some(n)) = list_start
             && let Some((id, i)) = start_with_text.or(start_first)
-            && let Some(NodeKind::Text(t)) = d.node_mut(id).map(|node| &mut node.kind)
         {
-            let before = t.clone();
-            t.edit_paras(Some(i..i + 1), |p| {
-                if let Some(l) = p.list.as_mut() {
-                    l.start = Some(n);
-                }
-            });
-            super::typecmd::refresh_bounds(t);
-            changed |= *t != before;
+            changed |= set_list_start(d, id, i, n);
         }
         // Graph labels keep a change made to all of their text through the graph being drawn again.
         if range.is_none() {
@@ -1363,12 +1388,7 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if let Some(v) = anti_alias {
-            for id in &ids {
-                if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
-                    changed |= t.anti_alias != v;
-                    t.anti_alias = v;
-                }
-            }
+            changed |= set_anti_alias(d, &ids, v);
             // Graph labels keep the method through the graph being drawn again.
             changed |= super::graph::capture_label_anti_alias(d, &ids, v);
         }

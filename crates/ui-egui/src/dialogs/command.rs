@@ -1282,6 +1282,19 @@ mod tests {
         }
     }
 
+    /// The indents and marker positions of a recorded format step are distances, and its other numbers are not.
+    #[test]
+    fn a_recorded_formats_marker_positions_are_distances() {
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let Value::Object(params) = json!({"leftIndent": 6.0, "leftIndentPosition": 36.0, "firstLinePosition": 48.0, "hScale": 90.0}) else {
+            panic!("an object")
+        };
+        let mut distances: Vec<&String> =
+            params.keys().filter(|key| step_units("text.setFormat", key, &params, Setting::of(&app)).is_some()).collect();
+        distances.sort();
+        assert_eq!(distances, ["firstLinePosition", "leftIndent", "leftIndentPosition"]);
+    }
+
     #[test]
     fn area_type_options_choices_match_the_params_doc() {
         let doc = vectorcraft_engine::find_command("text.areaOptions").unwrap().params;
