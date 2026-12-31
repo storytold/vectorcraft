@@ -481,8 +481,12 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
         vectorcraft_doc::placed_document::note_path_hash_for_output(&path, size, || fingerprint().clone());
         expected == fingerprint()
     });
-    if let Some(stamp) = stamp.filter(|_| !same) {
-        note_other_file(&path, (stamp, settled), fingerprint());
+    if !same {
+        if let Some(stamp) = stamp {
+            note_other_file(&path, (stamp, settled), fingerprint());
+        }
+    } else if p.link.hash.is_some() {
+        forget_other_file(&path, fingerprint());
     }
     same.then_some(bytes)
 }
@@ -517,6 +521,15 @@ fn note_other_file(path: &str, (stamp, settled): (FileStamp, bool), hash: &str) 
         files.clear();
     }
     files.insert(path.to_owned(), (stamp, hash.to_owned()));
+}
+
+/// Let go of what [`note_other_file`] noted of the file at `path`, which was read again and has the fingerprint
+/// `hash`, unless it noted that one: the file can be put back with the size and time of the one it noted.
+fn forget_other_file(path: &str, hash: &str) {
+    let mut files = OTHER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+    if files.get(path).is_some_and(|(_, noted)| noted != hash) {
+        files.remove(path);
+    }
 }
 
 /// Whether the file at `path` was read for the output being made on this thread
@@ -2736,6 +2749,11 @@ mod tests {
         drop(known);
         replace(b"other", 1_000_000_020);
         assert_eq!([read_again(&shown), read_again(&shown)], [(None, 1), (None, 1)], "outside the settings");
+        // The file is put back with the size and time of the other one, and read outside the settings.
+        replace(b"shown", 1_000_000_020);
+        assert_eq!(read_again(&shown), (Some(b"shown".to_vec()), 1), "put back");
+        let _known = KnownFiles::skip();
+        assert_eq!(read_again(&shown), (Some(b"shown".to_vec()), 1), "a setting after that");
     }
 
     /// A linked file that was written less than two seconds before its read began is read again for a 3D
