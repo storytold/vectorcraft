@@ -8586,7 +8586,7 @@ fn the_symbols_with_repeaters_stay_known_while_groups_are_evaluated_before_raste
     d.symbols = doc_with_copies().symbols;
     let known = evaluating_before_raster(|| {
         drop(drawn_container_before_raster(&d, &group));
-        REACHED.with_borrow(|r| r.as_ref().map(|r| (r.source.len(), r.symbols.contains("Copies"))))
+        REACHED.with_borrow(|r| r.as_ref().map(|r| (r.source.len(), r.symbols.holds("Copies", Revealed::default()))))
     });
     assert_eq!(known, Some((2, true)));
     assert!(REACHED.with_borrow(Option::is_none));
