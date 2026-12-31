@@ -41,6 +41,19 @@ fn doc_with(n: Node) -> Document {
     d
 }
 
+/// While an object is asked whether its 3D effect builds art, the objects in its art are not asked: an
+/// envelope takes the type there to build art.
+#[test]
+fn an_object_in_one_that_is_asked_about_is_taken_to_build_its_solid() {
+    let flat = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let builds = || bends_with_three_d_art(None, &flat);
+    let alone = builds();
+    let asked = Asked::enter();
+    let inside = builds();
+    drop(asked);
+    assert_eq!([alone, inside, builds()], [false, true, false]);
+}
+
 /// An envelope bakes a compound shape to its area when bending its members could change that area: for a
 /// member with a pattern fill, whose tiles reach past its path, and for a symbol instance, whose art can
 /// hold strokes. Without a document the instance has no art, and a hidden member takes no part. An
@@ -1579,6 +1592,10 @@ fn a_baked_stroke_with_a_gradient_along_it_becomes_meshes_clipped_to_its_outline
     assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }));
     assert!(children.len() > 1 && children[1..].iter().all(|c| matches!(c.kind, NodeKind::Mesh(_))), "gradient meshes");
     assert_eq!(ch[1].opacity, 0.5);
+    assert!(ch[1].knockout_shape, "the stroke knocks out as far as it paints");
+    let Some(AppearanceItem::Stroke(s)) = n.appearance.items.get_mut(1) else { panic!("the stroke") };
+    s.opacity = 1.0;
+    assert!(!bake_appearance(None, &n).unwrap().children().unwrap()[1].knockout_shape, "an opaque stroke needs no setting");
 }
 
 /// Distort Appearance on the pieces of type's glyph outlines (#6644): a stroke's geometry effect
@@ -3806,7 +3823,7 @@ fn patterns_with_an_incomplete_tile_are_named() {
     d.patterns.push(vectorcraft_doc::PatternDef::new("Plain", vec![Arc::new(moved_square(800))]));
     let named = |d: &Document, room: usize| -> Vec<String> {
         let before = (group_effects_left_out(), crate::incomplete_bakes());
-        let mut names: Vec<_> = with_repeater_allowance(room, || patterns_left_incomplete(d, ALL)).into_iter().collect();
+        let mut names: Vec<_> = with_repeater_allowance(room, || resources_left_incomplete(d, ALL)).patterns.into_iter().collect();
         names.sort_unstable();
         assert_eq!((group_effects_left_out(), crate::incomplete_bakes()), before);
         names
@@ -3817,6 +3834,47 @@ fn patterns_with_an_incomplete_tile_are_named() {
     assert_eq!(named(&alone, room - 1), ["Tile"], "too little room");
     assert_eq!(named(&d, room), ["Tile"], "the Repeater in the layer takes the room");
     assert_eq!(named(&d, 2 * room), [""; 0], "room for both");
+}
+
+/// Of two placed files that share the limit, the one that finds too little left is named, and none when both have
+/// room. The Repeater in the layer comes after both.
+#[test]
+fn placed_files_with_an_incomplete_effect_are_named() {
+    let mut d = doc_with(distorted_repeater(900));
+    let layer = d.layers[0].id;
+    for (at, key) in [(1, "incomplete-low"), (2, "incomplete-high")] {
+        let n = placed_repeater(&mut d, key, 700 + at as u64, Affine::IDENTITY);
+        d.insert(Some(layer), at, n).unwrap();
+    }
+    let named = |room: usize| -> Vec<String> {
+        let mut names: Vec<_> = with_repeater_allowance(room, || resources_left_incomplete(&d, ALL)).files.into_iter().collect();
+        names.sort_unstable();
+        names
+    };
+    let cost = repeater_cost(&d, &distorted_repeater(900));
+    assert_eq!(named(0), ["incomplete-high", "incomplete-low"], "no room");
+    assert_eq!(named(cost), ["incomplete-high"], "room for one");
+    assert_eq!(named(2 * cost), [""; 0], "room for both files");
+}
+
+/// Placed files take from the Repeater allowance before the replacement layers.
+#[test]
+fn replacement_layers_report_their_own_incomplete_effects() {
+    let mut d = doc_with(distorted_repeater(900));
+    let repeater_layers = d.layers.clone();
+    let layer = d.layers[0].id;
+    for (at, key) in [(1, "first"), (2, "second")] {
+        let file = placed_repeater(&mut d, key, 700 + at as u64, Affine::IDENTITY);
+        d.insert(Some(layer), at, file).unwrap();
+    }
+    let mut files_only = d.clone();
+    files_only.remove(NodeId(900)).unwrap();
+    let cost = repeater_cost(&d, &distorted_repeater(900));
+    let incomplete = |layers, room| with_repeater_allowance(room, || layers_left_incomplete(&d, layers, ALL));
+    assert_eq!(with_repeater_allowance(cost, || resources_left_incomplete(&d, ALL)).files, HashSet::from(["second".to_owned()]));
+    assert!(incomplete(repeater_layers.clone(), cost));
+    assert!(!incomplete(files_only.layers, cost));
+    assert!(!incomplete(repeater_layers, 3 * cost));
 }
 
 /// A symbol whose art holds an instance of itself is placed until the depth limit, and the export
@@ -5877,10 +5935,34 @@ fn placed_documents_in_inline_graphics_are_as_deep_as_the_art_of_the_graphic() {
     let levels = [inline, outlined].map(|n| {
         let mut d = d.clone();
         d.insert(Some(layer), 0, n).unwrap();
-        shown_files(&d.with_placed_art(), false, true)
+        shown_files(&d.with_placed_art(), None, false, true)
     });
     assert_eq!(levels[0].len(), 1, "{levels:?}");
     assert_eq!(levels[0], levels[1]);
+}
+
+/// Drawn files have a placement that shows their art in the export.
+#[test]
+fn drawn_files_are_those_that_the_export_writes() {
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    let mut empty = placed_repeater(&mut d, "baked-first-empty", 701, Affine::IDENTITY);
+    let NodeKind::PlacedDocument(p) = &mut empty.kind else { panic!("a placed document") };
+    p.width = 0.0;
+    let low = placed_repeater(&mut d, "baked-first-low", 702, Affine::IDENTITY);
+    let mut hidden = placed_repeater(&mut d, "baked-first-hidden", 703, Affine::IDENTITY);
+    hidden.visible = false;
+    let masking = placed_repeater(&mut d, "baked-first-mask", 704, Affine::IDENTITY);
+    let mut masked = Node::path(NodeId(705), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default_art());
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(masking, true)));
+    let layer = d.layers[0].id;
+    for (at, n) in [empty, low, hidden, masked].into_iter().enumerate() {
+        d.insert(Some(layer), at, n).unwrap();
+    }
+    let files = |written| drawn_files(&d, written);
+    let [low, hidden, mask] = ["low", "hidden", "mask"].map(|name| format!("baked-first-{name}"));
+    assert_eq!(files(WrittenLayers::default()), HashSet::from([low.clone()]));
+    assert_eq!(files(WrittenLayers { masks: true, ..Default::default() }), HashSet::from([low.clone(), mask.clone()]));
+    assert_eq!(files(WrittenLayers { masks: true, hidden_objects: true, ..Default::default() }), HashSet::from([low, hidden, mask]));
 }
 
 /// Some writers draw inline graphics more than [`vectorcraft_doc::MAX_INLINE_DEPTH`] deep in one another,
@@ -6464,13 +6546,13 @@ fn placed_art_left_out_for_its_size_gives_the_allowance_back_once() {
         d.insert(Some(layer), 0, n).unwrap();
     }
     let mut d = d.with_placed_art().into_owned();
-    let mut files = PlacedFiles::of(&d, true);
+    let mut files = PlacedFiles::of(&d, None, true);
     files.too_many = 1;
     let (mut drawn, before) = (std::mem::take(&mut files.drawn), left());
     let second = drawn.split_off(1);
-    assert!(!files.bake(&mut d, drawn));
+    assert!(!files.bake(&mut d, drawn, None));
     assert_eq!(left(), before, "given back");
-    assert!(!files.bake(&mut d, second));
+    assert!(!files.bake(&mut d, second, None));
     assert!(left() < before, "not given back again");
     assert!(d.baked_placed_art("repeater-left-out-1").is_none() && d.baked_placed_art("repeater-left-out-2").is_none());
     drop(budget);
@@ -8407,6 +8489,97 @@ fn effects_reshape_masks_with_repeaters_in_repeat_sources_symbols_or_boundaries(
         assert!(!reshapes_repeater_masks(&d, &group, false), "{what} without an effect");
         let moved = with_effects(group, &[("distort.transform", json!({"moveV": 5}))]);
         assert!(reshapes_repeater_masks(&d, &moved, false), "{what} with an effect");
+    }
+}
+
+/// The opacity masks in an object with an effect are looked through once while it bakes, for all the kinds
+/// of art that its effects can make.
+#[test]
+fn the_masks_in_an_object_are_looked_through_once_while_it_bakes() {
+    let member = Node::path(NodeId(951), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let group = with_effects(Node::group(NodeId(950), vec![Arc::new(member)]), &[("distort.transform", json!({"moveV": 5}))]);
+    let d = doc_with(group);
+    made::MASK_SCANS.take();
+    let out = bake(&d, None).unwrap();
+    let scans = made::MASK_SCANS.take();
+    assert_ne!(out.node(NodeId(950)), d.node(NodeId(950)), "the effect is applied");
+    assert_eq!(scans.iter().filter(|id| **id == NodeId(950)).count(), 1, "{scans:?}");
+}
+
+/// The symbols that hold distorted Repeaters are looked for once while the groups of an export are
+/// evaluated before its raster effects, and not kept after that.
+#[test]
+fn the_symbols_with_repeaters_stay_known_while_groups_are_evaluated_before_raster_effects() {
+    let group = with_effects(Node::group(NodeId(700), vec![Arc::new(shows("Copies"))]), &[("pathfinder.add", json!({}))]);
+    let mut d = doc_with(group.clone());
+    d.symbols = doc_with_copies().symbols;
+    let known = evaluating_before_raster(|| {
+        drop(drawn_container_before_raster(&d, &group));
+        REACHED.with_borrow(|r| r.as_ref().map(|r| (r.source.len(), r.symbols.contains("Copies"))))
+    });
+    assert_eq!(known, Some((2, true)));
+    assert!(REACHED.with_borrow(Option::is_none));
+}
+
+/// A bake that asks about the symbols of a second document gets the answer for that document, and not the
+/// one it keeps for the first, whose symbols have the same names.
+#[test]
+fn the_symbols_with_repeaters_are_known_for_each_document_apart() {
+    let copies = doc_with_copies();
+    let mut plain = Document::new(0.0, 0.0);
+    plain.symbols.push(symbol("Copies", moved_square(900)));
+    plain.symbols.push(symbol("Outer", shows("Copies")));
+    let _reached = ReachedBefore::enter();
+    let instance = shows("Outer");
+    let reaches = [&copies, &plain, &copies].map(|d| reaches_repeater(d, &instance, false));
+    assert_eq!(reaches, [true, false, true]);
+}
+
+/// A symbol dropped from a document and another one added in its place are told apart, also when the list of
+/// symbols has the same length and place in memory.
+#[test]
+fn a_symbol_added_in_place_of_a_dropped_one_is_looked_through() {
+    let mut d = Document::new(0.0, 0.0);
+    d.symbols.push(symbol("Plain", moved_square(900)));
+    let _reached = ReachedBefore::enter();
+    let before = [reaches_repeater(&d, &shows("Plain"), false), reaches_repeater(&d, &shows("Copies"), false)];
+    d.symbols.pop();
+    d.symbols.push(symbol("Copies", distorted_repeater(900)));
+    assert_eq!((before, reaches_repeater(&d, &shows("Copies"), false)), ([false, false], true));
+}
+
+/// A symbol that gets another name and keeps its art is found by the new name and not by the old one.
+#[test]
+fn a_symbol_with_a_new_name_and_the_same_art_is_looked_through() {
+    let mut d = Document::new(0.0, 0.0);
+    d.symbols.push(symbol("Before", distorted_repeater(900)));
+    let _reached = ReachedBefore::enter();
+    let found = |d: &Document| ["Before", "After"].map(|name| reaches_repeater(d, &shows(name), false));
+    let before = found(&d);
+    d.symbols[0].name = "After".into();
+    assert_eq!([before, found(&d)], [[true, false], [false, true]]);
+}
+
+/// An instance whose only effect is a shadow on its fill stays an instance with that effect, and counts for
+/// the warning, when the distorted Repeater in its symbol's art does not fit: art with the Repeater live in
+/// it could not have the shadow.
+#[test]
+fn an_instance_with_a_shadow_on_its_fill_stays_when_its_repeater_does_not_fit() {
+    let mut n = instance(900, "Copies", craft_geom::Affine::IDENTITY);
+    let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    look.fill_mut().unwrap().effects.push(fx("stylize.dropShadow", json!({})));
+    n.appearance = look.into();
+    let mut d = doc_with(n);
+    d.symbols = doc_with_copies().symbols;
+    for limit in [0, vectorcraft_doc::live::MAX_GENERATED] {
+        let lost = art_left_out();
+        let baked = with_repeater_allowance(limit, || bake(&d, None));
+        let out = baked.as_ref().unwrap_or(&d);
+        assert_eq!(is_instance(out, 900), limit == 0, "room for {limit}");
+        assert_eq!(art_left_out() - lost, u64::from(limit == 0), "room for {limit}");
+        if limit == 0 {
+            assert_eq!(out.node(NodeId(900)), d.node(NodeId(900)));
+        }
     }
 }
 
@@ -10733,6 +10906,16 @@ fn clipping_paths_of_placed_files_keep_to_the_limit() {
         let art = out.placed_file_art("copied-clips").unwrap();
         assert_eq!((clipped_region(&art.children().unwrap()[0]).width(), left_out), (width, lost), "limit {limit}");
     }
+
+    let before = made::LIMIT.replace(31);
+    let both = resources_left_incomplete(&d, ALL).file_clips;
+    let layers_incomplete = layers_left_incomplete(&d, d.layers.clone(), ALL);
+    d.remove(NodeId(711)).unwrap();
+    let one = resources_left_incomplete(&d, ALL).file_clips;
+    made::LIMIT.set(before);
+    assert!(both.made && both.passed);
+    assert!(one.made && !one.passed);
+    assert!(!layers_incomplete);
 }
 
 /// An over-limit placed file leaves the clipping copies of an inline symbol intact.
@@ -10835,7 +11018,7 @@ fn clipping_paths_in_patterns_and_the_copies_of_each_fill_count() {
 
 fn written_clip_copies_over(d: &Document, limit: usize) -> bool {
     let before = made::LIMIT.replace(limit);
-    let over = left_clips::file_clips_over_limit(d, true, &|_| {}).is_some();
+    let over = left_clips::file_clip_limit(d, true, &|_| {}).0.passed;
     made::LIMIT.set(before);
     over
 }
@@ -10879,7 +11062,7 @@ fn placed_files_drop_clip_repeats_in_the_resources_they_draw() {
     assert_eq!(clipped_region(&d.symbols[symbol].art).width().round(), 40.0);
     assert_eq!(clipped_region(&d.patterns[tile].art[0]).width().round(), 40.0);
     let before = made::LIMIT.replace(15);
-    let resources = left_clips::file_clips_over_limit(&d, true, &|_| {});
+    let (_, resources) = left_clips::file_clip_limit(&d, true, &|_| {});
     made::LIMIT.set(before);
     left_clips::drop_file_clip_copies(&mut d, &resources.unwrap());
 
@@ -11360,6 +11543,23 @@ fn repeats_in_clipping_paths_keep_to_the_limit() {
         assert_eq!(left_out, lost, "limit {limit}");
     }
 
+    let before = made::LIMIT.replace(15);
+    let both = resources_left_incomplete(&d, ALL).clip_repeats;
+    let layers_incomplete = layers_left_incomplete(&d, d.layers.clone(), ALL);
+    let mut cut = d.clone();
+    cut.remove(NodeId(720)).unwrap();
+    let one = resources_left_incomplete(&cut, ALL).clip_repeats;
+    let mut probe = BakeProbe { replacement: Some((cut.layers, ALL)), ..Default::default() };
+    let every: LayersOf = &|_| ALL;
+    let baked = bake_with(&d, Some((true, u64::MAX, every)), Some(ALL.masks), &[], None, Some(&mut probe));
+    made::LIMIT.set(before);
+    assert!(both.made && both.passed);
+    assert!(one.made && !one.passed);
+    assert!(!layers_incomplete);
+    let baked = baked.unwrap();
+    assert_eq!(width(baked.node(NodeId(700)).unwrap()), 10.0);
+    assert!(baked.node(NodeId(720)).is_none());
+
     let mut twice = doc_with(instance(600, "Clipped", Affine::IDENTITY));
     twice.insert(Some(twice.layers[0].id), 1, instance(601, "Clipped", Affine::IDENTITY)).unwrap();
     add_symbol(&mut twice, "Clipped", clipped(700));
@@ -11401,7 +11601,7 @@ fn a_repeat_with_one_instance_leaves_the_other_repeats_in_clipping_paths() {
     d.insert(Some(d.layers[0].id), 3, unplaced).unwrap();
     let past = |d: &Document, limit| {
         let before = made::LIMIT.replace(limit);
-        let past = left_clips::repeats_pass_limit(d, true, &|_| ());
+        let past = left_clips::repeat_clip_limit(d, true, &|_| ()).passed;
         made::LIMIT.set(before);
         past
     };
@@ -11446,7 +11646,7 @@ fn a_template_repeat_with_one_placement_counts_the_repeats_in_its_drawn_source()
         let d = doc_with(group);
         let past = |limit| {
             let before = made::LIMIT.replace(limit);
-            let past = left_clips::repeats_pass_limit(&d, true, &|_| ());
+            let past = left_clips::repeat_clip_limit(&d, true, &|_| ()).passed;
             made::LIMIT.set(before);
             past
         };
@@ -11523,7 +11723,7 @@ fn blend_steps_count_the_clip_copies_of_their_keys() {
     let d = doc_with(blended(752, repeated, copied_square(753, 0)));
     let repeats = |limit| {
         let before = made::LIMIT.replace(limit);
-        let past = left_clips::repeats_pass_limit(&d, true, &|_| ());
+        let past = left_clips::repeat_clip_limit(&d, true, &|_| ()).passed;
         made::LIMIT.set(before);
         past
     };

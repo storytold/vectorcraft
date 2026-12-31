@@ -18,8 +18,8 @@ const YELLOW: [u8; 3] = [255, 255, 0];
 const CUT: &str = "0 50 m 50 0 l 100 50 l 50 100 l h W n";
 
 /// The graphics states of the page and its groups: /H is 50% opaque, /S takes alpha as shape, /O takes it as
-/// opacity, and /N does not say which.
-const STATES: &str = "/H << /ca 0.5 >> /S << /AIS true >> /O << /AIS false >> /N << /ca 1 >>";
+/// opacity, and /N does not say which. /Y multiplies.
+const STATES: &str = "/H << /ca 0.5 >> /S << /AIS true >> /O << /AIS false >> /N << /ca 1 >> /Y << /BM /Multiply >>";
 
 /// A soft mask that is 50% all over the page.
 const FAINT: &str = "0.5 g 0 0 100 100 re f";
@@ -177,6 +177,85 @@ fn an_image_with_a_mask_that_bounds_its_shape_is_a_group_in_a_knockout_group() {
             let d = import(&page(pixels, clear, knockout, &drawn("", "I"))).unwrap();
             assert_eq!(masked_images(&d), want, "{} {clear:?} {knockout}", pixels.space);
         }
+    }
+}
+
+/// With alpha as shape, an opacity of 50% and a soft mask leave half of the art below an object in a knockout
+/// group, white over green, in a clip and in a form too. As opacity, they show the yellow below the group.
+#[test]
+fn opacity_that_is_a_shape_leaves_the_art_of_a_knockout_group_below() {
+    let square = "1 g 10 40 50 20 re f";
+    for (alpha, mixed) in [("/S gs", [128, 192, 128]), ("/O gs", [255, 255, 128])] {
+        for (draw, in_form) in [
+            (format!("q {alpha} /H gs {square} Q"), ""),
+            (format!("q {alpha} /D gs {square} Q"), ""),
+            (format!("q {CUT} {alpha} /H gs {square} Q"), ""),
+            (drawn(&format!("{alpha} /H gs"), "I"), ""),
+            (format!("q {alpha} /H gs /F Do Q"), square),
+        ] {
+            // A soft mask that is opaque on the right half leaves the image as white as the square there.
+            let d = import(&page_and_form(&RGB, Clear::Soft, true, &draw, "/X0 Do", in_form)).unwrap();
+            let image = draw.contains("/I Do");
+            let left = match (image, alpha) {
+                (true, "/S gs") => GREEN,
+                (true, _) => YELLOW,
+                _ => mixed,
+            };
+            assert_colors(&d, left, mixed, &format!("{draw} {in_form}"));
+        }
+    }
+}
+
+/// A white square at 50%, with alpha as shape, in a form at 50% with alpha as opacity leaves half of the green
+/// below it. The other half is white at 50% on the yellow below the group. An opaque square leaves no green. A
+/// clip in the form changes nothing.
+#[test]
+fn a_shape_in_a_form_with_an_opacity_leaves_only_its_own_part_of_the_art_below() {
+    for clip in ["", CUT] {
+        for (opacity, color) in [("/H gs", [128, 192, 64]), ("", [255, 255, 128])] {
+            let in_form = format!("q {clip} /S gs {opacity} 1 g 10 40 50 20 re f Q");
+            let d = import(&page_and_form(&RGB, Clear::Soft, true, "/O gs /H gs /F Do", "/X0 Do", &in_form)).unwrap();
+            assert_colors(&d, color, color, &format!("{clip} {opacity}"));
+        }
+    }
+}
+
+/// Two objects of a form with alpha as shape become elements of the knockout group and still show through each
+/// other. One that multiplies would blend with the first one in the form, so the import warns.
+#[test]
+fn shapes_of_a_form_taken_apart_show_through_each_other_and_a_blend_mode_warns() {
+    for (second, warns) in [("/H gs", false), ("/Y gs", true)] {
+        let in_form = format!("/S gs q /H gs 1 g 10 40 50 20 re f Q {second} 0 g 30 40 30 20 re f");
+        let bytes = page_and_form(&RGB, Clear::Soft, true, "/F Do", "/X0 Do", &in_form);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(report.warnings.iter().any(|w| w.contains("was taken apart")), warns, "{second}: {:?}", report.warnings);
+        if !warns {
+            assert_colors(&report.document, [128, 192, 128], [64, 96, 64], second);
+        }
+    }
+}
+
+/// `B` draws its fill and its stroke in a knockout group: with alpha as shape, a stroke at 50% leaves half of
+/// the fill below it, so the path is one object with both opacities.
+#[test]
+fn a_stroke_whose_opacity_is_a_shape_shows_the_fill_of_its_operator() {
+    let page = PdfPage {
+        resources: "/ExtGState << /S << /ca 0.5 /CA 0.5 /AIS true >> >>".into(),
+        ..PdfPage::new(100.0, 100.0, "/S gs 0 0 1 rg 1 0 0 RG 20 w 30 20 40 60 re B")
+    };
+    let d = import(&pdf_with(&[page], &[], None)).unwrap();
+    let mut paths = vec![];
+    d.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            paths.push(n.appearance.items.len());
+        }
+    });
+    assert_eq!(paths, [2], "the fills and strokes of each path");
+    let drawn = render_artboard(&d);
+    // The outer half of the stroke, the half over the fill, and the fill alone.
+    for (at, want) in [(25, [255u8, 128, 128]), (35, [191, 64, 128]), (50, [128, 128, 255])] {
+        let got = drawn.over_white(at, 50);
+        assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 5), "{got:?} at x = {at}, want {want:?}");
     }
 }
 
