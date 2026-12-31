@@ -1203,6 +1203,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=d1b37acb8ae8c9d2d1f369
 dependencies = [
  "craft-agent",
  "craft-artcraft-ui",
+ "craft-atomic",
  "craft-audio",
  "craft-automation",
  "craft-behavior",
