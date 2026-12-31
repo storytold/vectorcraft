@@ -31,7 +31,7 @@ struct Name {
     at: usize,
     /// 0 for an import that can bring anything.
     spaces: u8,
-    /// The path of an import, without its `as` and without a `::self` at its end.
+    /// The path of an import, without its `as`, a `::self` at its end and the `r#` of its names.
     import: Option<String>,
     /// The first and last place of each piece of code that gives the name: the declaration without its body, or
     /// the pieces of the import's path.
@@ -64,7 +64,8 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         let names = names(file, span, Cfgs::default(), &mut pending);
         let mut earlier: HashMap<&str, Vec<&Name>> = HashMap::new();
         for name in &names {
-            let same = earlier.entry(name.text.as_str()).or_default();
+            // `r#thing` and `thing` are one name.
+            let same = earlier.entry(name.text.strip_prefix("r#").unwrap_or(&name.text)).or_default();
             if let Some(first) = same.iter().find(|first| clash(first, name)) {
                 hits.push(hit(file, first, name));
             }
@@ -162,7 +163,7 @@ fn imported(m: &[u8], (from, to): (usize, usize), path: &str, spans: &[(usize, u
         let last = leaf.rsplit([' ', ':']).next().unwrap_or(text);
         let at = words(m, last.as_bytes(), start, end).last().copied().unwrap_or(start);
         spans.push((start, at));
-        found.push(Name { text: text.to_owned(), at, spaces, import: Some(path.to_owned()), spans, cfgs: cfgs.clone() });
+        found.push(Name { text: text.to_owned(), at, spaces, import: Some(path.replace("r#", "")), spans, cfgs: cfgs.clone() });
     }
 }
 
@@ -261,6 +262,8 @@ mod tests {
         // The name `r` is not the start of a raw identifier.
         assert_eq!(found("fn r() {}\nfn r() {}\n"), one(2, "r", "declared twice", 1));
         assert_eq!(found("fn r#type() {}\nfn r#type() {}\n"), one(2, "r#type", "declared twice", 1));
+        assert_eq!(found("fn thing() {}\nfn r#thing() {}\n"), one(2, "r#thing", "declared twice", 1));
+        assert_eq!(found("use a::r#size::thing;\nuse a::size::r#thing;\n"), one(2, "r#thing", "imported twice", 1));
         // The call of a macro ends with its brace.
         assert_eq!(found("struct Beside;\ncrate::make! {\n    x\n}\nstruct Beside;\n"), one(5, "Beside", "declared twice", 1));
     }
