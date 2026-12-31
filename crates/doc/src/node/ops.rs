@@ -2001,13 +2001,7 @@ impl Node {
     /// Other containers do not draw their own fills and strokes. One that holds no shape to paint does not count
     /// ([`Self::painted_member_shapes`]).
     fn own_paint_blends(&self) -> bool {
-        use crate::AppearanceItem;
-
-        let weightless = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);
-        let draws = |i: &AppearanceItem| i.visible() && !i.paint().is_none() && i.opacity() > 0.0 && (!weightless(i) || i.paints_without_input());
-        self.paints_member_shapes()
-            && self.appearance.items.iter().any(|i| i.blend() != BlendMode::Normal && draws(i))
-            && self.painted_member_shapes() > 0
+        self.paints_member_shapes() && self.appearance.blends_on_members() && self.painted_member_shapes() > 0
     }
 
     /// The most shapes that a fill or stroke of this group or layer can paint, up to 2: 0 for one that holds only

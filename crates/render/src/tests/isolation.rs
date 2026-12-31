@@ -346,11 +346,16 @@ fn assert_blends_as_drawn_directly(what: &str, show: &dyn Fn(&mut Document, Blen
             assert_same_picture(&drawn(show, blend), &art, &format!("{what}, {how}, {blend:?}"));
             art
         });
-        // The blue channel of the art is full: Multiply lets the backdrop's 20% through.
-        let blue = |r: &Rendered| r.pixels.iter().skip(2).step_by(4).copied().collect::<Vec<u8>>();
-        let differ = blue(&plain).into_iter().zip(blue(&multiplied)).filter(|(a, b)| a.abs_diff(*b) > 40).count();
+        let differ = blue_differences(&plain, &multiplied);
         assert_eq!(differ >= 100, how != "isolated", "{what}, {how}: {differ} pixels show the blend mode");
     }
+}
+
+/// How many pixels of `a` and `b` differ in the blue channel, which is full in the art: Multiply lets the
+/// backdrop's 20% through.
+fn blue_differences(a: &Rendered, b: &Rendered) -> usize {
+    let blue = |r: &Rendered| r.pixels.iter().skip(2).step_by(4).copied().collect::<Vec<u8>>();
+    blue(a).into_iter().zip(blue(b)).filter(|(a, b)| a.abs_diff(*b) > 40).count()
 }
 
 /// A group around a placed document blends with the art below as the group around the art of its file
@@ -614,7 +619,30 @@ fn a_group_around_a_group_with_a_stroke_of_its_own_blends_as_that_stroke_does() 
             group(d, members, opacity, Blend::Normal, false)
         };
         assert_blends_as_drawn_directly(&format!("brush art at {opacity}"), &show, &direct);
+
+        let [plain, multiplied] = [Blend::Normal, Blend::Multiply].map(|blend| {
+            let art = in_a_knockout_element(&direct, blend);
+            assert_same_picture(&in_a_knockout_element(&show, blend), &art, &format!("a knockout element at {opacity}, {blend:?}"));
+            art
+        });
+        let differ = blue_differences(&plain, &multiplied);
+        assert!(differ >= 100, "a knockout element at {opacity}: {differ} pixels show the blend mode");
     }
+}
+
+/// What `make` makes, over a rectangle in the backdrop color, as an element of an isolated knockout group.
+fn in_a_knockout_element(make: &dyn Fn(&mut Document, Blend) -> Node, blend: Blend) -> Rendered {
+    render(&doc(|d| {
+        let whole = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let (lower, n) = (rect(d, whole, B), make(d, blend));
+        let mut element = group(d, vec![lower, n], 1.0, Blend::Normal, false);
+        // One element of the knockout group, not two.
+        element.knockout = Knockout::Off;
+        let below = rect(d, whole, [1.0, 0.0, 0.0]);
+        let mut knockout = group(d, vec![below, element], 1.0, Blend::Normal, true);
+        knockout.knockout = Knockout::On;
+        knockout
+    }))
 }
 
 /// The tile of a pattern is drawn as a picture of its own: a blend mode in it shows neither the art
