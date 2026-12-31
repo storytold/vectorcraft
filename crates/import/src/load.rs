@@ -52,6 +52,10 @@ pub struct RasterImage {
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
     /// ([`samples_png`], [`cmyk_written_again`]). `blob` has no profile then.
     pub icc_left_out: bool,
+    /// The file stores RGB numbers and nothing that says which colors they are, and `blob` holds those
+    /// numbers. The engine sets it for a file that a document places or links, where they are read in
+    /// the document's RGB space. False also means the file was not checked.
+    pub untagged: bool,
     /// What the object that shows the image gets as [`vectorcraft_doc::NodeExtras::embedded_profile`],
     /// as Color Settings' CMYK policy has it (the engine's `ImagePolicies` sets it). `None` when
     /// no policy was applied: an object that shows another image already keeps what it has.
@@ -573,7 +577,19 @@ pub fn stored(
     }
     let blob = ImageBlob { bytes: bytes.into(), ..ImageBlob::new(mime, Vec::new()) };
     let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
-    Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None, icc_left_out: false, embedded_profile: None, gray: false })
+    Ok(RasterImage {
+        key: blob.content_key(),
+        blob,
+        width,
+        height,
+        ppi,
+        clip,
+        note: None,
+        icc_left_out: false,
+        untagged: false,
+        embedded_profile: None,
+        gray: false,
+    })
 }
 
 /// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from
@@ -767,6 +783,7 @@ fn psd_spot_image_within(file: &PsdSource<'_>, cms: &cms::Cms, allowance: u64) -
         clip: clip.map(|p| (p, craft_geom::FillRule::EvenOdd)),
         note: (!note.is_empty()).then_some(note),
         icc_left_out: false,
+        untagged: false,
         embedded_profile: None,
         gray: false,
     }))
