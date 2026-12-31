@@ -477,7 +477,7 @@ fn encode_flattening(
         enc.warnings.push(BLENDS_LOST.into());
     }
     let art = || Cow::Owned(baked_as_written(doc, &opts));
-    enc.warnings.extend(font_warnings(&crate::cmd::fonts::KeptType { written: &written_type, art: &art }));
+    enc.warnings.extend(font_warnings(&crate::cmd::fonts::KeptType { written: &written_type, art: &art, sources: &Default::default() }));
     for warning in text_warnings {
         if !enc.warnings.contains(&warning) {
             enc.warnings.push(warning);

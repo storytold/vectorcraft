@@ -33505,12 +33505,12 @@ lands where it was drawn.
   from the face the text displays in. It uses `font` (Source Sans 3 by default) in the closest available style. The
   type in the art of the document's symbols, pattern swatches and graph designs and in opacity masks is replaced too,
   including hidden or locked type and the type in disabled masks. Type drawn in a composite font part whose font is
-  unavailable stays in the composite font, and `font` takes the place of the unavailable font in every part of the
-  document's composite fonts that names it. The parts keep their sizes, baselines and scales. When `font` is a
-  composite font itself, that type is set in it instead, and `warning` names the fonts of its parts that aren't
-  available. An unavailable font that no type is drawn in doesn't count as missing. `runs` counts the style runs
-  changed and those drawn in a changed part. The command fails when `font` is not available, and the error includes
-  any font folder problems.
+  unavailable stays in the composite font. When a missing part family draws type, the replacement goes into every
+  part where that family is unavailable, keeping the part's size, baseline and scales. When the replacement is a
+  composite font, the type is set in it instead. `warning` names unavailable part fonts and styles, and `warningDetails` lists the warnings one by one.
+  `runs` counts the style runs changed and those drawn in a changed part. The command fails when the only missing
+  fonts in use are parts of the replacement composite font, when a composite font hides the replacement's stored
+  family, or when the replacement is unavailable. An unavailable replacement error includes any font folder problems.
 
 In the panel, the Text row (which the panel can hide) runs them: Shift-click Lines to break into paragraphs, and
 Alt-click Reset Transform to reset the horizontal scale too. Recovering live text from outlines, combining vertical

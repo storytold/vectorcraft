@@ -184,9 +184,8 @@ fn an_svg_names_the_missing_font_of_warped_type_beside_live_copies_in_one_symbol
         if warped {
             s.execute("effect.apply", &json!({"id": ids[1], "effect": "warp.arc", "item": null})).unwrap();
         }
-        s.execute("symbol.new", &json!({"name": "Sign", "ids": ids})).unwrap();
+        let inner = s.execute("symbol.new", &json!({"name": "Sign", "ids": ids})).unwrap()["id"].as_u64().unwrap();
         if nested {
-            let inner = s.execute("symbol.place", &json!({"name": "Sign", "x": 200, "y": 300})).unwrap()["id"].as_u64().unwrap();
             s.execute("symbol.new", &json!({"name": "Holder", "ids": [inner]})).unwrap();
         }
         let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();

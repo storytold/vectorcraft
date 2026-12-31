@@ -112,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Missing Fonts…",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{font?: family (default: the default type font, Source Sans 3; any of its names)} set every character of the document's type (the type in its opacity masks and in the art of its symbols, patterns and graph designs included, hidden or locked type and disabled masks too) whose font family is unavailable or whose retained PostScript name differs from the displayed face in `font`, in the style it has closest to the one each had, as one undo step; type drawn in a composite font part whose font is unavailable stays in the composite font, and `font` takes the place of the unavailable font in every part of the document's composite fonts that names it (when `font` is a composite font, that type is set in it instead); an unavailable replacement font is an error that includes any font folder problems → {runs (style runs changed or drawn in a changed part of a composite font), font, warning?, warningDetails? (parts of the composite font `font` that aren't available)}",
+            "{font?: family (default: Source Sans 3; any family name or alias)} replace unavailable fonts and retained PostScript names that differ from the displayed face throughout the document, including hidden and locked type, masks, symbols, patterns and graph designs, as one undo step. Use the closest style of an ordinary replacement, also in unavailable parts of composite fonts whose missing family draws type. A composite replacement sets the type in that font. Fails if the only missing fonts in use are parts of the replacement composite font, if a composite font hides the replacement's stored family, or if the replacement is unavailable (includes font folder problems) → {runs (style runs changed or drawn in a changed part), font, warning? (unavailable part fonts and styles), warningDetails? (warnings one by one)}",
             has_doc,
             replace_fonts
         ),
@@ -659,10 +659,9 @@ fn names_missing(db: &FontDb, run: &TextRun) -> bool {
         })
 }
 
-/// For each run of `t`, the fonts that aren't available among those of the composite font parts that its
-/// characters, list markers, tab leaders and Ruby readings are drawn in. Empty when no run is set in a
-/// composite font.
-fn missing_parts(db: &FontDb, t: &TextObject) -> Vec<BTreeSet<FontName>> {
+/// For each run of `t`, the fonts of the composite parts that draw its characters, list markers, tab
+/// leaders and Ruby readings. Empty when no run is set in a composite font.
+fn part_fonts(db: &FontDb, t: &TextObject) -> Vec<BTreeSet<FontName>> {
     if !t.runs.iter().any(|r| db.composite_font(&r.style.font_family).is_some()) {
         return vec![];
     }
@@ -678,6 +677,12 @@ fn missing_parts(db: &FontDb, t: &TextObject) -> Vec<BTreeSet<FontName>> {
             found.extend(parts_of(run, reading));
         }
     });
+    fonts
+}
+
+/// For each run of `t`, the unavailable families among its [`part_fonts`].
+fn missing_parts(db: &FontDb, t: &TextObject) -> Vec<BTreeSet<FontName>> {
+    let mut fonts = part_fonts(db, t);
     for found in &mut fonts {
         found.retain(|(family, style)| is_missing(db, family, style));
     }
@@ -778,7 +783,7 @@ impl Replacement {
         runs
     }
 
-    /// `fonts` with the replacement font in the parts and character sets that name a family of `missing`. Each
+    /// `fonts` with the replacement font in the parts and character sets missing a family of `missing`. Each
     /// keeps its size, baseline and scales.
     fn set_parts(&self, fonts: &[CompositeFont], missing: &BTreeSet<FontName>) -> Vec<CompositeFont> {
         let mut fonts = fonts.to_vec();
@@ -793,9 +798,9 @@ impl Replacement {
         fonts
     }
 
-    /// Sets `part` in the replacement font when it names a family of `missing`.
+    /// Sets `part` in the replacement font when it names a family of `missing` that cannot draw it.
     fn set_part(&self, part: &mut CompositePart, missing: &BTreeSet<FontName>) {
-        if missing.iter().any(|(family, _)| family.eq_ignore_ascii_case(&part.font)) {
+        if missing.iter().any(|(family, _)| family.eq_ignore_ascii_case(&part.font)) && is_missing(self.db, &part.font, &part.style) {
             part.style = self.style(&part.style);
             part.font.clone_from(&self.family);
         }
@@ -812,6 +817,9 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
     // Any name of the family is stored as its own name, and a composite font as its own name.
     let composite = db.composite_font(wanted).is_some();
     let family = db.stored_family(wanted, "Regular").ok_or_else(|| font_unavailable(C, "the replacement font is not available"))?;
+    if !composite && db.composite_font(&family).is_some() {
+        return Err(bad(C, format!("`{family}` is also the name of a composite font of the document, which hides that font")));
+    }
     let to = Replacement { db, family, composite };
     let d = &s.doc()?.doc;
     let found = to.find(d);
@@ -822,14 +830,10 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
         let message = if found.runs > 0 { "The missing fonts are parts of the replacement font" } else { "No fonts are missing" };
         return Err(EngineError::Other(message.into()));
     }
-    if after != before {
-        // An alias such as a PostScript name can lead to an installed font that a composite font hides.
-        compositefonts::check_set(&after, &before, C)?;
-    }
     drop(own_fonts);
     let changed = if after == before { vec![] } else { compositefonts::register(s, &before, &after) };
     let edited = s.edit("Replace Missing Fonts", |d, _| {
-        let _fonts = db.lend_document_composite_fonts(&after);
+        let fonts = db.lend_document_composite_fonts(&before);
         let mut runs = if changed.is_empty() { 0 } else { found.runs };
         for id in &found.ids {
             if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
@@ -837,7 +841,9 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         edit_art_texts_of(d, &|t| to.changes(t), &mut |t| runs += to.set_runs(t));
+        drop(fonts);
         if !changed.is_empty() {
+            let _fonts = db.lend_document_composite_fonts(&after);
             compositefonts::set_fonts(d, &after, &changed)?;
         }
         Ok(runs)
@@ -849,8 +855,34 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
     if composite {
         // The replacement font can lack the fonts of some of its own parts.
         let _fonts = compositefonts::lend_active(s, db);
-        let left = to.find(&s.doc()?.doc).fonts;
+        let left = replacement_part_fonts(db, &s.doc()?.doc, &to.family);
         warn_set_fonts(&mut out, left.into_iter().map(|(family, style)| (family, style, None)).collect());
     }
     Ok(out)
+}
+
+/// The fonts of the parts that draw type set in the composite font `family` throughout `d`.
+fn replacement_part_fonts(db: &FontDb, d: &Document, family: &str) -> BTreeSet<FontName> {
+    let mut fonts = BTreeSet::new();
+    let mut add = |t: &TextObject| {
+        let uses_family = |r: &TextRun| CompositeFont::same_name(&r.style.font_family, family);
+        if t.runs.iter().any(uses_family) {
+            for (run, parts) in t.runs.iter().zip(part_fonts(db, t)) {
+                if uses_family(run) {
+                    fonts.extend(parts);
+                }
+            }
+        }
+    };
+    for layer in &d.layers {
+        layer.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                add(t);
+            }
+        });
+    }
+    for (_, t, _) in art_texts_of(d) {
+        add(t);
+    }
+    fonts
 }

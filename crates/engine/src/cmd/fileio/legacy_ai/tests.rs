@@ -303,7 +303,7 @@ fn rendered(raster: &RasterBudget, limit: u32) -> u32 {
 fn place_within(d: &mut Document, limits: symbols::Limits) -> (RasterBudget, symbols::Placed) {
     let symbols = d.symbols.clone();
     let mut raster = RasterBudget::new();
-    let placed = symbols::place(d, &symbols, HiddenObjects::Layer, &[], &mut raster, limits);
+    let placed = symbols::place(d, &symbols, HiddenObjects::Layer, &[], &mut raster, limits, None);
     (raster, placed)
 }
 

@@ -323,6 +323,69 @@ fn replace_missing_fonts_changes_the_missing_parts_in_use() {
     assert_eq!(part(&s, Kanji).0, GONE);
 }
 
+/// A tab leader uses the tab's Roman part. The typed digits use the installed Numerals part.
+#[test]
+fn replace_missing_fonts_changes_the_part_that_draws_only_a_tab_leader() {
+    use vectorcraft_doc::text::{TabAlign, TabStop};
+
+    let mut s = session();
+    let mut f = font("CF Leader");
+    f["parts"]["roman"]["font"] = json!("No Such Leader Font");
+    s.execute("type.compositeFonts.set", &json!({"fonts": [f]})).unwrap();
+    let create = json!({"x": 10, "y": 50, "text": "1\t2", "size": 20, "font": "CF Leader"});
+    let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(s.execute("text.missingFonts", &json!({})).unwrap()["count"], 0);
+    s.edit("Set tab leader", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("the type") };
+        t.para.tabs = vec![TabStop { position: 100.0, align: TabAlign::Left, leader: ".".into(), align_on: '.' }];
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("addon.cleanup.replaceFonts", &json!({})).unwrap();
+    assert_eq!(r["runs"], 1, "{r}");
+    let part = &s.doc().unwrap().doc.composite_fonts[0].parts.roman;
+    assert_eq!((part.font.as_str(), part.size), ("Source Sans 3", 50.0));
+    assert_eq!(text(&s, id).runs[0].style.font_family, "CF Leader");
+}
+
+/// A missing family spelling can still resolve with another style when the two form a PostScript name.
+#[test]
+fn replace_missing_fonts_keeps_a_part_whose_style_resolves_a_shared_name() {
+    const SPELLING: &str = "CF Split Alias";
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(vectorcraft_text::test_fonts::named_copy(true, ("CF Split Installed", "Bold", "1.0", "CFSplitAlias-Bold")).unwrap());
+    let mut s = session();
+    let mut f = font("CF Split Parts");
+    f["parts"]["kanji"] = json!({"font": SPELLING, "style": "Bold"});
+    f["parts"]["roman"]["font"] = json!(SPELLING);
+    s.execute("type.compositeFonts.set", &json!({"fonts": [f]})).unwrap();
+    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "漢Ab", "size": 20, "font": "CF Split Parts"})).unwrap();
+    let r = s.execute("addon.cleanup.replaceFonts", &json!({})).unwrap();
+    assert_eq!(r["runs"], 1, "{r}");
+    let parts = &s.doc().unwrap().doc.composite_fonts[0].parts;
+    assert_eq!((parts.kanji.font.as_str(), parts.kanji.style.as_str()), (SPELLING, "Bold"));
+    assert_eq!(parts.roman.font, "Source Sans 3");
+}
+
+/// The active document supplies the font definition even when another session registered the same name last.
+#[test]
+fn replace_missing_fonts_uses_the_composite_font_of_its_own_session() {
+    const NAME: &str = "CF Across Sessions";
+    let mut first = session();
+    let mut f = font(NAME);
+    f["parts"]["roman"]["font"] = json!("No Such Session Part");
+    first.execute("type.compositeFonts.set", &json!({"fonts": [f]})).unwrap();
+    first.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": NAME})).unwrap();
+    let mut second = session();
+    second.execute("type.compositeFonts.set", &json!({"fonts": [font(NAME)]})).unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().composite_font(NAME).unwrap().parts.roman.font, "JetBrains Mono");
+
+    let r = first.execute("addon.cleanup.replaceFonts", &json!({})).unwrap();
+    assert_eq!(r["runs"], 1, "{r}");
+    assert_eq!(first.doc().unwrap().doc.composite_fonts[0].parts.roman.font, "Source Sans 3");
+    assert_eq!(second.doc().unwrap().doc.composite_fonts[0].parts.roman.font, "JetBrains Mono");
+}
+
 /// A part can't be set in a composite font, so a composite font as the new font sets the type itself.
 /// Type already in that font can't change, and no undo step is recorded for it. The reply warns when the
 /// new font lacks a part of the type too.
@@ -334,7 +397,9 @@ fn replace_missing_fonts_with_a_composite_font_sets_the_type_of_missing_parts() 
         f["parts"]["roman"]["font"] = json!("No Such Part Font");
         f
     };
-    s.execute("type.compositeFonts.set", &json!({"fonts": [lost("CF Lost"), lost("CF Lost Too"), font("CF Whole")]})).unwrap();
+    let mut with_style = lost("CF Lost Too");
+    with_style["parts"]["kanji"]["style"] = json!("No Such Style");
+    s.execute("type.compositeFonts.set", &json!({"fonts": [lost("CF Lost"), with_style, font("CF Whole")]})).unwrap();
     let create = json!({"x": 10, "y": 50, "text": "漢Ab", "size": 20, "font": "CF Lost"});
     let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
     let before = steps(&s);
@@ -342,7 +407,12 @@ fn replace_missing_fonts_with_a_composite_font_sets_the_type_of_missing_parts() 
     assert_eq!(error.to_string(), "The missing fonts are parts of the replacement font");
     assert_eq!(steps(&s), before);
     let r = s.execute("addon.cleanup.replaceFonts", &json!({"font": "CF Lost Too"})).unwrap();
-    assert!(r["warning"].as_str().is_some_and(|w| w.contains("No Such Part Font")), "{r}");
+    let details = r["warningDetails"].as_array().unwrap();
+    assert_eq!(details.len(), 2, "{r}");
+    for name in ["No Such Part Font", "Source Sans 3 No Such Style"] {
+        assert!(details.iter().any(|w| w.as_str().is_some_and(|w| w.contains(name))), "{r}");
+        assert!(r["warning"].as_str().is_some_and(|w| w.contains(name)), "{r}");
+    }
     let r = s.execute("addon.cleanup.replaceFonts", &json!({"font": "CF Whole"})).unwrap();
     assert_eq!((r["runs"].as_u64(), r["font"].as_str()), (Some(1), Some("CF Whole")), "{r}");
     assert!(r.get("warning").is_none(), "{r}");
@@ -350,21 +420,27 @@ fn replace_missing_fonts_with_a_composite_font_sets_the_type_of_missing_parts() 
     assert_eq!(s.doc().unwrap().doc.composite_fonts[0].parts.roman.font, "No Such Part Font");
 }
 
-/// The PostScript name of an installed font that a composite font of the document hides is refused, since
-/// the part would name the composite font.
+/// The PostScript alias of an installed font hidden by a composite font is refused for both
+/// ordinary type and type drawn in a missing composite font part.
 #[test]
 fn replace_missing_fonts_refuses_a_font_that_a_composite_font_hides() {
     let mut s = session();
     let mut lost = font("CF Hiding Lost");
     lost["parts"]["roman"]["font"] = json!("No Such Part Font");
     s.execute("type.compositeFonts.set", &json!({"fonts": [lost, font("CF Hiding")]})).unwrap();
-    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": "CF Hiding Lost"})).unwrap();
     install("CF Hiding");
-    let before = steps(&s);
-    let error = s.execute("addon.cleanup.replaceFonts", &json!({"font": "CFHiding"})).unwrap_err();
-    assert!(error.to_string().contains("is set in `CF Hiding`, a composite font"), "{error}");
-    assert_eq!(steps(&s), before);
-    assert_eq!(s.doc().unwrap().doc.composite_fonts[0].parts.roman.font, "No Such Part Font");
+    for family in ["No Such Ordinary Font", "CF Hiding Lost"] {
+        let create = json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": family});
+        let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+        let before = steps(&s);
+        let error = s.execute("addon.cleanup.replaceFonts", &json!({"font": "CFHiding"})).unwrap_err();
+        let crate::EngineError::BadParams { msg, .. } = error else { panic!("{error}") };
+        assert_eq!(msg, "`CF Hiding` is also the name of a composite font of the document, which hides that font");
+        assert_eq!(steps(&s), before);
+        assert_eq!(text(&s, id).runs[0].style.font_family, family);
+        assert_eq!(s.doc().unwrap().doc.composite_fonts[0].parts.roman.font, "No Such Part Font");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
 }
 
 /// When a part's font is missing, though the Kanji part's is installed, text.missingFonts names

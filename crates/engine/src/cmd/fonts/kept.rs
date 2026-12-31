@@ -22,6 +22,8 @@ pub(in crate::cmd) struct KeptType<'a> {
     /// The document that the writer writes, with the art that effects and appearances make in the
     /// place of the objects that the file can't hold. It is read only when a font isn't available.
     pub(in crate::cmd) art: &'a dyn Fn() -> Cow<'a, Document>,
+    /// The source ids of symbol art with fresh ids. A root can also stand for nested instances.
+    pub(in crate::cmd) sources: &'a HashMap<NodeId, Vec<NodeId>>,
 }
 
 /// An object of the document, and the object with its id in the document that is written.
@@ -39,6 +41,8 @@ struct LostType<'a, 'w> {
     written: TypeCounter<'w>,
     /// The type in each [`Pair`] compared so far, by the id ([`Self::counts`]).
     counts: HashMap<NodeId, PairCount>,
+    /// The source ids of renumbered symbol art.
+    sources: &'w HashMap<NodeId, Vec<NodeId>>,
     /// The fonts that the instances written as other art draw, by symbol, overrides and effects.
     drawn: HashMap<(String, String), BTreeSet<UsedFont>>,
     /// The symbols of the instances written as instances, and those whose art is still to be walked.
@@ -156,35 +160,38 @@ struct PairCount {
 /// Objects by their ids. An object inside another one with its id is left out.
 type ById<'n> = HashMap<NodeId, Vec<&'n Node>>;
 
-/// The members of `n` and its opacity mask by their ids.
-fn members_by_id(n: &Node) -> ById<'_> {
-    fn add<'n>(n: &'n Node, around: &mut HashSet<NodeId>, found: &mut ById<'n>) {
-        let outermost = around.insert(n.id);
-        if outermost {
-            found.entry(n.id).or_default().push(n);
+/// The members of `n` and its opacity mask by source id, including source ids deeper than `root`.
+fn members_by_id<'n>(n: &'n Node, sources: &HashMap<NodeId, Vec<NodeId>>, root: NodeId) -> ById<'n> {
+    /// Adds the outermost occurrence of each source id along a branch.
+    fn add<'n>(n: &'n Node, ids: &[NodeId], sources: &HashMap<NodeId, Vec<NodeId>>, around: &mut HashSet<NodeId>, found: &mut ById<'n>) {
+        let outermost: Vec<_> = ids.iter().copied().filter(|id| around.insert(*id)).collect();
+        for id in &outermost {
+            found.entry(*id).or_default().push(n);
         }
-        add_members(n, around, found);
-        if outermost {
-            around.remove(&n.id);
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled).map(|m| &m.art);
+        for c in mask.into_iter().chain(n.children().into_iter().flatten()) {
+            let ids = sources.get(&c.id).map_or_else(|| std::slice::from_ref(&c.id), Vec::as_slice);
+            add(c, ids, sources, around, found);
         }
-    }
-    fn add_members<'n>(n: &'n Node, around: &mut HashSet<NodeId>, found: &mut ById<'n>) {
-        if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
-            add(&mask.art, around, found);
+        for id in outermost {
+            around.remove(&id);
         }
-        n.children().into_iter().flatten().for_each(|c| add(c, around, found));
     }
     let mut found = ById::new();
-    add_members(n, &mut HashSet::new(), &mut found);
+    let aliases = sources.get(&n.id).map_or(&[][..], Vec::as_slice);
+    // A root can stand for several nested instances. Their ids run from innermost to outermost.
+    let depth = aliases.iter().position(|id| *id == root).unwrap_or(aliases.len());
+    add(n, &aliases[..depth], sources, &mut HashSet::new(), &mut found);
     found
 }
 
-/// A walk that finds the type in the art of symbols whose written object holds none. The art of a symbol
-/// keeps its ids where it is written in the place of an instance.
+/// A walk that finds the type in the art of symbols whose written object holds none.
 struct SymbolType<'c, 'a, 'w> {
     source: &'c mut TypeCounter<'a>,
     written: &'c mut TypeCounter<'w>,
     lost: BTreeSet<FontName>,
+    /// The source ids of renumbered symbol art.
+    sources: &'w HashMap<NodeId, Vec<NodeId>>,
 }
 
 /// Where [`SymbolType::find`] is in the document.
@@ -233,7 +240,7 @@ impl SymbolType<'_, '_, '_> {
         let Some(s) = self.source.d.symbol(symbol) else { return };
         let art = vectorcraft_doc::symbol_overrides::instance_art(&s.art, instance);
         for w in written {
-            self.find(&art, Place { shown: true, in_symbol: true, clips }, &members_by_id(w));
+            self.find(&art, Place { shown: true, in_symbol: true, clips }, &members_by_id(w, self.sources, instance.id));
         }
     }
 }
@@ -242,9 +249,9 @@ impl LostType<'_, '_> {
     /// The type in the two objects of `pair`.
     fn counts(&mut self, (source, written): Pair<'_, '_>) -> &PairCount {
         self.counts.entry(written.id).or_insert_with(|| {
-            let mut at = members_by_id(written);
+            let mut at = members_by_id(written, self.sources, source.id);
             at.insert(source.id, vec![written]);
-            let mut symbols = SymbolType { source: &mut self.source, written: &mut self.written, lost: BTreeSet::new() };
+            let mut symbols = SymbolType { source: &mut self.source, written: &mut self.written, lost: BTreeSet::new(), sources: self.sources };
             symbols.find(source, Place { shown: true, ..Place::default() }, &at);
             let lost = symbols.lost;
             PairCount { source: self.source.count(source), written: self.written.count(written), lost }
@@ -341,6 +348,7 @@ impl<'a> Printed<'a> {
             source: TypeCounter { d: self.d, hidden, clips: true, shared: HashMap::new() },
             written: TypeCounter { d: &art, hidden, clips: false, shared: HashMap::new() },
             counts: HashMap::new(),
+            sources: kept.sources,
             drawn: HashMap::new(),
             instances: BTreeSet::new(),
             pending: vec![],
@@ -360,7 +368,7 @@ impl<'a> Printed<'a> {
     }
 
     /// Adds the fonts of the type objects in `layers`, and in the symbols and patterns that the walk of
-    /// them showed, that became other art: a symbol's art keeps its ids where it is written.
+    /// them showed, that became other art.
     fn lost_type(&mut self, layers: &[Arc<Node>], areas: Option<&PrintAreas<'_>>, lost: &mut LostType<'a, '_>) {
         let d = self.d;
         let shown = self.shown_symbols();
