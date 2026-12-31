@@ -226,13 +226,13 @@ pub(crate) use legacy_text::{FONT_NAMES_CUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LE
 pub(crate) use masks::PER_LAYER;
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
-#[cfg(test)]
-pub(crate) use ops::LOOKS_LIMIT;
 #[cfg(any(test, feature = "work-count"))]
 pub use ops::MAX_OUTLINE_LINES;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
 pub(super) use ops::same_place;
+#[cfg(test)]
+pub(crate) use ops::{LOOKS_LIMIT, STYLE_LIMIT};
 pub use ops::{
     MAX_FILE_LOOK_PAIRS, ParsedStyle, measure_with_strokes, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient,
     parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style, read_style_list, reshapes_whole,
@@ -1191,12 +1191,16 @@ struct Reader<'a> {
     brush_art_looks: HashMap<String, usize>,
     /// The brush art sections with appearance left out, by name.
     brush_art_appearance_left_out: HashSet<String>,
+    /// The brush art sections with objects past the limit of [`Self::style_room`], by name.
+    brush_art_styles_past_limit: HashSet<String>,
     /// The objects read as their drawn look in the art of the patterns kept, by the name the document
     /// has the pattern by: a pattern defined again counts only its last definition.
     pattern_looks: HashMap<String, usize>,
     /// The patterns kept whose tiles lost appearance, by the name the document has the pattern by: a
     /// pattern defined again counts only its last definition.
     pattern_appearance_left_out: HashSet<String>,
+    /// The patterns kept with objects past the limit of [`Self::style_room`], by the same names.
+    pattern_styles_past_limit: HashSet<String>,
     /// Nodes read from `%_` lines, but for the objects that came in in place of their drawn look and
     /// what those hold, apart from its text slots ([`Self::kept_type`]).
     hidden_ids: HashSet<NodeId>,
@@ -1222,6 +1226,8 @@ struct Reader<'a> {
     symbol_blends_drawn: std::collections::HashSet<String>,
     /// The symbol names whose artwork lost appearance.
     symbol_appearance_left_out: HashSet<String>,
+    /// The names of the symbols with objects past the limit of [`Self::style_room`].
+    symbol_styles_past_limit: HashSet<String>,
     /// What was found out about the groups that blend records were read after.
     blend_art: BlendArt,
     /// The group on `%_` lines an envelope's dictionary just took (see [`Reader::drop_envelope_art`]).
@@ -1889,8 +1895,10 @@ impl<'a> Reader<'a> {
             inner_looks: HashSet::new(),
             brush_art_looks: HashMap::new(),
             brush_art_appearance_left_out: HashSet::new(),
+            brush_art_styles_past_limit: HashSet::new(),
             pattern_looks: HashMap::new(),
             pattern_appearance_left_out: HashSet::new(),
+            pattern_styles_past_limit: HashSet::new(),
             hidden_ids: HashSet::new(),
             blend_roles: HashMap::new(),
             blend_record: None,
@@ -1902,6 +1910,7 @@ impl<'a> Reader<'a> {
             step_copies: vec![],
             symbol_blends_drawn: Default::default(),
             symbol_appearance_left_out: HashSet::new(),
+            symbol_styles_past_limit: HashSet::new(),
             blend_art: BlendArt::default(),
             envelope_art: None,
             own_states: HashMap::new(),
@@ -1937,7 +1946,10 @@ impl<'a> Reader<'a> {
             looks_room: node_room.most,
             #[cfg(test)]
             looks_room: ops::LOOKS_LIMIT.get(),
+            #[cfg(not(test))]
             style_room: types::StyleRoom::of(node_room.most),
+            #[cfg(test)]
+            style_room: types::StyleRoom::of(ops::STYLE_LIMIT.get().unwrap_or(node_room.most)),
             part_looks: BTreeMap::new(),
             drawn_parts: HashSet::new(),
             replaced_compound: None,

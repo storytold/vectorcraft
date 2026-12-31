@@ -36,6 +36,16 @@ fn definition_read() -> Result<(), String> {
     cancel::check().map_err(|e| e.to_string())
 }
 
+/// Records whether the definition `name`, read again or for the first time, `lost` something: `names` are
+/// those that did.
+fn note_loss(names: &mut HashSet<String>, name: &str, lost: bool) {
+    if lost {
+        names.insert(name.to_owned());
+    } else {
+        names.remove(name);
+    }
+}
+
 impl<'a> Reader<'a> {
     pub(super) fn push(&mut self, v: V) -> Result<(), String> {
         if self.stack.len() >= MAX_STACK {
@@ -827,6 +837,7 @@ impl<'a> Reader<'a> {
             self.doc.patterns.retain(|p| p.name != shown);
             self.pattern_looks.remove(shown);
             self.pattern_appearance_left_out.remove(shown);
+            self.pattern_styles_past_limit.remove(shown);
             if head.tile.is_some() {
                 self.global_names.pattern_unread(head.name);
             }
@@ -880,14 +891,11 @@ impl<'a> Reader<'a> {
         }
         self.pattern_looks.insert(def.name.clone(), sub.drawn_looks);
         // Noted at the end of the reading, when no later definition has replaced this one.
-        if sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
-            self.pattern_appearance_left_out.insert(def.name.clone());
-        } else {
-            self.pattern_appearance_left_out.remove(&def.name);
-        }
+        note_loss(&mut self.pattern_appearance_left_out, &def.name, sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT));
+        note_loss(&mut self.pattern_styles_past_limit, &def.name, sub.styles_past_limit());
         self.doc.patterns.push(def);
         self.mesh_link_bytes = sub.mesh_link_bytes;
-        self.keep_style_budget(&sub);
+        self.style_room = sub.style_room;
         self.rgb_rasters.extend(sub.rgb_rasters);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
@@ -898,7 +906,7 @@ impl<'a> Reader<'a> {
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
         self.mixed_inks |= sub.mixed_inks;
-        for w in sub.warnings.iter().filter(|w| *w != APPEARANCE_LEFT_OUT) {
+        for w in sub.warnings.iter().filter(|w| *w != APPEARANCE_LEFT_OUT && *w != STYLES_PAST_LIMIT) {
             self.warn(w);
         }
     }
@@ -1051,7 +1059,7 @@ impl<'a> Reader<'a> {
         self.keep_symbol_parts(&named, &read_art, head.parts, &sub.looks_beside);
         self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
         self.mesh_link_bytes = sub.mesh_link_bytes;
-        self.keep_style_budget(&sub);
+        self.style_room = sub.style_room;
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
         }
@@ -1068,6 +1076,7 @@ impl<'a> Reader<'a> {
         if self.defs_only && sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
             self.symbol_appearance_left_out.insert(named.clone());
         }
+        note_loss(&mut self.symbol_styles_past_limit, &named, sub.styles_past_limit());
         self.symbol_names.entry(name).or_insert(named);
         self.rgb_rasters.extend(sub.rgb_rasters);
         for (key, blob) in sub.doc.images {
@@ -1405,15 +1414,12 @@ impl<'a> Reader<'a> {
         self.brush_art_looks.insert(name.clone(), sub.drawn_looks);
         self.brush_art.insert(name.clone(), node);
         self.mesh_link_bytes = sub.mesh_link_bytes;
-        self.keep_style_budget(&sub);
+        self.style_room = sub.style_room;
         if sub.warnings.iter().any(|w| w == MESH_LINKS_LIMIT) {
             self.warn(MESH_LINKS_LIMIT);
         }
-        if sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
-            self.brush_art_appearance_left_out.insert(name.clone());
-        } else {
-            self.brush_art_appearance_left_out.remove(&name);
-        }
+        note_loss(&mut self.brush_art_appearance_left_out, &name, sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT));
+        note_loss(&mut self.brush_art_styles_past_limit, &name, sub.styles_past_limit());
         self.brushes_kept.art.remove(&name);
         let mut colors = BrushArtColors {
             spots: sub.spots,
@@ -1446,8 +1452,10 @@ impl<'a> Reader<'a> {
         rename(&mut self.brush_art, name, &aside);
         rename(&mut self.brush_art_looks, name, &aside);
         rename(&mut self.brush_art_colors, name, &aside);
-        if self.brush_art_appearance_left_out.remove(name) {
-            self.brush_art_appearance_left_out.insert(aside.clone());
+        for lost in [&mut self.brush_art_appearance_left_out, &mut self.brush_art_styles_past_limit] {
+            if lost.remove(name) {
+                lost.insert(aside.clone());
+            }
         }
         for (draft, taken) in self.brush_drafts.iter_mut().zip(&self.brushes_kept.taken) {
             if taken.get() {
@@ -1516,22 +1524,15 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The text attribute notes present in this reader's warnings, and [`Self::styles_note`].
+    /// The text attribute notes present in this reader's warnings.
     pub(super) fn definition_text_notes(&self) -> impl Iterator<Item = &'static str> + '_ {
-        DEFINITION_TEXT_NOTES.into_iter().filter(|note| self.warnings.iter().any(|w| w.as_str() == *note)).chain(self.styles_note())
+        DEFINITION_TEXT_NOTES.into_iter().filter(|note| self.warnings.iter().any(|w| w.as_str() == *note))
     }
 
-    /// The note [`STYLES_PAST_LIMIT`], if objects didn't take their styles for a limit.
-    pub(super) fn styles_note(&self) -> Option<&'static str> {
-        self.warnings.iter().any(|w| w == STYLES_PAST_LIMIT).then_some(STYLES_PAST_LIMIT)
-    }
-
-    /// Commit a kept definition's style budget and note.
-    fn keep_style_budget(&mut self, sub: &Reader<'_>) {
-        self.style_room = sub.style_room;
-        if let Some(note) = sub.styles_note() {
-            self.warn(note);
-        }
+    /// Whether objects this reader read itself, or those of its symbols, didn't take their styles for a
+    /// limit ([`STYLES_PAST_LIMIT`]). The patterns and brush art it defines have their own record.
+    pub(super) fn styles_past_limit(&self) -> bool {
+        self.warnings.iter().any(|w| w == STYLES_PAST_LIMIT)
     }
 
     /// The note [`DEFINITIONS_LEFT_OUT`], if definitions were left out for a limit.
@@ -2619,7 +2620,8 @@ mod tests {
             reader.styles.insert("Red".into(), style.clone());
             reader.define_pattern(format!("(P) 0 0 9 9\n0 A\n0 Xw\n0 Ae\n{art}{end}").as_bytes());
             assert_eq!((reader.doc.patterns.len(), reader.style_room.held()), (kept, kept * room), "{end:?}, room {room}");
-            assert_eq!(reader.styles_note(), (room == 0 && kept == 1).then_some(STYLES_PAST_LIMIT), "{end:?}, room {room}");
+            assert_eq!(reader.pattern_styles_past_limit.contains("P"), room == 0 && kept == 1, "{end:?}, room {room}");
+            assert!(!reader.styles_past_limit(), "the pattern may still be replaced: {end:?}, room {room}");
         }
     }
 
@@ -2646,7 +2648,10 @@ mod tests {
             });
             assert_eq!(filled_paths, 1, "brush: {brush}");
             assert_eq!(reader.style_room.held(), 0);
-            assert_eq!(reader.styles_note(), Some(STYLES_PAST_LIMIT), "brush: {brush}");
+            let past_limit = if brush { &reader.brush_art_styles_past_limit } else { &reader.symbol_styles_past_limit };
+            assert!(past_limit.contains("Art"), "brush: {brush}");
+            // No brush uses the art yet.
+            assert_eq!(reader.styles_past_limit(), !brush, "brush: {brush}");
         }
     }
 
@@ -2663,7 +2668,7 @@ mod tests {
         }
         assert!(reader.doc.patterns.is_empty());
         assert_eq!(reader.style_room.held(), 0);
-        assert_eq!(reader.styles_note(), None);
+        assert!(!reader.styles_past_limit() && reader.pattern_styles_past_limit.is_empty());
 
         // The art is read as a definition's is, in a group of its own.
         reader.subreader_depth = 1;
@@ -2673,7 +2678,7 @@ mod tests {
         let [square] = look.children().unwrap().as_slice() else { panic!("expected the drawn square") };
         assert!(square.appearance.fill().is_some_and(|fill| !fill.paint.is_none()));
         assert_eq!(reader.style_room.held(), 0);
-        assert_eq!(reader.styles_note(), Some(STYLES_PAST_LIMIT));
+        assert!(reader.styles_past_limit());
     }
 
     /// The readers of definitions, one inside another too, take what geometry effects make for their

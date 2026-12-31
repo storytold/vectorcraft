@@ -35,6 +35,9 @@ thread_local! {
     static OUTLINE_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The room that a reader made on this thread has for looks kept aside ([`Reader::looks_room`]).
     pub(crate) static LOOKS_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_NODES) };
+    /// The most parts of styles that the objects of a reader made on this thread hold, in place of its own
+    /// limit ([`Reader::style_room`]).
+    pub(crate) static STYLE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// [`ARRAY_SLOTS`] of this thread.
@@ -8103,9 +8106,9 @@ mod tests {
         let [waiting] = reader.dashed_type.as_slice() else { panic!("expected one waiting style") };
         assert_eq!((waiting.slot, waiting.look), (NodeId(10), Some(NodeId(11))));
         assert_eq!(reader.style_room.held(), 1);
-        assert_eq!(reader.styles_note(), None);
+        assert!(!reader.styles_past_limit());
         assert_eq!(fills_with_style(&mut reader, 20, "Two", true), 1);
-        assert_eq!(reader.styles_note(), Some(super::super::types::STYLES_PAST_LIMIT));
+        assert!(reader.styles_past_limit());
     }
 
     /// An image draws no stroke, so an image with a brush in its art style keeps its drawn look.

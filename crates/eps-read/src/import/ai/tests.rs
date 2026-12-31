@@ -17408,6 +17408,133 @@ fn a_pattern_defined_again_notes_only_its_last_tile() {
     }
 }
 
+/// What `read` gives while the objects of a reader have room for `parts` fills, strokes and effects of their styles.
+fn with_style_limit<T>(parts: usize, read: impl FnOnce() -> T) -> T {
+    let was = read::STYLE_LIMIT.replace(Some(parts));
+    let given = read();
+    read::STYLE_LIMIT.set(was);
+    given
+}
+
+/// How many of `notes` say that objects came in without their styles for the limit.
+fn past_style_limit(notes: &[String]) -> usize {
+    notes.iter().filter(|w| *w == read::STYLES_PAST_LIMIT).count()
+}
+
+/// A pattern of a 10-point tile whose art is `art`.
+fn tile_of(name: &str, art: &str) -> String {
+    format!("%AI3_BeginPattern: ({name})\n({name}) 0 0 10 10\n0 A\n0 Xw\n{art}E\n%AI3_EndPattern\n")
+}
+
+/// The style limit is noted for the last definition of a pattern and for the art that a brush uses, not
+/// for a replaced pattern or art without a brush. A graph's design keeps the note of the tile it was made from.
+#[test]
+fn the_style_limit_is_noted_only_for_definitions_that_stay() {
+    let plain = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let styled = styled_square("Blue");
+    let (past, whole) = (tile_of("Tile", &styled), tile_of("Tile", &plain));
+    let section = |art: &str| format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{art}%AI8_EndBrushPattern\n");
+    let spray = plugin_object(SCATTER, "Spray", SPRAY);
+    for (what, defs, notes) in [
+        ("a pattern", past.clone(), 1),
+        ("a replaced pattern", format!("{past}{whole}"), 0),
+        ("a pattern that replaces another", format!("{whole}{past}"), 1),
+        ("brush art without a brush", section(&styled), 0),
+        ("a brush's art", format!("{}{spray}", section(&styled)), 1),
+        ("a brush's art defined again", format!("{}{}{spray}", section(&styled), section(&plain)), 0),
+    ] {
+        let r = with_style_limit(0, || read_ok(&format!("{ART_STYLES}{defs}{}", layer(""))));
+        assert_eq!(past_style_limit(&r.warnings), notes, "{what}: {:?}", r.warnings);
+    }
+
+    let graph = layer7("Graph", &designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n"));
+    let (past, whole) = (tile_of("Bars", &styled), pattern7("Bars", DESIGN_LAYERS));
+    for (setup, after, notes) in [(past.clone(), whole.as_str(), 1), (format!("{past}{whole}"), "", 0)] {
+        let s = with_style_limit(0, || pattern_read7(&format!("{ART_STYLES}{setup}"), &format!("{graph}{after}{}", layer7("Top", ""))));
+        assert_eq!((s.doc.graph_designs.len(), past_style_limit(&s.warnings)), (1, notes), "{:?}", s.warnings);
+    }
+}
+
+/// A palette, brushes, graphic styles and symbols read without the layers note the style limit only for the
+/// patterns, brush art and symbols they bring.
+#[test]
+fn libraries_note_the_style_limit_only_for_what_they_bring() {
+    let tile = tile_of("Tile", &styled_square("Blue"));
+    let pattern = "(Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n";
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let page = [PatternDef::new("Tile", vec![])];
+    let names = &mut Names::default();
+    for (paint, notes) in [(pattern, 1), (RED, 0)] {
+        // The page's pattern of the same name makes the file's take another.
+        let swatch = format!("%AI5_BeginPalette\n0 0 Pb\n{paint}(Tile)\nPc\nPB\n%AI5_EndPalette\n");
+        let data = stream(&format!("{ART_STYLES}{tile}{swatch}"));
+        let read = with_style_limit(0, || super::palette(data.as_bytes(), &page, ColorMode::Rgb, names)).expect("the palette");
+        assert_eq!((read.patterns.len(), past_style_limit(&read.notes)), (notes, notes), "{:?}", read.notes);
+
+        let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{paint}{square}f\n%AI8_EndBrushPattern\n");
+        let unused = format!("%AI8_BeginBrushPattern\n(Unused)\n0 A\n{}%AI8_EndBrushPattern\n", styled_square("Blue"));
+        let data = stream(&format!("{ART_STYLES}{tile}{section}{unused}{}", plugin_object(SCATTER, "Spray", SPRAY)));
+        let read = with_style_limit(0, || super::brushes(data.as_bytes(), &page, ColorMode::Rgb, names)).expect("the brushes");
+        let sprays = read.brushes.iter().filter(|b| b.name == "Spray").count();
+        assert_eq!((sprays, read.patterns.len(), past_style_limit(&read.notes)), (1, notes, notes), "{:?}", read.notes);
+
+        let styles = styles_and_list(&[fill_style("Blue", "0 0 0 0 0 0 1 Xa\n"), fill_style("Painted", paint)], &["Painted"]);
+        let data = stream(&format!("{styles}{tile}"));
+        let read = with_style_limit(0, || super::graphic_styles(data.as_bytes(), false, &page, ColorMode::Rgb, None, true, names));
+        assert_eq!((read.styles.len(), read.patterns.len(), past_style_limit(&read.notes)), (1, notes, notes), "{:?}", read.notes);
+    }
+
+    // Brush art past the limit itself, with no pattern.
+    let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{}%AI8_EndBrushPattern\n", styled_square("Blue"));
+    let data = stream(&format!("{ART_STYLES}{section}{}", plugin_object(SCATTER, "Spray", SPRAY)));
+    let read = with_style_limit(0, || super::brushes(data.as_bytes(), &[], ColorMode::Rgb, names)).expect("the brushes");
+    let sprays = read.brushes.iter().filter(|b| b.name == "Spray").count();
+    assert_eq!((sprays, past_style_limit(&read.notes)), (1, 1), "{:?}", read.notes);
+
+    // The symbol past the limit is a style's arrowhead, or only in the list of symbols.
+    for (wedge, other, notes) in [("0 (Blue) XW\n", "", 1), ("", "0 (Blue) XW\n", 0)] {
+        let styles = styles_and_list(&[fill_style("Blue", "0 0 0 0 0 0 1 Xa\n"), arrow_style("Arrowed", END_WEDGE, 2.0)], &["Arrowed"]);
+        let defs = [symbol("Wedge", &format!("{WEDGE_ART}{wedge}"), 5), symbol("Other", &format!("{RED}{square}f\n{other}"), 5)];
+        let data = stream(&format!("{styles}{}", symbols(&defs.concat())));
+        let read = with_style_limit(0, || super::graphic_styles(data.as_bytes(), false, &[], ColorMode::Rgb, None, true, names));
+        let head = read.styles.iter().filter_map(|s| s.appearance.stroke()?.end_arrow.as_ref()).count();
+        assert_eq!((head, past_style_limit(&read.notes)), (1, notes), "{:?}", read.notes);
+        let read = with_style_limit(0, || super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), names, |_| None)).expect("the symbols");
+        assert_eq!((read.symbols.len(), read.text_notes), (2, vec![read::STYLES_PAST_LIMIT]));
+    }
+
+    // A symbol past the limit is an arrowhead in a tile or a brush's art, which have room for the one part of
+    // their own style. The styles come again after the symbol, so that its head is read before them.
+    // "Blue" is a fill and a shadow here.
+    let blue = ART_STYLES.trim_start_matches("%AI9_BeginArtStyles\n").trim_end_matches("%AI9_EndArtStyles\n").to_string();
+    let styles = styles_and_list(&[blue, arrow_style("Arrowed", END_WEDGE, 2.0), fill_style("Painted", pattern)], &["Painted"]);
+    let line = "2 5 m\n8 5 L\nn\n0 (Arrowed) XW\n";
+    for (wedge, notes) in [("0 (Blue) XW\n", 1), ("", 0)] {
+        let setup = format!("{styles}{}{styles}", symbols(&symbol("Wedge", &format!("{WEDGE_ART}{wedge}"), 5)));
+        let data = stream(&format!("{setup}{}", tile_of("Tile", line)));
+        let read = with_style_limit(1, || super::graphic_styles(data.as_bytes(), false, &[], ColorMode::Rgb, None, true, names));
+        let head = |n: &Node| usize::from(n.appearance.stroke().is_some_and(|s| s.end_arrow.is_some()));
+        let mut heads = 0;
+        read.patterns.iter().flat_map(|p| &p.art).for_each(|n| n.walk(&mut |n| heads += head(n)));
+        assert_eq!((heads, past_style_limit(&read.notes)), (1, notes), "a tile: {:?}", read.notes);
+
+        let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{line}%AI8_EndBrushPattern\n");
+        let data = stream(&format!("{setup}{section}{}", plugin_object(SCATTER, "Spray", SPRAY)));
+        let read = with_style_limit(1, || super::brushes(data.as_bytes(), &[], ColorMode::Rgb, names)).expect("the brushes");
+        let mut heads = 0;
+        read.brushes.iter().flat_map(|b| b.art()).for_each(|n| n.walk(&mut |n| heads += head(n)));
+        assert_eq!((heads, past_style_limit(&read.notes)), (1, notes), "a brush: {:?}", read.notes);
+    }
+
+    // A symbol that holds an instance of a missing one isn't brought.
+    let lost = format!("{}{}", styled_square("Blue"), instance("Missing", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    let defs = [symbol("Lost", &lost, 5), symbol("Kept", &format!("{RED}{square}f\n"), 5)];
+    let data = stream(&format!("{ART_STYLES}{}", symbols(&defs.concat())));
+    let read = with_style_limit(0, || super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), names, |_| None)).expect("the symbol");
+    let kept: Vec<&str> = read.symbols.iter().map(|(s, _)| s.name.as_str()).collect();
+    assert_eq!((kept, read.text_notes), (vec!["Kept"], vec![]));
+}
+
 #[test]
 fn cmyk_documents() {
     let doc = read_ok(&format!("%AI9_ColorModel: 2\n{}", layer(""))).doc;
@@ -31274,6 +31401,23 @@ fn a_version_8_brushed_path_opens_with_its_brush() {
     assert_eq!(a.len(), 1, "{a:#?}");
     assert_eq!(a[0].appearance.fill().and_then(|f| f.paint.color()), Some(Color::rgb(0.0, 1.0, 1.0)), "{a:#?}");
     assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Six D"), "{a:#?}");
+}
+
+/// The fill and the stroke of a version 8 brushed path both count toward the style limit: without room for
+/// both, the path keeps its drawn look.
+#[test]
+fn a_version_8_brushed_path_counts_its_fill_and_stroke() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let record = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let path = version_8_brushed(CALLIGRAPHIC, &look, &record).replace("%_S\n", "%_B\n").replace("%_u\n", "%_u\n%_1 0 0 0 0 1 1 Xa\n");
+    for (parts, brush, notes) in [(1, None, 1), (2, Some("Six D"), 0)] {
+        let r = with_style_limit(parts, || read_ok(&format!("{def}{}", layer(&path))));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{a:#?}") };
+        assert_eq!(object.appearance.stroke().and_then(|s| s.brush.as_deref()), brush, "room for {parts}: {object:#?}");
+        assert_eq!(past_style_limit(&r.warnings), notes, "room for {parts}: {:?}", r.warnings);
+    }
 }
 
 /// A version 8 layer holds a live path and the drawn look of a path with an unreadable record.

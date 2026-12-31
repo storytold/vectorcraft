@@ -324,7 +324,7 @@ pub(super) struct ArtStyle {
     /// What can be read of a style that isn't [`Self::plain`], or whose [`Self::one_paint`] isn't read,
     /// which the Graphic Styles panel takes (`read::ops`' `part_of_art_style`). `None` for the others.
     pub partial: Option<Box<PartialStyle>>,
-    /// Its fills, strokes and effects, as [`art_styles_in`] counts them ([`Self::parts`]).
+    /// Its fills, strokes and effects, as what makes the style counts them ([`Self::parts`]).
     pub counted: usize,
     /// Its effects on the object have a Transform that makes copies ([`transforms_copies`]).
     pub copied: bool,
