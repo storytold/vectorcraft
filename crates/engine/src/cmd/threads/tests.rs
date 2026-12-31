@@ -2427,6 +2427,10 @@ fn marker_positions_use_the_list_level_and_refuse_conflicting_params() {
     s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet", "leftIndent": 18, "firstLineIndent": -18})).unwrap();
     s.execute("text.setFormat", &json!({"ids": [id], "list": "none", "leftIndentPosition": 50})).unwrap();
     assert_eq!(indents(&s), (50.0, -50.0));
+    // Moving both markers by zero keeps the first line at the edge when the list is removed.
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet", "leftIndent": 18, "firstLineIndent": -18})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "none", "leftIndentPosition": 18, "moveFirstLine": true})).unwrap();
+    assert_eq!(indents(&s), (18.0, -18.0));
 }
 
 /// A number or an anti-aliasing method that the text has already leaves a threaded story as it is.

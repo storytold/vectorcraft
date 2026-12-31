@@ -630,7 +630,9 @@ impl MarkerPositions {
             para.left_indent = bound(at - para.list.map_or(0.0, |l| l.level_indent()));
             let left = para.laid_out_left_indent();
             // A paragraph whose markers are there already keeps its first-line indent exactly.
-            if !self.move_first_line && (left, para.first_line_indent) != was {
+            if self.move_first_line {
+                para.first_line_indent = was.1;
+            } else if (left, para.first_line_indent) != was {
                 para.first_line_indent = bound(was.0 + was.1 - left);
             }
         }
