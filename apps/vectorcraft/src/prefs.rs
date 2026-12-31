@@ -163,7 +163,7 @@ fn reset_notice(report: &LoadReport, original: Option<&Path>) -> Option<String> 
 const SOME_READ: &str = "Some saved preferences could not be read, so their defaults are used";
 
 /// The end of that message when [`keep_original`] could not copy the file.
-const NOT_KEPT: &str = "The original file could not be copied, and the next changes replace it";
+const NOT_KEPT: &str = "The original file could not be copied and will be replaced";
 
 /// The most settings a status message names.
 const NAMES_SHOWN: usize = 3;
