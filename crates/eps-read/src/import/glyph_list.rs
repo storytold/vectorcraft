@@ -23,9 +23,10 @@ pub(super) fn char_named(name: &str) -> Option<char> {
     agl::name_to_char(name).filter(|c| is_letter(*c))
 }
 
-/// Is `name` the list's name of a control character (`controlHT`)?
-pub(super) fn names_control(name: &str) -> bool {
-    agl::name_to_char(name).is_some_and(char::is_control)
+/// Is `name` that of a code that shows nothing: `.notdef`, or the list's name of a control character
+/// (`controlHT`)?
+pub(super) fn names_nothing(name: &str) -> bool {
+    [".notdef", ".null", "nonmarkingreturn"].contains(&name) || agl::name_to_char(name).is_some_and(char::is_control)
 }
 
 /// The characters of a glyph name that is made of others, as the list's specification reads it

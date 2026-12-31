@@ -841,7 +841,7 @@ fn glyph_needs_by_font<'a>(texts: &[&'a TextObject], fonts: &[ThreadFont]) -> Ha
     let carried: HashSet<_> = fonts.iter().map(|f| (f.reference.family.as_str(), f.reference.style.as_str())).collect();
     let mut by_font = HashMap::<_, GlyphNeeds>::new();
     for &t in texts {
-        for (st, needs) in GlyphNeeds::by_style(&t.runs, |st| carried.contains(&(st.font_family.as_str(), st.font_style.as_str()))) {
+        for (st, needs) in GlyphNeeds::by_style(t, |st| carried.contains(&(st.font_family.as_str(), st.font_style.as_str()))) {
             by_font.entry((st.font_family.as_str(), st.font_style.as_str())).or_default().extend(needs);
         }
     }
@@ -855,7 +855,7 @@ fn file_font_covers(font: &FileFont, face: &FontFace, t: &TextObject) -> bool {
         return false;
     }
     let mut needs = GlyphNeeds::default();
-    for (_, more) in GlyphNeeds::by_style(&t.runs, set_in) {
+    for (_, more) in GlyphNeeds::by_style(t, set_in) {
         needs.extend(more);
     }
     needs.drawn_by(face, &font.family, &font.style, &[t])
