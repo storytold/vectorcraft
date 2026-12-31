@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::{
     Appearance, AreaFit, CharStyle, Document, GraphDesign, GraphicStyle, InlineArt, Node, NodeId, NodeKind, OpacityMask, PatternDef, Symbol,
-    TextKind, TextObject, TextRun, TextWrap, WrapShape,
+    TextKind, TextObject, TextRun, TextStyleDef, TextWrap, WrapShape,
 };
 
 use crate::cmd::typecmd::MEASURED;
@@ -1200,6 +1200,213 @@ fn a_tile_with_a_graph_is_reused_when_its_design_is_the_same_here() {
     }
 }
 
+/// Give the design "Bar" of the active document other art, which its graphs are drawn with again: a rectangle at
+/// the back that takes the size of a column, and an ellipse 40 times as wide.
+fn make_a_wide_bar_design(s: &mut Session) {
+    run(s, "graph.design", json!({"delete": "Bar"}));
+    let r = run(s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 10, "height": 10}))["id"].clone();
+    let e = run(s, "shape.ellipse", json!({"x": -95, "y": 100, "width": 400, "height": 10}))["id"].clone();
+    run(s, "select.set", json!({"ids": [r, e]}));
+    // The document's fill can be the tile, and a design painted with the tile that draws it is refused.
+    run(s, "paint.setFill", json!({"color": "#000000"}));
+    run(s, "graph.design", json!({"new": "Bar"}));
+}
+
+/// Put `art` into the first pattern of `d` with Size Tile to Art on, the tile `margin` larger on each side than fits it.
+fn size_first_tile_to(d: &mut Document, art: Arc<Node>, margin: f64) {
+    let mut def = d.patterns[0].clone();
+    def.art = vec![art];
+    def.size_tile_to_art = true;
+    def.fit_tile_to_art(d);
+    def.tile = def.tile.inflate(margin, margin);
+    d.patterns[0] = def;
+}
+
+/// A tile that shows a symbol with a graph in it is found again after the document made the graph's design anew,
+/// which drew the symbol again and fitted the tile to it.
+#[test]
+fn a_tile_fitted_to_a_symbol_with_a_redrawn_graph_is_reused() {
+    let mut source = chart_tile_document();
+    source.symbols.push(Symbol { name: "Chart".into(), art: source.patterns[0].art[0].clone(), dynamic: false });
+    let instance = Node::new(NodeId(9500), NodeKind::SymbolInstance { symbol: "Chart".into(), xf: Affine::IDENTITY });
+    size_first_tile_to(&mut source, Arc::new(instance), 0.0);
+    for route in ["paste", "library"] {
+        let mut s = session();
+        bring_chart_tile(&mut s, &source, route);
+        make_a_wide_bar_design(&mut s);
+        let own = doc(&s).patterns[0].clone();
+        assert!(own.tile.width() > source.patterns[0].tile.width() * 2.0, "{route}: {:?}", own.tile);
+        bring_chart_tile(&mut s, &source, route);
+        assert_eq!(doc(&s).patterns, [own], "{route}");
+        assert_eq!(doc(&s).symbols.len(), 1, "{route}");
+    }
+}
+
+/// Type can have another size in the fonts another document was measured in, so a tile of the same type that fits it
+/// here is used for one with another rectangle. The same path with another rectangle, drawn by the tile or by a symbol
+/// it shows, is another tile.
+#[test]
+fn a_fitted_tile_of_type_is_reused_for_one_with_another_rectangle() {
+    let square = Node::path(NodeId(2000), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let symbol = Symbol { name: "Square".into(), art: Arc::new(square.clone()), dynamic: false };
+    let instance = Node::new(NodeId(2001), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    for (art, tiles) in [(node(2000, type_object(NARROW)), 1), (Arc::new(square), 2), (Arc::new(instance), 2)] {
+        let mut source = chart_tile_document();
+        source.symbols.push(symbol.clone());
+        size_first_tile_to(&mut source, art, 0.0);
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.symbols.push(symbol.clone());
+        d.patterns = source.patterns.clone();
+        lay_out_again(&mut s);
+        let art = source.patterns[0].art[0].clone();
+        size_first_tile_to(&mut source, art, 5.0);
+        let known = cmd::patternlib::existing_pattern(doc(&s), &source, "Chart tile");
+        assert_eq!(known.is_some(), tiles == 1, "as a library pattern, {tiles}");
+        assert_eq!(cmd::patternlib::has_candidate(doc(&s), &source, "Chart tile"), tiles == 1, "{tiles}");
+        bring_chart_tile(&mut s, &source, "paste");
+        assert_eq!(doc(&s).patterns.len(), tiles);
+        assert_eq!(doc(&s).symbols.len(), 1);
+    }
+}
+
+/// A paste paints with the tile of the copied rectangle before one of the same type that the document fitted to it.
+#[test]
+fn a_tile_with_the_copied_rectangle_is_reused_before_a_fitted_one() {
+    let mut source = chart_tile_document();
+    size_first_tile_to(&mut source, node(2000, type_object(NARROW)), 0.0);
+    let fitted = source.patterns[0].clone();
+    size_first_tile_to(&mut source, fitted.art[0].clone(), 5.0);
+    let copied = PatternDef { name: "Chart tile 2".into(), ..source.patterns[0].clone() };
+    let mut s = session();
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).patterns = vec![fitted, copied];
+    lay_out_again(&mut s);
+    let known = cmd::patternlib::existing_pattern(doc(&s), &source, "Chart tile");
+    assert_eq!(known.as_deref(), Some("Chart tile 2"), "as a library pattern");
+    bring_chart_tile(&mut s, &source, "paste");
+    assert_eq!(doc(&s).patterns.len(), 2);
+    assert_eq!(patterns_painted(&s), ["Chart tile 2"]);
+}
+
+/// The patterns that the objects in the layers are painted with.
+fn patterns_painted(s: &Session) -> Vec<String> {
+    let mut painted = vec![];
+    doc(s).walk(|n| {
+        painted.extend(n.appearance.items.iter().filter_map(|it| match it.paint() {
+            Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+            _ => None,
+        }));
+    });
+    painted
+}
+
+/// The same for a tile of type set in a character style that paints with the tile's own pattern. A document can hold
+/// that loop, and none of symbols and patterns that draw each other.
+#[test]
+fn a_loop_with_the_copied_rectangle_is_reused_before_a_fitted_one() {
+    let accent = |name: &str, pattern: &str| {
+        let fill = serde_json::to_value(vectorcraft_doc::pattern::pattern_paint(pattern)).unwrap();
+        TextStyleDef::new(name, serde_json::Map::from_iter([("fill".to_string(), fill)]))
+    };
+    let set_in = |style: &str| {
+        let mut t = type_object(NARROW);
+        t.runs[0].style.style_name = Some(style.into());
+        node(2001, t)
+    };
+    let mut source = chart_tile_document();
+    source.char_styles = vec![accent("Accent", "Chart tile")].into();
+    size_first_tile_to(&mut source, set_in("Accent"), 0.0);
+    let fitted = source.patterns[0].clone();
+    size_first_tile_to(&mut source, set_in("Accent"), 5.0);
+    let copied = PatternDef { name: "Chart tile 2".into(), art: vec![set_in("Accent 2")], ..source.patterns[0].clone() };
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.patterns = vec![fitted, copied];
+    d.char_styles = vec![accent("Accent", "Chart tile"), accent("Accent 2", "Chart tile 2")].into();
+    lay_out_again(&mut s);
+    let styles = doc(&s).char_styles.clone();
+    bring_chart_tile(&mut s, &source, "paste");
+    assert_eq!(doc(&s).patterns.len(), 2);
+    assert_eq!(doc(&s).char_styles, styles);
+    assert_eq!(patterns_painted(&s), ["Chart tile 2"]);
+}
+
+/// Measuring type again fits the tiles that fitted it, in a tile's own art and in a symbol the tile shows. A tile
+/// that had another rectangle, as one of a file made with other fonts can, keeps it.
+#[test]
+fn measuring_type_again_fits_the_tiles_that_fitted_it() {
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.symbols.push(Symbol { name: "Label".into(), art: node(2100, type_object(NARROW)), dynamic: false });
+    let instance = Node::new(NodeId(2200), NodeKind::SymbolInstance { symbol: "Label".into(), xf: Affine::IDENTITY });
+    for (name, art) in [("Type", node(2000, type_object(NARROW))), ("Symbol", Arc::new(instance))] {
+        let mut def = PatternDef::new(name, vec![art]);
+        def.size_tile_to_art = true;
+        def.fit_tile_to_art(d);
+        let other = PatternDef { name: format!("{name}, other"), tile: def.tile.inflate(5.0, 5.0), ..def.clone() };
+        d.patterns.extend([def, other]);
+    }
+    let before: Vec<Rect> = d.patterns.iter().map(|p| p.tile).collect();
+    lay_out_again(&mut s);
+    let d = doc(&s);
+    let now: Vec<Rect> = d.patterns.iter().map(|p| p.tile).collect();
+    let fitted: Vec<Rect> = d
+        .patterns
+        .iter()
+        .map(|p| {
+            let mut p = p.clone();
+            p.fit_tile_to_art(d);
+            p.tile
+        })
+        .collect();
+    assert!(fitted[0].width() < before[0].width() * 0.8, "the estimate {:?} is wider than the type {:?}", before[0], fitted[0]);
+    assert!(fitted[2].width() < before[2].width() * 0.8, "the estimate {:?} is wider than the type {:?}", before[2], fitted[2]);
+    assert_eq!(now, [fitted[0], before[1], fitted[2], before[3]]);
+}
+
+/// The pattern that canceling pattern editing brings back fits a symbol whose type was measured again during the
+/// editing, also when Size Tile to Art was turned off there and no other pattern has it on.
+#[test]
+fn canceling_pattern_editing_brings_back_a_tile_that_fits_type_measured_again() {
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.symbols.push(Symbol { name: "Label".into(), art: node(2100, type_object(NARROW)), dynamic: false });
+    let instance = Node::new(NodeId(2200), NodeKind::SymbolInstance { symbol: "Label".into(), xf: Affine::IDENTITY });
+    let mut def = PatternDef::new("Labels", vec![Arc::new(instance)]);
+    def.size_tile_to_art = true;
+    def.fit_tile_to_art(d);
+    let before = def.tile;
+    d.patterns.push(def);
+    run(&mut s, "object.pattern.edit", json!({"name": "Labels"}));
+    run(&mut s, "pattern.options", json!({"name": "Labels", "sizeTileToArt": false}));
+    lay_out_again(&mut s);
+    run(&mut s, "object.pattern.cancel", json!({}));
+    let now = doc(&s).pattern("Labels").unwrap();
+    let mut fitted = now.clone();
+    fitted.fit_tile_to_art(doc(&s));
+    assert!(now.size_tile_to_art);
+    assert!(now.tile.width() < before.width() * 0.8, "the estimate {before:?} is wider than the type {:?}", now.tile);
+    assert_eq!(now.tile, fitted.tile);
+}
+
+/// The copied tile follows its type too when that is measured in fonts that changed since it was copied.
+#[test]
+fn a_copied_tile_fits_its_type_once_that_is_measured_again() {
+    let mut source = chart_tile_document();
+    let mut wide = type_object(NARROW);
+    wide.cached_bounds = Some(Rect::new(0.0, -20.0, 900.0, 10.0));
+    size_first_tile_to(&mut source, node(2000, wide), 0.0);
+    let mut s = session();
+    s.clipboard = Clipboard::from_document(&source);
+    s.clipboard.type_measured.set(u64::MAX);
+    s.poll_fonts();
+    let now = &s.clipboard.patterns[0];
+    assert!(now.tile.width() < 450.0, "{:?}", now.tile);
+    let mut fitted = now.clone();
+    fitted.fit_tile_to_art(&source);
+    assert_eq!(now.tile, fitted.tile);
+}
+
 /// A tile sized to its art that came in before is found again after the document made its design anew, which
 /// drew the tile's graph again and fitted the tile to it.
 #[test]
@@ -1212,14 +1419,7 @@ fn a_tile_fitted_to_its_redrawn_graph_is_reused() {
     for route in ["paste", "library"] {
         let mut s = session();
         bring_chart_tile(&mut s, &source, route);
-        run(&mut s, "graph.design", json!({"delete": "Bar"}));
-        // The rectangle at the back takes the size of a column, and the ellipse is 40 times as wide.
-        let r = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 10, "height": 10}))["id"].clone();
-        let e = run(&mut s, "shape.ellipse", json!({"x": -95, "y": 100, "width": 400, "height": 10}))["id"].clone();
-        run(&mut s, "select.set", json!({"ids": [r, e]}));
-        // The document's fill is the tile now, and a design painted with the tile that draws it is refused.
-        run(&mut s, "paint.setFill", json!({"color": "#000000"}));
-        run(&mut s, "graph.design", json!({"new": "Bar"}));
+        make_a_wide_bar_design(&mut s);
         let own = doc(&s).patterns[0].clone();
         assert!(own.tile.width() > source.patterns[0].tile.width() * 2.0, "{route}: {:?}", own.tile);
         bring_chart_tile(&mut s, &source, route);

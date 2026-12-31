@@ -1142,7 +1142,8 @@ impl Renderer {
         std::mem::discriminant(&f.doc.color_mode).hash(&mut h);
         (doc.cms, f.opts.precise, f.opts.image_mips, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits())
             .hash(&mut h);
-        self.widens(f).hash(&mut h);
+        // The least width of a stroke follows the supersampling factor there.
+        self.shows_thin(f).then_some(self.hairline.to_bits()).hash(&mut h);
         (draws_in_bands(f.opts), self.rasterize_band.is_some(), self.rasterize_band_fixed_grid, f.opts.coverage_opacity, f.opts.coverage_bands)
             .hash(&mut h);
         // The tiles of a picture draw effects at a scale of their own ([`tile_scale`]). The size of
@@ -2010,11 +2011,14 @@ impl Renderer {
         true
     }
 
-    /// The outline that an effect cuts art in `frame` to, from the art's own outline `g` filled by `rule`: the
-    /// one the frame draws. An image that Rasterize made on pixels of its own (`own_pixels`) shows its thin
-    /// shapes no thicker, so it is cut to their own edges.
+    /// The outline that an effect cuts art in `frame` to, from the art's own outline `g` filled by `rule`: with
+    /// the edges of its thin shapes moved out by half a pixel ([`crate::thin::covering`]). An
+    /// image that Rasterize made on pixels of its own (`own_pixels`) is cut to their own edges.
     fn cut_outline<'p>(&self, frame: &Frame, own_pixels: bool, (g, rule): (&'p BezPath, FillRule)) -> (Cow<'p, BezPath>, FillRule) {
-        if own_pixels { (Cow::Borrowed(g), rule) } else { self.shown_under(frame.view, frame, Cow::Borrowed(g), Outline::Fill(rule)) }
+        if own_pixels || !self.shows_thin(frame) {
+            return (Cow::Borrowed(g), rule);
+        }
+        crate::thin::covering(frame.view, Cow::Borrowed(g), Outline::Fill(rule))
     }
 
     /// The silhouette of `g` filled by `rule` as `frame` draws it, on a grid the size of `pm`.
@@ -2392,7 +2396,7 @@ impl Renderer {
                     if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
                         && g.contour().is_some()
                     {
-                        r.draw_contour(ctx, f, g, ig, rule, (true, made));
+                        r.draw_contour(ctx, f, g, ig, rule, (true, made, false));
                     } else if paint::set_paint(ctx, &fl.paint, ib, f, r) {
                         r.count_painted(ctx, f.view, ig, made);
                         r.fill_effect_path(ctx, f, ig, rule);

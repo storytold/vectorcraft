@@ -159,6 +159,7 @@ pub(crate) mod textwrap;
 pub use textwrap::{KEPT_SHAPES, NOT_WRAPPED_AGAIN};
 mod textwrap_results;
 pub(crate) mod threads;
+pub(crate) mod tile_fit;
 pub mod toast;
 pub mod type_selection;
 pub(crate) mod typecmd;

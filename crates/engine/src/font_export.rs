@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Range, RangeInclusive};
 use vectorcraft_doc::{ARTBOARD_GAP, Appearance, ArtboardSide, Document, Node, NodeKind, SymbolBoxes, TextObject};
+use vectorcraft_text::embed::Embedding;
 use write_fonts::tables::glyf::SimpleGlyph;
 
 pub const KEY: &str = "vectorcraftFontDesign";
@@ -330,14 +331,70 @@ pub fn glyph_coverage(mapped: &[(char, usize)], sample: &str) -> Coverage {
 }
 
 /// Built-in character sets for glyph coverage, by name, as inclusive first and last code points.
-pub const CHARACTER_SETS: [(&str, &[(char, char)]); 6] = [
+pub const CHARACTER_SETS: [(&str, &[(char, char)]); 10] = [
     ("Basic Latin", &[('A', 'Z'), ('a', 'z')]),
     ("Western European", &[('\u{C0}', '\u{D6}'), ('\u{D8}', '\u{F6}'), ('\u{F8}', '\u{FF}')]),
     ("Central European", &[('\u{100}', '\u{17F}')]),
     ("Greek", &[('\u{386}', '\u{386}'), ('\u{388}', '\u{38A}'), ('\u{38C}', '\u{38C}'), ('\u{38E}', '\u{3A1}'), ('\u{3A3}', '\u{3CE}')]),
     ("Cyrillic", &[('\u{400}', '\u{45F}')]),
     ("Digits", &[('0', '9')]),
+    // Œ, Ÿ, the Romanian letters with a comma below, and the capital ẞ.
+    ("Latin Additions", &[('\u{152}', '\u{153}'), ('\u{178}', '\u{178}'), ('\u{218}', '\u{21B}'), ('\u{1E9E}', '\u{1E9E}')]),
+    // The letters that Ukrainian, Kazakh, Kyrgyz, Mongolian, Tajik and Tatar use beside those of the Cyrillic set.
+    (
+        "Cyrillic Additions",
+        &[
+            ('\u{490}', '\u{493}'),
+            ('\u{496}', '\u{497}'),
+            ('\u{49A}', '\u{49B}'),
+            ('\u{4A2}', '\u{4A3}'),
+            ('\u{4AE}', '\u{4B3}'),
+            ('\u{4B6}', '\u{4B7}'),
+            ('\u{4BA}', '\u{4BB}'),
+            ('\u{4D8}', '\u{4D9}'),
+            ('\u{4E2}', '\u{4E3}'),
+            ('\u{4E8}', '\u{4E9}'),
+            ('\u{4EE}', '\u{4EF}'),
+        ],
+    ),
+    (
+        "Punctuation",
+        &[
+            ('!', '#'),
+            ('%', '*'),
+            (',', '/'),
+            (':', ';'),
+            ('?', '@'),
+            ('[', ']'),
+            ('_', '_'),
+            ('{', '{'),
+            ('}', '}'),
+            ('\u{A1}', '\u{A1}'),
+            ('\u{A7}', '\u{A7}'),
+            ('\u{AB}', '\u{AB}'),
+            ('\u{B6}', '\u{B7}'),
+            ('\u{BB}', '\u{BB}'),
+            ('\u{BF}', '\u{BF}'),
+            ('\u{2010}', '\u{2010}'),
+            ('\u{2013}', '\u{2014}'),
+            ('\u{2018}', '\u{201A}'),
+            ('\u{201C}', '\u{201E}'),
+            ('\u{2020}', '\u{2022}'),
+            ('\u{2026}', '\u{2026}'),
+            ('\u{2030}', '\u{2030}'),
+            ('\u{2039}', '\u{203A}'),
+        ],
+    ),
+    // The dollar, cent, pound, currency and yen signs, the won, shekel, dong and euro, and the hryvnia, tenge, rupee, lira,
+    // manat, ruble and lari.
+    (
+        "Currency",
+        &[('$', '$'), ('\u{A2}', '\u{A5}'), ('\u{20A9}', '\u{20AC}'), ('\u{20B4}', '\u{20B4}'), ('\u{20B8}', '\u{20BA}'), ('\u{20BC}', '\u{20BE}')],
+    ),
 ];
+/// How many of [`CHARACTER_SETS`] have a name that a custom set cannot have. Documents could have custom sets with the
+/// names of the others before those were built in, and a custom set stands in front of a built-in one with its name.
+const RESERVED_CHARACTER_SETS: usize = 6;
 pub const MAX_CUSTOM_CHARACTER_SETS: usize = 32;
 const MAX_CHARACTER_SET_NAME: usize = 64;
 const MAX_CHARACTER_SET_LENGTH: usize = 4096;
@@ -358,7 +415,7 @@ pub fn validate_character_set(name: &str, characters: &str) -> Result<(), String
     if name.trim() != name || !(1..=MAX_CHARACTER_SET_NAME).contains(&count) {
         return Err("Name each character set with 1 to 64 characters and no leading or trailing spaces.".into());
     }
-    if CHARACTER_SETS.iter().any(|(builtin, _)| builtin.eq_ignore_ascii_case(name)) {
+    if CHARACTER_SETS.iter().take(RESERVED_CHARACTER_SETS).any(|(builtin, _)| builtin.eq_ignore_ascii_case(name)) {
         return Err(format!("A built-in character set already uses this name.\n{name}"));
     }
     if !(1..=MAX_CHARACTER_SET_LENGTH).contains(&characters.chars().count()) {
@@ -388,8 +445,9 @@ fn requested_characters(doc: &Document, p: &Value, cmd: &'static str) -> crate::
         (Some(characters), None) => characters.as_str().map(str::to_owned).ok_or_else(|| bad(cmd, "Enter characters to check.")),
         (None, Some(set)) => {
             let name = set.as_str().ok_or_else(|| bad(cmd, "The character set must be a name."))?;
-            builtin_character_set(name)
-                .or_else(|| saved_character_sets(doc).remove(name))
+            saved_character_sets(doc)
+                .remove(name)
+                .or_else(|| builtin_character_set(name))
                 .ok_or_else(|| bad(cmd, format!("Unknown character set: {name}")))
         }
         (Some(_), Some(_)) => Err(bad(cmd, "Pass characters or characterSet, not both.")),
@@ -1217,20 +1275,23 @@ fn shape_proof(
     shape_runs(face, &shaper, &bidi, 0..text.len(), features, visit).map(|_| ())
 }
 
-/// The kerning of two glyphs in the `GPOS` table of a font that this module compiled. As in a shaper, the first subtable
-/// that has the pair decides, so an individual pair comes before the classes of its glyphs, also when it is zero.
-fn pair_kerning(face: &ttf_parser::Face<'_>, left: ttf_parser::GlyphId, right: ttf_parser::GlyphId) -> i16 {
+/// The kerning of two glyphs, in reading order, in the `GPOS` table of a font that this module compiled. As in a shaper,
+/// the first subtable that has the pair decides, so an individual pair comes before the classes of its glyphs, also when
+/// it is zero. A font with two kerning lookups has the one for text that runs from right to left, `rtl`, last.
+fn pair_kerning(face: &ttf_parser::Face<'_>, first: ttf_parser::GlyphId, second: ttf_parser::GlyphId, rtl: bool) -> i16 {
     use ttf_parser::gpos::{PairAdjustment, PositioningSubtable};
     let lookups = face.tables().gpos.into_iter().flat_map(|gpos| gpos.lookups);
-    let mut subtables = lookups.flat_map(|lookup| lookup.subtables.into_iter::<PositioningSubtable<'_>>());
+    let mut kerning = lookups.filter(|lookup| matches!(lookup.subtables.get(0), Some(PositioningSubtable::Pair(_))));
+    let lookup = if rtl { kerning.last() } else { kerning.next() };
+    let mut subtables = lookup.into_iter().flat_map(|lookup| lookup.subtables.into_iter::<PositioningSubtable<'_>>());
     let adjustment = |subtable: PositioningSubtable<'_>| {
         let PositioningSubtable::Pair(pair) = subtable else { return None };
-        let index = pair.coverage().get(left)?;
-        let (first, _) = match pair {
-            PairAdjustment::Format1 { sets, .. } => sets.get(index)?.get(right)?,
-            PairAdjustment::Format2 { classes, matrix, .. } => matrix.get((classes.0.get(left), classes.1.get(right)))?,
+        let index = pair.coverage().get(first)?;
+        let (change, _) = match pair {
+            PairAdjustment::Format1 { sets, .. } => sets.get(index)?.get(second)?,
+            PairAdjustment::Format2 { classes, matrix, .. } => matrix.get((classes.0.get(first), classes.1.get(second)))?,
         };
-        Some(first.x_advance)
+        Some(change.x_advance)
     };
     subtables.find_map(adjustment).unwrap_or(0)
 }
@@ -1277,7 +1338,12 @@ fn shape_runs<'t>(
             };
             let first_spacing = shaped.glyph_infos().iter().position(|glyph| kerning_glyph(&glyph)).unwrap_or(0);
             let gap_before = match (previous, shaped.glyph_infos().get(first_spacing)) {
-                (Some(left), Some(first)) => pair_kerning(face, left, ttf_parser::GlyphId(first.glyph_id as u16)),
+                (Some(left), Some(right)) => {
+                    let right = ttf_parser::GlyphId(right.glyph_id as u16);
+                    let rtl = levels[range.start].is_rtl();
+                    let (first, second) = if rtl { (right, left) } else { (left, right) };
+                    pair_kerning(face, first, second, rtl)
+                }
                 _ => 0,
             };
             x += i32::from(gap_before);
@@ -1551,8 +1617,9 @@ pub fn proof_sample(bytes: &[u8], sample: &str, letters: &Letters, features: &Fe
 
 /// The files of a web font package: the WOFF2 and WOFF fonts, a CSS file whose `@font-face` rule
 /// lists the WOFF2 file first and the WOFF file as its fallback, and an HTML specimen that sets
-/// each sample line in the font. The specimen repeats the rule with both fonts embedded, so it
-/// opens from a local folder without a web server. The sample takes 1 to 20 lines of up to 80
+/// each sample line in the font. The specimen embeds both whole fonts when permitted, so it opens
+/// from a local folder without a web server. When embedding is forbidden, it uses the same rule
+/// as the CSS file to link to the fonts beside it. The sample takes 1 to 20 lines of up to 80
 /// characters each.
 pub fn web_package_files(letters: &Letters, family: &str, pairs: &str, sample: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
     let lines = web_sample_lines(sample)?;
@@ -1570,11 +1637,14 @@ pub fn web_package_files(letters: &Letters, family: &str, pairs: &str, sample: &
         )
     };
     let css = rule(&format!("url(\"{url}.woff2\") format(\"woff2\"), url(\"{url}.woff\") format(\"woff\")"));
-    let embedded = rule(&format!(
-        "url(\"data:font/woff2;base64,{}\") format(\"woff2\"), url(\"data:font/woff;base64,{}\") format(\"woff\")",
-        vectorcraft_format::base64_encode(&woff2),
-        vectorcraft_format::base64_encode(&woff)
-    ));
+    let embedded = face.embeds.then(|| {
+        rule(&format!(
+            "url(\"data:font/woff2;base64,{}\") format(\"woff2\"), url(\"data:font/woff;base64,{}\") format(\"woff\")",
+            vectorcraft_format::base64_encode(&woff2),
+            vectorcraft_format::base64_encode(&woff)
+        ))
+    });
+    let specimen_rule = embedded.as_deref().unwrap_or(&css);
     let title = vectorcraft_svg::xml_escape(&format!("{family} {}", style.label()));
     let mut specimen = String::new();
     for line in lines {
@@ -1583,7 +1653,7 @@ pub fn web_package_files(letters: &Letters, family: &str, pairs: &str, sample: &
     }
     let shown_style = if style.italic() { "italic" } else { "normal" };
     let html = format!(
-        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<style>\n{embedded}.specimen {{ font-family: {name}; font-weight: {}; font-style: {shown_style}; font-size: 48px; line-height: 1.25; }}\n.specimen p {{ margin: 0; white-space: pre-wrap; }}\n</style>\n</head>\n<body>\n<h1>{title}</h1>\n<div class=\"specimen\">\n{specimen}</div>\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<style>\n{specimen_rule}.specimen {{ font-family: {name}; font-weight: {}; font-style: {shown_style}; font-size: 48px; line-height: 1.25; }}\n.specimen p {{ margin: 0; white-space: pre-wrap; }}\n</style>\n</head>\n<body>\n<h1>{title}</h1>\n<div class=\"specimen\">\n{specimen}</div>\n</body>\n</html>\n",
         face.default_weight
     );
     Ok(vec![
@@ -1606,13 +1676,17 @@ struct WebFace {
     stretch: String,
     style: String,
     default_weight: u16,
+    /// Whether a page may hold the whole font.
+    embeds: bool,
 }
 
 impl WebFace {
     fn read(ttf: &[u8], italic: bool) -> Result<Self, String> {
         use skrifa::{MetadataProvider, raw::TableProvider};
         let font = skrifa::FontRef::new(ttf).map_err(|e| e.to_string())?;
-        let default_weight = font.os2().map_err(|e| e.to_string())?.us_weight_class();
+        let os2 = font.os2().map_err(|e| e.to_string())?;
+        let default_weight = os2.us_weight_class();
+        let embeds = Embedding::from_fs_type(os2.fs_type()) != Embedding::Forbidden;
         let axes = font.axes();
         let range = |tag: &[u8; 4]| axes.iter().find(|axis| axis.tag() == skrifa::Tag::new(tag)).map(|axis| (axis.min_value(), axis.max_value()));
         let weight = range(b"wght").map_or_else(|| default_weight.to_string(), |(min, max)| format!("{min:.0} {max:.0}"));
@@ -1623,7 +1697,7 @@ impl WebFace {
             Some((min, max)) => format!("oblique {:.0}deg {:.0}deg", 0. - max, 0. - min),
             None => "normal".to_owned(),
         };
-        Ok(Self { weight, stretch, style, default_weight })
+        Ok(Self { weight, stretch, style, default_weight, embeds })
     }
 }
 
@@ -6872,8 +6946,14 @@ mod tests {
         let mut tables = Vec::new();
         if font.starts_with(b"wOFF") {
             for row in (0..count).map(|index| 44 + 20 * index) {
-                let (offset, length) = (be32(row + 4)? as usize, be32(row + 8)? as usize);
-                tables.push((be32(row)?.to_be_bytes(), font[offset..offset + length].to_vec()));
+                let (offset, packed, length) = (be32(row + 4)? as usize, be32(row + 8)? as usize, be32(row + 12)? as usize);
+                let mut table = font[offset..offset + packed].to_vec();
+                if packed < length {
+                    let mut unpacked = Vec::new();
+                    std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(table.as_slice()), &mut unpacked).map_err(|e| e.to_string())?;
+                    table = unpacked;
+                }
+                tables.push((be32(row)?.to_be_bytes(), table));
             }
         } else {
             assert_eq!(&font[..4], b"wOF2");
@@ -7002,6 +7082,24 @@ mod tests {
         assert!(variable.contains("font-weight: 400 900;\n  font-stretch: 75% 100%;\n  font-style: oblique 0deg 12deg;"), "{variable}");
         // The specimen shows the default instance.
         assert!(variable.contains("font-weight: 400; font-style: normal;"), "{variable}");
+        Ok(())
+    }
+
+    #[test]
+    fn web_font_specimen_respects_embedding_restrictions() -> Result<(), String> {
+        let rect = Rect::new(20., 0., 300., 650.).to_path(0.1);
+        for (fs_type, embeds) in [(0x2, false), (0x200, false), (0, true), (0x4, true), (0x104, true)] {
+            let mut letters = Letters::from([('A', (rect.clone(), 600))]);
+            Features { metadata: FontMetadata { fs_type, ..Default::default() }, ..Default::default() }.apply(&mut letters)?;
+            let files = web_package_files(&letters, "Proof", "", "A")?;
+            let html = std::str::from_utf8(&files[3].1).map_err(|e| e.to_string())?;
+            if embeds {
+                assert!(html.contains("data:font/woff2"), "fsType {fs_type:#x}");
+            } else {
+                assert!(html.contains(r#"url("Proof-Regular.woff2")"#), "fsType {fs_type:#x}");
+                assert!(!html.contains("data:font"), "fsType {fs_type:#x}");
+            }
+        }
         Ok(())
     }
 
@@ -7255,6 +7353,19 @@ mod tests {
             let bytes = export(&letters, "Proof", pairs, "ttf")?;
             let rows = spacing_proof(&bytes, sample, &letters, &Features::default())?;
             assert_eq!(rows[1].origin, second, "{sample} with the pairs {pairs:?}");
+        }
+        Ok(())
+    }
+
+    /// Hebrew and Arabic letters side by side are two runs of text. The first one in reading order stands to the right.
+    #[test]
+    fn spacing_proof_kerns_right_to_left_scripts_in_reading_order() -> Result<(), String> {
+        let block = (Rect::new(20., 0., 320., 600.).to_path(0.1), 500);
+        let letters = Letters::from([('א', block.clone()), ('ب', block)]);
+        for (pairs, second) in [("אب -60", 440), ("بא -60", 500)] {
+            let bytes = export(&letters, "Proof", pairs, "ttf")?;
+            let rows = spacing_proof(&bytes, "אب", &letters, &Features::default())?;
+            assert_eq!(rows[1].origin, second, "with the pair {pairs}");
         }
         Ok(())
     }

@@ -244,7 +244,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Guide to Layer",
             [],
             None,
-            "{index?, indexes?: [index…] (at most 10,000), layer: id} put ruler guide `index` (or guides `indexes`), else the selected guides, on layer `layer` (a layer or sublayer), as dragging their rows onto that layer's row in the Layers panel does; give `index` or `indexes`, not both, and an index given twice counts once → {count}",
+            "{index?, indexes?: [index…] (at most 10,000), layer: id} put ruler guide `index` (or guides `indexes`), else the selected guides, on layer `layer` (a layer or sublayer), as dragging their rows onto that layer's row in the Layers panel does; give `index` or `indexes`, not both, and an index given twice counts once; one undo step, none when every guide is already on the layer → {count}",
             guides_unlocked,
             guide_set_layer
         ),
@@ -952,7 +952,8 @@ pub(crate) fn guide_remove(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "count": gone.len() }))
 }
 
-/// Put ruler guide `index`, else the selected guides, on layer `layer`, in one undo step.
+/// Put ruler guide `index`, guides `indexes`, or the selected guides on layer `layer`.
+/// Record one undo step unless every guide is already on the layer.
 fn guide_set_layer(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "guide.setLayer";
     let d = &s.doc()?.doc;
@@ -978,6 +979,11 @@ fn guide_set_layer(s: &mut Session, p: &Value) -> Result<Value> {
     if moving.is_empty() {
         return Err(bad(C, "no guide selected (or give an index)"));
     }
+    let count = json!({ "count": moving.len() });
+    let d = &s.doc()?.doc;
+    if moving.iter().all(|id| d.parent_of(*id) == Some(layer)) {
+        return Ok(count);
+    }
     s.edit("Move Guide to Layer", |d, _| {
         // Each keeps its id (and so its index), at the top of the layer.
         for id in &moving {
@@ -987,7 +993,7 @@ fn guide_set_layer(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
-    Ok(json!({ "count": moving.len() }))
+    Ok(count)
 }
 
 /// Places a ruler guide by index or moves or copies the selected guides and art.

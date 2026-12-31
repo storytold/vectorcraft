@@ -771,6 +771,23 @@ fn the_fallback_renderer_is_tried_once_and_not_on_windows_or_an_explicit_choice(
     assert!(!graphics_error(&eframe::Error::AppCreation("a bug".into())));
 }
 
+/// Without a graphics driver, Linux starts again on the software renderer. When that fails too, the
+/// app ends with an error that says what the driver needs.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_that_failed_on_linux_is_a_graphics_failure() {
+    let (why, graphics) = failure(&eframe::Error::AppCreation(Box::new(crate::linux_stylus::WindowFailed)));
+    assert!(graphics);
+    assert_eq!(why, crate::linux_stylus::WindowFailed.to_string());
+    assert_eq!(next(Some(why.clone()), graphics, 0, None, vec![], Software::Possible), Next::Restart { skip: vec![], software: true });
+    let Next::Stop(stopped) = next(Some(why), graphics, 0, None, vec![], Software::Tried) else {
+        panic!("a start already on the software renderer starts again")
+    };
+    assert!(stopped.contains(NEEDS), "{stopped}");
+    let bug = eframe::Error::AppCreation("a bug".into());
+    assert_eq!(failure(&bug), (bug.to_string(), false));
+}
+
 fn egui_wgpu_error(message: &str) -> eframe::Error {
     eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::CustomNativeAdapterSelectionError(message.into()))
 }

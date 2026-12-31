@@ -98,20 +98,20 @@ pub use adjust::{
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{
-    ART_LEFT_OUT, ArtAllowance, BLEND_STEPS_LEFT_OUT, BakedCopies, GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, RasterStagingWork, StrokeArt,
-    UndistortedCopies, WrittenArt, WrittenLayers, art_left_out, bake_appearance, bake_art, bake_art_within, bake_container_appearance,
-    bake_copies_again, bake_document, bake_document_leaving_files, bake_document_leaving_files_within, bake_document_placing_symbols,
-    bake_document_placing_symbols_by_layer, bake_document_without_masks, bake_isolated_document, bake_type_appearance, blend_steps_left_out,
-    blends_left_out_since, builds_faces, copied_size, count_effects_left_incomplete, drawn_container_before_raster, drawn_definitions,
-    drawn_patterns, draws_members, draws_without_knockout, evaluating_before_raster, expand_art, expand_carrying_solids, expand_finding_undistorted,
-    expand_leaf, expand_leaf_rows, expand_leaf_solids, expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_kept,
-    group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document,
-    inline_placement_key, inline_symbols, is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends,
-    keeps_spot_blends, leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping, paints_twice, paints_type_in_more_than_one_look,
-    paints_with_a_brush, patterns_left_incomplete, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work,
-    replay_raster_staging_losses, reserved_symbol_names, separate_type_path, settle_document_pieces, settle_object_pieces, settle_object_pieces_in,
-    take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, with_own_inline_symbols, without_slice_clips,
-    written_anchors,
+    ART_LEFT_OUT, ArtAllowance, BLEND_STEPS_LEFT_OUT, BakedCopies, ClipLimit, GROUP_EFFECTS_LEFT_OUT, IncompleteResources, REPEATER_UNDISTORTED,
+    RasterStagingWork, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, art_left_out, bake_appearance, bake_art, bake_art_within,
+    bake_container_appearance, bake_copies_again, bake_document, bake_document_leaving_files, bake_document_leaving_files_within,
+    bake_document_placing_symbols, bake_document_placing_symbols_by_layer, bake_document_without_masks, bake_isolated_document, bake_type_appearance,
+    blend_steps_left_out, blends_left_out_since, builds_faces, copied_size, count_effects_left_incomplete, drawn_container_before_raster,
+    drawn_definitions, drawn_files, drawn_patterns, draws_members, draws_without_knockout, evaluating_before_raster, expand_art,
+    expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_leaf_rows, expand_leaf_solids, expand_with_undistorted_copies, fresh_ids,
+    fresh_ids_with, group_effects_kept, group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces,
+    incomplete_in_isolated_document, inline_placement_key, inline_symbols, is_undistorted_group, keep_knockout_element, keeping_failed_outlines,
+    keeping_spot_blends, keeps_spot_blends, layers_left_incomplete, leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping,
+    paints_twice, paints_type_in_more_than_one_look, paints_with_a_brush, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work,
+    replay_raster_staging_losses, reserved_symbol_names, resources_left_incomplete, separate_type_path, settle_document_pieces, settle_object_pieces,
+    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, with_own_inline_symbols,
+    without_slice_clips, written_anchors,
 };
 pub use bake::{
     ClipRoom, HiddenClips, MeasuredClips, OpenedClip, bake_art_for_export_within, clip_copies, clip_copies_pass_limit, clip_region,
@@ -187,6 +187,7 @@ pub use reshape::PendingRowEffects;
 pub use reshape::builds_solid;
 pub use reshape::clear_clipping_text_paint;
 pub use reshape::inline_graphics_held;
+pub use reshape::painting_plugin_draws;
 pub use reshape::type_path_draws;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, MarkedFrames, MarkedFramesAround, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects,
