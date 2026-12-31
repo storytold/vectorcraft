@@ -74,6 +74,7 @@ pub use layers::{
 #[cfg(test)]
 pub(crate) use layers::{EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, PAGES_APART};
 pub(super) use layers::{layered, on_header_artboard, program_alone};
+pub(super) use page_on_layers::letters;
 #[cfg(test)]
 pub(crate) use page_pictures::PICTURE_PIXELS;
 pub use page_pictures::{is_page_picture, page_picture_key};

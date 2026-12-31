@@ -129,6 +129,191 @@ fn an_illustrator_ai_file_opens_from_its_editing_data() {
     assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art", "Hidden"]);
 }
 
+/// A `.ai` of point type objects, each as its text, size, Horizontal Scale, Vertical Scale and leading,
+/// one under another.
+fn sized_type_ai(s: &mut Session, objects: &[(&str, f64, f64, f64, Value)]) -> Vec<u8> {
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    for (i, (text, size, h_scale, v_scale, leading)) in objects.iter().enumerate() {
+        // Side by side, so that no two of them read as lines of one object.
+        let made = s.execute("text.create", &json!({"text": text, "x": 30 + i % 2 * 250, "y": 70 + i * 85, "size": size})).unwrap();
+        s.execute("text.setFormat", &json!({"ids": [made["id"]], "hScale": h_scale, "vScale": v_scale})).unwrap();
+        s.execute("text.setStyle", &json!({"ids": [made["id"]], "leading": leading})).unwrap();
+    }
+    let saved = s.execute("document.save", &json!({"format": "ai"})).unwrap();
+    vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap()
+}
+
+/// The size, Horizontal Scale and Vertical Scale of the type objects of `doc` by their text, as the
+/// Character panel shows them, rounded to hundredths.
+fn shown_sizes(doc: &Document) -> Vec<(String, [f64; 3])> {
+    let mut out = vec![];
+    doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let style = t.effective_char_style(&t.first_style()).unwrap();
+            out.push((t.plain_text(), [style.size, style.h_scale, style.v_scale].map(|v| (v * 100.0).round() / 100.0)));
+        }
+    });
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    out
+}
+
+/// A page picked from a `.ai` comes in as its PDF art, where 40 pt type at 125% Vertical Scale and 50 pt
+/// type are as high. Each keeps its own size and scales, opened and placed, also where two labels have
+/// the same text. Two sizes that draw the same can't be told apart.
+#[test]
+fn a_picked_ai_page_keeps_the_font_size_and_the_character_scales() {
+    let auto = || json!("auto");
+    let mut s = Session::new();
+    let objects = [
+        ("Actual", 50.0, 100.0, 100.0, auto()),
+        ("Both", 40.0, 125.0, 125.0, auto()),
+        ("Repeated", 40.0, 100.0, 125.0, auto()),
+        ("Repeated", 50.0, 100.0, 100.0, auto()),
+        ("Same", 40.0, 125.0, 125.0, auto()),
+        ("Same", 50.0, 100.0, 100.0, auto()),
+        ("Smaller", 40.0, 90.0, 80.0, auto()),
+        ("Wide", 40.0, 125.0, 100.0, auto()),
+    ];
+    let bytes = sized_type_ai(&mut s, &objects);
+    let sizes = |text: &str, sizes: [f64; 3]| (text.to_string(), sizes);
+    let expected = [
+        sizes("Actual", [50.0, 100.0, 100.0]),
+        sizes("Both", [40.0, 125.0, 125.0]),
+        sizes("Repeated", [40.0, 100.0, 125.0]),
+        sizes("Repeated", [50.0, 100.0, 100.0]),
+        sizes("Same", [50.0, 100.0, 100.0]),
+        sizes("Same", [50.0, 100.0, 100.0]),
+        sizes("Smaller", [40.0, 90.0, 80.0]),
+        sizes("Wide", [40.0, 125.0, 100.0]),
+    ];
+    let r = open(&mut s, "type.ai", &bytes, json!({"pages": "1"})).unwrap();
+    assert_eq!(r["restored"], json!(false), "{r}");
+    assert_eq!(shown_sizes(&s.doc().unwrap().doc), expected);
+
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    s.execute("file.place", &json!({"name": "type.ai", "dataBase64": vectorcraft_format::base64_encode(&bytes), "link": false})).unwrap();
+    assert_eq!(shown_sizes(&s.doc().unwrap().doc), expected);
+
+    // Recovery requires both layers and editing data.
+    for options in [json!({"pages": "1", "editingData": false}), json!({"pages": "1", "layers": false})] {
+        open(&mut s, "type.ai", &bytes, options).unwrap();
+        assert!(shown_sizes(&s.doc().unwrap().doc).contains(&sizes("Both", [50.0, 100.0, 100.0])));
+    }
+}
+
+/// A PDF page with live type and a square, and a separate text document for the type.
+fn ai_page_with_type_sizes() -> (Vec<u8>, Vec<u8>) {
+    let document = "\
+/0 << /1 << /0 [ << /0 << /0 << /0 (Helvetica) >> >> >> ] >> \
+/8 << /0 [ << /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 0 0 ] >> >> >> ] >> >>
+/1 << /1 [ << /0 << /0 (Tall) /6 << /0 [ << /0 << /0 << /0 () /5 0 /6 << /0 0 /1 40.0 /7 1.25 >> >> >> /1 4 >> ] >> >> \
+/1 << /0 [ << /0 0 >> ] >> >> ] /2 << /1 12.0 >> >>";
+    let lines = ascii85(document.as_bytes()).as_bytes().chunks(60).map(|line| format!("%{}", String::from_utf8_lossy(line))).collect::<Vec<_>>();
+    let block = format!("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument", lines.join("\n"));
+    let private = compressed(ai::editing_data(200.0, 100.0, &block).as_bytes());
+    let page = "0 g 10 10 40 40 re f BT /F1 50 Tf 80 Tz 100 30 Td (Tall) Tj ET";
+    let broken = ai::ai(b"%AI12_CompressedData not zlib", page);
+    (ai::ai(&private, page), broken)
+}
+
+#[test]
+fn a_picked_ai_page_opens_with_page_sizes_if_the_editing_copy_cannot_be_decoded() {
+    let (_, broken) = ai_page_with_type_sizes();
+    let pdf = vectorcraft_pdf::open_pdf(&broken, None).unwrap();
+    assert!(vectorcraft_eps::AiLayers::read_data(&pdf).is_some_and(|data| data.is_err()));
+    let mut s = Session::new();
+    let r = open(&mut s, "broken.ai", &broken, json!({"pages": "1"})).unwrap();
+    assert_eq!(r["restored"], json!(false), "{r}");
+    assert_eq!(shown_sizes(&s.doc().unwrap().doc), [("Tall".to_string(), [50.0, 80.0, 100.0])]);
+}
+
+#[test]
+fn clipboard_pdf_fallback_recovers_type_sizes_only_with_editing_data() {
+    let (bytes, _) = ai_page_with_type_sizes();
+    let mut s = Session::new();
+    for (editing, expected) in [(true, [40.0, 100.0, 125.0]), (false, [50.0, 80.0, 100.0])] {
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let p = json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "page": 1, "editingData": editing});
+        let r = s.execute("clipboard.importPdf", &p).unwrap();
+        assert_eq!(r["count"], json!(2), "{r}");
+        s.execute("edit.paste", &json!({})).unwrap();
+        assert_eq!(shown_sizes(&s.doc().unwrap().doc), [("Tall".to_string(), expected)], "editingData: {editing}");
+    }
+}
+
+#[test]
+fn embedding_a_linked_ai_page_recovers_the_sizes_of_an_embedded_placement() {
+    let dir = vectorcraft_testkit::TempDir::new("embed-ai-type-size");
+    let path = dir.join("type.ai");
+    let mut s = Session::new();
+    let bytes = sized_type_ai(&mut s, &[("Tall", 40.0, 100.0, 125.0, json!("auto"))]);
+    std::fs::write(&path, &bytes).unwrap();
+
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    s.execute("file.place", &json!({"path": path, "page": 1, "link": false})).unwrap();
+    let expected = shown_sizes(&s.doc().unwrap().doc);
+    assert_eq!(expected, [("Tall".to_string(), [40.0, 100.0, 125.0])]);
+
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    let placed = s.execute("file.place", &json!({"path": path, "page": 1, "link": true})).unwrap();
+    assert_eq!(placed["linked"], json!(true), "{placed}");
+    let embedded = s.execute("links.embed", &json!({"ids": placed["ids"]})).unwrap();
+    assert_eq!(embedded["embedded"], placed["ids"], "{embedded}");
+    assert_eq!(shown_sizes(&s.doc().unwrap().doc), expected);
+}
+
+#[test]
+fn saving_a_linked_ai_page_as_an_editable_group_recovers_its_type_sizes() {
+    let dir = vectorcraft_testkit::TempDir::new("older-ai-type-size");
+    let source = dir.join("type.ai");
+    let older = dir.join("older.vectorcraft");
+    let mut s = Session::new();
+    let bytes = sized_type_ai(&mut s, &[("Tall", 40.0, 100.0, 125.0, json!("auto"))]);
+    std::fs::write(&source, &bytes).unwrap();
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    let placed = s.execute("file.place", &json!({"path": source, "page": 1, "link": true})).unwrap();
+    assert_eq!(placed["linked"], json!(true), "{placed}");
+    s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
+    s.execute("document.open", &json!({"path": older})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+    assert!(!doc.has_placed());
+    assert!(matches!(doc.node(id).unwrap().kind, NodeKind::Group { .. }));
+    assert_eq!(shown_sizes(doc), [("Tall".to_string(), [40.0, 100.0, 125.0])]);
+}
+
+/// The lines of type at 125% Vertical Scale are where the whole file has them when one page of it is
+/// opened, with Auto leading and with a fixed one that is the Auto leading of the drawn size.
+#[test]
+fn a_picked_ai_page_keeps_its_lines_apart_as_the_whole_file_has_them() {
+    let baselines = |doc: &Document| {
+        let mut out: Vec<f64> = vec![];
+        doc.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+                out.extend(laid.lines.iter().map(|l| (t.xf * kurbo::Point::new(l.x0, l.baseline)).y));
+            }
+        });
+        out.sort_by(f64::total_cmp);
+        out
+    };
+    for leading in [json!("auto"), json!(60)] {
+        let mut s = Session::new();
+        let bytes = sized_type_ai(&mut s, &[("One\nTwo\nThree", 40.0, 100.0, 125.0, leading.clone())]);
+        open(&mut s, "lines.ai", &bytes, json!({"pages": "1"})).unwrap();
+        let page = Document::clone(&s.doc().unwrap().doc);
+        let whole = load_with("lines.ai", &bytes, &LoadOptions { native: false, ..Default::default() }).unwrap().doc;
+        for doc in [&page, &whole] {
+            let sizes = shown_sizes(doc);
+            assert!(!sizes.is_empty());
+            assert!(sizes.iter().all(|(_, sizes)| *sizes == [40.0, 100.0, 125.0]), "{leading}: {sizes:?}");
+        }
+        let (page, whole) = (baselines(&page), baselines(&whole));
+        assert_eq!((page.len(), whole.len()), (3, 3), "{leading}");
+        assert!(page.iter().zip(&whole).all(|(a, b)| (a - b).abs() < 0.05), "{leading}: {page:?}, not {whole:?}");
+    }
+}
+
 #[test]
 fn an_ai_file_opened_from_its_layers_keeps_the_cmyk_profile_of_its_pdf_part() {
     // Opening it registers a profile, which changes the generation other tests read.
