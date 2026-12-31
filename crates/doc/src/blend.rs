@@ -2825,8 +2825,8 @@ fn common_stations(a: &SubPath, b: &SubPath) -> Option<Vec<f64>> {
 }
 
 /// The most stations [`common_stations`] can find for `p` and `q` over the ways preparation may turn
-/// them: turning a contour mirrors its anchor fractions. `None` when neither turning aligns them (or
-/// either has no length).
+/// them: turning a contour mirrors its anchor fractions. `None` when no turning of the two keys
+/// aligns them (or either has no length).
 fn open_station_union(p: &SubPath, q: &SubPath) -> Option<usize> {
     let (fp, fq) = (anchor_fractions(p)?, anchor_fractions(q)?);
     let turned = |f: &[f64], turn: bool| {
@@ -2864,11 +2864,13 @@ const REFINE_ROUNDS: usize = 5;
 const REFINE_GROWTH: usize = 32;
 
 /// The most anchors a step between two open contours can hold. Equal counts never align, so the
-/// step keeps that count. A curved pair with no corner takes the arc-length Hermite and holds the
-/// refined station union ([`REFINE_GROWTH`] rounds, always within the contour budget); a pair that
-/// takes the plain control-point blend — a true corner, or straight segments — holds the station
-/// union. Any other pair grows to the larger count. [`most_step_anchors`] and [`PairGrowth`] share
-/// it, so the clipboard budget and the sharing estimate agree.
+/// step keeps that count. A curved pair with no corner holds the refined station union
+/// ([`REFINE_GROWTH`] rounds, always within the contour budget); this also covers a pair that is one
+/// curve split at another anchor count, which takes the plain blend only as drawn and may refine
+/// after a turn. A pair that takes the plain control-point blend for good — a true corner, or
+/// straight segments — holds the station union. Any other pair grows to the larger count.
+/// [`most_step_anchors`] and [`PairGrowth`] share it, so the clipboard budget and the sharing
+/// estimate agree.
 ///
 /// Preparation may turn a key (a picked start, or the chord check in [`open_key_turns`]) before
 /// pairing, and turning mirrors its anchor fractions. The refined bound does not depend on that;
