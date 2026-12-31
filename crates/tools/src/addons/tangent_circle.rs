@@ -314,9 +314,10 @@ fn anchor_refusal(
 /// anchor points, with its params: [`CIRCLE`] itself without steps, and with them one
 /// `command.batch`, so that one undo step has the anchors and the circle, and none of them is made
 /// when a step fails. A path outside `selection` becomes the selection when it gets an anchor; the
-/// batch puts `selection`'s objects back before drawing the circle. The circle goes on the current
-/// layer in Draw Normal, or right behind the backmost selected object in its container in Draw Behind
-/// with a selection. The `restoredSelection` step preserves the current layer and the highlighted
+/// batch puts `selection`'s objects back before drawing the circle. In Draw Normal the circle goes
+/// where new art goes (the isolated container, else the current layer). In Draw Behind with a
+/// selection it goes right behind the backmost selected object in its container.
+/// The `restoredSelection` step preserves the current layer and the highlighted
 /// rows of the Layers panel. Its `restoredNewArt` keeps selected new art on locked artboards editable.
 fn draw_command(circle: Value, steps: Vec<Value>, selection: &Selection) -> (&'static str, Value) {
     if steps.is_empty() {
@@ -492,16 +493,16 @@ impl RadiusCircle {
     }
 
     /// Why [`RadiusCircle::command`] must not run in `doc` when a path that gets an anchor point
-    /// is uneditable, outside isolation or a locked guide.
+    /// is uneditable, outside isolation or a guide while `guides_unpickable` is true.
     pub fn refusal(
         &self,
         doc: &Document,
         editable: impl Fn(NodeId) -> bool,
         isolation: Option<NodeId>,
-        guides_locked: bool,
+        guides_unpickable: bool,
         p: &Value,
     ) -> Option<&'static str> {
-        anchor_refusal(doc, &self.anchor_steps(doc, p), editable, isolation, guides_locked)
+        anchor_refusal(doc, &self.anchor_steps(doc, p), editable, isolation, guides_unpickable)
     }
 
     /// The command OK runs for this circle in the [`RADIUS_DIALOG`] opened with parameters `p`, with
@@ -525,9 +526,8 @@ pub fn radius_circle(p: &Value, radius: f64) -> Option<RadiusCircle> {
         return None;
     }
     let tol = tol_of(p)?;
-    if let Some(add_points) = p.get("addPoints") {
-        add_points.as_bool()?;
-    }
+    p.get("addPoints")?.as_bool()?;
+    places_of(p)?;
     if p.get("radius").and_then(Value::as_f64) == Some(radius) {
         let points = p.get("points")?;
         let [a, b, c] = points.as_array()?.as_slice() else { return None };
@@ -1023,6 +1023,8 @@ mod tests {
             ("tol", json!("0.5")),
             ("addPoints", json!("true")),
             ("addPoints", Value::Null),
+            ("places", json!([[1, 0, 0]])),
+            ("places", json!([[1, 0, 0], [2, 0, "0"]])),
             ("first", json!("x")),
             ("points", json!([[0, 0]])),
             ("touches", json!([[0, 0]])),
@@ -1031,14 +1033,16 @@ mod tests {
             q[key] = bad;
             let r = if matches!(key, "points" | "touches") { RADIUS } else { 10.0 };
             assert_eq!(radius_circle(&q, r), None, "{key}");
-            if matches!(key, "tol" | "addPoints") {
+            if matches!(key, "tol" | "addPoints" | "places") {
                 assert_eq!(radius_circle(&q, RADIUS), None, "{key} at the opening radius");
             }
         }
-        let mut missing_tol = p.clone();
-        missing_tol.as_object_mut().unwrap().remove("tol");
-        for r in [RADIUS, 10.0] {
-            assert_eq!(radius_circle(&missing_tol, r), None, "missing tol");
+        for key in ["tol", "addPoints", "places"] {
+            let mut q = p.clone();
+            q.as_object_mut().unwrap().remove(key);
+            for r in [RADIUS, 10.0] {
+                assert_eq!(radius_circle(&q, r), None, "missing {key}");
+            }
         }
         // A drag sets the radius itself: drawn at once, with no dialog.
         t.pointer(&cx, &ev(PointerKind::Down, 300.0, 350.0));
@@ -1696,9 +1700,13 @@ mod tests {
                 let circle = radius_circle(&p, r).unwrap();
                 let params = circle.params.clone();
                 // With another path isolated, the L cannot get an anchor.
-                assert_eq!(circle.refusal(&d, |id| d.is_editable(id), &p), None);
-                let editable = |id| d.is_editable(id) && crate::in_isolation(&d, Some(line), id);
-                assert_eq!(circle.refusal(&d, editable, &p), adds.then_some(PATH_LOCKED), "on {on}, Alt {alt_up}, radius {r}");
+                let editable = d.editable();
+                assert_eq!(circle.refusal(&d, &editable, None, false, &p), None);
+                assert_eq!(
+                    circle.refusal(&d, editable, Some(line), false, &p),
+                    adds.then_some(OUTSIDE_ISOLATION),
+                    "on {on}, Alt {alt_up}, radius {r}"
+                );
                 let (cmd, run) = circle.command(&d, &sel, &p);
                 if !adds {
                     assert_eq!((cmd, run), (CIRCLE, params), "on {on}, Alt {alt_up}, radius {r}");

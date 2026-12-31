@@ -181,17 +181,18 @@ fn target_refusal(app: &VectorcraftApp) -> Option<String> {
 }
 
 /// Why the anchor points of `circle` cannot be added now: a path that gets one is locked, hidden, outside
-/// isolation, or a guide while Lock Guides is on.
+/// isolation, or a guide that cannot be picked in the current view.
 fn anchor_refusal(app: &VectorcraftApp, open: &Open, circle: &RadiusCircle) -> Option<String> {
     let st = app.session.doc().ok()?;
-    // OK replaces this dialog's preview, so its starting selection supplies the artboard
-    // exemptions. Check the locks, visibility and isolation in the document as it is now.
-    let mut locks = st.doc.locked_artboards();
-    if let Some(it) = st.interaction.as_ref().filter(|_| open.preview.owns(app)) {
-        locks = locks.with_new_art(&it.selection);
-    }
+    // Draw Inside can wrap the new art in a clipping group during preview. Measure the original
+    // art with its starting exemptions against the current artboards.
+    let locks = match st.interaction.as_ref().filter(|_| open.preview.owns(app)) {
+        Some(it) => it.doc.locked_artboards_from(&st.doc.artboards).with_new_art(&it.selection),
+        None => st.doc.locked_artboards(),
+    };
     let editable = |id| st.doc.is_editable_with(&locks, id);
-    circle.refusal(&st.doc, editable, st.isolation, app.session.guides_locked(), &open.click).map(str::to_string)
+    let guides_unpickable = !app.session.guides_pickable(app.ui.view.guides_shown());
+    circle.refusal(&st.doc, editable, st.isolation, guides_unpickable, &open.click).map(str::to_string)
 }
 
 /// The words the dialog shows for `why` ([`circle`]'s error), in the interface's language.
@@ -435,6 +436,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_recorded_radius_dialog_draws_behind_and_selects_its_circle() {
+        let mut app = app_with_lines(&[100, 140, 240]);
+        let lines = app.session.doc().unwrap().doc.layers[0].children().unwrap();
+        let (first, second, other) = (lines[0].id, lines[1].id, lines[2].id);
+        app.run("select.set", json!({"ids": [other.0]})).unwrap();
+        app.run("view.drawMode", json!({"mode": "behind"})).unwrap();
+        app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+        app.run("tool.setOption", json!({"tool": tool::ID, "key": "addPoints", "value": true})).unwrap();
+        app.run("actionStudio.setRecording", json!({"paused": false})).unwrap();
+
+        click(&mut app, 150.0, 100.0, false);
+        click(&mut app, 200.0, 140.0, false);
+        let id = dialog_id(&app);
+        set(&app, id, "preview", json!(true));
+        frame(&mut app);
+        assert_eq!(count(&app), 4);
+        assert!(press_ok(&mut app), "{}", app.ui.status);
+        assert_eq!(app.session.doc().unwrap().selection.objects, [other]);
+
+        let list = app.run("actionStudio.list", json!({})).unwrap();
+        let entry =
+            list["actionStudio"]["nodes"].as_array().unwrap().iter().find(|n| n["kind"] == "entry" && n["command"] == "command.batch").unwrap();
+        let id = entry["id"].as_u64().unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(count(&app), 3);
+        assert_eq!(app.session.doc().unwrap().selection.objects, [other]);
+        app.run("actionStudio.play", json!({"id": id})).unwrap();
+
+        let st = app.session.doc().unwrap();
+        for id in [first, second] {
+            assert_eq!(st.doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.len(), 3);
+        }
+        let [circle] = st.selection.objects[..] else { panic!("{:?}", st.selection.objects) };
+        assert!(![first, second, other].contains(&circle));
+        let (circle_parent, circle_index, _) = st.doc.position(circle).unwrap();
+        let (other_parent, other_index, _) = st.doc.position(other).unwrap();
+        assert_eq!((count(&app), circle_parent, circle_index + 1), (4, other_parent, other_index));
+    }
+
+    #[test]
+    fn ok_splits_the_other_path_when_a_locked_contact_is_already_an_anchor() {
+        let mut app = app_with_lines(&[100]);
+        app.run("path.create", json!({"anchors": [{"x": 100, "y": 140}, {"x": 350, "y": 140}]})).unwrap();
+        let touched = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+        app.run("tool.setOption", json!({"tool": tool::ID, "key": "addPoints", "value": true})).unwrap();
+
+        // The tangent points are (300, 100), an existing endpoint, and (300, 140), inside the longer line.
+        click(&mut app, 300.0, 100.0, false);
+        click(&mut app, 299.0, 140.0, false);
+        let id = dialog_id(&app);
+        set(&app, id, "preview", json!(false));
+        frame(&mut app);
+        app.run("object.setProps", json!({"ids": [touched.0], "locked": true})).unwrap();
+        frame(&mut app);
+        assert_eq!(note(&app), None);
+        assert!(press_ok(&mut app), "{}", app.ui.status);
+
+        let children = app.session.doc().unwrap().doc.layers[0].children().unwrap();
+        assert_eq!(children.len(), 3);
+        assert!(children[0].locked);
+        assert_eq!(children[0].path_data().unwrap().subpaths[0].anchors.len(), 2);
+        assert_eq!(children[1].path_data().unwrap().subpaths[0].anchors.len(), 3);
+    }
+
     /// A touched path locked or left out of isolation while the dialog is open gets no anchor point. The dialog
     /// says why, with OK off, until the path can be edited again. These changes only matter when adding anchors.
     #[test]
@@ -472,6 +538,11 @@ mod tests {
             app.run("view.guides.lock", json!({"locked": true})).unwrap();
             check_refusal(&mut app, tool::PATH_LOCKED);
             app.run("view.guides.lock", json!({"locked": false})).unwrap();
+            frame(&mut app);
+            assert_eq!(note(&app), None);
+            app.run("view.guides", json!({})).unwrap();
+            check_refusal(&mut app, tool::PATH_LOCKED);
+            app.run("view.guides", json!({})).unwrap();
             frame(&mut app);
             assert_eq!(note(&app), None);
             app.run("view.guides.release", json!({"ids": [touched.0]})).unwrap();
@@ -521,16 +592,21 @@ mod tests {
 
     #[test]
     fn a_new_path_on_a_locked_artboard_can_be_split_with_or_without_preview() {
-        for preview in [false, true] {
+        for (preview, draw_inside) in [(false, false), (true, false), (true, true)] {
             let mut app = app_with_lines(&[140]);
             app.run("artboard.setProps", json!({"index": 0, "height": 120})).unwrap();
             app.run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
             app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": true})).unwrap();
-            let added = app.run("path.create", json!({"anchors": [{"x": 100, "y": 100}, {"x": 300, "y": 100}]})).unwrap();
+            let path = if draw_inside { "M100 100 H300 V130 H100 Z" } else { "M100 100 H300" };
+            let added = app.run("path.create", json!({"d": path})).unwrap();
             let new_path = vectorcraft_doc::NodeId(added["id"].as_u64().unwrap());
             let st = app.session.doc().unwrap();
+            let parent = st.doc.parent_of(new_path);
             assert!(st.selection.new_art.contains(&new_path));
             assert!(st.doc.is_editable(new_path));
+            if draw_inside {
+                app.run("view.drawMode", json!({"mode": "inside"})).unwrap();
+            }
             app.run("tool.setOption", json!({"tool": tool::ID, "key": "addPoints", "value": true})).unwrap();
 
             click(&mut app, 150.0, 100.0, false);
@@ -540,12 +616,13 @@ mod tests {
             frame(&mut app);
             let st = app.session.doc().unwrap();
             assert_eq!(st.doc.is_editable(new_path), !preview, "the preview replaces the new-art selection");
-            assert_eq!(count(&app), if preview { 3 } else { 2 });
-            assert_eq!(note(&app), None, "preview {preview}");
+            assert_eq!(st.doc.parent_of(new_path) != parent, draw_inside, "only Draw Inside wraps the path");
+            assert_eq!(count(&app), if preview && !draw_inside { 3 } else { 2 });
+            assert_eq!(note(&app), None, "preview {preview}, Draw Inside {draw_inside}");
             assert!(press_ok(&mut app), "preview {preview}: {}", app.ui.status);
             let doc = &app.session.doc().unwrap().doc;
-            assert_eq!(count(&app), 3);
-            assert_eq!(doc.node(new_path).unwrap().path_data().unwrap().subpaths[0].anchors.len(), 3);
+            assert_eq!(count(&app), if draw_inside { 2 } else { 3 });
+            assert_eq!(doc.node(new_path).unwrap().path_data().unwrap().subpaths[0].anchors.len(), if draw_inside { 5 } else { 3 });
         }
     }
 

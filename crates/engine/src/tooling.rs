@@ -399,6 +399,11 @@ pub(crate) fn holds_text_selection(id: &str) -> bool {
 }
 
 impl Session {
+    /// Whether tools can pick guides that the current view shows.
+    pub fn guides_pickable(&self, guides_visible: bool) -> bool {
+        guides_visible && !self.guides_locked()
+    }
+
     pub fn tool_id(&self) -> &'static str {
         self.tool.id()
     }
@@ -1197,7 +1202,7 @@ impl Session {
                 None
             },
             snap_to_slices: self.prefs.snap_to_slices && !self.menu.slices_hidden,
-            guides_pickable: view.guides && !self.menu.guides_locked,
+            guides_pickable: self.guides_pickable(view.guides),
             guides_visible: view.guides,
             allow_snapping,
             hide_templates: view.hide_templates,
