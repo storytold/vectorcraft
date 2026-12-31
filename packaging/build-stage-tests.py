@@ -48,7 +48,12 @@ fn main() {
     # The CLI turns on a feature of the library, so the library's features depend on the packages named with -p.
     "cli/Cargo.toml": '[package]\nname = "vectorcraft-cli"\nversion = "1.2.3"\nedition = "2021"\n\n[dependencies]\n'
     'fixture-core = { path = "../core", features = ["cli"] }\n',
-    "cli/src/main.rs": "fn main() { println!(\"vectorcraft-cli {}\", fixture_core::word()); }\n",
+    "cli/src/main.rs": """
+fn main() {
+    let version = option_env!("VECTORCRAFT_OVERRIDE_VERSION").unwrap_or(fixture_core::word());
+    println!("vectorcraft-cli {version}");
+}
+""",
     "handler/Cargo.toml": '[package]\nname = "vectorcraft-thumbnail-handler"\nversion = "1.2.3"\nedition = "2021"\n\n[lib]\ncrate-type = ["cdylib"]\n\n'
     '[dependencies]\nfixture-core = { path = "../core" }\n',
     "handler/src/lib.rs": '#[no_mangle]\npub extern "C" fn length() -> usize { fixture_core::word().len() }\n',
