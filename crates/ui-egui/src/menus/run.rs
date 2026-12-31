@@ -633,6 +633,9 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.guides" | "view.grid" if app.ui.view.trim_view => Err(TRIM_VIEW_HIDES.into()),
         "view.guides" => {
             let r = flag(&mut app.ui.view.guides);
+            if let Some(open) = &mut app.object_dialogs.guide_grid {
+                open.keep_guide_visibility();
+            }
             deselect_hidden_guides(app);
             r
         }

@@ -11053,6 +11053,34 @@ desktop app starts. Changing the preference, with `prefs.set` or `prefs.reset`, 
 `view.guides.lock` changes the lock for the session and does not change the preference. A headless session starts
 with guides unlocked, as the preference is off until `prefs.set` turns it on.
 
+`guide.grid` (View › Guides › Guide Grid…) adds guides at the margins of an area and at both sides of each gutter
+between its columns and rows, as one undo step → `{added, removed, columns, rows}`. `area` is `artboard` (the default:
+the active artboard, or `artboard`, an index) or `selection` (the bounds of the selected art). `scope` says whether the
+guides belong to the artboard (`artboard`) or cross the canvas (`canvas`); by default those of an artboard belong to it
+and those of the selection cross the canvas. `columns` alone makes that many equal columns between the margins,
+`columnWidth` alone makes as many whole columns of that width as fit, and both make exactly that many of that width,
+placed by `alignColumns` (`left`, `center` or `right`). `columnGutter` is the space between them. `rows`, `rowHeight`,
+`rowGutter` and `alignRows` (`top`, `center` or `bottom`) do the same for rows. `marginTop`, `marginLeft`,
+`marginBottom` and `marginRight` set the area in. `gridUnits` divides the width, and separately the height, between the
+margins into that many parts, and `gutterUnits` is the size of each gutter in those parts: 58 units with gutters of 2
+leave a whole number of units for each of two to six columns. Grid units cannot be combined with sizes or gutter
+lengths. The gutters must leave room for cells on each axis with a positive count, including when saving a preset.
+A shown guide that is already in a place is not added again, and a run that changes nothing makes no undo step.
+`replace: true` first deletes the other shown, unlocked ruler guides that belong to the same artboard, or that cross
+the canvas; it fails while Lock Guides is on. Columns or rows that do not fit are an error and nothing changes.
+
+The Guide Grid dialog temporarily shows hidden guides. Closing without applying restores their visibility, and OK keeps
+them shown. Show Guides and Hide Guides choices made while the dialog is open take precedence. Commands run outside the
+dialog keep their edits when the preview is canceled. A replacement preview updates when Lock Guides changes.
+
+`guide.gridPresets.list` → `{presets: [{name, builtIn, settings}]}` gives the built-in presets (Rule of Thirds,
+2 Columns, 3 Columns, 12 Columns, and Gerstner Grid 2×2 to 6×6) and the saved ones; `settings` are parameters that
+`guide.grid` takes. `guide.gridPresets.save {name, newName?, …settings}` saves the
+settings given as a preset → `{name, created}`; they replace all the settings of a saved preset of that name, and
+without any, `newName` renames it. `guide.gridPresets.delete {name}` deletes a saved preset. Built-in presets cannot be
+changed, and their names cannot be used for others. The saved presets are kept with the preferences, and resetting the
+preferences keeps them.
+
 `view.guides.release {index?, ids?}` (View › Guides › Release Guides) turns guides into paths → `{count, skipped}`. With
 `index` it releases that ruler guide, and with `ids` it releases those guide paths (and the guide paths inside them).
 Otherwise it releases the selected guide paths and ruler guides, and with no guide selected it releases every guide
@@ -11134,6 +11162,7 @@ horizontal guide between its top and bottom. Released anywhere else, it makes no
 ```json
 {"name":"run_command","arguments":{"command":"guide.add","params":{"vertical":true,"pos":100}}}
 {"name":"run_command","arguments":{"command":"guide.add","params":{"vertical":false,"pos":200,"artboard":0}}}
+{"name":"run_command","arguments":{"command":"guide.grid","params":{"columns":3,"columnGutter":12,"rows":4,"rowGutter":12,"marginTop":36,"marginLeft":36,"marginBottom":36,"marginRight":36}}}
 {"name":"pointer_gesture","arguments":{"tool":"selection","events":[{"kind":"down","x":100,"y":50},{"kind":"drag","x":140,"y":50},{"kind":"up","x":140,"y":50}]}}
 {"name":"run_command","arguments":{"command":"guide.list","params":{}}}
 ```

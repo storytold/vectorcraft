@@ -851,6 +851,23 @@ const DIALOGS: &[Dialog] = &[
             "Bridge Placement",
         ],
     ),
+    dialog(
+        "guide.grid",
+        &[
+            "Place On",
+            "Guides Cross",
+            "Make Columns",
+            "Make Rows",
+            "Set Gutters In",
+            "Column Gutter",
+            "Row Gutter",
+            "Top Margin",
+            "Bottom Margin",
+            "Left Margin",
+            "Right Margin",
+            "Replace Existing Guides",
+        ],
+    ),
     dialog("object.path.splitIntoGrid", &["Rows:", "Columns:", "Height:", "Width:", "Gutter:", "Total:", "Add Guides"]),
     titled("object.blend.options", "Blend Options", &["Spacing:", "Steps", "Distance", "Orientation:"]),
     titled(

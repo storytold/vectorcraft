@@ -863,6 +863,11 @@ pub struct Prefs {
     /// `perspective.presets.*` edit it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub perspective_presets: Vec<vectorcraft_tools::distort::perspective::GridDefinition>,
+    /// View › Guides › Guide Grid presets: the user's (the built-in ones aren't stored). A local
+    /// library, not a Preferences dialog field: resetting the preferences keeps it;
+    /// `guide.gridPresets.*` edit it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub guide_grid_presets: Vec<crate::cmd::guide_grid::GuideGridPreset>,
     /// Blend Options set with no blend selected: what new blends start with
     /// (`object.blend.options`; none: Smooth Color, Align to Page). A tool setting, not a
     /// Preferences dialog field: it has no [`cmd::prefscmds::PREF_SPECS`] row and resetting the
@@ -1540,6 +1545,7 @@ impl Default for Prefs {
             tool_settings_version: 0,
             defaults_version: DEFAULTS_VERSION,
             perspective_presets: vec![],
+            guide_grid_presets: vec![],
             blend_options: None,
             perspective_widget: Default::default(),
             import_matches: vec![],
