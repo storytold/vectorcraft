@@ -28266,7 +28266,7 @@ limit skips glyphs, unless every stroked outline in this comparison is read as u
 A search of the installed fonts for `type.retypeFonts` compares the stroked outlines without an exact match in the same way, and
 loads a font with a glyph whose outside one of them is, unless a font it lists has that outline as a glyph. It loads such fonts
 after it has read the files, after the fonts that match a glyph, while the list has room. While it reads, it keeps such fonts in
-up to 256 MiB of files, and at most 96 for each outline. A font of this kind past one of these limits counts in `skipped`, unless the search loads it for a letter traced from an image. The search for `type.retype` does so only with the stroked outlines that
+up to 256 MiB of files, and at most 96 for each outline. A font of this kind past one of these limits counts in `skipped`, unless the search loads it because a glyph of it matches another outline or a letter traced from an image. The search for `type.retype` does so only with the stroked outlines that
 match nothing in the loaded fonts: one with a near match within `tolerance`, or that is the outside of a glyph of the first 96
 loaded fonts, is left out. The search draws at most 4,096 glyphs of a font and 500,000 in all for this and makes at most
 4,096 attempts. A font that these limits leave incompletely compared counts once in `skipped`, also when all the letters of an
