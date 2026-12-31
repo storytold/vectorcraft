@@ -2170,6 +2170,59 @@ mod tests {
         assert!(image.x1 > plain.x1 + 1.0, "{image:?} of {plain:?}");
     }
 
+    /// The bounds of what a repeat, or a group or symbol instance with a Drop Shadow that holds one, draws
+    /// leave the bounds of all its brush art for the second measure. A repeat past the limit of
+    /// [`PLACEMENTS`] objects, or in a group with a placed file, leaves none.
+    #[test]
+    fn only_brush_art_that_is_made_in_full_is_kept_for_the_second_measure() {
+        let (mut doc, _) = inline_nib_file();
+        let (file, _) = inline_nib_file();
+        let line = file.symbols[0].art.clone();
+        let grid = |side: u32| {
+            let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![line.clone()], 10.0, 10.0);
+            let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+            (*rows, *cols) = (side, side);
+            Node::new(NodeId(3), NodeKind::Repeat(spec))
+        };
+        doc.symbols.push(Symbol { dynamic: false, name: "Grid".into(), art: Arc::new(grid(2)) });
+        let placed = PlacedDocument {
+            link: LinkInfo::new("/art/nib.vectorcraft"),
+            key: "nib-beside-a-repeat".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 200.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        doc.keep_placed_read(&placed, Arc::new(b"nib".to_vec()), (file, (*line).clone(), Rect::new(0.0, 0.0, 200.0, 100.0)));
+        let _reads = doc.use_prepared_placed_reads();
+        let symbols = doc.symbol_boxes();
+        let shadowed = |mut n: Node| {
+            n.appearance.effects.push(effect("stylize.dropShadow", serde_json::json!({"x": 8, "y": 0, "blur": 0})));
+            n
+        };
+        let group = |members: Vec<Node>| shadowed(Node::group(NodeId(5), members.into_iter().map(Arc::new).collect()));
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Grid".into(), xf: Affine::IDENTITY });
+        let file = Node::new(NodeId(6), NodeKind::PlacedDocument(Box::new(placed)));
+        for (what, n, made) in [
+            ("a repeat", grid(2), true),
+            ("a group", group(vec![grid(2)]), true),
+            ("an instance", shadowed(instance), true),
+            // 46 × 46 copies and their groups are 4,232 objects.
+            ("a repeat past the limit", grid(46), false),
+            ("a group with a placed file", group(vec![grid(2), file]), false),
+        ] {
+            let kept = keeping_live_brush_art([&n], || {
+                assert!(crate::fx::export_cull_bounds(&symbols, &n).is_some(), "{what} draws");
+                LIVE_BRUSH_ART.with_borrow(|art| art[&std::ptr::from_ref(&n)])
+            });
+            let all = brush_art_bounds(&symbols, &n);
+            assert!(all.is_some(), "{what} has brush art");
+            assert_eq!(kept, made.then_some(all), "{what}");
+        }
+    }
+
     /// A document with the pattern brush Dots: a 4 pt dot in the middle of each 20 pt tile.
     fn dots_doc() -> Document {
         let mut doc = Document::new(200.0, 100.0);
