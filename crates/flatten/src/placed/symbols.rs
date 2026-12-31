@@ -440,6 +440,8 @@ struct Shows<'a> {
     /// Each instance and inline graphic, in the order [`vectorcraft_engine_art::each_mut`] visits the objects,
     /// and the graphics in type in the order of its runs.
     shown: Vec<Shown>,
+    /// The number of inline graphics in `shown`.
+    inline_graphics: usize,
     /// The number of objects in the art, opacity masks and ruler guides included.
     nodes: usize,
 }
@@ -879,7 +881,9 @@ impl<'a> Fitter<'a> {
             }
             NodeKind::Text(t) => {
                 let index = |art: &InlineArt| self.index.get(art.symbol.as_str()).copied();
+                let before = out.shown.len();
                 out.shown.extend(inline_graphics(n).map(|art| Shown { index: index(art), xf: t.xf, inline: true, unplaced }));
+                out.inline_graphics += out.shown.len() - before;
             }
             _ => {}
         }
@@ -994,7 +998,8 @@ impl<'a> Fitter<'a> {
         let shows = self.read_symbol(index);
         let in_cells = self.sized.contains(&index) || !cells.is_empty();
         let sliced_art = map.filter(|_| in_cells).map(|map| (map, self.instance_pieces(index)));
-        let pieces = sliced_art.as_ref().map_or(shows.shown.len(), |(_, pieces)| pieces.len());
+        // The pieces leave out the inline graphics, which are resolved too.
+        let pieces = sliced_art.as_ref().map_or(shows.shown.len(), |(_, pieces)| pieces.len() + shows.inline_graphics);
         if cuts && !self.look(pieces) {
             return self.resolve_live(index, xf, depth, inline);
         }
@@ -1790,6 +1795,29 @@ mod tests {
         fitter.work_limit = 1;
         assert_eq!(fitter.resolve(1, xf, 0), None);
         assert!(fitter.too_many && fitter.copies.is_empty());
+    }
+
+    /// The inline graphics in the type of a symbol with 9-slice guides count in the work of fitting it, next to
+    /// the instances in its art.
+    #[test]
+    fn fitting_sliced_art_counts_its_inline_graphics() {
+        let work = |names: &[&str]| {
+            let mut d = Document::new(100.0, 100.0);
+            let plain = square(&mut d, Paint::solid(Color::BLACK));
+            symbol(&mut d, "Panel", plain);
+            let members = vec![square(&mut d, Paint::solid(Color::BLACK)), instance(&mut d, "Panel"), type_with(&mut d, names)];
+            let outer = Node::group(d.alloc_id(), members.into_iter().map(Arc::new).collect());
+            symbol(&mut d, "Outer", outer);
+            for name in ["Panel", "Outer"] {
+                d.set_symbol_nine_slice(name, Some(SymbolNineSlice::default()));
+            }
+            let placement = Placement::of(Affine::scale_non_uniform(2.0, 3.0)).unwrap();
+            let mut fitter = Fitter::new(&d, &placement);
+            assert!(fitter.resolve(1, Affine::scale(2.0), 0).is_some());
+            fitter.work
+        };
+        let [without, with] = [&[][..], &["Panel"; 30]].map(work);
+        assert_eq!(with - without, 30);
     }
 
     /// The art of a symbol that shows itself, which has no kept box, is measured once however many

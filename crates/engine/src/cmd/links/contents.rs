@@ -45,11 +45,13 @@ impl Compared {
 }
 
 /// What the contents of a file told.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Comparison {
     status: Status,
     size: u64,
     modified: Option<u64>,
+    /// The hash that the link watch had of the file, when it had one.
+    hashed: Option<String>,
     at: Instant,
     /// How long it took.
     took: Duration,
@@ -61,9 +63,13 @@ impl Comparison {
         (self.size, self.modified) == (f.size, f.modified)
     }
 
-    /// Whether this still counts for the file `f` after `age`. A file that could not be read is read again.
-    fn counts_for(&self, f: &Found, age: Duration) -> bool {
-        self.status != Status::Missing && self.looks_like(f) && age < KEPT.max(self.took.saturating_mul(KEPT_READS))
+    /// Whether this still counts for the file `f` after `age`. A file that could not be read is read again, and so
+    /// is one that the link watch has another hash of now, `hashed`.
+    fn counts_for(&self, f: &Found, hashed: Option<&str>, age: Duration) -> bool {
+        self.status != Status::Missing
+            && self.looks_like(f)
+            && hashed.is_none_or(|now| self.hashed.as_deref() == Some(now))
+            && age < KEPT.max(self.took.saturating_mul(KEPT_READS))
     }
 }
 
@@ -89,12 +95,12 @@ impl LinkContents {
             }
             let (size, modified) = (f.size, f.modified);
             let now = hashed(&f.path, size, modified);
-            let known = g.link.hash.as_ref().zip(now).map(|(kept, now)| if *kept == now { Status::Ok } else { Status::Modified });
-            let kept = before.0.get(&of).filter(|c| known.is_none() && c.counts_for(&f, c.at.elapsed())).copied();
+            let known = g.link.hash.as_ref().zip(now.as_ref()).map(|(kept, now)| if kept == now { Status::Ok } else { Status::Modified });
+            let kept = before.0.get(&of).filter(|c| known.is_none() && c.counts_for(&f, now.as_deref(), c.at.elapsed())).cloned();
             let comparison = kept.unwrap_or_else(|| {
                 let start = Instant::now();
                 let status = known.unwrap_or_else(|| compare_now(g, f));
-                Comparison { status, size, modified, at: Instant::now(), took: start.elapsed() }
+                Comparison { status, size, modified, hashed: now, at: Instant::now(), took: start.elapsed() }
             });
             out.insert(of, comparison);
         }
@@ -123,23 +129,29 @@ mod tests {
     use super::*;
 
     /// A comparison counts for half a minute while the file looks the same, or longer when the file took long
-    /// to read, unless the file was unreadable.
+    /// to read, unless the file was unreadable or the link watch has another hash of it.
     #[test]
     fn a_comparison_counts_while_its_file_looks_the_same() {
         let dir = crate::tests_links::Folder::new("link-comparison-age");
         let path = dir.file("photo.bin");
         std::fs::write(&path, b"first").unwrap();
         let mut f = found_at(path).unwrap();
-        let of = |status| Comparison { status, size: f.size, modified: f.modified, at: Instant::now(), took: Duration::ZERO };
+        let (size, modified) = (f.size, f.modified);
+        let of = |status| Comparison { status, size, modified, hashed: None, at: Instant::now(), took: Duration::ZERO };
         let (same, unreadable) = (of(Status::Modified), of(Status::Missing));
         let soon = Duration::from_secs(29);
-        assert_eq!([same.counts_for(&f, soon), same.counts_for(&f, KEPT), unreadable.counts_for(&f, soon)], [true, false, false]);
-        let slow = Comparison { took: Duration::from_secs(50), ..same };
-        assert_eq!([999, 1000].map(|age| slow.counts_for(&f, Duration::from_secs(age))), [true, false], "read for 50 seconds");
+        let counted = [same.counts_for(&f, None, soon), same.counts_for(&f, None, KEPT), unreadable.counts_for(&f, None, soon)];
+        assert_eq!(counted, [true, false, false]);
+        let slow = Comparison { took: Duration::from_secs(50), ..same.clone() };
+        assert_eq!([999, 1000].map(|age| slow.counts_for(&f, None, Duration::from_secs(age))), [true, false], "read for 50 seconds");
+        let hashed = Comparison { hashed: Some("first".into()), ..same.clone() };
+        let with = [None, Some("first"), Some("other")];
+        assert_eq!(with.map(|hash| same.counts_for(&f, hash, soon)), [true, false, false], "compared without a hash");
+        assert_eq!(with.map(|hash| hashed.counts_for(&f, hash, soon)), [true, true, false], "compared with one");
         f.modified = f.modified.map(|time| time + 1);
-        assert!(!same.counts_for(&f, soon), "another time");
+        assert!(!same.counts_for(&f, None, soon), "another time");
         (f.size, f.modified) = (f.size + 1, same.modified);
-        assert!(!same.counts_for(&f, soon), "another size");
+        assert!(!same.counts_for(&f, None, soon), "another size");
     }
 
     /// A file that the link watch has no hash of is not read again while its last comparison counts.
