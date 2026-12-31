@@ -2342,13 +2342,12 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                         (par, if back { placed.get(&par).copied().unwrap_or(0) } else { usize::MAX })
                     }
                 };
-                *placed.entry(par).or_default() += 1;
                 let compound_par = par.filter(|p| d.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
                 if let Some(par_id) = compound_par {
                     // A compound path draws its hidden members too, so hidden art goes beside it and stays hidden.
                     match c.kind {
                         NodeKind::Compound { children, .. } if c.visible => {
-                            let count = children.len();
+                            *placed.entry(par).or_default() += children.len();
                             for (offset, child) in children.into_iter().enumerate() {
                                 let mut child_node = Arc::unwrap_or_clone(child);
                                 child_node.appearance = Default::default();
@@ -2361,9 +2360,6 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                                 let insert_idx = if idx == usize::MAX { usize::MAX } else { idx.saturating_add(offset) };
                                 new_ids.push(d.insert(par, insert_idx, child_node)?);
                             }
-                            if count > 1 {
-                                *placed.entry(par).or_default() += count - 1;
-                            }
                         }
                         NodeKind::Path { .. } if c.visible => {
                             c.appearance = Default::default();
@@ -2374,6 +2370,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                             if c.extras().pixel_aligned {
                                 c.extras_mut().pixel_aligned = false;
                             }
+                            *placed.entry(par).or_default() += 1;
                             new_ids.push(d.insert(par, idx, c)?);
                         }
                         _ => {
@@ -2389,6 +2386,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 } else {
                     super::object::keep_pixel_aligned(&mut c, sc);
                     super::buildcmds::clear_part_name(d, par, &mut c);
+                    *placed.entry(par).or_default() += 1;
                     new_ids.push(d.insert(par, idx, c)?);
                 }
             }

@@ -2902,6 +2902,39 @@ fn a_hidden_path_is_pasted_beside_the_isolated_compound_path() {
     }
 }
 
+/// A hidden path or compound path that goes beside the isolated compound path does not move the visible path
+/// pasted with it away from the selected member.
+#[test]
+fn a_path_pasted_after_a_hidden_one_goes_next_to_the_selected_member() {
+    for hidden_compound in [false, true] {
+        for (command, place) in [("edit.pasteInBack", 1), ("edit.pasteInFront", 2)] {
+            let mut s = session();
+            let mut hidden = rect(&mut s, 100.0, 100.0, 20.0, 20.0);
+            if hidden_compound {
+                let other = rect(&mut s, 100.0, 140.0, 20.0, 20.0);
+                sel(&mut s, &[hidden, other]);
+                hidden = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+            }
+            let shown = rect(&mut s, 140.0, 100.0, 20.0, 20.0);
+            copy(&mut s, &[hidden, shown]);
+            assert_eq!(s.clipboard.nodes.len(), 2);
+            s.clipboard.nodes[0].visible = false;
+            let made = [10.0, 40.0, 70.0].map(|x| rect(&mut s, x, 10.0, 20.0, 20.0));
+            sel(&mut s, &made);
+            let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+            let members = |s: &Session| doc(s).node(compound).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
+            let mut want = members(&s);
+            s.execute("object.isolate", &json!({"id": compound.0})).unwrap();
+            sel(&mut s, &[want[1]]);
+            let pasted = ids_of(&s.execute(command, &json!({})).unwrap());
+            assert_eq!(pasted.len(), 2, "{command}, hidden compound path: {hidden_compound}");
+            want.insert(place, pasted[1]);
+            assert_eq!(members(&s), want, "{command}, hidden compound path: {hidden_compound}");
+            assert_eq!(doc(&s).parent_of(pasted[0]), doc(&s).parent_of(compound), "the hidden one goes beside the compound path");
+        }
+    }
+}
+
 /// Art dropped in another document is stacked as in its own, each object once, whatever order the ids are in.
 #[test]
 fn artwork_drop_keeps_the_stacking_order_of_the_source() {
